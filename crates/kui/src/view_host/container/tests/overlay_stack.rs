@@ -907,9 +907,8 @@ fn exiting_upper_route_does_not_suppress_lower_isolation_autofocus() {
 
 fn pump_overlay_animation(container: &mut ViewContainer, at: std::time::Instant) {
     container.set_animation_time(at);
-    container.scheduler().clone().handle_begin_frame(at);
+    container.scheduler().clone().fire_at(at);
     container.layout();
-    container.scheduler().handle_post_frame_callbacks();
 }
 
 #[test]

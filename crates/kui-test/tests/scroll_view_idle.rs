@@ -9,13 +9,13 @@
 //! `scrollbar_track_alpha` inside `tick_scrollbar_fade`, leaving the
 //! `scrollbar_opacity` and `scrollbar_strip_thickness` animators'
 //! internal tickers (`min_interval=0`) registered with the binding
-//! forever — each frame `next_due_at()` returned `frame_time`, so
-//! `handle_post_frame_callbacks` re-armed the redraw channel every frame.
+//! forever — each frame the binding reported work due at `frame_time`, so
+//! the post-frame re-arm woke the redraw channel every frame.
 //!
 //! This test stands up a real `ScrollView` inside the headless harness,
 //! lets the scrollbar's initial show animation run to completion, then
 //! advances animation time well past every fade/expand duration. The
-//! binding must reach `has_scheduled_frame() == false`.
+//! binding must reach `next_wake().is_none()`.
 
 use std::time::Duration;
 
@@ -42,18 +42,18 @@ fn scrollbar_idle_settles_binding_after_animations_complete() {
         h.pump_until_idle();
     }
 
-    // With the bug present, `transient_callback_count()` would stay at
-    // 2 (`scrollbar_opacity` + `scrollbar_strip_thickness` tickers
-    // pinned) and `has_scheduled_frame()` would re-arm every frame.
+    // With the bug present, `registration_stats().firing()` would stay at
+    // 2 (`scrollbar_opacity` + `scrollbar_strip_thickness` registrations
+    // pinned) and `next_wake()` would stay due every frame.
     let scheduler = h.scheduler();
     assert_eq!(
-        scheduler.transient_callback_count(),
+        scheduler.registration_stats().firing(),
         0,
         "scrollbar animator tickers must unregister once their curves complete; \
          leftover tickers indicate `tick_scrollbar_fade` is skipping a `tick(now)` call",
     );
     assert!(
-        !scheduler.has_scheduled_frame(),
+        scheduler.next_wake().is_none(),
         "binding must idle once every scrollbar animation has settled",
     );
 }

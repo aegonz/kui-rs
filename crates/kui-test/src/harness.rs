@@ -406,10 +406,9 @@ impl Harness {
     /// case, and the harness has no such loop.
     ///
     /// Mirrors production `window_task::render_frame`:
-    /// `set_animation_time` + `binding.fire(&info, &activity)` open the frame;
-    /// rebuild + layout + render run inside it; `binding.handle_post_frame_callbacks()`
-    /// closes it (re-arming `has_scheduled_frame` if any ticker is still
-    /// active).
+    /// `set_animation_time` + `binding.fire(&info, &activity)` open the frame,
+    /// and rebuild + layout + render run inside it. The harness pumps
+    /// explicitly, so it needs no host re-arm after the frame.
     ///
     /// Rendering is included so tests observe the same retained-paint work
     /// and post-layout removal lifecycle as a production frame. Animation
@@ -473,7 +472,6 @@ impl Harness {
         let render_start = Instant::now();
         let _ = self.container.render();
         let render = render_start.elapsed();
-        self.container.scheduler().handle_post_frame_callbacks();
         PumpTiming {
             rebuild,
             layout,
@@ -1031,9 +1029,8 @@ impl Harness {
         self.container.environment()
     }
 
-    /// Access to the container's scheduler binding. Tests assert on
-    /// `binding.has_scheduled_frame()`, `transient_callback_count()`, etc.
-    /// when verifying the scheduler integration.
+    /// Access to the container's scheduler binding. Tests read
+    /// `registration_stats()` and `next_wake()` here.
     pub fn scheduler(&self) -> &std::sync::Arc<kui::scheduler::SchedulerBinding> {
         self.container.scheduler()
     }
@@ -1065,7 +1062,7 @@ impl Harness {
     /// at the right virtual time. `tokio::time::advance` returns only
     /// after every newly-ready task has been polled to its next park
     /// point, so the side effects of those sleeps (atomic stores,
-    /// `schedule_frame()` pings) are observable to the next `pump`.
+    /// `request_frame` wakes) are observable to the next `pump`.
     pub fn advance_time(&mut self, dt: Duration) {
         self.fake_clock.advance(dt);
         self.container.set_animation_time(self.fake_clock.now());

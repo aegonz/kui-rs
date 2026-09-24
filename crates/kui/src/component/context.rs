@@ -699,8 +699,8 @@ impl<'a> BuildContext<'a> {
 
     /// The per-window [`SchedulerBinding`], if attached.
     ///
-    /// Most callers want this to construct a
-    /// [`crate::scheduler::Ticker`] or attach an
+    /// Most callers want this to register a
+    /// [`crate::scheduler::FrameRegistration`] or attach an
     /// [`crate::animation::AnimationController`].
     #[inline]
     pub fn scheduler(&self) -> Option<&Arc<SchedulerBinding>> {

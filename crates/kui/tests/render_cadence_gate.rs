@@ -16,13 +16,9 @@
 //!    feedback loop: one slow startup frame ratchets the cadence ceiling
 //!    upward and locks the app at the slower rate forever.
 //!
-//! 3. **Frame phases must transition through `Idle`.** The scheduler's
-//!    `SchedulerPhase` state machine asserts every phase enters and
-//!    exits via `Idle`; an out-of-order transition (e.g. opening the
-//!    persistent phase from inside transient) surfaces as a debug-assert.
-//!    This file pins the behavioral expectation in a normal `cargo test`
-//!    run so a contributor cannot accidentally weaken the invariant in
-//!    a debug build without breaking CI.
+//! 3. **Demand is what fired.** `render_frame` fires the registry and
+//!    derives its demand from the fired lanes plus the riders (ADR-047
+//!    rule 2), and the layout pass never reads scheduler state (PERF-06).
 //!
 //! Source-level grep gates (#1, #2) mirror the `animation_time_gate.rs`
 //! pattern. Adding a `tokio::time::sleep(_)` to `window_task.rs::run`,
@@ -202,10 +198,18 @@ fn frame_interval_is_stable_across_simulated_frames() {
 
     let mut t = Instant::now();
     for _ in 0..200 {
-        binding.handle_begin_frame(t);
-        binding.begin_draw_phase();
-        binding.end_draw_phase();
-        binding.handle_post_frame_callbacks();
+        let fired = binding.fire(
+            &kui::frame::FrameInfo {
+                slot: kui::frame::SlotIndex(0),
+                begin: t,
+                target: t + seeded,
+                deadline: t + seeded,
+                period: seeded,
+                kind: kui::frame::FrameKind::Animation,
+            },
+            &kui::frame::FOREGROUND,
+        );
+        binding.recycle(fired);
         t += Duration::from_millis(16);
     }
     assert_eq!(
@@ -213,38 +217,6 @@ fn frame_interval_is_stable_across_simulated_frames() {
         seeded,
         "frame_interval drifted across 200 simulated frames — measurement \
          feedback has been reintroduced somewhere",
-    );
-}
-
-#[test]
-fn scheduler_phase_returns_to_idle_after_a_full_frame() {
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    use kui::animation::{AnimationClock, FakeAnimationClock};
-    use kui::scheduler::{SchedulerBinding, SchedulerPhase};
-    use tokio::sync::mpsc;
-
-    let (tx, _rx) = mpsc::channel(8);
-    let clock = Arc::new(FakeAnimationClock::new(Instant::now())) as Arc<dyn AnimationClock>;
-    let binding = SchedulerBinding::new(clock, tx);
-
-    assert_eq!(binding.phase(), SchedulerPhase::Idle);
-    binding.handle_begin_frame(Instant::now());
-    assert_eq!(
-        binding.phase(),
-        SchedulerPhase::Idle,
-        "handle_begin_frame must close the transient span before returning",
-    );
-    binding.begin_draw_phase();
-    assert_eq!(binding.phase(), SchedulerPhase::PersistentCallbacks);
-    binding.end_draw_phase();
-    assert_eq!(binding.phase(), SchedulerPhase::Idle);
-    binding.handle_post_frame_callbacks();
-    assert_eq!(
-        binding.phase(),
-        SchedulerPhase::Idle,
-        "handle_post_frame_callbacks must close the post-frame span",
     );
 }
 

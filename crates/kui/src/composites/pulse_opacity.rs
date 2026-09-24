@@ -368,8 +368,7 @@ mod tests {
     }
 
     fn pump(scheduler: &SchedulerBinding, instant: Instant) {
-        scheduler.handle_begin_frame(instant);
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(instant);
     }
 
     #[test]
@@ -451,7 +450,7 @@ mod tests {
             element.current_opacity(),
             PulseOpacity::<RectView>::MIN_OPACITY
         );
-        assert_eq!(scheduler.transient_callback_count(), 1);
+        assert_eq!(scheduler.registration_stats().firing(), 1);
         pump(&scheduler, t0);
         pump(&scheduler, t0 + Duration::from_millis(100));
 
@@ -463,7 +462,7 @@ mod tests {
                 .expect("mounted controller")
                 .is_animating()
         );
-        assert_eq!(scheduler.transient_callback_count(), 0);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     #[tokio::test]
@@ -480,7 +479,7 @@ mod tests {
                 .expect("mounted controller")
                 .is_animating()
         );
-        assert_eq!(scheduler.transient_callback_count(), 0);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     #[tokio::test]
@@ -507,7 +506,7 @@ mod tests {
                 .is_animating()
         );
         assert!(
-            !scheduler.has_bounded_tickers(),
+            scheduler.registration_stats().finite == 0,
             "essential repeat-forever pulse must remain a continuous ticker",
         );
     }
@@ -527,7 +526,7 @@ mod tests {
             element.current_opacity(),
             PulseOpacity::<RectView>::MIN_OPACITY
         );
-        assert_eq!(scheduler.transient_callback_count(), 0);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     /// Drive frames by hand against a properly-mounted pulse and assert
@@ -545,7 +544,7 @@ mod tests {
         use crate::reactive::DirtyRegistry;
         use crate::scheduler::SchedulerBinding;
 
-        // A scheduler whose frames we pump by hand via `handle_begin_frame`.
+        // A scheduler whose frames we pump by hand via `fire_at`.
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
@@ -568,13 +567,12 @@ mod tests {
         // bounded work, or `pump_until_idle` harnesses would spin
         // forever on any UI that shows the dot.
         assert!(
-            !scheduler.has_bounded_tickers(),
+            scheduler.registration_stats().finite == 0,
             "pulse ticker must be marked continuous, not bounded work",
         );
 
         let pump = |t| {
-            scheduler.handle_begin_frame(t);
-            scheduler.handle_post_frame_callbacks();
+            scheduler.fire_at(t);
         };
 
         let start = element.current_opacity();
@@ -608,7 +606,7 @@ mod tests {
             "return leg must ping-pong back up; bottom={bottom} rising={rising}"
         );
         assert_eq!(
-            scheduler.transient_callback_count(),
+            scheduler.registration_stats().firing(),
             1,
             "one repeat-forever timeline must own one ticker across iterations"
         );
@@ -653,8 +651,7 @@ mod tests {
         assert!(faster.rebuild(&mut element, &mut build_ctx));
 
         let pump = |t| {
-            scheduler.handle_begin_frame(t);
-            scheduler.handle_post_frame_callbacks();
+            scheduler.fire_at(t);
         };
 
         // Anchor the replacement timeline, then the finite run must reach min
@@ -667,7 +664,7 @@ mod tests {
             (after_new_run - 0.4).abs() < 1e-3,
             "replacement must preserve the authored finite endpoint; got {after_new_run}"
         );
-        assert_eq!(scheduler.transient_callback_count(), 0);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     #[test]
@@ -733,10 +730,8 @@ mod tests {
         // Anchor frame (lazy epoch: the pulse ticker reports elapsed 0 on
         // its first fire), then advance the pulse so its value-change
         // listener fires this frame.
-        scheduler.handle_begin_frame(t0);
-        scheduler.handle_post_frame_callbacks();
-        scheduler.handle_begin_frame(t0 + Duration::from_millis(400));
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(400));
 
         // The opacity actually moved — the animation is live and wants a repaint.
         assert!(

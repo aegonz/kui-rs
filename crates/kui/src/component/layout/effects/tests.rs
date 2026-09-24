@@ -111,14 +111,14 @@ async fn animated_opacity_registers_only_while_active() {
 
     // Mount kicks off the 0 → 1 fade-in, which registers a controller
     // ticker on the binding.
-    assert_eq!(scheduler.transient_callback_count(), 1);
+    assert_eq!(scheduler.registration_stats().firing(), 1);
     let lifecycle_ctx = crate::lifecycle::LifecycleContext::new(
         std::time::Instant::now(),
         mount_ctx.runtime_context().clone(),
     );
     crate::component::AnyElement::on_unmount(&mut element, &lifecycle_ctx);
     // Detach drops the controller (and its ticker).
-    assert_eq!(scheduler.transient_callback_count(), 0);
+    assert_eq!(scheduler.registration_stats().firing(), 0);
 }
 
 #[tokio::test]
@@ -147,17 +147,14 @@ async fn animated_opacity_preserves_keyframe_timing() {
     let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
     crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
 
-    scheduler.handle_begin_frame(t0);
-    scheduler.handle_post_frame_callbacks();
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(50));
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0);
+    scheduler.fire_at(t0 + Duration::from_millis(50));
     assert!(
         element.animated.value().abs() <= f32::EPSILON,
         "opacity must honor the authored 80 ms hold waypoint"
     );
 
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(90));
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0 + Duration::from_millis(90));
     assert!(
         element.animated.value() > 0.0 && element.animated.value() < 1.0,
         "opacity must interpolate only after the held keyframe"
@@ -185,10 +182,8 @@ async fn animated_opacity_active_same_target_spec_change_and_policy_snap_apply()
     let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
     crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
 
-    scheduler.handle_begin_frame(t0);
-    scheduler.handle_post_frame_callbacks();
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(25));
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0);
+    scheduler.fire_at(t0 + Duration::from_millis(25));
     let sampled = element.animated.value();
     assert!(sampled > 0.0 && sampled < 1.0);
 
@@ -198,10 +193,8 @@ async fn animated_opacity_active_same_target_spec_change_and_policy_snap_apply()
     AnimatedOpacity::new(Empty, 1.0, delayed.clone())
         .initial_opacity(0.0)
         .rebuild(&mut element, &mut build_ctx);
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(25));
-    scheduler.handle_post_frame_callbacks();
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(75));
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0 + Duration::from_millis(25));
+    scheduler.fire_at(t0 + Duration::from_millis(75));
     assert!(
         (element.animated.value() - sampled).abs() <= f32::EPSILON,
         "active same-target spec change must restart from the sampled opacity"

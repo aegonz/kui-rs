@@ -4325,8 +4325,7 @@ mod tests {
     }
 
     fn pump_grid_momentum(binding: &Arc<crate::scheduler::SchedulerBinding>, now: Instant) {
-        binding.handle_begin_frame(now);
-        binding.handle_post_frame_callbacks();
+        binding.fire_at(now);
     }
 
     fn apply_trackpad(

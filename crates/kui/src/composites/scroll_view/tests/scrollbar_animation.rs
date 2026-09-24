@@ -274,7 +274,7 @@ fn assert_animator_tick_is_paint_only(
         "a scrollbar visual tick must request paint"
     );
     assert_eq!(
-        binding.layout_affecting_count(),
+        binding.registration_stats().layout,
         0,
         "scrollbar visual controllers must never register as layout-affecting"
     );
@@ -340,14 +340,14 @@ fn animated_field_detach_stops_old_scheduler_and_remounts_cleanly() {
         AnimationSpec::linear(Duration::from_millis(200))
             .resolve(AnimationPolicy::Normal, AnimationChannel::Opacity),
     );
-    assert_eq!(old_binding.transient_callback_count(), 1);
+    assert_eq!(old_binding.registration_stats().firing(), 1);
     pump(&old_binding, t0);
     pump(&old_binding, t0 + Duration::from_millis(50));
     assert!(old_registry.drain_paint_only().contains(&host_id));
 
     animator.detach();
     assert_eq!(
-        old_binding.transient_callback_count(),
+        old_binding.registration_stats().firing(),
         0,
         "detaching must unregister the old scheduler ticker immediately"
     );
@@ -380,7 +380,7 @@ fn animated_field_detach_stops_old_scheduler_and_remounts_cleanly() {
     assert!(new_registry.drain_paint_only().contains(&host_id));
     assert!(old_registry.drain_paint_only().is_empty());
     animator.detach();
-    assert_eq!(new_binding.transient_callback_count(), 0);
+    assert_eq!(new_binding.registration_stats().firing(), 0);
 }
 
 /// Mount a freshly-built scroll view through the blessed walk so the
@@ -487,7 +487,7 @@ fn strip_thickness_tick_marks_paint_only_without_layout() {
         "painted strip thickness must not request layout"
     );
     assert!(registry.drain_paint_only().contains(&host_id));
-    assert_eq!(binding.layout_affecting_count(), 0);
+    assert_eq!(binding.registration_stats().layout, 0);
 }
 
 /// PERF-07 and STATE-04: the idle fade is a Layout-lane deadline registration

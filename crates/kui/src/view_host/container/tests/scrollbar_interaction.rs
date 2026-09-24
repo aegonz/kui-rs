@@ -272,7 +272,7 @@ fn mounted_scrollbar_thumb_drag_via_handle_input() {
         "attributed drag end must not request a full relayout",
     );
     assert_eq!(
-        container.scheduler.layout_affecting_count(),
+        container.scheduler.registration_stats().layout,
         0,
         "scrollbar visual animators must use attributed layout marks",
     );

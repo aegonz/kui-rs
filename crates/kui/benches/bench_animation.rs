@@ -12,12 +12,9 @@
 //!   walked across a 200ms run at 60fps cadence.
 //! - `spring_sample/settle` — `SpringSimulation::x(elapsed)` walked
 //!   until the spring's settling estimate.
-//! - `fire_tickers/active_N` (N ∈ {1, 10, 50}) — full
-//!   `SchedulerBinding::handle_begin_frame` with N registered tickers
-//!   so the registry sees realistic per-frame fanout.
-//! - `animation_dirty_mark_fanout/listeners_N` — drive an
-//!   `AnimationController` and measure value-listener fanout when N
-//!   listeners are attached.
+//! - `frame_registry_fire/active/N` (N ∈ {1, 10, 50}):
+//!   `SchedulerBinding::fire` with N due registrations. It takes one lock
+//!   per registration and allocates nothing in steady state (PERF-41).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,11 +22,12 @@ use std::time::{Duration, Instant};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use kui::alloc_counter::SystemCountingAllocator;
 use kui::animation::{
-    AnimationChannel, AnimationClock, AnimationController, AnimationExt, AnimationPolicy,
-    AnimationSpec, AnimationStep, CompiledTimeline, Curve, Keyframes, ResolvedAnimationSpec,
-    Simulation, Spring, SpringSimulation, SystemAnimationClock, Tween, TweenSimulation,
+    AnimationChannel, AnimationClock, AnimationController, AnimationPolicy, AnimationSpec,
+    AnimationStep, CompiledTimeline, Curve, Keyframes, ResolvedAnimationSpec, Simulation, Spring,
+    SpringSimulation, SystemAnimationClock, Tween, TweenSimulation,
 };
-use kui::scheduler::{SchedulerBinding, TickerProvider};
+use kui::frame::{Activity, ControlFlow, FOREGROUND, FrameInfo, FrameKind, Lane, SlotIndex};
+use kui::scheduler::SchedulerBinding;
 use tokio::sync::mpsc;
 
 mod common;
@@ -208,10 +206,23 @@ fn bench_animation_controller(c: &mut Criterion) {
         controller.set_value(0.5);
         drop(controller.animate_to(1.0, spec.clone()));
         let first_frame = scheduler.current_frame_time();
-        scheduler.handle_begin_frame(first_frame);
-        scheduler.handle_post_frame_callbacks();
-        scheduler.handle_begin_frame(first_frame + Duration::from_millis(16));
-        scheduler.handle_post_frame_callbacks();
+        let fire = |begin: Instant| {
+            let period = Duration::from_micros(16_667);
+            let fired = scheduler.fire(
+                &FrameInfo {
+                    slot: SlotIndex(0),
+                    begin,
+                    target: begin + period,
+                    deadline: begin + period,
+                    period,
+                    kind: FrameKind::Animation,
+                },
+                &FOREGROUND,
+            );
+            scheduler.recycle(fired);
+        };
+        fire(first_frame);
+        fire(first_frame + Duration::from_millis(16));
         assert!(controller.is_animating());
         assert_ne!(controller.velocity(), 0.0);
 
@@ -231,96 +242,40 @@ fn bench_animation_controller(c: &mut Criterion) {
     group.finish();
 }
 
-/// `SchedulerBinding::handle_begin_frame` with N registered tickers.
-/// Drives the public per-frame entry point so the bench captures the
-/// full `fire_tickers` + `fire_persistents` path, including the new
-/// `inc_animator_tick` per controller and the post-pass
-/// `set_active_controllers`.
-fn bench_fire_tickers(c: &mut Criterion) {
-    let mut group = c.benchmark_group("fire_tickers");
-
+/// `SchedulerBinding::fire` with N due registrations (KUI v2 V1). It
+/// replaces `fire_tickers/*` and `animation_dirty_mark_fanout/*`.
+fn bench_frame_registry_fire(c: &mut Criterion) {
+    let mut group = c.benchmark_group("frame_registry_fire");
     for n in [1_usize, 10, 50] {
         group.bench_with_input(BenchmarkId::new("active", n), &n, |b, &n| {
             let scheduler = fresh_scheduler();
-            // Register N tickers via the public TickerProvider API.
-            // Each has a no-op callback so the bench isolates the
-            // dispatch cost rather than per-callback work.
-            let tickers: Vec<_> = (0..n)
+            let registrations: Vec<_> = (0..n)
                 .map(|_| {
-                    scheduler
-                        .new_ticker(Box::new(|_elapsed| { /* no-op */ }))
-                        .schedules_layout(false)
-                        .min_interval(Duration::ZERO)
-                        .start()
-                })
-                .collect();
-
-            iter_custom_tracked(b, &format!("fire_tickers/active/{n}"), || {
-                scheduler.handle_begin_frame(Instant::now());
-            });
-
-            // Keep tickers alive across the iter loop, then drop here
-            // so unregistration doesn't pollute the measurement.
-            drop(tickers);
-        });
-    }
-
-    group.finish();
-}
-
-/// Listener fanout through `AnimationController::animate_to` → controller
-/// tick → value-listener loop. With N listeners
-/// attached, each tick fires N callbacks; the bench measures the
-/// per-iter cost of one frame's tick pump with that fanout.
-fn bench_animation_dirty_mark_fanout(c: &mut Criterion) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    let mut group = c.benchmark_group("animation_dirty_mark_fanout");
-
-    for n in [1_usize, 4, 50] {
-        group.bench_with_input(BenchmarkId::new("listeners", n), &n, |b, &n| {
-            let scheduler = fresh_scheduler();
-            // 24h duration so the simulation never completes inside
-            // the bench window — every iter pump_s `tick_controller`
-            // with the listeners attached, not the cold post-settle
-            // "no simulation" early-return path.
-            let controller = AnimationController::new(
-                &scheduler,
-                kui::frame::Lane::Layout,
-                kui::frame::Activity::Essential,
-            );
-            // Attach N value listeners (kept alive by the handle Vec).
-            // Each increments a shared atomic so the optimiser can't
-            // strip them.
-            let sink = Arc::new(AtomicU64::new(0));
-            let _handles: Vec<_> = (0..n)
-                .map(|_| {
-                    let sink = Arc::clone(&sink);
-                    controller.add_listener(move || {
-                        sink.fetch_add(1, Ordering::Relaxed);
+                    scheduler.on_frame(Lane::Paint, Activity::Essential, None, |_: &FrameInfo| {
+                        ControlFlow::Continue
                     })
                 })
                 .collect();
-
-            // Start the controller animating; each `handle_begin_frame`
-            // ticks it once. Use min_interval = ZERO + tight cadence so
-            // every iter drives one tick + N listener fires.
-            let _fut = controller.animate_to(
-                1.0,
-                resolve(&AnimationSpec::linear(Duration::from_hours(24))),
-            );
-
-            iter_custom_tracked(
-                b,
-                &format!("animation_dirty_mark_fanout/listeners/{n}"),
-                || {
-                    scheduler.handle_begin_frame(Instant::now());
-                    sink.load(Ordering::Relaxed)
-                },
-            );
+            let period = Duration::from_micros(8_333);
+            let mut begin = scheduler.current_frame_time();
+            iter_custom_tracked(b, &format!("frame_registry_fire/active/{n}"), || {
+                begin += period;
+                let fired = scheduler.fire(
+                    &FrameInfo {
+                        slot: SlotIndex(0),
+                        begin,
+                        target: begin + period,
+                        deadline: begin + period,
+                        period,
+                        kind: FrameKind::Animation,
+                    },
+                    &FOREGROUND,
+                );
+                scheduler.recycle(fired);
+            });
+            drop(registrations);
         });
     }
-
     group.finish();
 }
 
@@ -331,8 +286,7 @@ criterion_group!(
     bench_spring_sample,
     bench_animation_spec_sample,
     bench_animation_controller,
-    bench_fire_tickers,
-    bench_animation_dirty_mark_fanout,
+    bench_frame_registry_fire,
 );
 
 criterion_main!(benches);

@@ -118,7 +118,7 @@ fn determinate_progress_does_not_tick_scheduler() {
     // on mount but starts in the stopped state, so the binding has nothing
     // to drive.
     let scheduler = Arc::clone(mount_ctx.scheduler());
-    assert_eq!(scheduler.transient_callback_count(), 0);
+    assert_eq!(scheduler.registration_stats().firing(), 0);
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn indeterminate_progress_ticks_scheduler_on_mount() {
     let mut mount_ctx = test_mount_context();
     AnyElement::on_mount(&mut element, &mut mount_ctx);
     let scheduler = Arc::clone(mount_ctx.scheduler());
-    assert!(scheduler.transient_callback_count() >= 1);
+    assert!(scheduler.registration_stats().firing() >= 1);
 }
 
 #[test]
@@ -136,13 +136,13 @@ fn unmount_drops_animation_registration() {
     let mut mount_ctx = test_mount_context();
     AnyElement::on_mount(&mut element, &mut mount_ctx);
     let scheduler = Arc::clone(mount_ctx.scheduler());
-    assert!(scheduler.transient_callback_count() >= 1);
+    assert!(scheduler.registration_stats().firing() >= 1);
     let lifecycle_ctx = crate::lifecycle::LifecycleContext::new(
         std::time::Instant::now(),
         mount_ctx.runtime_context().clone(),
     );
     AnyElement::on_unmount(&mut element, &lifecycle_ctx);
-    assert_eq!(scheduler.transient_callback_count(), 0);
+    assert_eq!(scheduler.registration_stats().firing(), 0);
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn spinner_registers_animation_on_mount() {
     AnyElement::on_mount(&mut element, &mut mount_ctx);
     // The spinner registers a continuous frame-paced ticker with the
     // scheduler binding.
-    assert!(mount_ctx.scheduler().transient_callback_count() >= 1);
+    assert!(mount_ctx.scheduler().registration_stats().firing() >= 1);
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn spinner_unmount_drops_ticker_registration() {
     // Dropping the ticker through `on_unmount` deregisters it from the
     // binding; with no other tickers the binding goes idle.
     assert!(element.ticker.is_none());
-    assert_eq!(mount_ctx.scheduler().transient_callback_count(), 0);
+    assert_eq!(mount_ctx.scheduler().registration_stats().firing(), 0);
 }
 
 #[test]

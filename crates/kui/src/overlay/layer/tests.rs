@@ -627,11 +627,9 @@ fn animated_completion_dismiss_unmounts_barrier_and_content_once() {
     assert!(layer.dismiss_with_transaction(id, transition, &start_ctx));
     assert!(layer.get(id).is_some_and(|entry| entry.exiting));
 
-    scheduler.handle_begin_frame(t0);
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0);
     let done = t0 + Duration::from_millis(40);
-    scheduler.handle_begin_frame(done);
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(done);
     let done_ctx = LifecycleContext::new(done, mount_ctx.runtime_context().clone())
         .with_state_storage(Some(Arc::clone(&harness.storage)));
     assert!(layer.prune_completed_removals(&done_ctx));
@@ -1798,19 +1796,16 @@ fn layer_unmount_detaches_origin_animation_and_remount_uses_new_scheduler_regist
             crate::animation::AnimationChannel::Motion,
         ),
     );
-    scheduler1.handle_begin_frame(t0);
-    scheduler1.handle_post_frame_callbacks();
-    scheduler1.handle_begin_frame(t0 + Duration::from_millis(50));
-    scheduler1.handle_post_frame_callbacks();
+    scheduler1.fire_at(t0);
+    scheduler1.fire_at(t0 + Duration::from_millis(50));
     assert!(registry1.is_paint_only(layer_id));
     let _ = registry1.drain_all();
 
     Reconciler::unmount_tree_with_cleanup(&mut layer, None, &runtime_context);
     assert!(layer.runtime.is_none());
     assert!(!layer.get(id).unwrap().origin_anim.is_attached());
-    assert_eq!(scheduler1.transient_callback_count(), 0);
-    scheduler1.handle_begin_frame(t0 + Duration::from_millis(75));
-    scheduler1.handle_post_frame_callbacks();
+    assert_eq!(scheduler1.registration_stats().firing(), 0);
+    scheduler1.fire_at(t0 + Duration::from_millis(75));
     assert!(!registry1.is_dirty(layer_id));
 
     let remount_time = t0 + Duration::from_millis(100);
@@ -1822,10 +1817,8 @@ fn layer_unmount_detaches_origin_animation_and_remount_uses_new_scheduler_regist
     assert!(layer.runtime.is_some());
     assert!(layer.get(id).unwrap().origin_anim.is_attached());
 
-    scheduler2.handle_begin_frame(remount_time);
-    scheduler2.handle_post_frame_callbacks();
-    scheduler2.handle_begin_frame(remount_time + Duration::from_millis(50));
-    scheduler2.handle_post_frame_callbacks();
+    scheduler2.fire_at(remount_time);
+    scheduler2.fire_at(remount_time + Duration::from_millis(50));
     assert!(registry2.is_paint_only(layer_id));
     assert!(!registry1.is_dirty(layer_id));
 

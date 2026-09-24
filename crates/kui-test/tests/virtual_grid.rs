@@ -1196,7 +1196,7 @@ fn disabled_physics_direct_apply_is_deterministic() {
     // passive attributed-layout ticker was ever started.
     let scheduler = h.scheduler();
     assert!(
-        !scheduler.has_bounded_tickers(),
+        scheduler.registration_stats().finite == 0,
         "disabled-physics grid must have no bounded tickers after a scroll",
     );
 }
@@ -1214,10 +1214,10 @@ fn disabled_physics_direct_apply_is_deterministic() {
 /// # Time-advancement approach
 ///
 /// After the final `Ended` event, we call `pump_until_idle()`, which advances
-/// the `FakeAnimationClock` in 16 ms steps and pumps each frame. The passive
-/// momentum ticker keeps `has_bounded_work_pending()` true until the friction
+/// the `FakeAnimationClock` in 16 ms steps and pumps each frame. The momentum
+/// registration keeps `registration_stats().finite` above 0 until the friction
 /// simulation settles (≈1.6 s at 8000 px/s / friction 4.5), after which the
-/// ticker stops and `pump_until_idle` converges.
+/// registration pauses and `pump_until_idle` converges.
 #[test]
 fn momentum_enabled_fling_activates_and_settles() {
     // Large content so momentum has room to coast without hitting the edge.
@@ -1322,7 +1322,7 @@ fn momentum_enabled_fling_activates_and_settles() {
     // scheduler's coarse layout-affecting count.
     let scheduler = h.scheduler();
     assert!(
-        scheduler.has_bounded_tickers(),
+        scheduler.registration_stats().finite > 0,
         "after a fast Ended gesture, momentum tickers must be running",
     );
 
@@ -1341,13 +1341,13 @@ fn momentum_enabled_fling_activates_and_settles() {
     //    `fling_only_row` (row 20) is outside the post-direct realized window
     //    (≈ rows 0..11) but inside the post-fling window (≈ rows 6..20).
     //
-    // Note: `has_scheduled_frame()` may still be true after friction-sim
+    // Note: `next_wake()` may still be `Some` after friction-sim
     // completion because the status listener fires one final dirty signal.
     // `pump_until_idle` gates on bounded tickers, including attributed-layout
     // momentum sources, so their absence proves friction settled.
     let scheduler = h.scheduler();
     assert!(
-        !scheduler.has_bounded_tickers(),
+        scheduler.registration_stats().finite == 0,
         "momentum tickers must have stopped after fling settles",
     );
 
@@ -1421,7 +1421,7 @@ fn momentum_cancel_discards_velocity_without_launching_fling() {
     });
 
     assert!(
-        !h.scheduler().has_bounded_tickers(),
+        h.scheduler().registration_stats().finite == 0,
         "cancel must synchronously stop every momentum ticker",
     );
     h.pump_until_idle();
@@ -1499,7 +1499,7 @@ fn momentum_fling_stops_when_bounded_edge_clamps() {
 
     let scheduler = h.scheduler();
     assert!(
-        scheduler.has_bounded_tickers(),
+        scheduler.registration_stats().finite > 0,
         "precondition: Ended at the edge launched the momentum ticker",
     );
 
@@ -1508,7 +1508,7 @@ fn momentum_fling_stops_when_bounded_edge_clamps() {
     // passive ticker. A second frame drains the controller's final dirty mark.
     h.pump_n(2);
     assert!(
-        !h.scheduler().has_bounded_tickers(),
+        h.scheduler().registration_stats().finite == 0,
         "bounded-edge clamp must stop the momentum ticker immediately",
     );
 }
@@ -1527,7 +1527,7 @@ fn scrollbar_explicitly_hidden_has_no_extra_children() {
 
     let sched = h.scheduler();
     assert_eq!(
-        sched.layout_affecting_count(),
+        sched.registration_stats().layout,
         0,
         "Hidden grid must have no layout-affecting tickers",
     );
@@ -1781,11 +1781,11 @@ fn momentum_explicit_disabled_physics_no_tickers() {
 
     let scheduler = h.scheduler();
     assert!(
-        !scheduler.has_scheduled_frame(),
+        scheduler.next_wake().is_none(),
         "disabled-physics grid must leave no scheduled frame after a gesture",
     );
     assert_eq!(
-        scheduler.layout_affecting_count(),
+        scheduler.registration_stats().layout,
         0,
         "disabled-physics grid must leave no layout-affecting tickers",
     );

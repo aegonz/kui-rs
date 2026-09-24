@@ -493,18 +493,15 @@ async fn disclosure_caret_uses_resolved_motion_spec() {
     .style(style.clone())
     .rebuild(&mut element, &mut start_ctx);
 
-    scheduler.handle_begin_frame(t0);
-    scheduler.handle_post_frame_callbacks();
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(50));
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0);
+    scheduler.fire_at(t0 + Duration::from_millis(50));
     assert_eq!(
         element.caret.as_ref().expect("mounted controller").value(),
         0.0,
         "caret must remain collapsed throughout the authored delay"
     );
 
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(125));
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0 + Duration::from_millis(125));
     assert!(
         element.caret.as_ref().expect("mounted controller").value() > 0.0,
         "caret must advance once the authored delay elapses"
@@ -525,10 +522,8 @@ async fn disclosure_caret_uses_resolved_motion_spec() {
     )
     .style(replacement_style.clone())
     .rebuild(&mut element, &mut normal_ctx);
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(125));
-    scheduler.handle_post_frame_callbacks();
-    scheduler.handle_begin_frame(t0 + Duration::from_millis(175));
-    scheduler.handle_post_frame_callbacks();
+    scheduler.fire_at(t0 + Duration::from_millis(125));
+    scheduler.fire_at(t0 + Duration::from_millis(175));
     assert_eq!(
         element.caret.as_ref().expect("mounted controller").value(),
         sampled,

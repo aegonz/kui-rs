@@ -69,8 +69,7 @@ pub(super) fn attach_scrollbar_animators_with_registry(
 /// this returns, `AnimatedField::value()` reflects the controller's
 /// state at frame time `t`.
 pub(super) fn pump(binding: &Arc<SchedulerBinding>, t: Instant) {
-    binding.handle_begin_frame(t);
-    binding.handle_post_frame_callbacks();
+    binding.fire_at(t);
 }
 
 pub(super) fn scroll_event_at(

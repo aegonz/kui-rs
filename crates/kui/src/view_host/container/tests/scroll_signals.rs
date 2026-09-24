@@ -1566,7 +1566,7 @@ fn momentum_value_ticks_advance_without_recomposing_the_root_factory() {
     for frame in 0..=160_u64 {
         let now = start + Duration::from_millis(112 + frame * 16);
         container.set_animation_time(now);
-        scheduler.clone().handle_begin_frame(now);
+        scheduler.clone().fire_at(now);
 
         let active_after_tick =
             find_scroll_view_momentum_state(&container).expect("scroll view remains mounted");
@@ -1592,7 +1592,6 @@ fn momentum_value_ticks_advance_without_recomposing_the_root_factory() {
         let offset = collect_scroll_offsets(&container)[0].y;
         advanced_during_motion |= active_after_tick && offset > direct_offset + 0.5;
         let _ = container.render();
-        scheduler.handle_post_frame_callbacks();
 
         if !find_scroll_view_momentum_state(&container)
             .expect("scroll view remains mounted after layout")

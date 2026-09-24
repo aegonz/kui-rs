@@ -1066,7 +1066,7 @@ mod tests {
             "first semantic mark must wake the frame loop"
         );
 
-        scheduler.handle_begin_frame(std::time::Instant::now());
+        scheduler.fire_at(std::time::Instant::now());
         registry.record_accessibility_changed(ElementId::new());
         assert!(
             rx.try_recv().is_err(),
@@ -1074,10 +1074,10 @@ mod tests {
         );
 
         registry.clear();
-        scheduler.handle_begin_frame(std::time::Instant::now());
+        scheduler.fire_at(std::time::Instant::now());
         registry.mark_dirty(ElementId::new());
         assert!(rx.try_recv().is_ok());
-        scheduler.handle_begin_frame(std::time::Instant::now());
+        scheduler.fire_at(std::time::Instant::now());
         let semantic_behind_rebuild = ElementId::new();
         registry.record_accessibility_changed(semantic_behind_rebuild);
         assert!(
@@ -1107,7 +1107,7 @@ mod tests {
 
             // The frame has started and its rebuild/paint phase may already
             // have passed, while the later accessibility gate has not drained.
-            scheduler.handle_begin_frame(std::time::Instant::now());
+            scheduler.fire_at(std::time::Instant::now());
             registry.mark_dirty_with_kind(later, kind);
             assert!(
                 rx.try_recv().is_ok(),
