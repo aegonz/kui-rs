@@ -91,8 +91,8 @@ fn the_layout_pass_never_reads_scheduler_state() {
     // PERF-06 (KUI v2 V1): relayout comes only from fired, targeted Layout
     // lanes, which arrive as attributed marks on the dirty registry. V0
     // forced a full relayout on every pass while any layout-lane ticker was
-    // registered, and threaded `layout_animation_active` through every
-    // layout context without reading it.
+    // registered, and threaded an unread layout-animation flag through every
+    // layout context. The deleted-surface gate pins that flag's deletion.
     let src = container_source();
     let body = extract_function_body(&src, "pub fn layout(&mut self) -> Size")
         .expect("could not locate ViewContainer::layout in container.rs");
@@ -104,17 +104,13 @@ fn the_layout_pass_never_reads_scheduler_state() {
             line.trim()
         );
     }
-    assert!(
-        !src.contains("layout_animation_active"),
-        "the tree-wide layout_animation_active threading is deleted (PERF-06)"
-    );
 }
 
 #[test]
 fn render_frame_derives_demand_from_fired_lanes() {
     // ADR-047 rule 2 (KUI v2 V1): a produce attempt fires the registry and
     // derives its demand from what fired plus the riders. The V0 9-input
-    // clean-frame gate is deleted.
+    // clean-frame gate is deleted, and the deleted-surface gate pins that.
     let src = window_task_source();
     let in_render_frame = extract_function_body(&src, "fn render_frame")
         .expect("could not locate WindowTask::render_frame in window_task.rs");
@@ -131,10 +127,6 @@ fn render_frame_derives_demand_from_fired_lanes() {
     assert!(
         in_render_frame.contains("present_retry.swap(false"),
         "the render thread's retry ping must still force a frame (audit C4)"
-    );
-    assert!(
-        !src.contains("fn can_skip_idle_frame"),
-        "the V0 clean-frame gate is deleted"
     );
 }
 
