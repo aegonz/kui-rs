@@ -1185,10 +1185,10 @@ impl WindowTask {
     ///    callbacks scheduled via `add_post_frame` and re-arms
     ///    `has_scheduled_frame` if more work is due.
     ///
-    /// Wall-clock timers (tooltip hover delay, scrollbar idle fade,
-    /// caret-blink wake schedule) ride tokio tasks via `TimerTask::spawn`;
-    /// they are invisible to the binding and wake the host loop by
-    /// calling `schedule_frame()` directly when their sleep elapses.
+    /// Deadline work (tooltip hover dwell, scrollbar idle fade, caret
+    /// blink, long-press) is parked frame registrations (`resume_at` or
+    /// `ControlFlow::WaitUntil`). `next_due_at` folds in their deadlines,
+    /// and phase 1 of the slot at a deadline fires them as demand.
     #[allow(clippy::too_many_lines)]
     fn render_frame(&mut self, woke_for_input: bool) {
         profiling::scope!("kui::render_frame");

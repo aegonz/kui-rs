@@ -289,6 +289,14 @@ fn visible_follow_cursor_move_requests_provider_sync() {
         bounds,
     );
     assert!(registry.take_sync_requested());
+    element.scheduler = Some(Arc::clone(&harness.scheduler));
+    let now = std::time::Instant::now();
+    let quiet = harness.scheduler.fire_at(now);
+    assert!(
+        quiet.lanes.is_empty(),
+        "precondition: no demand before the move"
+    );
+    harness.scheduler.recycle(quiet);
 
     let moved = crate::component::EventHandler::on_passive_hover_move(
         &mut element,
@@ -297,6 +305,9 @@ fn visible_follow_cursor_move_requests_provider_sync() {
     );
     assert_eq!(moved, EventInvalidation::PAINT);
     assert!(registry.take_sync_requested());
+    // The overlay re-collects at the new point in a Rebuild frame.
+    let fired = harness.scheduler.fire_at(now);
+    assert!(fired.lanes.contains(crate::frame::Lane::Rebuild));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -339,6 +350,54 @@ async fn delayed_dwell_requests_sync_before_scheduling_frame() {
     assert!(due.lanes.contains(crate::frame::Lane::Rebuild));
     assert!(registry.take_sync_requested());
     assert!(element.should_show());
+}
+
+/// A dwell the frame clock cannot represent never elapses. `delay` is a
+/// public builder with no clamp, and `Instant + Duration::MAX` panics, so
+/// the anchoring firing must not overflow inside `SchedulerBinding::fire`.
+#[tokio::test(flavor = "current_thread")]
+async fn unrepresentable_dwell_never_elapses_and_never_panics() {
+    let env = Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let view = Tooltip::new(Empty, "Help").delay(Duration::MAX);
+    let mut element = view.build(&mut ctx);
+    let id = element.id;
+    let registry = crate::component::OverlayProviderRegistry::new();
+    let mut mount = MountContext::new(tokio::runtime::Handle::current(), harness.scheduler.clone())
+        .with_overlay_providers(registry.clone());
+    crate::component::AnyElement::on_mount(&mut element, &mut mount);
+
+    crate::component::AnyElement::on_event(
+        &mut element,
+        &InputEvent::PointerEntered {
+            x: 10.0,
+            y: 10.0,
+            timestamp: EventTimestamp::now(),
+        },
+        &target_ctx(id),
+        Rect::from_xywh(0.0, 0.0, 40.0, 40.0),
+    );
+    assert!(
+        element.is_hovered(),
+        "precondition: the enter tracked hover"
+    );
+
+    let now = std::time::Instant::now();
+    let anchor = harness.scheduler.fire_at(now);
+    harness.scheduler.recycle(anchor);
+    let later = harness.scheduler.fire_at(now + Duration::from_millis(1));
+    assert!(
+        !later.lanes.contains(crate::frame::Lane::Rebuild),
+        "a stopped dwell demands no further frames"
+    );
+    assert!(!registry.take_sync_requested());
+    assert!(!element.should_show());
+    assert_eq!(
+        harness.scheduler.next_wake(),
+        None,
+        "an unrepresentable deadline must not keep the window awake"
+    );
 }
 
 #[test]
@@ -497,7 +556,7 @@ fn unmount_resets_hover_state() {
     // genuinely-targeted enter/leave — or by unmount, because an unmounted
     // element can no longer be a tracker's target. Leaving it latched `true`
     // would make `set_hovered(true)`'s equal-value early-return swallow the
-    // next genuine `PointerEntered` (never respawning the dwell timer) on
+    // next genuine `PointerEntered` (never re-registering the dwell) on
     // any element that is ever unmounted and remounted.
     let env = Environment::new();
     let _harness = crate::test_redraw::test_redraw_harness();

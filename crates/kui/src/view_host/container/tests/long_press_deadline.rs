@@ -231,3 +231,61 @@ fn deadline_timer_is_armed_on_press_and_dropped_on_release_and_poison() {
          be dropped with it"
     );
 }
+
+/// The deadline registration is the live wake for a stationary hold (audit
+/// G3): no input arrives, so only its firing at the deadline brings the
+/// frame whose rebuild fires the gesture. It parks on the arena's deadline,
+/// stays silent in the slot before it, and its firing at the deadline is
+/// Rebuild demand.
+#[test]
+fn deadline_registration_parks_until_the_deadline_and_demands_its_rebuild() {
+    use crate::frame::Lane;
+
+    let mut rig = hold_rig(Duration::from_millis(500));
+    rig.press_at(50.0, 50.0);
+    let deadline = rig
+        .container
+        .long_press_deadline_armed
+        .expect("the press arms the long-press deadline");
+    let scheduler = Arc::clone(rig.container.scheduler());
+    assert_eq!(
+        scheduler.registration_stats().waiting,
+        1,
+        "the deadline registration parks until the deadline"
+    );
+
+    // The press's own input frame drains whatever the press requested, so
+    // the slots below read only the deadline registration.
+    let press_frame = scheduler.fire_at(scheduler.current_frame_time());
+    scheduler.recycle(press_frame);
+    assert_eq!(
+        scheduler.next_wake(),
+        Some(deadline),
+        "the parked registration wakes the host exactly at the deadline"
+    );
+
+    let early = scheduler.fire_at(deadline - Duration::from_millis(1));
+    assert!(
+        !early.lanes.contains(Lane::Rebuild),
+        "the slot before the deadline demands nothing"
+    );
+    scheduler.recycle(early);
+    assert_eq!(scheduler.registration_stats().waiting, 1);
+    assert_eq!(rig.fired(), 0);
+
+    let due = scheduler.fire_at(deadline);
+    assert!(
+        due.lanes.contains(Lane::Rebuild),
+        "the firing at the deadline is the frame's Rebuild demand"
+    );
+    scheduler.recycle(due);
+
+    // That frame's rebuild runs the deadline pump.
+    rig.container.set_animation_time(deadline);
+    rig.container.rebuild();
+    assert_eq!(rig.fired(), 1, "the woken rebuild fires the long-press");
+    assert!(
+        rig.container.long_press_timer.is_none(),
+        "the consumed deadline drops its registration"
+    );
+}
