@@ -194,14 +194,15 @@ pub struct FrameMetrics {
     /// mailbox has drained and its loop has exited. It is not cleared by a
     /// UI-frame metrics reset.
     pub active_render_threads: u64,
-    /// Number of animation controllers active at the end of this frame's
-    /// `fire_tickers` pass. Set (not incremented) so the value reflects
-    /// the steady-state population, not a cumulative count.
+    /// Number of frame registrations active in this frame's
+    /// `SchedulerBinding::fire` pass, animation controllers among them. Set
+    /// (not incremented) so the value reflects the steady-state population,
+    /// not a cumulative count.
     pub active_controllers: u64,
-    /// Number of per-controller ticker callbacks invoked by
-    /// `fire_tickers` this frame. One increment per controller that
-    /// fired (a controller may fire zero or one times per frame
-    /// depending on its `min_interval`).
+    /// Number of registration closures `FrameRegistry::fire` ran this
+    /// frame. A registration runs at most once per frame, and not at all
+    /// while it is paused, waits for a deadline, or is held or rate-capped
+    /// by the activity policy.
     pub animator_ticks_fired: u64,
     /// Number of `Tween<T>::lerp` evaluations this frame. Each
     /// `TweenSimulation` sample produces one lerp; a controller running

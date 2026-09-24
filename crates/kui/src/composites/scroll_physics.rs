@@ -14,8 +14,8 @@
 //! policy-resolved [`AnimationSpec`] through `animate_to`. Each controller's
 //! value-change listener writes
 //! the new offset into a shared cell. The controller and surface momentum
-//! tickers already schedule layout, so the scroll surface reads the cell at
-//! the top of that layout pass via [`MomentumState::take_offset_updates`]
+//! registrations fire the Layout lane, so the scroll surface reads the cell
+//! at the top of that layout pass via [`MomentumState::take_offset_updates`]
 //! without also forcing a redundant view-factory recompose. Terminal status
 //! listeners mark the host dirty when motion settles.
 //!
@@ -333,9 +333,9 @@ impl std::fmt::Debug for MomentumNotify {
 /// [`Simulation`]. The controller's listener writes the new offset
 /// into [`Self::pending_offset`] and uses [`MomentumNotify`] to request the
 /// attributed layout pass that consumes the cell. Controller and surface
-/// tickers keep frames alive without entering the scheduler's coarse
-/// full-tree-layout channel. Only the terminal status edge enters the rebuild
-/// dirty set, so nonterminal ticks do not recompose the view factory.
+/// registrations keep frames alive with attributed Layout demand, never a
+/// full-tree relayout (PERF-06). Only the terminal status edge enters the
+/// rebuild dirty set, so nonterminal ticks do not recompose the view factory.
 ///
 /// External entry points:
 ///
@@ -956,7 +956,7 @@ impl MomentumState {
             // so a persistent controller that was already Completed or
             // Dismissed may not notify our status listener on this run.
             // Mirror the actual controller ownership directly to avoid a
-            // logical motion flag (and host ticker) surviving forever.
+            // logical motion flag (and host registration) surviving forever.
             if !controller.is_animating() {
                 *self.axis_motion(axis).lock() = AxisMotion::default();
             }

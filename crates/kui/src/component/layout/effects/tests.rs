@@ -109,15 +109,15 @@ async fn animated_opacity_registers_only_while_active() {
 
     crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
 
-    // Mount kicks off the 0 → 1 fade-in, which registers a controller
-    // ticker on the binding.
+    // Mount kicks off the 0 → 1 fade-in, which registers the controller
+    // on the binding.
     assert_eq!(scheduler.registration_stats().firing(), 1);
     let lifecycle_ctx = crate::lifecycle::LifecycleContext::new(
         std::time::Instant::now(),
         mount_ctx.runtime_context().clone(),
     );
     crate::component::AnyElement::on_unmount(&mut element, &lifecycle_ctx);
-    // Detach drops the controller (and its ticker).
+    // Detach drops the controller (and its registration).
     assert_eq!(scheduler.registration_stats().firing(), 0);
 }
 

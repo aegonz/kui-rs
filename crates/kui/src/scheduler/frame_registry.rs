@@ -34,10 +34,9 @@ use super::registration::{FrameCallback, RegistrationCell};
 /// registrations and `request_layout` target, plus the targets of Ambient
 /// registrations entering an activity pause, which repaint once to draw their
 /// rest state. `SchedulerBinding::fire` marks the targets on the window's
-/// `DirtyRegistry` before returning. Transitional: the host drops this value
-/// until it calls `fire` itself (demand-api Task 6).
-/// Hand the value back with `SchedulerBinding::recycle` so the next slot
-/// reuses its buffers.
+/// `DirtyRegistry` before returning, and the window task takes `lanes` as the
+/// frame's demand. Hand the value back with `SchedulerBinding::recycle` so the
+/// next slot reuses its buffers.
 #[derive(Debug, Clone)]
 pub struct FiredDemand {
     /// Lanes that fired or were requested this slot.

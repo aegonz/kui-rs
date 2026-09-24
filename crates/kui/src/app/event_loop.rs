@@ -597,7 +597,7 @@ impl AppHandler {
         let size = Size::new(options.width as f32, options.height as f32);
         container.resize(size);
 
-        // Seed the animation/ticker frame_interval from the monitor's
+        // Seed the animation frame_interval from the monitor's
         // refresh rate. This is a static display hint, not a feedback
         // signal — real frame pacing comes from `surface.present()`
         // vsync-blocking in Fifo mode. See the comment on
@@ -1193,7 +1193,7 @@ impl AppHandler {
             .send(WindowEvent::ScaleFactorChanged { geometry });
         // A scale-factor change almost always implies the window crossed
         // onto a monitor with a different refresh rate — re-seed the
-        // animation/ticker hint so timing-based components (text-field
+        // animation frame-interval hint so timing-based components (text-field
         // blink, animations) pace correctly on the new display.
         if let Some(interval) = animation_frame_interval_for_window(entry.window.as_ref()) {
             let _ = entry

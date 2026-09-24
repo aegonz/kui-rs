@@ -397,8 +397,8 @@ impl DirtyRegistry {
     ///
     /// Skips the `current_transaction()` thread-local read that
     /// [`Self::mark_dirty`] does. Animation controller listeners fire
-    /// from inside the scheduler ticker callback, never inside a
-    /// `with_animation { … }` scope, so the transaction is always
+    /// from inside the controller's frame-registration callback, never
+    /// inside a `with_animation { … }` scope, so the transaction is always
     /// `None`. Avoiding the read removes a thread-local + Mutex
     /// acquisition from the per-tick hot path.
     ///

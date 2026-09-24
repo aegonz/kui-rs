@@ -83,8 +83,8 @@ pub trait Simulation: Send + Sync + 'static {
     /// Whether this simulation requires sampling forever.
     ///
     /// Finite simulations return `false`; undamped springs and compiled
-    /// forever-repeat timelines override this so ticker registration is
-    /// known when the simulation is installed.
+    /// forever-repeat timelines override this so the controller marks its
+    /// frame registration endless when the simulation is installed.
     #[must_use]
     fn is_continuous(&self) -> bool {
         false

@@ -16,7 +16,8 @@ pub enum FrameKind {
     Input,
     /// External content demand: a data publish or a mark.
     Content,
-    /// Registration-driven demand (animations, tickers, deadlines).
+    /// Registration-driven demand (animations, frame registrations,
+    /// deadlines).
     Animation,
     /// A geometry change (resize or scale factor).
     Resize,

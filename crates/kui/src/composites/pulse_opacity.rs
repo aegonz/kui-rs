@@ -273,7 +273,7 @@ impl Lifecycle for PulseOpacityElement {
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
-        // Drop the controller so its ticker registration releases. The
+        // Drop the controller so its frame registration releases. The
         // listener handle drops alongside it, unsubscribing the paint mark.
         if let Some(controller) = self.controller.take() {
             controller.stop();

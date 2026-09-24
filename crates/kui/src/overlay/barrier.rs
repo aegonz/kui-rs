@@ -445,8 +445,8 @@ impl Lifecycle for BarrierElement {
                 .unmounts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        // Dropping the controller stops its ticker; dropping the
-        // subscription unregisters the dirty-mark listener.
+        // Dropping the controller drops its frame registration; dropping
+        // the subscription unregisters the dirty-mark listener.
         self.fade_subscription = None;
         self.fade_animation = None;
         self.fade_controller = None;

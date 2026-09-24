@@ -13,7 +13,7 @@
 //! ──────────────────────────────────        ───────────────────────────────
 //! events → update container state           loop:
 //! loop:                                        wait_for_snapshot() ← parks
-//!   drain events / tickers                     (apply resize/mode/damage)
+//!   drain events, fire registrations           (apply resize/mode/damage)
 //!   apply_pending_geometry (UI half)           composite + Queue::present
 //!                                                (later acquire supplies pacing)
 //!   rebuild → layout                           on_frame_submitted (damage)
@@ -28,7 +28,7 @@
 //!   layout.
 //! - Latest-wins: if the UI outruns the render thread, only the newest
 //!   snapshot survives; vsync paces the render thread.
-//! - Idle = both threads parked (UI on its event/ticker `select!`, render on
+//! - Idle = both threads parked (UI on its event/deadline `select!`, render on
 //!   the mailbox), zero CPU.
 //! - Frame cadence is still vsync — it just lives on the render thread now.
 //!
@@ -614,7 +614,7 @@ impl WindowTask {
     ///
     /// Each iteration:
     /// 1. Block on whichever fires first: shutdown, an input event, a
-    ///    `redraw_rx` request, or the next ticker due-time.
+    ///    `redraw_rx` request, or the next registration deadline.
     /// 2. Apply updates from the woken branch.
     /// 3. If `needs_render` (and not occluded, and not rate-capped), run
     ///    `render_frame()`, which records a
@@ -629,10 +629,11 @@ impl WindowTask {
     ///   `produce_wake`, keyed on `last_frame_at` + `frame_interval`) limits
     ///   production to roughly the display refresh. This matters under the
     ///   `LowLatency120Hz` profile, which selects `Immediate` / `Mailbox`:
-    ///   present no longer blocks, so without the cap a self-re-arming ticker
-    ///   (animation / replay) spins the producer at thousands of fps, all but
-    ///   ~one-per-refresh dropped at the latest-wins mailbox. Fresh pointer
-    ///   input bypasses the cap so crosshair / drag latency stays on-demand.
+    ///   present no longer blocks, so without the cap a registration firing
+    ///   every slot (animation / replay) spins the producer at thousands of
+    ///   fps, all but ~one-per-refresh dropped at the latest-wins mailbox.
+    ///   Fresh pointer input bypasses the cap so crosshair / drag latency
+    ///   stays on-demand.
     ///   When idle the loop parks on its `select!` — zero CPU.
     ///
     /// Crucially, `frame_interval` is the monitor's *nominal* refresh (seeded
@@ -660,8 +661,8 @@ impl WindowTask {
         self.render_frame(true);
 
         loop {
-            // Sleep target: ONLY for distant ticker scheduling. If a
-            // ticker is due at a known future instant, wake at that time.
+            // Sleep target: the scheduler's next wake. If a frame
+            // registration is due at a known future instant, wake then.
             // If `needs_render` is set, fall through immediately (zero
             // sleep) so the loop iterates and renders. If nothing is
             // pending, block on the event/redraw channels indefinitely —
@@ -736,11 +737,11 @@ impl WindowTask {
             }
 
             // One wall-clock sample serves both post-wake checks below —
-            // the became-due ticker check and the producer rate cap
+            // the became-due registration check and the producer rate cap
             // (audit J11b: this path sampled `Instant::now()` twice).
             let now = Instant::now();
 
-            // If a ticker/one-shot became due during the wait, mark
+            // If a registration became due during the wait, mark
             // needs_render so the next render produces the `fire` call that
             // actually fires them.
             #[cfg(feature = "metrics")]
@@ -1652,7 +1653,7 @@ fn frame_content_pending(
 #[cfg(feature = "metrics")]
 #[derive(Clone, Copy)]
 struct WakeDemand {
-    /// When a ticker became due while the loop slept, if `run`'s
+    /// When a registration became due while the loop slept, if `run`'s
     /// became-due check fired on this wake.
     became_due_at: Option<Instant>,
     /// [`frame_content_pending`] at the wake.
@@ -2786,9 +2787,9 @@ mod tests {
         );
     }
 
-    /// `run`'s became-due check notes demand from the ticker's due instant,
-    /// not from the late wake that served it: the slot the wake overslept
-    /// into counts as missed.
+    /// `run`'s became-due check notes demand from the registration's due
+    /// instant, not from the late wake that served it: the slot the wake
+    /// overslept into counts as missed.
     #[cfg(feature = "metrics")]
     #[test]
     fn became_due_demand_counts_from_the_due_instant() {

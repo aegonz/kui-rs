@@ -1192,12 +1192,12 @@ fn disabled_physics_direct_apply_is_deterministic() {
         "row 40 must be realized after scrolling",
     );
 
-    // No bounded tickers may remain — momentum is disabled so no controller or
-    // passive attributed-layout ticker was ever started.
+    // No finite registration may remain — momentum is disabled so no
+    // controller or Layout-lane momentum registration was ever started.
     let scheduler = h.scheduler();
     assert!(
         scheduler.registration_stats().finite == 0,
-        "disabled-physics grid must have no bounded tickers after a scroll",
+        "disabled-physics grid must have no finite registrations after a scroll",
     );
 }
 
@@ -1308,7 +1308,7 @@ fn momentum_enabled_fling_activates_and_settles() {
          (post-direct window ≈ rows 0..=20)",
     );
 
-    // End the gesture at t=112 ms. The momentum ticker owns the short
+    // End the gesture at t=112 ms. The momentum registration owns the short
     // precision-input inertia guard and then promotes decay.
     h.advance_time(std::time::Duration::from_millis(16));
     h.dispatch_pointer_gesture_settle_once(PointerGestureEvent::PanZoomEnd {
@@ -1317,13 +1317,13 @@ fn momentum_enabled_fling_activates_and_settles() {
         timestamp: ts_at(112),
     });
 
-    // At this point the friction simulation and passive attributed-layout
-    // ticker should be registered. They deliberately do not increment the
-    // scheduler's coarse layout-affecting count.
+    // At this point the friction simulation and the grid's Layout-lane
+    // momentum registration should be registered. Each firing attributes a
+    // relayout to the grid, never a full-tree relayout (PERF-06).
     let scheduler = h.scheduler();
     assert!(
         scheduler.registration_stats().finite > 0,
-        "after a fast Ended gesture, momentum tickers must be running",
+        "after a fast Ended gesture, momentum registrations must be running",
     );
 
     // Row 0 is still in the viewport after only 120 px of direct-apply (top row ≈ 4).
@@ -1336,19 +1336,20 @@ fn momentum_enabled_fling_activates_and_settles() {
     h.pump_until_idle();
 
     // After full settlement:
-    // 1. No bounded momentum tickers may remain running.
+    // 1. No finite momentum registration may remain running.
     // 2. The offset must have advanced further than direct-apply alone.
     //    `fling_only_row` (row 20) is outside the post-direct realized window
     //    (≈ rows 0..11) but inside the post-fling window (≈ rows 6..20).
     //
     // Note: `next_wake()` may still be `Some` after friction-sim
     // completion because the status listener fires one final dirty signal.
-    // `pump_until_idle` gates on bounded tickers, including attributed-layout
-    // momentum sources, so their absence proves friction settled.
+    // `pump_until_idle` gates on finite registrations, including the grid's
+    // Layout-lane momentum registration, so their absence proves friction
+    // settled.
     let scheduler = h.scheduler();
     assert!(
         scheduler.registration_stats().finite == 0,
-        "momentum tickers must have stopped after fling settles",
+        "momentum registrations must have stopped after fling settles",
     );
 
     // After the fling, the realized window has advanced to ≈ rows 6..=29.
@@ -1362,7 +1363,7 @@ fn momentum_enabled_fling_activates_and_settles() {
 }
 
 /// Cancellation is an abort, not a release: direct movement remains clamped,
-/// accumulated velocity is discarded, and no kinetic ticker may survive.
+/// accumulated velocity is discarded, and no kinetic registration may survive.
 #[test]
 fn momentum_cancel_discards_velocity_without_launching_fling() {
     const FLING_ROWS: usize = 10_000;
@@ -1422,7 +1423,7 @@ fn momentum_cancel_discards_velocity_without_launching_fling() {
 
     assert!(
         h.scheduler().registration_stats().finite == 0,
-        "cancel must synchronously stop every momentum ticker",
+        "cancel must synchronously stop every momentum registration",
     );
     h.pump_until_idle();
     assert!(
@@ -1433,7 +1434,7 @@ fn momentum_cancel_discards_velocity_without_launching_fling() {
 
 /// A fling launched while already at the bounded content edge must stop on
 /// the first controller sample that clamps. Waiting for friction to settle
-/// would keep the layout-affecting ticker alive for roughly 1.6 seconds while
+/// would keep the Layout-lane registration alive for roughly 1.6 seconds while
 /// every proposed offset is clamped to the same visible value.
 #[test]
 fn momentum_fling_stops_when_bounded_edge_clamps() {
@@ -1500,16 +1501,17 @@ fn momentum_fling_stops_when_bounded_edge_clamps() {
     let scheduler = h.scheduler();
     assert!(
         scheduler.registration_stats().finite > 0,
-        "precondition: Ended at the edge launched the momentum ticker",
+        "precondition: Ended at the edge launched the momentum registration",
     );
 
     // One advanced frame produces an out-of-bounds controller value; the
-    // following layout clamps it and must cancel both the controller and its
-    // passive ticker. A second frame drains the controller's final dirty mark.
+    // following layout clamps it and must cancel both the controller and the
+    // grid's momentum registration. A second frame drains the controller's
+    // final dirty mark.
     h.pump_n(2);
     assert!(
         h.scheduler().registration_stats().finite == 0,
-        "bounded-edge clamp must stop the momentum ticker immediately",
+        "bounded-edge clamp must stop the momentum registration immediately",
     );
 }
 
@@ -1518,7 +1520,7 @@ fn momentum_fling_stops_when_bounded_edge_clamps() {
 // ────────────────────────────────────────────────────────────────────────────
 
 /// An explicitly Hidden `VirtualGrid` must have no
-/// layout-affecting scrollbar tickers after settling and no scrollbar nodes
+/// Layout-lane scrollbar registrations after settling and no scrollbar nodes
 /// in the children slice.
 #[test]
 fn scrollbar_explicitly_hidden_has_no_extra_children() {
@@ -1529,7 +1531,7 @@ fn scrollbar_explicitly_hidden_has_no_extra_children() {
     assert_eq!(
         sched.registration_stats().layout,
         0,
-        "Hidden grid must have no layout-affecting tickers",
+        "Hidden grid must have no Layout-lane registrations",
     );
 
     h.snapshot().assert_contains_text("r0c0");
@@ -1750,7 +1752,7 @@ fn scrollbar_drag_thumb_scrolls_body() {
     );
 }
 
-/// Explicitly disabled physics leaves no tickers after scrolling.
+/// Explicitly disabled physics leaves no registrations after scrolling.
 #[test]
 fn momentum_explicit_disabled_physics_no_tickers() {
     let mut h = Harness::builder()
@@ -1787,7 +1789,7 @@ fn momentum_explicit_disabled_physics_no_tickers() {
     assert_eq!(
         scheduler.registration_stats().layout,
         0,
-        "disabled-physics grid must leave no layout-affecting tickers",
+        "disabled-physics grid must leave no Layout-lane registrations",
     );
 }
 
