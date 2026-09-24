@@ -56,6 +56,13 @@ const DELETED: &[(&str, &str)] = &[
     ("MessageBus", "X01 dashboard MessageBus"),
     ("BoxedMessage", "X01 dashboard MessageBus"),
     ("with_message_bus", "X01 dashboard MessageBus"),
+    ("PhaseAnimator*", "X01 PhaseAnimator"),
+    ("use_phase_animator*", "X01 PhaseAnimator"),
+    ("CustomLayout*", "X01 CustomLayout"),
+    ("layout::protocol", "X01 CustomLayout"),
+    ("SubviewPlacement", "X01 CustomLayout"),
+    ("resolve_sizing_mode", "X01 CustomLayout"),
+    ("SizingMode", "X01 CustomLayout"),
 ];
 
 /// Directories scanned, relative to the workspace root.

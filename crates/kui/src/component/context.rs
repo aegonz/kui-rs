@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use crate::animation::{
     Animatable, AnimatedSignal, AnimatedSlot, AnimationPolicy, MatchedGeometryKey,
-    MatchedGeometryRegistry, MatchedGeometryRole, PhaseAnimator, PhaseAnimatorState, Transaction,
+    MatchedGeometryRegistry, MatchedGeometryRole, Transaction,
 };
 use crate::component::lifecycle::ElementNode;
 use crate::component::services::ComponentServices;
@@ -788,30 +788,6 @@ impl<'a> BuildContext<'a> {
         slot_arc.attach(&scheduler, registry, element_id);
 
         AnimatedSignal::from_signal(signal)
-    }
-
-    /// SwiftUI-style `phaseAnimator`: cycle through a discrete sequence of
-    /// phases stored in element-local state.
-    pub fn use_phase_animator<P, I>(&mut self, phases: I) -> PhaseAnimator<P>
-    where
-        P: Send + Sync + 'static,
-        I: IntoIterator<Item = P>,
-    {
-        self.use_phase_animator_keyed(0_u16, phases)
-    }
-
-    /// Like [`use_phase_animator`](Self::use_phase_animator) but keyed by
-    /// a stable key.
-    pub fn use_phase_animator_keyed<K, P, I>(&mut self, key: K, phases: I) -> PhaseAnimator<P>
-    where
-        K: Hash + Eq + Send + Sync + 'static,
-        P: Send + Sync + 'static,
-        I: IntoIterator<Item = P>,
-    {
-        let collected: Vec<P> = phases.into_iter().collect();
-        let (signal, _) =
-            self.element_state_keyed(key, move || Arc::new(PhaseAnimatorState::new(collected)));
-        PhaseAnimator::from_signal(signal)
     }
 }
 
