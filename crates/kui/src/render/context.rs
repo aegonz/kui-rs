@@ -25,6 +25,7 @@ use crate::interaction::ElementId;
 use crate::layout::{CornerRadii, CullStats, Point, Rect, Transform2D, Viewport};
 use crate::style::{Color, Paint, Shadow, Stroke, TextStyle};
 
+#[cfg(test)]
 use super::display_list::DisplayList;
 use super::layer::Layer;
 use super::primitives::Primitive;
@@ -283,7 +284,8 @@ pub struct RenderContext {
     /// This is intentionally separate from [`recorded_primitives`]: existing
     /// render/damage callers keep using the primitive bridge with no display
     /// list allocation, while new retained paths can ask for the cached list
-    /// explicitly.
+    /// explicitly. Test-only: `display_list` is its only reader.
+    #[cfg(test)]
     pub(super) display_list_cache: OnceCell<DisplayList>,
     /// Pool of empty `Vec<Primitive>` buffers reusable as scratch storage
     /// for `pop_clip` (and any future drain helper that follows the
@@ -392,6 +394,7 @@ impl RenderContext {
             group_record_depth: 0,
             boundary_layers: Vec::new(),
             layer_tree_cache: OnceCell::new(),
+            #[cfg(test)]
             display_list_cache: OnceCell::new(),
             clip_scratch_pool: Vec::new(),
             reclaim_work_stack: Vec::new(),
@@ -587,7 +590,10 @@ impl RenderContext {
         self.primitive_ids.drain(start..);
         self.primitive_property_ref_overrides
             .retain(|(index, _)| *index < start);
-        self.display_list_cache = OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = OnceCell::new();
+        }
     }
 
     #[inline]
@@ -652,7 +658,10 @@ impl RenderContext {
         );
         self.primitive_property_ref_overrides.clear();
         self.layer_tree_cache = OnceCell::new();
-        self.display_list_cache = OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = OnceCell::new();
+        }
     }
 
     /// Boundary slices recorded so far in the current frame. Primarily
@@ -759,7 +768,10 @@ impl RenderContext {
                 .into_iter()
                 .map(|(index, _refs)| (index + primitive_offset, PropertyNodeRefs::ROOT)),
         );
-        self.display_list_cache = OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = OnceCell::new();
+        }
     }
 
     /// Create a sub-context that will be merged back.
@@ -802,6 +814,7 @@ impl RenderContext {
             group_record_depth: 0,
             boundary_layers: Vec::new(),
             layer_tree_cache: OnceCell::new(),
+            #[cfg(test)]
             display_list_cache: OnceCell::new(),
             clip_scratch_pool: Vec::new(),
             reclaim_work_stack: Vec::new(),

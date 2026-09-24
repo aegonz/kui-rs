@@ -44,19 +44,19 @@
 //! their internals are replaced in V4. The retained scene IR had no consumer
 //! and is deleted. None of these may be named outside the crate:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0603
 //! use kui::render::DisplayList;
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0603
 //! use kui::render::display_list::DisplayListReplayScratch;
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0603
 //! use kui::render::LayerTreeDiffer;
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0603
 //! use kui::render::layer::LayerTreeDiffer;
 //! ```
 //!
