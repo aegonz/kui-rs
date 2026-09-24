@@ -120,3 +120,34 @@ fn next_wake_tracks_due_and_parked_registrations() {
     assert_eq!(binding.registration_stats().waiting, 1);
     assert_eq!(binding.registration_stats().finite, 1);
 }
+
+/// A firing marks its target on the attached dirty registry, on its lane.
+#[test]
+fn fire_marks_targets_on_the_attached_registry() {
+    let h = crate::test_redraw::test_redraw_harness();
+    let (paint, layout, rebuild) = (ElementId::new(), ElementId::new(), ElementId::new());
+    let _p = h
+        .scheduler
+        .on_frame(Lane::Paint, Activity::Essential, Some(paint), |_| {
+            ControlFlow::Continue
+        });
+    let _l = h
+        .scheduler
+        .on_frame(Lane::Layout, Activity::Essential, Some(layout), |_| {
+            ControlFlow::Continue
+        });
+    let _r = h
+        .scheduler
+        .on_frame(Lane::Rebuild, Activity::Essential, Some(rebuild), |_| {
+            ControlFlow::Continue
+        });
+    let _ = h.scheduler.fire_at(h.scheduler.current_frame_time());
+    assert!(h.registry.is_paint_only(paint));
+    assert!(h.registry.is_layout_changed(layout));
+    assert!(
+        h.registry.is_paint_only(layout),
+        "a relayout repaints its node"
+    );
+    assert!(h.registry.is_dirty(rebuild));
+    assert!(!h.registry.is_dirty(paint), "a Paint firing never rebuilds");
+}

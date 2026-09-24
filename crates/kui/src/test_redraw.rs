@@ -50,6 +50,7 @@ pub fn test_redraw_harness() -> TestRedrawHarness {
     let scheduler = SchedulerBinding::new(clock, tx);
     let signal = scheduler.redraw_signal();
     let registry = Arc::new(DirtyRegistry::with_redraw_signal(signal.clone()));
+    scheduler.attach_dirty_registry(&registry);
     let storage = Arc::new(RwLock::new(StateStorage::new(
         registry.clone(),
         signal.clone(),

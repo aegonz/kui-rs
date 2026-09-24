@@ -15,6 +15,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::animation::{Transaction, current_transaction};
 use crate::component::DirtyKind;
+use crate::frame::Lane;
 use crate::interaction::ElementId;
 use crate::metrics::metrics;
 use crate::scheduler::RedrawSignal;
@@ -429,6 +430,24 @@ impl DirtyRegistry {
         #[cfg(feature = "metrics")]
         self.bump_mark_generation();
         self.insert_and_signal(id);
+    }
+
+    /// Mark `id` for the work `lane` implies:
+    /// - Paint repaints from the retained primitive cache.
+    /// - Layout records an attributed relayout, which `ViewContainer::layout`
+    ///   walks to the nearest relayout boundary, and repaints.
+    /// - Rebuild re-runs the element's rebuild.
+    ///
+    /// No lane forces the full-tree relayout (PERF-06).
+    pub fn mark_lane(&self, id: ElementId, lane: Lane) {
+        match lane {
+            Lane::Paint => self.mark_dirty_with_kind(id, DirtyKind::Paint),
+            Lane::Layout => {
+                self.record_layout_changed(id);
+                self.mark_dirty_with_kind(id, DirtyKind::Paint);
+            }
+            Lane::Rebuild => self.mark_dirty_animation(id),
+        }
     }
 
     /// The mark generation: how many mark calls this registry (and its
