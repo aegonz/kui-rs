@@ -1,7 +1,7 @@
 //! Static [`Opacity`] wrapper and its element.
 
 use super::reconcile_child;
-use crate::animation::{AnimatedField, AnimationChannel, AnimationInvalidation};
+use crate::animation::{AnimatedField, AnimationChannel};
 use crate::component::ElementNode;
 use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::dirty::DirtyFlags;
@@ -145,7 +145,11 @@ impl Element for OpacityElement {
 
 impl Lifecycle for OpacityElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
-        self.opacity.attach(ctx, AnimationInvalidation::Paint);
+        self.opacity.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {

@@ -165,7 +165,7 @@ pub struct AnimatedSizeElement {
     current_controller: Option<AnimationController>,
     /// Typed animation produced by `current_tween.animate(controller.animation())`.
     current_animation: Option<Arc<dyn Animation<Size>>>,
-    /// Listener handle from [`MountContext::observe_animation`]. Drop
+    /// Listener handle from [`MountContext::observe`]. Drop
     /// unsubscribes the dirty-mark callback.
     current_subscription: Option<ListenerHandle>,
     seeded: bool,
@@ -322,10 +322,16 @@ impl Element for AnimatedSizeElement {
 impl Lifecycle for AnimatedSizeElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
         let scheduler = Arc::clone(ctx.scheduler());
-        let controller = AnimationController::with_bounds(&scheduler, 0.0, 1.0);
+        let controller = AnimationController::new(
+            &scheduler,
+            crate::frame::Lane::Layout,
+            crate::frame::Activity::Essential,
+        );
         let animation: Arc<dyn Animation<Size>> =
             Arc::clone(&self.current_tween).animate(controller.animation());
-        self.current_subscription = ctx.observe_animation(&animation);
+        // The size is read in layout(): a Layout-lane mark re-lays only this
+        // node's relayout boundary (PERF-06).
+        self.current_subscription = ctx.observe(&animation, crate::frame::Lane::Layout);
         self.current_controller = Some(controller);
         self.current_animation = Some(animation);
     }

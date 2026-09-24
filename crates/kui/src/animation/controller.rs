@@ -1,7 +1,7 @@
 //! Flutter-style `AnimationController` and `Animation<T>` surface.
 //!
-//! [`AnimationController`] drives a `f64` value through a [`Ticker`]
-//! registered with a [`SchedulerBinding`], evaluating a [`Simulation`] at each frame and
+//! [`AnimationController`] drives a `f64` value through a frame registration
+//! on a [`SchedulerBinding`], evaluating a [`Simulation`] at each frame and
 //! firing value + status listeners. It is the canonical animation
 //! primitive — every higher-level shape ([`Tween<T>`],
 //! [`CurvedAnimation`], and implicit-animation helpers) is a
@@ -37,7 +37,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -46,7 +46,8 @@ use tokio::sync::oneshot;
 use super::{
     Animatable, CompiledTimeline, Curve, ResolvedAnimationSpec, Simulation, SimulationSample,
 };
-use crate::scheduler::{SchedulerBinding, Ticker, TickerProvider};
+use crate::frame::{Activity, ControlFlow, FrameInfo, Lane};
+use crate::scheduler::{FrameRegistration, SchedulerBinding};
 
 /// How an animation triggered by [`AnimationController::animate_to`] or
 /// [`AnimationController::animate_with`] concluded.
@@ -313,25 +314,27 @@ impl ControllerState {
 
 struct RunTicker {
     run_id: u64,
-    ticker: Ticker,
+    ticker: FrameRegistration,
 }
 
 struct ControllerShared {
     state: Mutex<ControllerState>,
     ticker: Mutex<Option<RunTicker>>,
     scheduler: Arc<SchedulerBinding>,
-    /// Whether the ticker created by this controller should schedule a
-    /// layout pass each frame. Defaults to `true` (safe choice for
-    /// geometry-affecting animations).
-    schedules_layout: bool,
+    /// The lane and activity every run of this controller fires with. The
+    /// value listeners mark nodes; the lane is the demand a firing adds
+    /// (ADR-047 rule 2).
+    lane: Lane,
+    activity: Activity,
     #[cfg(test)]
     before_ticker_publish: Mutex<Option<Arc<BeforeTickerPublishHook>>>,
     #[cfg(test)]
     after_ticker_slot_check: Mutex<Option<Arc<AfterTickerSlotCheckHook>>>,
 }
 
-/// Drives a `f64` value through a [`Ticker`], invoking listeners every
-/// frame and emitting [`AnimationStatus`] events on transitions.
+/// Drives a `f64` value through a frame registration on a
+/// [`SchedulerBinding`], invoking listeners every frame and emitting
+/// [`AnimationStatus`] events on transitions.
 ///
 /// The controller is cheap to clone — all clones share the same animation
 /// state via an internal `Arc`. Multiple call sites can subscribe to the
@@ -342,43 +345,31 @@ pub struct AnimationController {
 }
 
 impl AnimationController {
-    /// Build a controller bound to `scheduler` with bounds `[0, 1]`.
+    /// Build a controller bound to `scheduler` with bounds `[0, 1]`. Its runs
+    /// fire on `lane` with `activity`. KUI v2 registrations name both, with no
+    /// default (ADR-047 rule 2).
     #[must_use]
-    pub fn new(scheduler: &Arc<SchedulerBinding>) -> Self {
-        Self::with_options(scheduler, 0.0, 1.0, true)
+    pub fn new(scheduler: &Arc<SchedulerBinding>, lane: Lane, activity: Activity) -> Self {
+        Self::with_bounds(scheduler, 0.0, 1.0, lane, activity)
+    }
+
+    /// Build a controller unbounded in both directions (`(-∞, +∞)`), for a
+    /// physical quantity such as a scroll offset. This matches Flutter's
+    /// `AnimationController.unbounded`. Drive it through
+    /// [`Self::animate_to`], [`Self::animate_with`] and [`Self::set_value`].
+    #[must_use]
+    pub fn unbounded(scheduler: &Arc<SchedulerBinding>, lane: Lane, activity: Activity) -> Self {
+        Self::with_bounds(scheduler, f64::NEG_INFINITY, f64::INFINITY, lane, activity)
     }
 
     /// Build a controller with explicit `[lower, upper]` bounds.
     #[must_use]
-    pub fn with_bounds(scheduler: &Arc<SchedulerBinding>, lower: f64, upper: f64) -> Self {
-        Self::with_options(scheduler, lower, upper, true)
-    }
-
-    /// Build a controller with no bounds (`(-∞, +∞)`), suitable for
-    /// driving a physical quantity like a scroll offset that can travel
-    /// arbitrarily far from zero. Matches Flutter's
-    /// `AnimationController.unbounded(vsync: vsync)`
-    /// (`animation_controller.dart`).
-    ///
-    /// Consumers drive unbounded controllers through [`Self::animate_to`],
-    /// [`Self::animate_with`], and [`Self::set_value`].
-    #[must_use]
-    pub fn unbounded(scheduler: &Arc<SchedulerBinding>) -> Self {
-        Self::with_options(scheduler, f64::NEG_INFINITY, f64::INFINITY, true)
-    }
-
-    /// Fully-specified constructor. Prefer one of the named variants
-    /// above for clarity at call sites.
-    ///
-    /// `schedules_layout = false` is appropriate for render-only
-    /// animations (opacity, colour) — the binding can then skip the
-    /// layout pass on frames where no layout-scheduling ticker fired.
-    #[must_use]
-    pub fn with_options(
+    pub fn with_bounds(
         scheduler: &Arc<SchedulerBinding>,
         lower: f64,
         upper: f64,
-        schedules_layout: bool,
+        lane: Lane,
+        activity: Activity,
     ) -> Self {
         assert!(
             lower <= upper,
@@ -400,7 +391,8 @@ impl AnimationController {
             }),
             ticker: Mutex::new(None),
             scheduler: Arc::clone(scheduler),
-            schedules_layout,
+            lane,
+            activity,
             #[cfg(test)]
             before_ticker_publish: Mutex::new(None),
             #[cfg(test)]
@@ -447,7 +439,7 @@ impl AnimationController {
     /// `AnimationController.value = …` setter behaviour.
     pub fn set_value(&self, value: f64) {
         assert!(value.is_finite(), "controller values must be finite");
-        let (mut canceled_ticker, value_listeners, status_notification) = {
+        let (canceled_ticker, value_listeners, status_notification) = {
             let mut state = self.inner.state.lock();
             let canceled_ticker = self.take_ticker_for_active_run(&state);
             let value_changed = state.value != value;
@@ -474,8 +466,8 @@ impl AnimationController {
             };
             (canceled_ticker, value_listeners, status_notification)
         };
-        if let Some(run_ticker) = canceled_ticker.as_mut() {
-            run_ticker.ticker.stop();
+        if let Some(run_ticker) = canceled_ticker.as_ref() {
+            run_ticker.ticker.pause();
         }
         for cb in value_listeners {
             cb();
@@ -524,7 +516,7 @@ impl AnimationController {
     /// status, call [`Self::set_value`] with the current value
     /// afterward.
     pub fn stop(&self) {
-        let mut canceled_ticker = {
+        let canceled_ticker = {
             let mut state = self.inner.state.lock();
             let canceled_ticker = self.take_ticker_for_active_run(&state);
             state.active = None;
@@ -532,8 +524,8 @@ impl AnimationController {
             state.finish_pending(AnimationCompletion::Canceled);
             canceled_ticker
         };
-        if let Some(run_ticker) = canceled_ticker.as_mut() {
-            run_ticker.ticker.stop();
+        if let Some(run_ticker) = canceled_ticker.as_ref() {
+            run_ticker.ticker.pause();
         }
     }
 
@@ -591,7 +583,7 @@ impl AnimationController {
     ) -> AnimationFuture {
         let continuous = simulation.is_continuous();
         if initial_sample.finished {
-            let (mut canceled_ticker, value_listeners, status_notification) = {
+            let (canceled_ticker, value_listeners, status_notification) = {
                 let mut state = self.inner.state.lock();
                 let canceled_ticker = self.take_ticker_for_active_run(&state);
                 state.finish_pending(AnimationCompletion::Canceled);
@@ -601,8 +593,8 @@ impl AnimationController {
                 let status_notification = state.transition_status(terminal_status);
                 (canceled_ticker, state.fire_listeners(), status_notification)
             };
-            if let Some(run_ticker) = canceled_ticker.as_mut() {
-                run_ticker.ticker.stop();
+            if let Some(run_ticker) = canceled_ticker.as_ref() {
+                run_ticker.ticker.pause();
             }
             for cb in value_listeners {
                 cb();
@@ -612,7 +604,7 @@ impl AnimationController {
         }
 
         let (tx, rx) = oneshot::channel();
-        let (mut canceled_ticker, run_id, status_notification) = {
+        let (canceled_ticker, run_id, status_notification) = {
             let mut state = self.inner.state.lock();
             let canceled_ticker = self.take_ticker_for_active_run(&state);
             state.finish_pending(AnimationCompletion::Canceled);
@@ -629,28 +621,39 @@ impl AnimationController {
             let status_notification = state.transition_status(initial_status);
             (canceled_ticker, run_id, status_notification)
         };
-        if let Some(run_ticker) = canceled_ticker.as_mut() {
-            run_ticker.ticker.stop();
+        if let Some(run_ticker) = canceled_ticker.as_ref() {
+            run_ticker.ticker.pause();
         }
 
         let weak = Arc::downgrade(&self.inner);
-        let callback: Box<dyn FnMut(Duration) + Send> = Box::new(move |elapsed| {
-            if let Some(inner) = weak.upgrade() {
-                tick_controller(&inner, run_id, elapsed);
+        let mut epoch: Option<Instant> = None;
+        let callback = move |info: &FrameInfo| {
+            let Some(inner) = weak.upgrade() else {
+                return ControlFlow::Break;
+            };
+            // Sample at the frame's presentation target (charter §4.3). The
+            // epoch is anchored at the first firing, so that firing reports
+            // zero elapsed, as the ticker's lazy epoch did.
+            let start = *epoch.get_or_insert(info.target);
+            if tick_controller(&inner, run_id, info.target.saturating_duration_since(start)) {
+                ControlFlow::Break
+            } else {
+                ControlFlow::Continue
             }
-        });
+        };
         #[cfg(test)]
         if let Some(hook) = { self.inner.before_ticker_publish.lock().clone() } {
             hook(run_id);
         }
-        let ticker = self
-            .inner
-            .scheduler
-            .new_ticker(callback)
-            .schedules_layout(self.inner.schedules_layout)
-            .is_continuous(continuous)
-            .label("AnimationController")
-            .start();
+        let registration =
+            self.inner
+                .scheduler
+                .on_frame(self.inner.lane, self.inner.activity, None, callback);
+        let ticker = if continuous {
+            registration.endless()
+        } else {
+            registration
+        };
         let mut candidate = Some(RunTicker { run_id, ticker });
         {
             let state = self.inner.state.lock();
@@ -687,12 +690,12 @@ impl AnimationController {
     }
 }
 
-fn tick_controller(inner: &Arc<ControllerShared>, run_id: u64, elapsed: Duration) {
+fn tick_controller(inner: &Arc<ControllerShared>, run_id: u64, elapsed: Duration) -> bool {
     let (terminal, value_listeners, status_notification) = {
         let mut state = inner.state.lock();
         let sample = {
             let Some(run) = state.active.as_ref().filter(|run| run.id == run_id) else {
-                return;
+                return true;
             };
             sample_simulation(run.simulation.as_ref(), elapsed)
         };
@@ -737,11 +740,12 @@ fn tick_controller(inner: &Arc<ControllerShared>, run_id: u64, elapsed: Duration
         if ticker_slot
             .as_ref()
             .is_some_and(|ticker| ticker.run_id == run_id)
-            && let Some(mut ticker) = ticker_slot.take()
+            && let Some(ticker) = ticker_slot.take()
         {
-            ticker.ticker.stop();
+            ticker.ticker.pause();
         }
     }
+    terminal.is_some()
 }
 
 fn dispatch_status_if_current(inner: &ControllerShared, notification: Option<StatusNotification>) {
@@ -848,7 +852,7 @@ impl Animation<f64> for ControllerShared {
 /// ```ignore
 /// // Element holds: tween: Arc<Tween<Size>>, anim: Arc<dyn Animation<Size>>,
 /// // and a policy-resolved AnimationSpec for the layout channel.
-/// // Subscription installed once in on_mount via ctx.observe_animation.
+/// // Subscription installed once in on_mount via ctx.observe(anim, Lane::Layout).
 /// let intrinsic = self.child.layout(proposal, ctx);
 /// if intrinsic != self.anim.value() {
 ///     self.tween.retarget(self.anim.value(), intrinsic);

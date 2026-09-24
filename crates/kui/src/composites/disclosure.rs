@@ -189,8 +189,8 @@ pub struct DisclosureElement {
     /// Drives the caret rotation fraction in `[0, 1]`. Constructed in
     /// [`Self::on_mount`] once the scheduler is available; `None` pre-mount.
     caret: Option<AnimationController>,
-    /// Listener handle from [`MountContext::observe_animation_paint`]; marks this
-    /// element dirty each tick so it repaints while the caret rotates.
+    /// Listener handle from [`MountContext::observe`] on `Lane::Paint`; marks
+    /// this element each tick so it repaints while the caret rotates.
     /// Dropping it unsubscribes.
     caret_sub: Option<ListenerHandle>,
     /// Snapshot of the environment animation policy, taken in build/rebuild.
@@ -369,10 +369,10 @@ impl DisclosureElement {
         self.resolved_caret_animation = animation.clone();
         match (&self.caret, animation) {
             (Some(controller), Some(animation)) => {
-                // Production path: genuinely interpolate. The
-                // `observe_animation_paint` subscription installed in `on_mount`
-                // repaints each tick, and `render_caret` reads the controller's
-                // live value.
+                // Production path: genuinely interpolate. The Paint-lane
+                // `observe` subscription installed in `on_mount` repaints
+                // each tick, and `render_caret` reads the controller's live
+                // value.
                 controller.animate_to(target, animation);
             }
             (Some(controller), None) => {
@@ -728,9 +728,13 @@ impl Lifecycle for DisclosureElement {
 
     fn on_mount(&mut self, ctx: &mut MountContext) {
         let scheduler = Arc::clone(ctx.scheduler());
-        // Caret fraction feeds `render_caret` only — never layout — so build
-        // the controller with layout scheduling disabled.
-        let controller = AnimationController::with_options(&scheduler, 0.0, 1.0, false);
+        // Caret fraction feeds `render_caret` only — never layout — so the
+        // controller fires on the Paint lane.
+        let controller = AnimationController::new(
+            &scheduler,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         // Seed the controller to the current collapsed/expanded state so the
         // first frame doesn't animate from zero.
         controller.set_value(self.caret_fraction as f64);
@@ -739,7 +743,7 @@ impl Lifecycle for DisclosureElement {
         // this element from its cached primitives (no recompose/layout) — that's
         // what makes the caret rotate smoothly. `render_caret` reads
         // `controller.value()` live.
-        self.caret_sub = ctx.observe_animation_paint(&animation);
+        self.caret_sub = ctx.observe(&animation, crate::frame::Lane::Paint);
         self.caret = Some(controller);
     }
 

@@ -1,7 +1,7 @@
 //! Text view for displaying text.
 
 use crate::accessibility::{AccessibilityNode, AccessibilityRole};
-use crate::animation::{AnimatedField, AnimationChannel, AnimationInvalidation};
+use crate::animation::{AnimatedField, AnimationChannel};
 use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::dirty::DirtyFlags;
 use crate::component::traits::{Accessible, Element, Lifecycle, View};
@@ -614,8 +614,11 @@ impl Lifecycle for TextElement {
     fn on_mount(&mut self, ctx: &mut crate::lifecycle::MountContext) {
         // Color transitions don't move geometry, so the controller is
         // render-only.
-        self.animated_color
-            .attach(ctx, AnimationInvalidation::Paint);
+        self.animated_color.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {

@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use crate::accessibility::{AccessibilityNode, AccessibilityRole};
 use crate::animation::{
-    AnimatedField, AnimationChannel, AnimationInvalidation, AnimationSpec, Curve,
-    ResolvedAnimationSpec, Transaction,
+    AnimatedField, AnimationChannel, AnimationSpec, Curve, ResolvedAnimationSpec, Transaction,
 };
 use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::dirty::DirtyFlags;
@@ -612,10 +611,16 @@ impl From<IconError> for std::io::Error {
 
 impl Lifecycle for SymbolElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
-        self.animated_palette
-            .attach(ctx, AnimationInvalidation::Paint);
-        self.effect_opacity
-            .attach(ctx, AnimationInvalidation::Paint);
+        self.animated_palette.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        self.effect_opacity.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {

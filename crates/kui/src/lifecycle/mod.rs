@@ -102,7 +102,7 @@ pub struct MountContext {
     /// Per-window dirty registry. `None` for legacy test fixtures that
     /// pre-date push-based notify; production paths always populate this
     /// via [`Self::with_dirty_registry`]. Required by
-    /// [`Self::observe_animation`] to wire animator value-change
+    /// [`Self::observe`] to wire animator value-change
     /// listeners into the reconciler's dirty-marking pipe.
     dirty_registry: Option<Arc<DirtyRegistry>>,
     /// `ElementId` of the element currently receiving an `on_mount`
@@ -177,7 +177,7 @@ impl MountContext {
         }
     }
 
-    /// Attach a [`DirtyRegistry`] so [`Self::observe_animation`] can
+    /// Attach a [`DirtyRegistry`] so [`Self::observe`] can
     /// wire animator value-change listeners into the reconciler's
     /// dirty-marking pipe. The registry is the same instance held by
     /// `ViewContainer` and `BuildContext`; consumers thread it through
@@ -193,7 +193,7 @@ impl MountContext {
 
     /// Access the attached [`DirtyRegistry`] if one was supplied via
     /// [`Self::with_dirty_registry`]. Used internally by
-    /// [`Self::observe_animation`]; consumers typically don't call
+    /// [`Self::observe`]; consumers typically don't call
     /// this directly.
     #[inline]
     pub fn dirty_registry(&self) -> Option<&Arc<DirtyRegistry>> {
@@ -288,65 +288,29 @@ impl MountContext {
         crate::reconciler::Reconciler::mount_tree(element, self)
     }
 
-    /// Subscribe `animation`'s value-change listener to dirty-mark the
-    /// current element. Pair this with the `Arc<dyn Animation<T>>`
-    /// produced by [`Tween::animate`](crate::animation::Tween::animate)
-    /// or [`AnimationController::animation`](crate::animation::AnimationController::animation)
-    /// to plug the controller's tick output into the reconciler's
-    /// push-based redraw pipe. Returns the [`ListenerHandle`]; store it
-    /// in an element field so the subscription survives across rebuilds
-    /// (dropping the handle unregisters the listener).
+    /// Subscribe `animation`'s value-change listener, which marks the current
+    /// element on `lane` whenever the value changes:
+    /// - [`Lane::Paint`] repaints from the retained primitive cache.
+    /// - [`Lane::Layout`] attributes a relayout to the element, walked to its
+    ///   relayout boundary; this is never a full-tree relayout.
+    /// - [`Lane::Rebuild`] re-runs the element's rebuild.
     ///
-    /// Returns `None` if the context lacks a `DirtyRegistry` or a
-    /// current element id — the configuration we use in legacy unit
-    /// tests that drive lifecycle directly without going through the
-    /// reconciler. Production `on_mount` callbacks always get `Some`.
-    pub fn observe_animation<T>(&self, animation: &Arc<dyn Animation<T>>) -> Option<ListenerHandle>
-    where
-        T: Send + Sync + 'static,
-    {
-        let id = self.current_element_id?;
-        let registry = self.dirty_registry.as_ref()?.clone();
-        // Use the animation-specific fast path that skips the
-        // thread-local `current_transaction()` read. Animation listeners
-        // never fire from inside a `with_animation { … }` scope, so the
-        // transaction would always be `None` — the read is wasted work
-        // on the per-tick hot path.
-        Some(animation.add_listener(move || {
-            registry.mark_dirty_animation(id);
-        }))
-    }
-
-    /// Like [`Self::observe_animation`], but routes each per-tick dirty mark
-    /// to the **paint-only** path ([`DirtyKind::Paint`]) rather than the
-    /// rebuild path.
-    ///
-    /// Use this for animations whose value is consumed solely in `render()`
-    /// (e.g. an opacity multiply) and never feeds layout or the view tree —
-    /// the backing controller is created with `schedules_layout = false`. The
-    /// reconciler then repaints the element from its retained primitive cache
-    /// without re-running the view factory, reconcile, or layout. Routing such
-    /// an animation through [`Self::observe_animation`] instead forces a full
-    /// root-view-factory recompose every frame the controller advances, which
-    /// is ruinous for *continuous* render-only animations (a pulse, a caret
-    /// blink) that re-arm on every frame.
-    ///
-    /// Returns `None` under the same conditions as [`Self::observe_animation`]
-    /// (the context lacks a `DirtyRegistry` or a current element id).
-    ///
-    /// [`DirtyKind`]: crate::component::DirtyKind
-    pub fn observe_animation_paint<T>(
+    /// Keep the returned [`ListenerHandle`] in an element field: dropping it
+    /// unregisters the listener. Returns `None` when the context has no
+    /// `DirtyRegistry` or no current element, which happens in legacy
+    /// fixtures that drive lifecycle directly. Production `on_mount`
+    /// callbacks always get `Some`.
+    pub fn observe<T>(
         &self,
         animation: &Arc<dyn Animation<T>>,
+        lane: Lane,
     ) -> Option<ListenerHandle>
     where
         T: Send + Sync + 'static,
     {
         let id = self.current_element_id?;
         let registry = self.dirty_registry.as_ref()?.clone();
-        Some(animation.add_listener(move || {
-            registry.mark_dirty_with_kind(id, crate::component::DirtyKind::Paint);
-        }))
+        Some(animation.add_listener(move || registry.mark_lane(id, lane)))
     }
 
     /// Get the tokio runtime handle.

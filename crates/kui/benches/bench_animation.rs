@@ -198,7 +198,11 @@ fn bench_animation_controller(c: &mut Criterion) {
     let mut group = c.benchmark_group("animation_controller");
     group.bench_function("retarget_spring", |b| {
         let scheduler = fresh_scheduler();
-        let controller = AnimationController::new(&scheduler);
+        let controller = AnimationController::new(
+            &scheduler,
+            kui::frame::Lane::Layout,
+            kui::frame::Activity::Essential,
+        );
         let spring = Spring::from_response_damping_ratio(0.35, 0.8).expect("valid retarget spring");
         let spec = resolve(&AnimationSpec::spring(spring));
         controller.set_value(0.5);
@@ -280,7 +284,11 @@ fn bench_animation_dirty_mark_fanout(c: &mut Criterion) {
             // the bench window — every iter pump_s `tick_controller`
             // with the listeners attached, not the cold post-settle
             // "no simulation" early-return path.
-            let controller = AnimationController::new(&scheduler);
+            let controller = AnimationController::new(
+                &scheduler,
+                kui::frame::Lane::Layout,
+                kui::frame::Activity::Essential,
+            );
             // Attach N value listeners (kept alive by the handle Vec).
             // Each increments a shared atomic so the optimiser can't
             // strip them.

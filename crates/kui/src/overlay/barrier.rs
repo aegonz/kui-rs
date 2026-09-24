@@ -26,7 +26,7 @@
 //! On [`Lifecycle::on_mount`] the controller is constructed against the
 //! window's [`SchedulerBinding`] and the produced
 //! typed [`Animation`](crate::animation::Animation) subscribes via
-//! [`MountContext::observe_animation_paint`] so value changes mark the
+//! [`MountContext::observe`] on `Lane::Paint`, so value changes mark the
 //! element paint-only (the alpha is consumed solely in `render()`).
 //! Initial alpha is `1.0`. [`Self::begin_exit`] retargets
 //! the tween to `0.0` over the caller-supplied [`Transaction`]'s
@@ -99,10 +99,10 @@ pub struct BarrierElement {
     fade_controller: Option<AnimationController>,
     /// Typed animation produced by `fade_tween.animate(controller.animation())`.
     /// Reading [`Animation::value`] returns the current alpha;
-    /// subscriptions installed by [`MountContext::observe_animation_paint`]
+    /// subscriptions installed by [`MountContext::observe`] on `Lane::Paint`
     /// mark the element paint-only on value changes.
     fade_animation: Option<Arc<dyn Animation<f32>>>,
-    /// Listener handle from [`MountContext::observe_animation_paint`].
+    /// Listener handle from [`MountContext::observe`] on `Lane::Paint`.
     /// Dropped in [`Self::on_unmount`] to unsubscribe the dirty-mark
     /// callback.
     fade_subscription: Option<ListenerHandle>,
@@ -420,15 +420,19 @@ impl Lifecycle for BarrierElement {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let scheduler = Arc::clone(ctx.scheduler());
-        // `schedules_layout = false`: backdrop alpha is consumed only during
-        // paint, so its controller never requests geometry work.
-        let controller = AnimationController::with_options(&scheduler, 0.0, 1.0, false);
+        // `Lane::Paint`: backdrop alpha is consumed only during paint, so
+        // its controller never requests geometry work.
+        let controller = AnimationController::new(
+            &scheduler,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         let animation: Arc<dyn Animation<f32>> =
             Arc::clone(&self.fade_tween).animate(controller.animation());
         // Paint-only subscription (ADR-032 / audit H9): the alpha is
         // consumed solely in `render()`, so a fade tick repaints from the
         // retained primitive cache — never recompose/reconcile/layout.
-        self.fade_subscription = ctx.observe_animation_paint(&animation);
+        self.fade_subscription = ctx.observe(&animation, crate::frame::Lane::Paint);
         self.fade_controller = Some(controller);
         self.fade_animation = Some(animation);
     }
@@ -648,8 +652,8 @@ mod tests {
         );
     }
 
-    /// Audit H9: the scrim fade is a render-only animation (`schedules_layout
-    /// = false`; the alpha is consumed solely in `render()`), so every fade
+    /// Audit H9: the scrim fade is a render-only animation (`Lane::Paint`;
+    /// the alpha is consumed solely in `render()`), so every fade
     /// tick must mark the barrier **paint-only**, never rebuild-dirty.
     /// Routing the tick through the rebuild dirty set runs recompose +
     /// reconcile + layout per frame of a 150-300 ms fade — ~15-35 full

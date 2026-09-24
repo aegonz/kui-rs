@@ -30,9 +30,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
-use crate::animation::{
-    AnimatedField, AnimationChannel, AnimationInvalidation, AnimationSpec, Transaction,
-};
+use crate::animation::{AnimatedField, AnimationChannel, AnimationSpec, Transaction};
 use crate::component::context::LayoutCtx;
 use crate::component::{
     AnyElement, AnyView, BuildContext, DirtyFlags, Element, EventContext, EventHandler,
@@ -304,8 +302,11 @@ impl OverlayLayerElement {
             // overlays are shown; `on_mount` covers the batch-at-startup
             // case, this covers runtime `show_with_options` calls.
             if !last.origin_anim.is_attached() {
-                last.origin_anim
-                    .attach(mount_ctx, AnimationInvalidation::Paint);
+                last.origin_anim.attach(
+                    mount_ctx,
+                    crate::frame::Lane::Paint,
+                    crate::frame::Activity::Essential,
+                );
             }
         }
         id
@@ -1564,10 +1565,14 @@ impl Lifecycle for OverlayLayerElement {
         self.runtime = Some(ctx.runtime_context().clone());
         // Attach render-only animated origin fields for any entries that
         // were pushed before this mount (e.g. via `show_with_options` pre-mount).
-        // `schedules_layout = false`: origin animation is render-only.
+        // `Lane::Paint`: origin animation is render-only.
         for entry in &mut self.entries {
             if !entry.origin_anim.is_attached() {
-                entry.origin_anim.attach(ctx, AnimationInvalidation::Paint);
+                entry.origin_anim.attach(
+                    ctx,
+                    crate::frame::Lane::Paint,
+                    crate::frame::Activity::Essential,
+                );
             }
         }
     }

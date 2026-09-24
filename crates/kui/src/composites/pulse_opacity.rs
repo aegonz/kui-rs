@@ -217,20 +217,25 @@ impl PulseOpacityElement {
     }
 
     fn attach_controller(&mut self, ctx: &mut MountContext) {
-        let controller = AnimationController::with_options(ctx.scheduler(), 0.0, 1.0, false);
+        // ADR-047 O1: a decorative loop, so Ambient: about 30 fps, and paused
+        // outside the key window.
+        let controller = AnimationController::new(
+            ctx.scheduler(),
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Ambient,
+        );
         controller.set_value(1.0);
 
         // Wire the controller's per-frame value listener into the dirty
-        // registry on the PAINT-ONLY path. The pulse only multiplies the
-        // child's rendered alpha in `render()` — layout is a transparent
-        // passthrough and the controller is `schedules_layout = false` — so a
-        // tick must repaint the dot from the retained primitive cache, never
-        // re-run the view factory / reconcile / layout. `observe_animation`
-        // (the rebuild path) would force a full recompose on every frame this
-        // *continuous* pulse advances, pinning ~50% of a core at the display
-        // refresh. Both paths skip the `current_transaction()` read.
+        // registry on the Paint lane. The pulse only multiplies the child's
+        // rendered alpha in `render()` — layout is a transparent passthrough
+        // and the controller fires on `Lane::Paint` — so a tick must repaint
+        // the dot from the retained primitive cache, never re-run the view
+        // factory / reconcile / layout. `Lane::Rebuild` would force a full
+        // recompose on every frame this *continuous* pulse advances, pinning
+        // ~50% of a core at the display refresh.
         let animation: Arc<dyn Animation<f64>> = controller.animation();
-        let value_listener = ctx.observe_animation_paint(&animation);
+        let value_listener = ctx.observe(&animation, crate::frame::Lane::Paint);
         self.controller = Some(controller);
         self._subscription = value_listener;
         self.restart_animation();
@@ -751,5 +756,36 @@ mod tests {
             paint.contains(&element_id),
             "render-only pulse tick must mark the element paint-only"
         );
+    }
+
+    /// ADR-047 O1: the pulse is Ambient. It pauses outside the key window and
+    /// fires again once the window is key.
+    #[tokio::test]
+    async fn the_pulse_is_ambient_and_pauses_outside_the_key_window() {
+        use crate::frame::{ActivityState, FOREGROUND, FrameKind, Lane};
+        use crate::scheduler::frame_info_at;
+
+        let t0 = Instant::now();
+        let view = PulseOpacity::new(RectView::new().fill(Color::WHITE));
+        let (scheduler, _element) = mount_pulse(view, AnimationPolicy::Normal, t0);
+        let period = Duration::from_micros(8_333);
+        let background = ActivityState {
+            key: false,
+            ..FOREGROUND
+        };
+        let fired = scheduler.fire(
+            &frame_info_at(0, t0, period, FrameKind::Animation),
+            &background,
+        );
+        assert!(
+            fired.is_empty(),
+            "an ambient pulse is paused in a background window"
+        );
+        assert_eq!(scheduler.registration_stats().paused, 1);
+        let fired = scheduler.fire(
+            &frame_info_at(1, t0 + period, period, FrameKind::Animation),
+            &FOREGROUND,
+        );
+        assert!(fired.lanes.contains(Lane::Paint));
     }
 }

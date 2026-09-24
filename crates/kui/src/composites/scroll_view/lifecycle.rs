@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::animation::AnimationInvalidation;
 use crate::component::Lifecycle;
 use crate::lifecycle::{LifecycleContext, MountContext};
 use crate::scheduler::TickerProvider;
@@ -16,12 +15,21 @@ impl Lifecycle for ScrollViewElement {
         // All scrollbar visuals are paint-only. The interactive slot remains
         // fixed at `thickness_expanded`, while render reads the animated strip
         // thickness from shared state.
-        self.scrollbar_opacity
-            .attach(ctx, AnimationInvalidation::Paint);
-        self.scrollbar_strip_thickness
-            .attach(ctx, AnimationInvalidation::Paint);
-        self.scrollbar_track_alpha
-            .attach(ctx, AnimationInvalidation::Paint);
+        self.scrollbar_opacity.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        self.scrollbar_strip_thickness.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        self.scrollbar_track_alpha.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         self.mount_ctx = Some(ctx.clone());
         // Passive momentum ticker. Its callback attributes the next layout
         // to this ScrollView instead of using the scheduler's coarse full-tree

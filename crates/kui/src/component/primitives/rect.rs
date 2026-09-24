@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::animation::{AnimatedField, AnimationChannel, AnimationInvalidation};
+use crate::animation::{AnimatedField, AnimationChannel};
 use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::dirty::DirtyFlags;
 use crate::component::traits::{Element, Lifecycle, View};
@@ -473,7 +473,12 @@ fn update_color_field(
             let mut fresh = AnimatedField::new(new);
             if let Some(scheduler) = scheduler {
                 let subscriber = registry.map(|r| (Arc::clone(r), id));
-                fresh.attach_explicit(scheduler, subscriber, AnimationInvalidation::Paint);
+                fresh.attach_explicit(
+                    scheduler,
+                    subscriber,
+                    crate::frame::Lane::Paint,
+                    crate::frame::Activity::Essential,
+                );
             }
             *field = Some(fresh);
         }
@@ -487,10 +492,18 @@ impl Lifecycle for RectElement {
     fn on_mount(&mut self, ctx: &mut crate::lifecycle::MountContext) {
         // Render-only — color animations don't move geometry.
         if let Some(field) = self.animated_fill.as_mut() {
-            field.attach(ctx, AnimationInvalidation::Paint);
+            field.attach(
+                ctx,
+                crate::frame::Lane::Paint,
+                crate::frame::Activity::Essential,
+            );
         }
         if let Some(field) = self.animated_stroke_color.as_mut() {
-            field.attach(ctx, AnimationInvalidation::Paint);
+            field.attach(
+                ctx,
+                crate::frame::Lane::Paint,
+                crate::frame::Activity::Essential,
+            );
         }
         self.scheduler = Some(Arc::clone(ctx.scheduler()));
         self.dirty_registry = ctx.dirty_registry().cloned();

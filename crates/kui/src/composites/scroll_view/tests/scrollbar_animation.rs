@@ -332,7 +332,8 @@ fn animated_field_detach_stops_old_scheduler_and_remounts_cleanly() {
     animator.attach_explicit(
         &old_binding,
         Some((Arc::clone(&old_registry), host_id)),
-        AnimationInvalidation::Paint,
+        crate::frame::Lane::Paint,
+        crate::frame::Activity::Essential,
     );
     animator.set_target(
         1.0,
@@ -365,7 +366,8 @@ fn animated_field_detach_stops_old_scheduler_and_remounts_cleanly() {
     animator.attach_explicit(
         &new_binding,
         Some((Arc::clone(&new_registry), host_id)),
-        AnimationInvalidation::Paint,
+        crate::frame::Lane::Paint,
+        crate::frame::Activity::Essential,
     );
     animator.set_target(
         0.5,
