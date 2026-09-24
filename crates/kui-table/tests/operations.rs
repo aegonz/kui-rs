@@ -443,7 +443,7 @@ fn same_source_schema_publication_ends_the_host_session_in_that_pump() {
     harness.mouse_down(MouseButton::Left, 120.0, 15.0);
     harness.move_mouse(319.0, 15.0);
     harness.pump_n(2);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
     assert!(
         harness
             .container_mut()
@@ -466,7 +466,7 @@ fn same_source_schema_publication_ends_the_host_session_in_that_pump() {
     );
     harness.mouse_up(MouseButton::Left, 10.0, 15.0);
     assert!(fixture.columns.reorder_requests().is_empty());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     assert_eq!(table(&mut harness).diagnostics_snapshot().pinned_headers, 0);
     let cancelled = table_position(&mut harness);
     harness.pump_n(3);
@@ -620,8 +620,8 @@ fn reorder_edge_autoscroll_advances_only_the_authoritative_scrolling_band() {
     assert!(!operation_indicator_rects(&mut harness).is_empty());
     harness.move_mouse(319.0, 15.0);
     let after_pointer_move = table_position(&mut harness);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
-    assert_eq!(harness.scheduler().transient_callback_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
+    assert_eq!(harness.scheduler().registration_stats().firing(), 1);
     harness.pump();
     let first_frame = table_position(&mut harness);
     assert!(fixture_column_offset(first_frame) > fixture_column_offset(after_pointer_move));
@@ -669,8 +669,8 @@ fn reorder_edge_autoscroll_advances_only_the_authoritative_scrolling_band() {
     assert!(diagnostics.realized_body_cells <= diagnostics.retained_window_cell_capacity);
     harness.move_mouse(40.0, 15.0);
     let frozen_exit = table_position(&mut harness);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
-    assert_eq!(harness.scheduler().transient_callback_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
+    assert_eq!(harness.scheduler().registration_stats().firing(), 0);
     harness.pump_n(3);
     assert_eq!(table_position(&mut harness), frozen_exit);
 
@@ -684,8 +684,8 @@ fn reorder_edge_autoscroll_advances_only_the_authoritative_scrolling_band() {
 
     harness.move_mouse(319.0, 80.0);
     let vertical_exit = table_position(&mut harness);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
-    assert_eq!(harness.scheduler().transient_callback_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
+    assert_eq!(harness.scheduler().registration_stats().firing(), 0);
     harness.pump_n(3);
     assert_eq!(table_position(&mut harness), vertical_exit);
 
@@ -697,8 +697,8 @@ fn reorder_edge_autoscroll_advances_only_the_authoritative_scrolling_band() {
         "vertical re-entry into the scrolling header must restart the frame loop",
     );
     harness.mouse_up(MouseButton::Left, 319.0, 15.0);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
-    assert_eq!(harness.scheduler().transient_callback_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
+    assert_eq!(harness.scheduler().registration_stats().firing(), 0);
     assert!(!table(&mut harness).has_active_header_interaction());
     assert_eq!(table(&mut harness).diagnostics_snapshot().pinned_headers, 0);
     assert!(operation_indicator_rects(&mut harness).is_empty());
@@ -737,7 +737,7 @@ fn reorder_edge_window_blur_cancels_every_retained_and_frame_loop_effect() {
     harness.move_mouse(319.0, 15.0);
     harness.pump_n(2);
     assert!(table(&mut harness).has_active_header_interaction());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
 
     harness.dispatch(InputEvent::WindowFocusLost {
         timestamp: EventTimestamp::now(),
@@ -754,7 +754,7 @@ fn reorder_edge_window_blur_cancels_every_retained_and_frame_loop_effect() {
     assert!(!table(&mut harness).has_active_header_interaction());
     assert_eq!(table(&mut harness).diagnostics_snapshot().pinned_headers, 0);
     assert!(operation_indicator_rects(&mut harness).is_empty());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     assert!(fixture.columns.reorder_requests().is_empty());
     let cancelled = table_position(&mut harness);
     harness.pump_n(3);
@@ -778,7 +778,7 @@ fn reorder_edge_limit_self_stops_without_scanning_or_spinning() {
     harness.pump_n(2);
 
     assert_eq!(table_position(&mut harness), at_limit);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     let diagnostics = table(&mut harness).diagnostics_snapshot();
     assert!(diagnostics.realized_body_cells <= diagnostics.retained_window_cell_capacity);
     harness.pump_n(3);
@@ -802,8 +802,8 @@ fn reorder_left_edge_at_origin_self_stops_without_spinning() {
     harness.pump_n(2);
 
     assert_eq!(table_position(&mut harness), at_origin);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
-    assert_eq!(harness.scheduler().transient_callback_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
+    assert_eq!(harness.scheduler().registration_stats().firing(), 0);
     harness.pump_n(3);
     assert_eq!(table_position(&mut harness), at_origin);
     harness.dispatch(InputEvent::WindowFocusLost {
@@ -883,12 +883,12 @@ fn unmount_drops_an_active_reorder_autoscroll_ticker_and_host_session() {
     harness.mouse_down(MouseButton::Left, 120.0, 15.0);
     harness.move_mouse(319.0, 15.0);
     harness.pump_n(2);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
 
     show.set(false);
     harness.pump();
 
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     assert!(
         harness
             .container_mut()
@@ -898,7 +898,7 @@ fn unmount_drops_an_active_reorder_autoscroll_ticker_and_host_session() {
     );
     assert!(fixture.columns.reorder_requests().is_empty());
     harness.pump_n(3);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
 }
 
 #[test]
@@ -915,14 +915,14 @@ fn source_replacement_cancels_reorder_autoscroll_before_the_new_snapshot_layout(
     harness.mouse_down(MouseButton::Left, 120.0, 15.0);
     harness.move_mouse(319.0, 15.0);
     harness.pump_n(2);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
 
     use_replacement.set(true);
     harness.pump();
 
     assert!(!table(&mut harness).has_active_header_interaction());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
-    assert_eq!(harness.scheduler().transient_callback_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
+    assert_eq!(harness.scheduler().registration_stats().firing(), 0);
     assert!(first.columns.reorder_requests().is_empty());
     assert!(replacement.columns.reorder_requests().is_empty());
     let replaced = table_position(&mut harness);
@@ -939,7 +939,7 @@ fn frozen_segment_change_cancels_reorder_autoscroll_and_host_capture() {
     harness.mouse_down(MouseButton::Left, 120.0, 15.0);
     harness.move_mouse(319.0, 15.0);
     harness.pump_n(2);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
 
     frozen.set(2);
     harness.pump();
@@ -952,8 +952,8 @@ fn frozen_segment_change_cancels_reorder_autoscroll_and_host_capture() {
             .current_session()
             .is_none(),
     );
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
-    assert_eq!(harness.scheduler().transient_callback_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
+    assert_eq!(harness.scheduler().registration_stats().firing(), 0);
     assert!(fixture.columns.reorder_requests().is_empty());
     let changed = table_position(&mut harness);
     harness.pump_n(3);

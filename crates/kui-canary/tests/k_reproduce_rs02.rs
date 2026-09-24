@@ -1,4 +1,7 @@
-//! K-reproduce (V0): RS-02 replay relayouts the whole tree on every frame.
+//! AT-03's relayout half, offscreen (KUI v2 V1). RS-02 replay re-lays only
+//! fired, targeted Layout lanes. At `v2-baseline` this read 360/360 full
+//! relayouts (PERF-06): the replay accessibility ticker's registration forced
+//! a full relayout on every frame.
 
 use std::sync::Arc;
 
@@ -7,12 +10,8 @@ use kui_canary::scenes::rs02_replay::{RELAYOUT_WINDOW, ReplayScene, T1_FRAMES};
 use kui_canary::t1::run_t1;
 use kui_canary::weights::ReplicaWeights;
 
-/// PERF-06 at `v2-baseline`: the replay accessibility ticker sits on the layout
-/// lane, so every replay frame is a full relayout (measured 360/360 in the
-/// app). V1 relayouts only on fired layout lanes; the V1 PR that lands that
-/// fix inverts this assertion to AT-03's "full relayouts <= 10% of frames".
 #[test]
-fn k_reproduce_rs02_replay_relayouts_the_whole_tree_every_frame() {
+fn at03_rs02_replay_full_relayouts_stay_within_ten_percent() {
     let scene: Arc<dyn CanaryScene> = Arc::new(ReplayScene::new(SceneConfig::t1(
         ReplicaWeights::calibrated(),
     )));
@@ -24,8 +23,9 @@ fn k_reproduce_rs02_replay_relayouts_the_whole_tree_every_frame() {
         .measured()
         .copied()
         .expect("full relayouts were counted");
+    println!("rs02 full relayouts over {RELAYOUT_WINDOW} replay frames: {passes} (0 expected)");
     assert!(
-        passes >= RELAYOUT_WINDOW,
-        "PERF-06 must reproduce: every one of the 360 replay frames is a full relayout, got {passes}"
+        passes * 10 <= RELAYOUT_WINDOW,
+        "AT-03: full relayouts must stay within 10% of replay frames, got {passes}/{RELAYOUT_WINDOW}"
     );
 }

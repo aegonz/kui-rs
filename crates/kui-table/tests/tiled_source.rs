@@ -7915,7 +7915,7 @@ fn actual_tiled_table_edge_autoscroll_keeps_demand_cache_and_realization_bounded
     harness.mouse_down(MouseButton::Left, 200.0, 100.0);
     harness.move_mouse(360.0, 295.0);
     assert!(harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
     for _ in 0..120 {
         respond_available(&mut start_rx);
         harness.advance_time(Duration::from_millis(16));
@@ -7962,7 +7962,7 @@ fn actual_tiled_table_edge_autoscroll_keeps_demand_cache_and_realization_bounded
 
     harness.mouse_up(MouseButton::Left, 360.0, 295.0);
     assert!(!harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
 }
 
 #[tokio::test]
