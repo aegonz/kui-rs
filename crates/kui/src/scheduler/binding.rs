@@ -291,12 +291,21 @@ impl SchedulerBinding {
     ///
     /// `lane` names the work a firing needs, and `activity` says how the
     /// window's activity policy treats it (ADR-047 rule 2). Neither has a
-    /// default. When `target` is `Some`, every firing marks that node on
-    /// `lane`. Registering only wakes the host; a firing is demand.
+    /// default. When `target` is `Some`, every firing reports that node as a
+    /// `lane` target in the slot's [`FiredDemand`]. Transitional: nothing
+    /// marks it on the window's dirty registry until `fire` does
+    /// (demand-api Task 5). Registering only wakes the host; a firing is
+    /// demand.
     ///
     /// `f` returns [`ControlFlow::Continue`] to fire next slot,
     /// [`ControlFlow::WaitUntil`] to park until an instant, or
     /// [`ControlFlow::Break`] to pause while keeping the closure for `resume`.
+    ///
+    /// A dropped registration's closure is freed by the next `fire`, and no
+    /// `fire` follows the window's teardown. `f` must therefore not own this
+    /// binding, directly or through a [`RedrawSignal`](super::RedrawSignal)
+    /// or a dirty registry: the binding would own itself and leak. Capture a
+    /// `Weak` or shared state instead.
     pub fn on_frame(
         self: &Arc<Self>,
         lane: Lane,
@@ -415,8 +424,9 @@ impl SchedulerBinding {
     }
 
     /// Wake the host without demand, coalesced per frame: the host runs a
-    /// produce attempt, fires what is due, and produces only if something
-    /// fired or is pending.
+    /// produce attempt and fires what is due. The wake never latches the
+    /// external frame request, so on its own it never forces a frame through
+    /// the host's clean-frame gate.
     pub(crate) fn wake(&self) {
         self.schedule_tick_frame();
     }
@@ -473,7 +483,11 @@ impl SchedulerBinding {
         *self.inner.frame_interval.lock() = interval.max(MIN_FRAME_INTERVAL);
     }
 
-    /// Number of currently registered tickers (active + paused).
+    /// Registered legacy tickers (active + paused), plus the typed frame
+    /// registrations that fire next slot.
+    ///
+    /// Transitional: the fold keeps counter assertions meaningful while sites
+    /// migrate. Paused, parked and policy-paused registrations do not count.
     #[inline]
     pub fn transient_callback_count(&self) -> usize {
         let legacy = self.inner.tickers.lock().len();
@@ -562,9 +576,15 @@ impl SchedulerBinding {
     }
 
     /// Enter the transient-callbacks phase. Stamps `current_frame_time`
-    /// and fires every active ticker and persistent callback. Returns
+    /// and fires every active ticker, persistent callback and due frame
+    /// registration through [`Self::fire`], for a key window. Returns
     /// with phase reset to `Idle` so the host can subsequently enter
     /// the persistent phase.
+    ///
+    /// Transitional: the [`FiredDemand`] is recycled unread, so the fired
+    /// lanes and targets and the drained lane requests are dropped here.
+    /// Only a registration's own side effects reach the frame until the host
+    /// calls `fire` itself (demand-api Task 6).
     ///
     /// Called exactly once per frame by the host
     /// (`WindowTask::render_frame` in production, `Harness::pump` in
@@ -634,14 +654,15 @@ impl SchedulerBinding {
         self.transition_phase(SchedulerPhase::PostFrameCallbacks, SchedulerPhase::Idle);
     }
 
-    /// Earliest time at which a ticker is due to fire. The host loop
-    /// uses this to decide how long to sleep between frames when
-    /// nothing is immediately due.
+    /// Earliest time at which a ticker or a frame registration is due to
+    /// fire. The host loop uses this to decide how long to sleep between
+    /// frames when nothing is immediately due.
     ///
     /// "Due" means `last_fired + min_interval`. A ticker that has never
     /// fired is due immediately — its epoch is anchored lazily on first
     /// fire, so until then it is reported as due at the current frame
-    /// stamp. `None` when no ticker is pending.
+    /// stamp. Registrations and lane requests are folded in through
+    /// [`Self::next_wake`]. `None` when nothing is pending.
     ///
     /// Wall-clock timer tasks ([`TimerTask`](super::TimerTask)) do
     /// not appear here — their scheduling lives entirely inside tokio's
@@ -716,8 +737,8 @@ impl SchedulerBinding {
     }
 
     /// `true` if at least one bounded (non-continuous) ticker is still
-    /// active. Test harnesses use this to decide whether `pump_until_idle`
-    /// should keep producing frames.
+    /// active, or a finite registration fires next slot. Test harnesses use
+    /// this to decide whether `pump_until_idle` should keep producing frames.
     pub fn has_bounded_tickers(&self) -> bool {
         let legacy = self.inner.tickers.lock().values().any(|t| !t.is_continuous);
         legacy || self.registration_stats().finite > 0

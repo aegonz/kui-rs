@@ -26,6 +26,13 @@ fn registering_wakes_the_host_but_is_not_demand() {
         ControlFlow::Continue
     });
     assert!(rx.try_recv().is_ok(), "registration wakes the host");
+    // The V0 external-frame latch forces the transitional gate to render
+    // (`can_skip_idle_frame`), so a wake must leave it clear. The latch goes
+    // with the ticker surface (demand-api Task 20), and so do these checks.
+    assert!(
+        !binding.take_external_frame_request(),
+        "registration is not demand: wake() must not latch the external frame request"
+    );
     let paused = binding.on_frame(Lane::Layout, Activity::Essential, None, |_| {
         ControlFlow::Continue
     });
@@ -35,6 +42,11 @@ fn registering_wakes_the_host_but_is_not_demand() {
     assert!(
         !fired.lanes.contains(Lane::Layout),
         "a paused registration is registered, not fired"
+    );
+    paused.resume();
+    assert!(
+        !binding.take_external_frame_request(),
+        "resuming is not demand: resume() must not latch the external frame request"
     );
 }
 

@@ -655,3 +655,43 @@ async fn observe_animation_returns_none_without_current_element_id() {
 
     assert!(ctx.observe_animation(&anim).is_none());
 }
+
+// ----- on_frame / request_layout -----
+
+/// STATE-13 by construction: a registration made through the mount context
+/// targets the element being mounted, so each firing names that node.
+#[tokio::test]
+async fn on_frame_targets_the_element_being_mounted() {
+    use crate::frame::{Activity, ControlFlow, Lane};
+
+    let (mut ctx, _rx) = setup_test_context();
+    let id = ElementId::new();
+    ctx.set_current_element_id(Some(id));
+    let _targeted = ctx.on_frame(Lane::Paint, Activity::Essential, |_| ControlFlow::Continue);
+    ctx.set_current_element_id(None);
+    let _untargeted = ctx.on_frame(Lane::Paint, Activity::Essential, |_| ControlFlow::Continue);
+    let fired = ctx
+        .scheduler()
+        .fire_at(ctx.scheduler().current_frame_time());
+    assert!(fired.lanes.contains(Lane::Paint));
+    assert_eq!(
+        fired.paint_targets,
+        vec![id],
+        "only the registration made while mounting `id` targets it"
+    );
+}
+
+/// PERF-07: a mount-context relayout request names its node.
+#[tokio::test]
+async fn request_layout_is_an_attributed_layout_target() {
+    use crate::frame::Lane;
+
+    let (ctx, _rx) = setup_test_context();
+    let id = ElementId::new();
+    ctx.request_layout(id);
+    let fired = ctx
+        .scheduler()
+        .fire_at(ctx.scheduler().current_frame_time());
+    assert!(fired.lanes.contains(Lane::Layout));
+    assert_eq!(fired.layout_targets, vec![id]);
+}
