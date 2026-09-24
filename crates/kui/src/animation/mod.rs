@@ -50,7 +50,7 @@ mod simulation;
 mod transaction;
 mod transition;
 
-pub(crate) use animated_field::{AnimatedField, AnimationInvalidation};
+pub(crate) use animated_field::AnimatedField;
 pub use clock::{AnimationClock, FakeAnimationClock, SystemAnimationClock};
 pub use controller::{
     AlwaysStoppedAnimation, Animation, AnimationCompletion, AnimationController, AnimationExt,

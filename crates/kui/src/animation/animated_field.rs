@@ -18,35 +18,11 @@ use super::{
     Animatable, Animation, AnimationController, AnimationExt, ListenerHandle,
     ResolvedAnimationSpec, Tween,
 };
-use crate::component::DirtyKind;
+use crate::frame::{Activity, Lane};
 use crate::interaction::ElementId;
 use crate::lifecycle::MountContext;
 use crate::reactive::DirtyRegistry;
 use crate::scheduler::SchedulerBinding;
-
-/// How controller ticks invalidate the owning element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AnimationInvalidation {
-    /// Render-only value: skip rebuild and layout.
-    Paint,
-    /// Geometry-affecting value: run the conservative rebuild/layout path.
-    Layout,
-}
-
-impl AnimationInvalidation {
-    #[inline]
-    const fn schedules_layout(self) -> bool {
-        matches!(self, Self::Layout)
-    }
-
-    #[inline]
-    const fn dirty_kind(self) -> DirtyKind {
-        match self {
-            Self::Paint => DirtyKind::Paint,
-            Self::Layout => DirtyKind::Rebuild,
-        }
-    }
-}
 
 /// Push-based animator over `T: Animatable + PartialEq`.
 ///
@@ -90,56 +66,48 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         }
     }
 
-    /// Attach a controller against `ctx.scheduler()` and subscribe a
-    /// value-change listener that marks the current element dirty via
-    /// [`MountContext::observe_animation`]. Idempotent.
-    pub fn attach(&mut self, ctx: &mut MountContext, invalidation: AnimationInvalidation) {
+    /// Attach a controller against `ctx.scheduler()` whose runs fire on
+    /// `lane` with `activity`, and subscribe a value-change listener that
+    /// marks the current element on `lane` ([`MountContext::observe`]).
+    /// Idempotent.
+    pub fn attach(&mut self, ctx: &mut MountContext, lane: Lane, activity: Activity) {
         if self.controller.is_some() {
             return;
         }
         let scheduler = Arc::clone(ctx.scheduler());
-        self.attach_internal(&scheduler, invalidation);
+        self.attach_internal(&scheduler, lane, activity);
         let animation = self
             .animation
             .as_ref()
             .expect("animation set above")
             .clone();
-        self._subscription = match invalidation {
-            AnimationInvalidation::Paint => ctx.observe_animation_paint(&animation),
-            AnimationInvalidation::Layout => ctx.observe_animation(&animation),
-        };
+        self._subscription = ctx.observe(&animation, lane);
         self.replay_pending_animation();
     }
 
-    /// Like [`Self::attach`] but takes the scheduler / dirty registry /
-    /// element id directly. Used by elements that construct an
-    /// `AnimatedField` lazily during `rebuild` (when an `Option<>`
-    /// wrapping flips from `None` to `Some`) without re-entering
-    /// `MountContext`. The caller must have cached these at mount time.
-    ///
-    /// `subscriber` is `Some((registry, id))` to install a value-change
-    /// listener that marks `id` dirty; `None` to skip the subscription
-    /// in isolated controller tests.
+    /// Like [`Self::attach`], but takes the scheduler, dirty registry and
+    /// element id directly. Elements that construct an `AnimatedField`
+    /// lazily during `rebuild` use it. `subscriber` is `Some((registry, id))`
+    /// to mark `id` on `lane` on every value change, and `None` to skip the
+    /// subscription in isolated controller tests.
     pub fn attach_explicit(
         &mut self,
         scheduler: &Arc<SchedulerBinding>,
         subscriber: Option<(Arc<DirtyRegistry>, ElementId)>,
-        invalidation: AnimationInvalidation,
+        lane: Lane,
+        activity: Activity,
     ) {
         if self.controller.is_some() {
             return;
         }
-        self.attach_internal(scheduler, invalidation);
+        self.attach_internal(scheduler, lane, activity);
         if let Some((registry, id)) = subscriber {
             let animation = self
                 .animation
                 .as_ref()
                 .expect("animation set above")
                 .clone();
-            let subscription = animation.add_listener(move || {
-                registry.mark_dirty_with_kind(id, invalidation.dirty_kind());
-            });
-            self._subscription = Some(subscription);
+            self._subscription = Some(animation.add_listener(move || registry.mark_lane(id, lane)));
         }
         self.replay_pending_animation();
     }
@@ -166,10 +134,10 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
     fn attach_internal(
         &mut self,
         scheduler: &Arc<SchedulerBinding>,
-        invalidation: AnimationInvalidation,
+        lane: Lane,
+        activity: Activity,
     ) {
-        let controller =
-            AnimationController::with_options(scheduler, 0.0, 1.0, invalidation.schedules_layout());
+        let controller = AnimationController::new(scheduler, lane, activity);
         let animation: Arc<dyn Animation<T>> =
             Arc::clone(&self.tween).animate(controller.animation());
         self.controller = Some(controller);
@@ -300,7 +268,7 @@ mod tests {
 
     use tokio::sync::mpsc;
 
-    use super::{AnimatedField, AnimationInvalidation};
+    use super::AnimatedField;
     use crate::animation::{
         AnimationChannel, AnimationClock, AnimationPolicy, AnimationSpec, FakeAnimationClock,
         Keyframes, ResolvedAnimationSpec, Transaction,
@@ -331,7 +299,12 @@ mod tests {
     fn animated_field_preserves_delay() {
         let (scheduler, t0) = make_scheduler();
         let mut field = AnimatedField::new(0.0_f32);
-        field.attach_explicit(&scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         let spec = AnimationSpec::linear(Duration::from_millis(60))
             .delay(Duration::from_millis(40))
             .unwrap();
@@ -349,7 +322,12 @@ mod tests {
     fn animated_field_preserves_keyframes() {
         let (scheduler, t0) = make_scheduler();
         let mut field = AnimatedField::new(0.0_f32);
-        field.attach_explicit(&scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         let track = Keyframes::linear([
             (Duration::ZERO, 0.0),
             (Duration::from_millis(50), 0.8),
@@ -368,7 +346,12 @@ mod tests {
     fn animated_field_preserves_repeat_and_autoreverse() {
         let (scheduler, t0) = make_scheduler();
         let mut field = AnimatedField::new(0.0_f32);
-        field.attach_explicit(&scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         let spec = AnimationSpec::linear(Duration::from_millis(40))
             .repeat(1, true)
             .unwrap();
@@ -398,7 +381,12 @@ mod tests {
         assert_eq!(field.last_animation.as_ref(), Some(&resolved));
         assert!(field.is_animating());
 
-        field.attach_explicit(&scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         assert_eq!(field.last_animation.as_ref(), Some(&resolved));
         pump(&scheduler, t0);
         pump(&scheduler, t0 + Duration::from_millis(29));
@@ -411,7 +399,12 @@ mod tests {
     fn disabled_policy_snaps_without_fake_tween() {
         let (scheduler, _t0) = make_scheduler();
         let mut field = AnimatedField::new(0.0_f32);
-        field.attach_explicit(&scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         let transaction = Transaction::animated(AnimationSpec::linear(Duration::from_secs(1)))
             .with_policy(AnimationPolicy::Disabled);
 
@@ -427,11 +420,11 @@ mod tests {
 
         assert_eq!(field.value(), 10.0);
         assert!(!field.is_animating());
-        assert_eq!(scheduler.transient_callback_count(), 0);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     #[test]
-    fn invalidation_mode_controls_dirty_lane_and_ticker_layout_flag() {
+    fn lane_controls_dirty_marks_and_layout_stats() {
         let (paint_scheduler, paint_t0) = make_scheduler();
         let paint_registry = Arc::new(DirtyRegistry::new());
         let paint_id = ElementId::new();
@@ -439,13 +432,14 @@ mod tests {
         paint_field.attach_explicit(
             &paint_scheduler,
             Some((Arc::clone(&paint_registry), paint_id)),
-            AnimationInvalidation::Paint,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
         );
         paint_field.set_target(
             1.0,
             Some(resolve(&AnimationSpec::linear(Duration::from_millis(20)))),
         );
-        assert_eq!(paint_scheduler.layout_affecting_count(), 0);
+        assert_eq!(paint_scheduler.registration_stats().layout, 0);
         pump(&paint_scheduler, paint_t0);
         pump(&paint_scheduler, paint_t0 + Duration::from_millis(10));
         assert!(paint_registry.is_paint_only(paint_id));
@@ -458,24 +452,33 @@ mod tests {
         layout_field.attach_explicit(
             &layout_scheduler,
             Some((Arc::clone(&layout_registry), layout_id)),
-            AnimationInvalidation::Layout,
+            crate::frame::Lane::Layout,
+            crate::frame::Activity::Essential,
         );
         layout_field.set_target(
             1.0,
             Some(resolve(&AnimationSpec::linear(Duration::from_millis(20)))),
         );
-        assert_eq!(layout_scheduler.layout_affecting_count(), 1);
+        assert_eq!(layout_scheduler.registration_stats().layout, 1);
         pump(&layout_scheduler, layout_t0);
         pump(&layout_scheduler, layout_t0 + Duration::from_millis(10));
-        assert!(layout_registry.is_dirty(layout_id));
-        assert!(!layout_registry.is_paint_only(layout_id));
+        // KUI v2 V1: a Layout-lane tick is an attributed relayout plus a
+        // repaint, never a rebuild (PERF-06).
+        assert!(layout_registry.is_layout_changed(layout_id));
+        assert!(layout_registry.is_paint_only(layout_id));
+        assert!(!layout_registry.is_dirty(layout_id));
     }
 
     #[test]
     fn completed_autoreverse_detach_remount_does_not_replay() {
         let (first_scheduler, first_t0) = make_scheduler();
         let mut field = AnimatedField::new(0.0_f32);
-        field.attach_explicit(&first_scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &first_scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         let autoreverse = AnimationSpec::linear(Duration::from_millis(20))
             .repeat(1, true)
             .unwrap();
@@ -491,17 +494,27 @@ mod tests {
         assert!(!field.is_animating());
 
         let (second_scheduler, _second_t0) = make_scheduler();
-        field.attach_explicit(&second_scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &second_scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         assert_eq!(field.value(), 0.0);
         assert!(!field.is_animating());
-        assert_eq!(second_scheduler.transient_callback_count(), 0);
+        assert_eq!(second_scheduler.registration_stats().firing(), 0);
     }
 
     #[test]
     fn active_detach_remount_continues_from_sampled_value() {
         let (first_scheduler, first_t0) = make_scheduler();
         let mut field = AnimatedField::new(0.0_f32);
-        field.attach_explicit(&first_scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &first_scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         field.set_target(
             10.0,
             Some(resolve(&AnimationSpec::linear(Duration::from_millis(100)))),
@@ -513,10 +526,15 @@ mod tests {
 
         field.detach();
         assert!(field.is_animating());
-        assert_eq!(first_scheduler.transient_callback_count(), 0);
+        assert_eq!(first_scheduler.registration_stats().firing(), 0);
 
         let (second_scheduler, second_t0) = make_scheduler();
-        field.attach_explicit(&second_scheduler, None, AnimationInvalidation::Paint);
+        field.attach_explicit(
+            &second_scheduler,
+            None,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         assert!(
             (field.value() - sampled).abs() < 0.01,
             "remount must begin at sampled {sampled}, got {}",

@@ -254,7 +254,7 @@ pub struct DynamicShaderEffectElement {
     shader_id: ShaderId,
     animations: Vec<Arc<dyn Animation<f64>>>,
     uniforms_fn: Arc<UniformsFn>,
-    /// Listener handles from [`MountContext::observe_animation`]. Drop
+    /// Listener handles from [`MountContext::observe`]. Drop
     /// unsubscribes — kept here so the subscription survives across
     /// rebuilds.
     subscriptions: Vec<ListenerHandle>,
@@ -273,7 +273,10 @@ impl DynamicShaderEffectElement {
         self.subscriptions = self
             .animations
             .iter()
-            .filter_map(|anim| ctx.observe_animation(anim))
+            // REVIEW (owner, research D7): the uniforms are read at render, so
+            // Lane::Paint would skip the rebuild. Kept Rebuild, which preserves
+            // behaviour, pending that call.
+            .filter_map(|anim| ctx.observe(anim, crate::frame::Lane::Rebuild))
             .collect();
     }
 }
@@ -381,8 +384,16 @@ mod tests {
     #[test]
     fn registrar_issues_sequential_handles_indexed_by_registration_order() {
         let scheduler = test_scheduler();
-        let a = AnimationController::new(&scheduler);
-        let b = AnimationController::new(&scheduler);
+        let a = AnimationController::new(
+            &scheduler,
+            crate::frame::Lane::Layout,
+            crate::frame::Activity::Essential,
+        );
+        let b = AnimationController::new(
+            &scheduler,
+            crate::frame::Lane::Layout,
+            crate::frame::Activity::Essential,
+        );
         a.set_value(0.25);
         b.set_value(0.75);
 
@@ -411,7 +422,11 @@ mod tests {
     #[test]
     fn animation_handle_is_copy_and_can_be_captured_by_closure() {
         let scheduler = test_scheduler();
-        let a = AnimationController::new(&scheduler);
+        let a = AnimationController::new(
+            &scheduler,
+            crate::frame::Lane::Layout,
+            crate::frame::Activity::Essential,
+        );
         a.set_value(0.5);
 
         let mut reg = ShaderEffectRegistrar::default();

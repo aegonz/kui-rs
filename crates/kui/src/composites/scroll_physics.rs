@@ -1015,8 +1015,12 @@ impl MomentumState {
     }
 
     fn attach_axis(&mut self, axis: Axis, scheduler: &Arc<SchedulerBinding>) {
-        let controller =
-            AnimationController::with_options(scheduler, f64::NEG_INFINITY, f64::INFINITY, false);
+        // Momentum drives layout: the listener below attributes the relayout to this node.
+        let controller = AnimationController::unbounded(
+            scheduler,
+            crate::frame::Lane::Layout,
+            crate::frame::Activity::Essential,
+        );
         let pending = Arc::clone(&self.pending_offset);
         let notify = self.notify.clone();
         let controller_handle = controller.clone();

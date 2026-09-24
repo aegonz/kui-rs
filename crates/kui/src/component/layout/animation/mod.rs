@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::animation::{AnimationInvalidation, AnimationPolicy, AnimationSpec, Transaction};
+use crate::animation::{AnimationPolicy, AnimationSpec, Transaction};
 use crate::component::ElementNode;
 use crate::component::context::BuildContext;
 use crate::component::dirty::DirtyFlags;
@@ -253,9 +253,21 @@ impl Lifecycle for TransformEffectElement {
         // Transform effects (offset / scale / rotation) re-render the
         // child untouched and apply the transform on output — purely
         // render-time.
-        self.offset.attach(ctx, AnimationInvalidation::Paint);
-        self.scale.attach(ctx, AnimationInvalidation::Paint);
-        self.rotation.attach(ctx, AnimationInvalidation::Paint);
+        self.offset.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        self.scale.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        self.rotation.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
@@ -272,7 +284,11 @@ impl Lifecycle for TransformEffectElement {
 
 impl Lifecycle for TransitionElement {
     fn on_mount(&mut self, ctx: &mut crate::lifecycle::MountContext) {
-        self.progress.attach(ctx, AnimationInvalidation::Paint);
+        self.progress.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {

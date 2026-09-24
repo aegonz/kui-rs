@@ -61,7 +61,13 @@ fn make_fixture(initial: Size, animation: AnimationSpec, axes: SizeAxes) -> Fixt
     let (tx, _rx) = mpsc::channel(8);
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
 
-    let controller = AnimationController::with_bounds(&binding, 0.0, 1.0);
+    let controller = AnimationController::with_bounds(
+        &binding,
+        0.0,
+        1.0,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let tween = Arc::new(Tween::new(Size::ZERO, Size::ZERO));
     let animation_value: Arc<dyn Animation<Size>> =
         Arc::clone(&tween).animate(controller.animation());

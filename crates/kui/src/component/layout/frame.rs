@@ -4,7 +4,7 @@ use crate::component::ElementNode;
 use crate::lifecycle::LifecycleContext;
 use std::sync::Arc;
 
-use crate::animation::{AnimatedField, AnimationChannel, AnimationInvalidation, Transaction};
+use crate::animation::{AnimatedField, AnimationChannel, Transaction};
 use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::dirty::DirtyFlags;
 use crate::component::retained::RetainedRemovals;
@@ -802,7 +802,12 @@ fn update_dimension_field(
             let mut fresh = AnimatedField::new(new_value);
             if let Some(scheduler) = scheduler {
                 let subscriber = registry.map(|r| (Arc::clone(r), id));
-                fresh.attach_explicit(scheduler, subscriber, AnimationInvalidation::Layout);
+                fresh.attach_explicit(
+                    scheduler,
+                    subscriber,
+                    crate::frame::Lane::Layout,
+                    crate::frame::Activity::Essential,
+                );
             }
             *field = Some(fresh);
         }
@@ -817,10 +822,18 @@ impl Lifecycle for FrameElement {
         // Width / height animations are layout-affecting: the
         // controller's ticker should also request layout passes.
         if let Some(field) = self.animated_width.as_mut() {
-            field.attach(ctx, AnimationInvalidation::Layout);
+            field.attach(
+                ctx,
+                crate::frame::Lane::Layout,
+                crate::frame::Activity::Essential,
+            );
         }
         if let Some(field) = self.animated_height.as_mut() {
-            field.attach(ctx, AnimationInvalidation::Layout);
+            field.attach(
+                ctx,
+                crate::frame::Lane::Layout,
+                crate::frame::Activity::Essential,
+            );
         }
         self.scheduler = Some(Arc::clone(ctx.scheduler()));
         self.dirty_registry = ctx.dirty_registry().cloned();
@@ -1044,7 +1057,7 @@ mod tests {
 
         // No fixed width on first build, so no animatable field.
         assert!(element.animated_width.is_none());
-        assert_eq!(scheduler.transient_callback_count(), 0);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
 
         Frame::new(Empty)
             .width(40.0)
@@ -1062,8 +1075,8 @@ mod tests {
         assert!(field.is_animating());
         // Width is layout-affecting, so its controller registers a
         // layout-scheduling ticker.
-        assert_eq!(scheduler.transient_callback_count(), 1);
-        assert_eq!(scheduler.layout_affecting_count(), 1);
+        assert_eq!(scheduler.registration_stats().firing(), 1);
+        assert_eq!(scheduler.registration_stats().layout, 1);
     }
 
     #[test]

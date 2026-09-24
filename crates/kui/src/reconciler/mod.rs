@@ -1040,7 +1040,7 @@ impl Reconciler {
     pub(crate) fn mount_tree(element: &mut dyn AnyElement, ctx: &mut MountContext) -> usize {
         // Stash the current element id on the context so the element's
         // on_mount can subscribe its animators to dirty-mark itself via
-        // ctx.observe_animation(...). Restore the previous id afterward
+        // ctx.observe(animation, lane). Restore the previous id afterward
         // so nested calls keep the right value at every depth.
         let element_id = element.element_id();
         let prev = ctx.set_current_element_id(Some(element_id));

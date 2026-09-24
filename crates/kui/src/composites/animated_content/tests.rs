@@ -74,7 +74,11 @@ fn make_rig() -> TestRig {
 /// reconciler: install a controller / animation / dirty subscription
 /// on `element` against `rig.binding`.
 fn synthetic_mount(element: &mut AnimatedContentElement<&'static str>, rig: &TestRig) {
-    let controller = AnimationController::with_options(&rig.binding, 0.0, 1.0, false);
+    let controller = AnimationController::new(
+        &rig.binding,
+        crate::frame::Lane::Paint,
+        crate::frame::Activity::Essential,
+    );
     let animation: Arc<dyn Animation<f32>> =
         Arc::clone(&element.current_tween).animate(controller.animation());
     let registry = Arc::new(DirtyRegistry::new());
@@ -913,7 +917,7 @@ fn element_unmount_mid_fade_releases_current_and_outgoing_subtrees() {
 // Render-only cross-fade ticks ride the paint-only dirty path (audit H9)
 // ====================================================================
 
-/// Audit H9: both cross-fade controllers are `schedules_layout = false`
+/// Audit H9: both cross-fade controllers fire on `Lane::Paint`
 /// and their values are consumed only in `render()` (alpha multiplies),
 /// so every mid-fade tick must mark the element **paint-only**, never
 /// rebuild-dirty. The rebuild route ran recompose + reconcile + layout

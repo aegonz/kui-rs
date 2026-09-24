@@ -22,7 +22,7 @@ fn setup_test_context() -> (MountContext, mpsc::Receiver<()>) {
 }
 
 /// Build a `MountContext` wired with a `DirtyRegistry` + current
-/// element id so `observe_animation` returns `Some(handle)`. Also
+/// element id so `observe` returns `Some(handle)`. Also
 /// returns the registry handle so the test can poll it.
 fn setup_observable_context() -> (
     MountContext,
@@ -558,7 +558,7 @@ async fn test_cancellable_task_cancel_idempotent() {
     assert!(task.is_cancelled());
 }
 
-// ----- observe_animation -----
+// ----- observe -----
 
 #[tokio::test]
 async fn observe_animation_marks_current_element_dirty_when_controller_advances() {
@@ -576,10 +576,14 @@ async fn observe_animation_marks_current_element_dirty_when_controller_advances(
     let (sched_tx, _sched_rx) = mpsc::channel(8);
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
 
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let anim = controller.animation();
     let handle = ctx
-        .observe_animation(&anim)
+        .observe(&anim, crate::frame::Lane::Rebuild)
         .expect("observable context returns Some");
 
     // No fires yet — controller hasn't advanced.
@@ -628,10 +632,14 @@ async fn observe_animation_returns_none_without_dirty_registry() {
     let clock = Arc::new(FakeAnimationClock::new(Instant::now()));
     let (sched_tx, _sched_rx) = mpsc::channel(8);
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let anim = controller.animation();
 
-    assert!(ctx.observe_animation(&anim).is_none());
+    assert!(ctx.observe(&anim, crate::frame::Lane::Rebuild).is_none());
 }
 
 #[tokio::test]
@@ -650,10 +658,14 @@ async fn observe_animation_returns_none_without_current_element_id() {
     let clock = Arc::new(FakeAnimationClock::new(Instant::now()));
     let (sched_tx, _sched_rx) = mpsc::channel(8);
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let anim = controller.animation();
 
-    assert!(ctx.observe_animation(&anim).is_none());
+    assert!(ctx.observe(&anim, crate::frame::Lane::Rebuild).is_none());
 }
 
 // ----- on_frame / request_layout -----
@@ -694,4 +706,28 @@ async fn request_layout_is_an_attributed_layout_target() {
         .fire_at(ctx.scheduler().current_frame_time());
     assert!(fired.lanes.contains(Lane::Layout));
     assert_eq!(fired.layout_targets, vec![id]);
+}
+
+/// KUI v2 V1: a Layout-lane observation attributes a relayout to the element
+/// and repaints it, with no rebuild mark. AnimatedSize ticks therefore re-lay
+/// only their own relayout boundary (PERF-06).
+#[tokio::test]
+async fn a_layout_lane_observation_attributes_a_relayout_without_a_rebuild() {
+    use crate::animation::{AnimationClock, AnimationController, FakeAnimationClock};
+    use crate::frame::{Activity, Lane};
+    use crate::scheduler::SchedulerBinding;
+    use std::time::Instant;
+
+    let (ctx, registry, _rx, id) = setup_observable_context();
+    let clock = Arc::new(FakeAnimationClock::new(Instant::now()));
+    let (sched_tx, _sched_rx) = mpsc::channel(8);
+    let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
+    let controller = AnimationController::new(&binding, Lane::Layout, Activity::Essential);
+    let _subscription = ctx
+        .observe(&controller.animation(), Lane::Layout)
+        .expect("observable context returns Some");
+    controller.set_value(0.5);
+    assert!(registry.is_layout_changed(id));
+    assert!(registry.is_paint_only(id));
+    assert!(!registry.has_rebuild_dirty());
 }

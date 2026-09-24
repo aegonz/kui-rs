@@ -28,7 +28,7 @@
 //! [`Arc<Tween<f32>>`] + [`Arc<dyn Animation<f32>>`]. The
 //! controller's progress (`0 → 1`) feeds the tween, whose endpoints
 //! carry the visual alpha (from / to). Value-change listeners installed
-//! via [`MountContext::observe_animation_paint`] mark the element
+//! via [`MountContext::observe`] on `Lane::Paint` mark the element
 //! **paint-only** (ADR-032 / audit H9) — the alphas are consumed solely
 //! in `render()`, so each tick repaints from the retained primitive
 //! cache without recompose/reconcile/layout. The outgoing cell's drop
@@ -162,7 +162,11 @@ where
 
             // ─── Wire the NEW incoming animation. ───
             if let Some(scheduler) = element.scheduler.clone() {
-                let new_controller = AnimationController::with_options(&scheduler, 0.0, 1.0, false);
+                let new_controller = AnimationController::new(
+                    &scheduler,
+                    crate::frame::Lane::Paint,
+                    crate::frame::Activity::Essential,
+                );
                 let new_animation: Arc<dyn Animation<f32>> =
                     Arc::clone(&element.current_tween).animate(new_controller.animation());
                 let new_subscription = element
@@ -339,7 +343,7 @@ pub struct AnimatedContentElement<Key: Clone + PartialEq + Send + 'static> {
     current_controller: Option<AnimationController>,
     /// Typed animation produced by `current_tween.animate(controller.animation())`.
     current_animation: Option<Arc<dyn Animation<f32>>>,
-    /// Listener handle from [`MountContext::observe_animation_paint`].
+    /// Listener handle from [`MountContext::observe`] on `Lane::Paint`.
     /// Drop unsubscribes the dirty-mark callback.
     current_subscription: Option<ListenerHandle>,
     outgoing: Option<OutgoingCell>,
@@ -517,14 +521,18 @@ impl<Key: Clone + PartialEq + Send + 'static> Lifecycle for AnimatedContentEleme
         let scheduler = Arc::clone(ctx.scheduler());
         let dirty_registry = ctx.dirty_registry().cloned();
 
-        let controller = AnimationController::with_options(&scheduler, 0.0, 1.0, false);
+        let controller = AnimationController::new(
+            &scheduler,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         let animation: Arc<dyn Animation<f32>> =
             Arc::clone(&self.current_tween).animate(controller.animation());
         // Paint-only subscription (ADR-032 / audit H9): the alpha is
         // consumed solely in `render()`. The outgoing drop is triggered
         // by a status listener at fade completion, not by per-tick
         // rebuilds.
-        self.current_subscription = ctx.observe_animation_paint(&animation);
+        self.current_subscription = ctx.observe(&animation, crate::frame::Lane::Paint);
         self.current_controller = Some(controller);
         self.current_animation = Some(animation);
         self.scheduler = Some(scheduler);

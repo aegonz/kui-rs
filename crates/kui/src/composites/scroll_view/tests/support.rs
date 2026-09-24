@@ -12,7 +12,7 @@ pub(super) use std::time::Duration;
 
 pub(super) use tokio::sync::mpsc;
 
-pub(super) use crate::animation::{AnimationClock, AnimationInvalidation, FakeAnimationClock};
+pub(super) use crate::animation::{AnimationClock, FakeAnimationClock};
 pub(super) use crate::component::{Empty, EventTimestamp, PointerGestureEvent, RectView};
 pub(super) use crate::environment::Environment;
 pub(super) use crate::input::{ScrollDelta, TouchPhase};
@@ -46,17 +46,20 @@ pub(super) fn attach_scrollbar_animators_with_registry(
     element.scrollbar_opacity.attach_explicit(
         &binding,
         Some((Arc::clone(&registry), id)),
-        AnimationInvalidation::Paint,
+        crate::frame::Lane::Paint,
+        crate::frame::Activity::Essential,
     );
     element.scrollbar_strip_thickness.attach_explicit(
         &binding,
         Some((Arc::clone(&registry), id)),
-        AnimationInvalidation::Paint,
+        crate::frame::Lane::Paint,
+        crate::frame::Activity::Essential,
     );
     element.scrollbar_track_alpha.attach_explicit(
         &binding,
         Some((Arc::clone(&registry), id)),
-        AnimationInvalidation::Paint,
+        crate::frame::Lane::Paint,
+        crate::frame::Activity::Essential,
     );
     element.scheduler = Some(Arc::clone(&binding));
     (binding, registry)

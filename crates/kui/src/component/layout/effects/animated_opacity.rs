@@ -8,9 +8,7 @@
 //! exit preserve identical timing, delay, repetition, and physics.
 
 use super::reconcile_child;
-use crate::animation::{
-    AnimatedField, AnimationChannel, AnimationInvalidation, AnimationSpec, Transaction,
-};
+use crate::animation::{AnimatedField, AnimationChannel, AnimationSpec, Transaction};
 use crate::component::ElementNode;
 use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::dirty::DirtyFlags;
@@ -209,7 +207,11 @@ impl Element for AnimatedOpacityElement {
 
 impl Lifecycle for AnimatedOpacityElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
-        self.animated.attach(ctx, AnimationInvalidation::Paint);
+        self.animated.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {

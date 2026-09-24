@@ -78,7 +78,11 @@ fn poll_once<F: Future>(future: &mut F) -> Option<F::Output> {
 #[test]
 fn animate_to_accepts_resolved_spec() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let spec = AnimationSpec::linear(Duration::from_millis(100))
         .delay(Duration::from_millis(20))
         .unwrap();
@@ -96,7 +100,11 @@ fn animate_to_accepts_resolved_spec() {
 #[test]
 fn retargeted_spring_preserves_current_value_and_velocity() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     controller.animate_to(100.0, resolve(&AnimationSpec::spring(spring())));
     pump(&binding, t0);
     pump(&binding, t0 + Duration::from_millis(80));
@@ -118,7 +126,13 @@ fn retargeted_spring_preserves_current_value_and_velocity() {
 #[test]
 fn animate_with_decay_hands_boundary_velocity_to_reentrant_spring() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::with_bounds(&binding, 0.0, 100.0);
+    let controller = AnimationController::with_bounds(
+        &binding,
+        0.0,
+        100.0,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let handed_velocity = Arc::new(AtomicU64::new(0));
     let handed_velocity_listener = Arc::clone(&handed_velocity);
     let driver = controller.clone();
@@ -154,7 +168,11 @@ fn animate_with_decay_hands_boundary_velocity_to_reentrant_spring() {
 #[test]
 fn delayed_spring_does_not_reuse_stale_velocity() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     controller.animate_with(FrictionSimulation::new(1.0, 0.0, 200.0));
     pump(&binding, t0);
     pump(&binding, t0 + Duration::from_millis(20));
@@ -175,7 +193,11 @@ fn delayed_spring_does_not_reuse_stale_velocity() {
 #[test]
 fn forever_spec_marks_ticker_continuous_automatically() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let forever = AnimationSpec::linear(Duration::from_millis(10))
         .repeat_forever(true)
         .unwrap();
@@ -188,7 +210,11 @@ fn forever_spec_marks_ticker_continuous_automatically() {
 #[test]
 fn forever_animation_future_stays_pending_until_canceled() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let forever = AnimationSpec::linear(Duration::from_millis(10))
         .repeat_forever(true)
         .unwrap();
@@ -203,7 +229,11 @@ fn forever_animation_future_stays_pending_until_canceled() {
 #[test]
 fn set_value_of_same_sample_still_cancels_active_animation() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let mut future = controller.animate_to(1.0, linear(Duration::from_millis(100)));
     controller.set_value(controller.value());
 
@@ -216,7 +246,11 @@ fn set_value_of_same_sample_still_cancels_active_animation() {
 #[test]
 fn replacement_cancels_previous_future_exactly_once() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let mut first = controller.animate_to(1.0, linear(Duration::from_millis(100)));
     let mut second = controller.animate_to(2.0, linear(Duration::from_millis(100)));
     assert_eq!(poll_once(&mut first), Some(AnimationCompletion::Canceled));
@@ -228,7 +262,11 @@ fn replacement_cancels_previous_future_exactly_once() {
 #[test]
 fn stop_clears_cached_velocity() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     controller.animate_with(FrictionSimulation::new(1.0, 0.0, 200.0));
     pump(&binding, t0);
     pump(&binding, t0 + Duration::from_millis(20));
@@ -241,7 +279,11 @@ fn stop_clears_cached_velocity() {
 #[test]
 fn zero_duration_spec_completes_without_registering_ticker() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let mut future = controller.animate_to(0.75, linear(Duration::ZERO));
 
     assert_eq!(controller.value(), 0.75);
@@ -254,7 +296,11 @@ fn zero_duration_spec_completes_without_registering_ticker() {
 #[test]
 fn autoreverse_terminal_status_matches_final_leg() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let spec = AnimationSpec::linear(Duration::from_millis(10))
         .repeat(1, true)
         .unwrap();
@@ -269,7 +315,11 @@ fn autoreverse_terminal_status_matches_final_leg() {
 #[test]
 fn status_listener_can_reentrantly_install_next_simulation() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let restarted = Arc::new(AtomicBool::new(false));
     let restarted_listener = Arc::clone(&restarted);
     let driver = controller.clone();
@@ -294,7 +344,11 @@ fn status_listener_can_reentrantly_install_next_simulation() {
 #[test]
 fn same_direction_replacement_does_not_repeat_the_status_notification() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let statuses = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&statuses);
     let _status = controller.add_status_listener(move |status| {
@@ -310,7 +364,11 @@ fn same_direction_replacement_does_not_repeat_the_status_notification() {
 #[test]
 fn immediate_run_at_the_current_terminal_does_not_repeat_status() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     controller.set_value(1.0);
     let statuses = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&statuses);
@@ -326,7 +384,11 @@ fn immediate_run_at_the_current_terminal_does_not_repeat_status() {
 #[test]
 fn terminal_status_is_suppressed_when_value_listener_replaces_the_run() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let statuses = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&statuses);
     let _status = controller.add_status_listener(move |status| {
@@ -353,7 +415,11 @@ fn terminal_status_is_suppressed_when_value_listener_replaces_the_run() {
 #[test]
 fn superseded_candidate_ticker_cannot_overwrite_the_current_run_ticker() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let (first_installed_tx, first_installed_rx) = std::sync::mpsc::channel();
     let release_first = Arc::new(Barrier::new(2));
     let release_hook = Arc::clone(&release_first);
@@ -405,7 +471,11 @@ fn superseded_candidate_ticker_cannot_overwrite_the_current_run_ticker() {
 fn concurrent_starts_leave_exactly_one_progressing_owned_ticker() {
     const RUNS: usize = 16;
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let start = Arc::new(Barrier::new(RUNS + 1));
     let mut joins = Vec::with_capacity(RUNS);
     for index in 0..RUNS {
@@ -455,7 +525,11 @@ fn assert_cancellation_racing_ticker_publication_leaves_no_orphan(
     cancel: impl FnOnce(AnimationController) + Send + 'static,
 ) {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let (run_ready_tx, run_ready_rx) = std::sync::mpsc::channel();
     let release_run = Arc::new(Barrier::new(2));
     let release_run_hook = Arc::clone(&release_run);
@@ -559,7 +633,11 @@ impl Simulation for CountingSimulation {
 #[test]
 fn one_controller_tick_evaluates_simulation_exactly_once() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let samples = Arc::new(AtomicUsize::new(0));
     controller.animate_with(CountingSimulation {
         samples: Arc::clone(&samples),
@@ -573,7 +651,11 @@ fn one_controller_tick_evaluates_simulation_exactly_once() {
 #[test]
 fn common_listener_fanout_does_not_heap_allocate() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let fired = Arc::new(AtomicU32::new(0));
     let handles: Vec<_> = (0..4)
         .map(|_| {
@@ -608,7 +690,11 @@ fn common_listener_fanout_does_not_heap_allocate() {
 #[test]
 fn large_listener_fanout_uses_one_exact_snapshot_allocation() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let fired = Arc::new(AtomicU32::new(0));
     let handles: Vec<_> = (0..50)
         .map(|_| {
@@ -640,7 +726,11 @@ fn large_listener_fanout_uses_one_exact_snapshot_allocation() {
 #[test]
 fn value_and_status_listeners_keep_drop_scoped_lifetimes() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let values = Arc::new(AtomicU32::new(0));
     let statuses = Arc::new(AtomicU32::new(0));
     let value_handle = {
@@ -672,7 +762,11 @@ fn always_stopped_animation_reports_a_terminal_status() {
 #[test]
 fn controller_starts_at_rest_on_its_lower_bound() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
 
     assert_eq!(controller.value(), 0.0);
     assert_eq!(controller.velocity(), 0.0);
@@ -683,7 +777,11 @@ fn controller_starts_at_rest_on_its_lower_bound() {
 #[test]
 fn finite_future_resolves_only_after_the_terminal_sample() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let mut future = controller.animate_to(1.0, linear(Duration::from_millis(20)));
     assert_eq!(poll_once(&mut future), None);
 
@@ -698,7 +796,11 @@ fn finite_future_resolves_only_after_the_terminal_sample() {
 #[test]
 fn set_value_to_terminal_cancels_the_run_and_publishes_terminal_status() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let mut future = controller.animate_to(0.5, linear(Duration::from_millis(100)));
 
     controller.set_value(1.0);
@@ -711,7 +813,11 @@ fn set_value_to_terminal_cancels_the_run_and_publishes_terminal_status() {
 #[test]
 fn dropping_the_last_controller_cancels_its_future() {
     let (binding, _t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let mut future = controller.animate_to(1.0, linear(Duration::from_millis(100)));
 
     drop(controller);
@@ -722,7 +828,11 @@ fn dropping_the_last_controller_cancels_its_future() {
 #[test]
 fn dropped_value_listener_is_pruned_without_future_callbacks() {
     let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(&binding);
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
     let callbacks = Arc::new(AtomicU32::new(0));
     let callbacks_listener = Arc::clone(&callbacks);
     let handle = controller.add_listener(move || {
@@ -738,4 +848,25 @@ fn dropped_value_listener_is_pruned_without_future_callbacks() {
     pump(&binding, t0 + Duration::from_millis(10));
     pump(&binding, t0 + Duration::from_millis(20));
     assert_eq!(callbacks.load(Ordering::Relaxed), before_drop);
+}
+
+/// KUI v2 V1: a running controller fires the lane it was built with, and a
+/// settled one is not demand.
+#[test]
+fn a_running_controller_fires_its_lane_until_it_settles() {
+    use crate::frame::{Activity, Lane};
+
+    let (binding, t0) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
+    drop(controller.animate_to(1.0, linear(Duration::from_millis(32))));
+    let fired = binding.fire_at(t0);
+    assert!(fired.lanes.contains(Lane::Paint));
+    assert!(!fired.lanes.contains(Lane::Layout));
+    let _ = binding.fire_at(t0 + Duration::from_millis(16));
+    let _ = binding.fire_at(t0 + Duration::from_millis(32));
+    assert!(!controller.is_animating());
+    assert!(
+        binding.fire_at(t0 + Duration::from_millis(48)).is_empty(),
+        "a settled controller is not demand"
+    );
 }

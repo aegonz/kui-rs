@@ -61,7 +61,7 @@ use super::{
     GridContentUpdate, GridIdentityError, GridPosition, GridWindow, TableIndex,
     calculate_grid_window,
 };
-use crate::animation::{AnimatedField, AnimationInvalidation};
+use crate::animation::AnimatedField;
 
 /// Default cache margin (px) realized beyond each viewport edge.
 const DEFAULT_CACHE_MARGIN: f32 = 200.0;
@@ -4058,12 +4058,21 @@ impl Lifecycle for VirtualGridElement {
         }
 
         // Attach scrollbar fade animators.
-        self.scrollbar_opacity
-            .attach(ctx, AnimationInvalidation::Paint);
-        self.scrollbar_strip_thickness
-            .attach(ctx, AnimationInvalidation::Paint);
-        self.scrollbar_track_alpha
-            .attach(ctx, AnimationInvalidation::Paint);
+        self.scrollbar_opacity.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        self.scrollbar_strip_thickness.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        self.scrollbar_track_alpha.attach(
+            ctx,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
 
         // Retain the mount context so cells built after this point (a scroll or
         // rebuild pulls them in via `update_visible_range`) can be deep-mounted
