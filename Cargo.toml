@@ -17,7 +17,6 @@ kui-calendar = { path = "crates/kui-calendar" }
 kui-coordination = { path = "crates/kui-coordination" }
 kui-dashboard = { path = "crates/kui-dashboard" }
 kui-macros = { path = "crates/kui-macros" }
-kui-notifications = { path = "crates/kui-notifications" }
 kui-test = { path = "crates/kui-test" }
 kui-perf-schema = { path = "crates/kui-perf-schema" }
 winit = "0.30"
@@ -79,7 +78,6 @@ objc2-foundation = { version = "0.2", features = [
     "NSURL",
     "NSData",
 ] }
-block2 = "0.5"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 criterion = "0.8"

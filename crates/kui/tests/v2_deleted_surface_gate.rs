@@ -44,6 +44,9 @@ const DELETED: &[(&str, &str)] = &[
     ("AsyncValidator", "X01 forms"),
     ("BoxValidationFuture", "X01 forms"),
     ("form_field", "X01 forms"),
+    ("kui-notifications", "X01 kui-notifications"),
+    ("kui_notifications", "X01 kui-notifications"),
+    ("ToastCenter", "X01 kui-notifications"),
 ];
 
 /// Directories scanned, relative to the workspace root.

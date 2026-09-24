@@ -459,9 +459,6 @@ pub use reactive::{DirtyRegistry, ReactiveContext, ReactiveValue};
 pub use reconciler::Reconciler;
 
 /// Overlay system for modals, popups, and tooltips.
-///
-/// Toast notifications now live in the dedicated `kui-notifications` crate;
-/// see its docs for OS-routed and in-app rendering.
 pub use overlay::{
     Modal, ModalElement, OverlayDismissCallback, OverlayId, OverlayKind, OverlayRequest,
     OverlayRequestKey, OverlayShowOptions, OverlayViewFactory, Placement, Popup, PopupElement,
