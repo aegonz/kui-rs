@@ -10,8 +10,6 @@
 //! every other waker — see [[adr-008-unify-request-a-frame]].
 
 use rustc_hash::{FxHashMap, FxHashSet};
-#[cfg(feature = "metrics")]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::animation::{Transaction, current_transaction};
@@ -82,12 +80,6 @@ pub struct DirtyRegistry {
     /// the host on the clean → dirty edge; pending marks are the host's
     /// demand, not a request.
     redraw_signal: Option<RedrawSignal>,
-    /// Monotonic count of mark calls on every lane [`Self::has_dirty`] reads
-    /// (KUI v2 V0 link-slot demand, `metrics`). Redundant marks count too, so
-    /// a mark that lands on already-dirty state still advances it. Shared by
-    /// clones.
-    #[cfg(feature = "metrics")]
-    mark_generation: Arc<AtomicU64>,
 }
 
 impl DirtyRegistry {
@@ -104,8 +96,6 @@ impl DirtyRegistry {
             layout_changed: Arc::new(RwLock::new(FxHashSet::default())),
             pending_transactions: Arc::new(RwLock::new(FxHashMap::default())),
             redraw_signal: None,
-            #[cfg(feature = "metrics")]
-            mark_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -130,8 +120,6 @@ impl DirtyRegistry {
             layout_changed: Arc::new(RwLock::new(FxHashSet::default())),
             pending_transactions: Arc::new(RwLock::new(FxHashMap::default())),
             redraw_signal: Some(signal),
-            #[cfg(feature = "metrics")]
-            mark_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -145,8 +133,6 @@ impl DirtyRegistry {
     #[inline]
     pub fn mark_dirty(&self, id: ElementId) {
         metrics().inc_dirty_mark();
-        #[cfg(feature = "metrics")]
-        self.bump_mark_generation();
         self.record_current_transaction(id);
         self.insert_and_signal(id);
     }
@@ -182,8 +168,6 @@ impl DirtyRegistry {
         // calls did.
         metrics().inc_dirty_mark();
         metrics().inc_dirty_mark();
-        #[cfg(feature = "metrics")]
-        self.bump_mark_generation();
 
         let became_first_visual_dirty = match kind {
             DirtyKind::Rebuild => {
@@ -223,8 +207,6 @@ impl DirtyRegistry {
     #[inline]
     fn mark_paint_only(&self, id: ElementId) {
         metrics().inc_dirty_mark();
-        #[cfg(feature = "metrics")]
-        self.bump_mark_generation();
         let became_first_dirty = {
             // Lock order: inner → paint_only. Accessibility is deliberately
             // excluded from this wake edge because its later frame phase must
@@ -333,8 +315,6 @@ impl DirtyRegistry {
     #[inline]
     pub fn record_accessibility_changed(&self, id: ElementId) {
         metrics().inc_dirty_mark();
-        #[cfg(feature = "metrics")]
-        self.bump_mark_generation();
         let became_first_dirty = {
             let inner = self.inner.read().unwrap();
             let paint = self.paint_only.read().unwrap();
@@ -428,8 +408,6 @@ impl DirtyRegistry {
     #[inline]
     pub fn mark_dirty_animation(&self, id: ElementId) {
         metrics().inc_dirty_mark();
-        #[cfg(feature = "metrics")]
-        self.bump_mark_generation();
         self.insert_and_signal(id);
     }
 
@@ -449,23 +427,6 @@ impl DirtyRegistry {
             }
             Lane::Rebuild => self.mark_dirty_animation(id),
         }
-    }
-
-    /// The mark generation: how many mark calls this registry (and its
-    /// clones) has taken on any lane [`Self::has_dirty`] reads. A frame reads
-    /// it before and after `SchedulerBinding::handle_begin_frame` to learn
-    /// whether the tick's fired tickers produced content (KUI v2 V0
-    /// link-slot demand, `metrics`).
-    #[cfg(feature = "metrics")]
-    #[inline]
-    pub(crate) fn mark_generation(&self) -> u64 {
-        self.mark_generation.load(Ordering::Relaxed)
-    }
-
-    #[cfg(feature = "metrics")]
-    #[inline]
-    fn bump_mark_generation(&self) {
-        self.mark_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Shared implementation of the lock + insert + redraw-signal
@@ -646,8 +607,6 @@ impl Clone for DirtyRegistry {
             layout_changed: self.layout_changed.clone(),
             pending_transactions: self.pending_transactions.clone(),
             redraw_signal: self.redraw_signal.clone(),
-            #[cfg(feature = "metrics")]
-            mark_generation: self.mark_generation.clone(),
         }
     }
 }
@@ -659,38 +618,6 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
-
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn every_mark_path_advances_the_shared_mark_generation() {
-        let registry = DirtyRegistry::new();
-        let clone = registry.clone();
-        let id = ElementId::new();
-        let mut expected = registry.mark_generation();
-        let marks: [&dyn Fn(&DirtyRegistry); 7] = [
-            &|r| r.mark_dirty(id),
-            &|r| r.mark_dirty_animation(id),
-            &|r| r.mark_dirty_with_kind(id, DirtyKind::Paint),
-            &|r| r.mark_dirty_with_kind(id, DirtyKind::Rebuild),
-            &|r| r.mark_dirty_with_kind_and_accessibility(id, DirtyKind::Paint),
-            &|r| r.mark_dirty_with_kind_and_accessibility(id, DirtyKind::Rebuild),
-            &|r| r.record_accessibility_changed(id),
-        ];
-        for mark in marks {
-            // Redundant marks on already-dirty state advance it too.
-            mark(&clone);
-            expected += 1;
-            assert_eq!(registry.mark_generation(), expected);
-        }
-        registry.record_layout_changed(id);
-        let _ = registry.drain_all();
-        registry.clear();
-        assert_eq!(
-            registry.mark_generation(),
-            expected,
-            "layout-changed records, drains and clears are not marks"
-        );
-    }
 
     #[test]
     fn test_new_is_empty() {

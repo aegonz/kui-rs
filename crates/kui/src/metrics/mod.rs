@@ -82,13 +82,11 @@
 //!   records. Only `Submitted` records feed the input-latency histograms.
 //! - **Link-slot demand.** Demand is ADR-047's "pending content or
 //!   unprocessed input", noted where it arises: redraw-requesting input at
-//!   its dequeue, a ticker that became due while the produce loop slept, the
-//!   clean-frame gate's render-forcing inputs at a wake, and content already
-//!   pending after a publish. `needs_render` alone is not demand. V0 has no
-//!   lanes, so it approximates ADR-047's fired-lane rule: a tick produced
-//!   content when the dirty registry's mark generation (a counter that exists
-//!   only with `metrics`) advanced across `handle_begin_frame`. That lane
-//!   stays demanded from the frame's start
+//!   its dequeue, a registration that became due while the produce loop
+//!   slept, the frame riders at a wake, and content already pending after a
+//!   publish. `needs_render` alone is not demand. A frame whose
+//!   `SchedulerBinding::fire` fired a lane (ADR-047 rule 2) keeps that lane
+//!   demanded from the frame's start
 //!   (`WindowTimings::note_produced_keeping_demand`) until a later wake
 //!   produces or clean-skips, or is released at the publish when no wake
 //!   will follow. An occluded window demands nothing.
@@ -103,9 +101,6 @@
 //!     (`late_presents` counts it). Read hitches from the present-interval
 //!     distribution in the ring, and `slots_missed` for demand-miss rates.
 //!   - A lane that stops producing content adds at most one miss per end.
-//!   - A passive layout-affecting ticker reads as demand.
-//!   - A mark from another thread that lands during the tick counts as the
-//!     tick's.
 //!   - The render thread can commit a present between the publish and the
 //!     post-publish demand note. The slots up to that commit then
 //!     undercount pending content, or overcount a released lane, by at most
