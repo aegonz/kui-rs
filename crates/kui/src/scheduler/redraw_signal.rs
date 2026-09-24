@@ -69,6 +69,12 @@ impl RedrawSignal {
     pub(crate) fn wake(&self) {
         self.scheduler.wake();
     }
+
+    /// Whether both signals reach the same window's scheduler.
+    #[inline]
+    pub(crate) fn same_window(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.scheduler, &other.scheduler)
+    }
 }
 
 impl std::fmt::Debug for RedrawSignal {

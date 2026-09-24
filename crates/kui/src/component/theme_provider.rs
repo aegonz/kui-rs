@@ -10,7 +10,7 @@ use crate::component::retained::RetainedRemovals;
 use crate::component::traits::{
     AnyView, Element, EventContext, EventHandler, EventOutcome, InputEvent, Lifecycle, View,
 };
-use crate::environment::{AnyThemeController, Environment, ThemeController};
+use crate::environment::{AnyThemeController, Environment, ThemeController, ThemeSignalHandle};
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, Point, Rect, Size};
 use crate::reconciler::Reconciler;
@@ -40,9 +40,9 @@ impl<Content: View> View for ThemeProvider<Content> {
     type Element = ThemeProviderElement;
 
     fn build(&self, ctx: &mut BuildContext) -> Self::Element {
-        if let Some(signal) = ctx.redraw_signal() {
-            self.controller.attach_redraw_signal(signal.clone());
-        }
+        let theme_signal = ctx
+            .redraw_signal()
+            .map(|signal| self.controller.attach_redraw_signal(signal.clone()));
 
         let mut env = ctx.environment().child();
         self.controller.install(&mut env);
@@ -52,6 +52,7 @@ impl<Content: View> View for ThemeProvider<Content> {
             id: ElementId::new(),
             child,
             controller: self.controller.clone(),
+            theme_signal,
             env_cache: crate::environment::ScopedEnvCache::new(),
             layout_env_cache: crate::environment::ScopedEnvCache::new(),
             last_layout_revision: None,
@@ -74,7 +75,7 @@ impl<Content: View> View for ThemeProvider<Content> {
         ctx: &mut BuildContext,
     ) -> crate::component::RebuildOutcome {
         if let Some(signal) = ctx.redraw_signal() {
-            self.controller.attach_redraw_signal(signal.clone());
+            element.theme_signal = Some(self.controller.attach_redraw_signal(signal.clone()));
         }
 
         let mut env = ctx.environment().child();
@@ -108,6 +109,8 @@ pub struct ThemeProviderElement {
     id: ElementId,
     child: ElementNode,
     controller: Arc<dyn AnyThemeController>,
+    /// This provider's redraw registration on `controller`, detached on drop.
+    theme_signal: Option<ThemeSignalHandle>,
     /// Identity-stable child-env cache for the render walk (audit
     /// C-022). Keyed on the controller's live `revision()`, so theme
     /// switches invalidate without a rebuild.
@@ -338,5 +341,24 @@ mod tests {
             env.app_theme::<TestTheme>().map(|theme| theme.0),
             Some("parent")
         );
+    }
+
+    /// V0 grew the controller's signal list by one entry per build and per
+    /// rebuild. A provider now keeps one entry per window, and dropping it
+    /// detaches that entry.
+    #[test]
+    fn rebuilding_a_provider_keeps_one_theme_signal_per_window() {
+        let controller = controller(Palette::Child);
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut ctx = h.build_context(&env);
+        let view = ThemeProvider::new(ProbeView, controller.clone());
+        let mut element = view.build(&mut ctx);
+        for _ in 0..100 {
+            let _ = view.rebuild(&mut element, &mut ctx);
+        }
+        assert_eq!(controller.redraw_signal_count(), 1);
+        drop(element);
+        assert_eq!(controller.redraw_signal_count(), 0);
     }
 }

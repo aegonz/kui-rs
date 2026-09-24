@@ -320,6 +320,8 @@ pub struct ViewContainer {
     environment: Environment,
     /// Optional live app theme controller.
     theme_controller: Option<Arc<dyn AnyThemeController>>,
+    /// The window's registration on `theme_controller`, detached on drop.
+    theme_signal: Option<crate::environment::ThemeSignalHandle>,
     /// Last installed theme revision.
     theme_revision: u64,
     /// Current window/container size.
@@ -747,6 +749,7 @@ impl ViewContainer {
             focus_manager: FocusManager::new(),
             environment: root_environment(Environment::new()),
             theme_controller: None,
+            theme_signal: None,
             theme_revision: 0,
             size: Size::ZERO,
             root_bounds: Rect::ZERO,
@@ -908,6 +911,7 @@ impl ViewContainer {
             focus_manager: FocusManager::new(),
             environment,
             theme_controller: None,
+            theme_signal: None,
             theme_revision: 0,
             size: Size::ZERO,
             root_bounds: Rect::ZERO,
@@ -1425,7 +1429,7 @@ impl ViewContainer {
 
     /// Install a live theme controller for this container.
     pub fn set_theme_controller(&mut self, controller: Arc<dyn AnyThemeController>) {
-        controller.attach_redraw_signal(self.redraw_signal.clone());
+        self.theme_signal = Some(controller.attach_redraw_signal(self.redraw_signal.clone()));
         controller.install(&mut self.environment);
         self.theme_revision = controller.revision();
         self.theme_controller = Some(controller);

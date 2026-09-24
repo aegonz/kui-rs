@@ -3,8 +3,8 @@
 //! KUI owns the propagation, invalidation, and system color-scheme handling.
 //! Applications own their concrete palette enum, theme data, and resolver.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -311,16 +311,57 @@ fn apply_control_size_to_button(mut style: ButtonStyle, ctx: &StyleContext) -> B
     style
 }
 
+/// One window's theme redraw entry, shared by `refs` handles.
+struct ThemeSignalEntry {
+    id: u64,
+    signal: crate::scheduler::RedrawSignal,
+    refs: usize,
+}
+
+/// A theme controller's redraw registration (KUI v2 V1).
+///
+/// Dropping it detaches the signal. Handles for the same window share one
+/// entry, so a provider that re-attaches on every rebuild keeps exactly one
+/// entry per window.
+#[must_use = "dropping a ThemeSignalHandle detaches the theme redraw signal"]
+pub struct ThemeSignalHandle {
+    signals: Weak<Mutex<Vec<ThemeSignalEntry>>>,
+    id: u64,
+}
+
+impl Drop for ThemeSignalHandle {
+    fn drop(&mut self) {
+        let Some(signals) = self.signals.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut entries = signals.lock();
+            let Some(index) = entries.iter().position(|entry| entry.id == self.id) else {
+                return;
+            };
+            entries[index].refs -= 1;
+            (entries[index].refs == 0).then(|| entries.swap_remove(index))
+        };
+        // The signal, which holds the window's scheduler, drops after the lock.
+        drop(removed);
+    }
+}
+
+impl std::fmt::Debug for ThemeSignalHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThemeSignalHandle").finish_non_exhaustive()
+    }
+}
+
 /// Type-erased theme controller used by windows and providers.
 pub trait AnyThemeController: Send + Sync {
     /// Install the currently resolved theme into an environment.
     fn install(&self, env: &mut super::Environment);
 
-    /// Register a redraw signal for live theme changes. See
-    /// [[adr-008-unify-request-a-frame]] — the signal newtype replaces
-    /// the raw `mpsc::Sender<()>` so consumers can't accidentally call
-    /// `.send().await` and block the frame loop.
-    fn attach_redraw_signal(&self, signal: crate::scheduler::RedrawSignal);
+    /// Register a window's redraw signal for live theme changes. A change
+    /// requests a Rebuild frame. Keep the returned handle; dropping it
+    /// detaches the signal. Attaching the same window again shares its entry.
+    fn attach_redraw_signal(&self, signal: crate::scheduler::RedrawSignal) -> ThemeSignalHandle;
 
     /// Monotonic revision that changes whenever resolved visual theme changes.
     fn revision(&self) -> u64;
@@ -338,7 +379,8 @@ struct ThemeControllerInner<P, T> {
     state: RwLock<ThemeControllerState<P, T>>,
     resolver: Arc<ThemeResolver<P, T>>,
     control_installer: Option<Arc<ControlThemeInstaller<T>>>,
-    redraw_signals: Mutex<Vec<crate::scheduler::RedrawSignal>>,
+    redraw_signals: Arc<Mutex<Vec<ThemeSignalEntry>>>,
+    next_signal_id: AtomicU64,
     revision: AtomicU64,
 }
 
@@ -377,7 +419,8 @@ where
                 }),
                 resolver,
                 control_installer: None,
-                redraw_signals: Mutex::new(Vec::new()),
+                redraw_signals: Arc::new(Mutex::new(Vec::new())),
+                next_signal_id: AtomicU64::new(1),
                 revision: AtomicU64::new(1),
             }),
         }
@@ -398,7 +441,8 @@ where
                     let control_theme: Arc<dyn KuiControlTheme> = Arc::new(theme.clone());
                     env.insert(control_theme);
                 })),
-                redraw_signals: Mutex::new(Vec::new()),
+                redraw_signals: Arc::new(Mutex::new(Vec::new())),
+                next_signal_id: AtomicU64::new(1),
                 revision: AtomicU64::new(self.revision()),
             }),
         }
@@ -423,6 +467,12 @@ where
     #[inline]
     pub fn revision(&self) -> u64 {
         self.inner.revision.load(Ordering::Acquire)
+    }
+
+    /// Attached windows, for tests.
+    #[cfg(test)]
+    pub(crate) fn redraw_signal_count(&self) -> usize {
+        self.inner.redraw_signals.lock().len()
     }
 
     /// Set a full selection.
@@ -459,8 +509,8 @@ where
     fn bump_revision_and_notify(&self) {
         self.inner.revision.fetch_add(1, Ordering::AcqRel);
         let signals = self.inner.redraw_signals.lock();
-        for signal in signals.iter() {
-            signal.notify(crate::frame::Lane::Rebuild);
+        for entry in signals.iter() {
+            entry.signal.notify(crate::frame::Lane::Rebuild);
         }
     }
 }
@@ -478,13 +528,27 @@ where
         }
     }
 
-    fn attach_redraw_signal(&self, signal: crate::scheduler::RedrawSignal) {
-        // Deduplication via channel identity isn't available on
-        // `RedrawSignal` (it wraps an Arc<SchedulerBinding>). Two
-        // notifies from the same signal collapse in `request_frame`'s
-        // `has_scheduled_frame` swap anyway, so a duplicate registration
-        // costs at most one extra Arc clone in storage.
-        self.inner.redraw_signals.lock().push(signal);
+    fn attach_redraw_signal(&self, signal: crate::scheduler::RedrawSignal) -> ThemeSignalHandle {
+        let mut entries = self.inner.redraw_signals.lock();
+        let existing = entries
+            .iter()
+            .position(|entry| entry.signal.same_window(&signal));
+        let id = if let Some(index) = existing {
+            entries[index].refs += 1;
+            entries[index].id
+        } else {
+            let id = self.inner.next_signal_id.fetch_add(1, Ordering::Relaxed);
+            entries.push(ThemeSignalEntry {
+                id,
+                signal,
+                refs: 1,
+            });
+            id
+        };
+        ThemeSignalHandle {
+            signals: Arc::downgrade(&self.inner.redraw_signals),
+            id,
+        }
     }
 
     fn revision(&self) -> u64 {
@@ -593,11 +657,28 @@ mod tests {
         let controller = controller();
         let h = crate::test_redraw::test_redraw_harness();
         let mut rx = h.rx;
-        controller.attach_redraw_signal(h.signal);
+        let _theme_signal = controller.attach_redraw_signal(h.signal);
 
         controller.set_palette(Palette::B);
 
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn same_window_attaches_share_one_entry_and_detach_on_drop() {
+        let controller = controller();
+        let h = crate::test_redraw::test_redraw_harness();
+        let first = controller.attach_redraw_signal(h.signal.clone());
+        let second = controller.attach_redraw_signal(h.signal.clone());
+        assert_eq!(controller.redraw_signal_count(), 1);
+        drop(first);
+        assert_eq!(
+            controller.redraw_signal_count(),
+            1,
+            "the second handle keeps the entry"
+        );
+        drop(second);
+        assert_eq!(controller.redraw_signal_count(), 0);
     }
 
     #[test]
