@@ -51,7 +51,6 @@ mod effects;
 mod fixed_size;
 mod flex;
 mod frame;
-mod geometry_reader;
 mod grid;
 mod hstack;
 mod keyed_modifier;
@@ -94,7 +93,6 @@ pub use flex::{
     Flex, FlexElement, FlexItem, FlexItemElement, ResponsiveFlexItem, ResponsiveFlexItemElement,
 };
 pub use frame::{Frame, FrameElement, FrameSize};
-pub use geometry_reader::{GeometryProxy, GeometryReader, GeometryReaderElement};
 pub use grid::{Grid, GridArea, GridElement, Track};
 pub use hstack::{HStack, HStackElement};
 pub use keyed_modifier::{KeyedView, KeyedViewElement};

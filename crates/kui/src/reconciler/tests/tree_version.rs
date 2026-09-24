@@ -275,38 +275,48 @@ fn structural_version_pinned_on_content_change_under_responsive_flex_item() {
     );
 }
 
-/// Audit G1 residual: `LazyVStack::reconcile_retained_rows` flattened
-/// each row's [`RebuildOutcome`] to a bool, so a row-INTERNAL type
-/// switch on a same-length item update (every rendered row retained,
-/// reconciled in place) decayed to `ContentChanged` — the
-/// topology-keyed hit-test / dirty-path caches kept trusting paths the
-/// replacement just invalidated.
+/// Audit G1 residual, pinned on VirtualGrid since KUI v2 X02 deleted the
+/// list it was first found in: a cell-INTERNAL type switch on a declared
+/// content revision (every realized cell retained and reconciled in place)
+/// must surface as `StructureChanged`. Flattening the cell outcome to a bool
+/// would decay it to `ContentChanged`, and the topology-keyed hit-test /
+/// dirty-path caches would keep trusting paths the replacement just
+/// invalidated.
 #[test]
-fn structural_version_bumps_on_lazy_vstack_row_internal_type_switch() {
+fn structural_version_bumps_on_virtual_grid_cell_internal_type_switch() {
     use crate::animation::Transaction;
     use crate::component::layout::VStack;
     use crate::component::primitives::TextView;
-    use crate::composites::LazyVStack;
+    use crate::composites::{
+        AxisExtents, GridCell, GridChangeSet, GridContentUpdate, TableIndex, VirtualGrid,
+        VirtualGridElement,
+    };
     use crate::layout::LayoutOwner;
 
-    const ITEM_HEIGHT: f32 = 32.0;
+    const ROWS: u64 = 5;
+    const ROW_HEIGHT: f32 = 32.0;
 
-    /// Row with a fixed top-level type (the `view_fn` contract) whose
-    /// INTERNAL child type switches with the item value.
-    type RowView = VStack<Vec<Box<dyn AnyView>>>;
-    type RowStack = LazyVStack<i32, RowView, fn(&i32) -> RowView>;
-
-    fn row_view(item: &i32) -> RowView {
-        let leaf: Box<dyn AnyView> = if *item < 1000 {
-            Box::new(TextView::new(format!("row {item}")))
-        } else {
-            Box::new(RectView::new())
-        };
-        VStack::new(vec![leaf])
-    }
-
-    fn stack(items: Vec<i32>) -> RowStack {
-        LazyVStack::new(items, ITEM_HEIGHT, row_view as fn(&i32) -> RowView)
+    /// Every cell has the same top-level type (a boxed `VStack`) whose
+    /// INTERNAL leaf type switches with `value_offset`.
+    fn grid(value_offset: u64, revision: u64) -> VirtualGrid {
+        VirtualGrid::new(
+            AxisExtents::uniform(TableIndex::new(ROWS), f64::from(ROW_HEIGHT))
+                .expect("valid row axis"),
+            AxisExtents::uniform(TableIndex::new(1), 200.0).expect("valid column axis"),
+            move |cell| {
+                let value = cell.row.get() + value_offset;
+                let leaf: Box<dyn AnyView> = if value < 1000 {
+                    Box::new(TextView::new(format!("row {value}")))
+                } else {
+                    Box::new(RectView::new())
+                };
+                Some(GridCell::coordinate(
+                    cell,
+                    Box::new(VStack::new(vec![leaf])) as Box<dyn AnyView>,
+                ))
+            },
+        )
+        .content_update(GridContentUpdate::new(revision, GridChangeSet::reset()))
     }
 
     let env = Environment::new();
@@ -315,42 +325,42 @@ fn structural_version_bumps_on_lazy_vstack_row_internal_type_switch() {
     let mut mount_ctx = test_mount_context();
     let mut reconciler = Reconciler::for_test_only();
 
-    reconciler.reconcile(&stack((0..5).collect()), &mut build_ctx, &mut mount_ctx);
+    reconciler.reconcile(&grid(0, 0), &mut build_ctx, &mut mount_ctx);
 
-    // One bounded layout pass so the lazy windowing renders the rows
-    // (rebuild alone never materializes them).
+    // One bounded layout pass realizes the visible cells (rebuild alone
+    // never materializes them).
     {
         let root = reconciler.root_mut().expect("root mounted");
         let element = root
             .as_any_mut()
-            .downcast_mut::<<RowStack as View>::Element>()
-            .expect("root is the LazyVStack element");
+            .downcast_mut::<VirtualGridElement>()
+            .expect("root is the VirtualGrid element");
         let mut owner = LayoutOwner::new();
         let transaction = Transaction::default();
         let mut layout_ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
         Element::layout(
             element,
-            BoxConstraints::tight(Size::new(200.0, 5.0 * ITEM_HEIGHT)),
+            BoxConstraints::tight(Size::new(200.0, ROWS as f32 * ROW_HEIGHT)),
             &mut layout_ctx,
+        );
+        assert_eq!(
+            element.realized_count(),
+            5,
+            "precondition: every row is realized"
         );
     }
     let after_layout = reconciler.structural_version();
 
-    // Same-length item update: every retained row's internal leaf
-    // switches TextView -> RectView. A true topology mutation inside
-    // every visible row.
+    // Same-shape content revision: every retained cell's internal leaf
+    // switches TextView -> RectView. A true topology mutation inside every
+    // visible cell.
     reconciler.force_full_tree_reconcile();
-    reconciler.reconcile(
-        &stack((0..5).map(|v| v + 1000).collect()),
-        &mut build_ctx,
-        &mut mount_ctx,
-    );
+    reconciler.reconcile(&grid(1000, 1), &mut build_ctx, &mut mount_ctx);
 
     assert!(
         reconciler.structural_version() > after_layout,
-        "a row-internal type switch on a same-length item update must bump \
-         structural_version (before = {after_layout}, after = {}); \
-         reconcile_retained_rows flattened the row outcome to a bool",
+        "a cell-internal type switch on a content revision must bump \
+         structural_version (before = {after_layout}, after = {})",
         reconciler.structural_version()
     );
 }

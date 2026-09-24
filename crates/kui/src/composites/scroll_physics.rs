@@ -3,7 +3,8 @@
 //! Captures release velocity from a touch / trackpad / wheel gesture and
 //! plays out a decelerating coast via [`AnimationController`]-driven
 //! simulations. Designed so scroll surfaces ([`ScrollViewElement`],
-//! [`LazyVStackElement`]) can share the same state machine.
+//! [`VirtualGridElement`](crate::composites::VirtualGridElement)) can share
+//! the same state machine.
 //!
 //! # Push-based, controller-driven
 //!
@@ -784,8 +785,9 @@ impl MomentumState {
         self.start_axis(Axis::Y, current.y, target.y, &animation);
     }
 
-    /// Tween a single axis to `target_y` (typed for vertical-only callers
-    /// like LazyVStack). The x axis is left alone.
+    /// Tween the y axis to `target_y`; the x axis is left alone. Only the
+    /// vertical-only momentum tests drive a single axis.
+    #[cfg(test)]
     pub fn animate_y_to(
         &mut self,
         target_y: f32,
