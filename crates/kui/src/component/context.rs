@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::animation::{Animatable, AnimatedSignal, AnimatedSlot, AnimationPolicy, Transaction};
+use crate::animation::{AnimationPolicy, Transaction};
 use crate::component::lifecycle::ElementNode;
 use crate::component::services::ComponentServices;
 use crate::component::traits::AnyElement;
@@ -737,55 +737,6 @@ impl<'a> BuildContext<'a> {
     pub fn set_services(&mut self, services: ComponentServices) {
         self.services = Some(services);
     }
-
-    /// Create or access an [`AnimatedSignal`] in element-local state.
-    ///
-    /// On first call, allocates an animated slot initialised to `initial`,
-    /// subscribes the slot to the per-window scheduler binding, and
-    /// returns a cloneable handle. Subsequent calls return the same handle.
-    ///
-    /// # Panics
-    ///
-    /// Panics if state storage or the scheduler binding are not
-    /// configured (this is wired up automatically by the view host).
-    pub fn use_animated_state<T>(&mut self, initial: T) -> AnimatedSignal<T>
-    where
-        T: Animatable + PartialEq + 'static,
-    {
-        self.use_animated_state_keyed(0_u16, initial)
-    }
-
-    /// Like [`use_animated_state`](Self::use_animated_state) but keyed by a
-    /// stable key for use in branches and loops.
-    pub fn use_animated_state_keyed<K, T>(&mut self, key: K, initial: T) -> AnimatedSignal<T>
-    where
-        K: Hash + Eq + Send + Sync + 'static,
-        T: Animatable + PartialEq + 'static,
-    {
-        let scheduler = Arc::clone(
-            self.scheduler()
-                .expect("use_animated_state requires an attached SchedulerBinding"),
-        );
-        let registry = Arc::clone(
-            self.dirty_registry()
-                .expect("use_animated_state requires a configured DirtyRegistry"),
-        );
-        let element_id = self
-            .current_element_id()
-            .expect("use_animated_state must be called inside a View::build for a current element");
-
-        let initial_for_init = initial;
-        let (signal, slot_arc) =
-            self.element_state_keyed(key, move || Arc::new(AnimatedSlot::new(initial_for_init)));
-
-        // First call (or any rebuild before attachment runs) wires the
-        // slot's underlying field to the scheduler and installs a
-        // dirty-mark listener for the host element. `attach` is
-        // idempotent so calling it on every rebuild is safe.
-        slot_arc.attach(&scheduler, registry, element_id);
-
-        AnimatedSignal::from_signal(signal)
-    }
 }
 
 /// Context passed to [`Element::layout`](crate::component::Element::layout) and
@@ -1188,52 +1139,6 @@ mod tests {
             signal.clone(),
         )));
         BuildContext::with_state_support(env, registry, storage, signal)
-    }
-
-    #[tokio::test]
-    async fn use_animated_state_creates_signal_and_subscribes_to_scheduler() {
-        use crate::animation::AnimationChannel;
-        use std::time::{Duration, Instant};
-
-        let env = Environment::new();
-        let mut ctx = create_test_context(&env);
-        let (redraw_tx, _redraw_rx) = tokio::sync::mpsc::channel(4);
-        let t0 = Instant::now();
-        let clock = Arc::new(crate::animation::FakeAnimationClock::new(t0))
-            as Arc<dyn crate::animation::AnimationClock>;
-        let binding = SchedulerBinding::new(clock, redraw_tx);
-        ctx.set_scheduler(Arc::clone(&binding));
-
-        let id = ElementId::new();
-        ctx.set_current_element(Some(id));
-        ctx.reset_slot_counter();
-
-        let signal = ctx.use_animated_state(0.0_f32);
-        let storage = ctx
-            .state_storage()
-            .expect("state storage should be configured")
-            .clone();
-        let state_ref = StateRef::new(storage, ctx.redraw_signal().expect("redraw signal").clone());
-
-        assert_eq!(signal.target(&state_ref), 0.0);
-        let tx = crate::animation::Transaction::animated(crate::animation::AnimationSpec::tween(
-            Duration::from_millis(100),
-            crate::animation::Curve::Linear,
-        ));
-        signal.set(10.0, &tx, AnimationChannel::Opacity, &state_ref);
-
-        // Drive the binding 50ms forward through two frames.
-        binding.handle_begin_frame(t0);
-        binding.handle_post_frame_callbacks();
-        binding.handle_begin_frame(t0 + Duration::from_millis(50));
-        binding.handle_post_frame_callbacks();
-
-        let mid = signal.value(&state_ref);
-        assert!((mid - 5.0).abs() < 0.05, "expected ~5.0, got {mid}");
-
-        // Once the signal begins animating the scheduler should have a
-        // live transient callback (the controller's ticker).
-        assert!(binding.transient_callback_count() >= 1);
     }
 
     #[test]

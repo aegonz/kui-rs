@@ -71,8 +71,7 @@ pub trait VisualModifiers: View + Sized {
     /// uniforms closure via [`UniformContext::animation_value`]. The
     /// element observes every registered animation on mount and runs
     /// the closure each render to materialize fresh uniforms — animated
-    /// shaders don't need an upstream `AnimatedBuilder` to drive the
-    /// rebuild.
+    /// shaders don't need an upstream rebuild to refresh their uniforms.
     ///
     /// Use this when the shader's uniforms depend on animation values
     /// or layout size; the static [`shader_effect`](Self::shader_effect)

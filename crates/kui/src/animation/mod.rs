@@ -46,7 +46,6 @@ mod follower;
 mod keyframes;
 mod lerp;
 mod policy;
-mod signal;
 mod simulation;
 mod transaction;
 mod transition;
@@ -55,8 +54,7 @@ pub(crate) use animated_field::{AnimatedField, AnimationInvalidation};
 pub use clock::{AnimationClock, FakeAnimationClock, SystemAnimationClock};
 pub use controller::{
     AlwaysStoppedAnimation, Animation, AnimationCompletion, AnimationController, AnimationExt,
-    AnimationFuture, AnimationStatus, CurvedAnimation, ListenerHandle, ProxyAnimation,
-    ReverseAnimation, Tween,
+    AnimationFuture, AnimationStatus, CurvedAnimation, ListenerHandle, ReverseAnimation, Tween,
 };
 pub use curve::{CubicBezier, Curve, Spring};
 pub use decay::DecaySolver;
@@ -68,7 +66,6 @@ pub use keyframes::{Keyframe, KeyframeInterpolation, Keyframes};
 pub use kui_macros::Animatable;
 pub use lerp::{Animatable, AnimatableData, AnimatablePair};
 pub use policy::AnimationPolicy;
-pub use signal::{AnimatedSignal, AnimatedSlot};
 pub use simulation::{
     BoundedFrictionSimulation, CompiledTimeline, FrictionSimulation, KeyframeSimulation,
     Simulation, SimulationSample, SpringSimulation, TweenSimulation,

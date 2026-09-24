@@ -645,17 +645,6 @@ fn find_animation_contract_violations(relative: &Path, body: &str) -> Vec<Symbol
         });
     }
 
-    if relative == Path::new("composites/tween_animation_builder.rs")
-        && !compact.contains(
-            "pubfnnew(target:T,animation:AnimationSpec,channel:AnimationChannel,build:B)->Self",
-        )
-    {
-        hits.push(SymbolHit {
-            line: line_containing(&production, "fn new"),
-            symbol: "TweenAnimationBuilder::new signature",
-        });
-    }
-
     hits
 }
 
@@ -1137,12 +1126,6 @@ impl<Content: View> AnimatedOpacity<Content> {
 }
 ";
 
-    const FIXTURE_OLD_TWEEN_BUILDER_CONSTRUCTOR: &str = "\
-impl<T, B, V> TweenAnimationBuilder<T, B, V> {
-    pub fn new(target: T, duration: Duration, curve: Curve, build: B) -> Self { todo!() }
-}
-";
-
     const FIXTURE_DELETED_ANIMATION_API_IN_TESTS: &str = "\
 pub fn production_is_clean() {}
 
@@ -1305,17 +1288,6 @@ mod tests {
         assert!(
             canonical_opacity.is_empty(),
             "got hits: {canonical_opacity:?}"
-        );
-
-        let old_tween = find_animation_contract_violations(
-            Path::new("composites/tween_animation_builder.rs"),
-            FIXTURE_OLD_TWEEN_BUILDER_CONSTRUCTOR,
-        );
-        assert!(
-            old_tween
-                .iter()
-                .any(|hit| hit.symbol == "TweenAnimationBuilder::new signature"),
-            "got hits: {old_tween:?}"
         );
     }
 }

@@ -220,11 +220,11 @@ pub mod component_author {
         AccessibilityAction, AccessibilityNode, AccessibilityRole, AccessibilityState,
     };
     pub use crate::animation::{
-        Animatable, AnimatableData, AnimatablePair, AnimatedSignal, AnimatedSlot, AnimationChannel,
-        AnimationClock, AnimationPolicy, AnimationSpec, AnimationSpecError, AnimationStep,
-        BlurAmount, CubicBezier, Curve, DecaySolver, Edge, FakeAnimationClock, Keyframe,
-        KeyframeInterpolation, Keyframes, Spring, SystemAnimationClock, Transaction, Transition,
-        TransitionEffect, TransitionPhase, TransitionScale, with_animation, with_transaction,
+        Animatable, AnimatableData, AnimatablePair, AnimationChannel, AnimationClock,
+        AnimationPolicy, AnimationSpec, AnimationSpecError, AnimationStep, BlurAmount, CubicBezier,
+        Curve, DecaySolver, Edge, FakeAnimationClock, Keyframe, KeyframeInterpolation, Keyframes,
+        Spring, SystemAnimationClock, Transaction, Transition, TransitionEffect, TransitionPhase,
+        TransitionScale, with_animation, with_transaction,
     };
     pub use crate::component::{
         AnimationModifiers, AnyElement, AnyView, BuildContext, DirtyFlags, Element, EventCapture,
@@ -300,11 +300,11 @@ pub use input::{
 
 /// AnimationSpec primitives layered on the per-window scheduler binding.
 pub use animation::{
-    Animatable, AnimatableData, AnimatablePair, AnimatedSignal, AnimatedSlot, AnimationChannel,
-    AnimationClock, AnimationPolicy, AnimationSpec, AnimationSpecError, AnimationStep, BlurAmount,
-    CubicBezier, Curve, DecaySolver, Edge, FakeAnimationClock, Keyframe, KeyframeInterpolation,
-    Keyframes, Spring, SystemAnimationClock, Transaction, Transition, TransitionEffect,
-    TransitionPhase, TransitionScale, with_animation, with_transaction,
+    Animatable, AnimatableData, AnimatablePair, AnimationChannel, AnimationClock, AnimationPolicy,
+    AnimationSpec, AnimationSpecError, AnimationStep, BlurAmount, CubicBezier, Curve, DecaySolver,
+    Edge, FakeAnimationClock, Keyframe, KeyframeInterpolation, Keyframes, Spring,
+    SystemAnimationClock, Transaction, Transition, TransitionEffect, TransitionPhase,
+    TransitionScale, with_animation, with_transaction,
 };
 
 /// Window identification and configuration.

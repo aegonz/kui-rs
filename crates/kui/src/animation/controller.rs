@@ -1021,7 +1021,7 @@ impl Animation<f64> for CurvedAnimation {
 
 /// An [`Animation<T>`] that never changes value, status, or fires
 /// listeners. Useful for composition (feeding a constant into an
-/// `AnimatedBuilder`-style consumer), tests, and "off" states.
+/// animation consumer), tests, and "off" states.
 ///
 /// Mirrors Flutter's `AlwaysStoppedAnimation<T>` at
 /// `packages/flutter/lib/src/animation/animations.dart:91-123`, with
@@ -1098,136 +1098,6 @@ impl Animation<f64> for ReverseAnimation {
     }
     fn add_status_listener_boxed(&self, listener: Box<StatusListener>) -> ListenerHandle {
         self.parent.add_status_listener_boxed(listener)
-    }
-}
-
-// ----------------------------------------------------------------------------
-// ProxyAnimation
-
-/// An `Animation<f64>` whose parent can be swapped after construction.
-/// Reads `value` / `status` from the current parent, or returns
-/// sentinels (`0.0`, `Dismissed`) when no parent is set.
-///
-/// Listeners attached to the proxy are forwarded to the current
-/// parent; on parent swap, the proxy unsubscribes from the previous
-/// parent and re-subscribes to the new one so existing handles
-/// continue to fire.
-///
-/// Mirrors Flutter's `ProxyAnimation` at
-/// `packages/flutter/lib/src/animation/animations.dart:174-256`.
-pub struct ProxyAnimation {
-    state: Mutex<ProxyState>,
-}
-
-struct ProxyState {
-    parent: Option<Arc<dyn Animation<f64>>>,
-    /// Listeners registered against the proxy. When the parent
-    /// changes, each listener is re-subscribed against the new parent
-    /// so the keepalive `Arc<ValueListener>` is replaced with a fresh
-    /// subscription handle from the new parent.
-    value_listeners: Vec<std::sync::Weak<ValueListener>>,
-    status_listeners: Vec<std::sync::Weak<StatusListener>>,
-    /// Per-parent subscription tokens — dropping unregisters from the
-    /// previous parent. One handle per registered listener.
-    value_subscriptions: Vec<ListenerHandle>,
-    status_subscriptions: Vec<ListenerHandle>,
-}
-
-impl ProxyAnimation {
-    /// Build an empty proxy with no parent. Reads return `0.0` and
-    /// `Dismissed` until [`Self::set_parent`] is called.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(ProxyState {
-                parent: None,
-                value_listeners: Vec::new(),
-                status_listeners: Vec::new(),
-                value_subscriptions: Vec::new(),
-                status_subscriptions: Vec::new(),
-            }),
-        }
-    }
-
-    /// Replace the proxy's parent. Existing listeners stay registered
-    /// against the proxy; their underlying subscriptions are re-routed
-    /// to the new parent transparently.
-    pub fn set_parent(&self, parent: Option<Arc<dyn Animation<f64>>>) {
-        let mut state = self.state.lock();
-        state.parent = parent;
-        // Drop subscriptions to the previous parent.
-        state.value_subscriptions.clear();
-        state.status_subscriptions.clear();
-        if let Some(p) = state.parent.clone() {
-            // Re-subscribe live listeners against the new parent.
-            let live_value: Vec<Arc<ValueListener>> = state
-                .value_listeners
-                .iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .collect();
-            for listener in live_value {
-                state
-                    .value_subscriptions
-                    .push(p.add_listener_boxed(Box::new(move || listener())));
-            }
-            let live_status: Vec<Arc<StatusListener>> = state
-                .status_listeners
-                .iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .collect();
-            for listener in live_status {
-                state
-                    .status_subscriptions
-                    .push(p.add_status_listener_boxed(Box::new(move |s| listener(s))));
-            }
-        }
-    }
-}
-
-impl Default for ProxyAnimation {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Animation<f64> for ProxyAnimation {
-    fn value(&self) -> f64 {
-        self.state.lock().parent.as_ref().map_or(0.0, |p| p.value())
-    }
-    fn status(&self) -> AnimationStatus {
-        self.state
-            .lock()
-            .parent
-            .as_ref()
-            .map_or(AnimationStatus::Dismissed, |p| p.status())
-    }
-    fn add_listener_boxed(&self, listener: Box<ValueListener>) -> ListenerHandle {
-        let arc: Arc<ValueListener> = Arc::from(listener);
-        let mut state = self.state.lock();
-        state.value_listeners.push(Arc::downgrade(&arc));
-        if let Some(p) = state.parent.clone() {
-            let listener_clone = Arc::clone(&arc);
-            state
-                .value_subscriptions
-                .push(p.add_listener_boxed(Box::new(move || listener_clone())));
-        }
-        ListenerHandle {
-            _keepalive: ListenerKeepalive::Value(arc),
-        }
-    }
-    fn add_status_listener_boxed(&self, listener: Box<StatusListener>) -> ListenerHandle {
-        let arc: Arc<StatusListener> = Arc::from(listener);
-        let mut state = self.state.lock();
-        state.status_listeners.push(Arc::downgrade(&arc));
-        if let Some(p) = state.parent.clone() {
-            let listener_clone = Arc::clone(&arc);
-            state
-                .status_subscriptions
-                .push(p.add_status_listener_boxed(Box::new(move |s| listener_clone(s))));
-        }
-        ListenerHandle {
-            _keepalive: ListenerKeepalive::Status(arc),
-        }
     }
 }
 
