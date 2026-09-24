@@ -14,8 +14,7 @@
 //!   overrides, alignment guides.
 //! - [`VisualModifiers`]: opacity, blur, shadow, shader effects, font/color/
 //!   control-size styling, masks, overlays, popups, sheets, tooltips.
-//! - [`AnimationModifiers`]: animated values, transitions, transforms,
-//!   matched-geometry effects.
+//! - [`AnimationModifiers`]: animated values, transitions, transforms.
 //!
 //! [`ViewExt`] is a marker super-trait that combines all four; downstream
 //! callers should `use kui::prelude::*;` (or import the four sub-traits) to

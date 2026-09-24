@@ -11,10 +11,7 @@ use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::animation::{
-    Animatable, AnimatedSignal, AnimatedSlot, AnimationPolicy, MatchedGeometryKey,
-    MatchedGeometryRegistry, MatchedGeometryRole, Transaction,
-};
+use crate::animation::{Animatable, AnimatedSignal, AnimatedSlot, AnimationPolicy, Transaction};
 use crate::component::lifecycle::ElementNode;
 use crate::component::services::ComponentServices;
 use crate::component::traits::AnyElement;
@@ -99,8 +96,8 @@ pub struct BuildContext<'a> {
     /// per element. Keyed slots are excluded — see
     /// `StateStorage::record_slot_pattern`.
     used_slots: FxHashMap<ElementId, Vec<usize>>,
-    /// Per-window service handles (animation driver, matched-geometry registry,
-    /// future Phase 3/4 services). See [`ComponentServices`].
+    /// Per-window service handles (scheduler, clipboard, command registry,
+    /// announcer). See [`ComponentServices`].
     services: Option<ComponentServices>,
     /// Per-window async runtime handle. Populated by `ViewContainer` so
     /// build-time spawned cleanup and rebuild-time lifecycle dispatch can
@@ -803,8 +800,8 @@ pub struct LayoutContext<'a> {
     transaction: Transaction,
     /// Frame timestamp used for deterministic layout-time animation sampling.
     animation_time: Instant,
-    /// Per-window service handles (matched-geometry registry, future Phase 3/4
-    /// services). Stored as a single bundle so the layout API doesn't widen
+    /// Per-window service handles (scheduler, clipboard, command registry,
+    /// announcer). Stored as a single bundle so the layout API doesn't widen
     /// every time a new service lands. See [`ComponentServices`].
     services: Option<ComponentServices>,
     /// Child bounds collected during layout_children.
@@ -863,23 +860,6 @@ impl<'a> LayoutContext<'a> {
             runtime: None,
             layout_animation_active: false,
         }
-    }
-
-    /// Create a layout context with an explicit transaction and matched-geometry registry.
-    ///
-    /// Convenience over [`Self::with_services`] when only the matched-geometry
-    /// registry needs to be populated.
-    #[inline]
-    pub fn with_matched_geometry(
-        env: &'a Environment,
-        transaction: Transaction,
-        matched_geometry: MatchedGeometryRegistry,
-    ) -> Self {
-        Self::with_services(
-            env,
-            transaction,
-            ComponentServices::new().with_matched_geometry(matched_geometry),
-        )
     }
 
     /// Create a layout context with an explicit transaction and service bundle.
@@ -1047,63 +1027,6 @@ impl<'a> LayoutContext<'a> {
             .clone()
             .unwrap_or_else(|| RuntimeContext::new(crate::lifecycle::shared_test_runtime_handle()));
         crate::lifecycle::LifecycleContext::new(self.animation_time, runtime)
-    }
-
-    /// The per-window matched-geometry registry, if attached.
-    #[inline]
-    pub fn matched_geometry_registry(&self) -> Option<&MatchedGeometryRegistry> {
-        self.services
-            .as_ref()
-            .and_then(ComponentServices::matched_geometry)
-    }
-
-    /// Record a matched-geometry rect for this layout pass.
-    pub fn record_matched_geometry(&mut self, key: MatchedGeometryKey, rect: Rect) {
-        if let Some(registry) = self.matched_geometry_registry() {
-            registry.record(key, rect);
-        }
-    }
-
-    /// Record a matched-geometry rect with an explicit source/destination role.
-    pub fn record_matched_geometry_with_role(
-        &mut self,
-        key: MatchedGeometryKey,
-        rect: Rect,
-        role: MatchedGeometryRole,
-    ) {
-        if let Some(registry) = self.matched_geometry_registry() {
-            registry.record_with_role(key, rect, role);
-        }
-    }
-
-    /// Return the previous layout rect for a matched-geometry key.
-    #[inline]
-    pub fn previous_matched_geometry(&self, key: MatchedGeometryKey) -> Option<Rect> {
-        self.matched_geometry_registry()
-            .and_then(|registry| registry.previous(key))
-    }
-
-    /// Return the previous matched-geometry rect paired to `role`.
-    #[inline]
-    pub fn previous_matched_geometry_for_role(
-        &self,
-        key: MatchedGeometryKey,
-        role: MatchedGeometryRole,
-    ) -> Option<Rect> {
-        self.matched_geometry_registry()
-            .and_then(|registry| registry.previous_for_role(key, role))
-    }
-
-    /// Return the previous matched-geometry rect paired to the next current
-    /// record for `role`.
-    #[inline]
-    pub fn previous_matched_geometry_for_next_record(
-        &self,
-        key: MatchedGeometryKey,
-        role: MatchedGeometryRole,
-    ) -> Option<Rect> {
-        self.matched_geometry_registry()
-            .and_then(|registry| registry.previous_for_next_record(key, role))
     }
 
     /// Get a concrete app-owned theme from the environment.
@@ -2077,60 +2000,6 @@ impl<'a> LayoutCtx<'a> {
     #[inline]
     pub fn state_storage(&self) -> Option<&Arc<RwLock<StateStorage>>> {
         self.state_storage
-    }
-
-    /// The per-window matched-geometry registry, if attached.
-    #[inline]
-    pub fn matched_geometry_registry(&self) -> Option<&MatchedGeometryRegistry> {
-        self.services.and_then(ComponentServices::matched_geometry)
-    }
-
-    /// Record a matched-geometry rect for this layout pass.
-    pub fn record_matched_geometry(&mut self, key: MatchedGeometryKey, rect: Rect) {
-        if let Some(registry) = self.matched_geometry_registry() {
-            registry.record(key, rect);
-        }
-    }
-
-    /// Record a matched-geometry rect with an explicit source/destination role.
-    pub fn record_matched_geometry_with_role(
-        &mut self,
-        key: MatchedGeometryKey,
-        rect: Rect,
-        role: MatchedGeometryRole,
-    ) {
-        if let Some(registry) = self.matched_geometry_registry() {
-            registry.record_with_role(key, rect, role);
-        }
-    }
-
-    /// Previous-frame layout rect for a matched-geometry key.
-    #[inline]
-    pub fn previous_matched_geometry(&self, key: MatchedGeometryKey) -> Option<Rect> {
-        self.matched_geometry_registry()
-            .and_then(|registry| registry.previous(key))
-    }
-
-    /// Previous matched-geometry rect paired to `role`.
-    #[inline]
-    pub fn previous_matched_geometry_for_role(
-        &self,
-        key: MatchedGeometryKey,
-        role: MatchedGeometryRole,
-    ) -> Option<Rect> {
-        self.matched_geometry_registry()
-            .and_then(|registry| registry.previous_for_role(key, role))
-    }
-
-    /// Previous matched-geometry rect paired to the next current record for `role`.
-    #[inline]
-    pub fn previous_matched_geometry_for_next_record(
-        &self,
-        key: MatchedGeometryKey,
-        role: MatchedGeometryRole,
-    ) -> Option<Rect> {
-        self.matched_geometry_registry()
-            .and_then(|registry| registry.previous_for_next_record(key, role))
     }
 
     /// Build a [`crate::lifecycle::LifecycleContext`] snapshot (for layout-time

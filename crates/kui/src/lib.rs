@@ -235,10 +235,8 @@ pub mod component_author {
         Animatable, AnimatableData, AnimatablePair, AnimatedSignal, AnimatedSlot, AnimationChannel,
         AnimationClock, AnimationPolicy, AnimationSpec, AnimationSpecError, AnimationStep,
         BlurAmount, CubicBezier, Curve, DecaySolver, Edge, FakeAnimationClock, Keyframe,
-        KeyframeInterpolation, Keyframes, MatchedGeometryKey, MatchedGeometryNamespace,
-        MatchedGeometryRegistry, MatchedGeometryRole, Spring, SystemAnimationClock, Transaction,
-        Transition, TransitionEffect, TransitionPhase, TransitionScale, with_animation,
-        with_transaction,
+        KeyframeInterpolation, Keyframes, Spring, SystemAnimationClock, Transaction, Transition,
+        TransitionEffect, TransitionPhase, TransitionScale, with_animation, with_transaction,
     };
     pub use crate::component::{
         AnimationModifiers, AnyElement, AnyView, BuildContext, DirtyFlags, Element, EventCapture,
@@ -318,8 +316,7 @@ pub use animation::{
     Animatable, AnimatableData, AnimatablePair, AnimatedSignal, AnimatedSlot, AnimationChannel,
     AnimationClock, AnimationPolicy, AnimationSpec, AnimationSpecError, AnimationStep, BlurAmount,
     CubicBezier, Curve, DecaySolver, Edge, FakeAnimationClock, Keyframe, KeyframeInterpolation,
-    Keyframes, MatchedGeometryKey, MatchedGeometryNamespace, MatchedGeometryRegistry,
-    MatchedGeometryRole, Spring, SystemAnimationClock, Transaction, Transition, TransitionEffect,
+    Keyframes, Spring, SystemAnimationClock, Transaction, Transition, TransitionEffect,
     TransitionPhase, TransitionScale, with_animation, with_transaction,
 };
 

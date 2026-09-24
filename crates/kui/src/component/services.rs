@@ -3,8 +3,7 @@
 //! `ComponentServices` is the seam between [`crate::component::BuildContext`] /
 //! [`crate::component::LayoutContext`] / [`crate::lifecycle::MountContext`] and
 //! the per-window resources they expose to component code (scheduler binding,
-//! matched-geometry registry, and — as Phase 3/4 lands — clipboard, command
-//! registry, IME state, accessibility announcer, pointer tracker).
+//! clipboard, command registry, accessibility announcer).
 //!
 //! Without this seam, every new service widens every context type and every
 //! constructor in the tree. With it, contexts thread one cheap handle and grow
@@ -13,9 +12,8 @@
 //! # Cheapness
 //!
 //! Each service inside `ComponentServices` is itself a cheaply-cloneable
-//! `Arc<...>` handle (e.g. [`SchedulerBinding`] is wrapped in `Arc<…>`,
-//! [`MatchedGeometryRegistry`] is `Arc<Mutex<…>>`). Cloning a
-//! `ComponentServices` is therefore the price of cloning each contained `Arc`.
+//! `Arc<...>` handle (e.g. [`SchedulerBinding`] is wrapped in `Arc<…>`).
+//! Cloning a `ComponentServices` is therefore the price of cloning each contained `Arc`.
 //! That is acceptable for the small number of services involved; if the bundle
 //! grows large enough to make per-frame clones expensive we can wrap the inner
 //! struct itself in `Arc` to drop to a single refcount bump.
@@ -23,7 +21,6 @@
 use std::sync::Arc;
 
 use crate::accessibility::Announcer;
-use crate::animation::MatchedGeometryRegistry;
 use crate::app::ClipboardService;
 use crate::command::CommandRegistry;
 use crate::scheduler::SchedulerBinding;
@@ -31,7 +28,7 @@ use crate::scheduler::SchedulerBinding;
 /// Bundle of per-window service handles threaded through component contexts.
 ///
 /// Construct one with [`ComponentServices::new`], populate fields with
-/// [`Self::with_scheduler`] / [`Self::with_matched_geometry`], then pass the
+/// [`Self::with_scheduler`] / [`Self::with_clipboard`], then pass the
 /// same value into every context that should see those services.
 ///
 /// Any field may be absent (e.g. tests that don't set up a scheduler).
@@ -41,7 +38,6 @@ use crate::scheduler::SchedulerBinding;
 #[derive(Clone, Default)]
 pub struct ComponentServices {
     scheduler: Option<Arc<SchedulerBinding>>,
-    matched_geometry: Option<MatchedGeometryRegistry>,
     clipboard: Option<Arc<dyn ClipboardService>>,
     command_registry: Option<CommandRegistry>,
     announcer: Option<Announcer>,
@@ -63,24 +59,10 @@ impl ComponentServices {
         self
     }
 
-    /// Install or replace the matched-geometry registry handle.
-    #[inline]
-    #[must_use]
-    pub fn with_matched_geometry(mut self, registry: MatchedGeometryRegistry) -> Self {
-        self.matched_geometry = Some(registry);
-        self
-    }
-
     /// Mutably install or replace the per-window [`SchedulerBinding`].
     #[inline]
     pub fn set_scheduler(&mut self, scheduler: Arc<SchedulerBinding>) {
         self.scheduler = Some(scheduler);
-    }
-
-    /// Mutably install or replace the matched-geometry registry.
-    #[inline]
-    pub fn set_matched_geometry(&mut self, registry: MatchedGeometryRegistry) {
-        self.matched_geometry = Some(registry);
     }
 
     /// Install or replace the clipboard service.
@@ -116,13 +98,6 @@ impl ComponentServices {
     #[must_use]
     pub fn scheduler(&self) -> Option<&Arc<SchedulerBinding>> {
         self.scheduler.as_ref()
-    }
-
-    /// The matched-geometry registry handle, if installed.
-    #[inline]
-    #[must_use]
-    pub fn matched_geometry(&self) -> Option<&MatchedGeometryRegistry> {
-        self.matched_geometry.as_ref()
     }
 
     /// The clipboard service handle, if installed.
@@ -178,7 +153,7 @@ mod tests {
     async fn services_default_is_empty() {
         let services = ComponentServices::new();
         assert!(services.scheduler().is_none());
-        assert!(services.matched_geometry().is_none());
+        assert!(services.clipboard().is_none());
     }
 
     #[test]
@@ -192,24 +167,14 @@ mod tests {
     }
 
     #[test]
-    fn with_matched_geometry_installs_registry() {
-        let registry = MatchedGeometryRegistry::default();
-        let services = ComponentServices::new().with_matched_geometry(registry.clone());
-        assert!(services.matched_geometry().is_some());
-        // Same Arc-shared state.
-        services.matched_geometry().unwrap().begin_layout();
-        registry.begin_layout();
-    }
-
-    #[test]
     fn setters_replace_handles() {
         let mut services = ComponentServices::new();
         let (tx, _rx) = mpsc::channel(4);
         let scheduler = make_scheduler(tx);
         services.set_scheduler(scheduler);
-        services.set_matched_geometry(MatchedGeometryRegistry::default());
+        services.set_clipboard(crate::app::MemoryClipboardService::shared());
         assert!(services.scheduler().is_some());
-        assert!(services.matched_geometry().is_some());
+        assert!(services.clipboard().is_some());
     }
 
     #[test]
