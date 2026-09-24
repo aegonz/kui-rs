@@ -190,18 +190,17 @@ pub(crate) struct ScrollbarShared {
     /// Ordered actions waiting for the owning surface's next layout pass.
     /// Press, moves, and release can all arrive in one input batch.
     pub pending_actions: SmallVec<[ScrollbarPendingAction; 4]>,
-    /// Set by the scrollbar idle-fade background callback when the
-    /// 700 ms idle timer fires. Consumed by `tick_scrollbar_fade` on
-    /// the next layout pass to start the fade-out animator. Reset to
-    /// `false` once consumed. Lives in shared state because the
-    /// background closure has no path back to `&mut ScrollViewElement`
-    /// — the closure flips this flag and calls
-    /// `SchedulerBinding::request_layout_pass()` to force layout to
-    /// run; the layout reads and clears the flag.
+    /// Set by the scrollbar idle-fade registration when the 700 ms idle
+    /// deadline passes. Consumed by `tick_scrollbar_fade` on the next
+    /// layout pass to start the fade-out animator. Reset to `false` once
+    /// consumed. Lives in shared state because the registration's closure
+    /// has no path back to `&mut ScrollViewElement`: the closure flips
+    /// this flag, and its Layout-lane firing attributes a relayout to the
+    /// owning surface, whose layout reads and clears the flag.
     pub idle_fade_pending: bool,
-    /// Latest wall-clock deadline for the Auto scrollbar idle fade. Scroll
-    /// activity moves this deadline forward in-place while one timer task
-    /// remains alive, avoiding a task abort/spawn cycle per input sample.
+    /// Latest deadline for the Auto scrollbar idle fade. Scroll activity
+    /// moves this deadline forward in place and re-aims the one idle-fade
+    /// registration, instead of registering one per input sample.
     pub idle_fade_deadline: Option<Instant>,
     /// Resolved visual style. Mirrored from [`super::ScrollViewElement`]
     /// on every layout pass so the scrollbar's `render` can read colors,

@@ -193,8 +193,8 @@ fn scroll_activity_moves_one_idle_fade_deadline_forward() {
     element.note_scroll_change(t0);
     let first = element.shared.lock().idle_fade_deadline;
     assert_eq!(first, Some(t0 + SCROLLBAR_IDLE_DELAY));
-    // These unit elements have no mounted runtime, so no background task is
-    // spawned. The shared deadline still models the production debounce:
+    // These unit elements have no scheduler, so no idle-fade registration
+    // is armed. The shared deadline still models the production debounce:
     // another scroll sample extends the same idle window in place.
     assert!(element.scrollbar_idle_handle.is_none());
 
@@ -219,11 +219,11 @@ fn scrollbar_fade_returns_to_zero_after_idle_delay() {
     // fade-in.
     pump(&binding, t0);
     pump(&binding, t0 + Duration::from_millis(200));
-    // Simulate the idle-fade recurring firing: in production the
-    // 700 ms recurring's closure sets this flag and calls
-    // `SchedulerBinding::request_layout_pass()`. The test pokes the
-    // flag directly so the next `tick_scrollbar_fade` kicks the
-    // outbound animation without needing to drive a real recurring.
+    // Simulate the idle-fade registration firing: in production its
+    // 700 ms deadline closure sets this flag, and its Layout-lane firing
+    // re-lays this ScrollView. The test pokes the flag directly so the
+    // next `tick_scrollbar_fade` kicks the outbound animation without
+    // needing to drive the registration.
     let idle_fired_at = t0 + Duration::from_millis(720);
     pump(&binding, idle_fired_at);
     element.shared.lock().idle_fade_pending = true;

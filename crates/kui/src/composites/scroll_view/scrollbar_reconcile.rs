@@ -1,11 +1,11 @@
 //! Scrollbar child reconciliation, fade-tick driver, and idle-fade
-//! one-shot timer.
+//! deadline registration.
 //!
 //! `reconcile_scrollbar_children` runs from layout to add/remove
 //! [`ScrollbarElement`] children to match the current direction +
 //! visibility policy. `tick_scrollbar_fade` runs from layout to drive
 //! per-frame opacity / strip-thickness / track-alpha animations.
-//! `arm_scrollbar_idle_fade` schedules the 700 ms idle one-shot that
+//! `arm_scrollbar_idle_fade` registers the 700 ms idle deadline that
 //! triggers a fade-out after the pointer stops touching the bar.
 
 use std::sync::Arc;
@@ -13,9 +13,10 @@ use std::time::Instant;
 
 use crate::animation::{AnimationChannel, AnimationSpec};
 use crate::component::{ElementNode, LayoutCtx};
+use crate::frame::{Activity, ControlFlow, Lane};
 use crate::layout::Rect;
 use crate::reconciler::Reconciler;
-use crate::scheduler::TimerTask;
+use crate::scheduler::FrameRegistration;
 
 use super::config::ScrollbarVisibility;
 use super::element::ScrollViewElement;
@@ -109,9 +110,9 @@ impl ScrollViewElement {
 
     /// Per-layout scrollbar-fade tick. Drives opacity, strip
     /// thickness, and track alpha from the current hover/drag state
-    /// and consumes the `idle_fade_pending` flag set by the idle
-    /// background one-shot. No per-frame polling — the idle timer is
-    /// a background one-shot scheduled exactly once per idle window.
+    /// and consumes the `idle_fade_pending` flag set by the idle-fade
+    /// registration. No per-frame polling — the idle fade is a deadline
+    /// registration that fires once per idle window.
     pub(super) fn tick_scrollbar_fade(&mut self, now: Instant) {
         if matches!(self.scrollbar_visibility, ScrollbarVisibility::Hidden) {
             self.scrollbar_idle_handle = None;
@@ -160,8 +161,8 @@ impl ScrollViewElement {
                     );
                 }
             } else if idle_fade_pending {
-                // The 700 ms idle timer fired — start the fade-out
-                // animator now. The animator's own ticker runs the
+                // The 700 ms idle deadline fired — start the fade-out
+                // animator now. The animator's own registration runs the
                 // 250 ms fade and stops when it completes.
                 self.scrollbar_idle_handle = None;
                 if *self.scrollbar_opacity.target() > 0.0 {
@@ -177,8 +178,9 @@ impl ScrollViewElement {
                 // armed deadline): establish one deadline. Paint-only scrolls
                 // arm directly from `note_scroll_change`, so they no longer
                 // depend on a coincidental layout pass reaching this fallback.
-                self.shared.lock().idle_fade_deadline = Some(now + SCROLLBAR_IDLE_DELAY);
-                self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade();
+                let deadline = now + SCROLLBAR_IDLE_DELAY;
+                self.shared.lock().idle_fade_deadline = Some(deadline);
+                self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade(deadline);
             }
         }
 
@@ -205,34 +207,34 @@ impl ScrollViewElement {
         }
     }
 
-    /// Arm a wall-clock timer task for the 700 ms idle window. When it
-    /// elapses it sets `shared.idle_fade_pending` and calls
-    /// `SchedulerBinding::request_layout_pass()`; the next layout's
-    /// `tick_scrollbar_fade` sees the flag and starts the fade-out
-    /// animator. A scroll burst updates the shared deadline; this one task
-    /// follows it instead of being replaced per event.
-    pub(super) fn arm_scrollbar_idle_fade(&self) -> Option<TimerTask> {
+    /// Arm the 700 ms idle fade as a deadline registration: Layout lane,
+    /// targeted at this ScrollView. That makes it an attributed relayout,
+    /// never the full-tree pass (PERF-07). At the shared deadline it raises
+    /// `shared.idle_fade_pending`, and the targeted relayout's
+    /// `tick_scrollbar_fade` starts the fade-out. A scroll burst moves the
+    /// shared deadline and re-aims this registration with `resume_at`.
+    pub(super) fn arm_scrollbar_idle_fade(&self, deadline: Instant) -> Option<FrameRegistration> {
         let scheduler = self.scheduler.as_ref()?;
-        let mount_ctx = self.mount_ctx.as_ref()?;
         let shared = Arc::clone(&self.shared);
-        let scheduler_for_task = Arc::clone(scheduler);
-        Some(TimerTask::spawn(mount_ctx.runtime(), async move {
-            loop {
-                let Some(deadline) = shared.lock().idle_fade_deadline else {
-                    return;
-                };
-                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        let registration = scheduler.on_frame(
+            Lane::Layout,
+            Activity::Essential,
+            Some(self.id),
+            move |info| {
                 let mut state = shared.lock();
-                if state.idle_fade_deadline != Some(deadline) {
-                    continue;
+                match state.idle_fade_deadline {
+                    None => ControlFlow::Break,
+                    Some(deadline) if deadline > info.begin => ControlFlow::WaitUntil(deadline),
+                    Some(_) => {
+                        state.idle_fade_deadline = None;
+                        state.idle_fade_pending = true;
+                        ControlFlow::Break
+                    }
                 }
-                state.idle_fade_deadline = None;
-                state.idle_fade_pending = true;
-                drop(state);
-                scheduler_for_task.request_layout_pass();
-                return;
-            }
-        }))
+            },
+        );
+        registration.resume_at(deadline);
+        Some(registration)
     }
 
     /// Resolve the current scrollbar opacity. Mirrors what the
