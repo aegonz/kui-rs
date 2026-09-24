@@ -318,7 +318,7 @@ impl<V: View> View for Frame<V> {
         }
 
         let tx = ctx.transaction();
-        update_dimension_field(
+        let width_moved = update_dimension_field(
             &mut element.animated_width,
             element.width,
             self.width,
@@ -327,7 +327,7 @@ impl<V: View> View for Frame<V> {
             element.dirty_registry.as_ref(),
             element.id,
         );
-        update_dimension_field(
+        let height_moved = update_dimension_field(
             &mut element.animated_height,
             element.height,
             self.height,
@@ -336,6 +336,13 @@ impl<V: View> View for Frame<V> {
             element.dirty_registry.as_ref(),
             element.id,
         );
+        // STATE-10, Frame half (KUI v2 V1-D20): a Layout-lane field that
+        // snapped or retargeted moves the laid-out size even when the
+        // authored value is unchanged.
+        let dimension_moved = width_moved || height_moved;
+        if dimension_moved && !constraints_changed {
+            element.invalidate_layout();
+        }
         element.width = self.width;
         element.height = self.height;
         element.min_width = self.min_width;
@@ -350,7 +357,7 @@ impl<V: View> View for Frame<V> {
         let (child_outcome, type_matched) =
             Reconciler::reconcile_any_with_outcome(&self.child, element.child.as_mut(), ctx);
         let outcome = if type_matched {
-            let own = if constraints_changed {
+            let own = if constraints_changed || dimension_moved {
                 RebuildOutcome::ContentChanged
             } else {
                 RebuildOutcome::NoChange
@@ -782,6 +789,8 @@ fn bc_from_constraints(wc: SizeConstraint, hc: SizeConstraint) -> BoxConstraints
     BoxConstraints::new(Size::new(lo(wc), lo(hc)), Size::new(hi(wc), hi(hc)))
 }
 
+/// Retarget, create or drop a Layout-lane dimension field. Returns whether the
+/// laid-out value moved: a retarget, a snap, a new field or a removed one.
 fn update_dimension_field(
     field: &mut Option<AnimatedField<f32>>,
     old: FrameSize,
@@ -790,14 +799,12 @@ fn update_dimension_field(
     scheduler: Option<&Arc<SchedulerBinding>>,
     registry: Option<&Arc<DirtyRegistry>>,
     id: ElementId,
-) {
+) -> bool {
     match (field.as_mut(), old.finite(), new.finite()) {
-        (Some(field), Some(_), Some(new_value)) => {
-            field.set_target(
-                new_value,
-                transaction.effective_animation(AnimationChannel::Layout),
-            );
-        }
+        (Some(field), Some(_), Some(new_value)) => field.set_target(
+            new_value,
+            transaction.effective_animation(AnimationChannel::Layout),
+        ),
         (_, _, Some(new_value)) => {
             let mut fresh = AnimatedField::new(new_value);
             if let Some(scheduler) = scheduler {
@@ -810,10 +817,9 @@ fn update_dimension_field(
                 );
             }
             *field = Some(fresh);
+            true
         }
-        _ => {
-            *field = None;
-        }
+        _ => field.take().is_some(),
     }
 }
 
@@ -1077,6 +1083,93 @@ mod tests {
         // layout-scheduling ticker.
         assert_eq!(scheduler.registration_stats().firing(), 1);
         assert_eq!(scheduler.registration_stats().layout, 1);
+    }
+
+    fn mounted_animating_frame(
+        h: &crate::test_redraw::TestRedrawHarness,
+        env: &Environment,
+    ) -> FrameElement {
+        let mut ctx = h.build_context(env);
+        let mut element = Frame::new(RectView::new()).width(100.0).build(&mut ctx);
+        let mut mount_ctx =
+            MountContext::new(tokio::runtime::Handle::current(), h.scheduler.clone())
+                .with_dirty_registry(h.registry.clone());
+        mount_ctx.set_current_element_id(Some(element.id));
+        crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        let _ = Frame::new(RectView::new())
+            .width(200.0)
+            .rebuild(&mut element, &mut ctx);
+        element
+    }
+
+    fn laid_out_width(element: &mut FrameElement, env: &Environment) -> f32 {
+        let mut owner = crate::layout::LayoutOwner::new();
+        let transaction = Transaction::default();
+        let mut layout_ctx = crate::component::LayoutCtx::for_test(&mut owner, env, &transaction);
+        Element::layout(
+            element,
+            bc_from_constraints(SizeConstraint::AtMost(400.0), SizeConstraint::AtMost(400.0)),
+            &mut layout_ctx,
+        )
+        .width
+    }
+
+    /// STATE-10, Frame half (KUI v2 V1-D20): a Layout-lane width animation
+    /// attributes a relayout to the frame on every tick, interpolates, and
+    /// settles at its target without a resize.
+    #[tokio::test]
+    async fn an_animated_width_relays_every_tick_and_settles_without_a_resize() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut element = mounted_animating_frame(&h, &env);
+        let t0 = h.scheduler.current_frame_time();
+        let _ = h.scheduler.fire_at(t0);
+        assert_eq!(
+            laid_out_width(&mut element, &env),
+            100.0,
+            "the anchor tick reports zero elapsed"
+        );
+        let _ = h.registry.drain_layout_changed();
+        let _ = h.scheduler.fire_at(t0 + Duration::from_millis(48));
+        assert!(
+            h.registry.is_layout_changed(element.id),
+            "each Layout-lane tick attributes a relayout to the frame"
+        );
+        let mid = laid_out_width(&mut element, &env);
+        assert!(
+            mid > 100.0 && mid < 200.0,
+            "mid-flight width interpolates, got {mid}"
+        );
+        let _ = h.scheduler.fire_at(t0 + Duration::from_millis(100));
+        assert_eq!(laid_out_width(&mut element, &env), 200.0);
+        assert_eq!(
+            h.scheduler.registration_stats().firing(),
+            0,
+            "the finished run stops firing"
+        );
+    }
+
+    /// STATE-10, Frame half: a rebuild that snaps an in-flight width moves the
+    /// laid-out size, so it must report a layout change. V0 reported
+    /// NoChange, and the cached width stayed wrong indefinitely.
+    #[tokio::test]
+    async fn an_in_flight_width_snap_reports_a_layout_change() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut element = mounted_animating_frame(&h, &env);
+        let t0 = h.scheduler.current_frame_time();
+        let _ = h.scheduler.fire_at(t0);
+        let _ = h.scheduler.fire_at(t0 + Duration::from_millis(48));
+        let mut ctx = h.build_context(&env);
+        ctx.set_transaction(Transaction::default());
+        let outcome = Frame::new(RectView::new())
+            .width(200.0)
+            .rebuild_outcome(&mut element, &mut ctx);
+        assert!(outcome.any_change(), "a snap moves the laid-out width");
+        assert_eq!(laid_out_width(&mut element, &env), 200.0);
     }
 
     #[test]
