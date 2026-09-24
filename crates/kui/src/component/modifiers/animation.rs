@@ -1,23 +1,20 @@
-//! Animated value, transition, and matched-geometry effect modifiers.
+//! Animated value and transition modifiers.
 //!
 //! Provides [`AnimationModifiers`], one slice of the modifier API. See
 //! [`super`] for the full surface; importing [`super::ViewExt`]
 //! alone is not enough to call these methods — each sub-trait must
 //! be in scope.
 
-use crate::animation::{
-    AnimationPolicy, AnimationSpec, MatchedGeometryKey, MatchedGeometryNamespace, Transaction,
-    Transition,
-};
+use crate::animation::{AnimationPolicy, AnimationSpec, Transaction, Transition};
 use crate::component::layout::{
-    AnimatedOpacity, AnimationModifier, AnimationPolicyProvider, MatchedGeometryEffect,
-    TransactionModifier, TransformEffect, TransitionView,
+    AnimatedOpacity, AnimationModifier, AnimationPolicyProvider, TransactionModifier,
+    TransformEffect, TransitionView,
 };
 use crate::component::traits::View;
 use crate::composites::{AnimatedSize, SizeAxes};
 use crate::layout::Point;
 
-/// Animated value, transition, and matched-geometry effect modifiers.
+/// Animated value and transition modifiers.
 ///
 /// Auto-implemented for every [`View`]. Importing this trait brings the
 /// methods below into scope; importing only [`super::ViewExt`] does not.
@@ -96,36 +93,6 @@ pub trait AnimationModifiers: View + Sized {
     #[inline]
     fn rotation_effect(self, radians: f32) -> TransformEffect<Self> {
         TransformEffect::new(self, Point::ZERO, 1.0, radians)
-    }
-
-    /// Apply a matched-geometry identity.
-    #[inline]
-    fn matched_geometry_effect(
-        self,
-        namespace: MatchedGeometryNamespace,
-        id: impl std::hash::Hash,
-    ) -> MatchedGeometryEffect<Self> {
-        MatchedGeometryEffect::new(self, MatchedGeometryKey::new(id, namespace))
-    }
-
-    /// Apply a matched-geometry source identity.
-    #[inline]
-    fn matched_geometry_source(
-        self,
-        namespace: MatchedGeometryNamespace,
-        id: impl std::hash::Hash,
-    ) -> MatchedGeometryEffect<Self> {
-        MatchedGeometryEffect::new(self, MatchedGeometryKey::new(id, namespace)).source()
-    }
-
-    /// Apply a matched-geometry destination identity.
-    #[inline]
-    fn matched_geometry_destination(
-        self,
-        namespace: MatchedGeometryNamespace,
-        id: impl std::hash::Hash,
-    ) -> MatchedGeometryEffect<Self> {
-        MatchedGeometryEffect::new(self, MatchedGeometryKey::new(id, namespace)).destination()
     }
 }
 

@@ -48,7 +48,7 @@ use smallvec::SmallVec;
 use tokio::sync::mpsc;
 
 use crate::accessibility::{self, AccessibilityNode};
-use crate::animation::{AnimationPolicy, MatchedGeometryRegistry, SystemAnimationClock};
+use crate::animation::{AnimationPolicy, SystemAnimationClock};
 use crate::app::{ClipboardService, MemoryClipboardService};
 use crate::command::CommandRegistry;
 use crate::component::AnyElement;
@@ -371,12 +371,12 @@ pub struct ViewContainer {
     /// the [`SchedulerBinding`]; the raw `mpsc::Sender<()>` it replaces
     /// lives privately inside the binding (ADR-008).
     redraw_signal: RedrawSignal,
-    /// Per-window service handles (animation driver, matched-geometry registry,
-    /// and future Phase 3/4 services). Owned as a single
+    /// Per-window service handles (scheduler, clipboard, command registry,
+    /// announcer). Owned as a single
     /// [`ComponentServices`] so widgets and contexts thread one cheap handle
     /// instead of growing a new field for every service. Always populated with
-    /// an animation driver and matched-geometry registry by the container
-    /// constructors.
+    /// the scheduler, clipboard, command registry and announcer by the
+    /// container constructors.
     services: ComponentServices,
     /// Sink paired with the [`Announcer`] inside [`Self::services`]. Drained
     /// on each accessibility tree update to surface live-region messages as
@@ -764,7 +764,6 @@ impl ViewContainer {
             redraw_signal,
             services: ComponentServices::new()
                 .with_scheduler(Arc::clone(&scheduler))
-                .with_matched_geometry(MatchedGeometryRegistry::default())
                 .with_clipboard(MemoryClipboardService::shared())
                 .with_command_registry(CommandRegistry::new())
                 .with_announcer(announcer),
@@ -925,7 +924,6 @@ impl ViewContainer {
             redraw_signal,
             services: ComponentServices::new()
                 .with_scheduler(Arc::clone(&scheduler))
-                .with_matched_geometry(MatchedGeometryRegistry::default())
                 .with_clipboard(MemoryClipboardService::shared())
                 .with_command_registry(CommandRegistry::new())
                 .with_announcer(announcer),
@@ -1192,14 +1190,6 @@ impl ViewContainer {
     #[must_use]
     pub fn layout_focus_walk_invocations(&self) -> u64 {
         self.layout_focus_walks
-    }
-
-    /// Borrow the per-window matched-geometry registry from the service bundle.
-    #[inline]
-    fn matched_geometry(&self) -> &MatchedGeometryRegistry {
-        self.services
-            .matched_geometry()
-            .expect("ViewContainer always installs a matched-geometry registry")
     }
 
     /// Borrow the live-region announcer used by the host's accessibility pump.
@@ -2149,7 +2139,6 @@ impl ViewContainer {
         self.mark_spatial_geometry_unknown();
 
         if self.reconciler.root().is_some() {
-            self.matched_geometry().begin_layout();
             let animation_policy = self
                 .environment
                 .get::<AnimationPolicy>()

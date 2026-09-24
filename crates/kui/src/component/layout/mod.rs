@@ -74,8 +74,8 @@ pub use alignment_guide::{AlignmentGuide, AlignmentGuideElement, AlignmentGuideO
 pub(crate) use animation::transition_transaction;
 pub use animation::{
     AnimationElement, AnimationModifier, AnimationPolicyElement, AnimationPolicyProvider,
-    MatchedGeometryEffect, MatchedGeometryElement, TransactionElement, TransactionModifier,
-    TransformEffect, TransformEffectElement, TransitionElement, TransitionView,
+    TransactionElement, TransactionModifier, TransformEffect, TransformEffectElement,
+    TransitionElement, TransitionView,
 };
 pub use aspect_ratio::{AspectRatio, AspectRatioElement, ContentMode};
 pub use behavior::{

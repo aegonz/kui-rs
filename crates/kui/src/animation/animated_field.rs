@@ -243,7 +243,7 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
 
     /// Replace the settled value without animating. Used when the
     /// field needs to be re-seeded outside the normal retarget flow
-    /// (e.g. matched-geometry layout discovering the first rect).
+    /// (e.g. a layout pass discovering the first value).
     pub fn reset_to(&mut self, value: T) {
         self.tween.retarget(value.clone(), value.clone());
         self.target = value;

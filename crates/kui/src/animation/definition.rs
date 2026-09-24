@@ -17,7 +17,7 @@ const DECAY_SETTLE_VELOCITY: f64 = 0.002_478_752_176_666_358_5; // e^-6
 pub enum AnimationChannel {
     /// Opacity-only animation.
     Opacity,
-    /// Motion transform such as offset, scale, rotation, or matched geometry.
+    /// Motion transform such as offset, scale, or rotation.
     Motion,
     /// Layout-affecting animation such as frame size.
     Layout,

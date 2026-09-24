@@ -63,6 +63,12 @@ const DELETED: &[(&str, &str)] = &[
     ("SubviewPlacement", "X01 CustomLayout"),
     ("resolve_sizing_mode", "X01 CustomLayout"),
     ("SizingMode", "X01 CustomLayout"),
+    ("MatchedGeometry*", "X01 MatchedGeometry"),
+    ("matched_geometry*", "X01 MatchedGeometry"),
+    ("record_matched_geometry*", "X01 MatchedGeometry"),
+    ("previous_matched_geometry*", "X01 MatchedGeometry"),
+    ("with_matched_geometry", "X01 MatchedGeometry"),
+    ("set_matched_geometry", "X01 MatchedGeometry"),
 ];
 
 /// Directories scanned, relative to the workspace root.

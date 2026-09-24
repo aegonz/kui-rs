@@ -111,14 +111,13 @@ pub use layout::{
     AnimatedOpacity, AnimatedOpacityElement, AnimationElement, AnimationModifier,
     AnimationPolicyElement, AnimationPolicyProvider, Background, BackgroundElement, ContainerQuery,
     ContainerQueryElement, FixedSize, FixedSizeElement, Flex, FlexElement, FlexItem,
-    FlexItemElement, Frame, FrameElement, HStack, HStackElement, MatchedGeometryEffect,
-    MatchedGeometryElement, Opacity, OpacityElement, Overlay, OverlayElement, Padding,
-    PaddingElement, ResponsiveContainer, ResponsiveContainerElement, ResponsiveFlexItem,
-    ResponsiveFlexItemElement, ResponsiveFrame, ResponsiveFrameElement, ResponsiveHidden,
-    ResponsiveHiddenElement, ResponsivePadding, ResponsivePaddingElement, Spacer, SpacerElement,
-    ToolbarLayout, ToolbarLayoutElement, TransactionElement, TransactionModifier, TransformEffect,
-    TransformEffectElement, TransitionElement, TransitionView, VStack, VStackElement, ViewThatFits,
-    ViewThatFitsElement, ZStack, ZStackElement,
+    FlexItemElement, Frame, FrameElement, HStack, HStackElement, Opacity, OpacityElement, Overlay,
+    OverlayElement, Padding, PaddingElement, ResponsiveContainer, ResponsiveContainerElement,
+    ResponsiveFlexItem, ResponsiveFlexItemElement, ResponsiveFrame, ResponsiveFrameElement,
+    ResponsiveHidden, ResponsiveHiddenElement, ResponsivePadding, ResponsivePaddingElement, Spacer,
+    SpacerElement, ToolbarLayout, ToolbarLayoutElement, TransactionElement, TransactionModifier,
+    TransformEffect, TransformEffectElement, TransitionElement, TransitionView, VStack,
+    VStackElement, ViewThatFits, ViewThatFitsElement, ZStack, ZStackElement,
 };
 
 // Re-export interactive components at the component level for convenience

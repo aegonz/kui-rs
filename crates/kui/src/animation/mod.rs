@@ -43,7 +43,6 @@ mod curve;
 mod decay;
 mod definition;
 mod follower;
-mod geometry;
 mod keyframes;
 mod lerp;
 mod policy;
@@ -65,9 +64,6 @@ pub use definition::{
     AnimationChannel, AnimationSpec, AnimationSpecError, AnimationStep, ResolvedAnimationSpec,
 };
 pub use follower::Follower;
-pub use geometry::{
-    MatchedGeometryKey, MatchedGeometryNamespace, MatchedGeometryRegistry, MatchedGeometryRole,
-};
 pub use keyframes::{Keyframe, KeyframeInterpolation, Keyframes};
 pub use kui_macros::Animatable;
 pub use lerp::{Animatable, AnimatableData, AnimatablePair};
