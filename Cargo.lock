@@ -1834,6 +1834,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-frame"
+version = "0.32.1"
+dependencies = [
+ "kui-frame",
+]
+
+[[package]]
 name = "kui-macros"
 version = "0.32.1"
 dependencies = [

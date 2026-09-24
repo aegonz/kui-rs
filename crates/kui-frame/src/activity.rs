@@ -1,0 +1,130 @@
+//! The activity policy (PERF-04, MR-18; ADR-047 O1): when a registration
+//! may fire, given the window's activity.
+
+use std::time::{Duration, Instant};
+
+use crate::demand::Activity;
+
+/// The window's activity inputs, from the OS.
+///
+/// `Default` is all `false`: a visible window that is not key, with no power
+/// or motion restriction (display-link-host starts each window there).
+/// [`ActivityState::ACTIVE`] is the key window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ActivityState {
+    /// The window is the key window.
+    pub key: bool,
+    /// The window is fully occluded (or hidden, or minimised).
+    pub occluded: bool,
+    /// macOS Low Power Mode is on.
+    pub low_power: bool,
+    /// The OS Reduce Motion accessibility setting is on.
+    pub reduce_motion: bool,
+}
+
+impl ActivityState {
+    /// A visible key window with no power or motion restriction.
+    pub const ACTIVE: Self = Self {
+        key: true,
+        occluded: false,
+        low_power: false,
+        reduce_motion: false,
+    };
+}
+
+/// Whether a registration may fire now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Fire in this frame.
+    Now,
+    /// Rate-capped: the earliest instant at which `admit`, given the same
+    /// `last_fire` and state, returns `Now`. Fire in the first frame at or
+    /// after it.
+    At(Instant),
+    /// Paused: fire nothing and demand nothing until the activity changes.
+    /// A paused ambient registration must show its rest state (the caret
+    /// drawn, the pulse at full opacity).
+    Paused,
+}
+
+/// Ambient caps and pauses. `o1()` holds O1's owner-approved values plus
+/// two proposals, pending the owner: the Low Power interval and the Reduce
+/// Motion pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityPolicy {
+    /// Minimum interval between ambient firings (O1: the pulse at about
+    /// 30 fps).
+    pub ambient_interval: Duration,
+    /// Minimum ambient interval under Low Power Mode.
+    pub low_power_ambient_interval: Duration,
+    /// How early a firing may be admitted, so slot quantisation does not
+    /// push a 4-slot interval to 5 slots. [`Admission::At`] reports the
+    /// instant with the slack already taken off.
+    pub admission_slack: Duration,
+}
+
+impl ActivityPolicy {
+    /// O1: pulse at about 30 fps.
+    pub const AMBIENT_INTERVAL: Duration = Duration::from_nanos(33_333_333);
+
+    /// O1: the caret toggles every 500 ms (AT-10: caret ≤ 4 fps). Caret
+    /// registrations return `ControlFlow::WaitUntil(last_toggle + CARET_TOGGLE)`.
+    pub const CARET_TOGGLE: Duration = Duration::from_millis(500);
+
+    /// Proposed, pending the owner: Low Power halves the ambient rate
+    /// (about 15 fps).
+    pub const LOW_POWER_AMBIENT_INTERVAL: Duration = Duration::from_nanos(66_666_667);
+
+    /// The ADR-047 O1 policy.
+    pub const fn o1() -> Self {
+        Self {
+            ambient_interval: Self::AMBIENT_INTERVAL,
+            low_power_ambient_interval: Self::LOW_POWER_AMBIENT_INTERVAL,
+            admission_slack: Duration::from_millis(1),
+        }
+    }
+
+    /// Whether a registration of class `activity`, last fired at
+    /// `last_fire`, may fire at `now`.
+    ///
+    /// - Essential: paused only while occluded (nothing is visible).
+    /// - Ambient: paused when the window is not key, is occluded, or Reduce
+    ///   Motion is on (the Reduce Motion pause is proposed, pending the
+    ///   owner); otherwise capped to one firing per `ambient_interval`, or
+    ///   per `low_power_ambient_interval` under Low Power. Until
+    ///   `last_fire + interval − admission_slack` it answers `At` that
+    ///   instant, and `Now` from then on.
+    pub fn admit(
+        &self,
+        activity: Activity,
+        state: &ActivityState,
+        last_fire: Option<Instant>,
+        now: Instant,
+    ) -> Admission {
+        if state.occluded {
+            return Admission::Paused;
+        }
+        match activity {
+            Activity::Essential => Admission::Now,
+            Activity::Ambient => {
+                if !state.key || state.reduce_motion {
+                    return Admission::Paused;
+                }
+                let interval = if state.low_power {
+                    self.low_power_ambient_interval
+                } else {
+                    self.ambient_interval
+                };
+                // An earliest instant `Instant` cannot hold (a nonsensical
+                // `last_fire`) admits, and the firing re-anchors `last_fire`.
+                let earliest = last_fire.and_then(|last| {
+                    last.checked_add(interval.saturating_sub(self.admission_slack))
+                });
+                match earliest {
+                    Some(earliest) if now < earliest => Admission::At(earliest),
+                    _ => Admission::Now,
+                }
+            }
+        }
+    }
+}
