@@ -290,6 +290,11 @@ fn zero_duration_spec_completes_without_registering_ticker() {
     assert_eq!(controller.velocity(), 0.0);
     assert_eq!(controller.status(), AnimationStatus::Completed);
     assert_eq!(binding.transient_callback_count(), 0);
+    assert_eq!(
+        binding.registration_cell_count(),
+        0,
+        "a controller that never runs registers nothing"
+    );
     assert_eq!(poll_once(&mut future), Some(AnimationCompletion::Completed));
 }
 
@@ -413,62 +418,7 @@ fn terminal_status_is_suppressed_when_value_listener_replaces_the_run() {
 }
 
 #[test]
-fn superseded_candidate_ticker_cannot_overwrite_the_current_run_ticker() {
-    let (binding, t0) = make_scheduler();
-    let controller = AnimationController::new(
-        &binding,
-        crate::frame::Lane::Layout,
-        crate::frame::Activity::Essential,
-    );
-    let (first_installed_tx, first_installed_rx) = std::sync::mpsc::channel();
-    let release_first = Arc::new(Barrier::new(2));
-    let release_hook = Arc::clone(&release_first);
-    let hook_calls = Arc::new(AtomicUsize::new(0));
-    let hook_calls_observer = Arc::clone(&hook_calls);
-    controller.set_before_ticker_publish_hook(Some(Arc::new(move |_| {
-        if hook_calls_observer.fetch_add(1, Ordering::SeqCst) == 0 {
-            first_installed_tx.send(()).unwrap();
-            release_hook.wait();
-        }
-    })));
-
-    let first_driver = controller.clone();
-    let first = std::thread::spawn(move || {
-        first_driver.animate_to(1.0, linear(Duration::from_millis(100)))
-    });
-    first_installed_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("first run did not reach the deterministic publish barrier");
-
-    let second_driver = controller.clone();
-    let second = std::thread::spawn(move || {
-        second_driver.animate_to(2.0, linear(Duration::from_millis(100)))
-    });
-    let mut second_future = second.join().unwrap();
-    release_first.wait();
-    let mut first_future = first.join().unwrap();
-    controller.set_before_ticker_publish_hook(None);
-
-    assert_eq!(
-        poll_once(&mut first_future),
-        Some(AnimationCompletion::Canceled)
-    );
-    assert_eq!(poll_once(&mut second_future), None);
-    assert_eq!(binding.transient_callback_count(), 1);
-
-    pump(&binding, t0);
-    pump(&binding, t0 + Duration::from_millis(100));
-
-    assert_eq!(
-        poll_once(&mut second_future),
-        Some(AnimationCompletion::Completed)
-    );
-    assert_eq!(controller.value(), 2.0);
-    assert_eq!(binding.transient_callback_count(), 0);
-}
-
-#[test]
-fn concurrent_starts_leave_exactly_one_progressing_owned_ticker() {
+fn concurrent_starts_leave_exactly_one_progressing_run_on_one_registration() {
     const RUNS: usize = 16;
     let (binding, t0) = make_scheduler();
     let controller = AnimationController::new(
@@ -509,6 +459,11 @@ fn concurrent_starts_leave_exactly_one_progressing_owned_ticker() {
     let winner = winner.expect("one concurrent run must remain pending");
     let winner_target = runs[winner].0;
     assert_eq!(binding.transient_callback_count(), 1);
+    assert_eq!(
+        binding.registration_cell_count(),
+        1,
+        "concurrent first runs share one lazily created registration"
+    );
 
     pump(&binding, t0);
     pump(&binding, t0 + Duration::from_millis(10));
@@ -521,8 +476,12 @@ fn concurrent_starts_leave_exactly_one_progressing_owned_ticker() {
     assert_eq!(binding.transient_callback_count(), 0);
 }
 
-fn assert_cancellation_racing_ticker_publication_leaves_no_orphan(
-    cancel: impl FnOnce(AnimationController) + Send + 'static,
+/// A run canceled while its own `animate_to` is still running, by a
+/// `Forward` status listener, leaves the registration paused. The start
+/// resumes the registration before it dispatches status, so the cancel's
+/// pause lands last.
+fn assert_a_run_canceled_during_its_start_leaves_the_registration_paused(
+    cancel: impl Fn(&AnimationController) + Send + Sync + 'static,
 ) {
     let (binding, _t0) = make_scheduler();
     let controller = AnimationController::new(
@@ -530,89 +489,99 @@ fn assert_cancellation_racing_ticker_publication_leaves_no_orphan(
         crate::frame::Lane::Layout,
         crate::frame::Activity::Essential,
     );
-    let (run_ready_tx, run_ready_rx) = std::sync::mpsc::channel();
-    let release_run = Arc::new(Barrier::new(2));
-    let release_run_hook = Arc::clone(&release_run);
-    controller.set_before_ticker_publish_hook(Some(Arc::new(move |_| {
-        run_ready_tx.send(()).unwrap();
-        release_run_hook.wait();
-    })));
+    let canceled = Arc::new(AtomicBool::new(false));
+    let canceled_listener = Arc::clone(&canceled);
+    let driver = controller.clone();
+    let _status = controller.add_status_listener(move |status| {
+        if status == AnimationStatus::Forward && !canceled_listener.swap(true, Ordering::SeqCst) {
+            cancel(&driver);
+        }
+    });
 
-    let run_driver = controller.clone();
-    let run =
-        std::thread::spawn(move || run_driver.animate_to(1.0, linear(Duration::from_millis(100))));
-    run_ready_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("run did not reach the deterministic publication barrier");
+    let mut run_future = controller.animate_to(1.0, linear(Duration::from_millis(100)));
 
-    let (ticker_checked_tx, ticker_checked_rx) = std::sync::mpsc::channel();
-    let release_cancel = Arc::new(Barrier::new(2));
-    let release_cancel_hook = Arc::clone(&release_cancel);
-    controller.set_after_ticker_slot_check_hook(Some(Arc::new(move || {
-        ticker_checked_tx.send(()).unwrap();
-        release_cancel_hook.wait();
-    })));
-    let cancel_driver = controller.clone();
-    let cancellation = std::thread::spawn(move || cancel(cancel_driver));
-    ticker_checked_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("cancellation did not pass the empty ticker slot");
-
-    // The cancellation has observed no published ticker, but has not yet
-    // cleared the active run. Let that run publish before cancellation
-    // resumes: the old ticker→state ordering orphaned this exact ticker.
-    release_run.wait();
-    let publish_deadline = Instant::now() + Duration::from_secs(1);
-    while binding.transient_callback_count() == 0 {
-        assert!(
-            Instant::now() < publish_deadline,
-            "run did not register its candidate ticker",
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(binding.transient_callback_count(), 1);
-
-    release_cancel.wait();
-    cancellation.join().expect("cancellation panicked");
-    let mut run_future = run.join().expect("publishing run panicked");
-    controller.set_before_ticker_publish_hook(None);
-    controller.set_after_ticker_slot_check_hook(None);
-
+    assert!(canceled.load(Ordering::SeqCst));
     assert_eq!(
         poll_once(&mut run_future),
         Some(AnimationCompletion::Canceled)
     );
     assert!(!controller.is_animating());
-    assert_eq!(
-        binding.transient_callback_count(),
-        0,
-        "a canceled run must not leave a registered no-op ticker",
+    assert!(
+        !controller.registration_is_active(),
+        "a canceled run must not leave its registration active"
     );
+    assert_eq!(binding.transient_callback_count(), 0);
+    assert_eq!(binding.registration_cell_count(), 1);
 }
 
 #[test]
-fn stop_racing_ticker_publication_leaves_no_orphan() {
-    assert_cancellation_racing_ticker_publication_leaves_no_orphan(|controller| {
+fn stop_during_start_leaves_the_registration_paused() {
+    assert_a_run_canceled_during_its_start_leaves_the_registration_paused(|controller| {
         controller.stop();
     });
 }
 
 #[test]
-fn set_value_racing_ticker_publication_leaves_no_orphan() {
-    assert_cancellation_racing_ticker_publication_leaves_no_orphan(|controller| {
+fn set_value_during_start_leaves_the_registration_paused() {
+    assert_a_run_canceled_during_its_start_leaves_the_registration_paused(|controller| {
         controller.set_value(0.25);
     });
 }
 
 #[test]
-fn immediate_install_racing_ticker_publication_leaves_no_orphan() {
-    assert_cancellation_racing_ticker_publication_leaves_no_orphan(|controller| {
+fn immediate_install_during_start_leaves_the_registration_paused() {
+    assert_a_run_canceled_during_its_start_leaves_the_registration_paused(|controller| {
         let mut immediate = controller.animate_to(0.75, linear(Duration::ZERO));
         assert_eq!(
             poll_once(&mut immediate),
             Some(AnimationCompletion::Completed),
         );
     });
+}
+
+/// Starts and cancels racing on two threads leave the registration active
+/// exactly when a run is: both change the registration under the state lock,
+/// in the same order as the run change.
+#[test]
+fn racing_starts_and_cancels_leave_the_registration_matching_the_run() {
+    const ROUNDS: usize = 200;
+    let (binding, _t0) = make_scheduler();
+    let controller = AnimationController::new(
+        &binding,
+        crate::frame::Lane::Layout,
+        crate::frame::Activity::Essential,
+    );
+    for round in 0..ROUNDS {
+        let start = Arc::new(Barrier::new(2));
+        let starter = {
+            let driver = controller.clone();
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                drop(driver.animate_to(1.0, linear(Duration::from_millis(100))));
+            })
+        };
+        let canceler = {
+            let driver = controller.clone();
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                match round % 3 {
+                    0 => driver.stop(),
+                    1 => driver.set_value(0.25),
+                    _ => drop(driver.animate_to(0.75, linear(Duration::ZERO))),
+                }
+            })
+        };
+        starter.join().expect("starter panicked");
+        canceler.join().expect("canceler panicked");
+        assert_eq!(
+            controller.registration_is_active(),
+            controller.is_animating(),
+            "round {round}"
+        );
+    }
+    assert_eq!(binding.registration_cell_count(), 1);
 }
 
 struct CountingSimulation {
@@ -632,7 +601,7 @@ impl Simulation for CountingSimulation {
 
 #[test]
 fn one_controller_tick_evaluates_simulation_exactly_once() {
-    let (binding, _t0) = make_scheduler();
+    let (binding, t0) = make_scheduler();
     let controller = AnimationController::new(
         &binding,
         crate::frame::Lane::Layout,
@@ -643,14 +612,14 @@ fn one_controller_tick_evaluates_simulation_exactly_once() {
         samples: Arc::clone(&samples),
     });
     let after_install = samples.load(Ordering::Relaxed);
-    let run_id = controller.inner.state.lock().active_run_id().unwrap();
-    tick_controller(&controller.inner, run_id, Duration::from_millis(16));
+    let flow = tick_controller(&controller.inner, t0 + Duration::from_millis(16));
     assert_eq!(samples.load(Ordering::Relaxed), after_install + 1);
+    assert_eq!(flow, ControlFlow::Continue);
 }
 
 #[test]
 fn common_listener_fanout_does_not_heap_allocate() {
-    let (binding, _t0) = make_scheduler();
+    let (binding, t0) = make_scheduler();
     let controller = AnimationController::new(
         &binding,
         crate::frame::Lane::Layout,
@@ -669,10 +638,12 @@ fn common_listener_fanout_does_not_heap_allocate() {
     controller.animate_with(CountingSimulation {
         samples: Arc::clone(&samples),
     });
-    let run_id = controller.inner.state.lock().active_run_id().unwrap();
-    tick_controller(&controller.inner, run_id, Duration::from_millis(1));
+    // The first tick anchors the run's epoch and samples zero elapsed, the
+    // install-time value, so it notifies no listener.
+    tick_controller(&controller.inner, t0);
+    tick_controller(&controller.inner, t0 + Duration::from_millis(1));
     let before = crate::alloc_counter::thread_snapshot();
-    tick_controller(&controller.inner, run_id, Duration::from_millis(2));
+    tick_controller(&controller.inner, t0 + Duration::from_millis(2));
     let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
 
     assert_eq!(
@@ -689,7 +660,7 @@ fn common_listener_fanout_does_not_heap_allocate() {
 
 #[test]
 fn large_listener_fanout_uses_one_exact_snapshot_allocation() {
-    let (binding, _t0) = make_scheduler();
+    let (binding, t0) = make_scheduler();
     let controller = AnimationController::new(
         &binding,
         crate::frame::Lane::Layout,
@@ -708,10 +679,12 @@ fn large_listener_fanout_uses_one_exact_snapshot_allocation() {
     controller.animate_with(CountingSimulation {
         samples: Arc::clone(&samples),
     });
-    let run_id = controller.inner.state.lock().active_run_id().unwrap();
-    tick_controller(&controller.inner, run_id, Duration::from_millis(1));
+    // The first tick anchors the run's epoch and samples zero elapsed, the
+    // install-time value, so it notifies no listener.
+    tick_controller(&controller.inner, t0);
+    tick_controller(&controller.inner, t0 + Duration::from_millis(1));
     let before = crate::alloc_counter::thread_snapshot();
-    tick_controller(&controller.inner, run_id, Duration::from_millis(2));
+    tick_controller(&controller.inner, t0 + Duration::from_millis(2));
     let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
 
     assert_eq!(
@@ -868,5 +841,191 @@ fn a_running_controller_fires_its_lane_until_it_settles() {
     assert!(
         binding.fire_at(t0 + Duration::from_millis(48)).is_empty(),
         "a settled controller is not demand"
+    );
+}
+
+/// Task 9b: a controller owns one lifetime frame registration. Retargets
+/// between fires reuse it, so no dead registration piles up while nothing
+/// fires to sweep it (an occluded window, or a bench loop that only
+/// retargets).
+#[test]
+fn retargeting_without_firing_keeps_one_registration() {
+    use crate::frame::{Activity, Lane};
+
+    let (binding, t0) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Layout, Activity::Essential);
+    let spec = resolve(&AnimationSpec::spring(spring()));
+    controller.set_value(0.5);
+    let mut target = 0.0;
+    for _ in 0..1_000 {
+        drop(controller.animate_to(target, spec.clone()));
+        target = 1.0 - target;
+    }
+    assert_eq!(binding.registration_cell_count(), 1);
+    drop(binding.fire_at(t0));
+    assert_eq!(binding.registration_cell_count(), 1);
+    assert!(controller.is_animating());
+}
+
+/// Task 9b: the one registration's endless flag follows the current run, so
+/// test settling waits for a finite run that follows an endless one.
+#[test]
+fn the_endless_flag_follows_the_current_run() {
+    use crate::frame::{Activity, Lane};
+
+    let (binding, _t0) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
+    let forever = AnimationSpec::linear(Duration::from_millis(10))
+        .repeat_forever(true)
+        .unwrap();
+    drop(controller.animate_to(1.0, resolve(&forever)));
+    let stats = binding.registration_stats();
+    assert_eq!((stats.endless, stats.finite), (1, 0), "{stats:?}");
+    drop(controller.animate_to(0.5, linear(Duration::from_millis(100))));
+    let stats = binding.registration_stats();
+    assert_eq!((stats.finite, stats.endless), (1, 0), "{stats:?}");
+    assert_eq!(
+        binding.registration_cell_count(),
+        1,
+        "one registration carries both runs"
+    );
+}
+
+/// Task 9b: a terminal sample with no restart pauses the registration
+/// through the closure's own `Break`; the owner does not pause it. A later
+/// run resumes the same registration (STATE-04).
+#[test]
+fn a_terminal_sample_without_a_restart_pauses_the_registration() {
+    use crate::frame::{Activity, Lane};
+
+    let (binding, t0) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
+    drop(controller.animate_to(1.0, linear(Duration::from_millis(16))));
+    let _ = binding.fire_at(t0);
+    assert!(controller.registration_is_active());
+    let _ = binding.fire_at(t0 + Duration::from_millis(16));
+    assert!(!controller.is_animating());
+    assert!(
+        !controller.registration_is_active(),
+        "the terminal firing's Break pauses the registration"
+    );
+    let stats = binding.registration_stats();
+    assert_eq!((stats.paused, stats.firing()), (1, 0), "{stats:?}");
+
+    drop(controller.animate_to(0.0, linear(Duration::from_millis(16))));
+    assert!(controller.registration_is_active());
+    assert_eq!(binding.registration_cell_count(), 1);
+    let _ = binding.fire_at(t0 + Duration::from_millis(32));
+    let _ = binding.fire_at(t0 + Duration::from_millis(40));
+    assert_eq!(
+        controller.value(),
+        0.5,
+        "the kept closure drives the new run"
+    );
+}
+
+/// Decision 7: a controller samples at `FrameInfo::target`, with its epoch
+/// anchored at the first firing's target. With a period that changes
+/// between slots, sampling at `begin` would report 16 ms here, not 8 ms.
+#[test]
+fn a_controller_samples_at_the_frame_target() {
+    use crate::frame::{Activity, FOREGROUND, FrameKind, Lane};
+    use crate::scheduler::frame_info_at;
+
+    let (binding, t0) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
+    let samples = Arc::new(AtomicUsize::new(0));
+    drop(controller.animate_with(CountingSimulation { samples }));
+    let first = frame_info_at(0, t0, Duration::from_millis(16), FrameKind::Animation);
+    let second = frame_info_at(
+        1,
+        t0 + Duration::from_millis(16),
+        Duration::from_millis(8),
+        FrameKind::Animation,
+    );
+    let _ = binding.fire(&first, &FOREGROUND);
+    assert_eq!(
+        controller.value(),
+        0.0,
+        "the first firing anchors the epoch"
+    );
+    let _ = binding.fire(&second, &FOREGROUND);
+    assert_eq!(
+        controller.value(),
+        Duration::from_millis(8).as_secs_f64(),
+        "elapsed runs from the first target (t0 + 16 ms) to the second (t0 + 24 ms)"
+    );
+}
+
+/// Task 9b: a status listener that starts the next leg at the terminal
+/// sample keeps the one registration active, and the new leg fires on the
+/// next slot and advances on the one after (PulseOpacity keeps looping).
+#[test]
+fn a_restart_at_terminal_keeps_the_registration_firing() {
+    use crate::frame::{Activity, Lane};
+
+    let (binding, t0) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
+    let restarted = Arc::new(AtomicBool::new(false));
+    let restarted_listener = Arc::clone(&restarted);
+    let driver = controller.clone();
+    let _status = controller.add_status_listener(move |status| {
+        if status == AnimationStatus::Completed && !restarted_listener.swap(true, Ordering::SeqCst)
+        {
+            drop(driver.animate_to(0.0, linear(Duration::from_millis(32))));
+        }
+    });
+    drop(controller.animate_to(1.0, linear(Duration::from_millis(16))));
+    let _ = binding.fire_at(t0);
+    let _ = binding.fire_at(t0 + Duration::from_millis(16));
+    assert!(restarted.load(Ordering::SeqCst));
+    assert!(
+        controller.registration_is_active(),
+        "the restart keeps the registration firing"
+    );
+    assert_eq!(controller.value(), 1.0);
+    let fired = binding.fire_at(t0 + Duration::from_millis(32));
+    assert!(fired.lanes.contains(Lane::Paint), "the new leg fires");
+    let _ = binding.fire_at(t0 + Duration::from_millis(48));
+    assert_eq!(controller.value(), 0.5, "the new leg advances");
+    assert_eq!(binding.registration_cell_count(), 1);
+}
+
+/// STATE-09: a value listener that drops the last controller from inside the
+/// controller's own firing completes. The registration handle drops with the
+/// controller without locking, and the same `fire` sweeps its closure.
+#[test]
+fn dropping_the_last_controller_inside_its_own_firing_is_safe() {
+    use crate::frame::{Activity, Lane};
+
+    let (binding, t0) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
+    let mut future = controller.animate_to(1.0, linear(Duration::from_millis(32)));
+    let slot = Arc::new(Mutex::new(Some(controller.clone())));
+    let slot_listener = Arc::clone(&slot);
+    let _value = controller.add_listener(move || {
+        drop(slot_listener.lock().take());
+    });
+    drop(controller);
+    let _ = binding.fire_at(t0);
+    assert_eq!(binding.registration_cell_count(), 1);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_binding = Arc::clone(&binding);
+    let worker = std::thread::spawn(move || {
+        let _ = worker_binding.fire_at(t0 + Duration::from_millis(16));
+        done_tx.send(()).expect("receiver alive");
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("dropping the controller inside its own firing must not deadlock");
+    worker.join().expect("worker thread");
+
+    assert!(slot.lock().is_none(), "the listener dropped the controller");
+    assert_eq!(poll_once(&mut future), Some(AnimationCompletion::Canceled));
+    assert_eq!(
+        binding.registration_cell_count(),
+        0,
+        "the dropped registration is swept by the same fire"
     );
 }

@@ -332,6 +332,12 @@ impl FrameRegistry {
         }
     }
 
+    /// Cells in the slab, dropped ones not yet swept included.
+    #[cfg(test)]
+    pub(crate) fn cell_count(&self) -> usize {
+        self.cells.lock().len()
+    }
+
     /// The registrations by what they do next, as seen from `due_now`.
     pub(crate) fn stats(&self, due_now: Instant) -> RegistrationStats {
         let mut stats = RegistrationStats::default();
