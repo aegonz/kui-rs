@@ -770,16 +770,6 @@ pub struct LayoutContext<'a> {
     /// only in legacy unit tests that construct a `LayoutContext`
     /// directly.
     runtime: Option<RuntimeContext>,
-    /// `true` for the duration of a layout pass driven by an active
-    /// layout-affecting animation (a `Ticker` with `schedules_layout(true)`,
-    /// e.g. text-field drag-autoscroll). Such layouts are time-dependent:
-    /// an element's measured size changes frame-to-frame with no rebuild
-    /// and no proposal change, which the per-element `(proposal,
-    /// content_version)` memo cannot represent. While set, `LifecycleElement`
-    /// bypasses that memo so the animated subtree re-measures every frame.
-    /// Propagated to children via [`Self::scoped`]. Defaults to `false`,
-    /// so ordinary (non-animated) frames keep the memo's full benefit.
-    layout_animation_active: bool,
 }
 
 impl<'a> LayoutContext<'a> {
@@ -794,7 +784,6 @@ impl<'a> LayoutContext<'a> {
             child_bounds: Vec::new(),
             safe_area_insets: crate::layout::EdgeInsets::ZERO,
             runtime: None,
-            layout_animation_active: false,
         }
     }
 
@@ -809,7 +798,6 @@ impl<'a> LayoutContext<'a> {
             child_bounds: Vec::new(),
             safe_area_insets: crate::layout::EdgeInsets::ZERO,
             runtime: None,
-            layout_animation_active: false,
         }
     }
 
@@ -828,7 +816,6 @@ impl<'a> LayoutContext<'a> {
             child_bounds: Vec::new(),
             safe_area_insets: crate::layout::EdgeInsets::ZERO,
             runtime: None,
-            layout_animation_active: false,
         }
     }
 
@@ -846,28 +833,6 @@ impl<'a> LayoutContext<'a> {
         self
     }
 
-    /// Mark this layout pass as driven by an active layout-affecting
-    /// animation. While set, `LifecycleElement` bypasses its per-element
-    /// layout memo so time-dependent subtrees (e.g. a text field
-    /// auto-scrolling past its edge) re-measure every frame instead of
-    /// returning a stale cached size. See [`Self::layout_animation_active`].
-    #[inline]
-    #[must_use]
-    pub fn with_layout_animation_active(mut self, active: bool) -> Self {
-        self.layout_animation_active = active;
-        self
-    }
-
-    /// Whether this layout pass is driven by an active layout-affecting
-    /// animation (see [`Self::with_layout_animation_active`]). The layout
-    /// memo in `LifecycleElement` consults this to decide whether a cache
-    /// hit is trustworthy this frame.
-    #[inline]
-    #[must_use]
-    pub fn layout_animation_active(&self) -> bool {
-        self.layout_animation_active
-    }
-
     /// Create a scoped child context preserving layout-time services.
     #[inline]
     pub fn scoped<'b>(&self, env: &'b Environment, transaction: Transaction) -> LayoutContext<'b> {
@@ -879,7 +844,6 @@ impl<'a> LayoutContext<'a> {
             child_bounds: Vec::new(),
             safe_area_insets: self.safe_area_insets,
             runtime: self.runtime.clone(),
-            layout_animation_active: self.layout_animation_active,
         }
     }
 
@@ -1529,7 +1493,6 @@ pub struct LayoutCtx<'a> {
     /// `None` only in test fixtures built via [`Self::for_test`].
     state_storage: Option<&'a Arc<RwLock<StateStorage>>>,
     safe_area_insets: crate::layout::EdgeInsets,
-    layout_animation_active: bool,
     /// The element this context lays out the children *of* (`None` at the
     /// container root). A child measured via [`Self::layout_child`] records
     /// `parent = node_id`, `depth = node_depth + 1` into the owner topology,
@@ -1553,7 +1516,6 @@ impl<'a> LayoutCtx<'a> {
         runtime: Option<&'a RuntimeContext>,
         state_storage: Option<&'a Arc<RwLock<StateStorage>>>,
         safe_area_insets: crate::layout::EdgeInsets,
-        layout_animation_active: bool,
     ) -> Self {
         Self {
             owner,
@@ -1564,7 +1526,6 @@ impl<'a> LayoutCtx<'a> {
             runtime,
             state_storage,
             safe_area_insets,
-            layout_animation_active,
             node_id: None,
             node_depth: 0,
         }
@@ -1583,7 +1544,7 @@ impl<'a> LayoutCtx<'a> {
     }
 
     /// Construct a `LayoutCtx` for tests / harnesses: services and runtime
-    /// default to `None`, safe-area to zero, animation off. The caller owns
+    /// default to `None` and safe-area to zero. The caller owns
     /// `owner` ([`LayoutOwner::new`]), `env`, and `transaction`
     /// (e.g. `Transaction::default()`).
     pub fn for_test(
@@ -1600,7 +1561,6 @@ impl<'a> LayoutCtx<'a> {
             runtime: None,
             state_storage: None,
             safe_area_insets: crate::layout::EdgeInsets::ZERO,
-            layout_animation_active: false,
             node_id: None,
             node_depth: 0,
         }
@@ -1792,7 +1752,6 @@ impl<'a> LayoutCtx<'a> {
                 runtime: self.runtime,
                 state_storage: self.state_storage,
                 safe_area_insets: self.safe_area_insets,
-                layout_animation_active: self.layout_animation_active,
                 node_id: Some(id),
                 node_depth: child_depth,
             };
@@ -1878,12 +1837,6 @@ impl<'a> LayoutCtx<'a> {
             .get::<AnimationPolicy>()
             .copied()
             .unwrap_or_default()
-    }
-
-    /// `true` while a layout-affecting animation drives this pass.
-    #[inline]
-    pub const fn layout_animation_active(&self) -> bool {
-        self.layout_animation_active
     }
 
     /// The per-window service bundle, if attached.

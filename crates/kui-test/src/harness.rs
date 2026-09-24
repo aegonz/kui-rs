@@ -506,14 +506,10 @@ impl Harness {
     /// runaway-rebuild guard trips.
     ///
     /// Per iteration: advance the fake animation clock by one nominal
-    /// frame (~16 ms) and pump. Continues while *bounded* work is pending
-    /// — rebuilds, layout, dirty marks, or a bounded animation
-    /// (`AnimationController` ticker / fade-in / spring) still in flight.
-    /// Continuous tickers (caret blink, indeterminate spinner) are
-    /// explicitly excluded from the idle signal so a focused text field
-    /// or a visible spinner doesn't keep the loop running forever —
-    /// matching Flutter's `pumpAndSettle()` contract on infinite
-    /// animations.
+    /// frame (~16 ms) and pump. Continues while rebuilds, layout, dirty
+    /// marks or a finite registration (an animation, momentum) are
+    /// pending. Endless, Ambient, waiting and paused registrations never
+    /// block settling.
     ///
     /// Iteration is capped at 256 as a defensive guard against a real
     /// rebuild feedback loop in the view under test.
@@ -525,8 +521,8 @@ impl Harness {
             let registry_dirty = self.container.dirty_registry().has_dirty();
             let needs_rebuild = self.container.needs_rebuild();
             let needs_layout = self.container.needs_layout();
-            let bounded = self.container.has_bounded_work_pending();
-            let needs_work = needs_rebuild || needs_layout || registry_dirty || bounded;
+            let finite = self.container.scheduler().registration_stats().finite > 0;
+            let needs_work = needs_rebuild || needs_layout || registry_dirty || finite;
             if !needs_work {
                 break;
             }
@@ -534,13 +530,12 @@ impl Harness {
             self.pump();
             iterations += 1;
             if iterations >= MAX_ITERATIONS {
-                let tickers = self.container.scheduler().transient_callback_count();
-                let layout_tickers = self.container.scheduler().layout_affecting_count();
+                let stats = self.container.scheduler().registration_stats();
                 panic!(
                     "kui-test: pump_until_idle did not converge after {MAX_ITERATIONS} iterations; \
                      last predicates: needs_rebuild={needs_rebuild} needs_layout={needs_layout} \
-                     registry_dirty={registry_dirty} has_bounded_work_pending={bounded} \
-                     transient_callbacks={tickers} layout_affecting={layout_tickers}"
+                     registry_dirty={registry_dirty} finite_registrations={finite} \
+                     registrations={stats:?}"
                 );
             }
         }

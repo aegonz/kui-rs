@@ -91,6 +91,30 @@ fn window_task_render_loop_does_not_introduce_host_pacing() {
 }
 
 #[test]
+fn the_layout_pass_never_reads_scheduler_state() {
+    // PERF-06 (KUI v2 V1): relayout comes only from fired, targeted Layout
+    // lanes, which arrive as attributed marks on the dirty registry. V0
+    // forced a full relayout on every pass while any layout-lane ticker was
+    // registered, and threaded `layout_animation_active` through every
+    // layout context without reading it.
+    let src = container_source();
+    let body = extract_function_body(&src, "pub fn layout(&mut self) -> Size")
+        .expect("could not locate ViewContainer::layout in container.rs");
+    for (line_no, line) in body.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or(line);
+        assert!(
+            !code.contains("self.scheduler"),
+            "ViewContainer::layout:{line_no}: the layout pass reads scheduler state: {}",
+            line.trim()
+        );
+    }
+    assert!(
+        !src.contains("layout_animation_active"),
+        "the tree-wide layout_animation_active threading is deleted (PERF-06)"
+    );
+}
+
+#[test]
 fn clean_frame_gate_stays_reachable_for_redraw_wakes() {
     // Audit C6: the redraw branch of `WindowTask::run` must NOT classify
     // its wake as input — that classification made `can_skip_idle_frame`
@@ -250,6 +274,11 @@ fn window_task_source() -> String {
 
 fn scheduler_binding_source() -> String {
     let path = src_root().join("scheduler/binding.rs");
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn container_source() -> String {
+    let path = src_root().join("view_host/container.rs");
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
