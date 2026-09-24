@@ -1,0 +1,24 @@
+[package]
+name = "kui-frame"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI v2 frame core: FrameScheduler, demand vocabulary, activity policy and vsync sources"
+license.workspace = true
+repository.workspace = true
+keywords = ["frame", "vsync", "scheduler", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# ManualClock, ScriptedLink and LinkScript for deterministic tests. The
+# crate's own tests enable it through the self dev-dependency below.
+testing = []
+
+[dependencies]
+
+[dev-dependencies]
+kui-frame = { path = ".", features = ["testing"] }

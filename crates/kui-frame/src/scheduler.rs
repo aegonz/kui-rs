@@ -1,0 +1,874 @@
+//! The FrameScheduler (V1-D04, V1-D09): a pure state machine that the host
+//! steps once per loop iteration with one `Instant`.
+//!
+//! Rules:
+//! - One frame per slot. A clean frame (nothing published) gives its slot
+//!   back.
+//! - Missed slots are skipped, never queued: the next frame goes in the slot
+//!   containing `now`.
+//! - Produce at the top of the loop when due. With work pending the answer
+//!   is `Produce` or `WaitUntil(t)` with `t > now`, never `Idle` (no park).
+//! - The link stops after `idle_slots_before_stop` idle slots. Input while
+//!   it is stopped produces at once from the extrapolated slot (MR-22).
+//! - Input: the first pointer event after a quiet slot and any key input
+//!   produce at once; while the pointer is hot the slot's frame waits for
+//!   L(k) = V(k+1) − (p95(u+h+r+g) + m). Content-only demand also produces
+//!   at L(k). Registration-driven frames produce at the tick.
+//! - Pipelining (target V(k+2)) only for frames whose sole demand is
+//!   registrations, only when p95 + m exceeds T, and only while at most one
+//!   published frame is unpresented.
+
+use std::time::{Duration, Instant};
+
+use crate::activity::ActivityState;
+use crate::demand::{ControlFlow, FrameDemand, Lane};
+use crate::info::{FrameInfo, FrameKind, SlotIndex};
+use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point};
+use crate::slot::{Anchor, Slot};
+use crate::vsync::{LinkTick, sanitize_period};
+
+/// While the link ticks, a slot starts at its tick, or this fraction of the
+/// period after its extrapolated V(k) if the tick is late or skipped. A
+/// punctual tick therefore drives production, and the timer only backs it up.
+const TICK_GRACE_DIVISOR: u32 = 4;
+
+/// Tolerance for link timestamp jitter, far below any stage budget. A
+/// frame produced no earlier than this before a tick's timestamp belongs to
+/// that tick's slot, and without ticks an extrapolated slot starts this long
+/// after its extrapolated V(k).
+const TICK_JITTER_TOLERANCE: Duration = Duration::from_micros(250);
+
+/// How pointer input is scheduled (`FrameScheduler::set_input_rule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRule {
+    /// ADR-047 rule 3: late-latch at L(k) while the pointer is hot.
+    LateLatch,
+    /// The K-latency fallback: every pointer event produces at once when
+    /// its slot is free (still one frame per slot).
+    Bypass,
+}
+
+/// Scheduler parameters. [`SchedulerConfig::for_period`] gives the ADR-047
+/// defaults; [`FrameScheduler::new`] sanitizes the period and derives the
+/// stage budgets from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerConfig {
+    /// The refresh period T, seeded from the monitor.
+    pub period: Duration,
+    /// Idle slots after which `wants_link` turns false (ADR-047: 2).
+    pub idle_slots_before_stop: u32,
+    /// The WindowServer latch reserve m. [`FrameScheduler::new`] raises a
+    /// smaller value to [`LATCH_RESERVE`] (ADR-047: m ≥ 1.5 ms).
+    pub latch_reserve: Duration,
+    /// Whether registration-only frames may pipeline.
+    pub pipelining: bool,
+}
+
+impl SchedulerConfig {
+    /// The ADR-047 defaults for refresh period `period`.
+    pub const fn for_period(period: Duration) -> Self {
+        Self {
+            period: sanitize_period(period),
+            idle_slots_before_stop: 2,
+            latch_reserve: LATCH_RESERVE,
+            pipelining: true,
+        }
+    }
+}
+
+/// Presented feedback from the render thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Presented {
+    /// The frame id the host published.
+    pub frame_id: u64,
+    /// `presentedTime` when `exact`, else the present-call lower bound.
+    pub at: Instant,
+    /// Whether `at` is the drawable's `presentedTime` (owner decision 7).
+    pub exact: bool,
+}
+
+/// Everything the scheduler observes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerEvent {
+    /// A link tick.
+    Link(LinkTick),
+    /// External content demand that fired (a mark, a publish, a notify).
+    Demand(FrameDemand),
+    /// Input received on the main thread at `received`.
+    Input {
+        /// Main-thread receipt time.
+        received: Instant,
+        /// Pointer motion or pointer button (false: key, IME, a11y action).
+        pointer: bool,
+    },
+    /// The window's geometry changed (resize or scale factor).
+    Geometry,
+    /// The render thread presented a frame.
+    Presented(Presented),
+    /// The window's activity changed.
+    Activity(ActivityState),
+    /// The monitor's refresh period changed.
+    Period(Duration),
+    /// Stage costs of the last published frame. Pass a stage's budget for
+    /// a stage you cannot measure (for example g without `gpu-timing`).
+    StageCosts {
+        /// UI produce.
+        u: Duration,
+        /// Handoff: publish to render-thread wake.
+        h: Duration,
+        /// Render-thread CPU.
+        r: Duration,
+        /// GPU execution.
+        g: Duration,
+    },
+    /// The outcome of the last `Produce`: the published frame id, or `None`
+    /// when the frame was clean and published nothing.
+    Completed {
+        /// The published frame id.
+        published: Option<u64>,
+    },
+    /// The combined `ControlFlow` of every active registration (after a
+    /// frame fired them, or when one is added, paused or resumed).
+    Registrations(ControlFlow),
+}
+
+/// Produce a frame now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Produce {
+    /// What the frame is for.
+    pub info: FrameInfo,
+    /// The UI produce budget u for this period (steady p99).
+    pub budget: Duration,
+}
+
+/// What the host does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Produce a frame, then report `Completed` (and `Registrations`).
+    Produce(Produce),
+    /// Wait for an event or this instant, whichever comes first.
+    WaitUntil(Instant),
+    /// Nothing is pending, or the window is occluded: wait for an event.
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingInput {
+    key: bool,
+    pointer: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProducedSlot {
+    index: u64,
+    at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Outstanding {
+    previous: Option<ProducedSlot>,
+    previous_since_tick: bool,
+}
+
+/// The per-window frame scheduler. Pure: it never reads a clock.
+#[derive(Clone, Debug)]
+pub struct FrameScheduler {
+    config: SchedulerConfig,
+    input_rule: InputRule,
+    budgets: StageBudgets,
+    costs: StageCostEstimator,
+    anchor: Option<Anchor>,
+    last_tick: Option<u64>,
+    link_active: bool,
+    ticking: bool,
+    idle_slots: u32,
+    produced_since_tick: bool,
+    produced: Option<ProducedSlot>,
+    outstanding: Option<Outstanding>,
+    initial: bool,
+    geometry: bool,
+    input: Option<PendingInput>,
+    content: FrameDemand,
+    registrations: ControlFlow,
+    pointer_slots: [Option<u64>; 2],
+    activity: ActivityState,
+    published: [Option<u64>; 2],
+    presented_through: Option<u64>,
+    last_presented: Option<Presented>,
+}
+
+impl FrameScheduler {
+    /// A scheduler with the initial frame pending and the link wanted. The
+    /// period is sanitized and the latch reserve is at least
+    /// [`LATCH_RESERVE`].
+    pub fn new(config: SchedulerConfig) -> Self {
+        let config = SchedulerConfig {
+            period: sanitize_period(config.period),
+            latch_reserve: config.latch_reserve.max(LATCH_RESERVE),
+            ..config
+        };
+        let budgets = StageBudgets::for_period(config.period);
+        Self {
+            config,
+            input_rule: InputRule::LateLatch,
+            budgets,
+            costs: StageCostEstimator::new(budgets.serial()),
+            anchor: None,
+            last_tick: None,
+            link_active: true,
+            ticking: false,
+            idle_slots: 0,
+            produced_since_tick: false,
+            produced: None,
+            outstanding: None,
+            initial: true,
+            geometry: false,
+            input: None,
+            content: FrameDemand::EMPTY,
+            registrations: ControlFlow::Break,
+            pointer_slots: [None; 2],
+            activity: ActivityState::ACTIVE,
+            published: [None; 2],
+            presented_through: None,
+            last_presented: None,
+        }
+    }
+
+    /// Feed one event.
+    pub fn observe(&mut self, event: SchedulerEvent) {
+        match event {
+            SchedulerEvent::Link(tick) => self.on_tick(tick),
+            SchedulerEvent::Demand(demand) => {
+                if !demand.is_empty() {
+                    self.content = self.content.union(demand);
+                    self.activate_link();
+                }
+            }
+            SchedulerEvent::Input { received, pointer } => self.on_input(received, pointer),
+            SchedulerEvent::Geometry => {
+                self.geometry = true;
+                self.activate_link();
+            }
+            SchedulerEvent::Presented(presented) => {
+                self.presented_through = self.presented_through.max(Some(presented.frame_id));
+                self.last_presented = Some(presented);
+            }
+            SchedulerEvent::Activity(state) => self.on_activity(state),
+            SchedulerEvent::Period(period) => {
+                if sanitize_period(period) != self.config.period {
+                    self.rebase_anchor_on_produced();
+                }
+                self.apply_period(period);
+            }
+            SchedulerEvent::StageCosts {
+                u: ui,
+                h: handoff,
+                r: render,
+                g: gpu,
+            } => self.costs.record(ui + handoff + render + gpu),
+            SchedulerEvent::Completed { published } => self.on_completed(published),
+            SchedulerEvent::Registrations(flow) => {
+                self.registrations = flow;
+                if flow == ControlFlow::Continue {
+                    self.activate_link();
+                }
+            }
+        }
+    }
+
+    /// Decide what to do at `now`, the host's one clock sample for this
+    /// loop iteration. A `Produce` not followed by `Completed` before the
+    /// next step counts as published.
+    pub fn step(&mut self, now: Instant) -> Decision {
+        self.outstanding = None;
+        if self.activity.occluded || !self.has_pending() {
+            return Decision::Idle;
+        }
+        let current = self.current_slot(now);
+        let free = !self.is_consumed(current.index);
+        let slot = if free { current } else { current.next() };
+        let Some(due) = self.due_in(slot, free) else {
+            return Decision::Idle;
+        };
+        if !free || due > now {
+            return Decision::WaitUntil(due);
+        }
+        // Inside the tick grace window (or within the jitter tolerance of an
+        // extrapolated boundary) the physical slot is already the next one:
+        // label the frame by the vsync it can actually make.
+        let physical = self.slot_at(now + TICK_JITTER_TOLERANCE);
+        let slot = if physical.index > current.index {
+            physical
+        } else {
+            current
+        };
+        Decision::Produce(self.produce(slot, now))
+    }
+
+    /// Switch the pointer input rule (`LateLatch` by default). `Bypass` is
+    /// the K-latency fallback.
+    pub fn set_input_rule(&mut self, rule: InputRule) {
+        self.input_rule = rule;
+    }
+
+    /// The pointer input rule in force.
+    pub const fn input_rule(&self) -> InputRule {
+        self.input_rule
+    }
+
+    /// Whether the host should keep the vsync source running.
+    pub const fn wants_link(&self) -> bool {
+        self.link_active && !self.activity.occluded
+    }
+
+    /// Whether any demand is pending (occlusion aside).
+    pub fn has_pending(&self) -> bool {
+        self.initial
+            || self.geometry
+            || self.input.is_some()
+            || !self.content.is_empty()
+            || self.registrations != ControlFlow::Break
+    }
+
+    /// The latest activity state (the host passes it to the binding).
+    pub const fn activity(&self) -> ActivityState {
+        self.activity
+    }
+
+    /// The configuration in force (the period follows the link).
+    pub const fn config(&self) -> SchedulerConfig {
+        self.config
+    }
+
+    /// The stage budgets for the current period.
+    pub const fn budgets(&self) -> StageBudgets {
+        self.budgets
+    }
+
+    /// The p95 serial cost estimate used for L(k).
+    pub const fn serial_estimate(&self) -> Duration {
+        self.costs.p95()
+    }
+
+    /// Published frames not yet presented (at most 2 are tracked).
+    pub fn frames_in_flight(&self) -> usize {
+        self.published
+            .iter()
+            .flatten()
+            .filter(|id| self.presented_through.is_none_or(|done| **id > done))
+            .count()
+    }
+
+    /// The latest presented feedback.
+    pub const fn last_presented(&self) -> Option<Presented> {
+        self.last_presented
+    }
+
+    fn activate_link(&mut self) {
+        if !self.link_active {
+            self.link_active = true;
+            self.ticking = false;
+        }
+    }
+
+    /// How long after its extrapolated V(k) a slot starts when its tick has
+    /// not arrived: the tick grace while ticks flow, else the jitter
+    /// tolerance.
+    fn entry_delay(&self, period: Duration) -> Duration {
+        if self.ticking {
+            period / TICK_GRACE_DIVISOR
+        } else {
+            TICK_JITTER_TOLERANCE
+        }
+    }
+
+    /// The slot the scheduler is in: the latest tick's slot, or a later
+    /// extrapolated slot once `entry_delay` past its start.
+    fn current_slot(&mut self, now: Instant) -> Slot {
+        let anchor = self.anchor_for(now);
+        let delay = self.entry_delay(anchor.0.period);
+        let probe = now
+            .checked_sub(delay)
+            .map_or(anchor.0.begin, |at| at.max(anchor.0.begin));
+        anchor.slot_containing(probe)
+    }
+
+    fn anchor_for(&mut self, at: Instant) -> Anchor {
+        let period = self.config.period;
+        *self.anchor.get_or_insert(Anchor(Slot {
+            index: 0,
+            begin: at,
+            period,
+        }))
+    }
+
+    /// The slot containing `at` by pure extrapolation.
+    fn slot_at(&mut self, at: Instant) -> Slot {
+        self.anchor_for(at).slot_containing(at)
+    }
+
+    fn is_consumed(&self, index: u64) -> bool {
+        self.produced.is_some_and(|p| p.index >= index)
+    }
+
+    fn needs_link(&self) -> bool {
+        self.initial
+            || self.geometry
+            || self.input.is_some()
+            || !self.content.is_empty()
+            || self.registrations == ControlFlow::Continue
+    }
+
+    fn pointer_hot(&self, index: u64) -> bool {
+        index > 0 && self.pointer_slots.contains(&Some(index - 1))
+    }
+
+    fn due_in(&self, slot: Slot, current: bool) -> Option<Instant> {
+        let start = if current {
+            slot.begin
+        } else {
+            slot.begin + self.entry_delay(slot.period)
+        };
+        let latch = latch_point(
+            slot.begin,
+            slot.target(),
+            self.costs.p95(),
+            self.config.latch_reserve,
+        )
+        .max(start);
+        let hot = self.input_rule == InputRule::LateLatch && self.pointer_hot(slot.index);
+        let mut due: Option<Instant> = None;
+        let mut consider = |at: Instant| due = Some(due.map_or(at, |d| d.min(at)));
+        if self.initial || self.geometry {
+            consider(start);
+        }
+        if let Some(input) = self.input {
+            consider(if input.key || !hot { start } else { latch });
+        }
+        if !self.content.is_empty() {
+            consider(latch);
+        }
+        let paced = if hot { latch } else { start };
+        match self.registrations {
+            ControlFlow::Continue => consider(paced),
+            ControlFlow::WaitUntil(at) => consider(at.max(paced)),
+            ControlFlow::Break => {}
+        }
+        due
+    }
+
+    fn kind(&self) -> FrameKind {
+        if self.initial {
+            FrameKind::Initial
+        } else if self.geometry {
+            FrameKind::Resize
+        } else if self.input.is_some() {
+            FrameKind::Input
+        } else if !self.content.is_empty() {
+            FrameKind::Content
+        } else {
+            FrameKind::Animation
+        }
+    }
+
+    fn produce(&mut self, slot: Slot, now: Instant) -> Produce {
+        let kind = self.kind();
+        let period = slot.period;
+        let pipelined = self.config.pipelining
+            && kind.may_pipeline()
+            && self.costs.p95() + self.config.latch_reserve > period
+            && self.frames_in_flight() <= 1;
+        let target = if pipelined {
+            slot.target() + period
+        } else {
+            slot.target()
+        };
+        let deadline = target
+            .checked_sub(self.config.latch_reserve)
+            .map_or(slot.begin, |d| d.max(slot.begin));
+        self.outstanding = Some(Outstanding {
+            previous: self.produced,
+            previous_since_tick: self.produced_since_tick,
+        });
+        self.produced = Some(ProducedSlot {
+            index: slot.index,
+            at: now,
+        });
+        self.produced_since_tick = true;
+        self.idle_slots = 0;
+        self.initial = false;
+        self.geometry = false;
+        self.input = None;
+        self.content = FrameDemand::EMPTY;
+        Produce {
+            info: FrameInfo {
+                slot: SlotIndex(slot.index),
+                begin: slot.begin,
+                target,
+                deadline,
+                period,
+                kind,
+            },
+            budget: self.budgets.ui,
+        }
+    }
+
+    fn on_completed(&mut self, published: Option<u64>) {
+        let Some(outstanding) = self.outstanding.take() else {
+            return;
+        };
+        match published {
+            None => {
+                self.produced = outstanding.previous;
+                self.produced_since_tick = outstanding.previous_since_tick;
+            }
+            Some(id) => self.published = [Some(id), self.published[0]],
+        }
+    }
+
+    fn on_input(&mut self, received: Instant, pointer: bool) {
+        let slot = self.slot_at(received).index;
+        let pending = self.input.get_or_insert_default();
+        if pointer {
+            pending.pointer = true;
+            match self.pointer_slots[0] {
+                Some(latest) if slot == latest => {}
+                Some(latest) if slot < latest => {
+                    self.pointer_slots[1] = self.pointer_slots[1].max(Some(slot));
+                }
+                _ => self.pointer_slots = [Some(slot), self.pointer_slots[0]],
+            }
+        } else {
+            pending.key = true;
+        }
+        self.activate_link();
+    }
+
+    fn on_activity(&mut self, state: ActivityState) {
+        let exposed = self.activity.occluded && !state.occluded;
+        self.activity = state;
+        if exposed {
+            self.content.insert(Lane::Paint);
+            self.activate_link();
+        }
+    }
+
+    /// Before a period change: move the anchor forward, on the old period,
+    /// to the last produced slot. Frames produced on extrapolated slots
+    /// (a stopped link) can run far past the last tick, and rescaling from
+    /// that tick would map `now` below them, so every slot up to the last
+    /// produced label would read as taken.
+    fn rebase_anchor_on_produced(&mut self) {
+        if let (Some(anchor), Some(produced)) = (&mut self.anchor, self.produced) {
+            *anchor = anchor.advanced_to(produced.index);
+        }
+    }
+
+    fn apply_period(&mut self, period: Duration) {
+        let period = sanitize_period(period);
+        if let Some(Anchor(slot)) = &mut self.anchor {
+            slot.period = period;
+        }
+        if period == self.config.period {
+            return;
+        }
+        self.config.period = period;
+        self.budgets = StageBudgets::for_period(period);
+        self.costs.set_seed(self.budgets.serial());
+    }
+
+    fn tick_index(&self, tick: &LinkTick) -> Option<u64> {
+        let Some(anchor) = self.anchor else {
+            return Some(0);
+        };
+        let mut index = anchor.index_of_tick(tick.timestamp)?;
+        if let Some(p) = self.produced
+            && p.at + anchor.0.period / 2 < tick.timestamp
+        {
+            // The last frame came well before this vsync (after a long stop
+            // the extrapolated labels may have drifted): its slot is an
+            // earlier one, whatever the rounding said.
+            index = index.max(p.index + 1);
+        }
+        Some(index)
+    }
+
+    fn on_tick(&mut self, tick: LinkTick) {
+        let Some(index) = self.tick_index(&tick) else {
+            return;
+        };
+        if self.last_tick.is_some_and(|last| index <= last) {
+            return;
+        }
+        let claimed = if let Some(p) = &mut self.produced
+            && p.at + TICK_JITTER_TOLERANCE >= tick.timestamp
+        {
+            // The frame was produced at or after this vsync (from an
+            // extrapolated slot): it is this slot's frame.
+            p.index = p.index.max(index);
+            true
+        } else {
+            false
+        };
+        self.ticking = self.link_active;
+        let advanced = self.last_tick.map_or(1, |last| index - last);
+        self.last_tick = Some(index);
+        self.anchor = Some(Anchor(Slot {
+            index,
+            begin: tick.timestamp,
+            period: sanitize_period(tick.period),
+        }));
+        self.apply_period(tick.period);
+        if self.needs_link() || self.produced_since_tick {
+            self.idle_slots = 0;
+        } else {
+            let advanced = u32::try_from(advanced).unwrap_or(u32::MAX);
+            self.idle_slots = self.idle_slots.saturating_add(advanced);
+        }
+        // A claimed frame belongs to the slot this tick opens, which is
+        // therefore not idle at the next tick.
+        self.produced_since_tick = claimed;
+        if self.idle_slots >= self.config.idle_slots_before_stop {
+            self.link_active = false;
+            self.ticking = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Decision, FrameScheduler, SchedulerConfig, SchedulerEvent, TICK_JITTER_TOLERANCE};
+    use crate::activity::ActivityState;
+    use crate::demand::{ControlFlow, FrameDemand, Lane};
+    use crate::info::FrameKind;
+    use crate::vsync::LinkTick;
+
+    const T: Duration = Duration::from_nanos(8_333_333);
+
+    fn scheduler() -> FrameScheduler {
+        FrameScheduler::new(SchedulerConfig::for_period(T))
+    }
+
+    fn tick(at: Instant) -> SchedulerEvent {
+        SchedulerEvent::Link(LinkTick {
+            timestamp: at,
+            target: at + T,
+            period: T,
+        })
+    }
+
+    fn produce(decision: Decision) -> super::Produce {
+        match decision {
+            Decision::Produce(produce) => produce,
+            other => panic!("expected Produce, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_first_step_produces_the_initial_frame_then_idles() {
+        let mut s = scheduler();
+        let t0 = Instant::now();
+        assert!(s.has_pending() && s.wants_link());
+        let first = produce(s.step(t0));
+        assert_eq!(first.info.kind, FrameKind::Initial);
+        assert_eq!(first.info.begin, t0);
+        assert_eq!(first.info.target, t0 + T);
+        assert_eq!(first.budget, Duration::from_millis(2));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        assert_eq!(s.step(t0 + Duration::from_millis(1)), Decision::Idle);
+        assert!(!s.has_pending());
+    }
+
+    #[test]
+    fn a_clean_completion_frees_the_slot_and_a_missing_one_does_not() {
+        let mut s = scheduler();
+        let t0 = Instant::now();
+        produce(s.step(t0));
+        s.observe(SchedulerEvent::Completed { published: None });
+        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        let later = t0 + Duration::from_millis(2);
+        assert!(
+            matches!(s.step(later), Decision::Produce(_)),
+            "slot given back"
+        );
+        // No Completed: the next step treats the frame as published.
+        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        let wait = s.step(later + Duration::from_millis(1));
+        assert!(
+            matches!(wait, Decision::WaitUntil(at) if at > t0 + T),
+            "{wait:?}"
+        );
+    }
+
+    #[test]
+    fn a_period_change_rescales_the_budgets_and_the_seed() {
+        let mut s = scheduler();
+        s.observe(SchedulerEvent::Period(T * 2));
+        assert_eq!(s.config().period, T * 2);
+        assert_eq!(s.budgets().ui, Duration::from_millis(4));
+        assert!(s.serial_estimate() > Duration::from_millis(12));
+        s.observe(SchedulerEvent::Period(Duration::ZERO));
+        assert_eq!(s.config().period, crate::vsync::DEFAULT_PERIOD);
+    }
+
+    #[test]
+    fn the_latch_reserve_never_drops_below_1_5_ms() {
+        let small = SchedulerConfig {
+            latch_reserve: Duration::ZERO,
+            ..SchedulerConfig::for_period(T)
+        };
+        assert_eq!(
+            FrameScheduler::new(small).config().latch_reserve,
+            crate::latch::LATCH_RESERVE
+        );
+        let large = SchedulerConfig {
+            latch_reserve: Duration::from_millis(2),
+            ..SchedulerConfig::for_period(T)
+        };
+        assert_eq!(
+            FrameScheduler::new(large).config().latch_reserve,
+            Duration::from_millis(2)
+        );
+    }
+
+    #[test]
+    fn stale_and_duplicate_ticks_are_ignored() {
+        let mut s = scheduler();
+        let v = Instant::now() + T * 10;
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        // More than T/2 before the first step's synthetic slot: stale.
+        // Taking it would pull the phase back and open a second frame in
+        // the physical slot 0.
+        s.observe(tick(v - T * 3));
+        let wait = s.step(v + Duration::from_millis(1));
+        assert_eq!(wait, Decision::WaitUntil(v + T + TICK_JITTER_TOLERANCE));
+        s.observe(tick(v + T));
+        produce(s.step(v + T));
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        // A jittered duplicate of tick 1: taking it would move the phase.
+        s.observe(tick(v + T + Duration::from_micros(100)));
+        let wait = s.step(v + T + Duration::from_millis(1));
+        assert_eq!(wait, Decision::WaitUntil(v + T * 2 + T / 4));
+    }
+
+    #[test]
+    fn a_frame_claimed_by_a_late_tick_keeps_its_slot_busy() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(tick(v + T));
+        // Tick 2 is late: a key press takes the extrapolated slot 2 first.
+        let key = v + T * 2 + T / 4 + Duration::from_micros(100);
+        s.observe(SchedulerEvent::Input {
+            received: key,
+            pointer: false,
+        });
+        assert_eq!(produce(s.step(key)).info.slot.0, 2);
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        s.observe(tick(v + T * 2));
+        // Slot 2 had that frame: slots 3 and 4 are the 2 idle slots.
+        for n in 3..=4 {
+            s.observe(tick(v + T * n));
+            assert!(s.wants_link(), "stopped at tick {n}");
+        }
+        s.observe(tick(v + T * 5));
+        assert!(!s.wants_link());
+    }
+
+    #[test]
+    fn a_period_change_on_a_stopped_link_keeps_the_produced_slot() {
+        // A caret blinks on a stopped link (WaitUntil registrations do not
+        // restart it), so its frames take extrapolated slots. A new period
+        // must not map `now` below the last of them: every slot up to it
+        // would read as taken and the window would stall.
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        for n in 1..=3 {
+            s.observe(tick(v + T * n));
+        }
+        assert!(!s.wants_link());
+        let blink = Duration::from_millis(500);
+        let mut at = v + T * 3;
+        let mut last = 0;
+        for id in 2..22 {
+            at += blink;
+            s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(at)));
+            let frame = produce(s.step(at));
+            assert!(frame.info.slot.0 > last);
+            last = frame.info.slot.0;
+            s.observe(SchedulerEvent::Completed {
+                published: Some(id),
+            });
+        }
+        assert!(!s.wants_link());
+        s.observe(SchedulerEvent::Period(T * 2));
+        at += blink;
+        s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(at)));
+        let frame = produce(s.step(at));
+        assert!(frame.info.slot.0 > last);
+        assert_eq!(frame.info.period, T * 2);
+        last = frame.info.slot.0;
+        s.observe(SchedulerEvent::Completed {
+            published: Some(22),
+        });
+        let key = at + Duration::from_millis(100);
+        s.observe(SchedulerEvent::Input {
+            received: key,
+            pointer: false,
+        });
+        let frame = produce(s.step(key));
+        assert_eq!(frame.info.kind, FrameKind::Input);
+        assert!(frame.info.slot.0 > last);
+    }
+
+    #[test]
+    fn an_occluded_window_idles_with_demand_pending() {
+        let mut s = scheduler();
+        let t0 = Instant::now();
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        }));
+        assert_eq!(s.step(t0), Decision::Idle);
+        assert!(s.has_pending());
+        assert!(!s.wants_link());
+        s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+        assert!(s.wants_link());
+        assert_eq!(produce(s.step(t0)).info.kind, FrameKind::Initial);
+    }
+
+    #[test]
+    fn a_tick_well_after_the_last_frame_opens_a_new_slot() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: None });
+        // A key press 100 µs before the extrapolated boundary is labelled
+        // with the next slot (it cannot make the current vsync).
+        let key = v + T - Duration::from_micros(100);
+        s.observe(SchedulerEvent::Input {
+            received: key,
+            pointer: false,
+        });
+        let frame = produce(s.step(key));
+        assert_eq!(frame.info.slot.0, 1);
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        // The first tick comes more than T/2 after that frame, but rounds to
+        // slot 1: it must still open a fresh slot for the animation.
+        let first = v + T * 3 / 2 - Duration::from_micros(50);
+        s.observe(tick(first));
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        let next = produce(s.step(first + Duration::from_micros(10)));
+        assert_eq!(next.info.slot.0, 2);
+        assert_eq!(next.info.begin, first);
+    }
+}
