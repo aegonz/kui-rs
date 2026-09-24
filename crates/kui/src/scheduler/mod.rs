@@ -11,9 +11,10 @@
 //! wakes the host but is not demand; only a firing or an explicit lane
 //! request is.
 //!
-//! Transitional: the host still fires through
+//! Transitional: the window host's produce loop calls `fire` itself, but the
+//! kui-test harness and legacy test pumps still fire through
 //! [`SchedulerBinding::handle_begin_frame`], which drops the `FiredDemand`,
-//! until the produce loop calls `fire` itself (demand-api Task 6).
+//! until they move to `fire` (demand-api Task 7 and the ticker deletion).
 
 mod binding;
 mod frame_registry;
@@ -23,6 +24,7 @@ mod ticker;
 mod timer_task;
 
 pub use binding::{PersistentHandle, SchedulerBinding, SchedulerPhase};
+pub(crate) use frame_registry::frame_info_at;
 pub use frame_registry::{FiredDemand, RegistrationStats};
 pub use redraw_signal::RedrawSignal;
 pub use registration::FrameRegistration;
