@@ -189,6 +189,7 @@ pub struct DisplayListBuilder {
 
 impl DisplayListBuilder {
     /// Create an empty display-list builder.
+    #[cfg(test)]
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -507,11 +508,9 @@ fn hash_f32(value: f32, hasher: &mut impl Hasher) {
 
 #[cfg(test)]
 mod tests {
+    use super::{DisplayList, DisplayListBuilder, DisplayListReplayScratch, DisplayOpKind};
     use crate::layout::{Point, Rect, Transform2D};
-    use crate::render::{
-        DisplayList, DisplayListBuilder, DisplayListReplayScratch, DisplayOpKind, Primitive,
-        PrimitiveId, PropertyNodeRefs, PropertyTreeSet, RenderContext,
-    };
+    use crate::render::{Primitive, PrimitiveId, PropertyNodeRefs, PropertyTreeSet, RenderContext};
     use crate::style::{Color, TextStyle};
 
     #[test]

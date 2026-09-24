@@ -141,6 +141,7 @@ impl LayerTreeDiffer {
     }
 
     /// Stats from the most recent `diff` call.
+    #[cfg(test)]
     #[must_use]
     pub const fn last_stats(&self) -> LayerDiffStats {
         self.last_stats

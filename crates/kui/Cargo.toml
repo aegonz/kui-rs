@@ -123,10 +123,6 @@ name = "bench_boundary_cache"
 harness = false
 
 [[bench]]
-name = "bench_display_list"
-harness = false
-
-[[bench]]
 name = "bench_virtual_grid"
 harness = false
 required-features = ["bench-internals"]

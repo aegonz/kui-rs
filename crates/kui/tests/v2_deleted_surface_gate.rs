@@ -78,6 +78,11 @@ const DELETED: &[(&str, &str)] = &[
     ("DrawingGroupElement", "X01 drawing_group"),
     ("DrawingGroup::new(", "X01 drawing_group"),
     (".drawing_group(", "X01 drawing_group"),
+    ("render::Scene", "X01 scene IR"),
+    ("SceneNode", "X01 scene IR"),
+    ("ScenePaint", "X01 scene IR"),
+    ("SceneLayer", "X01 scene IR"),
+    ("bench_display_list", "X01 export cut"),
 ];
 
 /// Directories scanned, relative to the workspace root.
