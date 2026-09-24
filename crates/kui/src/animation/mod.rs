@@ -46,7 +46,6 @@ mod follower;
 mod geometry;
 mod keyframes;
 mod lerp;
-mod phase;
 mod policy;
 mod signal;
 mod simulation;
@@ -72,7 +71,6 @@ pub use geometry::{
 pub use keyframes::{Keyframe, KeyframeInterpolation, Keyframes};
 pub use kui_macros::Animatable;
 pub use lerp::{Animatable, AnimatableData, AnimatablePair};
-pub use phase::{PhaseAnimator, PhaseAnimatorState, advance_with};
 pub use policy::AnimationPolicy;
 pub use signal::{AnimatedSignal, AnimatedSlot};
 pub use simulation::{

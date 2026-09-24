@@ -319,9 +319,8 @@ pub use animation::{
     AnimationClock, AnimationPolicy, AnimationSpec, AnimationSpecError, AnimationStep, BlurAmount,
     CubicBezier, Curve, DecaySolver, Edge, FakeAnimationClock, Keyframe, KeyframeInterpolation,
     Keyframes, MatchedGeometryKey, MatchedGeometryNamespace, MatchedGeometryRegistry,
-    MatchedGeometryRole, PhaseAnimator, PhaseAnimatorState, Spring, SystemAnimationClock,
-    Transaction, Transition, TransitionEffect, TransitionPhase, TransitionScale, with_animation,
-    with_transaction,
+    MatchedGeometryRole, Spring, SystemAnimationClock, Transaction, Transition, TransitionEffect,
+    TransitionPhase, TransitionScale, with_animation, with_transaction,
 };
 
 /// Window identification and configuration.

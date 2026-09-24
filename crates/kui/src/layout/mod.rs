@@ -42,7 +42,6 @@ mod constraints;
 mod flex;
 mod overflow_sink;
 pub(crate) mod owner;
-pub mod protocol;
 mod size_class;
 mod transform;
 mod types;
@@ -66,7 +65,6 @@ pub use overflow_sink::{
     peek_layout_overflow_count,
 };
 pub use owner::LayoutOwner;
-pub use protocol::{Layout, SizingMode, Subviews, resolve_sizing_mode};
 pub use size_class::{SizeClass, SizeClassAware};
 pub use transform::Transform2D;
 pub use types::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
