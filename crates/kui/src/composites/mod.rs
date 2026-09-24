@@ -24,7 +24,6 @@
 //! )))
 //! ```
 
-mod animated_builder;
 mod animated_content;
 mod animated_size;
 mod binding_overlays;
@@ -50,10 +49,8 @@ mod selectable_label;
 mod slider;
 mod stable_text_slot;
 mod switch;
-mod tween_animation_builder;
 pub mod virtual_grid;
 
-pub use animated_builder::{AnimatedBuilder, AnimatedBuilderElement};
 pub use animated_content::{AnimatedContent, AnimatedContentElement};
 pub use animated_size::{AnimatedSize, AnimatedSizeElement, SizeAxes};
 pub use binding_overlays::{
@@ -67,7 +64,6 @@ pub use dynamic_shader_effect::{
     UniformContext, UniformsFn,
 };
 pub use frosted_surface::{FrostedSurface, FrostedSurfaceElement, frosted_surface};
-pub use tween_animation_builder::{TweenAnimationBuilder, TweenAnimationBuilderElement};
 // Re-export framework `ControlSize` for the common pattern of importing
 // it alongside `Button` (mirrors how `ButtonControlSize` used to live
 // in this module). The canonical location is `kui::ControlSize`.

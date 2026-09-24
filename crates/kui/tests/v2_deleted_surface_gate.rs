@@ -101,6 +101,14 @@ const DELETED: &[(&str, &str)] = &[
     ("AspectRatio*", "X02 AspectRatio"),
     ("ContentMode", "X02 AspectRatio"),
     (".aspect_ratio(", "X02 AspectRatio"),
+    ("AnimatedBuilder*", "X02 AnimatedBuilder"),
+    ("animated_builder", "X02 AnimatedBuilder"),
+    ("TweenAnimationBuilder*", "X02 TweenAnimationBuilder"),
+    ("tween_animation_builder", "X02 TweenAnimationBuilder"),
+    ("AnimatedSignal", "X02 AnimatedSignal"),
+    ("AnimatedSlot", "X02 AnimatedSignal"),
+    ("use_animated_state*", "X02 AnimatedSignal"),
+    ("ProxyAnimation", "X02 ProxyAnimation"),
 ];
 
 /// Directories scanned, relative to the workspace root.

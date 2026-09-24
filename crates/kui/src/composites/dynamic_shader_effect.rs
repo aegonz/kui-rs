@@ -3,9 +3,8 @@
 //!
 //! The shipped [`ShaderEffect`](crate::component::layout::ShaderEffect)
 //! takes a fully-materialized [`ShaderUniforms`] value at view-build
-//! time. Animating it requires an upstream view (e.g.
-//! [`AnimatedBuilder`](crate::composites::AnimatedBuilder)) to mark the
-//! whole subtree rebuild-dirty per tick.
+//! time. Animating it requires an upstream rebuild that marks the whole
+//! subtree rebuild-dirty per tick.
 //!
 //! `DynamicShaderEffect` is the alternative described in plan review
 //! M1: the element observes a set of registered animations directly,

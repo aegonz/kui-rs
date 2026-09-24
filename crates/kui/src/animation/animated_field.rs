@@ -207,8 +207,7 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
     }
 
     /// Whether the field has been attached to a controller. Useful for
-    /// idempotent attach callers (e.g. the `use_animated_state` hook
-    /// re-checks each rebuild).
+    /// idempotent attach callers that re-check on each rebuild.
     #[inline]
     pub fn is_attached(&self) -> bool {
         self.controller.is_some()
