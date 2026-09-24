@@ -412,6 +412,13 @@ impl SchedulerBinding {
         }
     }
 
+    /// Registrations the registry holds, including dropped ones that no
+    /// `fire` has swept yet.
+    #[cfg(test)]
+    pub(crate) fn registration_cell_count(&self) -> usize {
+        self.inner.registry.cell_count()
+    }
+
     /// Test pump: fire the slot that begins at `begin` for a key window.
     #[cfg(test)]
     pub(crate) fn fire_at(&self, begin: Instant) -> FiredDemand {

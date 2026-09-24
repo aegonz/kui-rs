@@ -160,8 +160,8 @@ impl RegistrationCell {
         self.state.store(DROPPED, Ordering::Release);
     }
 
-    fn mark_endless(&self) {
-        self.endless.store(true, Ordering::Release);
+    fn set_endless(&self, endless: bool) {
+        self.endless.store(endless, Ordering::Release);
     }
 
     /// `fire`: open the call window in which an owner's resume wins.
@@ -241,8 +241,15 @@ impl FrameRegistration {
     /// the caret or an autoscroll. Test harnesses do not wait for it
     /// ([`RegistrationStats::endless`](super::RegistrationStats::endless)).
     pub fn endless(self) -> Self {
-        self.cell.mark_endless();
+        self.cell.set_endless(true);
         self
+    }
+
+    /// Set or clear the endless mark in place: one atomic store, no lock. An
+    /// `AnimationController` keeps one registration for its lifetime, and
+    /// each run marks it from its own continuity.
+    pub(crate) fn set_endless(&self, endless: bool) {
+        self.cell.set_endless(endless);
     }
 
     fn wake(&self) {
@@ -315,6 +322,15 @@ mod tests {
     fn endless_marks_the_cell() {
         let registration = FrameRegistration::new(cell(Instant::now()), Weak::new()).endless();
         assert!(registration.cell.is_endless());
+    }
+
+    #[test]
+    fn set_endless_follows_the_last_call() {
+        let registration = FrameRegistration::new(cell(Instant::now()), Weak::new());
+        registration.set_endless(true);
+        assert!(registration.cell.is_endless());
+        registration.set_endless(false);
+        assert!(!registration.cell.is_endless());
     }
 
     #[test]

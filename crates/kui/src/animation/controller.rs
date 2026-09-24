@@ -7,13 +7,23 @@
 //! [`CurvedAnimation`], and implicit-animation helpers) is a
 //! consumer of `Animation<f64>` produced by a controller.
 //!
+//! ## One registration per controller
+//!
+//! A controller creates its [`FrameRegistration`] on its first run and keeps
+//! it for its lifetime. Each firing samples whichever run is active at that
+//! moment. Starting or retargeting a run resumes the registration, and
+//! stopping or cancelling pauses it; a terminal sample pauses it through the
+//! closure's own `Break`, which keeps the closure (STATE-04). Retargets
+//! therefore never add registrations, including while no `fire` runs to
+//! sweep dropped ones (an occluded window).
+//!
 //! ## Simulation-driven shape
 //!
 //! The controller does not know about curves or durations directly. It
 //! installs a `Box<dyn Simulation>` and, on each tick, evaluates one coherent
 //! `SimulationSample`, caches its value and velocity, and uses its `finished`
-//! flag to decide when to transition status and stop the ticker. This matches
-//! Flutter's
+//! flag to decide when to transition status and pause its registration. This
+//! matches Flutter's
 //! `_AnimationController._tick(elapsed)` shape one-for-one and means
 //! consumers can supply any `Simulation` impl —
 //! [`TweenSimulation`](crate::animation::TweenSimulation),
@@ -35,7 +45,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -54,7 +64,7 @@ use crate::scheduler::{FrameRegistration, SchedulerBinding};
 ///
 /// Mirrors Flutter's `TickerFuture` resolve-or-cancel split. Dropping the
 /// returned [`AnimationFuture`] without awaiting it is fine — the
-/// animation still drives via the controller's internal ticker.
+/// animation still drives via the controller's frame registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnimationCompletion {
     /// Animation reached its natural terminal status (Completed or
@@ -137,11 +147,6 @@ impl AnimationStatus {
 type ValueListener = dyn Fn() + Send + Sync;
 type StatusListener = dyn Fn(AnimationStatus) + Send + Sync;
 type StatusNotification = (AnimationStatus, u64, SmallVec<[Arc<StatusListener>; 4]>);
-
-#[cfg(test)]
-type BeforeTickerPublishHook = dyn Fn(u64) + Send + Sync;
-#[cfg(test)]
-type AfterTickerSlotCheckHook = dyn Fn() + Send + Sync;
 
 /// Opaque handle returned by listener registration. Dropping it
 /// unregisters the listener at the next firing point.
@@ -268,16 +273,18 @@ struct ControllerState {
     status_generation: u64,
     active: Option<ActiveRun>,
     pending_completion: Option<oneshot::Sender<AnimationCompletion>>,
-    next_run_id: u64,
     lower: f64,
     upper: f64,
     listeners: ListenerRegistry,
 }
 
 struct ActiveRun {
-    id: u64,
     simulation: Box<dyn Simulation>,
     terminal_status: AnimationStatus,
+    /// The run's clock origin: the target of its first firing. `None` until
+    /// that firing, which therefore samples zero elapsed. A new run starts
+    /// with `None` again (decision 7).
+    epoch: Option<Instant>,
 }
 
 impl ControllerState {
@@ -305,36 +312,62 @@ impl ControllerState {
         self.status_generation = self.status_generation.wrapping_add(1).max(1);
         Some((status, self.status_generation, self.fire_status()))
     }
-
-    #[cfg(test)]
-    fn active_run_id(&self) -> Option<u64> {
-        self.active.as_ref().map(|run| run.id)
-    }
-}
-
-struct RunTicker {
-    run_id: u64,
-    ticker: FrameRegistration,
 }
 
 struct ControllerShared {
     state: Mutex<ControllerState>,
-    ticker: Mutex<Option<RunTicker>>,
+    /// The controller's one frame registration, created by its first run and
+    /// kept until the controller drops. Its closure holds only a `Weak` to
+    /// this struct.
+    ///
+    /// Owners resume and pause it with the state lock held, right after the
+    /// run change they make. These are lock-free atomic stores, and holding
+    /// the lock orders them with every other thread's run changes, so a stale
+    /// pause can never strand a newer run. The closure's own `Break` races
+    /// only with owner resumes, and the registry lets a resume made during
+    /// the call win (`RegistrationCell::finish_call`).
+    registration: OnceLock<FrameRegistration>,
     scheduler: Arc<SchedulerBinding>,
     /// The lane and activity every run of this controller fires with. The
     /// value listeners mark nodes; the lane is the demand a firing adds
     /// (ADR-047 rule 2).
     lane: Lane,
     activity: Activity,
-    #[cfg(test)]
-    before_ticker_publish: Mutex<Option<Arc<BeforeTickerPublishHook>>>,
-    #[cfg(test)]
-    after_ticker_slot_check: Mutex<Option<Arc<AfterTickerSlotCheckHook>>>,
+}
+
+impl ControllerShared {
+    /// The controller's registration, created on first use. Never call it
+    /// with the state lock held: `on_frame` takes the registry's lock and
+    /// wakes the host.
+    fn registration(self: &Arc<Self>) -> &FrameRegistration {
+        self.registration.get_or_init(|| {
+            let weak = Arc::downgrade(self);
+            self.scheduler
+                .on_frame(self.lane, self.activity, None, move |info: &FrameInfo| {
+                    weak.upgrade().map_or(ControlFlow::Break, |inner| {
+                        tick_controller(&inner, info.target)
+                    })
+                })
+        })
+    }
+
+    /// Pause the registration: no run remains. Callers hold the state lock,
+    /// as the `registration` field's doc explains. A controller that never
+    /// ran has no registration to pause.
+    fn pause_registration(&self) {
+        if let Some(registration) = self.registration.get() {
+            registration.pause();
+        }
+    }
 }
 
 /// Drives a `f64` value through a frame registration on a
 /// [`SchedulerBinding`], invoking listeners every frame and emitting
 /// [`AnimationStatus`] events on transitions.
+///
+/// The controller registers once, on its first run, and keeps that
+/// registration until its last clone drops: runs resume it and stops pause
+/// it (see the module docs).
 ///
 /// The controller is cheap to clone — all clones share the same animation
 /// state via an internal `Arc`. Multiple call sites can subscribe to the
@@ -384,19 +417,14 @@ impl AnimationController {
                 status_generation: 0,
                 active: None,
                 pending_completion: None,
-                next_run_id: 1,
                 lower,
                 upper,
                 listeners: ListenerRegistry::default(),
             }),
-            ticker: Mutex::new(None),
+            registration: OnceLock::new(),
             scheduler: Arc::clone(scheduler),
             lane,
             activity,
-            #[cfg(test)]
-            before_ticker_publish: Mutex::new(None),
-            #[cfg(test)]
-            after_ticker_slot_check: Mutex::new(None),
         });
         Self { inner: shared }
     }
@@ -439,13 +467,13 @@ impl AnimationController {
     /// `AnimationController.value = …` setter behaviour.
     pub fn set_value(&self, value: f64) {
         assert!(value.is_finite(), "controller values must be finite");
-        let (canceled_ticker, value_listeners, status_notification) = {
+        let (value_listeners, status_notification) = {
             let mut state = self.inner.state.lock();
-            let canceled_ticker = self.take_ticker_for_active_run(&state);
             let value_changed = state.value != value;
             state.value = value;
             state.velocity = 0.0;
             state.active = None;
+            self.inner.pause_registration();
             // Any in-flight `AnimationFuture` saw its animation
             // interrupted by the snap — resolve as cancelled, regardless
             // of whether `value` happens to land on a terminal.
@@ -464,11 +492,8 @@ impl AnimationController {
             } else {
                 SmallVec::new()
             };
-            (canceled_ticker, value_listeners, status_notification)
+            (value_listeners, status_notification)
         };
-        if let Some(run_ticker) = canceled_ticker.as_ref() {
-            run_ticker.ticker.pause();
-        }
         for cb in value_listeners {
             cb();
         }
@@ -516,17 +541,11 @@ impl AnimationController {
     /// status, call [`Self::set_value`] with the current value
     /// afterward.
     pub fn stop(&self) {
-        let canceled_ticker = {
-            let mut state = self.inner.state.lock();
-            let canceled_ticker = self.take_ticker_for_active_run(&state);
-            state.active = None;
-            state.velocity = 0.0;
-            state.finish_pending(AnimationCompletion::Canceled);
-            canceled_ticker
-        };
-        if let Some(run_ticker) = canceled_ticker.as_ref() {
-            run_ticker.ticker.pause();
-        }
+        let mut state = self.inner.state.lock();
+        state.active = None;
+        state.velocity = 0.0;
+        self.inner.pause_registration();
+        state.finish_pending(AnimationCompletion::Canceled);
     }
 
     /// Whether the controller is currently producing frames.
@@ -535,14 +554,14 @@ impl AnimationController {
         self.inner.state.lock().active.is_some()
     }
 
+    /// Whether the controller's registration fires; `false` before its
+    /// first run creates one.
     #[cfg(test)]
-    fn set_before_ticker_publish_hook(&self, hook: Option<Arc<BeforeTickerPublishHook>>) {
-        *self.inner.before_ticker_publish.lock() = hook;
-    }
-
-    #[cfg(test)]
-    fn set_after_ticker_slot_check_hook(&self, hook: Option<Arc<AfterTickerSlotCheckHook>>) {
-        *self.inner.after_ticker_slot_check.lock() = hook;
+    fn registration_is_active(&self) -> bool {
+        self.inner
+            .registration
+            .get()
+            .is_some_and(FrameRegistration::is_active)
     }
 
     /// Returns the controller as an `Arc<dyn Animation<f64>>` for
@@ -583,19 +602,16 @@ impl AnimationController {
     ) -> AnimationFuture {
         let continuous = simulation.is_continuous();
         if initial_sample.finished {
-            let (canceled_ticker, value_listeners, status_notification) = {
+            let (value_listeners, status_notification) = {
                 let mut state = self.inner.state.lock();
-                let canceled_ticker = self.take_ticker_for_active_run(&state);
                 state.finish_pending(AnimationCompletion::Canceled);
                 state.value = initial_sample.value;
                 state.velocity = initial_sample.velocity;
                 state.active = None;
+                self.inner.pause_registration();
                 let status_notification = state.transition_status(terminal_status);
-                (canceled_ticker, state.fire_listeners(), status_notification)
+                (state.fire_listeners(), status_notification)
             };
-            if let Some(run_ticker) = canceled_ticker.as_ref() {
-                run_ticker.ticker.pause();
-            }
             for cb in value_listeners {
                 cb();
             }
@@ -603,117 +619,63 @@ impl AnimationController {
             return AnimationFuture::immediate(AnimationCompletion::Completed);
         }
 
+        // Before the state lock: the first run creates the registration.
+        let registration = self.inner.registration();
         let (tx, rx) = oneshot::channel();
-        let (canceled_ticker, run_id, status_notification) = {
+        let status_notification = {
             let mut state = self.inner.state.lock();
-            let canceled_ticker = self.take_ticker_for_active_run(&state);
             state.finish_pending(AnimationCompletion::Canceled);
-            let run_id = state.next_run_id;
-            state.next_run_id = state.next_run_id.wrapping_add(1).max(1);
             state.value = initial_sample.value;
             state.velocity = initial_sample.velocity;
             state.active = Some(ActiveRun {
-                id: run_id,
                 simulation,
                 terminal_status,
+                epoch: None,
             });
             state.pending_completion = Some(tx);
-            let status_notification = state.transition_status(initial_status);
-            (canceled_ticker, run_id, status_notification)
+            // Still under the state lock: a stop or a terminal firing that
+            // follows this run's install also follows its resume, so it
+            // leaves the registration paused, never active with no run.
+            registration.set_endless(continuous);
+            registration.resume();
+            state.transition_status(initial_status)
         };
-        if let Some(run_ticker) = canceled_ticker.as_ref() {
-            run_ticker.ticker.pause();
-        }
-
-        let weak = Arc::downgrade(&self.inner);
-        let mut epoch: Option<Instant> = None;
-        let callback = move |info: &FrameInfo| {
-            let Some(inner) = weak.upgrade() else {
-                return ControlFlow::Break;
-            };
-            // Sample at the frame's presentation target (charter §4.3). The
-            // epoch is anchored at the first firing, so that firing reports
-            // zero elapsed, as the ticker's lazy epoch did.
-            let start = *epoch.get_or_insert(info.target);
-            if tick_controller(&inner, run_id, info.target.saturating_duration_since(start)) {
-                ControlFlow::Break
-            } else {
-                ControlFlow::Continue
-            }
-        };
-        #[cfg(test)]
-        if let Some(hook) = { self.inner.before_ticker_publish.lock().clone() } {
-            hook(run_id);
-        }
-        let registration =
-            self.inner
-                .scheduler
-                .on_frame(self.inner.lane, self.inner.activity, None, callback);
-        let ticker = if continuous {
-            registration.endless()
-        } else {
-            registration
-        };
-        let mut candidate = Some(RunTicker { run_id, ticker });
-        {
-            let state = self.inner.state.lock();
-            if state.active.as_ref().is_some_and(|run| run.id == run_id) {
-                *self.inner.ticker.lock() = candidate.take();
-            }
-        }
-        drop(candidate);
         dispatch_status_if_current(&self.inner, status_notification);
         AnimationFuture { rx }
     }
-
-    /// Remove the ticker owned by `state.active` while the caller holds the
-    /// state lock. Every path that jointly changes run state and ticker
-    /// ownership follows this state → ticker order, matching publication.
-    fn take_ticker_for_active_run(&self, state: &ControllerState) -> Option<RunTicker> {
-        let active_run_id = state.active.as_ref().map(|run| run.id);
-        let removed = {
-            let mut ticker = self.inner.ticker.lock();
-            if ticker
-                .as_ref()
-                .is_some_and(|ticker| Some(ticker.run_id) == active_run_id)
-            {
-                ticker.take()
-            } else {
-                None
-            }
-        };
-        #[cfg(test)]
-        if let Some(hook) = { self.inner.after_ticker_slot_check.lock().clone() } {
-            hook();
-        }
-        removed
-    }
 }
 
-fn tick_controller(inner: &Arc<ControllerShared>, run_id: u64, elapsed: Duration) -> bool {
+/// One firing of a controller's registration: sample the run active now at
+/// `target`, the frame's presentation time (charter §4.3, decision 7), and
+/// notify listeners.
+///
+/// Returns `Break` when no run is active, or when the sample is terminal and
+/// no listener started another run; otherwise `Continue`. An owner's resume
+/// during this call wins over the `Break` (`RegistrationCell::finish_call`).
+fn tick_controller(inner: &ControllerShared, target: Instant) -> ControlFlow {
     let (terminal, value_listeners, status_notification) = {
         let mut state = inner.state.lock();
-        let sample = {
-            let Some(run) = state.active.as_ref().filter(|run| run.id == run_id) else {
-                return true;
-            };
-            sample_simulation(run.simulation.as_ref(), elapsed)
+        let Some(run) = state.active.as_mut() else {
+            return ControlFlow::Break;
         };
+        // The run's first firing anchors its epoch, so that firing samples
+        // zero elapsed, as the ticker's lazy epoch did.
+        let epoch = *run.epoch.get_or_insert(target);
+        let sample = sample_simulation(
+            run.simulation.as_ref(),
+            target.saturating_duration_since(epoch),
+        );
+        let terminal = sample.finished.then_some(run.terminal_status);
         let value_changed = sample.value != state.value;
         state.value = sample.value;
         state.velocity = sample.velocity;
 
-        let (terminal, status_notification) = if sample.finished {
-            let status = state
-                .active
-                .as_ref()
-                .expect("sampled active run still exists")
-                .terminal_status;
+        let status_notification = if let Some(status) = terminal {
             state.active = None;
             state.finish_pending(AnimationCompletion::Completed);
-            (Some(status), state.transition_status(status))
+            state.transition_status(status)
         } else {
-            (None, None)
+            None
         };
 
         let value_listeners = if value_changed || terminal.is_some() {
@@ -727,25 +689,18 @@ fn tick_controller(inner: &Arc<ControllerShared>, run_id: u64, elapsed: Duration
     for cb in value_listeners {
         cb();
     }
-    if terminal.is_some() {
-        dispatch_status_if_current(inner, status_notification);
-        // Self-stop the finished ticker — but only if a status listener
-        // didn't re-entrantly start a new leg. `install_simulation`
-        // already stopped this (finished) ticker and installed the new
-        // one into the slot, so blindly taking the slot here would stop
-        // the *new* ticker and freeze looping/chained animations (e.g.
-        // `PulseOpacity`). A live simulation after the callbacks means a
-        // restart happened — leave its ticker running.
-        let mut ticker_slot = inner.ticker.lock();
-        if ticker_slot
-            .as_ref()
-            .is_some_and(|ticker| ticker.run_id == run_id)
-            && let Some(ticker) = ticker_slot.take()
-        {
-            ticker.ticker.pause();
-        }
+    if terminal.is_none() {
+        return ControlFlow::Continue;
     }
-    terminal.is_some()
+    dispatch_status_if_current(inner, status_notification);
+    // A listener may have started the next leg (a looping `PulseOpacity`).
+    // Its resume already re-armed the registration during this call;
+    // `Continue` keeps it firing without relying on that override.
+    if inner.state.lock().active.is_some() {
+        ControlFlow::Continue
+    } else {
+        ControlFlow::Break
+    }
 }
 
 fn dispatch_status_if_current(inner: &ControllerShared, notification: Option<StatusNotification>) {
