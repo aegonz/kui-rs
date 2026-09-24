@@ -1795,16 +1795,13 @@ dependencies = [
  "kui",
  "kui-perf-harness",
  "kui-perf-schema",
- "kui-table",
  "kui-test",
  "parking_lot",
  "pollster",
  "serde",
  "serde_json",
- "tokio",
  "tracing",
  "tracing-subscriber",
- "wgpu",
 ]
 
 [[package]]
@@ -1896,7 +1893,6 @@ dependencies = [
  "anyhow",
  "clap",
  "kui-perf-schema",
- "serde",
  "serde_json",
 ]
 
