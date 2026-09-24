@@ -3,7 +3,7 @@
 //! These tests bypass the view layer and drive [`AnimatedSizeElement`]
 //! directly. A real [`SchedulerBinding`] backed by a [`FakeAnimationClock`]
 //! is wired into each fixture so the push-based controller advances when
-//! the test pumps frames via `binding.handle_begin_frame(t); binding.handle_post_frame_callbacks()`.
+//! the test pumps frames via `binding.fire_at(t)`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,40 +100,36 @@ fn make_fixture(initial: Size, animation: AnimationSpec, axes: SizeAxes) -> Fixt
     }
 }
 
-/// Run a layout pass at a specific frame time. `handle_begin_frame(now)`
-/// snapshots the time into the binding so the controller's ticker
-/// observes `elapsed = now - started_at` on this frame.
+/// Run a layout pass at a specific frame time. `fire_at(now)` stamps the
+/// time into the binding so the controller's registration observes
+/// `elapsed = now - started_at` on this frame.
 fn layout_at(
     fixture: &mut Fixture,
     now: Instant,
     env: &Environment,
     constraints: BoxConstraints,
 ) -> Size {
-    fixture.binding.handle_begin_frame(now);
-    let result = {
-        // layout-v2: a fresh `LayoutOwner` per pass so the child's
-        // `(id, constraints)` owner-cache entry never stale-hits — these tests
-        // mutate the `FakeChild`'s intrinsic size between passes at identical
-        // constraints and expect the new size to be re-measured. The animator
-        // is driven by the scheduler clock (`handle_begin_frame`), not
-        // `ctx.animation_time()`, so the explicit `now` here only documents the
-        // frame; AnimatedSize ignores it during layout.
-        let mut owner = LayoutOwner::new();
-        let transaction = Transaction::default();
-        let mut ctx = LayoutCtx::new(
-            &mut owner,
-            env,
-            &transaction,
-            now,
-            None,
-            None,
-            None,
-            crate::layout::EdgeInsets::ZERO,
-        );
-        fixture.element.layout(constraints, &mut ctx)
-    };
-    fixture.binding.handle_post_frame_callbacks();
-    result
+    fixture.binding.fire_at(now);
+    // layout-v2: a fresh `LayoutOwner` per pass so the child's
+    // `(id, constraints)` owner-cache entry never stale-hits — these tests
+    // mutate the `FakeChild`'s intrinsic size between passes at identical
+    // constraints and expect the new size to be re-measured. The animator
+    // is driven by the scheduler clock (`fire_at`), not
+    // `ctx.animation_time()`, so the explicit `now` here only documents the
+    // frame; AnimatedSize ignores it during layout.
+    let mut owner = LayoutOwner::new();
+    let transaction = Transaction::default();
+    let mut ctx = LayoutCtx::new(
+        &mut owner,
+        env,
+        &transaction,
+        now,
+        None,
+        None,
+        None,
+        crate::layout::EdgeInsets::ZERO,
+    );
+    fixture.element.layout(constraints, &mut ctx)
 }
 
 fn approx(a: f32, b: f32) -> bool {

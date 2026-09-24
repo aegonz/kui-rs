@@ -324,10 +324,10 @@ fn scheduler_binding_is_idle_when_no_ticker_active() {
     h.pump_until_idle();
     let scheduler = h.scheduler();
     assert!(
-        !scheduler.has_scheduled_frame(),
+        scheduler.next_wake().is_none(),
         "scheduler must be idle on an empty view"
     );
-    assert_eq!(scheduler.transient_callback_count(), 0);
+    assert_eq!(scheduler.registration_stats().firing(), 0);
 }
 
 #[test]
@@ -572,7 +572,7 @@ fn pump_until_idle_terminates_when_only_continuous_registrations_are_active() {
     // firing for as long as some external state says so — it does not
     // stop when an animation "completes." `pump_until_idle` must still
     // reach idle in that case: endless registrations are excluded from
-    // `has_bounded_work_pending()`, the signal the loop watches.
+    // `registration_stats().finite`, the signal the loop watches.
     //
     // Endless registrations (`FrameRegistration::endless`) are counted
     // apart from finite ones, so the harness can reach idle without
@@ -587,7 +587,7 @@ fn pump_until_idle_terminates_when_only_continuous_registrations_are_active() {
 
     // Register an always-continuing registration on the harness's
     // binding directly. It fires every frame, but
-    // `has_bounded_work_pending` must return false — endless
+    // `registration_stats().finite` must stay 0 — endless
     // registrations are excluded.
     let _continuous = h
         .scheduler()

@@ -25,8 +25,7 @@ fn make_scheduler() -> (Arc<SchedulerBinding>, Instant) {
 }
 
 fn pump(binding: &Arc<SchedulerBinding>, t: Instant) {
-    binding.handle_begin_frame(t);
-    binding.handle_post_frame_callbacks();
+    binding.fire_at(t);
 }
 
 fn resolve(spec: &AnimationSpec) -> ResolvedAnimationSpec {
@@ -162,7 +161,7 @@ fn animate_with_decay_hands_boundary_velocity_to_reentrant_spring() {
     let velocity = f64::from_bits(handed_velocity.load(Ordering::SeqCst));
     assert!(velocity > 0.0, "boundary velocity was lost: {velocity}");
     assert_eq!(controller.velocity(), velocity);
-    assert_eq!(binding.transient_callback_count(), 1);
+    assert_eq!(binding.registration_stats().firing(), 1);
 }
 
 #[test]
@@ -203,8 +202,8 @@ fn forever_spec_marks_ticker_continuous_automatically() {
         .unwrap();
     controller.animate_to(1.0, resolve(&forever));
 
-    assert_eq!(binding.transient_callback_count(), 1);
-    assert!(!binding.has_bounded_tickers());
+    assert_eq!(binding.registration_stats().firing(), 1);
+    assert!(binding.registration_stats().finite == 0);
 }
 
 #[test]
@@ -238,7 +237,7 @@ fn set_value_of_same_sample_still_cancels_active_animation() {
     controller.set_value(controller.value());
 
     assert_eq!(poll_once(&mut future), Some(AnimationCompletion::Canceled));
-    assert_eq!(binding.transient_callback_count(), 0);
+    assert_eq!(binding.registration_stats().firing(), 0);
     assert_eq!(controller.velocity(), 0.0);
     assert!(!controller.is_animating());
 }
@@ -289,7 +288,7 @@ fn zero_duration_spec_completes_without_registering_ticker() {
     assert_eq!(controller.value(), 0.75);
     assert_eq!(controller.velocity(), 0.0);
     assert_eq!(controller.status(), AnimationStatus::Completed);
-    assert_eq!(binding.transient_callback_count(), 0);
+    assert_eq!(binding.registration_stats().firing(), 0);
     assert_eq!(
         binding.registration_cell_count(),
         0,
@@ -340,7 +339,7 @@ fn status_listener_can_reentrantly_install_next_simulation() {
     pump(&binding, t0 + Duration::from_millis(10));
     assert!(restarted.load(Ordering::SeqCst));
     assert_eq!(controller.status(), AnimationStatus::Forward);
-    assert_eq!(binding.transient_callback_count(), 1);
+    assert_eq!(binding.registration_stats().firing(), 1);
     pump(&binding, t0 + Duration::from_millis(20));
     pump(&binding, t0 + Duration::from_millis(30));
     assert_eq!(controller.value(), 2.0);
@@ -458,7 +457,7 @@ fn concurrent_starts_leave_exactly_one_progressing_run_on_one_registration() {
     assert_eq!(canceled, RUNS - 1);
     let winner = winner.expect("one concurrent run must remain pending");
     let winner_target = runs[winner].0;
-    assert_eq!(binding.transient_callback_count(), 1);
+    assert_eq!(binding.registration_stats().firing(), 1);
     assert_eq!(
         binding.registration_cell_count(),
         1,
@@ -473,7 +472,7 @@ fn concurrent_starts_leave_exactly_one_progressing_run_on_one_registration() {
         Some(AnimationCompletion::Completed)
     );
     assert_eq!(controller.value(), winner_target);
-    assert_eq!(binding.transient_callback_count(), 0);
+    assert_eq!(binding.registration_stats().firing(), 0);
 }
 
 /// A run canceled while its own `animate_to` is still running, by a
@@ -510,7 +509,7 @@ fn assert_a_run_canceled_during_its_start_leaves_the_registration_paused(
         !controller.registration_is_active(),
         "a canceled run must not leave its registration active"
     );
-    assert_eq!(binding.transient_callback_count(), 0);
+    assert_eq!(binding.registration_stats().firing(), 0);
     assert_eq!(binding.registration_cell_count(), 1);
 }
 

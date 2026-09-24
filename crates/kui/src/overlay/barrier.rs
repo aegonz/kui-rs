@@ -20,8 +20,9 @@
 //! The backdrop alpha is driven by an [`AnimationController`] whose
 //! progress `0 → 1` lerps an [`Arc<Tween<f32>>`] from the current alpha
 //! to the exit target. The controller is render-only (no layout pass
-//! per frame) and its [`Ticker`](crate::scheduler::Ticker) self-stops
-//! once the simulation settles.
+//! per frame) and its
+//! [`FrameRegistration`](crate::scheduler::FrameRegistration) pauses once
+//! the simulation settles.
 //!
 //! On [`Lifecycle::on_mount`] the controller is constructed against the
 //! window's [`SchedulerBinding`] and the produced
@@ -642,10 +643,8 @@ mod tests {
                 .is_some_and(AnimationController::is_animating),
             "reduced-motion opacity receives a courtesy fade instead of a motion snap"
         );
-        scheduler.handle_begin_frame(t0);
-        scheduler.handle_post_frame_callbacks();
-        scheduler.handle_begin_frame(t0 + Duration::from_millis(50));
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(50));
         assert!(
             barrier.fade_value() > 0.0 && barrier.fade_value() < 1.0,
             "courtesy opacity fade must be in flight at its midpoint"
@@ -693,10 +692,8 @@ mod tests {
 
         // Anchor frame (lazy epoch: the fade ticker reports elapsed 0 on its
         // first fire), then advance so the value-change listener fires.
-        scheduler.handle_begin_frame(t0);
-        scheduler.handle_post_frame_callbacks();
-        scheduler.handle_begin_frame(t0 + Duration::from_millis(150));
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(150));
 
         // The alpha actually moved — the fade is live and wants a repaint.
         assert!(

@@ -4,7 +4,7 @@
 //! [`SchedulerBinding`] backed by a [`FakeAnimationClock`] is wired
 //! into the element via a synthetic mount so the push-based controller
 //! advances when the test pumps frames via
-//! `binding.handle_begin_frame(t); binding.handle_post_frame_callbacks()`.
+//! `binding.fire_at(t)`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,8 +97,7 @@ fn synthetic_mount(element: &mut AnimatedContentElement<&'static str>, rig: &Tes
 
 /// Pump a frame so any active controllers advance.
 fn pump(rig: &TestRig, now: Instant) {
-    rig.binding.handle_begin_frame(now);
-    rig.binding.handle_post_frame_callbacks();
+    rig.binding.fire_at(now);
 }
 
 #[test]
@@ -159,9 +158,8 @@ fn key_change_starts_cross_fade_with_both_children_mounted() {
     );
     let mut bctx2 = BuildContext::new(&env);
     bctx2.set_animation_time(rig.t0);
-    rig.binding.handle_begin_frame(rig.t0);
+    rig.binding.fire_at(rig.t0);
     let changed = view_b.rebuild(&mut element, &mut bctx2);
-    rig.binding.handle_post_frame_callbacks();
     assert!(changed, "rebuild after key change should report changed");
     assert!(
         element.outgoing.is_some(),
@@ -340,9 +338,8 @@ fn outgoing_cell_drops_after_cross_fade_settles() {
     );
     let mut bctx2 = BuildContext::new(&env);
     bctx2.set_animation_time(rig.t0);
-    rig.binding.handle_begin_frame(rig.t0);
+    rig.binding.fire_at(rig.t0);
     view_b.rebuild(&mut element, &mut bctx2);
-    rig.binding.handle_post_frame_callbacks();
 
     // Anchor frame (lazy epoch: first fire reports elapsed 0), then pump
     // past the fade duration so the controllers settle.
@@ -397,9 +394,8 @@ fn disabled_animation_policy_snaps_cross_fade() {
     );
     let mut bctx2 = BuildContext::new(&env_with_policy);
     bctx2.set_animation_time(rig.t0);
-    rig.binding.handle_begin_frame(rig.t0);
+    rig.binding.fire_at(rig.t0);
     view_b.rebuild(&mut element, &mut bctx2);
-    rig.binding.handle_post_frame_callbacks();
 
     // Disabled policy makes the effective animation duration zero;
     // pumping any frame past the kick-off instantly settles both
@@ -454,9 +450,8 @@ fn render_paints_both_children_during_cross_fade() {
     );
     let mut bctx2 = BuildContext::new(&env);
     bctx2.set_animation_time(rig.t0);
-    rig.binding.handle_begin_frame(rig.t0);
+    rig.binding.fire_at(rig.t0);
     view_b.rebuild(&mut element, &mut bctx2);
-    rig.binding.handle_post_frame_callbacks();
 
     // Anchor frame: lazy epoch — the fade tickers report elapsed 0 here.
     pump(&rig, rig.t0);
@@ -516,9 +511,8 @@ fn render_after_fade_only_paints_new_child() {
     );
     let mut bctx2 = BuildContext::new(&env);
     bctx2.set_animation_time(rig.t0);
-    rig.binding.handle_begin_frame(rig.t0);
+    rig.binding.fire_at(rig.t0);
     view_b.rebuild(&mut element, &mut bctx2);
-    rig.binding.handle_post_frame_callbacks();
 
     // Anchor frame: lazy epoch — the fade tickers report elapsed 0 here.
     pump(&rig, rig.t0);
@@ -741,13 +735,12 @@ impl TabRig {
         let view = tab_view(key, &self.data);
         let mut ctx = self.harness.build_context(&self.env);
         ctx.set_animation_time(now);
-        self.binding.handle_begin_frame(now);
+        self.binding.fire_at(now);
         View::rebuild(&view, &mut self.element, &mut ctx);
         let mut mount_ctx =
             MountContext::new(self.runtime.handle().clone(), Arc::clone(&self.binding))
                 .with_dirty_registry(self.harness.registry.clone());
         Reconciler::mount_tree(&mut self.element, &mut mount_ctx);
-        self.binding.handle_post_frame_callbacks();
     }
 
     /// Same-key rebuild at `now` — runs the rebuild's fade-complete
@@ -761,8 +754,7 @@ impl TabRig {
 
     /// Pump one frame at `now` so active controllers advance.
     fn pump(&self, now: Instant) {
-        self.binding.handle_begin_frame(now);
-        self.binding.handle_post_frame_callbacks();
+        self.binding.fire_at(now);
     }
 
     /// Element id of the NESTED leaf under the CURRENT cell root.

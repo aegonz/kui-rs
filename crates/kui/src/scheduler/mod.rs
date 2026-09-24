@@ -10,26 +10,17 @@
 //! [`FiredDemand`] is the slot's demand. Registering, resuming or requesting
 //! wakes the host but is not demand; only a firing or an explicit lane
 //! request is.
-//!
-//! Transitional: the window host's produce loop calls `fire` itself, but the
-//! kui-test harness and legacy test pumps still fire through
-//! [`SchedulerBinding::handle_begin_frame`], which drops the `FiredDemand`,
-//! until they move to `fire` (demand-api Task 7 and the ticker deletion).
 
 mod binding;
 mod frame_registry;
 mod redraw_signal;
 mod registration;
-mod ticker;
-mod timer_task;
 
-pub use binding::{PersistentHandle, SchedulerBinding, SchedulerPhase};
+pub use binding::SchedulerBinding;
 pub(crate) use frame_registry::frame_info_at;
 pub use frame_registry::{FiredDemand, RegistrationStats};
 pub use redraw_signal::RedrawSignal;
 pub use registration::FrameRegistration;
-pub use ticker::{Ticker, TickerBuilder, TickerProvider};
-pub use timer_task::TimerTask;
 
 /// Every frame registration names its [`Lane`](crate::frame::Lane). Leaving
 /// the lane out does not compile (KUI v2 V1 exit criterion; ADR-047 rule 2).

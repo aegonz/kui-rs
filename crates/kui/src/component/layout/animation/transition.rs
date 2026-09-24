@@ -205,11 +205,9 @@ mod tests {
         let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
         crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
 
-        scheduler.handle_begin_frame(t0);
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0);
         let overshot = (1..=90).any(|frame| {
-            scheduler.handle_begin_frame(t0 + Duration::from_millis(frame * 16));
-            scheduler.handle_post_frame_callbacks();
+            scheduler.fire_at(t0 + Duration::from_millis(frame * 16));
             element.progress.value() > 1.0
         });
         assert!(

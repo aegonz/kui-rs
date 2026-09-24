@@ -597,10 +597,8 @@ async fn observe_animation_marks_current_element_dirty_when_controller_advances(
     );
     // Anchor frame: the ticker anchors its epoch to the first frame that
     // fires it (lazy epoch), reporting elapsed 0 — no value change yet.
-    binding.handle_begin_frame(t0);
-    binding.handle_post_frame_callbacks();
-    binding.handle_begin_frame(t0 + Duration::from_millis(20));
-    binding.handle_post_frame_callbacks();
+    binding.fire_at(t0);
+    binding.fire_at(t0 + Duration::from_millis(20));
     assert!(
         registry.is_dirty(id),
         "controller advance must mark current element id dirty",
@@ -611,8 +609,7 @@ async fn observe_animation_marks_current_element_dirty_when_controller_advances(
     let _drained = registry.drain();
     assert!(!registry.is_dirty(id));
     drop(handle);
-    binding.handle_begin_frame(t0 + Duration::from_millis(60));
-    binding.handle_post_frame_callbacks();
+    binding.fire_at(t0 + Duration::from_millis(60));
     assert!(
         !registry.is_dirty(id),
         "after dropping ListenerHandle, ticker fires must NOT mark dirty",

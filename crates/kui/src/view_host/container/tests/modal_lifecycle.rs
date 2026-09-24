@@ -4,9 +4,8 @@ use super::*;
 
 fn advance_layout_frame(container: &mut ViewContainer, time: std::time::Instant) {
     container.set_animation_time(time);
-    container.scheduler().clone().handle_begin_frame(time);
+    container.scheduler().clone().fire_at(time);
     container.layout();
-    container.scheduler().handle_post_frame_callbacks();
 }
 
 #[test]
@@ -31,8 +30,7 @@ fn completed_overlay_entry_exit_prunes_incrementally() {
     container.resize(Size::new(800.0, 600.0));
     container.rebuild();
     container.layout();
-    container.scheduler().clone().handle_begin_frame(start);
-    container.scheduler().handle_post_frame_callbacks();
+    container.scheduler().clone().fire_at(start);
     let baseline_full_passes = container.full_relayout_passes();
     let (content_id, barrier_id) = {
         let layer = container.overlay_layer().expect("layer");
@@ -1121,8 +1119,7 @@ fn test_modal_dismiss_retains_overlay_until_animated_opacity_and_barrier_both_se
     // below) anchor their epoch lazily to the first frame that fires
     // them — the explicit anchor pump after the dismiss below — so the
     // 220 ms completion budget below is measured from `start`.
-    container.scheduler().clone().handle_begin_frame(start);
-    container.scheduler().handle_post_frame_callbacks();
+    container.scheduler().clone().fire_at(start);
     assert_eq!(container.overlay_layer().expect("layer").len(), 1);
 
     // Backdrop click: press + release both on the scrim.
@@ -1156,15 +1153,14 @@ fn test_modal_dismiss_retains_overlay_until_animated_opacity_and_barrier_both_se
 
     // Advance the clock past the longer of the two animations
     // (`AnimatedOpacity` uses 160 ms; `BarrierElement::begin_exit` uses
-    // the default 180 ms). Each frame must pair `handle_begin_frame` /
-    // `handle_post_frame_callbacks` on the scheduler so push-based controllers tick.
+    // the default 180 ms). Each frame must call `fire_at` on the scheduler
+    // so push-based controllers tick.
     // `prune_completed_removals` is driven by `layout()` and must hold
     // the entry until both halves settle.
     let pump_at = |container: &mut ViewContainer, t: std::time::Instant| {
         container.set_animation_time(t);
-        container.scheduler().clone().handle_begin_frame(t);
+        container.scheduler().clone().fire_at(t);
         container.layout();
-        container.scheduler().handle_post_frame_callbacks();
     };
 
     // Anchor frame: both exit tickers anchor their epoch to the first

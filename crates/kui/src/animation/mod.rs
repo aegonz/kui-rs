@@ -1,9 +1,10 @@
 //! Framework-wide animation primitives.
 //!
 //! KUI animations are driven by the per-window
-//! [`crate::scheduler::SchedulerBinding`]. Components register
-//! [`crate::scheduler::Ticker`]s or attach [`AnimationController`]s on the
-//! binding instead of spawning one task per animated widget, and
+//! [`crate::scheduler::SchedulerBinding`]. Components register typed
+//! [`crate::scheduler::FrameRegistration`]s or attach
+//! [`AnimationController`]s on the binding instead of spawning one task per
+//! animated widget, and
 //! deterministic value interpolation stays testable through explicit
 //! clock inputs.
 //!

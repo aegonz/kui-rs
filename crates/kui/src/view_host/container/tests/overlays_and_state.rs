@@ -188,8 +188,8 @@ fn test_container_interaction_state() {
 fn capture_and_release_event_results_request_redraw() {
     // Per ADR-008, the redraw signal coalesces within a frame: repeated
     // `request_redraw` calls before the scheduler cycles produce at most
-    // one wake. The container schedules a frame on both event outcomes,
-    // but the second `schedule_frame` is a no-op because
+    // one wake. The container requests a frame on both event outcomes,
+    // but the second request's wake is a no-op because
     // `has_scheduled_frame` is already set.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -878,18 +878,15 @@ mod tests {
         mount_ctx.set_current_element_id(Some(element.id));
         element.on_mount(&mut mount_ctx);
 
-        scheduler.handle_begin_frame(t0);
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0);
         assert_eq!(element.effect_opacity.value(), 0.5);
-        scheduler.handle_begin_frame(t0 + Duration::from_millis(500));
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0 + Duration::from_millis(500));
         assert_eq!(element.effect_opacity.value(), 1.0);
-        scheduler.handle_begin_frame(t0 + Duration::from_secs(1));
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0 + Duration::from_secs(1));
         assert_eq!(element.effect_opacity.value(), 0.5);
         assert!(element.effect_opacity.is_animating());
         assert!(
-            !scheduler.has_bounded_tickers(),
+            scheduler.registration_stats().finite == 0,
             "repeat-forever pulse must be registered as continuous"
         );
     }
@@ -922,10 +919,8 @@ mod tests {
         let mut element = view.build(&mut build_ctx);
         mount_ctx.set_current_element_id(Some(element.id));
         element.on_mount(&mut mount_ctx);
-        scheduler.handle_begin_frame(t0);
-        scheduler.handle_post_frame_callbacks();
-        scheduler.handle_begin_frame(t0 + Duration::from_millis(225));
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(225));
         let effect_opacity = element.effect_opacity.value();
         assert!(effect_opacity > 0.55 && effect_opacity < 1.0);
 
@@ -993,7 +988,7 @@ mod tests {
         element.on_mount(&mut mount_ctx);
 
         assert!(
-            !scheduler.has_bounded_tickers(),
+            scheduler.registration_stats().finite == 0,
             "symbol-effect controller must be continuous, not bounded work",
         );
     }

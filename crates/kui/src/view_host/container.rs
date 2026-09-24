@@ -452,7 +452,7 @@ pub struct ViewContainer {
     /// Mirrors [`SchedulerBinding::current_frame_time`] for hot-path reads
     /// inside `build_ctx.set_animation_time` etc.; the binding remains the
     /// source of truth and is written through `set_animation_time` /
-    /// `binding.handle_begin_frame` together.
+    /// `binding.fire` together.
     animation_time: Instant,
     /// Per-window frame scheduler. Owns the frame registrations whose
     /// `registration_stats()` the test harness reads to decide when
@@ -1227,8 +1227,8 @@ impl ViewContainer {
     /// Set the frame timestamp used by animation contexts.
     ///
     /// Set the per-frame animation timestamp. Pure setter — callers that
-    /// also want to advance ticker callbacks must route through
-    /// [`SchedulerBinding::handle_begin_frame`] (production code does this from
+    /// also want to fire frame registrations must route through
+    /// [`SchedulerBinding::fire`] (production code does this from
     /// `window_task::render_frame`; the test harness wraps the same
     /// pairing in `Harness::advance_time` + `pump`).
     ///

@@ -286,8 +286,7 @@ mod tests {
     }
 
     fn pump(scheduler: &Arc<SchedulerBinding>, now: Instant) {
-        scheduler.handle_begin_frame(now);
-        scheduler.handle_post_frame_callbacks();
+        scheduler.fire_at(now);
     }
 
     fn resolve(spec: &AnimationSpec) -> ResolvedAnimationSpec {

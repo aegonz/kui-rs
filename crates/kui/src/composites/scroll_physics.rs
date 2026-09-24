@@ -1182,8 +1182,7 @@ mod tests {
     }
 
     fn pump(binding: &Arc<SchedulerBinding>, instant: Instant) {
-        binding.handle_begin_frame(instant);
-        binding.handle_post_frame_callbacks();
+        binding.fire_at(instant);
     }
 
     fn ts(start: Instant, ms: u64) -> Instant {
