@@ -10,6 +10,7 @@ use crate::component::traits::{
     Accessible, CommandProvider, Element, EventContext, EventHandler, EventOutcome, Focusable,
     InputEvent, Lifecycle,
 };
+use crate::frame::{Activity, ControlFlow, Lane};
 use crate::gesture::PointerId;
 use crate::icon::{SymbolDocument, SymbolPalette};
 use crate::input::{
@@ -24,7 +25,7 @@ use crate::layout::{
 use crate::lifecycle::{LifecycleContext, MountContext};
 use crate::reactive::dependency::DirectDependency;
 use crate::render::{BoxStyle, RenderContext};
-use crate::scheduler::{Ticker, TickerProvider};
+use crate::scheduler::FrameRegistration;
 use crate::state::{Binding, FocusState};
 #[cfg(test)]
 use crate::style::{Color, Stroke};
@@ -52,27 +53,21 @@ impl Lifecycle for TextFieldElement {
 
     fn on_mount(&mut self, ctx: &mut MountContext) {
         if self.blink_state.is_none() {
-            let scheduler = Arc::clone(ctx.scheduler());
-            let runtime = ctx.runtime().clone();
-            let state = CaretBlinkState::new(scheduler, runtime, self.blink_epoch);
+            let state = CaretBlinkState::new(ctx.scheduler(), self.id, self.blink_epoch);
             state.set_focused(self.focused.is_focused(), self.blink_epoch);
             self.blink_state = Some(state);
         }
 
         if self.pointer_selection_ticker.is_none() {
-            // Inactive keep-alive ticker that the container reads via
-            // `binding.layout_affecting_count() > 0` while pointer
-            // selection is in flight. Started lazily on
-            // `start_pointer_selection`, stopped on
-            // `clear_pointer_selection`.
-            let ticker = ctx
-                .scheduler()
-                .new_passive_ticker()
-                .schedules_layout(true)
-                .continuous()
-                .label("TextFieldElement.pointer_selection")
-                .build();
-            self.pointer_selection_ticker = Some(ticker);
+            // Pointer-selection autoscroll: a Layout-lane registration on this
+            // field, because the autoscroll advances inside `layout()`. Each
+            // firing attributes a relayout to this field alone (PERF-06). It
+            // stays paused until a pointer selection starts.
+            let registration = ctx
+                .on_frame(Lane::Layout, Activity::Essential, |_| ControlFlow::Continue)
+                .endless();
+            registration.pause();
+            self.pointer_selection_ticker = Some(registration);
         }
     }
 
@@ -206,8 +201,6 @@ const CARET_SCROLL_PADDING: f32 = 5.0;
 const MIN_TEXT_BAND_HEIGHT: f32 = 8.0;
 const CARET_BLINK_ON: Duration = Duration::from_millis(500);
 const CARET_BLINK_PERIOD: Duration = Duration::from_secs(1);
-/// Length of each smooth fade in or out at the caret blink edges.
-const CARET_BLINK_FADE: Duration = Duration::from_millis(80);
 /// Width reserved for the password reveal toggle (icon + click target).
 const REVEAL_BUTTON_WIDTH: f32 = 22.0;
 /// Gap between the text content area and the reveal toggle.
@@ -263,14 +256,14 @@ pub struct TextFieldElement {
     reveal_secure: bool,
     blink_epoch: Instant,
     blink_state: Option<Arc<CaretBlinkState>>,
-    /// Keep-alive ticker registered while the user is actively
-    /// pointer-selecting. The ticker has `schedules_layout(true)` so
-    /// the container forces a layout pass each frame — required for
-    /// the auto-scroll-while-dragging-past-the-edge path. Marked
-    /// `continuous` so `pump_until_idle` doesn't block waiting for it
-    /// to settle. Started on [`Self::start_pointer_selection`], stopped
-    /// on [`Self::clear_pointer_selection`].
-    pointer_selection_ticker: Option<Ticker>,
+    /// Pointer-selection autoscroll: a Layout-lane registration on this
+    /// field, active while the user is pointer-selecting. Each firing
+    /// re-lays this field alone (PERF-06), which advances the
+    /// auto-scroll-while-dragging-past-the-edge path in `layout()`. Marked
+    /// `endless` so `pump_until_idle` doesn't wait for it to settle.
+    /// Resumed on [`Self::start_pointer_selection`], paused on
+    /// [`Self::clear_pointer_selection`].
+    pointer_selection_ticker: Option<FrameRegistration>,
     accessibility_role: Option<AccessibilityRole>,
     on_submit: Option<Arc<dyn Fn() + Send + Sync>>,
     on_cancel: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -429,6 +422,15 @@ impl TextFieldElement {
         if !self.is_focused() || self.disabled {
             return 0.0;
         }
+        // A blink held by the activity policy (a background window) shows its
+        // rest state: the caret drawn solid (kui-frame `Admission::Paused`).
+        if self
+            .blink_state
+            .as_ref()
+            .is_some_and(|state| state.is_resting())
+        {
+            return 1.0;
+        }
         caret_blink_alpha(self.blink_epoch, now)
     }
 
@@ -465,8 +467,8 @@ impl TextFieldElement {
 
     fn clear_pointer_selection(&mut self) {
         self.selecting_with_pointer = false;
-        if let Some(ticker) = self.pointer_selection_ticker.as_mut() {
-            ticker.stop();
+        if let Some(registration) = self.pointer_selection_ticker.as_ref() {
+            registration.pause();
         }
         self.pointer_selection_last_tick = None;
     }
@@ -642,8 +644,8 @@ impl TextFieldElement {
         self.caret_index = index;
         self.selection_anchor = Some(index);
         self.selecting_with_pointer = true;
-        if let Some(ticker) = self.pointer_selection_ticker.as_mut() {
-            ticker.start();
+        if let Some(registration) = self.pointer_selection_ticker.as_ref() {
+            registration.resume();
         }
         self.reset_blink();
     }
