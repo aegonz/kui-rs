@@ -113,6 +113,128 @@ const DELETED: &[(&str, &str)] = &[
     ("alert_modal", "X02 .alert"),
     ("confirmation_dialog*", "X02 .alert"),
     (".alert(", "X02 .alert"),
+    // demand-api (S03, V1-D06): typed frame registrations replace tickers and
+    // untyped frame requests.
+    (
+        "TickerProvider",
+        "demand-api: on_frame(Lane, Activity, f) replaces tickers",
+    ),
+    (
+        "TickerBuilder",
+        "demand-api: on_frame(Lane, Activity, f) replaces tickers",
+    ),
+    ("Ticker", "demand-api: FrameRegistration replaces Ticker"),
+    ("new_ticker", "demand-api: on_frame(Lane, Activity, f)"),
+    (
+        "new_passive_ticker",
+        "demand-api: on_frame(Lane, Activity, |_| ControlFlow::Continue)",
+    ),
+    ("create_ticker", "demand-api: on_frame(Lane, Activity, f)"),
+    (
+        "render_only",
+        "demand-api: a required Lane subsumes render_only",
+    ),
+    (
+        "schedules_layout",
+        "demand-api: no implicit layout lane; the Lane is required",
+    ),
+    (
+        "auto_stop_when",
+        "demand-api: stop conditions live in the closure (ControlFlow::Break)",
+    ),
+    (
+        "callback_factory",
+        "demand-api: Break keeps the closure; resume() restarts it (STATE-04)",
+    ),
+    (
+        "can_skip_idle_frame",
+        "demand-api: fired-lane FrameDemand replaces the 9-input gate",
+    ),
+    (
+        "FRAME_CALLBACK",
+        "demand-api: dormant demand API with no consumer",
+    ),
+    (
+        "frame_callback",
+        "demand-api: EventOutcome::frame_callback, a dormant demand API",
+    ),
+    (
+        "needs_frame_callback",
+        "demand-api: dormant demand API with no consumer",
+    ),
+    (
+        "AnimationController::with_options",
+        "demand-api: new/with_bounds/unbounded(.., Lane, Activity)",
+    ),
+    (
+        "TimerTask",
+        "demand-api: deadline registrations (resume_at, ControlFlow::WaitUntil)",
+    ),
+    (
+        "add_persistent",
+        "demand-api: frame-callback surface with no consumer",
+    ),
+    (
+        "add_post_frame",
+        "demand-api: frame-callback surface with no consumer",
+    ),
+    (
+        "PersistentHandle",
+        "demand-api: frame-callback surface with no consumer",
+    ),
+    ("SchedulerPhase", "demand-api: no callbacks left to order"),
+    (
+        "schedule_frame",
+        "demand-api: request_frame(Lane) or RedrawSignal::notify(Lane)",
+    ),
+    (
+        "take_external_frame_request",
+        "demand-api: the untyped external latch is deleted",
+    ),
+    (
+        "request_layout_pass",
+        "demand-api: request_layout(ElementId), an attributed relayout (PERF-07)",
+    ),
+    (
+        "layout_affecting_count",
+        "demand-api: registration_stats().layout",
+    ),
+    (
+        "transient_callback_count",
+        "demand-api: registration_stats().firing()",
+    ),
+    (
+        "has_bounded_tickers",
+        "demand-api: registration_stats().finite",
+    ),
+    (
+        "handle_begin_frame",
+        "demand-api: SchedulerBinding::fire(&FrameInfo, &ActivityState)",
+    ),
+    (
+        "handle_post_frame_callbacks",
+        "demand-api: the re-arm is internal (end_frame) until loop-input",
+    ),
+    (
+        "observe_animation",
+        "demand-api: MountContext::observe(anim, Lane)",
+    ),
+    (
+        "observe_animation_paint",
+        "demand-api: MountContext::observe(anim, Lane::Paint)",
+    ),
+    (
+        "AnimationInvalidation",
+        "demand-api: AnimatedField takes a Lane",
+    ),
+    (
+        "layout_animation_active",
+        "demand-api: PERF-06; relayout comes only from fired targeted lanes",
+    ),
+    (
+        "mark_generation",
+        "demand-api: C-prime re-homed onto fired lanes (V1-D21)",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

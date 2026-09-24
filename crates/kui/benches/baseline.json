@@ -35,48 +35,6 @@
       "alloc_gate": "exact",
       "identity": "root"
     },
-    "animation_dirty_mark_fanout/listeners/1": {
-      "wall_ns_median": 80,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 1024,
-          "dealloc_bytes": 1024
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "animation_dirty_mark_fanout/listeners/4": {
-      "wall_ns_median": 96,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 1024,
-          "dealloc_bytes": 1024
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "animation_dirty_mark_fanout/listeners/50": {
-      "wall_ns_median": 303,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 256,
-          "deallocs": 256,
-          "alloc_bytes": 103424,
-          "dealloc_bytes": 103424
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
     "animation_spec_sample/keyframes_100k": {
       "wall_ns_median": 56,
       "alloc": {
@@ -469,48 +427,6 @@
         "not_captured": "wall_only_benchmark"
       },
       "alloc_gate": "advisory",
-      "identity": "root"
-    },
-    "fire_tickers/active/1": {
-      "wall_ns_median": 48,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 1024,
-          "dealloc_bytes": 1024
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "fire_tickers/active/10": {
-      "wall_ns_median": 182,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 10240,
-          "dealloc_bytes": 10240
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "fire_tickers/active/50": {
-      "wall_ns_median": 1134,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 51200,
-          "dealloc_bytes": 51200
-        }
-      },
-      "alloc_gate": "exact",
       "identity": "root"
     },
     "flex_layout/row_10_fits": {
@@ -1721,7 +1637,7 @@
       "alloc_gate": "exact",
       "identity": {
         "own": {
-          "git_sha": "0ef9719a83bdede1e5e3885ee9960c63fb1515dd",
+          "git_sha": "738b0b4f2fe73c8b8289025938d76a2b95b5d0ea",
           "git_dirty": true,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1735,7 +1651,7 @@
           "calibration_id": {
             "measured": "v2-v0-alloc-seed-agent-2026-09-24"
           },
-          "captured_at_unix_s": 1790249036,
+          "captured_at_unix_s": 1790289775,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1822,7 +1738,10 @@
     }
   },
   "retired": [
+    "animation_dirty_mark_fanout/listeners/1",
     "animation_dirty_mark_fanout/listeners/10",
+    "animation_dirty_mark_fanout/listeners/4",
+    "animation_dirty_mark_fanout/listeners/50",
     "display_list_replay/build_rects/100",
     "display_list_replay/build_rects/1000",
     "display_list_replay/full_rects/100",
@@ -1843,6 +1762,9 @@
     "display_list_vs_primitives/primitive_full_rects/1000",
     "display_list_vs_primitives/primitive_sparse_rects/100",
     "display_list_vs_primitives/primitive_sparse_rects/1000",
+    "fire_tickers/active/1",
+    "fire_tickers/active/10",
+    "fire_tickers/active/50",
     "observable_set/bound_no_subscribers"
   ]
 }
