@@ -325,7 +325,18 @@ async fn delayed_dwell_requests_sync_before_scheduling_frame() {
     assert_eq!(enter, EventOutcome::ignored());
     assert!(!registry.take_sync_requested());
 
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // The dwell is a Rebuild-lane frame registration. The first firing
+    // anchors its 1 ms deadline and shows nothing.
+    let now = std::time::Instant::now();
+    let anchor = harness.scheduler.fire_at(now);
+    assert!(!registry.take_sync_requested());
+    assert!(!element.should_show());
+    harness.scheduler.recycle(anchor);
+
+    // The firing at the deadline raises the sync before it returns the
+    // Rebuild demand that schedules the frame.
+    let due = harness.scheduler.fire_at(now + Duration::from_millis(1));
+    assert!(due.lanes.contains(crate::frame::Lane::Rebuild));
     assert!(registry.take_sync_requested());
     assert!(element.should_show());
 }
@@ -499,7 +510,6 @@ fn unmount_resets_hover_state() {
     let mut mount_ctx = test_mount_context();
     crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
     assert!(element.scheduler.is_some());
-    assert!(element.runtime.is_some());
 
     crate::component::AnyElement::on_event(
         &mut element,
@@ -528,10 +538,6 @@ fn unmount_resets_hover_state() {
     assert!(
         element.scheduler.is_none(),
         "unmount must release the scheduler captured by the prior mount"
-    );
-    assert!(
-        element.runtime.is_none(),
-        "unmount must release the runtime captured by the prior mount"
     );
 }
 

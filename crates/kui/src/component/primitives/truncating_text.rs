@@ -282,7 +282,7 @@ impl TruncatingTextElement {
     /// is NOT reconciled in place on a normal rebuild. A mark on such a cell is
     /// never cleared, so `has_dirty()` would stay true forever and a host's
     /// `pump_until_idle`-style loop would never converge. The bare
-    /// `schedule_frame()` wakes the host without that unclearable mark; an
+    /// `request_frame(Lane::Rebuild)` wakes the host without that unclearable mark; an
     /// `TooltipElement::set_armed` independently raises the provider registry's
     /// tree-clean sync bit, so this layout-time gate is also correct when no
     /// input entrypoint preceded it.
@@ -293,7 +293,7 @@ impl TruncatingTextElement {
             .map(|t| t.set_armed(truncated))
             .unwrap_or(false);
         if changed && let Some(scheduler) = &self.scheduler {
-            scheduler.schedule_frame();
+            scheduler.request_frame(crate::frame::Lane::Rebuild);
         }
     }
 }
