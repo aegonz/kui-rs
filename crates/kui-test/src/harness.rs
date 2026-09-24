@@ -17,6 +17,7 @@ use kui::component::{
 use kui::composites::{GridDiagnosticsSnapshot, GridPosition, TableIndex};
 use kui::environment::Environment;
 use kui::event::WheelSequenceEvent;
+use kui::frame::{ActivityState, FOREGROUND, FrameDemand, FrameInfo, FrameKind, SlotIndex};
 use kui::input::CursorStyle;
 use kui::interaction::ElementId;
 use kui::layout::{
@@ -24,6 +25,7 @@ use kui::layout::{
     install_overflow_sink, peek_layout_overflow_count,
 };
 use kui::reactive::DirtyRegistry;
+use kui::scheduler::RegistrationStats;
 use kui::view_host::{ViewContainer, ViewFactory};
 use kui::{AnimationClock, FakeAnimationClock};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -69,6 +71,12 @@ pub struct Harness {
     /// caret-blink wake schedule) wake at the right virtual time.
     runtime: TestRuntime,
     fake_clock: FakeAnimationClock,
+    /// Slot counter for the `FrameInfo` each pump fires.
+    frame_slot: u64,
+    /// The activity reported to the frame policy: a key window by default.
+    activity: ActivityState,
+    /// The lanes that fired in the most recent pump.
+    last_fired_lanes: FrameDemand,
     timestamps: TimestampCursor,
     /// Live [`DirtyObserver`] accumulator buffers. Held weakly so a
     /// dropped observer is garbage-collected at the next pump without
@@ -287,6 +295,9 @@ impl HarnessBuilder {
             container,
             runtime,
             fake_clock,
+            frame_slot: 0,
+            activity: FOREGROUND,
+            last_fired_lanes: FrameDemand::EMPTY,
             timestamps,
             dirty_observers: Vec::new(),
             scale_factor,
@@ -395,7 +406,7 @@ impl Harness {
     /// case, and the harness has no such loop.
     ///
     /// Mirrors production `window_task::render_frame`:
-    /// `set_animation_time` + `binding.handle_begin_frame(t)` open the frame;
+    /// `set_animation_time` + `binding.fire(&info, &activity)` open the frame;
     /// rebuild + layout + render run inside it; `binding.handle_post_frame_callbacks()`
     /// closes it (re-arming `has_scheduled_frame` if any ticker is still
     /// active).
@@ -421,7 +432,21 @@ impl Harness {
         let _runtime_guard = self.runtime.runtime.enter();
         let now = self.fake_clock.now();
         self.container.set_animation_time(now);
-        self.container.scheduler().clone().handle_begin_frame(now);
+        let scheduler = Arc::clone(self.container.scheduler());
+        let period = scheduler.frame_interval();
+        let info = FrameInfo {
+            slot: SlotIndex(self.frame_slot),
+            begin: now,
+            target: now + period,
+            deadline: now + period,
+            period,
+            kind: FrameKind::Animation,
+        };
+        self.frame_slot = self.frame_slot.wrapping_add(1);
+        // The binding marks every fired target on the container's registry.
+        let fired = scheduler.fire(&info, &self.activity);
+        self.last_fired_lanes = fired.lanes;
+        scheduler.recycle(fired);
         let registry_dirty = self.container.dirty_registry().has_dirty();
         let rebuild_start = Instant::now();
         let tree_or_overlay_changed = if self.container.needs_rebuild() || registry_dirty {
@@ -1016,6 +1041,23 @@ impl Harness {
     /// when verifying the scheduler integration.
     pub fn scheduler(&self) -> &std::sync::Arc<kui::scheduler::SchedulerBinding> {
         self.container.scheduler()
+    }
+
+    /// The window's frame registrations, grouped by what they do next.
+    pub fn registration_stats(&self) -> RegistrationStats {
+        self.container.scheduler().registration_stats()
+    }
+
+    /// The lanes that fired in the most recent pump.
+    pub fn last_fired_lanes(&self) -> FrameDemand {
+        self.last_fired_lanes
+    }
+
+    /// Report `activity` to the frame policy from the next pump on. For
+    /// example, `ActivityState { key: false, ..FOREGROUND }` pauses Ambient
+    /// registrations, as a background window does.
+    pub fn set_activity(&mut self, activity: ActivityState) {
+        self.activity = activity;
     }
 
     /// Advance the virtual animation clock by `dt` and propagate the new
