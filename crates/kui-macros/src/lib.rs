@@ -4,9 +4,6 @@
 //! - `#[derive(Animatable)]` for product types — decomposes a struct
 //!   into a tuple of its field's animatable data and re-composes on
 //!   the way out.
-//! - `#[derive(FormGroupState)]` for struct-shaped form groups —
-//!   generates a `FormGroupState::visit` implementation that walks
-//!   every field with its declared name.
 //! - `#[kui::preview]` attribute for component preview registration.
 
 use proc_macro::TokenStream;
@@ -16,70 +13,6 @@ use syn::{
     Data, DeriveInput, Fields, ItemFn, Lit, Meta, MetaNameValue, Token, parse_macro_input,
     punctuated::Punctuated,
 };
-
-/// Derive [`kui::forms::FormGroupState`] for a struct whose every field
-/// implements [`kui::forms::AnyFormControl`] (`FormControl<T>`,
-/// `FormGroup<S>`, or `FormArray<T>`).
-///
-/// Generates a `visit` impl that walks each field once and passes the
-/// field's declared name as the path component.
-///
-/// ```ignore
-/// use kui::forms::{FormControl, FormGroupState};
-///
-/// #[derive(FormGroupState)]
-/// struct LoginForm {
-///     username: FormControl<String>,
-///     password: FormControl<String>,
-/// }
-/// ```
-#[proc_macro_derive(FormGroupState)]
-pub fn derive_form_group_state(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    let visits = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(named) => {
-                let visits: Vec<TokenStream2> = named
-                    .named
-                    .iter()
-                    .map(|f| {
-                        let ident = f.ident.as_ref().expect("named field has an ident");
-                        let name_lit = ident.to_string();
-                        quote! {
-                            visit(#name_lit, &self.#ident);
-                        }
-                    })
-                    .collect();
-                quote! { #(#visits)* }
-            }
-            Fields::Unnamed(_) => quote! {
-                compile_error!("#[derive(FormGroupState)] requires named fields");
-            },
-            Fields::Unit => quote! {
-                compile_error!("#[derive(FormGroupState)] does not support unit structs");
-            },
-        },
-        Data::Enum(_) | Data::Union(_) => quote! {
-            compile_error!("#[derive(FormGroupState)] only supports structs");
-        },
-    };
-
-    let expanded = quote! {
-        impl #impl_generics ::kui::forms::FormGroupState for #name #ty_generics #where_clause {
-            fn visit(
-                &self,
-                visit: &mut dyn FnMut(&str, &dyn ::kui::forms::AnyFormControl),
-            ) {
-                #visits
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
-}
 
 /// Derive [`kui::Animatable`] for a struct whose fields are all
 /// `Animatable`. The associated `Data` type becomes a nested tuple of

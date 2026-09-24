@@ -157,9 +157,8 @@ unused_self = "allow"
 use_self = "allow"
 used_underscore_binding = "allow"
 useless_let_if_seq = "allow"
-# Form validators return `Result<T, ValidationError>` from user-facing
-# parser closures. `ValidationError` carries a `String` message plus
-# typed params, so the Err variant is intentionally rich.
+# The frame mailbox hands a rejected `FrameSnapshot` back by value in its
+# `Err` variant, so that variant is intentionally large.
 result_large_err = "allow"
 
 [profile.release]
