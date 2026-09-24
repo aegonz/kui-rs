@@ -58,7 +58,8 @@ impl ScrollViewElement {
     }
 
     /// Mark the scrollbars as freshly active. Pulses opacity to 1.0
-    /// and moves the idle deadline forward without replacing the timer task.
+    /// and moves the idle deadline forward, re-aiming the one idle-fade
+    /// registration instead of replacing it.
     /// Honors the cached [`AnimationPolicy`] — disabled policy snaps.
     pub(super) fn note_scroll_change(&mut self, now: Instant) {
         if matches!(
@@ -68,22 +69,18 @@ impl ScrollViewElement {
             return;
         }
         // Any scroll re-pulses the bar to 1.0 and moves the idle deadline.
-        // Keep one task alive across the whole burst; its loop observes the
-        // updated deadline instead of aborting/spawning at input frequency.
+        // One registration follows the whole burst: re-aim it (it may have
+        // fired and paused) instead of registering one per event.
+        let deadline = now + super::SCROLLBAR_IDLE_DELAY;
         {
             let mut shared = self.shared.lock();
             shared.idle_fade_pending = false;
-            shared.idle_fade_deadline = Some(now + super::SCROLLBAR_IDLE_DELAY);
+            shared.idle_fade_deadline = Some(deadline);
         }
-        if self
-            .scrollbar_idle_handle
-            .as_ref()
-            .is_some_and(crate::scheduler::TimerTask::is_finished)
-        {
-            self.scrollbar_idle_handle = None;
-        }
-        if self.scrollbar_idle_handle.is_none() {
-            self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade();
+        if let Some(handle) = &self.scrollbar_idle_handle {
+            handle.resume_at(deadline);
+        } else {
+            self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade(deadline);
         }
         let target = *self.scrollbar_opacity.target();
         if (target - 1.0).abs() > f32::EPSILON {

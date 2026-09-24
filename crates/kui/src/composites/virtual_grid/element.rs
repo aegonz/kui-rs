@@ -33,6 +33,7 @@ use crate::component::{
     Accessible, AnyView, BuildContext, Element, ElementNode, EventHandler, EventOutcome, LayoutCtx,
     Lifecycle, PointerGestureEvent, PointerSignalEvent, RebuildOutcome, ScrollReveal, View,
 };
+use crate::frame::{Activity, ControlFlow, Lane};
 use crate::input::{Key, KeyboardEvent, NamedKey, ScrollInput};
 use crate::interaction::ElementId;
 use crate::layout::{Axis, BoxConstraints, Point, Rect, Size, Transform2D};
@@ -40,7 +41,7 @@ use crate::lifecycle::{LifecycleContext, MountContext, RuntimeContext};
 use crate::reactive::DirtyRegistry;
 use crate::reconciler::Reconciler;
 use crate::render::RenderContext;
-use crate::scheduler::{Ticker, TickerProvider, TimerTask};
+use crate::scheduler::FrameRegistration;
 use crate::state::StateStorage;
 
 use super::super::scroll_physics::{MomentumState, ScrollPhysics};
@@ -719,10 +720,11 @@ pub struct VirtualGridElement {
     /// `note_scroll` and drives per-frame offset updates via
     /// `take_offset_updates` consumed in `layout`.
     momentum: MomentumState,
-    /// Passive ticker that attributes layout to this grid while momentum is
-    /// active, avoiding the scheduler's coarse full-tree fallback. Created in
-    /// `on_mount`, dropped in `on_unmount`.
-    momentum_ticker: Option<Ticker>,
+    /// Layout-lane registration that attributes layout to this grid while
+    /// momentum is active, avoiding the scheduler's coarse full-tree
+    /// fallback. Created by the first momentum run after mount, paused
+    /// between runs, dropped in `on_unmount`.
+    momentum_ticker: Option<FrameRegistration>,
     /// Persistent identity reused whenever the vertical scrollbar node is
     /// mounted again. A sizing probe must not invalidate a live drag holder.
     v_scrollbar_id: ElementId,
@@ -744,8 +746,9 @@ pub struct VirtualGridElement {
     scrollbar_strip_thickness: AnimatedField<f32>,
     /// Track-fill alpha multiplier in 0..=1.
     scrollbar_track_alpha: AnimatedField<f32>,
-    /// One-shot timer that fires after 700 ms of idle to start the fade-out.
-    scrollbar_idle_handle: Option<TimerTask>,
+    /// Layout-lane deadline registration that fires after 700 ms of idle to
+    /// start the fade-out.
+    scrollbar_idle_handle: Option<FrameRegistration>,
     /// Visual style for the scrollbar.
     scrollbar_style: ScrollbarStyle,
     /// Most recently observed [`AnimationPolicy`] from the environment.
@@ -1227,8 +1230,8 @@ impl VirtualGridElement {
     }
 
     /// A friction controller has no useful work left once its proposed offset
-    /// crosses a bounded content edge. Cancel it immediately and stop the
-    /// passive layout ticker instead of producing no-op frames until natural
+    /// crosses a bounded content edge. Cancel it immediately and pause the
+    /// momentum registration instead of producing no-op frames until natural
     /// simulation settlement.
     fn cancel_momentum_after_edge_clamp(&mut self, clamped: bool) {
         if clamped && self.momentum.is_active() {
@@ -3257,17 +3260,33 @@ impl VirtualGridElement {
         self.refresh_momentum_ticker();
     }
 
-    /// Start or stop the passive momentum ticker to mirror
-    /// [`MomentumState::is_active`]. Each tick requests an attributed grid
-    /// layout so `consume_momentum_updates` can drain the next offset batch.
+    /// Resume or pause the momentum keep-alive registration to mirror
+    /// [`MomentumState::is_active`].
+    ///
+    /// The registration is a Layout-lane registration on this grid (PERF-06).
+    /// Each firing attributes a grid layout so `consume_momentum_updates` can
+    /// drain the next offset batch. The first momentum run of a mounted grid
+    /// creates it, because registering wakes the host; later runs resume the
+    /// same registration, and it stays paused between runs.
     fn refresh_momentum_ticker(&mut self) {
-        let Some(ticker) = self.momentum_ticker.as_mut() else {
-            return;
-        };
-        if self.momentum.is_active() {
-            ticker.start();
-        } else {
-            ticker.stop();
+        if let Some(registration) = self.momentum_ticker.as_ref() {
+            if self.momentum.is_active() {
+                if !registration.is_active() {
+                    registration.resume();
+                }
+            } else {
+                registration.pause();
+            }
+        } else if self.momentum.is_active()
+            && let Some(mount_ctx) = self.mount_ctx.as_ref()
+        {
+            let registration = mount_ctx.scheduler().on_frame(
+                Lane::Layout,
+                Activity::Essential,
+                Some(self.id),
+                |_| ControlFlow::Continue,
+            );
+            self.momentum_ticker = Some(registration);
         }
     }
 
@@ -3333,8 +3352,9 @@ impl VirtualGridElement {
         self.mirror_animated_scrollbar_visuals();
     }
 
-    /// Pulse the scrollbar to opacity 1.0 and cancel pending idle-fade timer.
-    /// Honors [`AnimationPolicy`] via `current_animation_policy`.
+    /// Pulse the scrollbar to opacity 1.0 and move the idle-fade deadline,
+    /// re-aiming the one idle-fade registration. Honors [`AnimationPolicy`]
+    /// via `current_animation_policy`.
     fn note_scroll_change(&mut self) {
         if matches!(
             self.scrollbar_visibility,
@@ -3342,20 +3362,16 @@ impl VirtualGridElement {
         ) {
             return;
         }
+        let deadline = self.last_frame_time + SCROLLBAR_IDLE_DELAY;
         {
             let mut shared = self.scrollbar_shared.lock();
             shared.idle_fade_pending = false;
-            shared.idle_fade_deadline = Some(self.last_frame_time + SCROLLBAR_IDLE_DELAY);
+            shared.idle_fade_deadline = Some(deadline);
         }
-        if self
-            .scrollbar_idle_handle
-            .as_ref()
-            .is_some_and(TimerTask::is_finished)
-        {
-            self.scrollbar_idle_handle = None;
-        }
-        if self.scrollbar_idle_handle.is_none() {
-            self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade();
+        if let Some(handle) = &self.scrollbar_idle_handle {
+            handle.resume_at(deadline);
+        } else {
+            self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade(deadline);
         }
         let target = *self.scrollbar_opacity.target();
         if (target - 1.0).abs() > f32::EPSILON {
@@ -3412,9 +3428,9 @@ impl VirtualGridElement {
                 }
             } else if self.scrollbar_idle_handle.is_none() && *self.scrollbar_opacity.target() > 0.0
             {
-                self.scrollbar_shared.lock().idle_fade_deadline =
-                    Some(self.last_frame_time + SCROLLBAR_IDLE_DELAY);
-                self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade();
+                let deadline = self.last_frame_time + SCROLLBAR_IDLE_DELAY;
+                self.scrollbar_shared.lock().idle_fade_deadline = Some(deadline);
+                self.scrollbar_idle_handle = self.arm_scrollbar_idle_fade(deadline);
             }
         }
 
@@ -3445,28 +3461,30 @@ impl VirtualGridElement {
         }
     }
 
-    /// Spawn one idle-fade task that follows the shared, movable deadline.
-    fn arm_scrollbar_idle_fade(&self) -> Option<TimerTask> {
+    /// Arm the idle fade as a Layout-lane deadline registration targeted at
+    /// this grid (PERF-07). It follows the shared, movable deadline.
+    fn arm_scrollbar_idle_fade(&self, deadline: Instant) -> Option<FrameRegistration> {
         let mount_ctx = self.mount_ctx.as_ref()?;
         let shared = Arc::clone(&self.scrollbar_shared);
-        let scheduler = Arc::clone(mount_ctx.scheduler());
-        Some(TimerTask::spawn(mount_ctx.runtime(), async move {
-            loop {
-                let Some(deadline) = shared.lock().idle_fade_deadline else {
-                    return;
-                };
-                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        let registration = mount_ctx.scheduler().on_frame(
+            Lane::Layout,
+            Activity::Essential,
+            Some(self.id),
+            move |info| {
                 let mut state = shared.lock();
-                if state.idle_fade_deadline != Some(deadline) {
-                    continue;
+                match state.idle_fade_deadline {
+                    None => ControlFlow::Break,
+                    Some(deadline) if deadline > info.begin => ControlFlow::WaitUntil(deadline),
+                    Some(_) => {
+                        state.idle_fade_deadline = None;
+                        state.idle_fade_pending = true;
+                        ControlFlow::Break
+                    }
                 }
-                state.idle_fade_deadline = None;
-                state.idle_fade_pending = true;
-                drop(state);
-                scheduler.request_layout_pass();
-                return;
-            }
-        }))
+            },
+        );
+        registration.resume_at(deadline);
+        Some(registration)
     }
 
     /// Apply any pending scrollbar action recorded since the last layout.
@@ -4032,24 +4050,9 @@ impl Lifecycle for VirtualGridElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
         let scheduler = Arc::clone(ctx.scheduler());
 
-        // Create the passive attributed-layout momentum ticker (started /
-        // stopped by `refresh_momentum_ticker`). Mirrors ScrollView.
-        let layout_marker = ctx
-            .dirty_registry()
-            .cloned()
-            .map(|registry| (registry, self.id));
-        self.momentum_ticker = Some(
-            scheduler
-                .new_ticker(Box::new(move |_| {
-                    if let Some((registry, id)) = &layout_marker {
-                        registry.record_layout_changed(*id);
-                        registry.mark_dirty_with_kind(*id, crate::component::DirtyKind::Paint);
-                    }
-                }))
-                .schedules_layout(false)
-                .label("VirtualGrid.momentum")
-                .build(),
-        );
+        // The momentum keep-alive registration is created by the first
+        // momentum run (`refresh_momentum_ticker`), not here: registering
+        // wakes the host, and a mount alone has no frame to ask for.
 
         // Attach the momentum state machine so its per-axis controllers can
         // mark this element dirty when they advance the offset.
@@ -4084,7 +4087,7 @@ impl Lifecycle for VirtualGridElement {
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
         // Detach momentum first (cancels in-flight controllers and drops the
-        // scheduler / registry handles) then drop the ticker.
+        // scheduler / registry handles) then drop the registration.
         self.momentum.detach();
         self.momentum_ticker = None;
 
@@ -4965,7 +4968,7 @@ mod tests {
             element
                 .momentum_ticker
                 .as_ref()
-                .is_some_and(Ticker::is_active)
+                .is_some_and(FrameRegistration::is_active)
         );
         element.set_scroll_input_enabled(false);
         assert!(!element.momentum.is_active());
@@ -4973,7 +4976,7 @@ mod tests {
             !element
                 .momentum_ticker
                 .as_ref()
-                .is_some_and(Ticker::is_active)
+                .is_some_and(FrameRegistration::is_active)
         );
         let before = element.position();
         let now = Instant::now();

@@ -12,7 +12,7 @@ use crate::interaction::ElementId;
 use crate::layout::{Axis, BoxConstraints, Point, Rect, Size, Transform2D};
 use crate::lifecycle::MountContext;
 use crate::render::RenderContext;
-use crate::scheduler::{SchedulerBinding, Ticker, TimerTask};
+use crate::scheduler::{FrameRegistration, SchedulerBinding};
 
 use super::super::scroll_physics::MomentumState;
 use super::activity::ScrollActivity;
@@ -75,16 +75,18 @@ pub struct ScrollViewElement {
     /// Who currently owns `scroll_offset`. See [`ScrollActivity`].
     /// The single transition point is [`Self::set_activity`].
     pub(super) activity: ScrollActivity,
-    /// Per-window scheduler binding, captured on mount. Drives the
-    /// momentum ticker and serves as the fallback time source for
-    /// public APIs called outside a layout / event pass.
+    /// Per-window scheduler binding, captured on mount. Hosts the
+    /// momentum and idle-fade registrations and serves as the fallback
+    /// time source for public APIs called outside a layout / event pass.
     pub(super) scheduler: Option<Arc<SchedulerBinding>>,
-    /// Layout-affecting ticker, alive exactly while momentum is in
-    /// flight. The callback is a no-op — momentum sampling happens in
-    /// `Element::layout::consume_momentum_updates` against the binding's
-    /// `current_frame_time`. Start/stop is gated by
-    /// [`Self::refresh_momentum_ticker`].
-    pub(super) momentum_ticker: Option<Ticker>,
+    /// Layout-lane registration targeted at this ScrollView, active
+    /// exactly while momentum is in flight. Each firing attributes a
+    /// relayout to this node; the closure is a no-op, because momentum
+    /// sampling happens in `Element::layout::consume_momentum_updates`
+    /// against the binding's `current_frame_time`. The first momentum run
+    /// after mount creates it; [`Self::refresh_momentum_ticker`] pauses and
+    /// resumes it.
+    pub(super) momentum_ticker: Option<FrameRegistration>,
     /// Best-known frame time the element has observed. Updated at the
     /// top of every layout pass and inside event handlers (from the
     /// event timestamp). Public imperative APIs called outside those
@@ -95,10 +97,11 @@ pub struct ScrollViewElement {
     /// Velocity-aware scrollbar fade. Pulses to 1.0 on offset change,
     /// fades to 0.0 after [`SCROLLBAR_IDLE_DELAY`] of quiet. The
     /// surrounding idle-delay state machine lives in
-    /// [`Self::scrollbar_idle_handle`] — a background one-shot armed
-    /// when the bar settles at 1.0 with no hover/drag, fires after the
-    /// idle delay, sets `shared.idle_fade_pending`, and lets the next
-    /// layout pass start the fade-out animator. No per-frame polling.
+    /// [`Self::scrollbar_idle_handle`] — a Layout-lane deadline
+    /// registration armed when the bar settles at 1.0 with no hover/drag.
+    /// At the deadline it sets `shared.idle_fade_pending` and attributes a
+    /// relayout to this ScrollView, whose layout pass starts the fade-out
+    /// animator. No per-frame polling.
     pub(super) scrollbar_opacity: AnimatedField<f32>,
     /// Painted-strip thickness, animated between `style.thickness`
     /// (rest) and `style.thickness_expanded` (hover/drag). The
@@ -110,16 +113,16 @@ pub struct ScrollViewElement {
     /// rest value of 0 keeps the track entirely invisible until the
     /// user reveals it.
     pub(super) scrollbar_track_alpha: AnimatedField<f32>,
-    /// Pending idle-fade timer task. `Some` while the 700 ms idle timer
-    /// is counting down (bar settled at 1.0, no hover/drag); the spawned
-    /// task `tokio::time::sleep`s for the idle window, then sets
-    /// `shared.idle_fade_pending` and calls `request_layout_pass` so the
-    /// next layout starts the fade-out animator. `None` when no idle
-    /// countdown is in progress (the bar is hidden, fading, animating in,
-    /// or currently held open). Drop aborts the task — handed back to
-    /// `None` on hover/drag re-entry or any scroll event that re-pulses
-    /// the bar.
-    pub(super) scrollbar_idle_handle: Option<TimerTask>,
+    /// Idle-fade Layout-lane registration, a deadline registration
+    /// targeted at this ScrollView. Active while the 700 ms idle window
+    /// is counting down (bar settled at 1.0, no hover/drag); it parks on
+    /// the shared deadline, then sets `shared.idle_fade_pending` and
+    /// attributes a relayout to this node, so the next layout starts the
+    /// fade-out animator. After firing it pauses and is kept, and the next
+    /// scroll event re-aims it with `resume_at`. `None` when no idle
+    /// countdown is armed (the bar is hidden, fading, or currently held
+    /// open). Dropping it unregisters it.
+    pub(super) scrollbar_idle_handle: Option<FrameRegistration>,
     /// Most recently observed [`AnimationPolicy`] from the environment.
     /// Refreshed at the top of every [`Element::layout`] pass so that
     /// event handlers and tick functions outside layout see a coherent

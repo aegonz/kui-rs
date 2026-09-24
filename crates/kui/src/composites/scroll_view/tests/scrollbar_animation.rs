@@ -490,32 +490,101 @@ fn strip_thickness_tick_marks_paint_only_without_layout() {
     assert_eq!(binding.layout_affecting_count(), 0);
 }
 
+/// PERF-07 and STATE-04: the idle fade is a Layout-lane deadline registration
+/// on the ScrollView. Once it has fired and paused, new scroll activity
+/// re-aims the same registration.
 #[test]
-fn completed_idle_timer_handle_is_rearmed_by_new_scroll_activity() {
-    let (mut element, _binding, _registry, runtime, t0) = mounted_scroll_view();
+fn a_fired_idle_fade_registration_is_re_aimed_by_new_scroll_activity() {
+    let (mut element, binding, _registry, _runtime, t0) = mounted_scroll_view();
     element.scrollbar_visibility = ScrollbarVisibility::Auto;
     element.shared.lock().visibility = ScrollbarVisibility::Auto;
-    element.scrollbar_idle_handle = Some(crate::scheduler::TimerTask::spawn(
-        runtime.handle(),
-        async {},
-    ));
-    runtime.block_on(tokio::task::yield_now());
+    element.note_scroll_change(t0);
     assert!(
         element
             .scrollbar_idle_handle
             .as_ref()
-            .is_some_and(crate::scheduler::TimerTask::is_finished),
-        "precondition: retained one-shot handle already completed",
+            .is_some_and(crate::scheduler::FrameRegistration::is_active),
+        "scroll activity arms the idle fade"
+    );
+    let deadline = t0 + crate::composites::scroll_view::SCROLLBAR_IDLE_DELAY;
+    let fired = binding.fire_at(deadline);
+    assert_eq!(
+        fired.layout_targets,
+        vec![element.id],
+        "the fade re-lays only this ScrollView"
+    );
+    assert!(element.shared.lock().idle_fade_pending);
+    assert!(
+        !element
+            .scrollbar_idle_handle
+            .as_ref()
+            .expect("the fired registration is kept")
+            .is_active()
+    );
+    element.note_scroll_change(deadline);
+    assert!(
+        element
+            .scrollbar_idle_handle
+            .as_ref()
+            .expect("kept")
+            .is_active(),
+        "new activity re-aims the same registration"
+    );
+    assert!(!element.shared.lock().idle_fade_pending);
+}
+
+/// PERF-06 and STATE-04: momentum is a Layout-lane registration on the
+/// ScrollView. Registering wakes the host, so a mount registers nothing; the
+/// first momentum run registers, and a later run resumes the same
+/// registration.
+#[test]
+fn momentum_registers_on_its_first_run_and_resumes_the_same_registration() {
+    let (mut element, binding, _registry, _runtime, t0) = mounted_scroll_view();
+    let bounds = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
+    assert!(
+        element.momentum_ticker.is_none(),
+        "a mount registers nothing"
+    );
+    assert_eq!(binding.registration_cell_count(), 0);
+    assert!(!binding.has_scheduled_frame(), "a mount wakes nothing");
+
+    flick_through(&mut element, bounds, t0, -60.0);
+    assert!(element.is_momentum_active());
+    assert!(
+        element
+            .momentum_ticker
+            .as_ref()
+            .is_some_and(crate::scheduler::FrameRegistration::is_active),
+        "the first momentum run registers"
+    );
+    let fired = binding.fire_at(t0 + Duration::from_millis(96));
+    assert!(
+        fired.layout_targets.contains(&element.id),
+        "a momentum firing re-lays this ScrollView"
+    );
+    let cells = binding.registration_cell_count();
+
+    element.momentum.cancel();
+    element.refresh_momentum_ticker();
+    assert!(
+        !element
+            .momentum_ticker
+            .as_ref()
+            .expect("the paused registration is kept")
+            .is_active()
     );
 
-    element.note_scroll_change(t0);
-
+    let restart = t0 + Duration::from_millis(500);
+    flick_through(&mut element, bounds, restart, -60.0);
+    assert!(element.is_momentum_active());
     assert!(
-        element
-            .scrollbar_idle_handle
-            .as_ref()
-            .is_some_and(|task| !task.is_finished()),
-        "new input after a timer fire must replace the dead handle with a live deadline worker",
+        element.momentum_ticker.as_ref().expect("kept").is_active(),
+        "a later run resumes the same registration"
+    );
+    assert_eq!(
+        binding.registration_cell_count(),
+        cells,
+        "no new registration"
     );
 }
 

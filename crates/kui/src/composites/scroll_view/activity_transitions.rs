@@ -5,10 +5,12 @@
 //! sampler ([`Self::consume_momentum_updates`]), the per-layout
 //! scrollbar-pending-action drain ([`Self::apply_pending_scrollbar_action`]),
 //! the shared-state mirror writer ([`Self::sync_shared_state`]), and the
-//! ticker on/off pump ([`Self::refresh_momentum_ticker`]).
+//! momentum-registration pause/resume pump
+//! ([`Self::refresh_momentum_ticker`]).
 
 use std::time::Instant;
 
+use crate::frame::{Activity, ControlFlow, Lane};
 use crate::layout::Axis;
 
 use super::activity::ScrollActivity;
@@ -205,18 +207,34 @@ impl ScrollViewElement {
         shared.track_alpha = track_alpha;
     }
 
-    /// Start or stop the momentum ticker to mirror
-    /// [`MomentumState::is_active`]. Each tick requests an attributed
-    /// ScrollView relayout so `consume_momentum_updates` can advance the
-    /// offset without forcing the container's full-tree fallback.
+    /// Resume or pause the momentum keep-alive registration to mirror
+    /// [`MomentumState::is_active`].
+    ///
+    /// The registration is a Layout-lane registration on this ScrollView.
+    /// Each firing attributes a relayout to this node, so
+    /// `consume_momentum_updates` advances the offset without a full-tree
+    /// relayout (PERF-06). The first momentum run of a mounted ScrollView
+    /// creates it, because registering wakes the host; later runs resume the
+    /// same registration, and it stays paused between runs.
     pub(super) fn refresh_momentum_ticker(&mut self) {
-        let Some(ticker) = self.momentum_ticker.as_mut() else {
-            return;
-        };
-        if self.momentum.is_active() {
-            ticker.start();
-        } else {
-            ticker.stop();
+        if let Some(registration) = self.momentum_ticker.as_ref() {
+            if self.momentum.is_active() {
+                if !registration.is_active() {
+                    registration.resume();
+                }
+            } else {
+                registration.pause();
+            }
+        } else if self.momentum.is_active()
+            && let Some(mount_ctx) = self.mount_ctx.as_ref()
+        {
+            let registration = mount_ctx.scheduler().on_frame(
+                Lane::Layout,
+                Activity::Essential,
+                Some(self.id),
+                |_| ControlFlow::Continue,
+            );
+            self.momentum_ticker = Some(registration);
         }
     }
 }
