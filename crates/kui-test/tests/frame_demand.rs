@@ -47,3 +47,21 @@ fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
     h.pump();
     assert!(h.last_fired_lanes().contains(Lane::Paint));
 }
+
+/// STATE-13 closed offscreen, the offscreen half of AT-12: the spinner's
+/// firing is Paint demand on every slot.
+#[test]
+fn a_spinner_fires_paint_on_every_slot() {
+    use kui::composites::Spinner;
+
+    let mut h = Harness::new(|| Box::new(Spinner::new()));
+    h.pump();
+    for _ in 0..10 {
+        h.advance_time(Duration::from_millis(8));
+        h.pump();
+        assert!(h.last_fired_lanes().contains(Lane::Paint));
+    }
+    let stats = h.registration_stats();
+    assert_eq!(stats.endless, 1, "{stats:?}");
+    assert_eq!(stats.finite, 0, "{stats:?}");
+}

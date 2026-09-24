@@ -239,3 +239,43 @@ fn rebuild_progress_no_change_returns_false() {
     let changed = ProgressBar::determinate(0.3).rebuild(&mut element, &mut ctx);
     assert!(!changed);
 }
+
+/// STATE-13: the spinner's firing is Paint demand on its own node. V0's
+/// passive ticker marked nothing, so the clean-frame gate froze the spinner.
+#[test]
+fn spinner_fires_paint_on_its_own_node() {
+    use crate::frame::Lane;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let h = crate::test_redraw::test_redraw_harness();
+    let mut element = build_spinner(Spinner::new());
+    let mut mount_ctx = MountContext::new(runtime.handle().clone(), h.scheduler.clone());
+    mount_ctx.set_current_element_id(Some(element.id));
+    AnyElement::on_mount(&mut element, &mut mount_ctx);
+    let fired = h.scheduler.fire_at(h.scheduler.current_frame_time());
+    assert!(fired.lanes.contains(Lane::Paint));
+    assert_eq!(fired.paint_targets, vec![element.id]);
+    assert!(
+        h.registry.is_paint_only(element.id),
+        "the binding marks the spinner for repaint"
+    );
+    assert_eq!(h.scheduler.registration_stats().endless, 1);
+}
+
+#[test]
+fn an_indeterminate_bar_fires_paint_and_a_determinate_bar_stays_paused() {
+    use crate::frame::Lane;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (view, fires) in [
+        (ProgressBar::indeterminate(), true),
+        (ProgressBar::determinate(0.5), false),
+    ] {
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut element = build_progress(view);
+        let mut mount_ctx = MountContext::new(runtime.handle().clone(), h.scheduler.clone());
+        mount_ctx.set_current_element_id(Some(element.id));
+        AnyElement::on_mount(&mut element, &mut mount_ctx);
+        let fired = h.scheduler.fire_at(h.scheduler.current_frame_time());
+        assert_eq!(fired.lanes.contains(Lane::Paint), fires);
+        assert_eq!(h.scheduler.registration_stats().paused, usize::from(!fires));
+    }
+}
