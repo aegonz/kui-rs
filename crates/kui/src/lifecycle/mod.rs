@@ -238,8 +238,13 @@ impl MountContext {
         self.current_element_id
     }
 
-    /// Register `f` to run on frames while the returned handle lives, marking
-    /// the element being mounted on `lane` each time it fires.
+    /// Register `f` to run on frames while the returned handle lives, with
+    /// the element being mounted as its target on `lane`.
+    ///
+    /// Each firing reports that element as a `lane` target in the slot's
+    /// [`FiredDemand`](crate::scheduler::FiredDemand). Transitional: nothing
+    /// marks it on the window's dirty registry until
+    /// [`SchedulerBinding::fire`] does (demand-api Task 5).
     ///
     /// `lane` and `activity` are required (ADR-047 rule 2); a registration
     /// without a lane does not compile. Registering is not demand, but a
@@ -247,7 +252,10 @@ impl MountContext {
     /// [`ControlFlow::WaitUntil`] to park until an instant, or
     /// [`ControlFlow::Break`] to pause. The handle's `resume` restarts the same
     /// closure. Outside `on_mount`, where there is no current element, the
-    /// registration has no target and marks nothing itself.
+    /// registration has no target.
+    ///
+    /// `f` must not own the window's binding, directly or through a
+    /// [`RedrawSignal`] or a dirty registry: see [`SchedulerBinding::on_frame`].
     pub fn on_frame(
         &self,
         lane: Lane,

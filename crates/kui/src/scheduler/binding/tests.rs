@@ -560,3 +560,77 @@ fn has_pending_layout_probes_without_consuming() {
     );
     assert!(!binding.has_pending_layout());
 }
+
+/// Transitional (deleted with this file in demand-api Task 20): the legacy
+/// counters fold in the typed registrations, so `pump_until_idle` and the
+/// counter assertions keep their meaning while sites migrate.
+#[test]
+fn legacy_counters_fold_in_frame_registrations() {
+    let (binding, _rx) = make_binding();
+    let t0 = binding.current_frame_time();
+    let parked = binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+        ControlFlow::Continue
+    });
+    parked.resume_at(t0 + Duration::from_millis(100));
+    assert_eq!(
+        binding.next_due_at(),
+        Some(t0 + Duration::from_millis(100)),
+        "a parked registration is due at its deadline"
+    );
+    assert_eq!(
+        binding.transient_callback_count(),
+        0,
+        "a parked registration does not fire next slot"
+    );
+    assert!(!binding.has_bounded_tickers());
+
+    let finite = binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+        ControlFlow::Continue
+    });
+    assert_eq!(binding.next_due_at(), Some(t0));
+    assert_eq!(binding.transient_callback_count(), 1);
+    assert!(
+        binding.has_bounded_tickers(),
+        "a finite registration keeps pump_until_idle pumping"
+    );
+    drop(finite);
+
+    let _endless = binding
+        .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        })
+        .endless();
+    assert_eq!(binding.transient_callback_count(), 1);
+    assert!(
+        !binding.has_bounded_tickers(),
+        "an endless registration is not bounded work"
+    );
+}
+
+/// Transitional: `next_due_at` is the earlier of the legacy tickers and the
+/// registrations.
+#[test]
+fn next_due_at_takes_the_earlier_of_tickers_and_registrations() {
+    let (binding, _rx) = make_binding();
+    let provider = binding.clone();
+    let mut ticker =
+        provider.create_ticker(Box::new(|_| {}), false, Duration::from_millis(500), true);
+    ticker.start();
+    let t0 = binding.current_frame_time();
+    binding.recycle(binding.fire_at(t0));
+    let parked = binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+        ControlFlow::Continue
+    });
+    parked.resume_at(t0 + Duration::from_millis(100));
+    assert_eq!(
+        binding.next_due_at(),
+        Some(t0 + Duration::from_millis(100)),
+        "the registration is due first"
+    );
+    parked.resume_at(t0 + Duration::from_millis(900));
+    assert_eq!(
+        binding.next_due_at(),
+        Some(t0 + Duration::from_millis(500)),
+        "the ticker is due first"
+    );
+}

@@ -2,13 +2,15 @@
 //! rule 2).
 //!
 //! `fire` runs every due registration once per produce attempt and reports
-//! what fired, which is the slot's demand. It takes the slab lock once to
-//! snapshot the cells into a reused buffer, then one lock per due
-//! registration (its body). It allocates nothing once the buffers have grown
-//! (PERF-41). Closures run with no scheduler lock held except their own
-//! body's, so a closure may register, pause, resume or drop any
-//! registration, itself included. Dropped registrations are freed after the
-//! pass, outside every lock (STATE-09).
+//! what fired, which is the slot's demand. Each pass takes a fixed number of
+//! registry locks, however many registrations there are: the slab (to
+//! snapshot the cells, then to sweep the dropped ones), the reused snapshot
+//! and graveyard buffers, and the requested layout targets. It then takes one
+//! lock per due registration (its body). It allocates nothing once the
+//! buffers have grown (PERF-41). Closures run with no scheduler lock held
+//! except their own body's, so a closure may register, pause, resume or drop
+//! any registration, itself included. Dropped registrations are freed after
+//! the pass, outside every lock (STATE-09).
 
 use std::mem;
 use std::sync::Arc;
@@ -29,10 +31,11 @@ use super::registration::{FrameCallback, RegistrationCell};
 ///
 /// `lanes` is the union of the fired registrations' lanes and the lane
 /// requests drained this slot. The target lists name the nodes those
-/// registrations and `request_layout` mark, plus the targets of Ambient
+/// registrations and `request_layout` target, plus the targets of Ambient
 /// registrations entering an activity pause, which repaint once to draw their
-/// rest state. By the time `SchedulerBinding::fire`
-/// returns, it has already applied the marks to the window's `DirtyRegistry`.
+/// rest state. Transitional: nothing marks the targets on the window's
+/// `DirtyRegistry` until `SchedulerBinding::fire` does (demand-api Task 5),
+/// and the host drops this value until it calls `fire` itself (Task 6).
 /// Hand the value back with `SchedulerBinding::recycle` so the next slot
 /// reuses its buffers.
 #[derive(Debug, Clone)]
@@ -190,9 +193,14 @@ impl FrameRegistry {
     }
 
     /// A targeted relayout request: Layout demand plus `id` as a layout target.
+    ///
+    /// The target and the Layout bit are set under the targets lock, which
+    /// `fire` holds while it drains both, so a slot never gets one without
+    /// the other.
     pub(crate) fn request_layout(&self, id: ElementId) {
-        self.requested_layout.lock().push(id);
+        let mut targets = self.requested_layout.lock();
         self.request(Lane::Layout);
+        targets.push(id);
     }
 
     pub(crate) fn has_requests(&self) -> bool {
@@ -208,13 +216,19 @@ impl FrameRegistry {
         activity: &ActivityState,
         out: &mut FiredDemand,
     ) -> usize {
-        let requested = self.requested.swap(0, Ordering::AcqRel);
+        // Drain the bits and the layout targets under the targets lock, so a
+        // concurrent `request_layout` lands wholly in this slot or the next.
+        let requested = {
+            let mut targets = self.requested_layout.lock();
+            let requested = self.requested.swap(0, Ordering::AcqRel);
+            out.layout_targets.append(&mut targets);
+            requested
+        };
         for lane in LANES {
             if requested & lane_bit(lane) != 0 {
                 out.lanes.insert(lane);
             }
         }
-        out.layout_targets.append(&mut self.requested_layout.lock());
 
         let mut scratch = mem::take(&mut *self.scratch.lock());
         scratch.extend(self.cells.lock().iter().cloned());
@@ -748,6 +762,39 @@ mod tests {
         assert!(out.lanes.contains(Lane::Layout));
         assert_eq!(out.layout_targets, vec![id]);
         assert!(!registry.has_requests());
+    }
+
+    /// A `request_layout` racing `fire` lands wholly in one slot: no slot has
+    /// a layout target without the Layout lane, or the lane without a target.
+    #[test]
+    fn a_racing_request_layout_lands_wholly_in_one_slot() {
+        const REQUESTS: usize = 2_000;
+        let t0 = Instant::now();
+        let registry = Arc::new(FrameRegistry::new(t0));
+        let requester = Arc::clone(&registry);
+        let worker = thread::spawn(move || {
+            for _ in 0..REQUESTS {
+                requester.request_layout(ElementId::new());
+            }
+        });
+        let mut out = FiredDemand::default();
+        let mut drained = 0;
+        loop {
+            let done = worker.is_finished();
+            out.clear();
+            registry.fire(&info(t0), &FOREGROUND, &mut out);
+            assert_eq!(
+                out.lanes.contains(Lane::Layout),
+                !out.layout_targets.is_empty(),
+                "{out:?}"
+            );
+            drained += out.layout_targets.len();
+            if done {
+                break;
+            }
+        }
+        worker.join().expect("requester thread");
+        assert_eq!(drained, REQUESTS);
     }
 
     #[test]

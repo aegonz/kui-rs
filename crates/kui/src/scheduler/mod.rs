@@ -6,10 +6,14 @@
 //! [`SchedulerBinding::on_frame`] and
 //! [`MountContext::on_frame`](crate::lifecycle::MountContext::on_frame).
 //!
-//! The host calls [`SchedulerBinding::fire`] once per produce attempt, and the
-//! returned [`FiredDemand`] is the slot's demand. Registering, resuming or
-//! requesting wakes the host but is not demand; only a firing or an explicit
-//! lane request is.
+//! [`SchedulerBinding::fire`] runs once per produce attempt, and the returned
+//! [`FiredDemand`] is the slot's demand. Registering, resuming or requesting
+//! wakes the host but is not demand; only a firing or an explicit lane
+//! request is.
+//!
+//! Transitional: the host still fires through
+//! [`SchedulerBinding::handle_begin_frame`], which drops the `FiredDemand`,
+//! until the produce loop calls `fire` itself (demand-api Task 6).
 
 mod binding;
 mod frame_registry;

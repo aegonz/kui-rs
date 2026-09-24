@@ -7,7 +7,9 @@
 //! formatted or dropped from inside any `on_frame` closure, its own included,
 //! and from inside any guard the caller holds (STATE-09). Dropping a handle
 //! marks its cell dead. The registry frees the closure at the end of the next
-//! `fire`, once every scheduler lock is released.
+//! `fire`, once every scheduler lock is released. No `fire` follows a
+//! window's teardown, so a closure must not own its window's binding: the
+//! binding would own itself through the registry and leak.
 //!
 //! A closure that returns [`ControlFlow::Break`] pauses its registration and
 //! keeps the closure, so [`FrameRegistration::resume`] restarts the same
@@ -139,7 +141,16 @@ impl RegistrationCell {
             });
     }
 
+    /// Owner request: stop firing. It withdraws a resume made earlier in the
+    /// same call, so the owner's last call wins. `resumed` is cleared before
+    /// the state changes: a `finish_call` that runs in between then sees no
+    /// resume to restore.
     fn request_pause(&self) {
+        self.resumed.store(false, Ordering::Release);
+        self.pause();
+    }
+
+    fn pause(&self) {
         let _ = self
             .state
             .compare_exchange(ACTIVE, PAUSED, Ordering::AcqRel, Ordering::Acquire);
@@ -158,13 +169,15 @@ impl RegistrationCell {
         self.resumed.store(false, Ordering::Release);
     }
 
-    /// `fire`: apply the closure's flow. If the owner resumed during the
-    /// call, the owner's request stands instead.
+    /// `fire`: apply the closure's flow. If the owner's last call during the
+    /// call was a resume, the owner's request stands instead.
     pub(crate) fn finish_call(&self, flow: ControlFlow) {
         match flow {
             ControlFlow::Continue => self.set_next_at(None),
             ControlFlow::WaitUntil(at) => self.set_next_at(Some(at)),
-            ControlFlow::Break => self.request_pause(),
+            // Not `request_pause`: the closure's own Break must not withdraw
+            // an owner's resume.
+            ControlFlow::Break => self.pause(),
         }
         if self.resumed.swap(false, Ordering::AcqRel) {
             self.next_at
@@ -341,6 +354,19 @@ mod tests {
         registration.cell.finish_call(ControlFlow::Break);
         assert!(registration.is_active());
         assert_eq!(registration.cell.next_at(), Some(at));
+    }
+
+    /// The owner's last call wins: a pause after a resume in the same call
+    /// stands, whatever the closure returns.
+    #[test]
+    fn a_pause_after_a_resume_during_the_call_stands() {
+        let epoch = Instant::now();
+        let registration = FrameRegistration::new(cell(epoch), Weak::new());
+        registration.cell.begin_call();
+        registration.resume_at(epoch + Duration::from_millis(250));
+        registration.pause();
+        registration.cell.finish_call(ControlFlow::Continue);
+        assert!(!registration.is_active(), "the later pause is not lost");
     }
 
     /// STATE-09: Debug and Drop take no lock, so both complete while the
