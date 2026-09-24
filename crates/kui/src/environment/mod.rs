@@ -24,7 +24,7 @@ pub use styling::{
 };
 pub use theming::{
     AnyThemeController, ControlContentStyle, KuiControlTheme, SystemColorScheme, ThemeController,
-    ThemeMode, ThemeResolver, ThemeSelection,
+    ThemeMode, ThemeResolver, ThemeSelection, ThemeSignalHandle,
 };
 
 use rustc_hash::FxHashMap;
