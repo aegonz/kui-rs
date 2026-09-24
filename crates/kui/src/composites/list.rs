@@ -1,12 +1,12 @@
 //! Semantic list with single-selection model + keyboard navigation.
 //!
-//! `List` is the eagerly-built counterpart to [`crate::composites::LazyVStack`].
+//! `List` is the eagerly-built counterpart to [`crate::composites::VirtualGrid`].
 //! Use it when the row count is bounded (typically ≤ a few hundred) and you
 //! want listbox semantics: a focusable container whose selection moves with
 //! arrow keys and whose rows expose [`AccessibilityRole::ListItem`].
 //!
 //! For very large datasets where virtualization matters more than semantics,
-//! prefer [`LazyVStack`](crate::composites::LazyVStack).
+//! prefer [`VirtualGrid`](crate::composites::VirtualGrid).
 //!
 //! # Keyboard
 //!

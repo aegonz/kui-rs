@@ -1655,7 +1655,7 @@ impl ViewContainer {
         }
         if result.needs_layout() {
             self.needs_layout = true;
-            // Some offset-only layout targets (VirtualGrid/LazyVStack) update
+            // Some offset-only layout targets (VirtualGrid) update
             // cached child bounds synchronously before returning LAYOUT. The
             // existing R-trees are therefore already stale during the
             // event-batch window, before the requested layout can run.
@@ -2119,8 +2119,8 @@ impl ViewContainer {
         self.needs_layout = false;
         // A layout pass that gets past the early-out can set paint flags
         // with no ancestor aggregate (`mark_layout` implies paint;
-        // layout-time child builds — LazyVStack rows, GeometryReader —
-        // start `needs_paint`), so the next paint-flag clear must be the
+        // layout-time child builds — VirtualGrid cells — start
+        // `needs_paint`), so the next paint-flag clear must be the
         // full walk (audit I2). Pure paint ticks never reach here: paint
         // marks set no layout work.
         self.poison_scoped_paint_clear();

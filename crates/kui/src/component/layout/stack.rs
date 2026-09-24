@@ -59,7 +59,7 @@ pub enum StackOverflowBehavior {
     /// output to its own (clamped) bounds. Overflow is invisible. The
     /// clip is applied at render time via the shared `RenderContext`
     /// clip primitive (the same path used by `ScrollView` /
-    /// `LazyVStack`); layout still records a `LayoutOverflowEvent` for
+    /// `VirtualGrid`); layout still records a `LayoutOverflowEvent` for
     /// any child whose extent exceeds the container.
     Clip,
 }

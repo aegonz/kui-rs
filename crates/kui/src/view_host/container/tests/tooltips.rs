@@ -2297,25 +2297,34 @@ fn follow_cursor_tooltip_move_repositions_without_full_relayout() {
 }
 
 #[test]
-fn tooltip_inside_lazy_vstack_realized_row_shows_on_hover() {
-    // Audit C-019 behavior pin: LazyVStack realizes rows at LAYOUT time
-    // and deep-mounts them via `Reconciler::mount_tree` with a retained
-    // `MountContext` — the riskiest path for a mount-fed provider
-    // registry. A tooltip provider inside a row realized long after the
-    // initial mount walk must still have its request collected.
-    use crate::composites::LazyVStack;
+fn tooltip_inside_virtual_grid_realized_cell_shows_on_hover() {
+    // Audit C-019 behavior pin (moved to VirtualGrid by KUI v2 X02):
+    // VirtualGrid realizes cells at LAYOUT time and deep-mounts them
+    // via `Reconciler::mount_tree` with a retained `MountContext` — the
+    // riskiest path for a mount-fed provider registry. A tooltip provider
+    // inside a cell realized long after the initial mount walk must still
+    // have its request collected.
+    use crate::component::AnyView;
+    use crate::composites::{AxisExtents, GridCell, TableIndex, VirtualGrid};
     use crate::input::ScrollDelta;
 
     let (handle, tx) = test_runtime_and_channel();
     let view_factory: ViewFactory = Box::new(|| {
-        Box::new(
-            LazyVStack::new((0..100).collect::<Vec<i32>>(), 32.0, |item: &i32| {
-                TextView::new(format!("row {item}"))
-                    .tooltip(format!("tip {item}"))
-                    .delay(Duration::ZERO)
-            })
-            .frame_size(200.0, 96.0),
-        )
+        Box::new(VirtualGrid::new(
+            AxisExtents::uniform(TableIndex::new(100), 32.0).expect("valid row axis"),
+            AxisExtents::uniform(TableIndex::new(1), 200.0).expect("valid column axis"),
+            |cell| {
+                let row = cell.row.get();
+                Some(GridCell::coordinate(
+                    cell,
+                    Box::new(
+                        TextView::new(format!("row {row}"))
+                            .tooltip(format!("tip {row}"))
+                            .delay(Duration::ZERO),
+                    ) as Box<dyn AnyView>,
+                ))
+            },
+        ))
     });
     let mut container = ViewContainer::new(view_factory, handle, tx);
     container.resize(Size::new(200.0, 96.0));
@@ -2334,7 +2343,7 @@ fn tooltip_inside_lazy_vstack_realized_row_shows_on_hover() {
     container.rebuild();
     container.layout();
 
-    // Hover a freshly-realized row; its tooltip must appear.
+    // Hover a freshly-realized cell; its tooltip must appear.
     container.handle_input(InputEvent::MouseMoved {
         x: 20.0,
         y: 16.0,
@@ -2351,7 +2360,7 @@ fn tooltip_inside_lazy_vstack_realized_row_shows_on_hover() {
     assert_eq!(
         layer.len(),
         1,
-        "tooltip provider inside a lazily-realized row must be collected"
+        "tooltip provider inside a lazily-realized cell must be collected"
     );
     assert!(matches!(
         layer.entries()[0].kind,

@@ -5,12 +5,12 @@
 //!
 //! - [`Button`] - Clickable button with label and styling
 //! - [`ScrollView`] - Scrollable container with optional scrollbars
-//! - [`LazyVStack`] - Virtualized vertical list for large datasets
+//! - [`VirtualGrid`] - Virtualized 2D grid for large datasets
 //!
 //! # Example
 //!
 //! ```ignore
-//! use kui::composites::{Button, ScrollView, LazyVStack};
+//! use kui::composites::{Button, ScrollView};
 //!
 //! // Simple button
 //! Button::text("Click Me")
@@ -22,10 +22,6 @@
 //!     TextView::new("Line 1"),
 //!     TextView::new("Line 2"),
 //! )))
-//!
-//! // Large list with virtualization
-//! let items = (0..10000).map(|i| format!("Item {}", i)).collect();
-//! LazyVStack::new(items, 32.0, |item| TextView::new(item))
 //! ```
 
 mod animated_builder;
@@ -38,7 +34,6 @@ mod context_menu;
 mod disclosure;
 mod dynamic_shader_effect;
 mod frosted_surface;
-mod lazy_vstack;
 mod link;
 mod list;
 pub mod menu;
@@ -80,7 +75,6 @@ pub use crate::environment::ControlSize;
 pub use checkbox::{Checkbox, CheckboxElement, CheckboxStyle, CheckboxWithLabel};
 pub use context_menu::{ContextMenu, ContextMenuElement, MenuTrigger};
 pub use disclosure::{Disclosure, DisclosureStyle, Indicator};
-pub use lazy_vstack::{LazyVStack, LazyVStackElement};
 pub use link::{Link, LinkElement};
 pub use list::{List, ListElement, ListRow, ListRowElement, text_list};
 pub use menu::{

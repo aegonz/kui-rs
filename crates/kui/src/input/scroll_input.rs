@@ -2,7 +2,7 @@
 //! and trackpad (`PointerGestureEvent`) channels.
 //!
 //! Both channels decode into one [`ScrollInput`] so a scroll consumer
-//! (ScrollView, LazyVStack, chart) applies one code path regardless of
+//! (ScrollView, VirtualGrid, chart) applies one code path regardless of
 //! the originating device. This is the seam that prevents a channel
 //! from being silently unsupported (the root cause of the trackpad bug).
 
@@ -206,8 +206,7 @@ pub(crate) struct PreciseDeltaBank {
 }
 
 impl PreciseDeltaBank {
-    /// Per-event noise threshold shared by ScrollView, LazyVStack and
-    /// VirtualGrid.
+    /// Per-event noise threshold shared by ScrollView and VirtualGrid.
     pub(crate) const THRESHOLD: f32 = 0.5;
 
     /// Bank only axes this surface can currently move in the sample's

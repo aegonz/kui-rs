@@ -117,7 +117,7 @@ pub struct MountContext {
     /// walking the whole tree per frame. `None` only in legacy test
     /// fixtures that construct contexts directly; production paths
     /// attach it via [`Self::with_overlay_providers`], and retained
-    /// clones (LazyVStack / VirtualGrid layout-time mounts) inherit it.
+    /// clones (VirtualGrid layout-time mounts) inherit it.
     overlay_providers: Option<OverlayProviderRegistry>,
 }
 

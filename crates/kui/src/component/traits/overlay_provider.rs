@@ -69,8 +69,7 @@ pub trait OverlayProvider: Send + 'static {
 ///
 /// Everything is `Send + Sync`: the handle rides inside
 /// [`MountContext`](crate::lifecycle::MountContext) clones retained by
-/// lazy containers (LazyVStack / VirtualGrid) that mount rows at layout
-/// time.
+/// lazy containers (VirtualGrid) that mount cells at layout time.
 ///
 /// [`Element::as_overlay_provider`]: super::Element::as_overlay_provider
 #[derive(Clone, Debug, Default)]

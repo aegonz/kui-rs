@@ -91,6 +91,9 @@ const DELETED: &[(&str, &str)] = &[
     ("kui::BlendMode", "X01 scene IR"),
     ("component_author::BlendMode", "X01 scene IR"),
     ("bench_display_list", "X01 export cut"),
+    // deletions plan, X02 (V1-D02)
+    ("LazyVStack*", "X02 LazyVStack"),
+    ("lazy_vstack", "X02 LazyVStack"),
 ];
 
 /// Directories scanned, relative to the workspace root.

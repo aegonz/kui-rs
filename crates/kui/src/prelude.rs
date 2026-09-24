@@ -3,7 +3,7 @@
 //! One import brings the application-authoring vocabulary into scope —
 //! containers (`VStack`/`HStack`/`ZStack`/`Grid`), primitives (`TextView`,
 //! shapes, images), the composite control set (`Button`, `TextField`,
-//! `ScrollView`, `LazyVStack`, ...), data-driven views (`If`, `ForEach`,
+//! `ScrollView`, `VirtualGrid`, ...), data-driven views (`If`, `ForEach`,
 //! [`Reactive::scope`](crate::component::data::Reactive::scope)), state types
 //! (`Signal`/`Binding`/`Observable`), `ReactiveContext`, styling/theming, and
 //! the modifier traits whose methods
@@ -76,8 +76,8 @@ pub use crate::component::{
 pub use crate::composites::{
     AnimatedContent, AnimatedSize, AxisExtents, AxisGeometryError, AxisPosition, AxisRange, Button,
     ButtonStyle, CellRange, Checkbox, CheckboxWithLabel, ContextMenu, ControlSize, Disclosure,
-    GridPosition, Label, LazyVStack, Link, List, ListRow, MenuItem, MenuItemKind, MenuTrigger,
-    MenuView, ProgressBar, RadioButton, RadioGroup, ReactiveText, RepaintBoundary, ScrollDirection,
+    GridPosition, Label, Link, List, ListRow, MenuItem, MenuItemKind, MenuTrigger, MenuView,
+    ProgressBar, RadioButton, RadioGroup, ReactiveText, RepaintBoundary, ScrollDirection,
     ScrollOffset, ScrollView, ScrollbarVisibility, SearchField, SegmentedGroup, SelectableLabel,
     Slider, Spinner, Stepper, Switch, SwitchWithLabel, TableIndex, Toggle, VirtualGrid,
 };
@@ -141,7 +141,6 @@ mod tests {
         Keyframes,
         Label,
         LayoutModifiers,
-        LazyVStack,
         LifecycleScope,
         LineView,
         Link,

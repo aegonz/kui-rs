@@ -7,11 +7,8 @@
 //! to [`AxisExtents`] (uniform / source-backed / estimate-then-measure), one
 //! instance per axis.
 //!
-//! This is the 2D generalization of
-//! [`LazyVStack`](super::super::lazy_vstack::LazyVStack): two axes instead of
-//! one, freeform `(row, col)` addressing instead of a flat index, and a sparse
-//! [`CellVicinity`] → slot map instead of a 1D index → slot map. It reuses
-//! `LazyVStack`'s exact reconciler-driven mount/unmount mechanism (deep-mount
+//! Two axes, freeform `(row, col)` addressing, and a sparse [`CellVicinity`]
+//! → slot map. Cells use the reconciler-driven mount/unmount mechanism (deep-mount
 //! via [`Reconciler::mount_tree`] using a retained [`MountContext`],
 //! deep-unmount via [`Reconciler::unmount_trees_with_cleanup`]).
 //!
@@ -764,8 +761,7 @@ pub struct VirtualGridElement {
     /// `on_unmount`). Cells are built on demand by `update_visible_range` from
     /// BOTH `View::rebuild` and `Element::layout` (a scroll drives the layout
     /// path), long after the reconciler's mount walk passed, so the element
-    /// deep-mounts them itself via [`Reconciler::mount_tree`] with this context
-    /// — exactly as `LazyVStack` does.
+    /// deep-mounts them itself via [`Reconciler::mount_tree`] with this context.
     mount_ctx: Option<MountContext>,
     /// State plumbing captured at build/rebuild so the layout-time cell builder
     /// can construct a [`BuildContext::with_state_support`] — interactive cells
@@ -2007,7 +2003,7 @@ impl VirtualGridElement {
 
     /// Build a [`BuildContext`] for layout-time cell construction, promoting to
     /// `with_state_support` when the parent supplied the plumbing (interactive
-    /// cells require it). Mirrors `LazyVStack::layout`.
+    /// cells require it).
     fn layout_build_context<'a>(
         &self,
         env: &'a crate::environment::Environment,
@@ -2030,8 +2026,7 @@ impl VirtualGridElement {
     }
 
     /// Realize cells newly in range, unmount cells that left range, and record
-    /// each realized cell's viewport-local bounds. The 2D analogue of
-    /// `LazyVStack::update_visible_range`.
+    /// each realized cell's viewport-local bounds.
     ///
     /// This only builds / unmounts and positions cells; the estimate→measure
     /// loop lives in [`Self::layout_cells`] because only the layout path can
@@ -2445,7 +2440,7 @@ impl VirtualGridElement {
     /// Unmount + drop every realized cell whose address left the visible
     /// window. Swap-removes to keep the `cells` / `cell_bounds` /
     /// `slot_to_cell` vectors compact, fixing up `cell_to_slot` for the
-    /// swapped-in tail element — the 2D version of `LazyVStack`'s recycle loop.
+    /// swapped-in tail element.
     fn recycle_out_of_range(&mut self, range: CellRange, ctx: &mut BuildContext) -> bool {
         let has_out_of_range = self.slot_to_cell.iter().enumerate().any(|(slot, cell)| {
             !self
@@ -2515,7 +2510,7 @@ impl VirtualGridElement {
         }
 
         // ONE blessed reconciler walk for the whole recycle batch so the global
-        // observable unsubscribe flushes once (audit B8 parity with LazyVStack).
+        // observable unsubscribe flushes once (audit B8).
         Reconciler::unmount_trees_with_cleanup(
             removed.iter_mut().map(ElementNode::as_mut),
             storage.as_ref(),
@@ -2731,7 +2726,6 @@ impl VirtualGridElement {
 
     /// Storage + runtime conveyance for cell teardown, computed once per batch
     /// and handed to the reconciler-cleanup walks so the pair can never drift.
-    /// Same discipline as `LazyVStack::teardown_conveyance`.
     fn teardown_conveyance(
         &self,
         ctx: &BuildContext,
@@ -4075,7 +4069,7 @@ impl Lifecycle for VirtualGridElement {
 
         // Retain the mount context so cells built after this point (a scroll or
         // rebuild pulls them in via `update_visible_range`) can be deep-mounted
-        // the moment they are built — same pattern as LazyVStack / GeometryReader.
+        // the moment they are built.
         let mut retained = ctx.clone();
         retained.set_current_element_id(None);
         self.mount_ctx = Some(retained);

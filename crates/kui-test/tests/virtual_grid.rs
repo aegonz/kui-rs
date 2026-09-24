@@ -193,7 +193,7 @@ fn scrolling_changes_the_realized_set() {
     assert!(h.try_find_by_key(cell_key(40, 0)).is_none());
 
     // Scroll down by 40 rows' worth of pixels. Negative dy = content scrolls up
-    // (offset increases), matching the LazyVStack / ScrollView convention.
+    // (offset increases), matching the ScrollView convention.
     h.scroll(
         0.0,
         -(40.0 * f64::from(ROW_H)),

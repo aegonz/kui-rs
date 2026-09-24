@@ -4,9 +4,9 @@ use crate::component::{
     PointerGestureEvent,
 };
 use crate::composites::{
-    AxisExtents, GridCell, GridViewportState, LazyVStack, LazyVStackElement, ScrollOffset,
-    ScrollPhysics, ScrollView, ScrollViewElement, ScrollWheelBehavior, ScrollbarVisibility,
-    TableIndex, VirtualGrid, VirtualGridElement,
+    AxisExtents, GridCell, GridViewportState, ScrollOffset, ScrollPhysics, ScrollView,
+    ScrollViewElement, ScrollWheelBehavior, ScrollbarVisibility, TableIndex, VirtualGrid,
+    VirtualGridElement,
 };
 use crate::event::{
     PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
@@ -327,30 +327,17 @@ fn find_virtual_grid_viewport(container: &ViewContainer) -> Option<GridViewportS
     container.reconciler.root().and_then(find)
 }
 
-fn find_lazy_button_list_offset(container: &ViewContainer) -> Option<f32> {
-    type LazyButtonListElement = LazyVStackElement<usize, Button<TextView>, ButtonRowFactory>;
-
-    fn find(node: &dyn AnyElement) -> Option<f32> {
-        if let Some(list) = node.as_any().downcast_ref::<LazyButtonListElement>() {
-            return Some(list.scroll_offset());
-        }
-
-        for child in node.children() {
-            if let Some(offset) = find(child.as_ref()) {
-                return Some(offset);
-            }
-        }
-
-        None
-    }
-
-    container.reconciler.root().and_then(find)
-}
-
-type ButtonRowFactory = fn(&usize) -> Button<TextView>;
-
-fn button_row(index: &usize) -> Button<TextView> {
-    Button::text(format!("Row {index}")).fixed_size(180.0, 28.0)
+/// A 1-column `VirtualGrid` of `rows` rows, each `row_height` tall and
+/// 200 px wide, whose cells come from `cell_view`.
+fn single_column_grid<F>(rows: u64, row_height: f64, cell_view: F) -> VirtualGrid
+where
+    F: Fn(u64) -> Box<dyn AnyView> + Send + Sync + 'static,
+{
+    VirtualGrid::new(
+        uniform_extents(rows, row_height),
+        uniform_extents(1, 200.0),
+        move |cell| Some(GridCell::coordinate(cell, cell_view(cell.row.get()))),
+    )
 }
 
 #[test]
@@ -402,19 +389,17 @@ fn scroll_view_does_not_manually_forward_body_click() {
 }
 
 #[test]
-fn lazy_vstack_routes_only_hit_tested_row_descendant() {
+fn virtual_grid_routes_only_hit_tested_cell_descendant() {
     let passive_presses = Arc::new(AtomicUsize::new(0));
     let passive_for_factory = Arc::clone(&passive_presses);
     let passive_factory: ViewFactory = Box::new(move || {
         let presses = Arc::clone(&passive_for_factory);
-        Box::new(LazyVStack::new(
-            (0..100).collect::<Vec<_>>(),
-            32.0,
-            move |_| PassivePressProbe {
+        Box::new(single_column_grid(100, 32.0, move |_| {
+            Box::new(PassivePressProbe {
                 presses: Arc::clone(&presses),
                 size: Size::new(200.0, 32.0),
-            },
-        ))
+            }) as Box<dyn AnyView>
+        }))
     });
     let mut passive = mounted_container(passive_factory, Size::new(200.0, 96.0));
 
@@ -422,25 +407,23 @@ fn lazy_vstack_routes_only_hit_tested_row_descendant() {
     assert_eq!(
         passive_presses.load(Ordering::SeqCst),
         0,
-        "a passive realized row must not become a click target through LazyVStack containment",
+        "a passive realized cell must not become a click target through VirtualGrid containment",
     );
 
     let button_clicks = Arc::new(AtomicUsize::new(0));
     let clicks_for_factory = Arc::clone(&button_clicks);
     let button_factory: ViewFactory = Box::new(move || {
         let clicks = Arc::clone(&clicks_for_factory);
-        Box::new(LazyVStack::new(
-            (0..100).collect::<Vec<_>>(),
-            32.0,
-            move |index| {
-                let clicks = Arc::clone(&clicks);
-                Button::text(format!("Row {index}"))
+        Box::new(single_column_grid(100, 32.0, move |row| {
+            let clicks = Arc::clone(&clicks);
+            Box::new(
+                Button::text(format!("Row {row}"))
                     .on_click(move || {
                         clicks.fetch_add(1, Ordering::SeqCst);
                     })
-                    .fill_width()
-            },
-        ))
+                    .fill_width(),
+            ) as Box<dyn AnyView>
+        }))
     });
     let mut interactive = mounted_container(button_factory, Size::new(200.0, 96.0));
 
@@ -448,7 +431,7 @@ fn lazy_vstack_routes_only_hit_tested_row_descendant() {
     assert_eq!(
         button_clicks.load(Ordering::SeqCst),
         1,
-        "the host-routed Button row must activate exactly once",
+        "the host-routed Button cell must activate exactly once",
     );
 }
 
@@ -1373,31 +1356,6 @@ fn scroll_keys_use_the_hovered_grid_when_nothing_is_focusable() {
 }
 
 #[test]
-fn lazy_vstack_scroll_uses_incremental_relayout_instead_of_full_tree_clear() {
-    let view_factory: ViewFactory = Box::new(|| {
-        Box::new(
-            LazyVStack::new((0..1_000).collect::<Vec<_>>(), 20.0, |_item| Empty)
-                .frame_size(300.0, 200.0),
-        )
-    });
-    let mut container = mounted_container(view_factory, Size::new(300.0, 200.0));
-    let full_before = container.full_relayout_passes();
-
-    assert!(dispatch_signal(
-        &mut container,
-        scroll_pixels(0.0, -20.0, 100.0, 100.0),
-    ));
-    assert!(container.needs_layout());
-    container.layout();
-
-    assert_eq!(
-        container.full_relayout_passes(),
-        full_before,
-        "an offset-only lazy-list scroll must mark its relayout boundary instead of clearing the whole layout cache",
-    );
-}
-
-#[test]
 fn horizontal_scroll_signal_ignores_vertical_wheel_without_fallback() {
     let view_factory: ViewFactory = Box::new(|| {
         Box::new(ScrollView::horizontal(RectView::new().size(360.0, 30.0)).frame_size(120.0, 30.0))
@@ -2016,16 +1974,11 @@ fn ordinary_signal_after_wheel_end_fresh_targets_and_clears_handoff() {
 }
 
 #[test]
-fn lazy_vstack_scrolls_when_pointer_is_over_interactive_row() {
+fn virtual_grid_scrolls_when_pointer_is_over_interactive_cell() {
     let view_factory: ViewFactory = Box::new(|| {
-        Box::new(
-            LazyVStack::new(
-                (0..100).collect::<Vec<_>>(),
-                32.0,
-                button_row as ButtonRowFactory,
-            )
-            .frame_size(200.0, 96.0),
-        )
+        Box::new(single_column_grid(100, 32.0, |row| {
+            Box::new(Button::text(format!("Row {row}")).fill_width()) as Box<dyn AnyView>
+        }))
     });
     let mut container = mounted_container(view_factory, Size::new(200.0, 96.0));
 
@@ -2034,6 +1987,7 @@ fn lazy_vstack_scrolls_when_pointer_is_over_interactive_row() {
         scroll_pixels(0.0, -64.0, 40.0, 16.0)
     ));
 
-    let offset = find_lazy_button_list_offset(&container).expect("lazy list should be present");
-    assert_eq!(offset, 64.0);
+    let viewport = find_virtual_grid_viewport(&container).expect("grid should be present");
+    assert_eq!(viewport.position.rows.leading(), TableIndex::new(2));
+    assert_eq!(viewport.position.rows.intra_cell(), 0.0);
 }

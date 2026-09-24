@@ -101,7 +101,7 @@ pub struct Reconciler {
     /// invalidation from conservative dirty propagation.
     full_tree_description_forced: bool,
     /// Total nodes visited by the post-reconcile backstop mount walk
-    /// (audit G6). Component self-mounts (LazyVStack rows, overlay
+    /// (audit G6). Component self-mounts (VirtualGrid cells, overlay
     /// subtrees, fresh children mounted in a container's own rebuild) do
     /// NOT count here — only the reconciler-level `mount_tree` backstop
     /// that the structural gate controls. Tests pin that content-only
@@ -362,7 +362,7 @@ impl Reconciler {
                         // outcomes trustworthy (the legacy bool path maps
                         // changed=true to StructureChanged conservatively),
                         // and components that build children outside their
-                        // own reconcile (LazyVStack rows, overlay subtrees)
+                        // own reconcile (VirtualGrid cells, overlay subtrees)
                         // self-mount via a retained MountContext. Running
                         // the walk on ContentChanged / NoChange frames paid
                         // one set_current_element_id + virtual on_mount +
