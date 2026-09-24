@@ -12,9 +12,7 @@ use crate::interaction::ElementId;
 use crate::state::Binding;
 use crate::style::TextStyle;
 
-use crate::animation::Curve;
-
-use super::{CARET_BLINK_FADE, CARET_BLINK_ON, CARET_BLINK_PERIOD};
+use super::{CARET_BLINK_ON, CARET_BLINK_PERIOD};
 
 pub(super) fn display_text(value: &str, secure: bool) -> String {
     if secure {
@@ -81,36 +79,15 @@ pub(super) fn caret_index_for_x(offsets: &[f32], x: f32) -> usize {
     offsets.len() - 1
 }
 
-/// Smoothly faded caret alpha in `[0, 1]` for the cycle that started at
-/// `epoch`. The caret holds at full opacity for the visible portion of the
-/// cycle, fades out with [`Curve::EaseInOut`] over `CARET_BLINK_FADE`, holds
-/// at zero, and fades back in symmetrically. Replaces the previous boolean
-/// square wave so the caret blink uses the framework's modern animation
-/// curves instead of snapping on/off.
+/// Caret alpha at `now`: fully visible for the first `CARET_BLINK_ON` of each
+/// `CARET_BLINK_PERIOD`, and hidden for the rest. It is a hard 500 ms toggle
+/// with no fades (ADR-047 O1).
 pub(super) fn caret_blink_alpha(epoch: Instant, now: Instant) -> f32 {
-    let period_ms = CARET_BLINK_PERIOD.as_millis() as f32;
-    let on_ms = CARET_BLINK_ON.as_millis() as f32;
-    let fade_ms = CARET_BLINK_FADE.as_millis() as f32;
-    let elapsed_ms = now.saturating_duration_since(epoch).as_millis() as f32;
-    let cycle = elapsed_ms.rem_euclid(period_ms);
-
-    let fade_out_start = (on_ms - fade_ms).max(0.0);
-    let fade_in_start = (period_ms - fade_ms).max(on_ms);
-
-    if cycle < fade_out_start {
+    let cycle = now.saturating_duration_since(epoch).as_millis() % CARET_BLINK_PERIOD.as_millis();
+    if cycle < CARET_BLINK_ON.as_millis() {
         1.0
-    } else if cycle < on_ms {
-        let t = ((cycle - fade_out_start) / fade_ms.max(1e-3)).clamp(0.0, 1.0);
-        #[allow(clippy::cast_possible_truncation)]
-        let alpha = 1.0 - Curve::EaseInOut.sample(f64::from(t));
-        alpha as f32
-    } else if cycle < fade_in_start {
-        0.0
     } else {
-        let t = ((cycle - fade_in_start) / fade_ms.max(1e-3)).clamp(0.0, 1.0);
-        #[allow(clippy::cast_possible_truncation)]
-        let alpha = Curve::EaseInOut.sample(f64::from(t));
-        alpha as f32
+        0.0
     }
 }
 

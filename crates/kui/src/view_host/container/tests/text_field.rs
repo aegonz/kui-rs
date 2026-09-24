@@ -448,7 +448,7 @@ fn test_text_field_drag_selection_auto_scrolls_while_stationary_outside_edge() {
         modifiers: crate::input::Modifiers::default(),
         timestamp: EventTimestamp::now(),
     }));
-    assert!(container.has_active_layout_animation());
+    assert!(container.scheduler().registration_stats().layout > 0);
     assert!(container.handle_input(InputEvent::MouseMoved {
         x: outside_x,
         y: 17.0,
@@ -461,10 +461,16 @@ fn test_text_field_drag_selection_auto_scrolls_while_stationary_outside_edge() {
         .expect("initial drag should render a clipped text selection")
         .width();
 
-    container.set_animation_time(start + std::time::Duration::from_millis(16));
-    container.layout();
-    container.set_animation_time(start + std::time::Duration::from_millis(66));
-    container.layout();
+    // Each slot fires the autoscroll's Layout-lane registration before
+    // layout, as the host does: the firing re-lays the field alone
+    // (PERF-06), and that layout advances the autoscroll.
+    for elapsed in [16, 66] {
+        let at = start + std::time::Duration::from_millis(elapsed);
+        container.set_animation_time(at);
+        let fired = container.scheduler().fire_at(at);
+        container.scheduler().recycle(fired);
+        container.layout();
+    }
 
     let selection_after = rects_with_fill(container.render(), style.selection_color)
         .into_iter()
@@ -484,7 +490,7 @@ fn test_text_field_drag_selection_auto_scrolls_while_stationary_outside_edge() {
         modifiers: crate::input::Modifiers::default(),
         timestamp: EventTimestamp::now(),
     }));
-    assert!(!container.has_active_layout_animation());
+    assert!(container.scheduler().registration_stats().layout == 0);
 }
 
 #[test]

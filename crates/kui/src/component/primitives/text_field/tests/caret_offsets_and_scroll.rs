@@ -55,24 +55,22 @@ fn fallback_caret_offsets_use_grapheme_boundaries() {
     assert_eq!(offsets, vec![0.0, 2.0, 3.0]);
 }
 
+/// ADR-047 O1: the caret is a hard 500 ms toggle, with no fades.
 #[test]
-fn caret_blink_alpha_fades_smoothly_around_blink_edges() {
+fn caret_blink_alpha_is_a_hard_500ms_toggle() {
     let epoch = Instant::now();
-    let on_minus_fade = CARET_BLINK_ON - CARET_BLINK_FADE;
-
-    // Fully visible during the on-portion before the fade-out window.
-    assert!((caret_blink_alpha(epoch, epoch) - 1.0).abs() < 1e-4);
-    assert!((caret_blink_alpha(epoch, epoch + on_minus_fade) - 1.0).abs() < 1e-4);
-    // Mid-fade alpha falls strictly between 0 and 1.
-    let mid_fade = caret_blink_alpha(epoch, epoch + CARET_BLINK_ON - Duration::from_millis(40));
-    assert!(
-        (0.0..1.0).contains(&mid_fade),
-        "expected partial fade, got {mid_fade}"
+    let millis = Duration::from_millis;
+    assert_eq!(caret_blink_alpha(epoch, epoch), 1.0);
+    assert_eq!(
+        caret_blink_alpha(epoch, epoch + CARET_BLINK_ON - millis(1)),
+        1.0
     );
-    // Fully invisible during the off-portion before the fade-in window.
-    assert!(caret_blink_alpha(epoch, epoch + CARET_BLINK_ON + Duration::from_millis(50)) < 1e-4);
-    // Cycles back to fully visible on the next period.
-    assert!((caret_blink_alpha(epoch, epoch + CARET_BLINK_PERIOD) - 1.0).abs() < 1e-4);
+    assert_eq!(caret_blink_alpha(epoch, epoch + CARET_BLINK_ON), 0.0);
+    assert_eq!(
+        caret_blink_alpha(epoch, epoch + CARET_BLINK_PERIOD - millis(1)),
+        0.0
+    );
+    assert_eq!(caret_blink_alpha(epoch, epoch + CARET_BLINK_PERIOD), 1.0);
 }
 
 #[test]
