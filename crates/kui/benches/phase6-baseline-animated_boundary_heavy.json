@@ -1,0 +1,95 @@
+{
+  "scene": "animated_boundary_heavy",
+  "mode": "offscreen",
+  "frames": 600,
+  "host": "Darwin arm64",
+  "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "captured_at": "epoch+1779773075s",
+  "wall_ns": {
+    "p50": 1816791,
+    "p95": 3034458,
+    "p99": 3337250,
+    "max": 9175167,
+    "mean": 1947547
+  },
+  "rebuild_ns": {
+    "p50": 2333,
+    "p95": 5750,
+    "p99": 9917,
+    "max": 20917,
+    "mean": 2891
+  },
+  "layout_ns": {
+    "p50": 1334,
+    "p95": 2916,
+    "p99": 5125,
+    "max": 7708,
+    "mean": 1608
+  },
+  "render_ns": {
+    "p50": 1722832,
+    "p95": 2935666,
+    "p99": 3228624,
+    "max": 9062166,
+    "mean": 1851555
+  },
+  "render_cpu_ns": {
+    "p50": 60875,
+    "p95": 73458,
+    "p99": 83500,
+    "max": 138959,
+    "mean": 62161
+  },
+  "render_gpu_submit_ns": {
+    "p50": 103417,
+    "p95": 167083,
+    "p99": 291042,
+    "max": 3510625,
+    "mean": 123267
+  },
+  "render_readback_ns": {
+    "p50": 1552875,
+    "p95": 2784208,
+    "p99": 2941458,
+    "max": 5481500,
+    "mean": 1666126
+  },
+  "allocs_per_frame": {
+    "p50": 433,
+    "p95": 433,
+    "p99": 444,
+    "max": 6885,
+    "mean": 454
+  },
+  "alloc_bytes_per_frame": {
+    "p50": 4477640,
+    "p95": 4477640,
+    "p99": 4805160,
+    "max": 12757588,
+    "mean": 4517980
+  },
+  "render_primitives": {
+    "p50": 3840,
+    "p95": 3840,
+    "p99": 3840,
+    "max": 3840,
+    "mean": 3840
+  },
+  "render_vertices": {
+    "p50": 0,
+    "p95": 0,
+    "p99": 0,
+    "max": 0,
+    "mean": 0
+  },
+  "layout_cache_total_hits": 0,
+  "layout_cache_total_misses": 0,
+  "atlas_total_hits": 0,
+  "atlas_total_misses": 0,
+  "text_cache_total_hits": 0,
+  "text_cache_total_misses": 0,
+  "animator_total_ticks": 0,
+  "tween_total_samples": 0,
+  "simulation_total_evals": 0,
+  "animation_max_active_controllers": 0
+}

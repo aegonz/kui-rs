@@ -1,0 +1,289 @@
+//! Consumed-input capture and input→present / input→presented histograms
+//! (KUI v2 V0, `metrics`). This restores, as data, the `kui::latency` probe
+//! removed in 11535e84.
+//!
+//! Input stamps are the `EventTimestamp::instant` taken on the winit main
+//! thread at receipt. Events coalesced away in the per-window queue
+//! (`QueueCoalesceKey::PointerMove`) never reach the window task, so the
+//! *oldest consumed* input is the oldest event the task processed.
+
+use std::time::Instant;
+
+use super::frame_timings::{FrameTimings, PresentedSource, stamp_ns, timing_epoch};
+use super::latency_histogram::{FrameLatencyHistogram, latency_bucket_index};
+
+/// Redraw-requesting input the UI thread consumed since the previous
+/// produced frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputSpan {
+    count: u32,
+    oldest_received: Option<Instant>,
+    newest_received: Option<Instant>,
+    newest_dequeued: Option<Instant>,
+}
+
+impl InputSpan {
+    /// Note one consumed input: its main-thread `received` instant, and the
+    /// instant the window task `dequeued` it.
+    ///
+    /// `received` must not precede [`timing_epoch`]. [`stamp_ns`] clamps an
+    /// earlier instant to stamp 1, so its latency would be measured from the
+    /// epoch instead of from the receipt: too low by the receipt-to-epoch
+    /// gap, and kept in the cumulative histograms for good. A receipt equal
+    /// to the epoch is harmless: the clamp from 0 to 1 is a 1 ns error.
+    ///
+    /// Every production receipt is an `EventTimestamp::instant`, and
+    /// `EventTimestamp::now` pins the epoch before it reads the clock, so it
+    /// qualifies by construction. Debug builds assert it.
+    pub fn note(&mut self, received: Instant, dequeued: Instant) {
+        debug_assert!(
+            received >= timing_epoch(),
+            "input received before the timing epoch would record a latency too low \
+             by the receipt-to-epoch gap: EventTimestamp::now must pin the timing \
+             epoch before it reads the clock"
+        );
+        self.count = self.count.saturating_add(1);
+        self.oldest_received = Some(
+            self.oldest_received
+                .map_or(received, |oldest| oldest.min(received)),
+        );
+        if self.newest_received.is_none_or(|newest| received >= newest) {
+            self.newest_received = Some(received);
+            self.newest_dequeued = Some(dequeued);
+        }
+    }
+
+    /// Inputs noted since the last clear.
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// True when nothing was noted.
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Forget every noted input. A clean-gate skip calls this, so stale input
+    /// never attaches to a later frame.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Write the span onto a frame's record.
+    pub fn apply_to(self, frame: &mut FrameTimings) {
+        frame.input_count = self.count;
+        frame.input_oldest_ns = self.oldest_received.map_or(0, stamp_ns);
+        frame.input_newest_ns = self.newest_received.map_or(0, stamp_ns);
+        frame.input_newest_dequeued_ns = self.newest_dequeued.map_or(0, stamp_ns);
+    }
+}
+
+/// Cumulative per-window input-latency histograms (bucket upper bounds in ns).
+///
+/// `WindowTimings::commit_frame` records only `Submitted` frames. A frame
+/// displaced in the mailbox is committed as `Overwritten` and never
+/// recorded; its input is measured on the frame that displaced it, which
+/// carries it (see [`FrameTimings::input_count`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputLatencyHistograms {
+    /// Submitted frames that carried input, their own or folded in from
+    /// frames they displaced.
+    pub frames_with_input: u64,
+    /// Newest consumed input → `Queue::present` return.
+    pub to_present_call_newest: FrameLatencyHistogram,
+    /// Oldest consumed input → `Queue::present` return.
+    pub to_present_call_oldest: FrameLatencyHistogram,
+    /// Samples whose presented time was an exact `presentedTime`.
+    pub presented_exact_samples: u64,
+    /// Samples whose presented time was the present-call lower bound.
+    pub presented_lower_bound_samples: u64,
+    /// Newest consumed input → presented.
+    pub to_presented_newest: FrameLatencyHistogram,
+    /// Oldest consumed input → presented.
+    pub to_presented_oldest: FrameLatencyHistogram,
+}
+
+impl InputLatencyHistograms {
+    /// Add one committed frame's input latencies.
+    pub fn record(&mut self, frame: &FrameTimings) {
+        if let Some(latency) = frame.input_to_present_call() {
+            self.frames_with_input += 1;
+            bump(&mut self.to_present_call_newest, latency.newest_ns);
+            bump(&mut self.to_present_call_oldest, latency.oldest_ns);
+        }
+        if let Some(latency) = frame.input_to_presented() {
+            match frame.presented_source {
+                PresentedSource::DrawablePresentedTime => self.presented_exact_samples += 1,
+                PresentedSource::PresentCallLowerBound => self.presented_lower_bound_samples += 1,
+                PresentedSource::None => {}
+            }
+            bump(&mut self.to_presented_newest, latency.newest_ns);
+            bump(&mut self.to_presented_oldest, latency.oldest_ns);
+        }
+    }
+}
+
+fn bump(histogram: &mut FrameLatencyHistogram, nanoseconds: u64) {
+    let bucket = &mut histogram.buckets[latency_bucket_index(nanoseconds)];
+    *bucket = bucket.saturating_add(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::metrics::{FrameStage, timing_epoch};
+
+    fn at_us(micros: u64) -> Instant {
+        timing_epoch() + Duration::from_micros(micros)
+    }
+
+    #[test]
+    fn input_span_tracks_count_oldest_and_newest_receipt() {
+        let mut span = InputSpan::default();
+        assert!(span.is_empty());
+        span.note(at_us(3_000), at_us(4_000));
+        span.note(at_us(1_000), at_us(5_000));
+        span.note(at_us(7_000), at_us(7_500));
+        assert_eq!(span.count(), 3);
+        let mut record = FrameTimings::new(9);
+        span.apply_to(&mut record);
+        assert_eq!(record.input_count, 3);
+        assert_eq!(record.input_oldest_ns, stamp_ns(at_us(1_000)));
+        assert_eq!(record.input_newest_ns, stamp_ns(at_us(7_000)));
+        assert_eq!(record.input_newest_dequeued_ns, stamp_ns(at_us(7_500)));
+    }
+
+    #[test]
+    fn an_older_final_note_moves_only_the_oldest_receipt() {
+        let mut span = InputSpan::default();
+        span.note(at_us(4_000), at_us(4_100));
+        span.note(at_us(6_000), at_us(6_200));
+        // Last noted, but the oldest receipt: it must not become the newest.
+        span.note(at_us(1_000), at_us(7_000));
+        assert_eq!(span.count(), 3);
+        let mut record = FrameTimings::new(2);
+        span.apply_to(&mut record);
+        assert_eq!(record.input_oldest_ns, stamp_ns(at_us(1_000)));
+        assert_eq!(record.input_newest_ns, stamp_ns(at_us(6_000)));
+        assert_eq!(record.input_newest_dequeued_ns, stamp_ns(at_us(6_200)));
+    }
+
+    #[test]
+    fn input_received_at_the_timing_epoch_is_accepted() {
+        let mut span = InputSpan::default();
+        span.note(timing_epoch(), at_us(1));
+        let mut record = FrameTimings::new(1);
+        span.apply_to(&mut record);
+        assert_eq!(
+            record.input_newest_ns, 1,
+            "a receipt at the epoch clamps to stamp 1: a 1 ns error"
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "must pin the timing epoch")]
+    fn input_received_before_the_timing_epoch_is_rejected_in_debug_builds() {
+        let before_epoch = timing_epoch()
+            .checked_sub(Duration::from_nanos(1))
+            .expect("the timing epoch is later than the clock origin");
+        let mut span = InputSpan::default();
+        span.note(before_epoch, at_us(1));
+    }
+
+    #[test]
+    fn a_cleared_span_applies_no_input() {
+        let mut span = InputSpan::default();
+        span.note(at_us(1_000), at_us(1_100));
+        span.clear();
+        let mut record = FrameTimings::new(1);
+        span.apply_to(&mut record);
+        assert_eq!(record.input_count, 0);
+        assert_eq!(record.input_oldest_ns, 0);
+        assert_eq!(record.input_newest_ns, 0);
+        assert_eq!(record.input_newest_dequeued_ns, 0);
+    }
+
+    #[test]
+    fn histograms_record_present_call_and_presented_latency_per_source() {
+        let mut histograms = InputLatencyHistograms::default();
+        let mut record = FrameTimings::new(1);
+        let mut span = InputSpan::default();
+        span.note(at_us(1_000), at_us(1_100));
+        span.note(at_us(2_000), at_us(2_100));
+        span.apply_to(&mut record);
+        record.set_stamp(FrameStage::PresentCalled, at_us(4_000));
+
+        histograms.record(&record);
+        assert_eq!(histograms.frames_with_input, 1);
+        assert_eq!(histograms.to_present_call_newest.sample_count(), 1);
+        assert!(
+            histograms
+                .to_present_call_newest
+                .percentile_upper_bound_ns(1, 1)
+                >= 2_000_000
+        );
+        assert!(
+            histograms
+                .to_present_call_oldest
+                .percentile_upper_bound_ns(1, 1)
+                >= 3_000_000
+        );
+        assert_eq!(
+            histograms.to_presented_newest.sample_count(),
+            0,
+            "no presented time recorded yet"
+        );
+
+        record.set_presented_lower_bound();
+        histograms.record(&record);
+        assert_eq!(histograms.presented_lower_bound_samples, 1);
+        assert_eq!(histograms.presented_exact_samples, 0);
+        assert_eq!(histograms.to_presented_newest.sample_count(), 1);
+    }
+
+    #[test]
+    fn an_exact_presented_time_counts_as_an_exact_sample() {
+        let mut histograms = InputLatencyHistograms::default();
+        let mut record = FrameTimings::new(1);
+        let mut span = InputSpan::default();
+        span.note(at_us(1_000), at_us(1_100));
+        span.note(at_us(2_000), at_us(2_100));
+        span.apply_to(&mut record);
+        record.set_stamp(FrameStage::PresentCalled, at_us(4_000));
+        record.presented_ns = stamp_ns(at_us(12_000));
+        record.presented_source = PresentedSource::DrawablePresentedTime;
+
+        histograms.record(&record);
+        assert_eq!(histograms.frames_with_input, 1);
+        assert_eq!(histograms.presented_exact_samples, 1);
+        assert_eq!(histograms.presented_lower_bound_samples, 0);
+        assert_eq!(histograms.to_presented_newest.sample_count(), 1);
+        assert_eq!(histograms.to_presented_oldest.sample_count(), 1);
+        // Measured to the exact presented time, not to the present call.
+        assert_eq!(
+            histograms.to_presented_newest.buckets()[latency_bucket_index(10_000_000)],
+            1
+        );
+        assert_eq!(
+            histograms.to_presented_oldest.buckets()[latency_bucket_index(11_000_000)],
+            1
+        );
+        assert_eq!(
+            histograms.to_present_call_newest.buckets()[latency_bucket_index(2_000_000)],
+            1
+        );
+    }
+
+    #[test]
+    fn frames_without_input_leave_the_histograms_empty() {
+        let mut histograms = InputLatencyHistograms::default();
+        let mut record = FrameTimings::new(1);
+        record.set_stamp(FrameStage::PresentCalled, at_us(4_000));
+        record.set_presented_lower_bound();
+        histograms.record(&record);
+        assert_eq!(histograms, InputLatencyHistograms::default());
+    }
+}

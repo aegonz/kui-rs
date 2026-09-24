@@ -1,0 +1,1295 @@
+//! Font system and text buffer management.
+//!
+//! Wraps cosmic-text for font loading, text shaping, and layout.
+
+use std::sync::Arc;
+
+use cosmic_text::{
+    Attrs, Buffer, Family, FontSystem as CosmicFontSystem, Metrics, Shaping, Style, Weight,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::layout::{Align, Align2, Rect, Size};
+use crate::style::{FontStyle, FontWeight, TextOverflow, TextShaping, TextStyle};
+use crate::text::shape_cache::ShapeCache;
+
+const ELLIPSIS: &str = "...";
+
+/// Unique identifier for a loaded font.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FontId(pub(crate) usize);
+
+/// The main text system managing fonts and text shaping.
+///
+/// This wraps cosmic-text's FontSystem and provides a simplified API
+/// for KUI's text rendering needs.
+pub struct TextSystem {
+    font_system: CosmicFontSystem,
+    version: u64,
+    /// Process-wide shape cache shared across every `TextMeasurer`
+    /// built from this `TextSystem`. See ADR-019 for the rationale.
+    shape_cache: Arc<ShapeCache>,
+    /// Process-wide shaped-TEXT cache (glyph runs, not just metrics)
+    /// shared between the producer's measure path and every renderer
+    /// built over this `TextSystem` (audit C8). The measurer's miss
+    /// path publishes the buffer it just shaped; the render thread's
+    /// tessellation lookup consults this cache first — so a string
+    /// shaped during layout is a HIT during tessellation whenever the
+    /// keys coincide (identical content/style/width at effective scale
+    /// 1.0; F2 guarantees the two sides quantize widths identically),
+    /// and the `Mutex<TextSystem>` is only taken for genuine
+    /// font-system access. Entries are version-keyed (F3), so font
+    /// loads invalidate by unreachability rather than clearing.
+    shaped_text_cache: Arc<crate::text::TextBufferCache>,
+}
+
+impl TextSystem {
+    /// Create a new text system with system fonts loaded.
+    pub fn new() -> Self {
+        let font_system = CosmicFontSystem::new();
+        Self {
+            font_system,
+            version: 0,
+            shape_cache: Arc::new(ShapeCache::new()),
+            shaped_text_cache: Arc::new(crate::text::TextBufferCache::new()),
+        }
+    }
+
+    /// Create a `TextSystem` whose font database contains ONLY the
+    /// provided font faces — **no system fonts are loaded** — with every
+    /// generic family alias (sans-serif, serif, monospace, cursive,
+    /// fantasy) pointed at `default_family` and the locale pinned to
+    /// `en-US`.
+    ///
+    /// Unlike [`Self::new`], which calls `cosmic_text::FontSystem::new()`
+    /// and pulls in whatever fonts the host has installed, this builds a
+    /// fully self-contained font db. Text shaping and measurement are
+    /// therefore bit-identical across machines: the only faces that can be
+    /// selected are the ones passed here, and `Family::SansSerif` (the
+    /// default for text with no explicit family) resolves to
+    /// `default_family`. `kui-test` uses this to install a bundled font as
+    /// the sole fallback, making wrap/ellipsis layout deterministic in CI;
+    /// applications that ship their own fonts can use it the same way to
+    /// avoid depending on host fonts.
+    ///
+    /// At least one of `fonts` must parse into a usable face: cosmic-text
+    /// shapes against the db's fallback chain and panics ("no default font
+    /// found") the first time it shapes text if the db is empty. Glyphs
+    /// absent from the provided faces render as that face's `.notdef` box,
+    /// which is still deterministic. Sources that fail to parse are
+    /// skipped; in debug builds a fully-empty db trips an assertion here
+    /// rather than deferring to the cryptic shape-time panic.
+    pub fn with_bundled_fonts<'a>(
+        fonts: impl IntoIterator<Item = &'a [u8]>,
+        default_family: &str,
+    ) -> Self {
+        use cosmic_text::fontdb;
+
+        let mut db = fontdb::Database::new();
+        let mut loaded_faces = 0usize;
+        for data in fonts {
+            loaded_faces += db
+                .load_font_source(fontdb::Source::Binary(Arc::new(data.to_vec())))
+                .len();
+        }
+        debug_assert!(
+            loaded_faces > 0,
+            "TextSystem::with_bundled_fonts: no parseable face in `fonts`; \
+             cosmic-text would panic at shape time on the empty font db",
+        );
+        // Alias every generic family to the bundled font so default text
+        // (`Family::SansSerif`) and any unmatched family name resolve to
+        // it — the "sole fallback" contract.
+        db.set_sans_serif_family(default_family);
+        db.set_serif_family(default_family);
+        db.set_monospace_family(default_family);
+        db.set_cursive_family(default_family);
+        db.set_fantasy_family(default_family);
+        // Pin the locale: `FontSystem::new` derives it from the host env
+        // (`get_locale`), which would let script/fallback ordering vary by
+        // machine. A fixed locale keeps measurement deterministic.
+        let font_system = CosmicFontSystem::new_with_locale_and_db("en-US".to_string(), db);
+
+        Self {
+            font_system,
+            version: 0,
+            shape_cache: Arc::new(ShapeCache::new()),
+            shaped_text_cache: Arc::new(crate::text::TextBufferCache::new()),
+        }
+    }
+
+    /// Shared handle to the [`ShapeCache`] this system feeds. Cloned
+    /// into every `TextMeasurer` built via
+    /// [`crate::text::TextMeasurer::from_shared`] so all measurers
+    /// over the same `TextSystem` share one cache.
+    #[must_use]
+    pub fn shape_cache(&self) -> Arc<ShapeCache> {
+        self.shape_cache.clone()
+    }
+
+    /// Shared handle to the process-wide shaped-text cache (audit C8).
+    /// The renderer pulls this at construction so measure-side shaped
+    /// results serve render-side tessellation lookups; see the field
+    /// doc for the sharing contract.
+    #[must_use]
+    pub fn shaped_text_cache(&self) -> Arc<crate::text::TextBufferCache> {
+        self.shaped_text_cache.clone()
+    }
+
+    /// Load a font from bytes.
+    ///
+    /// Returns the number of fonts loaded from the data (can be multiple for font collections).
+    pub fn load_font(&mut self, data: &[u8]) -> usize {
+        let ids = self
+            .font_system
+            .db_mut()
+            .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(data.to_vec())));
+        let count = ids.len();
+        if count > 0 {
+            self.version += 1;
+            // A new font face may change which fallback cosmic_text
+            // resolves for glyphs that previously fell back. Drop the
+            // cache so subsequent measurements re-shape against the
+            // updated font db. Cheap (mutex + LruCache::clear) and
+            // happens only on font-loading boundaries.
+            //
+            // The render-side `TextBufferCache` invalidates through the
+            // version bump itself: the renderer snapshots `version()`
+            // each frame and hashes it into every shaped-text key
+            // (audit F3), so entries shaped against the old font db
+            // are unreachable from the next frame on.
+            self.shape_cache.clear();
+        }
+        count
+    }
+
+    /// Load a font from a file path.
+    pub fn load_font_file(&mut self, path: &std::path::Path) -> std::io::Result<usize> {
+        let data = std::fs::read(path)?;
+        Ok(self.load_font(&data))
+    }
+
+    /// Get the current version (incremented when fonts are loaded).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Get a reference to the underlying cosmic-text FontSystem.
+    pub fn cosmic_font_system(&self) -> &CosmicFontSystem {
+        &self.font_system
+    }
+
+    /// Get a mutable reference to the underlying cosmic-text FontSystem.
+    pub fn cosmic_font_system_mut(&mut self) -> &mut CosmicFontSystem {
+        &mut self.font_system
+    }
+
+    /// Create a new text buffer for the given text and style.
+    pub fn create_buffer(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+    ) -> TextBuffer {
+        TextBuffer::new(&mut self.font_system, text, style, max_width)
+    }
+}
+
+impl Default for TextSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A shaped text buffer ready for rendering.
+///
+/// Contains the shaped glyphs and layout information for a piece of text.
+pub struct TextBuffer {
+    buffer: Buffer,
+    size: Size,
+    max_lines: u32,
+    /// Letter spacing (tracking) the buffer was styled with, in pixels.
+    ///
+    /// cosmic-text has no per-cluster tracking, so spacing is applied
+    /// POST-shape: `measure_buffer` folds it into the measured width and
+    /// `ShapedText::from_buffer` shifts each painted cluster by
+    /// `letter_spacing x visual_cluster_index` — counted from the line's
+    /// visual left edge, direction-aware for RTL-base lines (audit F1).
+    /// Stored here so the render side reads the exact value this buffer
+    /// was measured with.
+    letter_spacing: f32,
+}
+
+impl TextBuffer {
+    /// Create a new text buffer.
+    pub fn new(
+        font_system: &mut CosmicFontSystem,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+    ) -> Self {
+        let display_text = match max_width.filter(|width| width.is_finite()) {
+            Some(width) if style.overflow == TextOverflow::Ellipsis && style.max_lines == 1 => {
+                ellipsize_single_line(font_system, text, style, width)
+            }
+            Some(width) if style.overflow == TextOverflow::Ellipsis && style.max_lines > 1 => {
+                ellipsize_to_max_lines(font_system, text, style, width)
+            }
+            _ => text.to_string(),
+        };
+
+        // Single-line text should not wrap while it is being shaped. Clipping
+        // and ellipsis are handled by the style's overflow policy instead.
+        //
+        // F2: the wrap width handed to cosmic-text is the pipeline-wide
+        // normalized width (1px-quantized for wrap/clip text, exact for
+        // ellipsis text) so every occupant of a shape-cache slot — on
+        // both the measure and render sides — saw the identical wrap
+        // input. See `shape_cache::shaping_max_width`.
+        //
+        // F4: unconstrained is `None`, never `Some(f32::MAX)`. cosmic-text
+        // anchors RTL lines at the wrap width (`start_x = line_width`), so
+        // a f32::MAX sentinel laid RTL text out at x ~ f32::MAX with a
+        // ~f32::MAX measured width. `None` makes cosmic-text derive the
+        // line width from the content. The F2 key lane already collapses
+        // `None` and non-finite widths into the one unbounded slot
+        // (`max_width_key_lane`), so cache keys are unchanged.
+        let width = if style.max_lines == 1 {
+            None
+        } else {
+            crate::text::shape_cache::shaping_max_width(style, max_width)
+        };
+        let buffer = shape_buffer(font_system, &display_text, style, width);
+
+        // Calculate the actual size
+        let size = measure_buffer(&buffer, style.max_lines, style.letter_spacing);
+
+        Self {
+            buffer,
+            size,
+            max_lines: style.max_lines,
+            letter_spacing: style.letter_spacing,
+        }
+    }
+
+    /// Get the size of the shaped text.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    /// Get the width of the shaped text.
+    pub fn width(&self) -> f32 {
+        self.size.width
+    }
+
+    /// Get the height of the shaped text.
+    pub fn height(&self) -> f32 {
+        self.size.height
+    }
+
+    /// Get the underlying cosmic-text buffer.
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Get the maximum number of rendered lines.
+    pub fn max_lines(&self) -> u32 {
+        self.max_lines
+    }
+
+    /// Letter spacing (tracking) this buffer was styled with, in pixels.
+    ///
+    /// Applied post-shape per cluster — see the field docs. The render
+    /// side reads this so painted glyph shifts match the tracking baked
+    /// into [`Self::size`].
+    pub fn letter_spacing(&self) -> f32 {
+        self.letter_spacing
+    }
+
+    /// Return caret x offsets for each grapheme boundary in the shaped text.
+    ///
+    /// Offsets are derived from this buffer's layout glyphs, so they match the
+    /// actual glyph positions produced by shaping instead of independently
+    /// measuring every prefix.
+    ///
+    /// KNOWN LIMITATION (audit F1): `letter_spacing` is NOT applied to
+    /// caret offsets — they reflect untracked glyph positions. Tracked
+    /// editable text is currently out of scope (tracking is used on
+    /// static labels).
+    pub fn caret_offsets(&self, text: &str) -> Vec<f32> {
+        caret_offsets_from_layout(text, &self.buffer)
+    }
+
+    /// Get the Y offset of the first text baseline from the top of the buffer.
+    ///
+    /// Returns `None` if there are no layout runs (empty text).
+    /// The baseline is where the bottom of most letters sit.
+    pub fn first_baseline(&self) -> Option<f32> {
+        self.buffer.layout_runs().next().map(|run| run.line_y)
+    }
+
+    /// Get the Y offset of the last text baseline from the top of the buffer.
+    ///
+    /// Returns `None` if there are no layout runs (empty text).
+    /// For single-line text, this equals `first_baseline()`.
+    ///
+    /// Lines are counted VISUALLY: each layout run is one displayed line,
+    /// so a soft-wrapped logical line contributes one count per wrap.
+    /// (`run.line_i` is the *source* line index — every wrapped segment of
+    /// one logical line shares it, so it must not drive the cap.)
+    pub fn last_baseline(&self) -> Option<f32> {
+        let cap = if self.max_lines > 0 {
+            usize::try_from(self.max_lines).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        self.buffer
+            .layout_runs()
+            .take(cap)
+            .last()
+            .map(|run| run.line_y)
+    }
+
+    /// Calculate the position for the text based on alignment within bounds.
+    ///
+    /// Returns the top-left position where the text should be rendered.
+    /// Uses optical centering for vertical center alignment - adjusts for the
+    /// descent space so text appears visually centered rather than mathematically
+    /// centered based on typographic bounds.
+    pub fn position_in_bounds(&self, bounds: Rect, align: Align2) -> (f32, f32) {
+        let text_size = self.size;
+
+        let x = match align.horizontal() {
+            Align::Min => bounds.left(),
+            Align::Center => bounds.left() + (bounds.width() - text_size.width) / 2.0,
+            Align::Max => bounds.right() - text_size.width,
+        };
+
+        let y = match align.vertical() {
+            Align::Min => bounds.top(),
+            Align::Center => bounds.top() + (bounds.height() - text_size.height) / 2.0,
+            Align::Max => bounds.bottom() - text_size.height,
+        };
+
+        (x, y)
+    }
+}
+
+/// Shape `text` wrapped at `width` logical pixels, or unbounded when
+/// `width` is `None`.
+///
+/// F4: unconstrained shaping MUST pass `None` — cosmic-text uses the wrap
+/// width as the RTL line anchor (`start_x = line_width`), so a finite
+/// sentinel like `f32::MAX` would place every RTL glyph at x ~ f32::MAX.
+/// With `None`, cosmic-text sizes the line to its content and RTL glyphs
+/// span [0, content_width].
+fn shape_buffer(
+    font_system: &mut CosmicFontSystem,
+    text: &str,
+    style: &TextStyle,
+    width: Option<f32>,
+) -> Buffer {
+    let metrics = Metrics::new(style.font_size, style.font_size * style.line_height);
+    let mut buffer = Buffer::new(font_system, metrics);
+    buffer.set_size(width, None);
+
+    let attrs = text_style_to_attrs(style);
+    let shaping = match style.shaping {
+        TextShaping::Advanced => Shaping::Advanced,
+        TextShaping::Basic => Shaping::Basic,
+    };
+    buffer.set_text(text, &attrs, shaping, None);
+    buffer.shape_until_scroll(font_system, false);
+    buffer
+}
+
+fn ellipsize_single_line(
+    font_system: &mut CosmicFontSystem,
+    text: &str,
+    style: &TextStyle,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+
+    if measure_single_line_width(font_system, text, style) <= max_width {
+        return text.to_string();
+    }
+
+    if measure_single_line_width(font_system, ELLIPSIS, style) > max_width {
+        return String::new();
+    }
+
+    let graphemes = UnicodeSegmentation::graphemes(text, true).collect::<Vec<_>>();
+    let mut low = 0;
+    let mut high = graphemes.len();
+
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate = format!("{}{}", graphemes[..mid].concat(), ELLIPSIS);
+        if measure_single_line_width(font_system, &candidate, style) <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    format!("{}{}", graphemes[..low].concat(), ELLIPSIS)
+}
+
+fn measure_single_line_width(
+    font_system: &mut CosmicFontSystem,
+    text: &str,
+    style: &TextStyle,
+) -> f32 {
+    measure_buffer(
+        &shape_buffer(font_system, text, style, None),
+        1,
+        style.letter_spacing,
+    )
+    .width
+}
+
+/// Count the VISUAL lines in a shaped buffer: one per layout run.
+///
+/// See [`measure_buffer`] for why `run.line_i` must not drive this count.
+fn visual_line_count(buffer: &Buffer) -> u32 {
+    u32::try_from(buffer.layout_runs().count()).unwrap_or(u32::MAX)
+}
+
+/// Rewrite `text` so that, wrapped at `max_width`, it occupies at most
+/// `style.max_lines` visual lines, ending in an ellipsis when truncated.
+///
+/// Multi-line sibling of [`ellipsize_single_line`]: the same grapheme-prefix
+/// binary search, but with a *line-count* predicate — wrapping at
+/// `max_width` already guarantees each line fits the width, so only the
+/// line budget needs checking. Returns the text unchanged when it already
+/// fits, and an empty string when not even the ellipsis fits on one line.
+fn ellipsize_to_max_lines(
+    font_system: &mut CosmicFontSystem,
+    text: &str,
+    style: &TextStyle,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+
+    let line_budget = style.max_lines;
+    let fits = |font_system: &mut CosmicFontSystem, candidate: &str| {
+        visual_line_count(&shape_buffer(
+            font_system,
+            candidate,
+            style,
+            Some(max_width),
+        )) <= line_budget
+    };
+
+    if fits(font_system, text) {
+        return text.to_string();
+    }
+
+    if measure_single_line_width(font_system, ELLIPSIS, style) > max_width {
+        return String::new();
+    }
+
+    let graphemes = UnicodeSegmentation::graphemes(text, true).collect::<Vec<_>>();
+    let mut low = 0;
+    let mut high = graphemes.len();
+
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate = format!("{}{}", graphemes[..mid].concat(), ELLIPSIS);
+        if fits(font_system, &candidate) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    format!("{}{}", graphemes[..low].concat(), ELLIPSIS)
+}
+
+/// Measure the size of a shaped buffer.
+///
+/// Lines are counted VISUALLY: each layout run is one displayed line, so a
+/// soft-wrapped logical line contributes one count per wrap. (`run.line_i`
+/// is the *source* line index — every wrapped segment of one logical line
+/// shares it, so grouping by it would measure wrapped text one line tall
+/// and cap `max_lines` against logical lines.)
+///
+/// `letter_spacing` is applied POST-shape (audit F1): each line widens by
+/// `letter_spacing x (cluster_count - 1)` — one tracking gap between each
+/// pair of visually adjacent clusters, none after the last. This mirrors
+/// exactly the per-cluster shifts `ShapedText::from_buffer` applies at
+/// paint time (visual-order indexing, direction-aware for RTL-base
+/// lines), so measure == paint in both directions: the widening equals
+/// the visually-rightmost cluster's paint shift regardless of which end
+/// of the glyph vec that cluster sits at. Because the spacing is added
+/// AFTER cosmic-text laid the line out, wrap decisions use untracked
+/// advances — a documented limitation pinned by
+/// `letter_spacing_does_not_change_wrap_decisions`.
+///
+/// A line's untracked width is the maximum glyph right edge (`x + w`),
+/// not the LAST glyph's right edge: cosmic-text emits RTL-base lines
+/// right-to-left with x DECREASING, so their last emitted glyph is the
+/// LEFTMOST one (F4). For LTR lines the two formulas agree — glyph x is
+/// non-decreasing in emission order.
+fn measure_buffer(buffer: &Buffer, max_lines: u32, letter_spacing: f32) -> Size {
+    let mut width: f32 = 0.0;
+    let mut displayed_lines: u32 = 0;
+
+    let metrics = buffer.metrics();
+
+    for run in buffer.layout_runs() {
+        if max_lines > 0 && displayed_lines >= max_lines {
+            break;
+        }
+        displayed_lines += 1;
+
+        // Track maximum width (max glyph right edge — see the doc above
+        // for why this must not read only the last glyph).
+        if !run.glyphs.is_empty() {
+            let tracking = letter_spacing
+                * crate::text::buffer_cache::cluster_count(run.glyphs).saturating_sub(1) as f32;
+            let right_edge = run
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.x + glyph.w)
+                .fold(0.0_f32, f32::max);
+            width = width.max(right_edge + tracking);
+        }
+    }
+
+    // Height is number of lines times line height
+    let line_count = displayed_lines.max(1) as f32;
+    let height = line_count * metrics.line_height;
+
+    Size::new(width.ceil(), height.ceil())
+}
+
+fn caret_offsets_from_layout(text: &str, buffer: &Buffer) -> Vec<f32> {
+    let grapheme_count = UnicodeSegmentation::graphemes(text, true).count();
+    let mut offsets = Vec::with_capacity(grapheme_count + 1);
+
+    for grapheme_index in 0..=grapheme_count {
+        let byte_index = byte_index_for_grapheme(text, grapheme_index);
+        offsets.push(caret_x_for_byte_index(buffer, byte_index));
+    }
+
+    offsets
+}
+
+fn byte_index_for_grapheme(text: &str, grapheme_index: usize) -> usize {
+    UnicodeSegmentation::grapheme_indices(text, true)
+        .nth(grapheme_index)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
+    let Some(run) = buffer.layout_runs().next() else {
+        return 0.0;
+    };
+
+    for glyph in run.glyphs {
+        if byte_index == glyph.start {
+            return if glyph.level.is_rtl() {
+                glyph.x + glyph.w
+            } else {
+                glyph.x
+            };
+        }
+
+        if byte_index > glyph.start && byte_index < glyph.end {
+            let cluster = &run.text[glyph.start..glyph.end];
+            let relative_index = byte_index - glyph.start;
+            let before = cluster[..relative_index].chars().count();
+            let total = cluster.chars().count().max(1);
+            let offset = glyph.w * (before as f32) / (total as f32);
+
+            return if glyph.level.is_rtl() {
+                glyph.x + glyph.w - offset
+            } else {
+                glyph.x + offset
+            };
+        }
+
+        if byte_index == glyph.end {
+            return if glyph.level.is_rtl() {
+                glyph.x
+            } else {
+                glyph.x + glyph.w
+            };
+        }
+    }
+
+    run.glyphs.last().map_or(0.0, |glyph| {
+        if glyph.level.is_rtl() {
+            glyph.x
+        } else {
+            glyph.x + glyph.w
+        }
+    })
+}
+
+/// Convert KUI TextStyle to cosmic-text Attrs.
+///
+/// The returned attrs borrow `style` for the duration of `set_text`, so no
+/// leaked allocation is needed for custom font family names.
+fn text_style_to_attrs(style: &TextStyle) -> Attrs<'_> {
+    let family = match &style.font_family {
+        Some(name) => Family::Name(name.as_str()),
+        None => Family::SansSerif,
+    };
+
+    Attrs::new()
+        .weight(font_weight_to_cosmic(style.weight))
+        .style(font_style_to_cosmic(style.style))
+        .family(family)
+}
+
+/// Convert KUI FontWeight to cosmic-text Weight.
+fn font_weight_to_cosmic(weight: FontWeight) -> Weight {
+    Weight(weight.to_numeric())
+}
+
+/// Convert KUI FontStyle to cosmic-text Style.
+fn font_style_to_cosmic(style: FontStyle) -> Style {
+    match style {
+        FontStyle::Normal => Style::Normal,
+        FontStyle::Italic => Style::Italic,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_text_system_creation() {
+        let system = TextSystem::new();
+        assert_eq!(system.version(), 0);
+    }
+
+    #[test]
+    fn test_text_buffer_creation() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Hello, World!", &style, None);
+
+        // Buffer should have non-zero size
+        assert!(buffer.width() > 0.0);
+        assert!(buffer.height() > 0.0);
+    }
+
+    #[test]
+    fn test_text_buffer_caret_offsets_follow_shaped_width() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("abc", &style, None);
+        let offsets = buffer.caret_offsets("abc");
+
+        assert_eq!(offsets.len(), 4);
+        assert_eq!(offsets[0], 0.0);
+        assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!((offsets[3] - buffer.width()).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_text_buffer_caret_offsets_follow_grapheme_boundaries() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("e\u{301}b", &style, None);
+        let offsets = buffer.caret_offsets("e\u{301}b");
+
+        assert_eq!(offsets.len(), 3);
+        assert_eq!(offsets[0], 0.0);
+        assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!((offsets[2] - buffer.width()).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_text_buffer_caret_offsets_empty_text() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("", &style, None);
+
+        assert_eq!(buffer.caret_offsets(""), vec![0.0]);
+    }
+
+    #[test]
+    fn test_text_buffer_empty() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("", &style, None);
+
+        // Empty buffer should still have height (one line)
+        assert!(buffer.height() > 0.0);
+    }
+
+    #[test]
+    fn test_text_buffer_multiline() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let single_line = system.create_buffer("Hello", &style, None);
+        let multi_line = system.create_buffer("Hello\nWorld", &style, None);
+
+        // Multi-line should be taller
+        assert!(multi_line.height() > single_line.height());
+    }
+
+    #[test]
+    fn test_text_buffer_with_custom_font_family() {
+        let mut system = TextSystem::new();
+        let style = TextStyle {
+            font_family: Some("AFontThatProbablyDoesNotExist".to_string()),
+            ..TextStyle::default()
+        };
+
+        // Should shape successfully (cosmic-text will fall back if unavailable).
+        let buffer = system.create_buffer("Hello", &style, None);
+        assert!(buffer.height() > 0.0);
+    }
+
+    #[test]
+    fn test_position_in_bounds_left_top() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Test", &style, None);
+
+        let bounds = Rect::from_xywh(100.0, 100.0, 200.0, 50.0);
+        let (x, y) = buffer.position_in_bounds(bounds, Align2::LEFT_TOP);
+
+        assert_eq!(x, 100.0);
+        assert_eq!(y, 100.0);
+    }
+
+    #[test]
+    fn test_position_in_bounds_center() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Test", &style, None);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 200.0, 100.0);
+        let (x, y) = buffer.position_in_bounds(bounds, Align2::CENTER_CENTER);
+
+        // Should be centered
+        let expected_x = (200.0 - buffer.width()) / 2.0;
+        let expected_y = (100.0 - buffer.height()) / 2.0;
+
+        assert!((x - expected_x).abs() < 0.1);
+        assert!((y - expected_y).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_position_in_bounds_right_bottom() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Test", &style, None);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 200.0, 100.0);
+        let (x, y) = buffer.position_in_bounds(bounds, Align2::RIGHT_BOTTOM);
+
+        // Should be at right-bottom
+        let expected_x = 200.0 - buffer.width();
+        let expected_y = 100.0 - buffer.height();
+
+        assert!((x - expected_x).abs() < 0.1);
+        assert!((y - expected_y).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_font_weight_conversion() {
+        assert_eq!(font_weight_to_cosmic(FontWeight::Normal).0, 400);
+        assert_eq!(font_weight_to_cosmic(FontWeight::Bold).0, 700);
+        assert_eq!(font_weight_to_cosmic(FontWeight::Thin).0, 100);
+    }
+
+    #[test]
+    fn test_font_style_conversion() {
+        assert!(matches!(
+            font_style_to_cosmic(FontStyle::Normal),
+            Style::Normal
+        ));
+        assert!(matches!(
+            font_style_to_cosmic(FontStyle::Italic),
+            Style::Italic
+        ));
+    }
+
+    #[test]
+    fn test_all_nine_alignment_positions() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Test", &style, None);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 200.0, 100.0);
+        let text_w = buffer.width();
+        let text_h = buffer.height();
+
+        // Test all 9 alignment positions
+        let test_cases = [
+            (Align2::LEFT_TOP, 0.0, 0.0),
+            (Align2::CENTER_TOP, (200.0 - text_w) / 2.0, 0.0),
+            (Align2::RIGHT_TOP, 200.0 - text_w, 0.0),
+            (Align2::LEFT_CENTER, 0.0, (100.0 - text_h) / 2.0),
+            (
+                Align2::CENTER_CENTER,
+                (200.0 - text_w) / 2.0,
+                (100.0 - text_h) / 2.0,
+            ),
+            (Align2::RIGHT_CENTER, 200.0 - text_w, (100.0 - text_h) / 2.0),
+            (Align2::LEFT_BOTTOM, 0.0, 100.0 - text_h),
+            (
+                Align2::CENTER_BOTTOM,
+                (200.0 - text_w) / 2.0,
+                100.0 - text_h,
+            ),
+            (Align2::RIGHT_BOTTOM, 200.0 - text_w, 100.0 - text_h),
+        ];
+
+        for (align, expected_x, expected_y) in test_cases {
+            let (x, y) = buffer.position_in_bounds(bounds, align);
+            assert!(
+                (x - expected_x).abs() < 0.1,
+                "Alignment {:?}: x={}, expected={}",
+                align,
+                x,
+                expected_x
+            );
+            assert!(
+                (y - expected_y).abs() < 0.1,
+                "Alignment {:?}: y={}, expected={}",
+                align,
+                y,
+                expected_y
+            );
+        }
+    }
+
+    #[test]
+    fn test_text_wrapping() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+
+        // Create buffer without width constraint
+        let no_wrap = system.create_buffer("Hello World This Is A Long Text", &style, None);
+
+        // Create buffer with width constraint (should wrap)
+        let wrapped = system.create_buffer("Hello World This Is A Long Text", &style, Some(50.0));
+
+        // Wrapped text should be narrower but taller
+        assert!(wrapped.width() <= 50.0 + 10.0); // Allow some tolerance
+        assert!(wrapped.height() >= no_wrap.height());
+    }
+
+    #[test]
+    fn single_line_text_does_not_wrap_when_width_constrained() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default()
+            .max_lines(1)
+            .overflow(TextOverflow::Clip);
+
+        let unconstrained = system.create_buffer("Hello World This Is A Long Text", &style, None);
+        let constrained =
+            system.create_buffer("Hello World This Is A Long Text", &style, Some(50.0));
+
+        assert_eq!(constrained.height(), unconstrained.height());
+        assert!(constrained.width() > 50.0);
+    }
+
+    /// F4: unconstrained shaping must hand cosmic-text `None`, not
+    /// `Some(f32::MAX)`. cosmic-text anchors RTL lines at the wrap width
+    /// (`start_x = line_width` in `ShapeLine::layout`), so a `f32::MAX`
+    /// wrap width laid RTL text out at x ~ f32::MAX with a ~f32::MAX
+    /// measured width — RTL text was unusable end-to-end.
+    #[test]
+    fn unconstrained_rtl_text_lays_out_finite_and_content_sized() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        // Hebrew "shalom" — pure RTL, four letter clusters.
+        let buffer = system.create_buffer("\u{5e9}\u{5dc}\u{5d5}\u{5dd}", &style, None);
+
+        let width = buffer.width();
+        assert!(
+            width.is_finite(),
+            "measured width must be finite, got {width}"
+        );
+        assert!(width > 0.0, "Hebrew glyphs must measure non-zero wide");
+
+        let cosmic = buffer.buffer();
+        let run = cosmic.layout_runs().next().expect("one layout run");
+        assert!(!run.glyphs.is_empty(), "Hebrew text must produce glyphs");
+
+        // Content-sized: a single unconstrained line is exactly as wide
+        // as its glyph advances (modulo the public ceil()).
+        let advance_sum: f32 = run.glyphs.iter().map(|glyph| glyph.w).sum();
+        assert!(
+            width >= advance_sum - 0.5 && width <= advance_sum + 1.0,
+            "measured width {width} must be content-sized (advance sum {advance_sum})"
+        );
+
+        // Every glyph must lie within [0, measured_width] — RTL lines
+        // anchor at the line width and walk leftward to x = 0.
+        for (i, glyph) in run.glyphs.iter().enumerate() {
+            assert!(
+                glyph.x >= -0.01 && glyph.x + glyph.w <= width + 0.01,
+                "glyph {i} spans [{}, {}], outside [0, {width}]",
+                glyph.x,
+                glyph.x + glyph.w
+            );
+        }
+    }
+
+    #[test]
+    fn single_line_ellipsis_text_fits_width_constraint() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default().single_line();
+        let text = "Retry Secure Storage";
+
+        let natural = system.create_buffer(text, &style, None);
+        let constrained = system.create_buffer(text, &style, Some(72.0));
+
+        assert!(natural.width() > constrained.width());
+        assert!(constrained.width() <= 72.0);
+        assert_eq!(constrained.height(), natural.height());
+        assert_eq!(constrained.max_lines(), 1);
+    }
+
+    #[test]
+    fn ellipsis_text_renders_empty_when_even_ellipsis_cannot_fit() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default().single_line();
+
+        let constrained = system.create_buffer("Retry", &style, Some(1.0));
+
+        assert_eq!(constrained.width(), 0.0);
+        assert!(constrained.height() > 0.0);
+    }
+
+    /// Count VISUAL laid-out lines in a shaped buffer (one per layout run;
+    /// `run.line_i` is the logical/source line and undercounts soft wraps).
+    fn shaped_line_count(buffer: &TextBuffer) -> usize {
+        buffer.buffer().layout_runs().count()
+    }
+
+    #[test]
+    fn multi_line_ellipsis_caps_shaped_buffer_to_max_lines() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        let text = "U.S. International Trade in Goods and Services balance report";
+
+        let constrained = system.create_buffer(text, &style, Some(90.0));
+
+        // The rewritten display text must wrap to at most two laid-out
+        // lines — not merely be *measured* as two lines while extra
+        // lines linger in the buffer (and previously got rendered).
+        assert!(
+            shaped_line_count(&constrained) <= 2,
+            "expected at most 2 shaped lines, got {}",
+            shaped_line_count(&constrained)
+        );
+        assert!(constrained.width() <= 90.0);
+        // Height stays exactly the two-line cap.
+        let metrics_height = constrained.buffer().metrics().line_height * 2.0;
+        assert!((constrained.height() - metrics_height.ceil()).abs() < 1.0);
+    }
+
+    #[test]
+    fn multi_line_ellipsis_is_no_op_when_text_fits_max_lines() {
+        let mut system = TextSystem::new();
+        let plain = TextStyle::default().max_lines(2);
+        let ellipsized = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        let text = "Goods and Services";
+
+        let baseline = system.create_buffer(text, &plain, Some(120.0));
+        let constrained = system.create_buffer(text, &ellipsized, Some(120.0));
+
+        // Fits within two wrapped lines: no rewrite, identical geometry.
+        assert_eq!(constrained.size(), baseline.size());
+        assert_eq!(
+            shaped_line_count(&constrained),
+            shaped_line_count(&baseline)
+        );
+    }
+
+    #[test]
+    fn multi_line_ellipsis_renders_empty_when_even_ellipsis_cannot_fit() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default()
+            .max_lines(3)
+            .overflow(TextOverflow::Ellipsis);
+
+        let constrained = system.create_buffer("Pattern day", &style, Some(1.0));
+
+        assert_eq!(constrained.width(), 0.0);
+        assert!(constrained.height() > 0.0);
+    }
+
+    #[test]
+    fn letter_spacing_widens_measured_width_per_cluster_gap() {
+        let mut system = TextSystem::new();
+        let untracked = TextStyle::default();
+        let tracked = TextStyle::default().letter_spacing(2.0);
+
+        let base = system.create_buffer("AAAA", &untracked, None);
+        let spaced = system.create_buffer("AAAA", &tracked, None);
+
+        // 4 clusters -> 3 inter-cluster gaps of 2px each. The raw width
+        // grows by exactly 6.0 before the shared `ceil()`, so the
+        // ceiled public widths differ by exactly 6.0 as well.
+        let delta = spaced.width() - base.width();
+        assert!(
+            (delta - 6.0).abs() < 0.001,
+            "expected +6.0px from 3 gaps x 2.0px tracking, got {delta}"
+        );
+    }
+
+    #[test]
+    fn letter_spacing_groups_combining_marks_into_one_cluster() {
+        let mut system = TextSystem::new();
+        let untracked = TextStyle::default();
+        let tracked = TextStyle::default().letter_spacing(3.0);
+        // "e" + COMBINING ACUTE ACCENT + "b": two grapheme clusters.
+        // The combining mark must NOT receive its own tracking gap.
+        let text = "e\u{301}b";
+
+        let base = system.create_buffer(text, &untracked, None);
+        let spaced = system.create_buffer(text, &tracked, None);
+
+        let delta = spaced.width() - base.width();
+        assert!(
+            (delta - 3.0).abs() < 0.001,
+            "expected +3.0px from exactly ONE inter-cluster gap, got {delta}"
+        );
+    }
+
+    #[test]
+    fn sub_pixel_letter_spacing_accumulates_across_clusters() {
+        // client-app tracks 9px labels at 0.27px. Sub-pixel spacing must
+        // accumulate in f32 across clusters — 10 gaps x 0.27px = +2.7px —
+        // not vanish to zero (or blow up to 1px) via per-glyph rounding.
+        let mut system = TextSystem::new();
+        let untracked = TextStyle {
+            font_size: 9.0,
+            ..TextStyle::default()
+        };
+        let tracked = TextStyle {
+            font_size: 9.0,
+            letter_spacing: 0.27,
+            ..TextStyle::default()
+        };
+        let text = "MMMMMMMMMMM"; // 11 clusters, 10 gaps
+
+        let base = system.create_buffer(text, &untracked, None);
+        let spaced = system.create_buffer(text, &tracked, None);
+
+        // Raw delta is exactly 2.7px; the public widths are ceiled, so
+        // the observable delta is 2.0..=3.0 px.
+        let delta = spaced.width() - base.width();
+        assert!(
+            (2.0..=3.0).contains(&delta),
+            "expected ~2.7px accumulated sub-pixel tracking, got {delta}"
+        );
+    }
+
+    #[test]
+    fn single_line_ellipsis_accounts_for_letter_spacing() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default().single_line().letter_spacing(2.0);
+        let text = "Retry Secure Storage";
+
+        let natural = system.create_buffer(text, &style, None);
+        let constrained = system.create_buffer(text, &style, Some(72.0));
+
+        // The ellipsis binary search must measure TRACKED widths, so the
+        // truncated text still fits the constraint with tracking applied.
+        assert!(natural.width() > constrained.width());
+        assert!(
+            constrained.width() <= 72.0,
+            "tracked ellipsis text must fit its max width, got {}",
+            constrained.width()
+        );
+    }
+
+    /// KNOWN LIMITATION (audit F1, deliberate): letter spacing is applied
+    /// POST-shape, so cosmic-text's wrap decisions are made with the
+    /// UNTRACKED advances. Wrap-enabled tracked text therefore breaks
+    /// lines exactly like its untracked twin, and the measured (and
+    /// painted) line width includes the tracking and may exceed
+    /// `max_width` by up to `letter_spacing x (clusters_per_line - 1)`.
+    /// Single-line and ellipsized text (every client-app call site) is
+    /// exact. This test pins the behavior so a change to it is a
+    /// conscious decision, not drift.
+    #[test]
+    fn letter_spacing_does_not_change_wrap_decisions() {
+        let mut system = TextSystem::new();
+        let untracked = TextStyle::default();
+        let tracked = TextStyle::default().letter_spacing(3.0);
+        let text = "Hello World This Is A Long Text";
+
+        let base = system.create_buffer(text, &untracked, Some(100.0));
+        let spaced = system.create_buffer(text, &tracked, Some(100.0));
+
+        assert_eq!(
+            shaped_line_count(&spaced),
+            shaped_line_count(&base),
+            "wrap decisions must use untracked advances (documented F1 limitation)"
+        );
+        assert!(
+            spaced.width() > base.width(),
+            "tracking must still widen the measured lines"
+        );
+    }
+
+    #[test]
+    fn test_text_buffer_with_different_font_sizes() {
+        let mut system = TextSystem::new();
+
+        let small_style = TextStyle {
+            font_size: 10.0,
+            ..Default::default()
+        };
+
+        let large_style = TextStyle {
+            font_size: 24.0,
+            ..Default::default()
+        };
+
+        let small = system.create_buffer("Test", &small_style, None);
+        let large = system.create_buffer("Test", &large_style, None);
+
+        // Larger font should produce larger dimensions
+        assert!(large.width() > small.width());
+        assert!(large.height() > small.height());
+    }
+
+    #[test]
+    fn test_text_buffer_unicode() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+
+        // Test various Unicode characters
+        let ascii = system.create_buffer("Hello", &style, None);
+        let chinese = system.create_buffer("你好", &style, None);
+        let emoji = system.create_buffer("😀", &style, None);
+
+        // All should produce valid buffers
+        assert!(ascii.width() > 0.0);
+        assert!(ascii.height() > 0.0);
+        assert!(chinese.height() > 0.0); // Width might be 0 if no CJK font
+        assert!(emoji.height() > 0.0); // Width might be 0 if no emoji font
+    }
+
+    #[test]
+    fn test_font_version_increments() {
+        let system = TextSystem::new();
+        assert_eq!(system.version(), 0);
+
+        // Note: We can't easily test font loading without a font file,
+        // but we can verify the version mechanism works
+        let initial_version = system.version();
+        assert_eq!(initial_version, 0);
+    }
+
+    #[test]
+    fn load_font_with_invalid_bytes_does_not_bump_version() {
+        // Failed loads register zero faces: the font db is unchanged,
+        // so no cache generation rolls over (F3: the render cache keys
+        // on this version; a spurious bump would drop every shaped
+        // entry for nothing).
+        let mut system = TextSystem::new();
+        assert_eq!(system.load_font(&[0xDE, 0xAD, 0xBE, 0xEF]), 0);
+        assert_eq!(system.version(), 0);
+    }
+
+    #[test]
+    fn test_text_buffer_size_struct() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Test", &style, None);
+
+        let size = buffer.size();
+        assert_eq!(size.width, buffer.width());
+        assert_eq!(size.height, buffer.height());
+    }
+
+    #[test]
+    fn test_position_with_offset_bounds() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Test", &style, None);
+
+        // Test with non-zero origin bounds
+        let bounds = Rect::from_xywh(50.0, 75.0, 200.0, 100.0);
+        let (x, y) = buffer.position_in_bounds(bounds, Align2::LEFT_TOP);
+
+        assert_eq!(x, 50.0);
+        assert_eq!(y, 75.0);
+    }
+
+    #[test]
+    fn test_first_baseline() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Hello", &style, None);
+
+        // Single line text should have a first baseline
+        let baseline = buffer.first_baseline();
+        assert!(baseline.is_some());
+
+        // Baseline should be within the text height
+        let bl = baseline.unwrap();
+        assert!(bl >= 0.0);
+        assert!(bl <= buffer.height());
+    }
+
+    #[test]
+    fn test_last_baseline() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Hello", &style, None);
+
+        // Single line text: first and last baseline should be the same
+        let first = buffer.first_baseline();
+        let last = buffer.last_baseline();
+        assert_eq!(first, last);
+    }
+
+    #[test]
+    fn test_multiline_baselines() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("Hello\nWorld", &style, None);
+
+        let first = buffer.first_baseline();
+        let last = buffer.last_baseline();
+
+        assert!(first.is_some());
+        assert!(last.is_some());
+
+        // Last baseline should be below first baseline for multiline
+        assert!(last.unwrap() > first.unwrap());
+    }
+
+    #[test]
+    fn test_empty_text_baseline() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        let buffer = system.create_buffer("", &style, None);
+
+        // Empty text should have no layout runs, hence no baseline
+        // Note: cosmic-text might still return a run for empty text
+        // so we just verify the result is sensible
+        let first = buffer.first_baseline();
+        let last = buffer.last_baseline();
+
+        // Both should be consistent (either both Some or both None)
+        assert_eq!(first.is_some(), last.is_some());
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "kui-coordination"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Generic typed-state-machine coordination for KUI components"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "state-machine", "coordination", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kui.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "coordination"
+harness = false

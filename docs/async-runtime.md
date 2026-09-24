@@ -1,0 +1,170 @@
+# Async Runtime and App Services
+
+KUI owns one Tokio runtime for the app. Consumers should borrow that runtime
+through `RuntimeContext` instead of starting a second runtime.
+
+The boundary is:
+
+- KUI owns runtime creation, shutdown cancellation, redraw hooks, and task
+  supervision.
+- The app owns protocol clients and domain services: HTTP, WebSocket, MQTT,
+  gRPC, auth, market data, persistence, and compute services.
+
+## App-wide services
+
+Create long-lived services with `App::env_with_runtime_context`. The service
+should spawn a named supervised task, expose channels or observable state to the
+UI, and select on the shutdown token.
+
+```rust
+use kui::{App, CancellationToken, RuntimeContext};
+use kui::state::Observable;
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+struct Quote {
+    symbol: String,
+    price: f64,
+}
+
+enum MarketCommand {
+    Subscribe(String),
+    Unsubscribe(String),
+}
+
+#[derive(Clone)]
+struct MarketDataService {
+    commands: mpsc::Sender<MarketCommand>,
+    latest_quote: Observable<Option<Quote>>,
+}
+
+impl MarketDataService {
+    fn new(runtime: &RuntimeContext) -> Self {
+        let (commands, command_rx) = mpsc::channel(128);
+        let latest_quote = Observable::new(None);
+
+        runtime.spawn_supervised("market-data", {
+            let latest_quote = latest_quote.clone();
+            move |shutdown| async move {
+                run_market_data_loop(shutdown, command_rx, latest_quote).await
+            }
+        });
+
+        Self {
+            commands,
+            latest_quote,
+        }
+    }
+}
+
+async fn run_market_data_loop(
+    shutdown: CancellationToken,
+    mut commands: mpsc::Receiver<MarketCommand>,
+    latest_quote: Observable<Option<Quote>>,
+) -> Result<(), String> {
+    // Replace this placeholder with a WebSocket, MQTT, or gRPC streaming
+    // client owned by the app.
+    let mut reconnect_delay = tokio::time::interval(std::time::Duration::from_secs(1));
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                // Send close frames, drain pending messages, or finish gRPC
+                // stream shutdown here.
+                return Ok(());
+            }
+            Some(command) = commands.recv() => {
+                match command {
+                    MarketCommand::Subscribe(symbol) => {
+                        // Forward to the open connection.
+                        let _ = symbol;
+                    }
+                    MarketCommand::Unsubscribe(symbol) => {
+                        let _ = symbol;
+                    }
+                }
+            }
+            _ = reconnect_delay.tick() => {
+                latest_quote.set(Some(Quote {
+                    symbol: "AAPL".to_string(),
+                    price: 195.42,
+                }));
+            }
+        }
+    }
+}
+
+fn main() {
+    App::new()
+        .env_with_runtime_context(MarketDataService::new)
+        .run();
+}
+```
+
+## Request-response work
+
+Use `RuntimeContext::spawn_logged` for one-shot background work when the caller
+does not need a `JoinHandle` but failures must be logged and included in
+shutdown reporting.
+
+```rust
+runtime.spawn_logged("load-account", async move {
+    // Run an HTTP request, update app state, then return.
+    //
+    // client.get(url).send().await.map_err(|error| error.to_string())?;
+    Ok::<(), String>(())
+});
+```
+
+If the caller needs the result directly, use `RuntimeContext::spawn` and await
+the returned Tokio `JoinHandle`.
+
+## Long-lived connections
+
+Use `RuntimeContext::spawn_supervised` for connection managers. The task
+receives a child cancellation token linked to app shutdown. This works for:
+
+- WebSocket read/write loops
+- MQTT clients
+- gRPC streaming clients
+- reconnect loops with backoff
+- background auth refresh workers
+
+The task should own the connection and communicate with UI state through
+channels, `Observable`, or an app-owned store. Do not put protocol-specific
+connection abstractions in KUI.
+
+## Shutdown reporting
+
+Every task spawned with `spawn_logged`, `spawn_supervised`, or
+`spawn_blocking_logged` is tracked by the runtime task group. On app shutdown,
+KUI cancels the app shutdown token, drains the task group, logs task failures,
+and reports tasks that miss the shutdown timeout.
+
+Use `RuntimeContext::task_group()` only when you need low-level inspection or
+manual cancellation. Most app code should use the higher-level spawn helpers.
+
+## CPU-heavy work
+
+Do not run CPU-heavy or blocking work directly on async worker threads.
+
+For bounded blocking work, use `RuntimeContext::spawn_blocking`:
+
+```rust
+let handle = runtime.spawn_blocking(move || {
+    build_index(input)
+});
+```
+
+For fire-and-forget blocking work that returns `Result<(), E>`, use
+`spawn_blocking_logged`:
+
+```rust
+runtime.spawn_blocking_logged("build-search-index", move || {
+    build_search_index(input).map_err(|error| error.to_string())
+});
+```
+
+Tokio cannot stop a blocking closure after it has started. For sustained CPU
+pipelines, use an app-owned compute service with bounded channels, explicit
+backpressure, and cooperative cancellation checks inside the work loop.

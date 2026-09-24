@@ -1,0 +1,468 @@
+//! Link-slot accounting (KUI v2 V0, `metrics`).
+//!
+//! A *slot* is one display refresh interval. V0 has no display link, so
+//! slots form a deadline grid of the window's nominal refresh period,
+//! anchored at the first event. V1 drives the same accountant from the
+//! display link's timestamps. Counters follow the 120 Hz frame budget's
+//! definitions:
+//! - a slot is *demanded* while a frame is pending;
+//! - it is *produced* when a frame starts production in it;
+//! - it is *presented* when a frame produced in it reaches `Queue::present`;
+//! - it is *missed* when it was demanded but not presented.
+//!
+//! A slot counts as demanded if demand was noted at any point during it.
+//! ADR-047 defines a demand-active slot as one with demand at the slot's
+//! start, so this accountant can count up to one extra miss per demand
+//! onset: demand noted late in a slot, whose frame is produced just after
+//! the boundary, marks the earlier slot demanded and unpresented.
+//!
+//! A present is attributed to its frame's produce slot, so slots stay open
+//! [`SLOT_CLOSE_LAG`] slots after they end.
+//!
+//! The `slots_*` counters and `over_produced_frames` update only when a slot
+//! closes, which happens [`SLOT_CLOSE_LAG`] slots after it ends. The `wakes`,
+//! `frames_*` and `late_presents` counters update live, as each event is
+//! noted. A live read therefore does not reconcile the two groups: the frames
+//! of the open slots are counted, but their slots are not yet.
+
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+/// Slots kept open after the current one, so that a present landing in a
+/// later slot is still attributed to its frame's produce slot.
+pub const SLOT_CLOSE_LAG: u64 = 2;
+
+/// Grid period used when a caller supplies a zero period (120 Hz).
+pub const DEFAULT_SLOT_PERIOD: Duration = Duration::from_micros(8_333);
+
+const OPEN_SLOTS: usize = SLOT_CLOSE_LAG as usize + 1;
+
+/// Cumulative link-slot counters for one window.
+///
+/// The `slots_*` counters (and `over_produced_frames`) move only when a slot
+/// closes, [`SLOT_CLOSE_LAG`] slots after it ends. `wakes`, `frames_*` and
+/// `late_presents` move live, so a live read does not reconcile the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LinkSlotCounters {
+    /// Producer-loop wakes observed (live).
+    pub wakes: u64,
+    /// Slots fully accounted (closed).
+    pub slots_closed: u64,
+    /// Closed slots during which a frame was pending or produced at any
+    /// point, not only at the slot's start (see the module docs).
+    pub slots_demanded: u64,
+    /// Closed slots in which at least one frame started production.
+    pub slots_produced: u64,
+    /// Closed slots with at least one frame that reached `Queue::present`.
+    pub slots_presented: u64,
+    /// Demanded closed slots with no presented frame (missed refreshes).
+    pub slots_missed: u64,
+    /// Demanded closed slots whose only demand the clean-frame gate skipped.
+    pub slots_clean_skipped: u64,
+    /// Frames that started production (live).
+    pub frames_produced: u64,
+    /// Frames whose `Queue::present` returned (live).
+    pub frames_presented: u64,
+    /// Produced frames beyond the first in the same slot (over-production),
+    /// counted when the slot closes. It includes overwritten frames that never
+    /// reached `Queue::present`, so it is not a count of presents per slot.
+    pub over_produced_frames: u64,
+    /// Presents that arrived after their produce slot had closed (live).
+    pub late_presents: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SlotState {
+    index: u64,
+    demanded: bool,
+    clean_skipped: bool,
+    produced: u32,
+    presented: u32,
+}
+
+/// Pure link-slot state machine. Every method takes the instant it
+/// accounts for.
+#[derive(Clone, Debug)]
+pub struct LinkSlotAccountant {
+    period: Duration,
+    anchor: Option<(Instant, u64)>,
+    low: u64,
+    current: u64,
+    demand_active: bool,
+    slots: [SlotState; OPEN_SLOTS],
+    counters: LinkSlotCounters,
+}
+
+impl LinkSlotAccountant {
+    /// An accountant with a `period` grid. A zero period falls back to
+    /// [`DEFAULT_SLOT_PERIOD`].
+    pub fn new(period: Duration) -> Self {
+        Self {
+            period: sanitize_period(period),
+            anchor: None,
+            low: 0,
+            current: 0,
+            demand_active: false,
+            slots: [SlotState::default(); OPEN_SLOTS],
+            counters: LinkSlotCounters::default(),
+        }
+    }
+
+    /// The current grid period.
+    pub const fn period(&self) -> Duration {
+        self.period
+    }
+
+    /// The slot containing `at`. The first call anchors slot 0 at `at`.
+    pub fn slot_of(&mut self, at: Instant) -> u64 {
+        let (anchor_at, anchor_index) = *self.anchor.get_or_insert((at, self.current));
+        let elapsed = at.saturating_duration_since(anchor_at).as_nanos();
+        let slots = u64::try_from(elapsed / self.period.as_nanos()).unwrap_or(u64::MAX);
+        anchor_index.saturating_add(slots)
+    }
+
+    /// The producer loop woke.
+    pub fn note_wake(&mut self, at: Instant) {
+        self.advance_at(at);
+        self.counters.wakes += 1;
+    }
+
+    /// Whether a frame is pending at `at` (`needs_render` and not occluded).
+    pub fn note_demand(&mut self, at: Instant, active: bool) {
+        let index = self.advance_at(at);
+        self.demand_active = active;
+        if active && let Some(slot) = self.open_slot(index) {
+            slot.demanded = true;
+        }
+    }
+
+    /// The clean-frame gate skipped a demanded wake at `at`.
+    pub fn note_clean_skip(&mut self, at: Instant) {
+        let index = self.advance_at(at);
+        self.demand_active = false;
+        if let Some(slot) = self.open_slot(index) {
+            slot.demanded = true;
+            slot.clean_skipped = true;
+        }
+    }
+
+    /// A frame started production at `at`. Returns its produce slot.
+    pub fn note_produced(&mut self, at: Instant) -> u64 {
+        let index = self.advance_at(at);
+        self.demand_active = false;
+        self.counters.frames_produced += 1;
+        if let Some(slot) = self.open_slot(index) {
+            slot.demanded = true;
+            slot.produced = slot.produced.saturating_add(1);
+        }
+        index
+    }
+
+    /// The frame produced in `produce_slot` reached `Queue::present` at `at`.
+    pub fn note_presented(&mut self, produce_slot: u64, at: Instant) {
+        self.advance_at(at);
+        self.counters.frames_presented += 1;
+        match self.open_slot(produce_slot) {
+            Some(slot) => slot.presented = slot.presented.saturating_add(1),
+            None => self.counters.late_presents += 1,
+        }
+    }
+
+    /// The refresh period changed at `at`. The current slot keeps its
+    /// index, and later slots use `period`.
+    ///
+    /// Re-anchoring stretches the current slot by up to one old period, so a
+    /// call with the current period is a no-op: the grid keeps its phase, and
+    /// repeated announcements of an unchanged period cannot hide misses.
+    pub fn set_period(&mut self, at: Instant, period: Duration) {
+        let period = sanitize_period(period);
+        if period == self.period {
+            return;
+        }
+        let index = self.advance_at(at);
+        self.period = period;
+        self.anchor = Some((at, index));
+    }
+
+    /// Close every slot that ended at least [`SLOT_CLOSE_LAG`] slots before
+    /// `now`, and return the counters.
+    pub fn counters_at(&mut self, now: Instant) -> LinkSlotCounters {
+        self.advance_at(now);
+        self.counters
+    }
+
+    fn advance_at(&mut self, at: Instant) -> u64 {
+        let index = self.slot_of(at);
+        self.advance_to(index);
+        index
+    }
+
+    fn open_slot(&mut self, index: u64) -> Option<&mut SlotState> {
+        if index < self.low || index > self.current {
+            return None;
+        }
+        let slot = &mut self.slots[slot_position(index)];
+        debug_assert_eq!(slot.index, index, "open-slot ring out of step");
+        Some(slot)
+    }
+
+    fn advance_to(&mut self, index: u64) {
+        if index <= self.current {
+            return;
+        }
+        let new_low = index.saturating_sub(SLOT_CLOSE_LAG);
+        let close_end = new_low.min(self.current + 1);
+        for closing in self.low..close_end {
+            self.close(closing);
+        }
+        if new_low > self.current + 1 {
+            // Slots that were never opened: close them in O(1).
+            let skipped = new_low - (self.current + 1);
+            self.counters.slots_closed += skipped;
+            if self.demand_active {
+                self.counters.slots_demanded += skipped;
+                self.counters.slots_missed += skipped;
+            }
+        }
+        for opening in (self.current + 1).max(new_low)..=index {
+            self.slots[slot_position(opening)] = SlotState {
+                index: opening,
+                demanded: self.demand_active,
+                ..SlotState::default()
+            };
+        }
+        self.low = self.low.max(new_low);
+        self.current = index;
+    }
+
+    fn close(&mut self, index: u64) {
+        let slot = self.slots[slot_position(index)];
+        debug_assert_eq!(slot.index, index, "closing a slot the ring no longer holds");
+        let counters = &mut self.counters;
+        counters.slots_closed += 1;
+        if slot.produced > 0 {
+            counters.slots_produced += 1;
+            counters.over_produced_frames += u64::from(slot.produced - 1);
+        }
+        if slot.presented > 0 {
+            counters.slots_presented += 1;
+        }
+        if slot.demanded {
+            counters.slots_demanded += 1;
+            if slot.presented == 0 {
+                if slot.produced == 0 && slot.clean_skipped {
+                    counters.slots_clean_skipped += 1;
+                } else {
+                    counters.slots_missed += 1;
+                }
+            }
+        }
+    }
+}
+
+const fn slot_position(index: u64) -> usize {
+    (index % OPEN_SLOTS as u64) as usize
+}
+
+fn sanitize_period(period: Duration) -> Duration {
+    if period.is_zero() {
+        DEFAULT_SLOT_PERIOD
+    } else {
+        period
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIOD: Duration = Duration::from_millis(10);
+
+    fn after(base: Instant, micros: u64) -> Instant {
+        base + Duration::from_micros(micros)
+    }
+
+    /// One frame of a continuously animating producer: wake and produce at
+    /// `at`, re-arm demand 0.1 ms later, present 1 ms later.
+    fn animate_frame(accountant: &mut LinkSlotAccountant, at: Instant) {
+        accountant.note_wake(at);
+        accountant.note_demand(at, true);
+        let slot = accountant.note_produced(at);
+        accountant.note_demand(at + Duration::from_micros(100), true);
+        accountant.note_presented(slot, at + Duration::from_millis(1));
+    }
+
+    #[test]
+    fn steady_one_frame_per_slot_misses_nothing() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        for frame in 0..10 {
+            animate_frame(&mut accountant, after(base, frame * 10_000));
+        }
+        assert_eq!(
+            accountant.counters_at(after(base, 120_000)),
+            LinkSlotCounters {
+                wakes: 10,
+                slots_closed: 10,
+                slots_demanded: 10,
+                slots_produced: 10,
+                slots_presented: 10,
+                slots_missed: 0,
+                slots_clean_skipped: 0,
+                frames_produced: 10,
+                frames_presented: 10,
+                over_produced_frames: 0,
+                late_presents: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn producing_slower_than_the_period_misses_the_skipped_slot() {
+        // Period 10 ms, production every 12 ms (the 97.2 fps shape): frames
+        // land in slots 0, 1, 2, 3, 4, 6. Slot 5 was demanded throughout
+        // and never presented.
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        for frame in 0..6 {
+            animate_frame(&mut accountant, after(base, frame * 12_000));
+        }
+        assert_eq!(
+            accountant.counters_at(after(base, 85_000)),
+            LinkSlotCounters {
+                wakes: 6,
+                slots_closed: 6,
+                slots_demanded: 6,
+                slots_produced: 5,
+                slots_presented: 5,
+                slots_missed: 1,
+                slots_clean_skipped: 0,
+                frames_produced: 6,
+                frames_presented: 6,
+                over_produced_frames: 0,
+                late_presents: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_clean_gate_skip_is_not_a_missed_slot() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_wake(base);
+        accountant.note_demand(base, true);
+        accountant.note_clean_skip(after(base, 1_000));
+        let counters = accountant.counters_at(after(base, 35_000));
+        assert_eq!(counters.slots_closed, 1);
+        assert_eq!(counters.slots_demanded, 1);
+        assert_eq!(counters.slots_clean_skipped, 1);
+        assert_eq!(counters.slots_missed, 0);
+    }
+
+    #[test]
+    fn over_production_and_unpresented_frames_are_counted() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        assert_eq!(accountant.note_produced(base), 0);
+        let second = accountant.note_produced(after(base, 2_000));
+        assert_eq!(second, 0);
+        accountant.note_presented(second, after(base, 3_000));
+        assert_eq!(accountant.note_produced(after(base, 15_000)), 1);
+        assert_eq!(
+            accountant.counters_at(after(base, 45_000)),
+            LinkSlotCounters {
+                wakes: 0,
+                slots_closed: 2,
+                slots_demanded: 2,
+                slots_produced: 2,
+                slots_presented: 1,
+                slots_missed: 1,
+                slots_clean_skipped: 0,
+                frames_produced: 3,
+                frames_presented: 1,
+                over_produced_frames: 1,
+                late_presents: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_present_after_its_slot_closed_is_late_and_the_slot_missed() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        let slot = accountant.note_produced(base);
+        accountant.note_presented(slot, after(base, 35_000));
+        let counters = accountant.counters_at(after(base, 35_000));
+        assert_eq!(counters.slots_missed, 1);
+        assert_eq!(counters.late_presents, 1);
+        assert_eq!(counters.frames_presented, 1);
+        assert_eq!(counters.slots_presented, 0);
+    }
+
+    #[test]
+    fn an_idle_gap_closes_in_constant_time_without_demand() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_wake(base);
+        let counters = accountant.counters_at(base + PERIOD * 1_000_000);
+        assert_eq!(counters.slots_closed, 999_998);
+        assert_eq!(counters.slots_demanded, 0);
+        assert_eq!(counters.slots_missed, 0);
+        assert_eq!(counters.wakes, 1);
+    }
+
+    #[test]
+    fn a_park_with_pending_demand_misses_every_parked_slot() {
+        // The HOST-15 shape: demand stays active while the loop is parked.
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_wake(base);
+        accountant.note_demand(base, true);
+        let counters = accountant.counters_at(base + PERIOD * 1_000);
+        assert_eq!(counters.slots_closed, 998);
+        assert_eq!(counters.slots_demanded, 998);
+        assert_eq!(counters.slots_missed, 998);
+    }
+
+    #[test]
+    fn a_period_change_reanchors_future_slots() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_wake(base);
+        accountant.set_period(after(base, 25_000), Duration::from_millis(5));
+        assert_eq!(accountant.period(), Duration::from_millis(5));
+        assert_eq!(accountant.slot_of(after(base, 27_000)), 2);
+        assert_eq!(accountant.slot_of(after(base, 31_000)), 3);
+    }
+
+    #[test]
+    fn repeating_the_current_period_keeps_the_slot_grid() {
+        // A T+δ producer (a frame every 12 ms on a 10 ms grid) with demand
+        // marked in every slot. Re-announcing the unchanged period before
+        // every frame must not re-anchor the grid, which would stretch each
+        // slot and hide the missed refreshes.
+        let base = Instant::now();
+        let mut steady = LinkSlotAccountant::new(PERIOD);
+        let mut reannounced = LinkSlotAccountant::new(PERIOD);
+        for frame in 0..12 {
+            let at = after(base, frame * 12_000);
+            animate_frame(&mut steady, at);
+            reannounced.set_period(at, PERIOD);
+            animate_frame(&mut reannounced, at);
+        }
+        let end = after(base, 200_000);
+        let expected = steady.counters_at(end);
+        assert!(expected.slots_missed > 0, "the T+δ producer misses slots");
+        assert_eq!(reannounced.counters_at(end), expected);
+        assert_eq!(reannounced.slot_of(end), steady.slot_of(end));
+    }
+
+    #[test]
+    fn a_zero_period_falls_back_to_120_hz() {
+        assert_eq!(
+            LinkSlotAccountant::new(Duration::ZERO).period(),
+            DEFAULT_SLOT_PERIOD
+        );
+    }
+}

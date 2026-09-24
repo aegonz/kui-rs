@@ -1,0 +1,306 @@
+//! Asymmetric pixel-golden corpus for kui's offscreen composite paths.
+//!
+//! Every fixture marks three corners differently (blue top-left, green
+//! top-right, red bottom-right; bottom-left empty) or places distinct
+//! content at the top-left and bottom-right, so a vertically or
+//! horizontally mirrored composite changes the frame far beyond
+//! [`crate::goldens::PixelTolerance::GPU`].
+//!
+//! The corpus covers every offscreen path the GPU-15 orientation probe
+//! classified. These were mirrored at `v2-baseline`:
+//!
+//! - compositing, blur and drawing groups;
+//! - masks;
+//! - small-symbol vector supersampling;
+//! - backdrop blur.
+//!
+//! These controls were correctly oriented: flat content, raster-cache
+//! promotion and static graphics. The corpus also has a GPU-16 fixture
+//! (adjacent cached boundary slices) and a GPU-23 fixture (a sharp stroked
+//! rect). The raster-promotion control is still correctly oriented for
+//! GPU-15, but its 1x golden also encodes GPU-25 (a promoted boundary's
+//! raster-cache composite misregisters when `paint_bounds × scale` is not
+//! whole device pixels). Text fixtures use the bundled Tuffy face, so glyph
+//! raster output does not depend on the host.
+//!
+//! Goldens are captured after the swash 0.2.10 bump. A fixture's
+//! `known_defects` lists the audit ids its `v2-baseline` golden encodes. The
+//! PR that fixes one of those defects re-baselines exactly those goldens,
+//! with the tiny-skia oracle as arbiter.
+
+use std::sync::{Arc, Mutex};
+
+use kui::interaction::ElementId;
+use kui::layout::{CornerRadii, Point, Rect, Size};
+use kui::render::{
+    BackdropBlurPrimitive, BoundarySlice, Primitive, RenderContext, ShaderRegistry,
+    VectorSupersamplingPolicy,
+};
+use kui::style::{Color, Stroke, TextStyle};
+use kui::{GraphicDocument, GraphicFit, GraphicIntent, GraphicQuality};
+
+use crate::pixels::PixelRenderer;
+
+/// Device scales every fixture is captured at.
+pub const GOLDEN_SCALES: [f32; 2] = [1.0, 2.0];
+
+/// One corpus entry: a frame (or frame sequence) rendered off-screen.
+pub struct GoldenFixture {
+    /// Stable, file-name-safe id. Goldens are stored as `<id>@<scale>x.png`.
+    pub id: &'static str,
+    /// Logical viewport size.
+    pub logical_size: Size,
+    /// Frames rendered with one renderer before the last is captured (at least 1).
+    pub frames: u32,
+    /// Primitive stream submitted every frame.
+    pub primitives: Vec<Primitive>,
+    /// Repaint-boundary annotations submitted every frame.
+    pub boundary_slices: Vec<BoundarySlice>,
+    /// Audit ids of known defects this fixture's `v2-baseline` golden encodes.
+    pub known_defects: &'static [&'static str],
+}
+
+const VIEW: Size = Size::new(64.0, 64.0);
+const SMALL_VIEW: Size = Size::new(32.0, 32.0);
+const GPU_15: &[&str] = &["GPU-15"];
+const NO_DEFECTS: &[&str] = &[];
+
+/// Blue top-left, green top-right and red bottom-right marks in a 48x48 area.
+fn corner_marks() -> Vec<Primitive> {
+    vec![
+        Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 8.0, 8.0), Color::BLUE),
+        Primitive::filled_rect(Rect::from_xywh(40.0, 0.0, 8.0, 8.0), Color::GREEN),
+        Primitive::filled_rect(Rect::from_xywh(40.0, 40.0, 8.0, 8.0), Color::RED),
+    ]
+}
+
+/// The same marks in a 14x14 area: 28 physical px at 2x, so the
+/// `SMALL_SYMBOLS` supersampling path engages at both golden scales.
+fn small_corner_marks() -> Vec<Primitive> {
+    vec![
+        Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 4.0, 4.0), Color::BLUE),
+        Primitive::filled_rect(Rect::from_xywh(10.0, 0.0, 4.0, 4.0), Color::GREEN),
+        Primitive::filled_rect(Rect::from_xywh(10.0, 10.0, 4.0, 4.0), Color::RED),
+    ]
+}
+
+/// Blue "Fg" at the top-left and red "R" at the bottom-right on white.
+fn text_marks() -> Vec<Primitive> {
+    let style = |color| TextStyle::new().font_size(20.0).color(color);
+    vec![
+        Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 64.0, 64.0), Color::WHITE),
+        Primitive::text("Fg", Point::new(2.0, 2.0), style(Color::BLUE)),
+        Primitive::text("R", Point::new(44.0, 38.0), style(Color::RED)),
+    ]
+}
+
+fn cached_slice(start: usize, end: usize) -> BoundarySlice {
+    BoundarySlice {
+        boundary_id: ElementId::new(),
+        start,
+        end,
+        cache_hit: true,
+        replay_delta: None,
+    }
+}
+
+fn fixture(
+    id: &'static str,
+    logical_size: Size,
+    primitives: Vec<Primitive>,
+    known_defects: &'static [&'static str],
+) -> GoldenFixture {
+    GoldenFixture {
+        id,
+        logical_size,
+        frames: 1,
+        primitives,
+        boundary_slices: Vec::new(),
+        known_defects,
+    }
+}
+
+fn group_fixtures() -> Vec<GoldenFixture> {
+    let mask = vec![Primitive::filled_rect(
+        Rect::from_xywh(0.0, 0.0, 48.0, 48.0),
+        Color::WHITE,
+    )];
+    vec![
+        fixture("flat", VIEW, corner_marks(), NO_DEFECTS),
+        fixture(
+            "compositing_group",
+            VIEW,
+            vec![Primitive::compositing_group(corner_marks())],
+            GPU_15,
+        ),
+        fixture(
+            "blur_group",
+            VIEW,
+            vec![Primitive::blur_group(corner_marks(), 1.0)],
+            GPU_15,
+        ),
+        fixture(
+            "drawing_group",
+            VIEW,
+            vec![Primitive::drawing_group(corner_marks(), 7)],
+            GPU_15,
+        ),
+        fixture(
+            "mask_group",
+            VIEW,
+            vec![Primitive::mask_group(mask, corner_marks())],
+            GPU_15,
+        ),
+        fixture(
+            "vector_supersample",
+            SMALL_VIEW,
+            vec![Primitive::vector_supersample_group(
+                small_corner_marks(),
+                VectorSupersamplingPolicy::SMALL_SYMBOLS,
+            )],
+            GPU_15,
+        ),
+        fixture("text_flat", VIEW, text_marks(), NO_DEFECTS),
+        fixture(
+            "text_compositing_group",
+            VIEW,
+            vec![Primitive::compositing_group(text_marks())],
+            GPU_15,
+        ),
+    ]
+}
+
+fn backdrop_blur_fixture() -> GoldenFixture {
+    fixture(
+        "backdrop_blur",
+        VIEW,
+        vec![
+            Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 64.0, 32.0), Color::BLUE),
+            Primitive::filled_rect(Rect::from_xywh(0.0, 32.0, 64.0, 32.0), Color::RED),
+            Primitive::filled_rect(Rect::from_xywh(48.0, 0.0, 16.0, 16.0), Color::GREEN),
+            Primitive::BackdropBlur(BackdropBlurPrimitive::new(
+                Rect::from_xywh(8.0, 8.0, 48.0, 48.0),
+                CornerRadii::ZERO,
+                1.0,
+            )),
+        ],
+        GPU_15,
+    )
+}
+
+fn raster_promotion_fixture() -> GoldenFixture {
+    let mut primitives = corner_marks();
+    primitives.push(Primitive::line(
+        Point::new(0.0, 60.0),
+        Point::new(4.0, 60.0),
+        Stroke::new(Color::BLACK, 1.0),
+    ));
+    let end = primitives.len();
+    GoldenFixture {
+        id: "raster_promotion",
+        logical_size: VIEW,
+        frames: 6,
+        primitives,
+        boundary_slices: vec![cached_slice(0, end)],
+        // The 48.5x60.5 paint bounds are fractional at 1x, so the composite
+        // misregisters (GPU-25); at 2x it stays within tolerance.
+        known_defects: &["GPU-25"],
+    }
+}
+
+fn static_graphic_fixture() -> GoldenFixture {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="8" fill="blue"/><rect x="8" width="8" height="8" fill="lime"/><rect x="8" y="8" width="8" height="8" fill="red"/></svg>"#;
+    let document = Arc::new(
+        GraphicDocument::from_svg(SVG, GraphicIntent::Artwork).expect("corpus SVG parses"),
+    );
+    let mut ctx = RenderContext::new();
+    ctx.draw_static_graphic(
+        document,
+        Rect::from_xywh(0.0, 0.0, 32.0, 32.0),
+        GraphicFit::Fill,
+        GraphicQuality::Automatic,
+    );
+    fixture("static_graphic", VIEW, ctx.into_primitives(), NO_DEFECTS)
+}
+
+fn adjacent_boundary_slices_fixture() -> GoldenFixture {
+    GoldenFixture {
+        id: "adjacent_boundary_slices",
+        logical_size: VIEW,
+        frames: 4,
+        primitives: vec![
+            Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 16.0, 16.0), Color::RED),
+            Primitive::filled_rect(Rect::from_xywh(40.0, 0.0, 16.0, 16.0), Color::GREEN),
+        ],
+        boundary_slices: vec![cached_slice(0, 1), cached_slice(1, 2)],
+        known_defects: &["GPU-16"],
+    }
+}
+
+fn stroked_sharp_rect_fixture() -> GoldenFixture {
+    let mut primitives = corner_marks();
+    primitives.push(Primitive::stroked_rect(
+        Rect::from_xywh(16.0, 16.0, 16.0, 16.0),
+        Stroke::new(Color::BLACK, 8.0),
+    ));
+    fixture("stroked_sharp_rect", VIEW, primitives, &["GPU-23"])
+}
+
+/// The full asymmetric corpus, in a stable order.
+#[must_use]
+pub fn asymmetric_corpus() -> Vec<GoldenFixture> {
+    let mut corpus = group_fixtures();
+    corpus.push(backdrop_blur_fixture());
+    corpus.push(raster_promotion_fixture());
+    corpus.push(static_graphic_fixture());
+    corpus.push(adjacent_boundary_slices_fixture());
+    corpus.push(stroked_sharp_rect_fixture());
+    corpus
+}
+
+/// Golden id for `fixture` at `scale`, for example `blur_group@2x`.
+#[must_use]
+pub fn golden_id(fixture: &GoldenFixture, scale: f32) -> String {
+    format!("{}@{}x", fixture.id, scale.round() as u32)
+}
+
+/// A fresh off-screen renderer that shares the bundled Tuffy text system.
+#[must_use]
+pub fn golden_renderer() -> PixelRenderer {
+    PixelRenderer::with_shader_registry_and_text_system(
+        &ShaderRegistry::new(),
+        Arc::new(Mutex::new(crate::fonts::text_system())),
+    )
+}
+
+/// Render `fixture.frames` frames at `scale` with `renderer`; return the last.
+///
+/// Pass a fresh [`golden_renderer`] for each fixture: a reused renderer
+/// carries raster-cache state from one fixture into the next.
+#[must_use]
+pub fn render_fixture(
+    renderer: &mut PixelRenderer,
+    fixture: &GoldenFixture,
+    scale: f32,
+) -> image::RgbaImage {
+    assert!(
+        fixture.frames >= 1,
+        "fixture `{}` must render at least one frame",
+        fixture.id,
+    );
+    let mut frame = renderer.render_to_image(
+        &fixture.primitives,
+        &fixture.boundary_slices,
+        fixture.logical_size,
+        scale,
+    );
+    for _ in 1..fixture.frames {
+        frame = renderer.render_to_image(
+            &fixture.primitives,
+            &fixture.boundary_slices,
+            fixture.logical_size,
+            scale,
+        );
+    }
+    frame
+}

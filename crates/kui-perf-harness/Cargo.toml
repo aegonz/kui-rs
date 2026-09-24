@@ -1,0 +1,61 @@
+[package]
+name = "kui-perf-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "End-to-end performance harness for KUI — drives whole-frame workloads against either an offscreen wgpu device or a real winit window, aggregates FrameMetrics into JSON for the `cargo perfcheck app` gate."
+license.workspace = true
+repository.workspace = true
+keywords = ["benchmark", "perf", "harness", "kui"]
+categories = ["development-tools::testing"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Always pull in the `metrics` feature — this binary's sole purpose is to
+# collect FrameMetrics, and the feature has zero release impact when the
+# library is built standalone.
+kui = { workspace = true, features = ["metrics", "testing"] }
+kui-test = { workspace = true, features = ["pixels"] }
+anyhow.workspace = true
+kui-perf-schema.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true }
+parking_lot.workspace = true
+pollster.workspace = true
+# Optional heap profiler. Opt in via `--features dhat-heap`; swaps the
+# global allocator to `dhat::Alloc` and writes `dhat-heap.json` on drop.
+# Cannot coexist with `kui::alloc_counter::SystemCountingAllocator` (only
+# one global allocator at a time), so the harness gates the existing
+# counting allocator out under this feature. The dhat output identifies
+# allocation hot-spots by call site — used to answer "where do
+# chart_grid_stress's ~4,500 allocs/frame actually come from" (A16
+# scoping; plan task #98).
+dhat = { version = "0.3", optional = true }
+
+[features]
+default = []
+# Optional puffin profiling backend. When enabled, the harness can start a
+# `puffin_http` server alongside the bench run so an external `puffin_viewer`
+# can attach to the same process.
+profile-with-puffin = ["kui/profile-with-puffin"]
+# Opt-in heap profiler. When enabled, the harness's global allocator is
+# replaced with `dhat::Alloc` and `dhat::Profiler` writes `dhat-heap.json`
+# to the cwd on shutdown. Use a small `--frames` count (e.g., 30) since
+# dhat adds significant per-allocation overhead. Inspect the output with
+# `https://nnethercote.github.io/dh_view/dh_view.html`. See plan task
+# #98 (A16 scoping).
+dhat-heap = ["dep:dhat"]
+
+[[bin]]
+name = "kui-perf-harness"
+path = "src/main.rs"
+
+[lib]
+name = "kui_perf_harness"
+path = "src/lib.rs"

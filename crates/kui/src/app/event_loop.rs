@@ -1,0 +1,2817 @@
+//! Winit event loop handler implementation.
+//!
+//! This module provides [`AppHandler`], which implements winit's
+//! [`ApplicationHandler`] trait to process OS events and manage windows.
+//!
+//! # Architecture
+//!
+//! The main thread ONLY handles event routing. All rendering happens
+//! on per-window tokio tasks.
+//!
+//! ```text
+//! Main Thread (winit)                    Tokio Tasks
+//! ┌─────────────────────┐               ┌─────────────────────┐
+//! │ AppHandler          │               │ WindowTask (per win)│
+//! │                     │               │                     │
+//! │ event_tx.send() ────────────────►   │ event_rx.recv()     │
+//! │ (fire & forget)     │               │ handle_input()      │
+//! │                     │               │ rebuild/layout      │
+//! │ Never blocks on     │               │ render_primitives() │
+//! │ rendering           │               │ present()           │
+//! └─────────────────────┘               └─────────────────────┘
+//! ```
+
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
+use rustc_hash::FxHashMap;
+use tokio::sync::mpsc;
+
+/// One entry in [`App`](super::App)'s root-environment installer list.
+///
+/// Carries a runtime [`TypeId`] alongside an `Arc`-shared value so the same
+/// instance can be installed into every new window's root environment
+/// without cloning the underlying data.
+#[derive(Clone)]
+pub struct EnvEntry {
+    /// `TypeId::of::<T>()` for the value being installed.
+    pub type_id: TypeId,
+    /// `Arc<T>` upcast to `Arc<dyn Any + Send + Sync>`.
+    pub value: Arc<dyn Any + Send + Sync>,
+}
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{Ime, WindowEvent as WinitWindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::monitor::MonitorHandle;
+use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
+
+use super::window_task::{WindowTask, WindowTaskConfig};
+use crate::accessibility::AccessKitWinitAdapter;
+use crate::component::{
+    EventTimestamp, InputEvent, PointerGestureEvent, PointerGesturePhase, PointerSignalEvent,
+};
+use crate::environment::{SystemColorScheme, ThemeMode};
+use crate::event::{
+    AppCommand, AppControlEvent, ControlChannelsTx, MOMENTUM_PHASE_HANDOFF_WINDOW,
+    PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
+    WheelSequenceKind, WindowEvent, WindowGeometry, create_window_channel,
+};
+use crate::graphics::{GraphicsContext, WindowSurface};
+use crate::input::{
+    Key, KeyboardEvent, Modifiers, MouseButton, NamedKey, PhysicalKey, ScrollDelta,
+};
+use crate::layout::Size;
+use crate::lifecycle::RuntimeContext;
+use crate::view_host::ViewContainer;
+use crate::window::{
+    DisplayInfo, OpenWindowResponse, SharedWindowSessionStore, WindowController, WindowError,
+    WindowHandle, WindowId, WindowInstancePolicy, WindowManager, WindowMonitorIdentity,
+    WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize, WindowPosition,
+    WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler, WindowSessionId,
+    WindowSessionState, clear_window_focus_state, set_current_window,
+};
+
+/// Main event handler implementing winit's application handler trait.
+///
+/// `AppHandler` is minimal - it only routes events to window tasks.
+/// All rendering happens on per-window tokio tasks.
+///
+/// # Responsibilities
+///
+/// - Create windows and spawn their async tasks
+/// - Route events to window tasks via channels (fire-and-forget)
+/// - Handle app-level commands (exit, create window)
+///
+/// # What It Does NOT Do
+///
+/// - Rendering (done by WindowTask)
+/// - Layout (done by WindowTask)
+/// - Component tree management (done by WindowTask)
+pub struct AppHandler {
+    /// Shared GPU context for creating window surfaces.
+    graphics: GraphicsContext,
+
+    /// Registry of open windows and their event channels.
+    windows: WindowManager,
+
+    /// Registered app window scenes by kind.
+    window_scenes: FxHashMap<crate::window::WindowKind, WindowSceneDefinition>,
+
+    /// App-facing session lifecycle store.
+    session_store: SharedWindowSessionStore,
+
+    /// Controller installed into each window environment and session context.
+    window_controller: WindowController,
+
+    /// Control plane channels for app-level communication.
+    channels: ControlChannelsTx,
+
+    /// KUI runtime context for spawning window tasks and mounted view work.
+    runtime_context: RuntimeContext,
+
+    /// Window sessions waiting to be created on next `resumed` event.
+    pending_windows: Vec<PendingWindowOpen>,
+
+    /// Whether initial windows have been created.
+    initialized: bool,
+
+    /// Current state of modifier keys (Shift, Ctrl, Alt, Super).
+    current_modifiers: Modifiers,
+
+    /// Last cursor position per window (for mouse button events).
+    cursor_positions: rustc_hash::FxHashMap<WindowId, (f32, f32)>,
+
+    /// Per-window phase classifier for winit's shared wheel callback.
+    /// Besides the direct finger transaction it recognizes macOS's adjacent
+    /// momentum transaction, whose `momentumPhase` is exposed by winit as a
+    /// second Started/Moved/Ended sequence. See [`MouseWheelSequence`].
+    mouse_wheel_sequences: rustc_hash::FxHashMap<WindowId, MouseWheelSequence>,
+
+    /// App-level environment installers applied to every new window's root
+    /// environment. Shared via `Arc` so this handler can hand windows the
+    /// same instances without cloning the underlying data.
+    env_entries: Arc<Vec<EnvEntry>>,
+
+    /// Optional clipboard backend override installed on every new window's
+    /// container. `None` keeps the container's default (`MemoryClipboardService`).
+    clipboard_override: Option<Arc<dyn crate::app::ClipboardService>>,
+
+    /// Optional app observer for durable window-session persistence.
+    session_observer: Option<WindowSessionChangeHandler>,
+
+    /// Snapshot of user shader registrations sealed at `App::run()`. Each
+    /// new window's renderer compiles a pipeline per registered shader.
+    shader_registry: crate::render::ShaderRegistry,
+}
+
+struct PendingWindowOpen {
+    request: WindowOpenRequest,
+    response: Option<OpenWindowResponse>,
+}
+
+pub(super) struct AppHandlerConfig {
+    pub(super) graphics: GraphicsContext,
+    pub(super) channels: ControlChannelsTx,
+    pub(super) runtime_context: RuntimeContext,
+    pub(super) window_scenes: FxHashMap<crate::window::WindowKind, WindowSceneDefinition>,
+    pub(super) initial_windows: Vec<WindowOpenRequest>,
+    pub(super) session_store: SharedWindowSessionStore,
+    pub(super) window_controller: WindowController,
+    pub(super) env_entries: Arc<Vec<EnvEntry>>,
+    pub(super) session_observer: Option<WindowSessionChangeHandler>,
+    pub(super) clipboard_override: Option<Arc<dyn crate::app::ClipboardService>>,
+    pub(super) shader_registry: crate::render::ShaderRegistry,
+}
+
+#[derive(Clone)]
+struct ResolvedPlacement {
+    position: Option<WindowPosition>,
+    monitor: Option<WindowMonitorIdentity>,
+    monitor_handle: Option<MonitorHandle>,
+}
+
+/// Inputs `AppHandler::build_view_container` needs to construct the
+/// per-window [`ViewContainer`] and its session context. Bundled to
+/// keep the helper under the clippy `too_many_arguments` cap.
+struct ViewContainerInputs<'a> {
+    definition: &'a WindowSceneDefinition,
+    kind: &'a crate::window::WindowKind,
+    session_id: WindowSessionId,
+    payload: Option<serde_json::Value>,
+    restored: bool,
+    redraw_tx: mpsc::Sender<()>,
+}
+
+/// Fires when assistive technology connects to the window (audit G7).
+///
+/// Latches the per-window activation flag the container's accessibility
+/// gate reads, then pokes a redraw so the next produced frame emits one
+/// full `TreeUpdate`. Returning `None` leaves the platform adapter in
+/// placeholder state; kui only ever emits full trees, so that first
+/// post-activation `update_if_active` is exactly the full update the
+/// deferred-activation contract requires. May be called on any thread —
+/// both the atomic store and `Window::request_redraw` are thread-safe.
+struct AccessibilityActivationHandler {
+    active: Arc<std::sync::atomic::AtomicBool>,
+    window: Arc<Window>,
+}
+
+impl ActivationHandler for AccessibilityActivationHandler {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        self.active
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Wake the producer: the redraw arrives as an input-class wake, so
+        // the clean-frame gate cannot skip the frame that pushes the
+        // initial tree.
+        self.window.request_redraw();
+        None
+    }
+}
+
+struct AccessibilityActionHandler {
+    event_tx: crate::event::WindowEventTx,
+}
+
+impl ActionHandler for AccessibilityActionHandler {
+    fn do_action(&mut self, request: ActionRequest) {
+        let _ = self
+            .event_tx
+            .send(WindowEvent::AccessibilityAction(request));
+    }
+}
+
+/// Fires when assistive technology disconnects, un-latching the
+/// activation flag so the producer stops building tree updates. The
+/// macOS adapter never delivers this (its `SubclassingAdapter` ignores
+/// the deactivation handler); there a once-activated window keeps
+/// building updates — exactly the pre-G7 behavior — while Windows/Unix
+/// adapters do deactivate and reclaim the win.
+struct AccessibilityDeactivationHandler {
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DeactivationHandler for AccessibilityDeactivationHandler {
+    fn deactivate_accessibility(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl AppHandler {
+    /// Creates a new event handler.
+    ///
+    /// # Arguments
+    ///
+    /// * `graphics` - The shared GPU context
+    /// * `channels` - Control plane channels for the async runtime
+    /// * `runtime_context` - Runtime context for spawning tasks
+    /// * `initial_windows` - Windows to create on startup
+    pub fn new(config: AppHandlerConfig) -> Self {
+        let AppHandlerConfig {
+            graphics,
+            channels,
+            runtime_context,
+            window_scenes,
+            initial_windows,
+            session_store,
+            window_controller,
+            env_entries,
+            session_observer,
+            clipboard_override,
+            shader_registry,
+        } = config;
+        Self {
+            graphics,
+            windows: WindowManager::new(),
+            window_scenes,
+            session_store,
+            window_controller,
+            channels,
+            runtime_context,
+            pending_windows: initial_windows
+                .into_iter()
+                .map(|request| PendingWindowOpen {
+                    request,
+                    response: None,
+                })
+                .collect(),
+            initialized: false,
+            current_modifiers: Modifiers::empty(),
+            cursor_positions: rustc_hash::FxHashMap::default(),
+            mouse_wheel_sequences: rustc_hash::FxHashMap::default(),
+            env_entries,
+            clipboard_override,
+            session_observer,
+            shader_registry,
+        }
+    }
+
+    /// Creates a window and spawns its async task.
+    ///
+    /// This method:
+    /// 1. Creates a winit window
+    /// 2. Creates a GPU surface (must be on main thread for macOS)
+    /// 3. Creates event channel
+    /// 4. Spawns WindowTask on tokio (transfers surface ownership)
+    /// 5. Registers minimal window entry for event routing
+    fn create_window(&mut self, event_loop: &ActiveEventLoop, pending: PendingWindowOpen) {
+        let PendingWindowOpen { request, response } = pending;
+        let kind = request.kind().clone();
+        let Some(definition) = self.window_scenes.get(&kind).cloned() else {
+            respond_open(response, Err(WindowError::UnknownKind(kind)));
+            return;
+        };
+
+        if let Some(handle) = self.try_reactivate_singleton(&kind, &definition, request.options()) {
+            respond_open(response, Ok(handle));
+            return;
+        }
+
+        let (kind, mut options, payload, requested_session_id, restored) = request.into_parts();
+        let resolved_placement = Self::resolve_placement(event_loop, &options);
+        options.position = resolved_placement.position;
+        options.monitor = resolved_placement.monitor.clone();
+        let session_id = requested_session_id.unwrap_or_else(WindowSessionId::next);
+        self.session_store.write().insert_opening(
+            session_id,
+            kind.clone(),
+            definition.policy,
+            options.clone(),
+            payload.clone(),
+        );
+
+        let attrs = Self::build_window_attributes(&options, &resolved_placement);
+        let window = Self::create_native_window(event_loop, attrs, &options, &resolved_placement);
+        let id = WindowId::next();
+
+        let (event_tx, event_rx) = create_window_channel();
+        #[cfg(feature = "testing")]
+        crate::window::injector::register(session_id, event_tx.clone(), window.clone());
+        // Per-window AT-activation latch (audit G7): starts inactive; the
+        // activation handler flips it on AT connect, the container's
+        // accessibility gate reads it each frame, and `update_if_active`
+        // below it never sees a discarded eager build again.
+        let a11y_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accessibility_adapter = AccessKitWinitAdapter::with_direct_handlers(
+            event_loop,
+            window.as_ref(),
+            AccessibilityActivationHandler {
+                active: Arc::clone(&a11y_active),
+                window: window.clone(),
+            },
+            AccessibilityActionHandler {
+                event_tx: event_tx.clone(),
+            },
+            AccessibilityDeactivationHandler {
+                active: Arc::clone(&a11y_active),
+            },
+        );
+        window.set_visible(true);
+
+        let surface = WindowSurface::new(
+            &self.graphics,
+            window.clone(),
+            options.latency_profile.low_latency_present_mode(),
+            &self.shader_registry,
+        );
+        self.windows
+            .insert(id, window.clone(), event_tx, accessibility_adapter);
+
+        let (redraw_tx, redraw_rx) = mpsc::channel::<()>(16);
+        // Clone for the render thread before the sender moves into the
+        // container's scheduler: the render thread pings it to request a
+        // re-produce after a transiently skipped present.
+        let render_redraw_tx = redraw_tx.clone();
+        let (mut container, size) = self.build_view_container(
+            ViewContainerInputs {
+                definition: &definition,
+                kind: &kind,
+                session_id,
+                payload,
+                restored,
+                redraw_tx,
+            },
+            &mut options,
+            event_loop,
+            &window,
+        );
+        container.set_accessibility_activation(a11y_active);
+
+        if let Some(info) = DisplayInfo::for_window(window.as_ref()) {
+            let safe_for_immediate = info.is_high_refresh_capable();
+            if let Some(entry) = self.windows.get(id) {
+                *entry.last_display_info.borrow_mut() = Some(info);
+                // Now that the window is placed on a screen, send the
+                // ground-truth display caps to the window task so the present
+                // mode is reconciled. `WindowSurface::new` had to pick a mode
+                // before placement (optimistic on macOS — see surface.rs), so
+                // this corrects it on the next frame. The event is buffered on
+                // the channel and drained by the task on startup.
+                let _ = entry
+                    .event_tx
+                    .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
+            }
+        }
+
+        let mut task = WindowTask::new(WindowTaskConfig {
+            id,
+            session_id,
+            window: window.clone(),
+            surface,
+            container,
+            event_rx,
+            redraw_rx,
+            redraw_tx: render_redraw_tx,
+            command_tx: self.channels.command_tx.clone(),
+            size,
+            default_font_family: self.graphics.default_font_family.clone(),
+            latency_profile: options.latency_profile,
+            // Seed the produce-loop rate cap from the creation monitor
+            // (audit C3) — the same source `handle_moved` /
+            // `handle_scale_factor_changed` use later. The container's
+            // animation hint is seeded the same way in
+            // `build_view_container`; only this task-side seed was
+            // missing, leaving never-moved windows producing at the
+            // 120 Hz default on 60 Hz displays.
+            frame_interval: animation_frame_interval_for_window(&window),
+            // Share the live device/queue/text-system (cloned `Arc`s) and a
+            // shallow shader-registry clone so the window task can build a
+            // UI-thread offscreen renderer for devtools screenshots without
+            // touching the render thread.
+            #[cfg(feature = "devtools")]
+            screenshot_gpu: Some(crate::devtools::ScreenshotGpu {
+                device: Arc::clone(&self.graphics.device),
+                queue: Arc::clone(&self.graphics.queue),
+                text_system: Arc::clone(&self.graphics.text_system),
+                shader_registry: self.shader_registry.clone(),
+            }),
+        });
+        task.set_scale_factor(window.scale_factor());
+
+        self.record_window_open(session_id, id, window.as_ref());
+        self.maybe_start_devtools(&mut task);
+        self.spawn_window_task(task, id);
+        window.request_redraw();
+        if options.focus_on_open {
+            Self::focus_window_with_attention(window.as_ref());
+        }
+
+        let _ = self
+            .channels
+            .control_tx
+            .send(AppControlEvent::WindowCreated { session_id });
+        respond_open(
+            response,
+            Ok(WindowHandle::new(
+                session_id,
+                kind,
+                self.window_controller.clone(),
+            )),
+        );
+    }
+
+    /// If `kind` is a [`Singleton`](WindowInstancePolicy::Singleton)
+    /// already represented in the session store, focus the existing
+    /// session (when the new request asked for focus-on-open) and
+    /// return a handle to it. Otherwise return `None` so the caller
+    /// proceeds with a fresh window creation.
+    fn try_reactivate_singleton(
+        &mut self,
+        kind: &crate::window::WindowKind,
+        definition: &WindowSceneDefinition,
+        request_options: &crate::window::WindowOptions,
+    ) -> Option<WindowHandle> {
+        if definition.policy != WindowInstancePolicy::Singleton {
+            return None;
+        }
+        let existing = self.session_store.read().open_singleton(kind)?;
+        if request_options.focus_on_open {
+            let _ = self.focus_session(existing.id);
+        }
+        Some(WindowHandle::new(
+            existing.id,
+            existing.kind,
+            self.window_controller.clone(),
+        ))
+    }
+
+    /// Assemble the winit [`WindowAttributes`] from user-facing
+    /// [`WindowOptions`] plus the already-resolved monitor placement.
+    fn build_window_attributes(
+        options: &crate::window::WindowOptions,
+        placement: &ResolvedPlacement,
+    ) -> WindowAttributes {
+        let preferred_theme =
+            options
+                .theme_controller
+                .as_ref()
+                .and_then(|controller| match controller.mode() {
+                    ThemeMode::System => None,
+                    ThemeMode::Light => Some(winit::window::Theme::Light),
+                    ThemeMode::Dark => Some(winit::window::Theme::Dark),
+                });
+        let mut attrs = WindowAttributes::default()
+            .with_title(&options.title)
+            .with_inner_size(winit::dpi::LogicalSize::new(options.width, options.height))
+            .with_resizable(options.resizable)
+            .with_theme(preferred_theme)
+            .with_visible(false);
+        if let Some((min_w, min_h)) = options.min_size {
+            attrs = attrs.with_min_inner_size(winit::dpi::LogicalSize::new(min_w, min_h));
+        }
+        if let Some(position) = options.position {
+            attrs = attrs.with_position(winit::dpi::Position::Logical(
+                winit::dpi::LogicalPosition::new(f64::from(position.x), f64::from(position.y)),
+            ));
+        }
+        match options.presentation {
+            WindowPresentation::Windowed => {}
+            WindowPresentation::Maximized => {
+                attrs = attrs.with_maximized(true);
+            }
+            WindowPresentation::Fullscreen => {
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(
+                    placement.monitor_handle.clone(),
+                )));
+            }
+        }
+        attrs
+    }
+
+    /// Create the native winit window, force its position to the
+    /// caller-requested logical coordinate (a workaround for
+    /// platforms where `WindowAttributes::with_position` is hint-only),
+    /// and apply the requested presentation (windowed/maximized/
+    /// fullscreen).
+    fn create_native_window(
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+        options: &crate::window::WindowOptions,
+        placement: &ResolvedPlacement,
+    ) -> Arc<Window> {
+        let window = event_loop
+            .create_window(attrs)
+            .expect("Failed to create window");
+        let window = Arc::new(window);
+        if let Some(position) = options.position {
+            window.set_outer_position(winit::dpi::Position::Logical(
+                winit::dpi::LogicalPosition::new(f64::from(position.x), f64::from(position.y)),
+            ));
+        }
+        Self::apply_presentation(
+            window.as_ref(),
+            options.presentation,
+            placement.monitor_handle.clone(),
+        );
+        window
+    }
+
+    /// Build the per-window [`ViewContainer`], seeding it with the
+    /// shared env entries, the requested theme controller, the
+    /// initial size, and the monitor's refresh-rate-derived
+    /// animation frame interval. Returns the container plus the
+    /// initial size for downstream [`WindowTaskConfig`] wiring.
+    fn build_view_container(
+        &mut self,
+        inputs: ViewContainerInputs<'_>,
+        options: &mut crate::window::WindowOptions,
+        event_loop: &ActiveEventLoop,
+        window: &Arc<Window>,
+    ) -> (ViewContainer, Size) {
+        let session_context = crate::window::WindowSessionContext::new(
+            inputs.session_id,
+            inputs.kind.clone(),
+            inputs.payload,
+            self.window_controller.clone(),
+            inputs.restored,
+        );
+        let view_factory = inputs.definition.view_factory(session_context);
+        let mut container = ViewContainer::with_runtime_context(
+            view_factory,
+            self.runtime_context.clone(),
+            inputs.redraw_tx,
+        );
+
+        if let Some(clipboard) = self.clipboard_override.clone() {
+            container.set_clipboard(clipboard);
+        }
+
+        for entry in self.env_entries.iter() {
+            container
+                .environment_mut()
+                .insert_dyn(entry.type_id, entry.value.clone());
+        }
+
+        if let Some(controller) = options.theme_controller.take() {
+            let system_scheme = event_loop
+                .system_theme()
+                .map(system_scheme_from_winit)
+                .unwrap_or_default();
+            controller.set_system_color_scheme(system_scheme);
+            container.set_theme_controller(controller);
+        }
+
+        let size = Size::new(options.width as f32, options.height as f32);
+        container.resize(size);
+
+        // Seed the animation/ticker frame_interval from the monitor's
+        // refresh rate. This is a static display hint, not a feedback
+        // signal — real frame pacing comes from `surface.present()`
+        // vsync-blocking in Fifo mode. See the comment on
+        // `ViewContainer::set_animation_frame_interval`.
+        //
+        // The seed value only stays accurate while the window remains on
+        // its initial monitor. When the user drags the window onto a
+        // monitor with a different refresh rate, `handle_moved` /
+        // `handle_scale_factor_changed` re-derive the interval and forward
+        // it to the window task via `WindowEvent::FrameIntervalChanged`.
+        if let Some(interval) = animation_frame_interval_for_window(window) {
+            container.set_animation_frame_interval(interval);
+        }
+
+        (container, size)
+    }
+
+    /// Mark the session as fully open in the session store, seed its
+    /// monitor + presentation snapshots from the live window, and fan
+    /// out to the optional session observer.
+    fn record_window_open(&mut self, session_id: WindowSessionId, id: WindowId, window: &Window) {
+        {
+            let mut store = self.session_store.write();
+            store.mark_open(session_id, id);
+            store.update_monitor(
+                session_id,
+                window
+                    .current_monitor()
+                    .map(|monitor| Self::monitor_identity(&monitor)),
+            );
+            store.update_presentation(session_id, Self::presentation_for_window(window));
+        }
+        self.notify_session_observer();
+    }
+
+    /// Launch the per-window `tokio` task that drives the render loop,
+    /// supervised by the app's [`RuntimeContext`].
+    fn spawn_window_task(&self, task: WindowTask, id: WindowId) {
+        self.runtime_context.spawn_supervised(
+            format!("kui-window-task-{id:?}"),
+            move |shutdown| async move {
+                // `WindowTask::run` is a large future (the full per-window
+                // render loop), past clippy's `large_futures` threshold
+                // (16 KiB on stable). `Box::pin` moves it to the heap so the
+                // outer supervised task stays small and the lint stays clean.
+                Box::pin(task.run(shutdown)).await;
+                Ok::<(), String>(())
+            },
+        );
+    }
+
+    fn modifiers_after_key_event(
+        mut modifiers: Modifiers,
+        key: &Key,
+        state: winit::event::ElementState,
+    ) -> Modifiers {
+        let pressed = state == winit::event::ElementState::Pressed;
+        match key {
+            Key::Named(NamedKey::Shift) => modifiers.shift = pressed,
+            Key::Named(NamedKey::Control) => modifiers.control = pressed,
+            Key::Named(NamedKey::Alt) => modifiers.alt = pressed,
+            Key::Named(NamedKey::Super) => modifiers.super_key = pressed,
+            Key::Character(_) | Key::Named(_) | Key::Unidentified => {}
+        }
+        modifiers
+    }
+
+    fn window_pointer_entered_event(timestamp: EventTimestamp) -> InputEvent {
+        InputEvent::WindowPointerEntered { timestamp }
+    }
+
+    fn resolve_placement(
+        event_loop: &ActiveEventLoop,
+        options: &crate::window::WindowOptions,
+    ) -> ResolvedPlacement {
+        let monitors: Vec<_> = event_loop
+            .available_monitors()
+            .map(|monitor| {
+                let identity = Self::monitor_identity(&monitor);
+                (monitor, identity)
+            })
+            .collect();
+        let selected_index = Self::best_monitor_index(options.monitor.as_ref(), &monitors)
+            .or_else(|| Self::primary_monitor_index(event_loop, &monitors))
+            .or_else(|| (!monitors.is_empty()).then_some(0));
+        let (monitor_handle, monitor_identity) = selected_index
+            .and_then(|index| monitors.get(index).cloned())
+            .map_or((None, None), |(handle, identity)| {
+                (Some(handle), Some(identity))
+            });
+
+        let placement = options.current_placement();
+        let resolved = if let Some(monitor) = &monitor_identity {
+            placement.clamped_to_monitor(monitor)
+        } else {
+            placement
+        };
+
+        ResolvedPlacement {
+            position: resolved.position,
+            monitor: resolved.monitor.or(monitor_identity),
+            monitor_handle,
+        }
+    }
+
+    fn best_monitor_index(
+        saved: Option<&WindowMonitorIdentity>,
+        monitors: &[(MonitorHandle, WindowMonitorIdentity)],
+    ) -> Option<usize> {
+        let saved = saved?;
+        monitors
+            .iter()
+            .enumerate()
+            .map(|(index, (_, identity))| (index, identity.match_score(saved)))
+            .filter(|(_, score)| *score > 0)
+            .max_by_key(|(_, score)| *score)
+            .map(|(index, _)| index)
+    }
+
+    fn primary_monitor_index(
+        event_loop: &ActiveEventLoop,
+        monitors: &[(MonitorHandle, WindowMonitorIdentity)],
+    ) -> Option<usize> {
+        let primary = event_loop.primary_monitor()?;
+        let primary_identity = Self::monitor_identity(&primary);
+        monitors
+            .iter()
+            .position(|(_, identity)| identity.match_score(&primary_identity) >= 3)
+    }
+
+    fn monitor_identity(monitor: &MonitorHandle) -> WindowMonitorIdentity {
+        let position = monitor.position();
+        let size = monitor.size();
+        WindowMonitorIdentity::new(
+            monitor.name(),
+            WindowPhysicalPosition::new(position.x, position.y),
+            WindowPhysicalSize::new(size.width, size.height),
+            monitor.scale_factor(),
+        )
+    }
+
+    fn apply_presentation(
+        window: &Window,
+        presentation: WindowPresentation,
+        monitor: Option<MonitorHandle>,
+    ) {
+        match presentation {
+            WindowPresentation::Windowed => {
+                window.set_fullscreen(None);
+                window.set_maximized(false);
+            }
+            WindowPresentation::Maximized => {
+                window.set_fullscreen(None);
+                window.set_maximized(true);
+            }
+            WindowPresentation::Fullscreen => {
+                window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+            }
+        }
+    }
+
+    fn presentation_for_window(window: &Window) -> WindowPresentation {
+        if window.fullscreen().is_some() {
+            WindowPresentation::Fullscreen
+        } else if window.is_maximized() {
+            WindowPresentation::Maximized
+        } else {
+            WindowPresentation::Windowed
+        }
+    }
+
+    fn focus_window_with_attention(window: &Window) {
+        window.focus_window();
+        if !window.has_focus() {
+            window.request_user_attention(Some(UserAttentionType::Informational));
+        }
+    }
+
+    fn update_session_window_state(&mut self, session_id: WindowSessionId, window: &Window) {
+        {
+            let mut store = self.session_store.write();
+            store.update_monitor(
+                session_id,
+                window
+                    .current_monitor()
+                    .map(|monitor| Self::monitor_identity(&monitor)),
+            );
+            store.update_presentation(session_id, Self::presentation_for_window(window));
+        }
+        self.notify_session_observer();
+    }
+
+    fn notify_session_observer(&self) {
+        if let Some(observer) = &self.session_observer {
+            Self::notify_observer_with_snapshot(&self.session_store, observer);
+        }
+    }
+
+    /// Snapshot the session store and hand the snapshot to `observer`,
+    /// with the store lock released before the observer runs.
+    ///
+    /// The snapshot is bound first deliberately: written as
+    /// `observer(store.read().snapshot())`, the read guard is a temporary
+    /// inside the call expression and survives ACROSS the observer — which
+    /// persists sessions to disk, on the winit thread, for every
+    /// Moved/Resized/Focus notification. Holding the lock there blocks
+    /// tokio-side readers; with a queued writer, parking_lot's
+    /// non-recursive read lock turns a re-entrant read inside the observer
+    /// into a self-deadlock. Binding drops the guard at the semicolon.
+    fn notify_observer_with_snapshot(
+        store: &SharedWindowSessionStore,
+        observer: &WindowSessionChangeHandler,
+    ) {
+        let snapshot = store.read().snapshot();
+        observer(snapshot);
+    }
+
+    /// Start the devtools socket server (once per process) and wire its
+    /// receiver into `task` so the window task's `select!` loop services
+    /// debug commands.
+    ///
+    /// Guarded by `KUI_DEVTOOLS`; a process-wide latch ensures only the
+    /// first window binds the socket — subsequent windows skip wiring so
+    /// the socket is never stolen.
+    #[cfg(feature = "devtools")]
+    fn maybe_start_devtools(&self, task: &mut WindowTask) {
+        if std::env::var_os("KUI_DEVTOOLS").is_some() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            // Bind the socket for the FIRST devtools window only. A second
+            // window must not rebind (and steal) the socket, so flip the latch
+            // with a compare-exchange and skip wiring on later windows.
+            static SERVED: AtomicBool = AtomicBool::new(false);
+            if SERVED
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let (dtx, drx) = tokio::sync::mpsc::unbounded_channel();
+                let sock = std::env::var_os("KUI_DEVTOOLS_SOCK").map(std::path::PathBuf::from);
+                // `serve()` calls `tokio::spawn`; this runs on the winit thread
+                // outside any runtime, so enter the same runtime handle used to
+                // spawn the window task before calling it.
+                let _enter = self.runtime_context.handle().enter();
+                match crate::devtools::serve(dtx, sock) {
+                    Ok(path) => {
+                        tracing::info!(socket = %path.display(), "devtools channel listening")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "devtools serve failed"),
+                }
+                task.attach_devtools(drx);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "devtools"))]
+    #[allow(clippy::unused_self)]
+    fn maybe_start_devtools(&self, _task: &mut WindowTask) {}
+}
+
+/// Compute the animation-frame interval for `window` from its current
+/// monitor's reported refresh rate.
+///
+/// Returns `None` if the window has no associated monitor (e.g.
+/// off-screen during a drag), if the monitor doesn't report a refresh
+/// rate, or if the reported rate is zero. Callers should keep using the
+/// previously-seeded interval in that case.
+fn animation_frame_interval_for_window(window: &Window) -> Option<std::time::Duration> {
+    window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .and_then(frame_interval_from_millihertz)
+}
+
+/// Log a `kui::display` event when the window's display capabilities have
+/// changed since the last call. Debounces monitor-cross events so we only
+/// emit a log line on actual capability changes rather than on every raw
+/// `Moved` event (which fires continuously during a drag).
+///
+/// Returns `Some(safe_for_immediate)` when capabilities changed and a
+/// `DisplayCapsChanged` event should be sent, or `None` when no change was
+/// detected (or `DisplayInfo::for_window` returned nothing).
+///
+/// Keeping the channel-send at the call site (rather than threading
+/// `event_tx` through here) keeps this function single-purpose —
+/// *detect and log* capability changes — and avoids threading a sender
+/// through a module-private helper. The caller uses the returned
+/// `Option<bool>` (Some only when the cached state actually flipped)
+/// to decide whether to emit `WindowEvent::DisplayCapsChanged`.
+fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>>) -> Option<bool> {
+    let new_info = DisplayInfo::for_window(window)?;
+    let changed = last.borrow().as_ref().is_none_or(|prev| prev != &new_info);
+    if changed {
+        let safe_for_immediate = new_info.is_high_refresh_capable();
+        *last.borrow_mut() = Some(new_info);
+        Some(safe_for_immediate)
+    } else {
+        None
+    }
+}
+
+/// Convert a monitor refresh rate (in milliHertz, the unit winit returns)
+/// to a per-frame `Duration`. Returns `None` for zero — the only
+/// arithmetically dangerous value and also the marker winit uses to
+/// indicate "no rate reported".
+fn frame_interval_from_millihertz(millihz: u32) -> Option<std::time::Duration> {
+    if millihz == 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_secs_f64(
+            1000.0 / f64::from(millihz),
+        ))
+    }
+}
+
+impl ApplicationHandler for AppHandler {
+    /// Called when the application is resumed (or first started).
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.initialized {
+            // Create all pending initial windows
+            let pending = std::mem::take(&mut self.pending_windows);
+            for pending_window in pending {
+                self.create_window(event_loop, pending_window);
+            }
+            self.initialized = true;
+        }
+    }
+
+    /// Handles window-specific events from the OS.
+    ///
+    /// All events are forwarded to the window's async task via channel.
+    /// The main thread never blocks on rendering.
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        winit_id: winit::window::WindowId,
+        event: WinitWindowEvent,
+    ) {
+        // Look up our window ID from winit's ID
+        let Some(id) = self.windows.get_by_winit_id(winit_id) else {
+            return; // Unknown window, ignore
+        };
+        let Some(session_id) = self.session_store.read().session_id_for_window(id) else {
+            return;
+        };
+
+        if let Some(entry) = self.windows.get_mut(id) {
+            entry
+                .accessibility_adapter
+                .process_event(entry.window.as_ref(), &event);
+        }
+
+        match event {
+            WinitWindowEvent::CloseRequested => {
+                self.handle_close_requested(event_loop, id, session_id);
+            }
+            WinitWindowEvent::Resized(size) => self.handle_resized(id, session_id, size),
+            WinitWindowEvent::ScaleFactorChanged {
+                scale_factor,
+                inner_size_writer,
+            } => self.handle_scale_factor_changed(
+                winit_id,
+                session_id,
+                scale_factor,
+                inner_size_writer,
+            ),
+            WinitWindowEvent::RedrawRequested => self.handle_redraw_requested(id),
+            WinitWindowEvent::Occluded(occluded) => self.handle_occluded(id, occluded),
+            WinitWindowEvent::ThemeChanged(theme) => self.handle_theme_changed(id, theme),
+            WinitWindowEvent::Moved(position) => self.handle_moved(id, session_id, position),
+            WinitWindowEvent::CursorMoved { position, .. } => {
+                self.handle_cursor_moved(id, position);
+            }
+            WinitWindowEvent::MouseInput { state, button, .. } => {
+                self.handle_mouse_input(id, state, button);
+            }
+            WinitWindowEvent::MouseWheel { delta, phase, .. } => {
+                self.handle_mouse_wheel(id, delta, phase);
+            }
+            WinitWindowEvent::PinchGesture { delta, phase, .. } => {
+                self.handle_pinch_gesture(id, delta, phase);
+            }
+            WinitWindowEvent::CursorEntered { .. } => self.handle_cursor_entered(id),
+            WinitWindowEvent::CursorLeft { .. } => self.handle_cursor_left(id),
+            WinitWindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => self.handle_keyboard_input(id, key_event),
+            WinitWindowEvent::Ime(ime) => self.handle_ime(id, ime),
+            WinitWindowEvent::ModifiersChanged(modifiers) => {
+                self.current_modifiers = modifiers.state().into();
+            }
+            WinitWindowEvent::Focused(focused) => {
+                self.handle_focused(id, session_id, focused);
+            }
+            WinitWindowEvent::DroppedFile(path) => self.handle_dropped_file(id, path),
+            _ => {}
+        }
+    }
+
+    /// Called when the event loop is about to wait for new events.
+    ///
+    /// Handles app-level commands from the async runtime.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Process all pending commands non-blockingly
+        while let Ok(command) = self.channels.command_rx.try_recv() {
+            match command {
+                AppCommand::OpenWindow { request, response } => {
+                    let pending = PendingWindowOpen {
+                        request,
+                        response: Some(response),
+                    };
+                    if self.initialized {
+                        self.create_window(event_loop, pending);
+                    } else {
+                        self.pending_windows.push(pending);
+                    }
+                }
+
+                // Close a specific window
+                AppCommand::CloseWindow {
+                    session_id,
+                    response,
+                } => {
+                    let result = self.close_session(session_id);
+                    let should_exit = result.is_ok() && self.windows.is_empty();
+                    let _ = response.send(result);
+                    if should_exit {
+                        let _ = self.channels.control_tx.send(AppControlEvent::Exiting);
+                        event_loop.exit();
+                    }
+                }
+
+                AppCommand::FocusWindow {
+                    session_id,
+                    response,
+                } => {
+                    let result = self.focus_session(session_id);
+                    let _ = response.send(result);
+                }
+
+                AppCommand::RequestRedraw {
+                    session_id,
+                    response,
+                } => {
+                    let result = self.session_window_id(session_id).map(|id| {
+                        if let Some(entry) = self.windows.get(id) {
+                            entry.window.request_redraw();
+                        }
+                    });
+                    if let Some(response) = response {
+                        let _ = response.send(result);
+                    }
+                }
+
+                AppCommand::AccessibilityUpdate { session_id, update } => {
+                    if let Ok(id) = self.session_window_id(session_id)
+                        && let Some(entry) = self.windows.get_mut(id)
+                    {
+                        entry.accessibility_adapter.update_if_active(|| update);
+                    }
+                }
+
+                AppCommand::UpdateSessionState {
+                    session_id,
+                    active_scene_id,
+                } => {
+                    self.session_store
+                        .write()
+                        .update_active_scene(session_id, active_scene_id);
+                    self.notify_session_observer();
+                }
+            }
+        }
+    }
+}
+
+impl AppHandler {
+    /// Window close requested (X button, Alt+F4, etc.). Removes the window
+    /// from the manager (drops `event_tx`, closes the channel, prompting the
+    /// `WindowTask` to exit) and signals the async runtime. Exits the event
+    /// loop if this was the last window.
+    fn handle_close_requested(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        session_id: WindowSessionId,
+    ) {
+        self.windows.remove(id);
+        #[cfg(feature = "testing")]
+        crate::window::injector::unregister(session_id);
+        self.cursor_positions.remove(&id);
+        self.mouse_wheel_sequences.remove(&id);
+        self.session_store.write().mark_closed(session_id);
+        self.notify_session_observer();
+        clear_window_focus_state(session_id);
+
+        let _ = self
+            .channels
+            .control_tx
+            .send(AppControlEvent::WindowClosed { session_id });
+
+        if self.windows.is_empty() {
+            let _ = self.channels.control_tx.send(AppControlEvent::Exiting);
+            event_loop.exit();
+        }
+    }
+
+    fn handle_resized(
+        &mut self,
+        id: WindowId,
+        session_id: WindowSessionId,
+        size: PhysicalSize<u32>,
+    ) {
+        let Some(entry) = self.windows.get(id) else {
+            return;
+        };
+        let scale_factor = entry.window.scale_factor();
+        let logical = size.to_logical::<f64>(scale_factor);
+        let logical_width = logical.width.round().max(1.0) as u32;
+        let logical_height = logical.height.round().max(1.0) as u32;
+        let geometry =
+            WindowGeometry::from_logical_pixels(logical_width, logical_height, scale_factor);
+        {
+            let mut store = self.session_store.write();
+            store.update_size(
+                session_id,
+                geometry.logical_width(),
+                geometry.logical_height(),
+            );
+            store.update_monitor(
+                session_id,
+                entry
+                    .window
+                    .current_monitor()
+                    .map(|monitor| Self::monitor_identity(&monitor)),
+            );
+            store.update_presentation(
+                session_id,
+                Self::presentation_for_window(entry.window.as_ref()),
+            );
+        }
+        self.notify_session_observer();
+        let _ = entry.event_tx.send(WindowEvent::Resized { geometry });
+    }
+
+    fn handle_scale_factor_changed(
+        &mut self,
+        winit_id: winit::window::WindowId,
+        session_id: WindowSessionId,
+        scale_factor: f64,
+        mut inner_size_writer: winit::event::InnerSizeWriter,
+    ) {
+        let Some(entry) = self.windows.get_entry_by_winit_id(winit_id) else {
+            return;
+        };
+        let (logical_width, logical_height) = self
+            .session_store
+            .read()
+            .size(session_id)
+            .unwrap_or_else(|| {
+                let physical_size = entry.window.inner_size();
+                let logical = physical_size.to_logical::<f64>(scale_factor);
+                (
+                    logical.width.round().max(1.0) as u32,
+                    logical.height.round().max(1.0) as u32,
+                )
+            });
+        let geometry =
+            WindowGeometry::from_logical_pixels(logical_width, logical_height, scale_factor);
+        let (physical_width, physical_height) = geometry.physical_size();
+        let _ = inner_size_writer
+            .request_inner_size(PhysicalSize::new(physical_width, physical_height));
+        {
+            let mut store = self.session_store.write();
+            store.update_size(
+                session_id,
+                geometry.logical_width(),
+                geometry.logical_height(),
+            );
+            store.update_monitor(
+                session_id,
+                entry
+                    .window
+                    .current_monitor()
+                    .map(|monitor| Self::monitor_identity(&monitor)),
+            );
+            store.update_presentation(
+                session_id,
+                Self::presentation_for_window(entry.window.as_ref()),
+            );
+        }
+        self.notify_session_observer();
+        let _ = entry
+            .event_tx
+            .send(WindowEvent::ScaleFactorChanged { geometry });
+        // A scale-factor change almost always implies the window crossed
+        // onto a monitor with a different refresh rate — re-seed the
+        // animation/ticker hint so timing-based components (text-field
+        // blink, animations) pace correctly on the new display.
+        if let Some(interval) = animation_frame_interval_for_window(entry.window.as_ref()) {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::FrameIntervalChanged { interval });
+        }
+        if let Some(safe_for_immediate) =
+            log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info)
+        {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
+        }
+    }
+
+    fn handle_redraw_requested(&self, id: WindowId) {
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry.event_tx.send(WindowEvent::RedrawRequested);
+        }
+    }
+
+    /// Window visibility changed (covered by another window, off-screen,
+    /// minimized). While occluded, the `WindowTask` suspends rendering so
+    /// the loop doesn't spin on `surface.get_current_texture` returning
+    /// `Outdated` and the post-frame self-re-request rebounding.
+    fn handle_occluded(&self, id: WindowId, occluded: bool) {
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry.event_tx.send(WindowEvent::Occluded { occluded });
+        }
+    }
+
+    fn handle_theme_changed(&self, id: WindowId, theme: winit::window::Theme) {
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry.event_tx.send(WindowEvent::ThemeChanged {
+                scheme: system_scheme_from_winit(theme),
+            });
+        }
+    }
+
+    fn handle_moved(
+        &mut self,
+        id: WindowId,
+        session_id: WindowSessionId,
+        position: PhysicalPosition<i32>,
+    ) {
+        let Some(entry) = self.windows.get(id) else {
+            return;
+        };
+        let scale_factor = entry.window.scale_factor();
+        let logical = position.to_logical::<f64>(scale_factor);
+        {
+            let mut store = self.session_store.write();
+            store.update_position(
+                session_id,
+                Some(WindowPosition::new(
+                    logical.x.round() as i32,
+                    logical.y.round() as i32,
+                )),
+            );
+            store.update_monitor(
+                session_id,
+                entry
+                    .window
+                    .current_monitor()
+                    .map(|monitor| Self::monitor_identity(&monitor)),
+            );
+            store.update_presentation(
+                session_id,
+                Self::presentation_for_window(entry.window.as_ref()),
+            );
+        }
+        self.notify_session_observer();
+        // If the move took the window onto a monitor with a different
+        // refresh rate, the cached animation-frame interval is now stale.
+        // Re-derive and forward — `FrameIntervalChanged` coalesces on the
+        // queue so rapid drags collapse to a single update.
+        if let Some(interval) = animation_frame_interval_for_window(entry.window.as_ref()) {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::FrameIntervalChanged { interval });
+        }
+        // Forward display capability changes for adaptive present-mode.
+        // `DisplayCapsChanged` coalesces on the queue so rapid drags across
+        // monitors collapse to the final state. The `safe_for_immediate` flag
+        // is only sent when the capability actually changed, so this is
+        // already debounced by `log_display_change_if_new`.
+        if let Some(safe_for_immediate) =
+            log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info)
+        {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
+        }
+    }
+
+    fn handle_cursor_moved(&mut self, id: WindowId, position: PhysicalPosition<f64>) {
+        let Some(entry) = self.windows.get(id) else {
+            return;
+        };
+        let scale_factor = entry.window.scale_factor();
+        let logical: winit::dpi::LogicalPosition<f64> = position.to_logical(scale_factor);
+        let (lx, ly) = (logical.x as f32, logical.y as f32);
+        self.cursor_positions.insert(id, (lx, ly));
+
+        let _ = entry
+            .event_tx
+            .send(WindowEvent::Input(InputEvent::MouseMoved {
+                x: lx,
+                y: ly,
+                timestamp: EventTimestamp::now(),
+            }));
+    }
+
+    fn handle_mouse_input(
+        &self,
+        id: WindowId,
+        state: winit::event::ElementState,
+        button: winit::event::MouseButton,
+    ) {
+        let (x, y) = self
+            .cursor_positions
+            .get(&id)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let pressed = matches!(state, winit::event::ElementState::Pressed);
+        let mouse_button: MouseButton = button.into();
+
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::Input(InputEvent::MouseButton {
+                    button: mouse_button,
+                    pressed,
+                    modifiers: self.current_modifiers,
+                    x,
+                    y,
+                    timestamp: EventTimestamp::now(),
+                }));
+        }
+    }
+
+    /// Route a winit `MouseWheel` event to either a discrete pointer signal or
+    /// an ordered direct-plus-momentum sequence envelope.
+    ///
+    /// # Classification heuristic
+    ///
+    /// Winit collapses three platform inputs into `MouseWheel`:
+    ///
+    /// 1. Discrete mouse-wheel ticks — always
+    ///    [`winit::event::MouseScrollDelta::LineDelta`] on every
+    ///    platform. `phase` is hardcoded to
+    ///    [`winit::event::TouchPhase::Moved`] on Windows/X11; macOS
+    ///    falls through to `Moved` for a regular wheel because neither
+    ///    the NSEvent `phase()` nor `momentumPhase()` are set.
+    /// 2. Trackpad / precision-scroll deltas without a direct finger
+    ///    lifecycle — [`winit::event::MouseScrollDelta::PixelDelta`]. On
+    ///    macOS, winit maps momentum-phase Began/Ended to
+    ///    `TouchPhase::Started/Ended`, so the OS tail is itself phase-shaped.
+    /// 3. Trackpad pan/zoom with explicit lifecycle —
+    ///    `PixelDelta` with `TouchPhase::Started/Ended/Cancelled`.
+    ///    macOS produces this on a two-finger swipe (see
+    ///    `platform_impl/macos/view.rs` — `scrollWheel:` maps NSEvent
+    ///    `phase` Began→Started and Ended→Ended).
+    ///
+    /// We treat the direct finger part of case (3) as a stateful gesture: a
+    /// `Started` opens a latch, subsequent `PixelDelta` events become Updates,
+    /// and `Ended`/`Cancelled` closes it. An adjacent macOS momentum sequence
+    /// retains its pointer-signal payload but carries the direct sequence's
+    /// stable ID and an explicit momentum phase. The container can therefore
+    /// keep source ownership without opening a second gesture latch or seeding
+    /// duplicate synthetic decay.
+    ///
+    /// ## Platform support
+    ///
+    /// - **macOS:** full gesture support (trackpad two-finger swipe →
+    ///   `PointerGestureEvent`; regular mouse wheel →
+    ///   `PointerSignalEvent::Scroll`).
+    /// - **Wayland:** partial — emits PixelDelta plus phase, so this
+    ///   heuristic should fire on libinput trackpad gestures, though
+    ///   that path is untested here.
+    /// - **Windows / X11:** wheel-only. `LineDelta + Moved` always
+    ///   routes to the discrete signal channel.
+    fn handle_mouse_wheel(
+        &mut self,
+        id: WindowId,
+        delta: winit::event::MouseScrollDelta,
+        phase: winit::event::TouchPhase,
+    ) {
+        let (x, y) = self
+            .cursor_positions
+            .get(&id)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let timestamp = EventTimestamp::now();
+        let Some(scale_factor) = self
+            .windows
+            .get(id)
+            .map(|entry| entry.window.scale_factor())
+        else {
+            return;
+        };
+        let scroll_delta = logical_scroll_delta(delta, scale_factor);
+        let dispatch = self.mouse_wheel_sequences.entry(id).or_default().classify(
+            &delta,
+            phase,
+            timestamp.instant,
+        );
+
+        if let Some(entry) = self.windows.get(id) {
+            for output in mouse_wheel_outputs(dispatch, scroll_delta, x, y, timestamp) {
+                let event = match output {
+                    MouseWheelOutput::Signal(signal) => WindowEvent::PointerSignal(signal),
+                    MouseWheelOutput::Sequence(sequence) => WindowEvent::WheelSequence(sequence),
+                };
+                let _ = entry.event_tx.send(event);
+            }
+        }
+    }
+
+    /// Trackpad pinch-to-zoom gesture (macOS).
+    ///
+    /// Winit emits this through a dedicated path — `magnifyWithEvent:`
+    /// in the macOS platform impl. We route it to the stateful
+    /// pointer-gesture channel as a pan-zoom with non-zero
+    /// `scale_delta` and zero pan, translating Started/Ended/Cancelled into
+    /// the latch lifecycle so a pinch behaves like a `PanZoom*` gesture
+    /// from the container's perspective.
+    ///
+    /// The wheel-side [`MouseWheelSequence`] tracker is intentionally
+    /// NOT mutated here: the container owns one source-tagged direct-gesture
+    /// latch and resolves overlap between a pinch and concurrent wheel-pan by
+    /// cancelling the previous owner before routing the second `Start`. The
+    /// tracker is purely a wheel-side classifier for `PixelDelta + Moved`
+    /// events.
+    fn handle_pinch_gesture(&self, id: WindowId, delta: f64, phase: winit::event::TouchPhase) {
+        let (x, y) = self
+            .cursor_positions
+            .get(&id)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let timestamp = EventTimestamp::now();
+
+        let event = match phase {
+            winit::event::TouchPhase::Started => {
+                PointerGestureEvent::PanZoomStart { x, y, timestamp }
+            }
+            winit::event::TouchPhase::Moved => PointerGestureEvent::PanZoomUpdate {
+                pan_delta: (0.0, 0.0),
+                scale_delta: delta as f32,
+                x,
+                y,
+                timestamp,
+            },
+            winit::event::TouchPhase::Ended => PointerGestureEvent::PanZoomEnd { x, y, timestamp },
+            winit::event::TouchPhase::Cancelled => {
+                PointerGestureEvent::PanZoomCancel { x, y, timestamp }
+            }
+        };
+
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry.event_tx.send(WindowEvent::PointerGesture(event));
+        }
+    }
+
+    fn handle_cursor_entered(&self, id: WindowId) {
+        if let Some(entry) = self.windows.get(id) {
+            let event = Self::window_pointer_entered_event(EventTimestamp::now());
+            let _ = entry.event_tx.send(WindowEvent::Input(event));
+        }
+    }
+
+    fn handle_cursor_left(&mut self, id: WindowId) {
+        self.cursor_positions.remove(&id);
+        if let Some(sequence) = self.mouse_wheel_sequences.get_mut(&id) {
+            sequence.reset();
+        }
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::Input(InputEvent::MouseLeft {
+                    timestamp: EventTimestamp::now(),
+                }));
+        }
+    }
+
+    fn handle_keyboard_input(&mut self, id: WindowId, key_event: winit::event::KeyEvent) {
+        let winit::event::KeyEvent {
+            physical_key,
+            logical_key,
+            text,
+            state,
+            repeat,
+            ..
+        } = key_event;
+        let key: Key = logical_key.into();
+        let physical_key: PhysicalKey = physical_key.into();
+        let text = text.map(|s| s.to_string());
+        let event_modifiers = Self::modifiers_after_key_event(self.current_modifiers, &key, state);
+        self.current_modifiers = event_modifiers;
+
+        let keyboard_event = match state {
+            winit::event::ElementState::Pressed => KeyboardEvent::Pressed {
+                key,
+                physical_key,
+                modifiers: event_modifiers,
+                repeat,
+                text,
+            },
+            winit::event::ElementState::Released => KeyboardEvent::Released {
+                key,
+                physical_key,
+                modifiers: event_modifiers,
+            },
+        };
+
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::Input(InputEvent::Keyboard {
+                    event: keyboard_event,
+                    timestamp: EventTimestamp::now(),
+                }));
+        }
+    }
+
+    fn handle_ime(&self, id: WindowId, ime: Ime) {
+        let Some(entry) = self.windows.get(id) else {
+            return;
+        };
+        let timestamp = EventTimestamp::now();
+        let input = match ime {
+            Ime::Preedit(preedit, cursor) => InputEvent::ImeComposition {
+                preedit,
+                cursor,
+                timestamp,
+            },
+            Ime::Commit(text) => InputEvent::ImeCommit { text, timestamp },
+            Ime::Enabled => InputEvent::ImeEnabled { timestamp },
+            Ime::Disabled => InputEvent::ImeDisabled { timestamp },
+        };
+        let _ = entry.event_tx.send(WindowEvent::Input(input));
+    }
+
+    fn handle_focused(&mut self, id: WindowId, session_id: WindowSessionId, focused: bool) {
+        if focused {
+            set_current_window(Some(session_id));
+            self.session_store
+                .write()
+                .set_focused_session(Some(session_id));
+        } else {
+            clear_window_focus_state(session_id);
+            self.session_store.write().set_focused_session(None);
+            if let Some(sequence) = self.mouse_wheel_sequences.get_mut(&id) {
+                sequence.reset();
+            }
+        }
+        if let Some(window) = self.windows.get(id).map(|entry| entry.window.clone()) {
+            self.update_session_window_state(session_id, window.as_ref());
+        } else {
+            self.notify_session_observer();
+        }
+
+        if let Some(entry) = self.windows.get(id) {
+            let timestamp = EventTimestamp::now();
+            let event = if focused {
+                InputEvent::WindowFocusGained { timestamp }
+            } else {
+                InputEvent::WindowFocusLost { timestamp }
+            };
+            let _ = entry.event_tx.send(WindowEvent::Input(event));
+            if focused {
+                let event = Self::window_pointer_entered_event(EventTimestamp::now());
+                let _ = entry.event_tx.send(WindowEvent::Input(event));
+            }
+        }
+    }
+
+    /// OS file-drop — a path was dragged onto the window from another
+    /// application (Finder, Explorer, etc.).
+    fn handle_dropped_file(&self, id: WindowId, path: std::path::PathBuf) {
+        let (x, y) = self
+            .cursor_positions
+            .get(&id)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry
+                .event_tx
+                .send(WindowEvent::Input(InputEvent::FileDropped {
+                    path,
+                    x,
+                    y,
+                    timestamp: EventTimestamp::now(),
+                }));
+        }
+    }
+
+    fn close_session(&mut self, session_id: WindowSessionId) -> Result<(), WindowError> {
+        let id = self.session_window_id(session_id)?;
+        self.windows.remove(id);
+        #[cfg(feature = "testing")]
+        crate::window::injector::unregister(session_id);
+        self.cursor_positions.remove(&id);
+        self.mouse_wheel_sequences.remove(&id);
+        self.session_store.write().mark_closed(session_id);
+        self.notify_session_observer();
+        clear_window_focus_state(session_id);
+
+        let _ = self
+            .channels
+            .control_tx
+            .send(AppControlEvent::WindowClosed { session_id });
+        Ok(())
+    }
+
+    fn focus_session(&self, session_id: WindowSessionId) -> Result<(), WindowError> {
+        let id = self.session_window_id(session_id)?;
+        if let Some(entry) = self.windows.get(id) {
+            Self::focus_window_with_attention(entry.window.as_ref());
+            Ok(())
+        } else {
+            Err(WindowError::MissingSession(session_id))
+        }
+    }
+
+    fn session_window_id(&self, session_id: WindowSessionId) -> Result<WindowId, WindowError> {
+        let record = { self.session_store.read().record(session_id) };
+        match record {
+            Some(record) if record.state == WindowSessionState::Open => record
+                .window_id
+                .ok_or(WindowError::MissingSession(session_id)),
+            Some(_) => Err(WindowError::ClosedSession(session_id)),
+            None => Err(WindowError::MissingSession(session_id)),
+        }
+    }
+}
+
+fn respond_open(response: Option<OpenWindowResponse>, result: Result<WindowHandle, WindowError>) {
+    if let Some(response) = response {
+        let _ = response.send(result);
+    }
+}
+
+fn system_scheme_from_winit(theme: winit::window::Theme) -> SystemColorScheme {
+    match theme {
+        winit::window::Theme::Light => SystemColorScheme::Light,
+        winit::window::Theme::Dark => SystemColorScheme::Dark,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseWheelDispatch {
+    Signal,
+    Direct {
+        id: WheelSequenceId,
+        phase: PointerGesturePhase,
+    },
+    Momentum {
+        id: WheelSequenceId,
+        phase: PointerMomentumPhase,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MouseWheelSequenceState {
+    #[default]
+    Idle,
+    Direct {
+        id: WheelSequenceId,
+    },
+    AwaitingMomentum {
+        id: WheelSequenceId,
+        ended_at: std::time::Instant,
+    },
+    MomentumTail {
+        id: WheelSequenceId,
+        last_sample_at: std::time::Instant,
+    },
+}
+
+/// Stateful interpreter for winit's shared wheel callback.
+///
+/// On macOS winit gives `NSEvent::momentumPhase()` priority over the direct
+/// touch phase. Momentum Began/Ended therefore arrive as a second
+/// `Started`/`Ended` sequence immediately after the finger sequence. KUI keeps
+/// one stable identity across the direct transaction and that OS-owned tail,
+/// while retaining the tail's component-facing pointer-signal payload. This
+/// adjacent-tail interpretation is enabled only on macOS; other backends treat
+/// an adjacent `Started` as a new direct gesture because they do not expose
+/// this second momentum-phase transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct MouseWheelSequence {
+    state: MouseWheelSequenceState,
+    next_id: u64,
+}
+
+impl MouseWheelSequence {
+    fn reset(&mut self) {
+        self.state = MouseWheelSequenceState::Idle;
+    }
+
+    fn allocate_id(&mut self) -> WheelSequenceId {
+        let id = WheelSequenceId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    fn classify(
+        &mut self,
+        delta: &winit::event::MouseScrollDelta,
+        phase: winit::event::TouchPhase,
+        now: std::time::Instant,
+    ) -> MouseWheelDispatch {
+        self.classify_for_platform(delta, phase, now, cfg!(target_os = "macos"))
+    }
+
+    fn classify_for_platform(
+        &mut self,
+        delta: &winit::event::MouseScrollDelta,
+        phase: winit::event::TouchPhase,
+        now: std::time::Instant,
+        has_phase_shaped_momentum: bool,
+    ) -> MouseWheelDispatch {
+        if !matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_)) {
+            self.state = MouseWheelSequenceState::Idle;
+            return MouseWheelDispatch::Signal;
+        }
+
+        match self.state {
+            MouseWheelSequenceState::Idle => self.classify_idle(phase),
+            MouseWheelSequenceState::Direct { id } => self.classify_direct(id, phase, now),
+            MouseWheelSequenceState::AwaitingMomentum { id, ended_at } => {
+                self.classify_awaiting_momentum(id, ended_at, phase, now, has_phase_shaped_momentum)
+            }
+            MouseWheelSequenceState::MomentumTail { id, last_sample_at } => {
+                self.classify_momentum_tail(id, last_sample_at, phase, now)
+            }
+        }
+    }
+
+    fn start_direct(&mut self) -> MouseWheelDispatch {
+        let id = self.allocate_id();
+        self.state = MouseWheelSequenceState::Direct { id };
+        MouseWheelDispatch::Direct {
+            id,
+            phase: PointerGesturePhase::Start,
+        }
+    }
+
+    fn classify_idle(&mut self, phase: winit::event::TouchPhase) -> MouseWheelDispatch {
+        if phase == winit::event::TouchPhase::Started {
+            self.start_direct()
+        } else {
+            MouseWheelDispatch::Signal
+        }
+    }
+
+    fn classify_direct(
+        &mut self,
+        id: WheelSequenceId,
+        phase: winit::event::TouchPhase,
+        now: std::time::Instant,
+    ) -> MouseWheelDispatch {
+        use winit::event::TouchPhase;
+        match phase {
+            TouchPhase::Started => self.start_direct(),
+            TouchPhase::Moved => MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::Update,
+            },
+            TouchPhase::Ended => {
+                self.state = MouseWheelSequenceState::AwaitingMomentum { id, ended_at: now };
+                MouseWheelDispatch::Direct {
+                    id,
+                    phase: PointerGesturePhase::End,
+                }
+            }
+            TouchPhase::Cancelled => {
+                self.state = MouseWheelSequenceState::Idle;
+                MouseWheelDispatch::Direct {
+                    id,
+                    phase: PointerGesturePhase::Cancel,
+                }
+            }
+        }
+    }
+
+    fn classify_awaiting_momentum(
+        &mut self,
+        id: WheelSequenceId,
+        ended_at: std::time::Instant,
+        phase: winit::event::TouchPhase,
+        now: std::time::Instant,
+        has_phase_shaped_momentum: bool,
+    ) -> MouseWheelDispatch {
+        use winit::event::TouchPhase;
+        let in_handoff_window = has_phase_shaped_momentum
+            && now.saturating_duration_since(ended_at) <= MOMENTUM_PHASE_HANDOFF_WINDOW;
+        if !in_handoff_window {
+            return if phase == TouchPhase::Started {
+                self.start_direct()
+            } else {
+                self.state = MouseWheelSequenceState::Idle;
+                MouseWheelDispatch::Signal
+            };
+        }
+
+        match phase {
+            TouchPhase::Started | TouchPhase::Moved => {
+                self.state = MouseWheelSequenceState::MomentumTail {
+                    id,
+                    last_sample_at: now,
+                };
+                MouseWheelDispatch::Momentum {
+                    id,
+                    phase: PointerMomentumPhase::Start,
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.state = MouseWheelSequenceState::Idle;
+                Self::momentum_terminal(id, phase)
+            }
+        }
+    }
+
+    fn classify_momentum_tail(
+        &mut self,
+        id: WheelSequenceId,
+        last_sample_at: std::time::Instant,
+        phase: winit::event::TouchPhase,
+        now: std::time::Instant,
+    ) -> MouseWheelDispatch {
+        use winit::event::TouchPhase;
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.state = MouseWheelSequenceState::Idle;
+            return Self::momentum_terminal(id, phase);
+        }
+        if now.saturating_duration_since(last_sample_at) > MOMENTUM_PHASE_HANDOFF_WINDOW {
+            return if phase == TouchPhase::Started {
+                self.start_direct()
+            } else {
+                self.state = MouseWheelSequenceState::Idle;
+                MouseWheelDispatch::Signal
+            };
+        }
+
+        match phase {
+            TouchPhase::Started | TouchPhase::Moved => {
+                self.state = MouseWheelSequenceState::MomentumTail {
+                    id,
+                    last_sample_at: now,
+                };
+                MouseWheelDispatch::Momentum {
+                    id,
+                    phase: PointerMomentumPhase::Update,
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => unreachable!("handled above"),
+        }
+    }
+
+    fn momentum_terminal(
+        id: WheelSequenceId,
+        phase: winit::event::TouchPhase,
+    ) -> MouseWheelDispatch {
+        debug_assert!(matches!(
+            phase,
+            winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+        ));
+        MouseWheelDispatch::Momentum {
+            id,
+            phase: if phase == winit::event::TouchPhase::Ended {
+                PointerMomentumPhase::End
+            } else {
+                PointerMomentumPhase::Cancel
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MouseWheelOutput {
+    Signal(PointerSignalEvent),
+    Sequence(WheelSequenceEvent),
+}
+
+/// Materialize the already-classified callback into KUI channel events.
+/// A non-zero Started delta produces Start followed immediately by Update;
+/// winit forwards the platform's scrolling magnitude unchanged and does not
+/// guarantee that a Started callback carries zero motion.
+fn mouse_wheel_outputs(
+    dispatch: MouseWheelDispatch,
+    delta: ScrollDelta,
+    x: f32,
+    y: f32,
+    timestamp: EventTimestamp,
+) -> smallvec::SmallVec<[MouseWheelOutput; 2]> {
+    let mut outputs = smallvec::SmallVec::new();
+    let (dx, dy) = delta.content_delta_pixels();
+    match dispatch {
+        MouseWheelDispatch::Signal => {
+            outputs.push(MouseWheelOutput::Signal(PointerSignalEvent::Scroll {
+                delta,
+                x,
+                y,
+                timestamp,
+            }));
+        }
+        MouseWheelDispatch::Direct { id, phase } => {
+            let event = match phase {
+                PointerGesturePhase::Start => PointerGestureEvent::PanZoomStart { x, y, timestamp },
+                PointerGesturePhase::Update => PointerGestureEvent::PanZoomUpdate {
+                    pan_delta: (dx, dy),
+                    scale_delta: 0.0,
+                    x,
+                    y,
+                    timestamp,
+                },
+                PointerGesturePhase::End => PointerGestureEvent::PanZoomEnd { x, y, timestamp },
+                PointerGesturePhase::Cancel => {
+                    PointerGestureEvent::PanZoomCancel { x, y, timestamp }
+                }
+            };
+            outputs.push(MouseWheelOutput::Sequence(WheelSequenceEvent {
+                id,
+                kind: WheelSequenceKind::Direct(event),
+            }));
+            if phase == PointerGesturePhase::Start && (dx != 0.0 || dy != 0.0) {
+                outputs.push(MouseWheelOutput::Sequence(WheelSequenceEvent {
+                    id,
+                    kind: WheelSequenceKind::Direct(PointerGestureEvent::PanZoomUpdate {
+                        pan_delta: (dx, dy),
+                        scale_delta: 0.0,
+                        x,
+                        y,
+                        timestamp,
+                    }),
+                }));
+            }
+        }
+        MouseWheelDispatch::Momentum { id, phase } => {
+            outputs.push(MouseWheelOutput::Sequence(WheelSequenceEvent {
+                id,
+                kind: WheelSequenceKind::Momentum(PointerMomentumEvent {
+                    signal: PointerSignalEvent::Scroll {
+                        delta,
+                        x,
+                        y,
+                        timestamp,
+                    },
+                    phase,
+                }),
+            }));
+        }
+    }
+    outputs
+}
+
+/// Normalize a winit wheel delta into KUI's coordinate contract.
+///
+/// Winit's macOS backend converts precise scroll deltas to physical pixels;
+/// KUI layout, pointer positions, and scroll offsets are logical pixels. Lines
+/// are unitless and therefore pass through unchanged.
+#[inline]
+fn logical_scroll_delta(delta: winit::event::MouseScrollDelta, scale_factor: f64) -> ScrollDelta {
+    match delta {
+        winit::event::MouseScrollDelta::PixelDelta(pos) => {
+            let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor
+            } else {
+                1.0
+            };
+            ScrollDelta::Pixels {
+                x: pos.x / scale_factor,
+                y: pos.y / scale_factor,
+            }
+        }
+        winit::event::MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines { x, y },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_scroll_delta_is_converted_to_logical_pixels() {
+        let delta = logical_scroll_delta(
+            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
+                24.0, -10.0,
+            )),
+            2.0,
+        );
+
+        assert_eq!(delta, ScrollDelta::Pixels { x: 12.0, y: -5.0 });
+        assert_eq!(delta.content_delta_pixels(), (12.0, -5.0));
+    }
+
+    #[test]
+    fn line_scroll_delta_is_independent_of_scale_factor() {
+        assert_eq!(
+            logical_scroll_delta(winit::event::MouseScrollDelta::LineDelta(1.5, -2.0), 2.0,),
+            ScrollDelta::Lines { x: 1.5, y: -2.0 }
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_classifier_preserves_one_id_across_macos_momentum_tail() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let line = MouseScrollDelta::LineDelta(0.0, -1.0);
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let mut classify =
+            |delta, phase, now| sequence.classify_for_platform(delta, phase, now, true);
+        let id = WheelSequenceId(0);
+
+        assert_eq!(
+            classify(&line, TouchPhase::Started, t0),
+            MouseWheelDispatch::Signal,
+        );
+        assert_eq!(
+            classify(&pixel, TouchPhase::Started, t0),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::Start,
+            },
+        );
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(8),
+            ),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::Update,
+            },
+        );
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + std::time::Duration::from_millis(16),
+            ),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::End,
+            },
+        );
+
+        // winit 0.30's macOS backend prioritizes NSEvent.momentumPhase():
+        // momentum Began/Ended are surfaced as Started/Ended, not Moved.
+        // The OS-owned tail remains correlated to its direct source.
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(17),
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Start,
+            },
+        );
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(25),
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Update,
+            },
+        );
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + std::time::Duration::from_millis(33),
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::End,
+            },
+        );
+
+        // A later, genuine finger gesture starts a new stateful transaction.
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(200),
+            ),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(1),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_classifier_carries_one_id_across_direct_and_momentum_phases() {
+        use crate::component::PointerGesturePhase;
+        use crate::event::{PointerMomentumPhase, WheelSequenceId};
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let id = WheelSequenceId(0);
+
+        assert_eq!(
+            sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, true),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::Start,
+            },
+        );
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + std::time::Duration::from_millis(8),
+                true,
+            ),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::End,
+            },
+        );
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(9),
+                true,
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Start,
+            },
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_classifier_promotes_first_tail_moved_to_start() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let id = WheelSequenceId(0);
+
+        assert_eq!(
+            sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, true),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::Start,
+            }
+        );
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + std::time::Duration::from_millis(8),
+                true,
+            ),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::End,
+            }
+        );
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(9),
+                true,
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Start,
+            }
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_classifier_treats_repeated_tail_started_as_update() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let id = WheelSequenceId(0);
+        let _ = sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, true);
+        let _ = sequence.classify_for_platform(
+            &pixel,
+            TouchPhase::Ended,
+            t0 + std::time::Duration::from_millis(8),
+            true,
+        );
+        let _ = sequence.classify_for_platform(
+            &pixel,
+            TouchPhase::Started,
+            t0 + std::time::Duration::from_millis(9),
+            true,
+        );
+
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(17),
+                true,
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Update,
+            }
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_classifier_emits_terminal_tail_without_began_sample() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let id = WheelSequenceId(0);
+        let _ = sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, true);
+        let _ = sequence.classify_for_platform(
+            &pixel,
+            TouchPhase::Ended,
+            t0 + std::time::Duration::from_millis(8),
+            true,
+        );
+
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Cancelled,
+                t0 + std::time::Duration::from_millis(9),
+                true,
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Cancel,
+            }
+        );
+    }
+
+    #[test]
+    fn timed_out_awaiting_momentum_samples_become_fresh_signals() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+
+        for terminal in [TouchPhase::Moved, TouchPhase::Ended] {
+            let mut sequence = MouseWheelSequence::default();
+            let _ = sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, true);
+            let _ = sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + std::time::Duration::from_millis(8),
+                true,
+            );
+            assert_eq!(
+                sequence.classify_for_platform(
+                    &pixel,
+                    terminal,
+                    t0 + MOMENTUM_PHASE_HANDOFF_WINDOW + std::time::Duration::from_millis(9),
+                    true,
+                ),
+                MouseWheelDispatch::Signal
+            );
+            assert_eq!(
+                sequence.classify_for_platform(
+                    &pixel,
+                    TouchPhase::Moved,
+                    t0 + MOMENTUM_PHASE_HANDOFF_WINDOW + std::time::Duration::from_millis(10),
+                    true,
+                ),
+                MouseWheelDispatch::Signal,
+                "an expired tail terminal must return the classifier to idle"
+            );
+        }
+    }
+
+    #[test]
+    fn timed_out_active_momentum_moved_becomes_one_fresh_signal() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let _ = sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, true);
+        let _ = sequence.classify_for_platform(
+            &pixel,
+            TouchPhase::Ended,
+            t0 + std::time::Duration::from_millis(8),
+            true,
+        );
+        let _ = sequence.classify_for_platform(
+            &pixel,
+            TouchPhase::Moved,
+            t0 + std::time::Duration::from_millis(9),
+            true,
+        );
+
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Moved,
+                t0 + MOMENTUM_PHASE_HANDOFF_WINDOW + std::time::Duration::from_millis(10),
+                true,
+            ),
+            MouseWheelDispatch::Signal
+        );
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Moved,
+                t0 + MOMENTUM_PHASE_HANDOFF_WINDOW + std::time::Duration::from_millis(11),
+                true,
+            ),
+            MouseWheelDispatch::Signal,
+            "the expired active tail must be forgotten after one signal"
+        );
+    }
+
+    #[test]
+    fn active_momentum_terminal_keeps_identity_after_quiet_gap() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let id = WheelSequenceId(0);
+        let _ = sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, true);
+        let _ = sequence.classify_for_platform(
+            &pixel,
+            TouchPhase::Ended,
+            t0 + std::time::Duration::from_millis(8),
+            true,
+        );
+        let _ = sequence.classify_for_platform(
+            &pixel,
+            TouchPhase::Moved,
+            t0 + std::time::Duration::from_millis(9),
+            true,
+        );
+
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + MOMENTUM_PHASE_HANDOFF_WINDOW + std::time::Duration::from_millis(10),
+                true,
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::End,
+            },
+            "an active OS tail terminal must close its acquired sequence"
+        );
+    }
+
+    #[test]
+    fn restarted_direct_started_allocates_new_sequence_id() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let _ = sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, false);
+
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(1),
+                false,
+            ),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(1),
+                phase: PointerGesturePhase::Start,
+            }
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_outputs_preserve_each_nonzero_momentum_delta_once() {
+        let timestamp = EventTimestamp::now();
+        let outputs = mouse_wheel_outputs(
+            MouseWheelDispatch::Momentum {
+                id: WheelSequenceId(12),
+                phase: PointerMomentumPhase::Update,
+            },
+            ScrollDelta::Pixels { x: 3.0, y: -4.0 },
+            10.0,
+            20.0,
+            timestamp,
+        );
+
+        assert!(matches!(
+            outputs.as_slice(),
+            [MouseWheelOutput::Sequence(WheelSequenceEvent {
+                id: WheelSequenceId(12),
+                kind: WheelSequenceKind::Momentum(PointerMomentumEvent {
+                    signal: PointerSignalEvent::Scroll {
+                        delta: ScrollDelta::Pixels { x: 3.0, y: -4.0 },
+                        x: 10.0,
+                        y: 20.0,
+                        ..
+                    },
+                    phase: PointerMomentumPhase::Update,
+                }),
+            })]
+        ));
+    }
+
+    #[test]
+    fn mouse_wheel_classifier_recovers_when_macos_omits_momentum_end() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        let mut classify =
+            |delta, phase, now| sequence.classify_for_platform(delta, phase, now, true);
+        let id = WheelSequenceId(0);
+        assert_eq!(
+            classify(&pixel, TouchPhase::Started, t0),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::Start,
+            },
+        );
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + std::time::Duration::from_millis(8),
+            ),
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::End,
+            },
+        );
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(9),
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Start,
+            },
+        );
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(17),
+            ),
+            MouseWheelDispatch::Momentum {
+                id,
+                phase: PointerMomentumPhase::Update,
+            },
+        );
+
+        // No momentum End arrives. After a quiet window, the next Started is
+        // a genuine new finger transaction and must not remain trapped on the
+        // stateless signal channel.
+        assert_eq!(
+            classify(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(200),
+            ),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(1),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+    }
+
+    #[test]
+    fn non_macos_adjacent_pixel_start_allocates_new_direct_sequence() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        assert_eq!(
+            sequence.classify_for_platform(&pixel, TouchPhase::Started, t0, false),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(0),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Ended,
+                t0 + std::time::Duration::from_millis(8),
+                false,
+            ),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(0),
+                phase: PointerGesturePhase::End,
+            },
+        );
+        assert_eq!(
+            sequence.classify_for_platform(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(9),
+                false,
+            ),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(1),
+                phase: PointerGesturePhase::Start,
+            },
+            "platforms without phase-shaped OS momentum must not lose a rapid new gesture",
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_classifier_resets_after_line_signal() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let line = MouseScrollDelta::LineDelta(0.0, -1.0);
+        let t0 = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        assert_eq!(
+            sequence.classify(&pixel, TouchPhase::Started, t0),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(0),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+        assert_eq!(
+            sequence.classify(
+                &line,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(1),
+            ),
+            MouseWheelDispatch::Signal,
+        );
+        assert_eq!(
+            sequence.classify(
+                &pixel,
+                TouchPhase::Moved,
+                t0 + std::time::Duration::from_millis(2),
+            ),
+            MouseWheelDispatch::Signal,
+            "a phase-less sample cannot revive the reset trackpad latch",
+        );
+        assert_eq!(
+            sequence.classify(
+                &pixel,
+                TouchPhase::Started,
+                t0 + std::time::Duration::from_millis(3),
+            ),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(1),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+    }
+
+    #[test]
+    fn nonzero_direct_gesture_start_preserves_its_first_delta() {
+        let timestamp = EventTimestamp::now();
+        let id = WheelSequenceId(7);
+        let outputs = mouse_wheel_outputs(
+            MouseWheelDispatch::Direct {
+                id,
+                phase: PointerGesturePhase::Start,
+            },
+            ScrollDelta::Pixels { x: 3.0, y: -4.0 },
+            10.0,
+            20.0,
+            timestamp,
+        );
+
+        assert_eq!(outputs.len(), 2);
+        assert!(matches!(
+            outputs[0],
+            MouseWheelOutput::Sequence(WheelSequenceEvent {
+                id: event_id,
+                kind: WheelSequenceKind::Direct(PointerGestureEvent::PanZoomStart {
+                    x: 10.0,
+                    y: 20.0,
+                    ..
+                }),
+            }) if event_id == id
+        ));
+        assert!(matches!(
+            outputs[1],
+            MouseWheelOutput::Sequence(WheelSequenceEvent {
+                id: event_id,
+                kind: WheelSequenceKind::Direct(PointerGestureEvent::PanZoomUpdate {
+                    pan_delta: (3.0, -4.0),
+                    scale_delta: 0.0,
+                    x: 10.0,
+                    y: 20.0,
+                    ..
+                }),
+            }) if event_id == id
+        ));
+    }
+
+    #[test]
+    fn cancelled_direct_gesture_emits_cancel_not_end() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let now = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        assert_eq!(
+            sequence.classify(&pixel, TouchPhase::Started, now),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(0),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+        let dispatch = sequence.classify(
+            &pixel,
+            TouchPhase::Cancelled,
+            now + std::time::Duration::from_millis(8),
+        );
+        assert_eq!(
+            dispatch,
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(0),
+                phase: PointerGesturePhase::Cancel,
+            }
+        );
+
+        let outputs = mouse_wheel_outputs(
+            dispatch,
+            ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+            10.0,
+            20.0,
+            EventTimestamp::now(),
+        );
+        assert!(matches!(
+            outputs.as_slice(),
+            [MouseWheelOutput::Sequence(WheelSequenceEvent {
+                id: WheelSequenceId(0),
+                kind: WheelSequenceKind::Direct(PointerGestureEvent::PanZoomCancel {
+                    x: 10.0,
+                    y: 20.0,
+                    ..
+                }),
+            })]
+        ));
+    }
+
+    #[test]
+    fn mouse_wheel_sequence_reset_prevents_post_leave_moved_from_reviving_old_id() {
+        use winit::event::{MouseScrollDelta, TouchPhase};
+
+        let pixel = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -1.0));
+        let now = std::time::Instant::now();
+        let mut sequence = MouseWheelSequence::default();
+        assert_eq!(
+            sequence.classify(&pixel, TouchPhase::Started, now),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(0),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+
+        sequence.reset();
+        assert_eq!(
+            sequence.classify(
+                &pixel,
+                TouchPhase::Moved,
+                now + std::time::Duration::from_millis(1),
+            ),
+            MouseWheelDispatch::Signal,
+            "post-focus Moved must not revive the old gesture",
+        );
+        assert_eq!(
+            sequence.classify(
+                &pixel,
+                TouchPhase::Started,
+                now + std::time::Duration::from_millis(2),
+            ),
+            MouseWheelDispatch::Direct {
+                id: WheelSequenceId(1),
+                phase: PointerGesturePhase::Start,
+            },
+        );
+    }
+
+    #[test]
+    fn modifier_key_events_update_tracked_shortcut_state() {
+        let pressed = AppHandler::modifiers_after_key_event(
+            Modifiers::empty(),
+            &Key::Named(NamedKey::Super),
+            winit::event::ElementState::Pressed,
+        );
+        assert!(pressed.super_key);
+
+        let released = AppHandler::modifiers_after_key_event(
+            pressed,
+            &Key::Named(NamedKey::Super),
+            winit::event::ElementState::Released,
+        );
+        assert!(!released.super_key);
+    }
+
+    #[test]
+    fn non_modifier_key_events_preserve_tracked_modifier_state() {
+        let mut modifiers = Modifiers::empty();
+        modifiers.control = true;
+
+        let after = AppHandler::modifiers_after_key_event(
+            modifiers,
+            &Key::Character('a'),
+            winit::event::ElementState::Pressed,
+        );
+
+        assert_eq!(after, modifiers);
+    }
+
+    #[test]
+    fn window_pointer_entered_event_does_not_reuse_stale_host_position() {
+        let timestamp = EventTimestamp::now();
+        let event = AppHandler::window_pointer_entered_event(timestamp);
+
+        assert_eq!(event.position(), None);
+        assert_eq!(event.timestamp(), timestamp);
+    }
+
+    #[test]
+    fn window_pointer_entered_event_marks_host_reentry() {
+        let timestamp = EventTimestamp::now();
+        let event = AppHandler::window_pointer_entered_event(timestamp);
+
+        assert!(matches!(event, InputEvent::WindowPointerEntered { .. }));
+        assert_eq!(event.timestamp(), timestamp);
+    }
+
+    #[test]
+    fn session_observer_runs_with_the_store_lock_released() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::window::shared_window_session_store;
+
+        let store = shared_window_session_store();
+        let store_for_observer = Arc::clone(&store);
+        let observer_saw_unlocked_store = Arc::new(AtomicBool::new(false));
+        let saw_unlocked = Arc::clone(&observer_saw_unlocked_store);
+        // The persistence observer (client-app writes sessions to disk in
+        // it) must run with the store lock RELEASED: it may block on I/O
+        // or need the store again. `try_write` fails while ANY guard —
+        // including the snapshotting read — is still held.
+        let observer: WindowSessionChangeHandler = Arc::new(move |_snapshot| {
+            saw_unlocked.store(store_for_observer.try_write().is_some(), Ordering::SeqCst);
+        });
+
+        AppHandler::notify_observer_with_snapshot(&store, &observer);
+
+        assert!(
+            observer_saw_unlocked_store.load(Ordering::SeqCst),
+            "the session-store read lock must drop before the observer runs",
+        );
+    }
+
+    #[test]
+    fn frame_interval_for_60hz_round_trips_to_one_sixtieth_of_a_second() {
+        // 60 Hz = 60_000 mHz → 1000 ms / 60_000 = 16.666... ms
+        let interval = frame_interval_from_millihertz(60_000).expect("60 Hz is valid");
+        let micros = interval.as_micros();
+        // Allow 1 µs of float-conversion slack.
+        assert!(
+            (16_665..=16_667).contains(&micros),
+            "expected ~16_666 µs, got {micros}"
+        );
+    }
+
+    #[test]
+    fn frame_interval_for_120hz_promotion_is_8333_micros() {
+        // 120 Hz = 120_000 mHz → 1000 ms / 120_000 = 8.333... ms
+        let interval = frame_interval_from_millihertz(120_000).expect("120 Hz is valid");
+        let micros = interval.as_micros();
+        assert!(
+            (8_332..=8_334).contains(&micros),
+            "expected ~8_333 µs, got {micros}"
+        );
+    }
+
+    #[test]
+    fn frame_interval_for_zero_millihertz_is_none() {
+        // winit uses 0 as the "no rate reported" marker; we must not
+        // produce a Duration of zero (which would imply infinite FPS to
+        // the scheduler).
+        assert_eq!(frame_interval_from_millihertz(0), None);
+    }
+
+    #[test]
+    fn frame_interval_for_one_millihertz_does_not_panic() {
+        // Minimum non-zero value — guard against divide-by-zero or
+        // overflow regressions. 1 mHz = 1000 seconds per frame.
+        let interval = frame_interval_from_millihertz(1).expect("1 mHz is non-zero");
+        assert_eq!(interval, std::time::Duration::from_secs(1_000));
+    }
+}

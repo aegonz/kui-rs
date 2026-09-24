@@ -1,0 +1,831 @@
+//! Single-slot, latest-wins handoff from the UI thread to the render thread.
+//!
+//! The UI (tokio) thread produces a [`FrameSnapshot`] per frame and
+//! [`publishes`](FrameMailbox::publish) it without ever blocking on the GPU.
+//! The dedicated render thread parks in
+//! [`wait_for_snapshot`](FrameMailbox::wait_for_snapshot) until a snapshot is
+//! available, then composites it. The slot holds at most one snapshot:
+//! publishing while one is already queued drops the older one (latest-wins),
+//! so a fast producer never grows an unbounded backlog and the render thread
+//! always presents the freshest frame. One-shot surface mutations riding a
+//! displaced frame (resize / present mode / forced full damage) fold into
+//! the surviving snapshot — they were `take()`n from the producer, so the
+//! overwrite is their only chance to reach the render thread. With
+//! `metrics`, the displaced frame's consumed input is folded into the
+//! survivor's FrameTimings too, because the survivor is the frame that
+//! shows that input.
+//!
+//! Shutdown is cooperative: [`shutdown`](FrameMailbox::shutdown) flips a flag
+//! and wakes any parked consumer so its loop can exit.
+
+use std::sync::{Condvar, Mutex};
+
+use crate::render::FrameSnapshot;
+
+/// Mutex-guarded mailbox state.
+struct Inner {
+    /// The pending frame, if one has been published since the last take.
+    slot: Option<FrameSnapshot>,
+    /// Set once shutdown is requested; unblocks a parked consumer.
+    shutdown: bool,
+    /// Last published id for this mailbox's cumulative forward-span metric.
+    #[cfg(feature = "metrics")]
+    last_published_frame_id: Option<u64>,
+}
+
+/// Maximum spent snapshot shells retained for buffer recycling (audit
+/// C7). Three covers the steady-state in-flight population (one being
+/// recorded, one queued, one being submitted for present); a burst beyond that
+/// drops shells rather than hoarding their capacity.
+const SHELL_POOL_CAP: usize = 3;
+
+/// Latest-wins, single-slot frame handoff shared as an `Arc` between the
+/// UI thread (producer) and the render thread (consumer).
+pub struct FrameMailbox {
+    inner: Mutex<Inner>,
+    /// Signalled on `publish` and `shutdown` to wake a parked consumer.
+    available: Condvar,
+    /// Bounded free-list of spent [`FrameSnapshot`] shells (audit C7).
+    /// Fed by both return paths — the displaced shell on publish
+    /// overwrite and the consumed shell after present — and drained by
+    /// the producer before recording, so the three full primitive-stream
+    /// `Vec`s circulate (swapped whole into the next snapshot, audit
+    /// C-017) instead of re-allocated and freed cross-thread every
+    /// frame. Separate lock from `inner`: recycling must never contend
+    /// with the publish/wait hot path.
+    shell_pool: Mutex<Vec<FrameSnapshot>>,
+}
+
+impl FrameMailbox {
+    /// Create an empty, live mailbox.
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                slot: None,
+                shutdown: false,
+                #[cfg(feature = "metrics")]
+                last_published_frame_id: None,
+            }),
+            available: Condvar::new(),
+            shell_pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Publish a frame, dropping any older unconsumed one (latest-wins).
+    /// Returns `Ok(Some(displaced))` with the displaced frame's rider-clean
+    /// shell for buffer recycling (audit C7), `Ok(None)` when the slot was
+    /// empty, or `Err(snapshot)` when shutdown is already latched.
+    ///
+    /// Never blocks the producer: it takes the lock only long enough to
+    /// overwrite the slot, then signals one waiter. Called on the UI
+    /// thread's critical path, so it must stay cheap.
+    pub fn publish(
+        &self,
+        mut snapshot: FrameSnapshot,
+        metrics: &crate::metrics::MetricsCollector,
+    ) -> Result<Option<FrameSnapshot>, FrameSnapshot> {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        if inner.shutdown {
+            return Err(snapshot);
+        }
+        // Latest-wins backpressure: if a frame was already queued, the UI
+        // thread outran the render thread and that frame's *content* is
+        // discarded. Its one-shot surface mutations must not be: they were
+        // take()n from the producer and exist nowhere else, and the render
+        // thread applies them only from snapshots it dequeues. Fold them
+        // into the survivor (the new frame's own value wins when both are
+        // set — it is the later decision).
+        let displaced = inner.slot.take().map(|mut displaced| {
+            snapshot.pending_geometry = snapshot.pending_geometry.or(displaced.pending_geometry);
+            snapshot.present_mode = snapshot.present_mode.or(displaced.present_mode);
+            snapshot.force_full_damage = snapshot.force_full_damage.or(displaced.force_full_damage);
+            // The riders now live on the survivor; the shell goes back
+            // rider-CLEAN so a recycled shell can never re-apply a
+            // consumed one-shot mutation.
+            displaced.pending_geometry = None;
+            displaced.present_mode = None;
+            displaced.force_full_damage = None;
+            #[cfg(feature = "metrics")]
+            {
+                displaced.published_at = None;
+                // The displaced frame's input reaches the screen with the
+                // survivor, so the survivor's input latency must include it.
+                // Copied, not moved: the displaced record keeps its own.
+                fold_displaced_input(&mut snapshot.timings, &displaced.timings);
+            }
+            displaced
+        });
+        #[cfg(feature = "metrics")]
+        {
+            let frame_id_advance = inner
+                .last_published_frame_id
+                .map_or(1, |previous| snapshot.frame_id.wrapping_sub(previous));
+            inner.last_published_frame_id = Some(snapshot.frame_id);
+            // Publish accounting must precede slot visibility. Otherwise the
+            // render thread could terminalize this snapshot before its
+            // publication counter, producing a transient impossible epoch.
+            metrics.record_frame_publication(frame_id_advance, displaced.is_some());
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = metrics;
+        inner.slot = Some(snapshot);
+        drop(inner);
+        self.available.notify_one();
+        Ok(displaced)
+    }
+
+    /// Return a spent snapshot shell to the bounded recycling pool
+    /// (audit C7). Shells must arrive transport-clean: the displaced path
+    /// clears folded riders and its obsolete publish timestamp in
+    /// [`Self::publish`]; the consumed path cleans after its submission attempt.
+    /// With `metrics`, a shell must also carry default frame timings. They
+    /// are not a rider, so a displaced frame keeps its own (its consumed
+    /// input is copied onto the survivor, not moved); its terminal owner
+    /// commits and resets them before recycling the shell.
+    pub fn recycle_shell(&self, shell: FrameSnapshot) {
+        debug_assert!(
+            shell.pending_geometry.is_none()
+                && shell.present_mode.is_none()
+                && shell.force_full_damage.is_none(),
+            "recycled snapshot shells must be rider-clean — a retained \
+             one-shot mutation would leak into the shell's next frame"
+        );
+        #[cfg(feature = "metrics")]
+        debug_assert!(
+            shell.published_at.is_none(),
+            "a recycled snapshot shell must not retain a publish timestamp"
+        );
+        #[cfg(feature = "metrics")]
+        debug_assert!(
+            shell.timings == crate::metrics::FrameTimings::default(),
+            "a recycled snapshot shell must not retain frame timings — commit them first"
+        );
+        let mut pool = self.shell_pool.lock().expect("shell pool poisoned");
+        if pool.len() < SHELL_POOL_CAP {
+            pool.push(shell);
+        }
+        // Else: drop the shell here. The pool is at capacity, so the
+        // steady-state population is already covered; holding more only
+        // hoards peak-frame buffer capacity.
+    }
+
+    /// Take a recycled shell for the next recording, if one is pooled.
+    pub fn take_shell(&self) -> Option<FrameSnapshot> {
+        self.shell_pool.lock().expect("shell pool poisoned").pop()
+    }
+
+    /// Block until a frame is available or shutdown is requested.
+    ///
+    /// Returns the queued frame (clearing the slot), or `None` once
+    /// [`shutdown`](Self::shutdown) has been called so the consumer loop
+    /// can exit. The consumer parks here with zero CPU between frames.
+    pub fn wait_for_snapshot(&self) -> Option<FrameSnapshot> {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        loop {
+            if let Some(snapshot) = inner.slot.take() {
+                return Some(snapshot);
+            }
+            if inner.shutdown {
+                return None;
+            }
+            inner = self.available.wait(inner).expect("frame mailbox poisoned");
+        }
+    }
+
+    /// Take the queued frame without blocking, or `None` if the slot is
+    /// empty. Ignores shutdown. The self-drive render loop (Phase 4) polls
+    /// this each vsync; until then it is exercised only by tests, hence the
+    /// allow.
+    #[allow(dead_code)]
+    pub fn take_latest(&self) -> Option<FrameSnapshot> {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        inner.slot.take()
+    }
+
+    /// Request shutdown and wake any parked consumer so it observes the
+    /// flag and exits. Idempotent.
+    pub fn shutdown(&self) {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        inner.shutdown = true;
+        drop(inner);
+        self.available.notify_all();
+    }
+}
+
+impl Default for FrameMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fold a displaced frame's consumed input into the frame that displaced it
+/// (`metrics`).
+///
+/// The input frame N consumed is first shown by N+1, the frame that
+/// displaced it, so N+1's input latency must start at N's input. The
+/// survivor's oldest becomes the earliest non-zero oldest, and the counts
+/// add, saturating. Newest and newest-dequeued stay the survivor's own
+/// unless it consumed no input, in which case it takes the displaced
+/// frame's.
+///
+/// The displaced record's input fields are left unchanged. It is committed as
+/// `Overwritten`, and `WindowTimings::commit_frame` feeds only `Submitted`
+/// records to the input-latency histograms, so no input is counted twice
+/// there. Runs under the mailbox lock `publish` already holds, and never
+/// allocates.
+#[cfg(feature = "metrics")]
+fn fold_displaced_input(
+    survivor: &mut crate::metrics::FrameTimings,
+    displaced: &crate::metrics::FrameTimings,
+) {
+    if displaced.input_count == 0 {
+        return;
+    }
+    if survivor.input_count == 0 {
+        survivor.input_newest_ns = displaced.input_newest_ns;
+        survivor.input_newest_dequeued_ns = displaced.input_newest_dequeued_ns;
+    }
+    survivor.input_oldest_ns = match (survivor.input_oldest_ns, displaced.input_oldest_ns) {
+        (0, theirs) => theirs,
+        (ours, 0) => ours,
+        (ours, theirs) => ours.min(theirs),
+    };
+    survivor.input_count = survivor.input_count.saturating_add(displaced.input_count);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+    #[cfg(feature = "metrics")]
+    use std::time::Instant;
+
+    use wgpu::PresentMode;
+
+    use crate::damage::FullDamageReason;
+    use crate::event::WindowGeometry;
+    use crate::render::PendingWindowGeometry;
+
+    /// Build a minimal snapshot tagged with `frame_id` so tests can assert
+    /// *which* frame the consumer received (drop-old correctness).
+    fn snapshot(frame_id: u64) -> FrameSnapshot {
+        let mut snapshot = FrameSnapshot::from_recording(vec![], vec![], vec![], None);
+        snapshot.frame_id = frame_id;
+        snapshot
+    }
+
+    fn publish(mailbox: &FrameMailbox, snapshot: FrameSnapshot) -> Option<FrameSnapshot> {
+        mailbox
+            .publish(snapshot, crate::metrics::metrics())
+            .expect("test mailbox is live")
+    }
+
+    /// Build a resize rider for the one-shot-mutation fold tests.
+    fn test_geometry(width: u32, height: u32) -> PendingWindowGeometry {
+        PendingWindowGeometry::new(
+            WindowGeometry::from_logical_pixels(width, height, 1.0),
+            FullDamageReason::Resize,
+        )
+    }
+
+    #[test]
+    fn publish_then_take_latest_returns_it_once() {
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(7));
+
+        let first = mailbox.take_latest();
+        assert_eq!(first.map(|s| s.frame_id), Some(7));
+        assert!(
+            mailbox.take_latest().is_none(),
+            "slot must be empty after the first take",
+        );
+    }
+
+    #[test]
+    fn two_publishes_before_take_keep_only_the_latest() {
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(1));
+        publish(&mailbox, snapshot(2));
+
+        let taken = mailbox.take_latest();
+        assert_eq!(
+            taken.map(|s| s.frame_id),
+            Some(2),
+            "latest-wins: the older frame must have been dropped",
+        );
+        assert!(mailbox.take_latest().is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn overwrite_keeps_only_the_surviving_frames_publish_timestamp() {
+        let mailbox = FrameMailbox::new();
+        let base = Instant::now();
+        let mut older = snapshot(1);
+        older.published_at = Some(base);
+        let mut newer = snapshot(2);
+        newer.published_at = Some(base + Duration::from_millis(8));
+
+        publish(&mailbox, older);
+        let displaced = publish(&mailbox, newer).expect("older frame displaced");
+
+        assert!(
+            displaced.published_at.is_none(),
+            "an overwritten shell must be timestamp-clean before recycling"
+        );
+        let survivor = mailbox.take_latest().expect("newest frame survives");
+        assert_eq!(
+            survivor.published_at,
+            Some(base + Duration::from_millis(8)),
+            "latest-wins must never fold an overwritten frame's timestamp"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn publication_metrics_count_frame_id_span_and_overwrite_before_delivery() {
+        let mailbox = FrameMailbox::new();
+        let collector = crate::metrics::MetricsCollector::new();
+        mailbox
+            .publish(snapshot(7), &collector)
+            .expect("mailbox is live");
+        mailbox
+            .publish(snapshot(10), &collector)
+            .expect("mailbox is live");
+
+        let metrics = collector.collect_present_submission_metrics();
+        assert_eq!(metrics.published_frame_count, 2);
+        assert_eq!(metrics.published_frame_id_span, 4);
+        assert_eq!(metrics.mailbox_overwrite_count, 1);
+        assert_eq!(metrics.inflight_frame_count, 1);
+        assert_eq!(metrics.present_submission_count, 0);
+    }
+
+    // One-shot surface mutations (resize / present mode / forced full
+    // damage) are take()n from the producer and ride exactly one snapshot.
+    // A latest-wins overwrite must fold them into the surviving frame —
+    // dropping them with the displaced frame would lose e.g. the final
+    // Resized of a drag, leaving the GPU surface permanently stale.
+
+    #[test]
+    fn publish_overwrite_preserves_displaced_one_shot_mutations() {
+        let mailbox = FrameMailbox::new();
+        let mut with_geometry = snapshot(1);
+        with_geometry.pending_geometry = Some(test_geometry(800, 600));
+        publish(&mailbox, with_geometry);
+        publish(&mailbox, snapshot(2)); // overwrite before the consumer wakes
+
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(taken.frame_id, 2, "latest-wins must keep the new frame");
+        assert!(
+            taken.pending_geometry.is_some(),
+            "displaced geometry must fold into the survivor",
+        );
+    }
+
+    #[test]
+    fn publish_overwrite_keeps_newest_geometry_when_both_carry_one() {
+        let mailbox = FrameMailbox::new();
+        let mut older = snapshot(1);
+        older.pending_geometry = Some(test_geometry(800, 600));
+        let mut newer = snapshot(2);
+        newer.pending_geometry = Some(test_geometry(900, 700));
+        publish(&mailbox, older);
+        publish(&mailbox, newer);
+
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(
+            taken.pending_geometry,
+            Some(test_geometry(900, 700)),
+            "the surviving frame's own geometry must win the fold",
+        );
+    }
+
+    #[test]
+    fn publish_overwrite_preserves_displaced_present_mode() {
+        let mailbox = FrameMailbox::new();
+        let mut with_mode = snapshot(1);
+        with_mode.present_mode = Some(PresentMode::Immediate);
+        publish(&mailbox, with_mode);
+        publish(&mailbox, snapshot(2));
+
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(
+            taken.present_mode,
+            Some(PresentMode::Immediate),
+            "displaced present mode must fold into the survivor",
+        );
+    }
+
+    #[test]
+    fn publish_overwrite_keeps_newest_present_mode_when_both_carry_one() {
+        let mailbox = FrameMailbox::new();
+        let mut older = snapshot(1);
+        older.present_mode = Some(PresentMode::Immediate);
+        let mut newer = snapshot(2);
+        newer.present_mode = Some(PresentMode::Fifo);
+        publish(&mailbox, older);
+        publish(&mailbox, newer);
+
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(
+            taken.present_mode,
+            Some(PresentMode::Fifo),
+            "the surviving frame's own present mode must win the fold",
+        );
+    }
+
+    #[test]
+    fn publish_overwrite_preserves_displaced_force_full_damage() {
+        let mailbox = FrameMailbox::new();
+        let mut with_damage = snapshot(1);
+        with_damage.force_full_damage = Some(FullDamageReason::InitialFrame);
+        publish(&mailbox, with_damage);
+        publish(&mailbox, snapshot(2));
+
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(
+            taken.force_full_damage,
+            Some(FullDamageReason::InitialFrame),
+            "displaced forced full damage must fold into the survivor",
+        );
+    }
+
+    #[test]
+    fn publish_overwrite_keeps_newest_force_full_damage_when_both_carry_one() {
+        let mailbox = FrameMailbox::new();
+        let mut older = snapshot(1);
+        older.force_full_damage = Some(FullDamageReason::InitialFrame);
+        let mut newer = snapshot(2);
+        newer.force_full_damage = Some(FullDamageReason::Surface);
+        publish(&mailbox, older);
+        publish(&mailbox, newer);
+
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(
+            taken.force_full_damage,
+            Some(FullDamageReason::Surface),
+            "the surviving frame's own damage cause must win the fold",
+        );
+    }
+
+    #[test]
+    fn publish_overwrite_chains_folds_across_successive_displacements() {
+        // Fold composition must be transitive: A's rider folds into B when
+        // B displaces A, and the *folded* B (not bare B) folds into C when
+        // C displaces B. The survivor must carry riders from every
+        // displaced frame in the chain, not just the immediately previous
+        // one.
+        let mailbox = FrameMailbox::new();
+        let mut with_geometry = snapshot(1);
+        with_geometry.pending_geometry = Some(test_geometry(800, 600));
+        let mut with_mode = snapshot(2);
+        with_mode.present_mode = Some(PresentMode::Immediate);
+        publish(&mailbox, with_geometry);
+        publish(&mailbox, with_mode);
+        publish(&mailbox, snapshot(3)); // bare frame displaces the folded one
+
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(taken.frame_id, 3, "latest-wins must keep the newest frame");
+        assert_eq!(
+            taken.pending_geometry,
+            Some(test_geometry(800, 600)),
+            "geometry displaced two publishes ago must still reach the survivor",
+        );
+        assert_eq!(
+            taken.present_mode,
+            Some(PresentMode::Immediate),
+            "present mode displaced one publish ago must also reach the survivor",
+        );
+    }
+
+    // ── Snapshot-shell recycling (audit C7) ─────────────────────────────
+
+    /// `publish` hands the displaced snapshot back so the producer can
+    /// recycle its buffers instead of re-allocating three full primitive-
+    /// stream `Vec`s per frame. The displaced shell's riders were folded
+    /// INTO the survivor — the returned shell must come back rider-clean
+    /// so a recycled shell can never re-apply a consumed mutation.
+    #[test]
+    fn publish_returns_the_displaced_snapshot_rider_clean() {
+        let mailbox = FrameMailbox::new();
+        assert!(
+            publish(&mailbox, snapshot(1)).is_none(),
+            "publishing into an empty slot displaces nothing"
+        );
+
+        let mut displaced_to_be = snapshot(2);
+        displaced_to_be.pending_geometry = Some(test_geometry(800, 600));
+        displaced_to_be.present_mode = Some(PresentMode::Immediate);
+        displaced_to_be.force_full_damage = Some(FullDamageReason::InitialFrame);
+        // Frame 2 displaces frame 1; frame 1 carried no riders.
+        let first_displaced = publish(&mailbox, displaced_to_be).expect("displaces frame 1");
+        assert_eq!(first_displaced.frame_id, 1);
+
+        // Frame 3 displaces frame 2, whose riders fold into frame 3.
+        let shell = publish(&mailbox, snapshot(3)).expect("displaces frame 2");
+        assert_eq!(shell.frame_id, 2);
+        assert!(
+            shell.pending_geometry.is_none()
+                && shell.present_mode.is_none()
+                && shell.force_full_damage.is_none(),
+            "the returned shell must be rider-clean — its riders were \
+             folded into the survivor"
+        );
+        let survivor = mailbox.take_latest().expect("latest frame");
+        assert_eq!(survivor.frame_id, 3);
+        assert!(survivor.pending_geometry.is_some(), "fold still works");
+    }
+
+    /// The shell pool is a bounded free-list: both return paths (the
+    /// displaced shell on the producer side, the consumed shell on the
+    /// render thread side) feed it; the producer drains it before
+    /// recording. Capped so a burst can never hoard memory.
+    #[test]
+    fn shell_pool_round_trips_and_caps() {
+        let mailbox = FrameMailbox::new();
+        assert!(mailbox.take_shell().is_none(), "fresh pool is empty");
+
+        for id in 0..5 {
+            mailbox.recycle_shell(snapshot(id));
+        }
+        let mut drained = 0;
+        while mailbox.take_shell().is_some() {
+            drained += 1;
+        }
+        assert_eq!(
+            drained, 3,
+            "the pool must cap at 3 shells; extra recycles drop"
+        );
+        assert!(mailbox.take_shell().is_none());
+    }
+
+    #[test]
+    fn blocked_consumer_wakes_on_publish() {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let consumer = Arc::clone(&mailbox);
+
+        // Channel lets the consumer report what it received back to the
+        // test thread without a shared mutex.
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let received = consumer.wait_for_snapshot();
+            tx.send(received.map(|s| s.frame_id)).unwrap();
+        });
+
+        // The consumer should still be parked (nothing published yet).
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "consumer must block while the slot is empty",
+        );
+
+        publish(&mailbox, snapshot(42));
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("consumer must wake and report after publish");
+        assert_eq!(got, Some(42));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_wakes_blocked_consumer_with_none() {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let consumer = Arc::clone(&mailbox);
+
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let received = consumer.wait_for_snapshot();
+            tx.send(received.map(|s| s.frame_id)).unwrap();
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "consumer must block before shutdown",
+        );
+
+        mailbox.shutdown();
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown must wake the parked consumer");
+        assert_eq!(
+            got, None,
+            "a shutdown wake must return None so the loop exits"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn wait_after_shutdown_returns_none_immediately() {
+        let mailbox = FrameMailbox::new();
+        mailbox.shutdown();
+        assert!(
+            mailbox.wait_for_snapshot().is_none(),
+            "wait must return None once shutdown is latched",
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn publish_after_shutdown_is_rejected_without_entering_delivery_population() {
+        let mailbox = FrameMailbox::new();
+        let collector = crate::metrics::MetricsCollector::new();
+        mailbox.shutdown();
+
+        let published_at = Instant::now();
+        let mut frame = snapshot(17);
+        frame.pending_geometry = Some(test_geometry(800, 600));
+        frame.present_mode = Some(PresentMode::Immediate);
+        frame.force_full_damage = Some(FullDamageReason::Surface);
+        frame.published_at = Some(published_at);
+
+        let rejected = mailbox
+            .publish(frame, &collector)
+            .expect_err("a shut-down mailbox must return the unpublished snapshot");
+
+        assert_eq!(rejected.frame_id, 17);
+        assert_eq!(rejected.pending_geometry, Some(test_geometry(800, 600)));
+        assert_eq!(rejected.present_mode, Some(PresentMode::Immediate));
+        assert_eq!(rejected.force_full_damage, Some(FullDamageReason::Surface));
+        assert_eq!(rejected.published_at, Some(published_at));
+        assert!(mailbox.wait_for_snapshot().is_none());
+        let metrics = collector.collect_present_submission_metrics();
+        assert_eq!(metrics.published_frame_count, 0);
+        assert_eq!(metrics.published_frame_id_span, 0);
+        assert_eq!(metrics.mailbox_overwrite_count, 0);
+        assert_eq!(metrics.present_submission_count, 0);
+        assert_eq!(metrics.present_submission_failure_count, 0);
+        assert_eq!(metrics.inflight_frame_count, 0);
+    }
+
+    #[test]
+    fn pending_frame_is_drained_before_shutdown_none() {
+        // A frame published before shutdown is still delivered: the take
+        // branch is checked before the shutdown branch in the wait loop.
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(9));
+        mailbox.shutdown();
+        assert_eq!(
+            mailbox.wait_for_snapshot().map(|s| s.frame_id),
+            Some(9),
+            "a queued frame must drain even after shutdown is requested",
+        );
+        assert!(
+            mailbox.wait_for_snapshot().is_none(),
+            "once drained, shutdown takes over and returns None",
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn displaced_shell_keeps_frame_timings_for_the_producer_to_commit() {
+        use crate::metrics::{FrameStage, FrameTimings};
+
+        let mailbox = FrameMailbox::new();
+        let mut older = snapshot(1);
+        older.timings = FrameTimings::new(1);
+        older
+            .timings
+            .set_stamp(FrameStage::ProduceStart, Instant::now());
+        publish(&mailbox, older);
+        let displaced = publish(&mailbox, snapshot(2)).expect("older frame displaced");
+        assert_eq!(displaced.timings.frame_id, 1);
+        assert!(
+            displaced.timings.stamp(FrameStage::ProduceStart).is_some(),
+            "timings are not a rider: they stay with their own frame so RenderThread::publish can commit it as Overwritten"
+        );
+        assert_eq!(
+            mailbox
+                .take_latest()
+                .map(|survivor| survivor.timings.frame_id),
+            Some(0),
+            "the survivor keeps its own (unstamped) timings"
+        );
+    }
+
+    /// A snapshot whose timings record the inputs `(received_us,
+    /// dequeued_us)`, in microseconds after the timing epoch.
+    #[cfg(feature = "metrics")]
+    fn snapshot_with_input(frame_id: u64, inputs: &[(u64, u64)]) -> FrameSnapshot {
+        use crate::metrics::{FrameTimings, InputSpan, timing_epoch};
+
+        let mut frame = snapshot(frame_id);
+        frame.timings = FrameTimings::new(frame_id);
+        let mut span = InputSpan::default();
+        for &(received_us, dequeued_us) in inputs {
+            span.note(
+                timing_epoch() + Duration::from_micros(received_us),
+                timing_epoch() + Duration::from_micros(dequeued_us),
+            );
+        }
+        span.apply_to(&mut frame.timings);
+        frame
+    }
+
+    #[cfg(feature = "metrics")]
+    fn stamp_us(micros: u64) -> u64 {
+        crate::metrics::stamp_ns(crate::metrics::timing_epoch() + Duration::from_micros(micros))
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn overwrite_folds_the_displaced_frames_input_into_the_survivor() {
+        // N consumed input, then N+1 (no input) displaced it before the
+        // render thread took it: N+1 is the frame that delivers N's input to
+        // the screen, so it must carry that input.
+        let mailbox = FrameMailbox::new();
+        publish(
+            &mailbox,
+            snapshot_with_input(1, &[(1_000, 1_100), (2_000, 2_100)]),
+        );
+        let displaced = publish(&mailbox, snapshot_with_input(2, &[])).expect("frame 1 displaced");
+        let survivor = mailbox.take_latest().expect("frame 2 survives").timings;
+        assert_eq!(survivor.frame_id, 2);
+        assert_eq!(survivor.input_count, 2);
+        assert_eq!(survivor.input_oldest_ns, stamp_us(1_000));
+        assert_eq!(
+            survivor.input_newest_ns,
+            stamp_us(2_000),
+            "a survivor without input of its own takes the displaced newest"
+        );
+        assert_eq!(survivor.input_newest_dequeued_ns, stamp_us(2_100));
+        assert_eq!(
+            (
+                displaced.timings.input_count,
+                displaced.timings.input_oldest_ns,
+                displaced.timings.input_newest_ns,
+                displaced.timings.input_newest_dequeued_ns,
+            ),
+            (2, stamp_us(1_000), stamp_us(2_000), stamp_us(2_100)),
+            "the displaced frame keeps its own input for its Overwritten record"
+        );
+
+        // N+1 consumed newer input of its own: it keeps its newest, takes
+        // N's older oldest, and counts both frames' input.
+        let mailbox = FrameMailbox::new();
+        publish(
+            &mailbox,
+            snapshot_with_input(3, &[(1_000, 1_100), (2_000, 2_100)]),
+        );
+        publish(&mailbox, snapshot_with_input(4, &[(5_000, 5_300)]));
+        let survivor = mailbox.take_latest().expect("frame 4 survives").timings;
+        assert_eq!(survivor.input_count, 3);
+        assert_eq!(survivor.input_oldest_ns, stamp_us(1_000));
+        assert_eq!(survivor.input_newest_ns, stamp_us(5_000));
+        assert_eq!(survivor.input_newest_dequeued_ns, stamp_us(5_300));
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn input_folds_chain_across_successive_displacements_and_saturate() {
+        // A's input folds into B, and the folded B folds into C.
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot_with_input(1, &[(1_000, 1_100)]));
+        publish(&mailbox, snapshot_with_input(2, &[]));
+        publish(&mailbox, snapshot_with_input(3, &[]));
+        let survivor = mailbox.take_latest().expect("frame 3 survives").timings;
+        assert_eq!(survivor.input_count, 1);
+        assert_eq!(survivor.input_oldest_ns, stamp_us(1_000));
+        assert_eq!(survivor.input_newest_ns, stamp_us(1_000));
+        assert_eq!(survivor.input_newest_dequeued_ns, stamp_us(1_100));
+
+        // A displaced frame without input leaves the survivor's input alone.
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot_with_input(4, &[]));
+        publish(&mailbox, snapshot_with_input(5, &[(3_000, 3_200)]));
+        let survivor = mailbox.take_latest().expect("frame 5 survives").timings;
+        assert_eq!(
+            (
+                survivor.input_count,
+                survivor.input_oldest_ns,
+                survivor.input_newest_ns,
+                survivor.input_newest_dequeued_ns,
+            ),
+            (1, stamp_us(3_000), stamp_us(3_000), stamp_us(3_200))
+        );
+
+        // The summed count saturates instead of wrapping.
+        let mailbox = FrameMailbox::new();
+        let mut older = snapshot_with_input(6, &[(1_000, 1_100)]);
+        older.timings.input_count = u32::MAX - 1;
+        publish(&mailbox, older);
+        publish(
+            &mailbox,
+            snapshot_with_input(7, &[(2_000, 2_100), (3_000, 3_100)]),
+        );
+        let survivor = mailbox.take_latest().expect("frame 7 survives").timings;
+        assert_eq!(survivor.input_count, u32::MAX);
+    }
+
+    #[test]
+    #[cfg(all(feature = "metrics", debug_assertions))]
+    #[should_panic(expected = "must not retain frame timings")]
+    fn recycling_a_shell_with_uncommitted_timings_panics_in_debug() {
+        let mailbox = FrameMailbox::new();
+        let mut shell = snapshot(1);
+        shell.timings = crate::metrics::FrameTimings::new(1);
+        mailbox.recycle_shell(shell);
+    }
+}

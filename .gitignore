@@ -1,0 +1,16 @@
+/target
+
+# Agent-local state: per-machine local tooling settings + worktree
+# scratch dirs. Plans under `.local-dev/plans/` are committed (they
+# document active workstreams), but machine-local state is not.
+/.local-dev/settings.local.json
+/.local-dev/worktrees/
+
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+Thumbs.db
+Desktop.ini

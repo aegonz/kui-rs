@@ -1,0 +1,40 @@
+[package]
+name = "kui-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Headless testing framework for the KUI framework"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "testing", "harness", "kui"]
+categories = ["gui", "development-tools::testing"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Opt-in software-rasterized pixel rendering via wgpu's fallback adapter.
+# Mirrors Chromium's content_shell model: most tests run against the in-memory
+# primitive list; pixel-level tests opt in to a wgpu device + off-screen texture.
+pixels = ["dep:wgpu", "dep:image", "dep:pollster"]
+# Pass through the upstream `kui/metrics` feature so tests can opt in to
+# `kui::metrics::collect_metrics()` to verify per-frame counters (draw
+# calls, primitive count, etc.) without forcing the cost on every test.
+metrics = ["kui/metrics"]
+
+[dependencies]
+# Override the workspace `kui` dep so we pull in the cfg-gated
+# `test-introspection` surface (DispatchObserver, DispatchChannel,
+# set_dispatch_observer). Without this override the harness would not
+# see the channel-introspection hook.
+kui = { path = "../kui", features = ["test-introspection", "devtools"] }
+accesskit.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing.workspace = true
+wgpu = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+pollster = { version = "0.4", optional = true }

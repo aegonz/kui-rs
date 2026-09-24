@@ -1,0 +1,45 @@
+name: Miri
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  MIRI_TOOLCHAIN: nightly-2026-07-01
+  MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check
+
+concurrency:
+  group: miri-pointer-routing
+  cancel-in-progress: false
+
+jobs:
+  pointer-routing:
+    name: pointer routing aliasing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.MIRI_TOOLCHAIN }}
+          components: miri,rust-src
+      - name: Prepare Miri
+        run: cargo "+${MIRI_TOOLCHAIN}" miri setup
+      - name: Check the constrained raw-pointer routing path
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            view_host::container::event_dispatch::pointer::pointer_dispatch_aliasing::descent_stops_at_a_stale_index_and_bubbles_the_prefix
+            view_host::container::event_dispatch::pointer::pointer_dispatch_aliasing::handled_outcome_short_circuits_the_bubble
+            view_host::container::event_dispatch::pointer::pointer_dispatch_aliasing::handler_may_mutate_its_own_children_mid_bubble
+            view_host::container::event_dispatch::pointer::pointer_dispatch_aliasing::repeated_samples_bubble_leaf_to_root_with_absolute_bounds
+          )
+          for test_name in "${tests[@]}"; do
+            cargo "+${MIRI_TOOLCHAIN}" miri test --locked -p kui --lib "$test_name" -- --exact
+          done

@@ -1,0 +1,185 @@
+name: Dedicated perfcheck
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed_baseline:
+        description: Seed the canonical baseline on the pinned dedicated runner
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "43 6 * * 4"
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.96.0
+  KUI_SELECTED_FRAMEWORK_FILTER: ^frame_steady_state/(virtual_grid|table)/
+
+concurrency:
+  group: kui-dedicated-perfcheck
+  cancel-in-progress: false
+
+jobs:
+  selected-framework:
+    name: selected framework suite
+    if: ${{ vars.KUI_PERF_STABLE_ENABLED == 'true' }}
+    runs-on: [self-hosted, kui-perf-stable]
+    timeout-minutes: 180
+    env:
+      KUI_EXPECTED_RUNNER_NAME: ${{ vars.KUI_PERF_STABLE_RUNNER_NAME }}
+      KUI_EXPECTED_CPU_MODEL: ${{ vars.KUI_PERF_STABLE_CPU_MODEL }}
+      KUI_EXPECTED_OS_ARCH: ${{ vars.KUI_PERF_STABLE_OS_ARCH }}
+      KUI_PERFCHECK_CALIBRATION_ID: ${{ vars.KUI_PERF_STABLE_CALIBRATION_ID }}
+    steps:
+      - name: Verify dedicated identity before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          : > "$transcript"
+          for name in \
+            KUI_EXPECTED_RUNNER_NAME \
+            KUI_EXPECTED_CPU_MODEL \
+            KUI_EXPECTED_OS_ARCH \
+            KUI_PERFCHECK_CALIBRATION_ID
+          do
+            if [ -z "${!name:-}" ]; then
+              printf 'missing required repository variable: %s\n' "$name" | tee -a "$transcript"
+              exit 1
+            fi
+          done
+          if [ "$RUNNER_NAME" != "$KUI_EXPECTED_RUNNER_NAME" ]; then
+            printf 'runner mismatch: actual=%s expected=%s\n' \
+              "$RUNNER_NAME" "$KUI_EXPECTED_RUNNER_NAME" | tee -a "$transcript"
+            exit 1
+          fi
+          actual_os_arch="$RUNNER_OS/$RUNNER_ARCH"
+          if [ "$actual_os_arch" != "$KUI_EXPECTED_OS_ARCH" ]; then
+            printf 'OS/architecture mismatch: actual=%s expected=%s\n' \
+              "$actual_os_arch" "$KUI_EXPECTED_OS_ARCH" | tee -a "$transcript"
+            exit 1
+          fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            actual_cpu_model=$(awk -F ': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
+          elif [ "$RUNNER_OS" = macOS ]; then
+            actual_cpu_model=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || sysctl -n hw.model)
+          else
+            printf 'unsupported dedicated runner OS: %s\n' "$RUNNER_OS" | tee -a "$transcript"
+            exit 1
+          fi
+          if [ "$actual_cpu_model" != "$KUI_EXPECTED_CPU_MODEL" ]; then
+            printf 'CPU mismatch: actual=%s expected=%s\n' \
+              "$actual_cpu_model" "$KUI_EXPECTED_CPU_MODEL" | tee -a "$transcript"
+            exit 1
+          fi
+          {
+            printf 'runner.name=%s\n' "$RUNNER_NAME"
+            printf 'runner.os_arch=%s\n' "$actual_os_arch"
+            printf 'runner.cpu_model=%s\n' "$actual_cpu_model"
+            printf 'calibration.id=%s\n' "$KUI_PERFCHECK_CALIBRATION_ID"
+          } >> "$transcript"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          clean: true
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Record immutable capture identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          actual_rust=$(rustc --version | awk '{print $2}')
+          if [ "$actual_rust" != "$RUST_TOOLCHAIN" ]; then
+            printf 'Rust mismatch: actual=%s expected=%s\n' \
+              "$actual_rust" "$RUST_TOOLCHAIN" | tee -a "$transcript"
+            exit 1
+          fi
+          {
+            printf 'git.sha=%s\n' "$(git rev-parse HEAD)"
+            printf 'git.ref=%s\n' "$GITHUB_REF"
+            printf 'rust.expected=%s\n' "$RUST_TOOLCHAIN"
+            rustc --version --verbose
+            uname -a
+            if command -v lscpu >/dev/null 2>&1; then
+              lscpu
+            elif command -v system_profiler >/dev/null 2>&1; then
+              system_profiler SPHardwareDataType
+            fi
+          } >> "$transcript"
+          shasum -a 256 Cargo.lock > "$RUNNER_TEMP/Cargo.lock.before"
+          shasum -a 256 crates/kui/benches/baseline.json \
+            > "$RUNNER_TEMP/baseline.json.before"
+
+      - name: Seed calibrated baseline on explicit manual bootstrap
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.seed_baseline }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p kui-perfcheck --release -- \
+            --filter "$KUI_SELECTED_FRAMEWORK_FILTER" \
+            --update-baseline \
+            2>&1 | tee -a "$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+
+      - name: Verify exact calibrated baseline registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p kui-perfcheck --release -- verify-baseline \
+            --filter "$KUI_SELECTED_FRAMEWORK_FILTER" \
+            --require-timing-identity \
+            2>&1 | tee -a "$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+
+      - name: Run read-only stable performance validation
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo run --locked -p kui-perfcheck --release -- \
+            --filter "$KUI_SELECTED_FRAMEWORK_FILTER" \
+            2>&1 | tee -a "$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+
+      - name: Verify repository inputs were not mutated
+        if: ${{ always() && (github.event_name != 'workflow_dispatch' || !inputs.seed_baseline) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          shasum -a 256 -c "$RUNNER_TEMP/Cargo.lock.before" | tee -a "$transcript"
+          shasum -a 256 -c "$RUNNER_TEMP/baseline.json.before" | tee -a "$transcript"
+          git diff --exit-code -- Cargo.lock crates/kui/benches/baseline.json \
+            | tee -a "$transcript"
+
+      - name: Verify bootstrap changed only the generated baseline
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.seed_baseline }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          transcript="$RUNNER_TEMP/kui-table-grid-perfcheck.txt"
+          shasum -a 256 -c "$RUNNER_TEMP/Cargo.lock.before" | tee -a "$transcript"
+          git diff --exit-code -- . ':(exclude)crates/kui/benches/baseline.json' \
+            | tee -a "$transcript"
+          if git diff --quiet -- crates/kui/benches/baseline.json; then
+            printf 'bootstrap did not generate a baseline diff\n' | tee -a "$transcript"
+            exit 1
+          fi
+          test -s crates/kui/benches/baseline.json
+          cp crates/kui/benches/baseline.json \
+            "$RUNNER_TEMP/kui-table-grid-baseline.json"
+
+      - name: Upload complete perfcheck evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kui-table-grid-perfcheck-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/kui-table-grid-perfcheck.txt
+            ${{ runner.temp }}/kui-table-grid-baseline.json
+          if-no-files-found: error
+          retention-days: 30

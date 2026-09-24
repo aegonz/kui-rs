@@ -1,0 +1,403 @@
+//! Per-frame stage stamps for the KUI v2 V0 FrameTimings ring (`metrics`).
+//!
+//! Every stamp is nanoseconds since the process-wide [`timing_epoch`], so
+//! records from different windows and threads share one clock domain. A
+//! stamp of `0` means "stage not reached"; real stamps are at least 1 ns.
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use super::gpu_timing::GpuFrameTiming;
+
+static TIMING_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Process-wide origin of every FrameTimings stamp.
+///
+/// Initialised on first use. `EventTimestamp::now` calls it before it reads
+/// the clock, so every event instant is at or after the epoch, and
+/// `WindowTimings::new` calls it, so the epoch precedes the first stamp of
+/// every window. After initialisation it is a single `OnceLock` read that
+/// never allocates.
+#[inline]
+pub fn timing_epoch() -> Instant {
+    *TIMING_EPOCH.get_or_init(Instant::now)
+}
+
+/// Convert an instant into a FrameTimings stamp (ns since [`timing_epoch`]).
+///
+/// Instants at or before the epoch map to 1, so they stay distinguishable
+/// from the "not reached" sentinel 0.
+pub fn stamp_ns(at: Instant) -> u64 {
+    let nanos = at.saturating_duration_since(timing_epoch()).as_nanos();
+    u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
+}
+
+/// Inverse of [`stamp_ns`]: `None` for the "not reached" sentinel 0.
+pub fn instant_from_stamp_ns(stamp: u64) -> Option<Instant> {
+    (stamp != 0).then(|| timing_epoch() + Duration::from_nanos(stamp))
+}
+
+/// Number of stamped stages per frame.
+pub const FRAME_STAGE_COUNT: usize = 12;
+
+/// Pipeline stages stamped per frame, in pipeline order.
+///
+/// UI stages are stamped by the window task, `Published` by
+/// `RenderThread::publish`, and the render stages by the render thread from
+/// the instants the surface returns in `SurfaceFrameOutcome`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[repr(u8)]
+pub enum FrameStage {
+    /// UI: `render_frame` entry. This is V0's BeginFrame; there is no display
+    /// link yet.
+    ProduceStart = 0,
+    /// UI: `ViewContainer::rebuild` returned.
+    Rebuilt = 1,
+    /// UI: layout plus cursor, focus and scene sync finished.
+    LaidOut = 2,
+    /// UI: the accessibility update was built and sent, or skipped by its
+    /// gate.
+    A11yDone = 3,
+    /// UI: primitives recorded into the snapshot.
+    Recorded = 4,
+    /// UI: snapshot handed to the render-thread mailbox.
+    Published = 5,
+    /// Render: snapshot dequeued from the mailbox.
+    Dequeued = 6,
+    /// Render: damage diff finished.
+    DamageDiffed = 7,
+    /// Render: `Surface::get_current_texture` returned a drawable.
+    Acquired = 8,
+    /// Render: `CommandEncoder::finish` returned for the frame's commands
+    /// (prep, encode and the retained-frame copy). wgpu-core does the real
+    /// encode inside `finish`, so `Encoded`→`Submitted` is `Queue::submit`
+    /// alone.
+    Encoded = 9,
+    /// Render: `Queue::submit` returned.
+    Submitted = 10,
+    /// Render: `Queue::present` returned.
+    PresentCalled = 11,
+}
+
+impl FrameStage {
+    /// Every stage, in pipeline order.
+    pub const ALL: [Self; FRAME_STAGE_COUNT] = [
+        Self::ProduceStart,
+        Self::Rebuilt,
+        Self::LaidOut,
+        Self::A11yDone,
+        Self::Recorded,
+        Self::Published,
+        Self::Dequeued,
+        Self::DamageDiffed,
+        Self::Acquired,
+        Self::Encoded,
+        Self::Submitted,
+        Self::PresentCalled,
+    ];
+
+    /// Index into [`FrameTimings::stamps_ns`].
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Stable snake_case name for reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ProduceStart => "produce_start",
+            Self::Rebuilt => "rebuilt",
+            Self::LaidOut => "laid_out",
+            Self::A11yDone => "a11y_done",
+            Self::Recorded => "recorded",
+            Self::Published => "published",
+            Self::Dequeued => "dequeued",
+            Self::DamageDiffed => "damage_diffed",
+            Self::Acquired => "acquired",
+            Self::Encoded => "encoded",
+            Self::Submitted => "submitted",
+            Self::PresentCalled => "present_called",
+        }
+    }
+}
+
+/// Terminal outcome of a published frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum FrameOutcome {
+    /// Not yet terminal. Records are never committed in this state.
+    #[default]
+    Pending,
+    /// `Queue::present` returned.
+    Submitted,
+    /// The surface acquire failed transiently (lost, outdated, timeout or
+    /// validation).
+    SkippedTransient,
+    /// The window was occluded, so there was no present.
+    SkippedOccluded,
+    /// Displaced in the latest-wins mailbox before the render thread
+    /// dequeued it. Its consumed input is also carried by the frame that
+    /// displaced it.
+    Overwritten,
+}
+
+/// Where [`FrameTimings::presented_ns`] came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum PresentedSource {
+    /// No presented time recorded.
+    #[default]
+    None,
+    /// Lower bound: the `Queue::present` return. This is V0's fallback;
+    /// the display latched later.
+    PresentCallLowerBound,
+    /// Exact `MTLDrawable.presentedTime`. Set only if the presentedTime
+    /// spike's route is adopted.
+    DrawablePresentedTime,
+}
+
+/// Latency from the newest and the oldest input a frame consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct InputLatency {
+    /// From the newest consumed input's main-thread receipt.
+    pub newest_ns: u64,
+    /// From the oldest consumed input's main-thread receipt.
+    pub oldest_ns: u64,
+}
+
+/// One frame's stage stamps, consumed input and outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FrameTimings {
+    /// The window's frame counter for this snapshot.
+    pub frame_id: u64,
+    /// Link slot of `ProduceStart`. V0 uses a deadline grid; V1 uses the
+    /// display link.
+    pub slot_index: u64,
+    /// Stage stamps indexed by [`FrameStage::index`]; 0 means not reached.
+    pub stamps_ns: [u64; FRAME_STAGE_COUNT],
+    /// Redraw-requesting input events consumed since the previous frame.
+    ///
+    /// The four `input_*` fields also cover input from frames this one
+    /// displaced in the latest-wins mailbox, because this frame is the one
+    /// that shows it. A displaced frame's `Overwritten` record keeps the
+    /// input it carried too, so a consumer that totals input over a batch
+    /// should skip `Overwritten` records.
+    pub input_count: u32,
+    /// Main-thread receipt of the oldest consumed input (0 if none).
+    pub input_oldest_ns: u64,
+    /// Main-thread receipt of the newest consumed input (0 if none).
+    pub input_newest_ns: u64,
+    /// Window-task dequeue of the newest consumed input (0 if none).
+    pub input_newest_dequeued_ns: u64,
+    /// Presented time (0 if unknown); see `presented_source`.
+    pub presented_ns: u64,
+    /// Provenance of `presented_ns`.
+    pub presented_source: PresentedSource,
+    /// Terminal outcome.
+    pub outcome: FrameOutcome,
+    /// Main-pass GPU timing, amended frames later (`gpu-timing`). Frames are
+    /// sampled, with at most one timed frame in flight: 1 frame in 2 is
+    /// timed when frames are paced, roughly 1 in 3 when a swapchain bounds
+    /// the frames in flight, and fewer when frames outrun the GPU. `None`
+    /// therefore also means "not timed", so compute GPU percentiles over the
+    /// records that have it.
+    pub gpu: Option<GpuFrameTiming>,
+}
+
+impl FrameTimings {
+    /// An empty record for `frame_id`.
+    pub fn new(frame_id: u64) -> Self {
+        Self {
+            frame_id,
+            ..Self::default()
+        }
+    }
+
+    /// Stamp `stage` at `at`.
+    pub fn set_stamp(&mut self, stage: FrameStage, at: Instant) {
+        self.stamps_ns[stage.index()] = stamp_ns(at);
+    }
+
+    /// The stamp of `stage`, if reached.
+    pub const fn stamp(&self, stage: FrameStage) -> Option<u64> {
+        let stamp = self.stamps_ns[stage.index()];
+        if stamp == 0 { None } else { Some(stamp) }
+    }
+
+    /// Nanoseconds from `from` to `to`, if both were reached.
+    pub fn span_ns(&self, from: FrameStage, to: FrameStage) -> Option<u64> {
+        Some(self.stamp(to)?.saturating_sub(self.stamp(from)?))
+    }
+
+    /// UI produce cost: `ProduceStart` → `Published`.
+    pub fn ui_ns(&self) -> Option<u64> {
+        self.span_ns(FrameStage::ProduceStart, FrameStage::Published)
+    }
+
+    /// Mailbox handoff: `Published` → `Dequeued`.
+    pub fn handoff_ns(&self) -> Option<u64> {
+        self.span_ns(FrameStage::Published, FrameStage::Dequeued)
+    }
+
+    /// Render-thread CPU through the present call: `Dequeued` → `PresentCalled`.
+    pub fn render_cpu_ns(&self) -> Option<u64> {
+        self.span_ns(FrameStage::Dequeued, FrameStage::PresentCalled)
+    }
+
+    /// Input → present-call latency for the newest and the oldest consumed
+    /// input.
+    pub fn input_to_present_call(&self) -> Option<InputLatency> {
+        self.input_latency_to(self.stamp(FrameStage::PresentCalled)?)
+    }
+
+    /// Input → presented latency. It is a lower bound when
+    /// `presented_source` is `PresentCallLowerBound`.
+    pub fn input_to_presented(&self) -> Option<InputLatency> {
+        if self.presented_ns == 0 {
+            return None;
+        }
+        self.input_latency_to(self.presented_ns)
+    }
+
+    /// Input pickup: newest input's main-thread receipt → window-task
+    /// dequeue.
+    pub const fn input_pickup_ns(&self) -> Option<u64> {
+        if self.input_count == 0 {
+            None
+        } else {
+            Some(
+                self.input_newest_dequeued_ns
+                    .saturating_sub(self.input_newest_ns),
+            )
+        }
+    }
+
+    /// The boundary of the probe removed in 11535e84: newest input's
+    /// window-task dequeue → `Queue::present` return.
+    pub fn input_dequeued_to_present_call_ns(&self) -> Option<u64> {
+        if self.input_count == 0 {
+            return None;
+        }
+        Some(
+            self.stamp(FrameStage::PresentCalled)?
+                .saturating_sub(self.input_newest_dequeued_ns),
+        )
+    }
+
+    /// V0 presentedTime fallback: record the present-call stamp as a
+    /// labelled lower bound.
+    pub fn set_presented_lower_bound(&mut self) {
+        if let Some(present_called) = self.stamp(FrameStage::PresentCalled) {
+            self.presented_ns = present_called;
+            self.presented_source = PresentedSource::PresentCallLowerBound;
+        }
+    }
+
+    const fn input_latency_to(&self, end_ns: u64) -> Option<InputLatency> {
+        if self.input_count == 0 {
+            return None;
+        }
+        Some(InputLatency {
+            newest_ns: end_ns.saturating_sub(self.input_newest_ns),
+            oldest_ns: end_ns.saturating_sub(self.input_oldest_ns),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn at(offset: Duration) -> Instant {
+        timing_epoch() + offset
+    }
+
+    #[test]
+    fn stamps_are_nanoseconds_since_the_process_epoch() {
+        assert_eq!(stamp_ns(at(Duration::from_micros(1_500))), 1_500_000);
+        assert_eq!(
+            instant_from_stamp_ns(1_500_000),
+            Some(at(Duration::from_micros(1_500)))
+        );
+    }
+
+    #[test]
+    fn zero_is_reserved_for_unreached_stages() {
+        assert_eq!(stamp_ns(timing_epoch()), 1, "the epoch itself maps to 1 ns");
+        assert_eq!(instant_from_stamp_ns(0), None);
+        let record = FrameTimings::new(7);
+        assert!(
+            FrameStage::ALL
+                .iter()
+                .all(|stage| record.stamp(*stage).is_none())
+        );
+        assert_eq!(record.outcome, FrameOutcome::Pending);
+        assert_eq!(record.presented_source, PresentedSource::None);
+    }
+
+    #[test]
+    fn stage_indices_follow_pipeline_order() {
+        for (expected, stage) in FrameStage::ALL.iter().enumerate() {
+            assert_eq!(stage.index(), expected);
+        }
+        assert_eq!(FrameStage::ALL.len(), FRAME_STAGE_COUNT);
+        assert_eq!(FrameStage::PresentCalled.name(), "present_called");
+    }
+
+    #[test]
+    fn spans_and_cpu_totals_derive_from_stamps() {
+        let mut record = FrameTimings::new(1);
+        record.set_stamp(FrameStage::ProduceStart, at(Duration::from_micros(100)));
+        record.set_stamp(FrameStage::Published, at(Duration::from_micros(190)));
+        record.set_stamp(FrameStage::Dequeued, at(Duration::from_micros(200)));
+        record.set_stamp(FrameStage::PresentCalled, at(Duration::from_micros(900)));
+        assert_eq!(record.ui_ns(), Some(90_000));
+        assert_eq!(record.handoff_ns(), Some(10_000));
+        assert_eq!(record.render_cpu_ns(), Some(700_000));
+        assert_eq!(
+            record.span_ns(FrameStage::Acquired, FrameStage::Encoded),
+            None,
+            "unreached stages yield no span"
+        );
+    }
+
+    #[test]
+    fn input_latency_reports_newest_and_oldest_consumed_input() {
+        let mut record = FrameTimings::new(1);
+        record.input_count = 3;
+        record.input_oldest_ns = stamp_ns(at(Duration::from_millis(1)));
+        record.input_newest_ns = stamp_ns(at(Duration::from_millis(7)));
+        record.input_newest_dequeued_ns = stamp_ns(at(Duration::from_micros(7_400)));
+        record.set_stamp(FrameStage::PresentCalled, at(Duration::from_millis(10)));
+        assert_eq!(
+            record.input_to_present_call(),
+            Some(InputLatency {
+                newest_ns: 3_000_000,
+                oldest_ns: 9_000_000,
+            })
+        );
+        assert_eq!(record.input_pickup_ns(), Some(400_000));
+        assert_eq!(
+            record.input_dequeued_to_present_call_ns(),
+            Some(2_600_000),
+            "the 11535e84 probe boundary: window-task receipt to present return"
+        );
+        assert_eq!(record.input_to_presented(), None, "no presented time yet");
+        record.set_presented_lower_bound();
+        assert_eq!(
+            record.presented_source,
+            PresentedSource::PresentCallLowerBound
+        );
+        assert_eq!(record.input_to_presented(), record.input_to_present_call());
+    }
+
+    #[test]
+    fn frames_without_input_report_no_input_latency() {
+        let mut record = FrameTimings::new(1);
+        record.set_stamp(FrameStage::PresentCalled, at(Duration::from_millis(10)));
+        assert_eq!(record.input_to_present_call(), None);
+        assert_eq!(record.input_pickup_ns(), None);
+        assert_eq!(record.input_dequeued_to_present_call_ns(), None);
+    }
+}

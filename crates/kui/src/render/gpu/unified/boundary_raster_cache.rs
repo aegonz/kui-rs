@@ -1,0 +1,1209 @@
+//! Boundary-level raster cache (ADR-002 — Phase 4 GPU read side).
+//!
+//! Owns the snapshot textures for `RepaintBoundary` subtrees that have
+//! been promoted from per-frame retained tessellation
+//! (`DrawBatch::BoundaryGeometry`) to a single textured-quad composite
+//! (`DrawBatch::RasterCacheComposite`). Promotion is driven by the
+//! boundary geometry cache's `consecutive_cache_hits` counter reaching
+//! `Layer::raster_cache_state::PROMOTION_THRESHOLD`.
+//!
+//! Naming: this is distinct from `UnifiedRenderer::raster_cache`,
+//! which is the *glyph* raster cache (`text::GlyphRasterCache`). The
+//! field on the renderer is named `boundary_raster_cache` to make the
+//! difference unambiguous.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use wgpu::{BindGroup, CommandEncoder, Texture, TextureView};
+
+use crate::interaction::ElementId;
+use crate::layout::Rect;
+use crate::metrics::metrics;
+
+use super::boundary_cache::CachedSegment;
+use super::scratch_textures::ScratchTextureKey;
+use super::support::{GeometryPipeline, ScissorRect};
+
+/// GPU resources backing one snapshot, split from the scalar
+/// bookkeeping (audit J4) so the budget / LRU logic on
+/// [`BoundaryRasterCache`] is testable without a `wgpu::Device`:
+/// tests instantiate the cache with `H = ()` instead of manufacturing
+/// invalid `Arc<Texture>` handles.
+///
+/// The fields are reference-counted because the scratch texture sits
+/// alive across frames (unlike the per-frame blur / shader-effect
+/// scratch outputs that return to the pool at `finalize_frame`). The
+/// composite pass references the bind group from a
+/// `DrawBatch::RasterCacheComposite` — by the time the composite draw
+/// issues, `last_used_frame` has already been bumped.
+#[derive(Debug)]
+pub(super) struct BoundaryGpuHandles {
+    /// Backing GPU texture (kept alive by `Arc` so the view + bind
+    /// group stay valid).
+    #[allow(dead_code)]
+    pub(super) texture: Arc<Texture>,
+    /// Texture view bound by the composite pass.
+    #[allow(dead_code)]
+    pub(super) view: Arc<TextureView>,
+    /// Pre-built texture bind group consumed by the composite shader
+    /// at the matching `DrawBatch::RasterCacheComposite`.
+    pub(super) bind_group: Arc<BindGroup>,
+}
+
+/// One snapshotted retained-boundary raster.
+///
+/// Generic over the GPU-handle payload `H` so the bookkeeping logic
+/// (byte budget, LRU order) runs against the production code paths in
+/// device-free unit tests (`H = ()`). Production code always uses the
+/// default [`BoundaryGpuHandles`].
+#[derive(Debug)]
+pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
+    /// GPU resources backing the snapshot (texture + view + composite
+    /// bind group). `()` in scalar-only bookkeeping tests.
+    pub(super) handles: H,
+    /// Quantised snapshot dimensions in physical pixels (allocator
+    /// rounds up to a 64-pixel multiple per `ScratchTexturePool`).
+    pub(super) snapshot_size: (u32, u32),
+    /// Used pixels inside the (possibly larger quantised) snapshot
+    /// texture. The composite samples
+    /// `uv ∈ [0, used_w / snapshot_w] × [0, used_h / snapshot_h]`.
+    pub(super) used_size: (u32, u32),
+    /// Frame number this snapshot was captured. Used by the
+    /// `captured_this_frame` flag the composite-side dispatch checks
+    /// (the capture frame still draws via `BoundaryGeometry`; the
+    /// composite swap engages from the *next* cache-hit frame).
+    /// Read by telemetry + future demotion-on-stale-snapshot paths.
+    #[allow(dead_code)]
+    pub(super) captured_frame: u64,
+    /// Frame number this snapshot was last composited. Updated each
+    /// time the boundary emits a `RasterCacheComposite`. Drives LRU
+    /// eviction when the cache exceeds its byte budget.
+    pub(super) last_used_frame: u64,
+    /// `paint_bounds` of the boundary in viewport pixel space at the
+    /// time of capture. Used as `dest_rect` for the composite quad,
+    /// and as a demotion gate: if the boundary's paint_bounds drift
+    /// (rare under cache-hit semantics, but defensive) the snapshot
+    /// is freed. Today the composite path reads paint_bounds from the
+    /// `BoundaryGeometryCache` entry (the live observed value) — kept
+    /// here for B5.7 demotion-on-bounds-drift detection at the
+    /// snapshot level.
+    #[allow(dead_code)]
+    pub(super) paint_bounds: Rect,
+}
+
+impl<H> BoundaryRasterSnapshot<H> {
+    /// Bytes consumed by this snapshot's RGBA8 backing texture.
+    pub(super) fn byte_size(&self) -> u64 {
+        u64::from(self.snapshot_size.0) * u64::from(self.snapshot_size.1) * 4
+    }
+}
+
+/// LRU-evicted store of boundary raster snapshots keyed by the
+/// boundary's `ElementId`.
+///
+/// The renderer holds one instance. Insertion happens at promotion
+/// time (after `consecutive_cache_hits` reaches the threshold and the
+/// snapshot capture pass writes the texture). Removal happens on:
+/// - slice cache miss for a previously-promoted boundary,
+/// - cache-version mismatch (viewport / scale / atlas generation),
+/// - `paint_bounds` drift,
+/// - LRU eviction when the budget is exceeded,
+/// - `finalize_frame` eviction of the matching
+///   `BoundaryGeometryCache` entry whose `last_used_frame` is stale.
+///
+/// Generic over the snapshot's GPU-handle payload `H` (see
+/// [`BoundaryRasterSnapshot`]); every method below is pure
+/// bookkeeping, so unit tests drive the byte budget and LRU order with
+/// `H = ()` — no `wgpu::Device`, no unsafe handle fabrication.
+#[derive(Debug)]
+pub(super) struct BoundaryRasterCache<H = BoundaryGpuHandles> {
+    entries: HashMap<ElementId, BoundaryRasterSnapshot<H>>,
+    /// Soft byte budget. When exceeded, the oldest entries (by
+    /// `last_used_frame`) are evicted until back under budget.
+    budget_bytes: u64,
+}
+
+impl<H> BoundaryRasterCache<H> {
+    /// Default soft budget: 64 MiB, matching `ScratchTexturePool`.
+    pub(super) const DEFAULT_BUDGET_MB: u64 = 64;
+
+    pub(super) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            budget_bytes: Self::DEFAULT_BUDGET_MB * 1024 * 1024,
+        }
+    }
+
+    /// Number of snapshots currently held. Used by tests; not on the
+    /// hot path.
+    #[allow(dead_code)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True iff a snapshot is present for `id`.
+    pub(super) fn contains(&self, id: ElementId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    /// Retrieve a snapshot for read. Does NOT bump `last_used_frame`
+    /// — callers that record a composite must use [`Self::touch`].
+    #[allow(dead_code)]
+    pub(super) fn get(&self, id: ElementId) -> Option<&BoundaryRasterSnapshot<H>> {
+        self.entries.get(&id)
+    }
+
+    /// Bump `last_used_frame` on the snapshot keyed by `id`, returning
+    /// it for read. Called from the composite-emission path.
+    pub(super) fn touch(
+        &mut self,
+        id: ElementId,
+        frame: u64,
+    ) -> Option<&BoundaryRasterSnapshot<H>> {
+        let entry = self.entries.get_mut(&id)?;
+        entry.last_used_frame = frame;
+        Some(&*entry)
+    }
+
+    /// Insert a freshly-captured snapshot. Evicts under budget pressure.
+    pub(super) fn insert(&mut self, id: ElementId, snapshot: BoundaryRasterSnapshot<H>) {
+        // If we're overwriting an existing entry, drop it first so the
+        // budget math reflects only the new entry.
+        self.entries.insert(id, snapshot);
+        self.enforce_budget();
+    }
+
+    /// Remove a snapshot, returning it if it existed. The caller may
+    /// drop it immediately — the `Arc<Texture>` keeps the GPU resource
+    /// alive only as long as the texture view / bind group are also
+    /// referenced. Returning the snapshot lets callers extract metrics
+    /// before drop.
+    pub(super) fn remove(&mut self, id: ElementId) -> Option<BoundaryRasterSnapshot<H>> {
+        self.entries.remove(&id)
+    }
+
+    /// Drop all entries. Called on boundary-cache wholesale
+    /// invalidation (cache version mismatch). Used in B5.7 demotion
+    /// paths.
+    #[allow(dead_code)]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Sum of `byte_size` across all entries. Used by tests + telemetry.
+    #[allow(dead_code)]
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.entries.values().map(|snap| snap.byte_size()).sum()
+    }
+
+    /// Shrink the byte budget so tests can exercise eviction without
+    /// allocating tens of MiB of GPU memory. Test-only.
+    #[cfg(test)]
+    pub(super) fn set_budget_bytes_for_test(&mut self, budget: u64) {
+        self.budget_bytes = budget;
+    }
+
+    /// Evict the oldest entries (by `last_used_frame`) until total
+    /// bytes fall back under the budget. Called from `insert` after
+    /// an addition.
+    fn enforce_budget(&mut self) {
+        let mut total = self.total_bytes();
+        if total <= self.budget_bytes {
+            return;
+        }
+        // Sort ids by ascending `last_used_frame` so oldest evict
+        // first. Building a Vec is fine — cache size is bounded by
+        // ~tens of entries in practice.
+        let mut ordered: Vec<(ElementId, u64)> = self
+            .entries
+            .iter()
+            .map(|(id, snap)| (*id, snap.last_used_frame))
+            .collect();
+        ordered.sort_by_key(|(_, last)| *last);
+        for (id, _) in ordered {
+            if total <= self.budget_bytes {
+                break;
+            }
+            if let Some(snap) = self.entries.remove(&id) {
+                total = total.saturating_sub(snap.byte_size());
+            }
+        }
+    }
+}
+
+impl<H> Default for BoundaryRasterCache<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One pending snapshot capture queued during tessellation.
+///
+/// The capture pass renders the boundary's retained tessellation
+/// (the `segments` from its `BoundaryGeometryCache`) into a scratch
+/// texture sized to `paint_bounds × scale_factor`. The vertex
+/// shaders translate their world-space vertex positions by
+/// `-paint_bounds.origin * scale_factor` (via the new `origin_offset`
+/// uniform lane — see ADR-002) so the boundary's geometry lands at
+/// (0, 0) in the scratch.
+#[derive(Debug, Clone)]
+pub(super) struct RasterCaptureJob {
+    /// Element id of the `RepaintBoundary` being snapshotted. Matches
+    /// the key both this cache and `BoundaryGeometryCache` use.
+    pub(super) boundary_id: ElementId,
+    /// Copy of the boundary's cached segments. We can't borrow them
+    /// from the cache because the capture pass needs `&self` while
+    /// the cache is `&mut self`-borrowed.
+    pub(super) segments: Vec<CachedSegment>,
+    /// Boundary paint_bounds in viewport pixel space.
+    pub(super) paint_bounds: Rect,
+    /// Physical-pixel scale factor used for the snapshot size and the
+    /// origin_offset multiplier.
+    pub(super) scale_factor: f32,
+}
+
+/// Output record consumed by `DrawBatch::RasterCacheComposite` in the
+/// main pass. Holds the cloned snapshot texture bind group plus the
+/// per-frame composite uniform bind group (allocated from the
+/// `frame_arena_pool` at tessellation time so the dispatch path can
+/// stay `&self`).
+#[derive(Debug, Clone)]
+pub(super) struct RasterComposeJob {
+    /// Pre-built texture bind group sampling from the snapshot.
+    pub(super) texture_bind_group: Arc<BindGroup>,
+    /// Per-frame composite uniform bind group (StaticGraphicUniforms
+    /// laid out for the `static_graphic_pipeline`). Built upfront in
+    /// `emit_raster_cache_composite` so the dispatcher in the main
+    /// render pass can borrow `&self` cleanly.
+    pub(super) uniform_bind_group: BindGroup,
+}
+
+impl super::UnifiedRenderer {
+    /// Run the boundary raster capture pass for all jobs enqueued
+    /// during tessellation. Each job:
+    ///
+    /// 1. Acquires a scratch texture sized to the boundary's
+    ///    paint_bounds × scale_factor (quantised by `ScratchTexturePool`).
+    /// 2. Renders the boundary's retained `CachedSegment` geometry
+    ///    into the scratch in a single offscreen pass using the
+    ///    capture-pass uniform bind groups (origin_offset set to
+    ///    translate world coords → scratch-local coords).
+    /// 3. Builds a composite texture bind group for the snapshot.
+    /// 4. Inserts the snapshot into `boundary_raster_cache` and
+    ///    marks the matching `BoundaryGeometryCache` entry as
+    ///    `raster_promoted = true`.
+    ///
+    /// The scratch texture is *not* returned to the
+    /// `scratch_textures` pool — the snapshot holds it across frames.
+    /// Demotion (cache miss / version mismatch / paint_bounds drift /
+    /// LRU eviction) drops the `Arc<Texture>`, releasing the GPU
+    /// resource.
+    pub(super) fn render_boundary_raster_capture_jobs(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        jobs: &[RasterCaptureJob],
+    ) {
+        if jobs.is_empty() {
+            return;
+        }
+        profiling::scope!("unified::render_boundary_raster_capture_jobs");
+
+        for job in jobs {
+            self.capture_one_boundary_snapshot(encoder, job);
+        }
+    }
+
+    /// Capture a single boundary's retained tessellation into a
+    /// scratch texture.
+    fn capture_one_boundary_snapshot(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        job: &RasterCaptureJob,
+    ) {
+        let used_w = (job.paint_bounds.width() * job.scale_factor)
+            .ceil()
+            .max(1.0) as u32;
+        let used_h = (job.paint_bounds.height() * job.scale_factor)
+            .ceil()
+            .max(1.0) as u32;
+        let key = ScratchTextureKey::quantise(used_w, used_h, self.scratch_format);
+        let scratch = self.scratch_textures.acquire(key);
+
+        // Capture-pass uniforms: pseudo-viewport sized to the scratch,
+        // origin_offset translates retained world-space pixel coords
+        // into scratch-local pixel coords.
+        let pseudo_viewport = [scratch.key.width as f32, scratch.key.height as f32];
+        let origin_offset = [
+            -job.paint_bounds.left() * job.scale_factor,
+            -job.paint_bounds.top() * job.scale_factor,
+        ];
+        let uniforms = self.build_capture_pass_uniform_bind_groups(pseudo_viewport, origin_offset);
+
+        // Phase B.5: shape pipelines declare a depth-stencil state, so
+        // the capture pass needs a matching depth attachment. Boundary
+        // raster captures are infrequent (only on promotion); allocate
+        // transiently.
+        let depth_texture = self.alloc_offscreen_depth_attachment(
+            scratch.key.width,
+            scratch.key.height,
+            "kui_boundary_raster_capture_depth",
+        );
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kui_boundary_raster_capture_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scratch.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_index_buffer(
+                self.boundary_buffers.index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            let full_scissor = ScissorRect {
+                x: 0,
+                y: 0,
+                width: scratch.key.width,
+                height: scratch.key.height,
+            };
+            let mut current_pipeline: Option<super::PipelineKind> = None;
+
+            for segment in &job.segments {
+                // ADR-002 capture pass: the boundary's segments are
+                // tessellated with `depth = 0.0` (legacy path) into
+                // an isolated scratch render-pass with its own depth
+                // attachment cleared to 0.0. The capture pass doesn't
+                // share the main pass's depth buffer, so opaque /
+                // translucent variant selection from `is_opaque` is
+                // sufficient — no need for the depth-noop variant
+                // here.
+                let variant = if segment.is_opaque {
+                    super::GeometryPipelineVariant::Opaque
+                } else {
+                    super::GeometryPipelineVariant::Translucent
+                };
+                let desired = match segment.pipeline {
+                    GeometryPipeline::Unified => super::PipelineKind::Unified { variant },
+                    GeometryPipeline::RoundedRect => super::PipelineKind::RoundedRect { variant },
+                    GeometryPipeline::LineAA => super::PipelineKind::LineAA { variant },
+                    GeometryPipeline::PathAA => super::PipelineKind::PathAA { variant },
+                };
+                if current_pipeline != Some(desired) {
+                    self.bind_capture_pass_pipeline(
+                        &mut pass,
+                        segment.pipeline,
+                        segment.is_opaque,
+                        &uniforms,
+                    );
+                    pass.set_index_buffer(
+                        self.boundary_buffers.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    current_pipeline = Some(desired);
+                }
+                // audit C-020 regression: `segment.scissor` is stored
+                // in main-viewport space (the wrapper-clip scissor a
+                // clip-preserved slice snapshots with), but this
+                // pass's attachment is the paint_bounds-sized scratch.
+                // Replaying the raw value fails `set_scissor_rect`
+                // validation and wgpu rejects the frame's WHOLE
+                // command buffer at submit — nothing draws (black
+                // frame). Translate it into scratch-local space with
+                // the same `origin_offset` the vertices get and clamp
+                // to the scratch extent; a segment the clip excludes
+                // entirely draws nothing.
+                let Some(scissor) = (match segment.scissor {
+                    None => Some(full_scissor),
+                    Some(stored) => {
+                        stored.translate_clamped(origin_offset[0], origin_offset[1], full_scissor)
+                    }
+                }) else {
+                    continue;
+                };
+                pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                let first_index = (segment.index_slot.start / std::mem::size_of::<u32>()) as u32;
+                pass.draw_indexed(
+                    first_index..first_index + segment.index_count,
+                    segment.base_vertex,
+                    0..1,
+                );
+                metrics().inc_render_draw_calls(1);
+            }
+        }
+
+        // Build the composite texture bind group sampling the snapshot.
+        let bind_group = self.build_raster_snapshot_texture_bind_group(&scratch);
+
+        // Insert into the cache.
+        let snapshot = BoundaryRasterSnapshot {
+            handles: BoundaryGpuHandles {
+                texture: Arc::clone(&scratch.texture),
+                view: Arc::clone(&scratch.view),
+                bind_group: Arc::new(bind_group),
+            },
+            snapshot_size: (scratch.key.width, scratch.key.height),
+            used_size: (used_w, used_h),
+            captured_frame: self.frame_counter,
+            last_used_frame: self.frame_counter,
+            paint_bounds: job.paint_bounds,
+        };
+        self.boundary_raster_cache.insert(job.boundary_id, snapshot);
+
+        // Mark the matching boundary cache entry as promoted so the
+        // *next* cache-hit frame's emission swap engages.
+        if let Some(entry) = self.boundary_geometry_cache.get_mut(&job.boundary_id) {
+            entry.raster_promoted = true;
+        }
+    }
+
+    /// Build the per-job uniform bind groups consumed by the capture
+    /// pass. Mirrors `build_blur_inner_uniform_bind_groups` but the
+    /// `origin_offset` field is set to translate world-space vertex
+    /// coords into scratch-local coords.
+    fn build_capture_pass_uniform_bind_groups(
+        &mut self,
+        pseudo_viewport: [f32; 2],
+        origin_offset: [f32; 2],
+    ) -> CapturePassUniforms {
+        use super::super::line_aa::LINE_AA_INV_LUT_RANGE_HALF;
+        use super::super::types::{LineAAUniforms, Uniforms};
+
+        let pseudo_uniforms = Uniforms {
+            viewport_size: pseudo_viewport,
+            origin_offset,
+        };
+        let unified_bg = self.frame_arena_pool.alloc_uniform_bind_group(
+            &self.queue,
+            &self.uniform_bind_group_layout,
+            Some("kui_boundary_raster_capture_uniform_bg"),
+            bytemuck::cast_slice(&[pseudo_uniforms]),
+        );
+
+        // LineAA uses the same struct, with origin_offset packed into
+        // the existing free lanes of `viewport_size.zw`.
+        let mut line_aa_uniforms = LineAAUniforms::new(
+            pseudo_viewport[0],
+            pseudo_viewport[1],
+            LINE_AA_INV_LUT_RANGE_HALF,
+        );
+        line_aa_uniforms.viewport_size[2] = origin_offset[0];
+        line_aa_uniforms.viewport_size[3] = origin_offset[1];
+        let line_aa_bg = self.frame_arena_pool.alloc_uniform_bind_group(
+            &self.queue,
+            &self.line_aa_uniform_bind_group_layout,
+            Some("kui_boundary_raster_capture_line_aa_uniform_bg"),
+            bytemuck::cast_slice(&[line_aa_uniforms]),
+        );
+
+        CapturePassUniforms {
+            unified_bg,
+            line_aa_bg,
+        }
+    }
+
+    /// Bind the right pipeline + boundary vertex buffer + uniform
+    /// bind group for a `GeometryPipeline` in the capture pass.
+    ///
+    /// `is_opaque` selects the B.5.3 pipeline variant (see
+    /// [`super::pipeline_variant`]) so the snapshot is rendered the
+    /// same way as the live main-pass dispatch.
+    fn bind_capture_pass_pipeline(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: GeometryPipeline,
+        is_opaque: bool,
+        uniforms: &CapturePassUniforms,
+    ) {
+        match pipeline {
+            GeometryPipeline::Unified => {
+                let pipeline = if is_opaque {
+                    &self.pipeline_opaque
+                } else {
+                    &self.pipeline
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &uniforms.unified_bg, &[]);
+                pass.set_bind_group(1, self.atlas.bind_group(), &[]);
+                pass.set_vertex_buffer(0, self.boundary_buffers.unified.buffer.slice(..));
+            }
+            GeometryPipeline::RoundedRect => {
+                let pipeline = if is_opaque {
+                    &self.rounded_rect_pipeline_opaque
+                } else {
+                    &self.rounded_rect_pipeline
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &uniforms.unified_bg, &[]);
+                pass.set_vertex_buffer(0, self.boundary_buffers.rounded_rect.buffer.slice(..));
+            }
+            GeometryPipeline::LineAA => {
+                let pipeline = if is_opaque {
+                    &self.line_aa_pipeline_opaque
+                } else {
+                    &self.line_aa_pipeline
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &uniforms.line_aa_bg, &[]);
+                pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.boundary_buffers.line_aa.buffer.slice(..));
+            }
+            GeometryPipeline::PathAA => {
+                let pipeline = if is_opaque {
+                    &self.path_aa_pipeline_opaque
+                } else {
+                    &self.path_aa_pipeline
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &uniforms.unified_bg, &[]);
+                pass.set_vertex_buffer(0, self.boundary_buffers.path_aa.buffer.slice(..));
+            }
+        }
+    }
+
+    /// Build the texture bind group sampling from a snapshot's scratch
+    /// texture. Reuses `static_graphic_texture_bind_group_layout` and
+    /// the linear sampler — the snapshot is a regular RGBA8 texture
+    /// like a resolved static graphic, and the composite shader is the
+    /// same one.
+    fn build_raster_snapshot_texture_bind_group(
+        &self,
+        scratch: &super::scratch_textures::ScratchTexture,
+    ) -> BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kui_boundary_raster_snapshot_texture_bg"),
+            layout: &self.static_graphic_texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&scratch.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.static_graphic_linear_sampler),
+                },
+            ],
+        })
+    }
+}
+
+/// Per-job uniform bind groups for the capture pass.
+struct CapturePassUniforms {
+    /// Bind group for unified / rounded-rect / path-AA pipelines (they
+    /// share the `Uniforms` layout: viewport_size + origin_offset).
+    unified_bg: BindGroup,
+    /// Bind group for the line-AA pipeline (uses `LineAAUniforms`).
+    line_aa_bg: BindGroup,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Device-free bookkeeping tests. The cache and snapshot are
+    // generic over the GPU-handle payload (audit J4), so these tests
+    // instantiate `BoundaryRasterCache<()>` and exercise the exact
+    // production code paths with `handles: ()` — no wgpu Device, no
+    // fabricated `Arc<Texture>` stand-ins.
+    //
+    // Real-handle Drop coverage (eviction actually releasing GPU
+    // resources) lives in `gpu_backed_tests` below, where a wgpu
+    // device fixture is available.
+
+    #[test]
+    fn empty_cache_reports_zero_len_and_zero_bytes() {
+        let cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(!cache.contains(ElementId::from_raw(1)));
+    }
+
+    #[test]
+    fn clear_empties_an_empty_cache_safely() {
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn remove_missing_id_returns_none() {
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        assert!(cache.remove(ElementId::from_raw(99)).is_none());
+    }
+
+    #[test]
+    fn touch_missing_id_returns_none() {
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        assert!(cache.touch(ElementId::from_raw(99), 0).is_none());
+    }
+
+    #[test]
+    fn default_budget_is_64_mib() {
+        let cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        assert_eq!(cache.budget_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn snapshot_byte_size_is_rgba8_product() {
+        // Scalar-only snapshot: byte_size reads `snapshot_size` only,
+        // so the handle payload is `()`.
+        let snap = BoundaryRasterSnapshot {
+            handles: (),
+            snapshot_size: (256, 128),
+            used_size: (250, 120),
+            captured_frame: 0,
+            last_used_frame: 0,
+            paint_bounds: Rect::from_xywh(0.0, 0.0, 250.0, 120.0),
+        };
+        assert_eq!(snap.byte_size(), 256 * 128 * 4);
+    }
+}
+
+#[cfg(test)]
+mod boundary_cache_promotion_tests {
+    //! Promotion-bookkeeping tests at the `BoundaryGeometryCache` /
+    //! `BoundaryRasterCache` state level. These exercise the
+    //! transitions wired by B5 without requiring a live wgpu Device.
+    //! Real-GPU LRU + Drop coverage lives in
+    //! `boundary_raster_cache::gpu_backed_tests`; the actual capture
+    //! pass + composite dispatch are exercised through the
+    //! existing `kui-test` pixel harness when needed.
+
+    use crate::layout::{Rect, Size};
+    use crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD;
+
+    use super::super::boundary_cache::{BoundaryGeometryCache, CacheVersion};
+
+    fn make_version() -> CacheVersion {
+        CacheVersion::new(Size::new(1024.0, 768.0), 2.0, 7)
+    }
+
+    #[test]
+    fn consecutive_cache_hits_saturates_at_promotion_threshold() {
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        for _ in 0..(u16::from(PROMOTION_THRESHOLD) + 5) {
+            entry.consecutive_cache_hits = entry
+                .consecutive_cache_hits
+                .saturating_add(1)
+                .min(PROMOTION_THRESHOLD);
+        }
+        assert_eq!(
+            entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
+            "counter must saturate at PROMOTION_THRESHOLD, never overflow past it",
+        );
+    }
+
+    #[test]
+    fn fresh_entry_starts_unpromoted_with_zero_counter() {
+        let entry = BoundaryGeometryCache::new(make_version(), 42);
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+        assert!(entry.paint_bounds.is_none());
+        assert_eq!(entry.last_used_frame, 42);
+    }
+
+    #[test]
+    fn paint_bounds_size_change_resets_counter_and_clears_promoted_flag() {
+        // Real shape change (size differs) demotes a promoted snapshot.
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        entry.consecutive_cache_hits = PROMOTION_THRESHOLD;
+        entry.raster_promoted = true;
+        entry.paint_bounds = Some(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
+
+        // Size changes (50 → 80 tall) → not a translate-only drift.
+        let new_bounds = Rect::from_xywh(20.0, 20.0, 100.0, 80.0);
+        let demote =
+            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
+
+        assert!(demote, "size change of a promoted snapshot must demote");
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+        assert_eq!(entry.paint_bounds, Some(new_bounds));
+    }
+
+    /// C1 Phase 4: translate-only drift (same size, different origin)
+    /// must NOT demote the snapshot. Under animated outer transforms
+    /// (where Phase 3's `Primitive::transformed(&delta)` shifts the
+    /// cached primitive stream's AABB each frame), demoting per-frame
+    /// would prevent the snapshot from ever stabilising.
+    #[test]
+    fn translate_only_drift_keeps_promoted_and_counter() {
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        entry.consecutive_cache_hits = PROMOTION_THRESHOLD;
+        entry.raster_promoted = true;
+        entry.paint_bounds = Some(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
+
+        // Origin shifts by +30/+15; size unchanged.
+        let new_bounds = Rect::from_xywh(40.0, 25.0, 100.0, 50.0);
+        let demote =
+            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
+
+        assert!(
+            !demote,
+            "translate-only drift must NOT demote — snapshot's texture is still valid",
+        );
+        assert_eq!(
+            entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
+            "promotion counter must stay saturated through translate-only drift",
+        );
+        assert!(
+            entry.raster_promoted,
+            "raster_promoted must stay true through translate-only drift",
+        );
+        assert_eq!(
+            entry.paint_bounds,
+            Some(new_bounds),
+            "paint_bounds must refresh to current so the composite quad lands at \
+             the new world position",
+        );
+    }
+
+    /// Identity case: no drift at all (bounds match exactly) is a
+    /// no-op; the promoted snapshot remains valid.
+    #[test]
+    fn unchanged_bounds_keep_promoted_and_counter() {
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        entry.consecutive_cache_hits = PROMOTION_THRESHOLD;
+        entry.raster_promoted = true;
+        let bounds = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
+        entry.paint_bounds = Some(bounds);
+
+        let demote =
+            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, bounds);
+
+        assert!(!demote);
+        assert_eq!(entry.consecutive_cache_hits, PROMOTION_THRESHOLD);
+        assert!(entry.raster_promoted);
+        assert_eq!(entry.paint_bounds, Some(bounds));
+    }
+
+    /// First observation populates `paint_bounds` without demotion,
+    /// even when the entry was already promoted (a hypothetical path
+    /// that doesn't actually occur in production but is exercised here
+    /// to lock down the helper's contract: `None → Some(_)` never demotes).
+    #[test]
+    fn first_observation_populates_paint_bounds_without_demote() {
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        entry.paint_bounds = None;
+
+        let new_bounds = Rect::from_xywh(0.0, 0.0, 50.0, 25.0);
+        let demote =
+            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
+
+        assert!(!demote);
+        assert_eq!(entry.paint_bounds, Some(new_bounds));
+    }
+
+    /// Size-change drift on an *unpromoted* boundary still resets the
+    /// counter (so a churning boundary never reaches promotion) but
+    /// does not request demotion (there's nothing to demote).
+    #[test]
+    fn size_change_on_unpromoted_resets_counter_no_demote() {
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        entry.consecutive_cache_hits = 2;
+        entry.raster_promoted = false;
+        entry.paint_bounds = Some(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
+
+        let new_bounds = Rect::from_xywh(10.0, 10.0, 200.0, 50.0);
+        let demote =
+            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
+
+        assert!(
+            !demote,
+            "no snapshot to demote — caller must not enqueue a removal",
+        );
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+    }
+
+    /// Wave 1 Phase 6.5: walk an animated boundary through
+    /// `PROMOTION_THRESHOLD` consecutive translate-only cache-hit
+    /// frames and assert the counter saturates correctly (the
+    /// pre-condition the renderer needs before flipping
+    /// `raster_promoted = true` and enqueueing the capture job).
+    ///
+    /// This is the "happy-path scripted version" of the diagnostic
+    /// session that revealed today's pipeline already promotes
+    /// animated boundaries (Phase 6.3+6.4 commit message). It
+    /// institutionalises the proof so a future change that breaks the
+    /// translate-only drift detection fails noisily here instead of
+    /// silently regressing the steady-state perf.
+    #[test]
+    fn animated_boundary_reaches_promotion_within_threshold_frames() {
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        // Frame 0: cache miss (snapshot path); the renderer would
+        // insert a fresh entry with counter=0. We start from that
+        // state.
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+
+        // Frames 1..=PROMOTION_THRESHOLD: each is a cache-hit with a
+        // translate-only paint_bounds drift (the boundary moves 1px
+        // along x per frame). The renderer's
+        // `handle_cache_hit_bookkeeping` does two things per frame:
+        //   1. Increment counter (saturating at PROMOTION_THRESHOLD).
+        //   2. Refresh paint_bounds via apply_paint_bounds_drift.
+        // We replicate that here and assert the invariants.
+        let base = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
+        entry.paint_bounds = Some(base);
+
+        for frame in 1..=u16::from(PROMOTION_THRESHOLD) {
+            // Translate-only drift: origin shifts, size unchanged.
+            let new_bounds = Rect::from_xywh(10.0 + f32::from(frame), 10.0, 100.0, 50.0);
+            let demote = super::super::boundary_slice::apply_paint_bounds_drift_for_test(
+                &mut entry, new_bounds,
+            );
+            assert!(
+                !demote,
+                "frame {frame}: translate-only drift must NEVER demote — that's the \
+                 invariant Phase 6's perf win depends on",
+            );
+            // The renderer increments AFTER drift detection (so the
+            // first observation doesn't count as a hit). We mirror that
+            // ordering.
+            entry.consecutive_cache_hits = entry
+                .consecutive_cache_hits
+                .saturating_add(1)
+                .min(PROMOTION_THRESHOLD);
+            assert_eq!(
+                entry.consecutive_cache_hits,
+                frame.min(u16::from(PROMOTION_THRESHOLD)) as u8,
+                "counter must increment by 1 per cache-hit frame until threshold",
+            );
+            assert_eq!(
+                entry.paint_bounds,
+                Some(new_bounds),
+                "paint_bounds must track current — that's what feeds the composite \
+                 quad's dest_rect post-promotion",
+            );
+        }
+
+        // At threshold, the renderer enqueues the capture job. The
+        // capture's success flips `raster_promoted = true` (handled
+        // elsewhere; not modelled here). What matters for *this* test
+        // is that the threshold condition is satisfied.
+        assert_eq!(
+            entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
+            "counter must reach PROMOTION_THRESHOLD within \
+             PROMOTION_THRESHOLD frames of translate-only cache hits",
+        );
+
+        // One more frame: counter saturates, paint_bounds keeps
+        // tracking. This models the post-promotion steady-state where
+        // every frame emits one RasterCacheComposite quad.
+        let next_bounds = Rect::from_xywh(
+            10.0 + f32::from(PROMOTION_THRESHOLD) + 1.0,
+            10.0,
+            100.0,
+            50.0,
+        );
+        let demote = super::super::boundary_slice::apply_paint_bounds_drift_for_test(
+            &mut entry,
+            next_bounds,
+        );
+        entry.consecutive_cache_hits = entry
+            .consecutive_cache_hits
+            .saturating_add(1)
+            .min(PROMOTION_THRESHOLD);
+        assert!(!demote);
+        assert_eq!(
+            entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
+            "counter must saturate at PROMOTION_THRESHOLD on subsequent cache hits",
+        );
+        assert_eq!(entry.paint_bounds, Some(next_bounds));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// Construct a handle-free snapshot. The budget / LRU logic reads
+    /// only the scalar bookkeeping fields, so these tests run the
+    /// production code paths with `handles: ()` and no GPU device.
+    ///
+    /// (Audit J4: the previous version fabricated `Arc<Texture>` /
+    /// `Arc<TextureView>` / `Arc<BindGroup>` from leaked `MaybeUninit`
+    /// boxes via `Arc::from_raw` on pointers that never came from
+    /// `Arc::into_raw` — no `ArcInner` header existed, which is
+    /// undefined behavior on any refcount touch and rejected by Miri.
+    /// Splitting the GPU payload out of the snapshot removed the need
+    /// for any unsafe here.)
+    fn scalar_snapshot(
+        width: u32,
+        height: u32,
+        last_used_frame: u64,
+    ) -> BoundaryRasterSnapshot<()> {
+        BoundaryRasterSnapshot {
+            handles: (),
+            snapshot_size: (width, height),
+            used_size: (width, height),
+            captured_frame: last_used_frame,
+            last_used_frame,
+            paint_bounds: crate::layout::Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
+        }
+    }
+
+    #[test]
+    fn insert_under_budget_keeps_all_entries() {
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        // Three small snapshots well under 64 MiB.
+        for i in 0..3 {
+            let snap = scalar_snapshot(64, 64, i);
+            cache.insert(crate::interaction::ElementId::from_raw(i), snap);
+        }
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn touch_returns_some_for_present_id() {
+        // touch on a present id bumps last_used and returns the
+        // snapshot. With the under-budget test we already cover
+        // insert + contains; this exercises touch's mutation path.
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        let id = crate::interaction::ElementId::from_raw(7);
+        cache.insert(id, scalar_snapshot(32, 32, 10));
+        // Verify under-budget so no eviction happens.
+        assert!(cache.contains(id));
+        let touched = cache.touch(id, 200);
+        assert!(touched.is_some());
+        assert_eq!(touched.unwrap().last_used_frame, 200);
+    }
+
+    #[test]
+    fn clear_evicts_all_entries() {
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        for i in 0..5 {
+            cache.insert(
+                crate::interaction::ElementId::from_raw(i),
+                scalar_snapshot(32, 32, i),
+            );
+        }
+        assert_eq!(cache.len(), 5);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    // LRU-eviction behaviour at the scalar level. These were
+    // previously possible only in `gpu_backed_tests` (the leaked
+    // fakes couldn't survive `enforce_budget`'s automatic Drop);
+    // with `H = ()` the eviction paths run device-free. The
+    // GPU-backed twins below additionally prove the evicted
+    // snapshots release their real `Arc<Texture>` handles.
+
+    #[test]
+    fn insert_over_budget_evicts_oldest_first() {
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        // Three 64×64 snapshots = 49 152 bytes total; budget at
+        // 32 KiB forces eviction of one entry on the third insert.
+        cache.set_budget_bytes_for_test(32 * 1024);
+
+        cache.insert(ElementId::from_raw(0), scalar_snapshot(64, 64, 10));
+        cache.insert(ElementId::from_raw(1), scalar_snapshot(64, 64, 20));
+        cache.insert(ElementId::from_raw(2), scalar_snapshot(64, 64, 30));
+
+        assert!(
+            !cache.contains(ElementId::from_raw(0)),
+            "oldest entry (frame 10) must be evicted under budget pressure",
+        );
+        assert!(cache.contains(ElementId::from_raw(1)));
+        assert!(cache.contains(ElementId::from_raw(2)));
+        assert!(cache.total_bytes() <= 32 * 1024);
+    }
+
+    #[test]
+    fn touch_updates_last_used_frame_and_affects_eviction_order() {
+        let mut cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+        cache.set_budget_bytes_for_test(32 * 1024);
+
+        cache.insert(ElementId::from_raw(0), scalar_snapshot(64, 64, 10));
+        cache.insert(ElementId::from_raw(1), scalar_snapshot(64, 64, 20));
+        // Touch id 0 so it's no longer the oldest.
+        assert!(cache.touch(ElementId::from_raw(0), 100).is_some());
+
+        // Insert id 2 — eviction should drop id 1 (now oldest at
+        // frame 20) instead of id 0 (refreshed to frame 100).
+        cache.insert(ElementId::from_raw(2), scalar_snapshot(64, 64, 30));
+
+        assert!(
+            cache.contains(ElementId::from_raw(0)),
+            "id 0 was touched to frame 100 — must survive eviction",
+        );
+        assert!(
+            !cache.contains(ElementId::from_raw(1)),
+            "id 1 (frame 20) is now the oldest — must be evicted",
+        );
+        assert!(cache.contains(ElementId::from_raw(2)));
+    }
+}
+
+#[cfg(test)]
+mod gpu_backed_tests {
+    //! GPU-backed eviction + Drop tests. These use a real
+    //! `wgpu::Device` via `TestGpuFixture` so the snapshots'
+    //! `Arc<Texture>` / `Arc<TextureView>` / `Arc<BindGroup>` carry
+    //! genuine FFI handles, proving eviction / removal / clear release
+    //! the GPU resources (Drop runs to refcount zero). The bookkeeping
+    //! logic itself is covered device-free in `budget_tests` via
+    //! `BoundaryRasterCache<()>`.
+    //!
+    //! Each test calls `TestGpuFixture::try_new()` and returns early
+    //! (test passes) when no adapter is available, so CI hosts
+    //! without GPU access just skip the GPU layer instead of failing.
+    //! The non-GPU bookkeeping is already covered by the modules
+    //! above.
+    use super::super::test_gpu_fixture::TestGpuFixture;
+    use super::*;
+    use crate::interaction::ElementId;
+
+    #[test]
+    fn insert_over_budget_evicts_oldest_first() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut cache = BoundaryRasterCache::new();
+        // Three 64×64 snapshots = 49 152 bytes total; budget at
+        // 32 KiB forces eviction of one entry on the third insert.
+        cache.set_budget_bytes_for_test(32 * 1024);
+
+        // Insert oldest → newest. Each 64×64 RGBA8 = 16 384 bytes.
+        // After insert 0: total=16 384, under budget. No eviction.
+        // After insert 1: total=32 768, == budget. No eviction.
+        // After insert 2: total=49 152, over budget → evict id 0
+        //                 (lowest last_used_frame) until under budget.
+        cache.insert(ElementId::from_raw(0), fx.make_snapshot(64, 64, 10));
+        cache.insert(ElementId::from_raw(1), fx.make_snapshot(64, 64, 20));
+        cache.insert(ElementId::from_raw(2), fx.make_snapshot(64, 64, 30));
+
+        assert!(
+            !cache.contains(ElementId::from_raw(0)),
+            "oldest entry (frame 10) must be evicted under budget pressure",
+        );
+        assert!(cache.contains(ElementId::from_raw(1)));
+        assert!(cache.contains(ElementId::from_raw(2)));
+        assert!(cache.total_bytes() <= 32 * 1024);
+    }
+
+    #[test]
+    fn touch_updates_last_used_frame_and_affects_eviction_order() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut cache = BoundaryRasterCache::new();
+        cache.set_budget_bytes_for_test(32 * 1024);
+
+        cache.insert(ElementId::from_raw(0), fx.make_snapshot(64, 64, 10));
+        cache.insert(ElementId::from_raw(1), fx.make_snapshot(64, 64, 20));
+        // Touch id 0 so it's no longer the oldest.
+        let touched = cache.touch(ElementId::from_raw(0), 100);
+        assert!(touched.is_some());
+        assert_eq!(touched.unwrap().last_used_frame, 100);
+
+        // Now insert id 2 — eviction should drop id 1 (now oldest at
+        // frame 20) instead of id 0 (refreshed to frame 100).
+        cache.insert(ElementId::from_raw(2), fx.make_snapshot(64, 64, 30));
+
+        assert!(
+            cache.contains(ElementId::from_raw(0)),
+            "id 0 was touched to frame 100 — must survive eviction",
+        );
+        assert!(
+            !cache.contains(ElementId::from_raw(1)),
+            "id 1 (frame 20) is now the oldest — must be evicted",
+        );
+        assert!(cache.contains(ElementId::from_raw(2)));
+    }
+
+    #[test]
+    fn snapshot_drops_cleanly_on_remove() {
+        // Verifies the production Drop path: a real Arc<Texture>
+        // released through `remove` runs its Drop without leaks or
+        // panics. The cache scope ensures the Arc count drops to
+        // zero by the end of the test.
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut cache = BoundaryRasterCache::new();
+        let id = ElementId::from_raw(42);
+        cache.insert(id, fx.make_snapshot(128, 128, 5));
+        let snap = cache.remove(id).expect("snapshot was just inserted");
+        assert_eq!(snap.snapshot_size, (128, 128));
+        // Snapshot drops here — Drop on Arc<Texture> / Arc<TextureView>
+        // / Arc<BindGroup> must run cleanly.
+    }
+
+    #[test]
+    fn snapshot_drops_cleanly_on_clear() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut cache = BoundaryRasterCache::new();
+        for i in 0..5 {
+            cache.insert(ElementId::from_raw(i), fx.make_snapshot(64, 64, i));
+        }
+        assert_eq!(cache.len(), 5);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        // All five snapshots drop during clear(); no SIGTRAP, no leak.
+    }
+
+    #[test]
+    fn enforce_budget_drops_evicted_snapshot_arcs() {
+        // Track Arc strong_count on the *inserted* snapshot so we
+        // can prove eviction actually released the GPU resource (not
+        // just removed it from the HashMap).
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut cache = BoundaryRasterCache::new();
+        cache.set_budget_bytes_for_test(20 * 1024);
+
+        let victim = fx.make_snapshot(64, 64, 1);
+        let victim_texture = Arc::clone(&victim.handles.texture);
+        cache.insert(ElementId::from_raw(0), victim);
+        // The cache holds one Arc; we hold one. strong_count = 2.
+        assert_eq!(Arc::strong_count(&victim_texture), 2);
+
+        // Force eviction by inserting a second 64×64 (total 32 KiB > 20 KiB budget).
+        cache.insert(ElementId::from_raw(1), fx.make_snapshot(64, 64, 2));
+        assert!(!cache.contains(ElementId::from_raw(0)));
+
+        // After eviction the cache no longer references the victim
+        // texture — only the local `victim_texture` clone keeps it
+        // alive. strong_count drops to 1, proving the Drop path ran.
+        assert_eq!(
+            Arc::strong_count(&victim_texture),
+            1,
+            "evicted snapshot must release its texture Arc",
+        );
+    }
+
+    #[test]
+    fn budget_bytes_default_unchanged_by_test_setter() {
+        // Sanity: the test-only setter is opt-in. A freshly
+        // constructed cache still uses the production default.
+        let cache: BoundaryRasterCache = BoundaryRasterCache::new();
+        assert_eq!(
+            cache.budget_bytes,
+            BoundaryRasterCache::<BoundaryGpuHandles>::DEFAULT_BUDGET_MB * 1024 * 1024,
+        );
+    }
+}

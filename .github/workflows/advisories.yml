@@ -1,0 +1,39 @@
+name: Advisories
+
+# Daily RustSec check of main's locked graph, so a new advisory surfaces here
+# instead of on an unrelated pull request. Same check as the `advisories` job
+# in ci.yml.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.96.0
+
+jobs:
+  advisories:
+    name: advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Verify Rust toolchain pin
+        run: test "$(rustc --version | awk '{print $2}')" = "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: Install cargo-deny
+        env:
+          RUSTFLAGS: ""
+        run: cargo install --locked cargo-deny --version 0.20.2
+      - name: RustSec advisories (locked graph, deny.toml)
+        # -D advisory-not-detected fails on stale deny.toml exceptions.
+        run: cargo deny --locked --workspace check -D advisory-not-detected advisories
