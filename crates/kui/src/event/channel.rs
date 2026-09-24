@@ -171,7 +171,7 @@ enum QueueCoalesceKey {
     PointerMove,
     SurfaceSize,
     Redraw,
-    /// Animation/ticker frame-interval hint derived from the window's
+    /// Animation frame-interval hint derived from the window's
     /// current monitor refresh rate. Coalesces because only the most
     /// recent monitor wins; intermediate values are stale.
     FrameInterval,
@@ -675,7 +675,7 @@ pub enum WindowEvent {
     /// AccessKit requested an action for an accessibility node in this window.
     AccessibilityAction(ActionRequest),
 
-    /// The animation/ticker frame-interval hint derived from the window's
+    /// The animation frame-interval hint derived from the window's
     /// monitor has changed.
     ///
     /// Sent when the window moves between monitors with different refresh

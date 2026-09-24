@@ -1255,7 +1255,8 @@ impl ViewContainer {
     /// previous design measured present-to-present cadence and called
     /// this every frame, which self-reinforced into a 30 FPS lock-in.
     /// Real frame pacing is provided by `surface.present()` blocking on
-    /// vsync; this value is only an animation/ticker scheduling hint.
+    /// vsync; this value is only a timing hint for animations and frame
+    /// registrations.
     #[inline]
     pub fn set_animation_frame_interval(&self, interval: std::time::Duration) {
         self.scheduler.set_frame_interval(interval);

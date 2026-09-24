@@ -826,7 +826,7 @@ fn update_dimension_field(
 impl Lifecycle for FrameElement {
     fn on_mount(&mut self, ctx: &mut crate::lifecycle::MountContext) {
         // Width / height animations are layout-affecting: the
-        // controller's ticker should also request layout passes.
+        // controller's registration fires on the Layout lane.
         if let Some(field) = self.animated_width.as_mut() {
             field.attach(
                 ctx,
@@ -1079,8 +1079,8 @@ mod tests {
 
         let field = element.animated_width.as_ref().expect("field");
         assert!(field.is_animating());
-        // Width is layout-affecting, so its controller registers a
-        // layout-scheduling ticker.
+        // Width is layout-affecting, so its controller registers on the
+        // Layout lane.
         assert_eq!(scheduler.registration_stats().firing(), 1);
         assert_eq!(scheduler.registration_stats().layout, 1);
     }

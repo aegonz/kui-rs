@@ -46,15 +46,15 @@ fn window_task_render_loop_does_not_introduce_host_pacing() {
             let trimmed = line.trim();
             let code = trimmed.split("//").next().unwrap_or(trimmed);
             // tokio::time::sleep introduces a host-side pace point. The
-            // legitimate `tokio::time::sleep(ticker_wake.unwrap_or(...))`
-            // in the `select!` arm is for distant ticker scheduling
-            // (not render pacing) — it is gated by `if needs_render`
-            // being false, so it never delays a pending render. The
-            // forbidden pattern is a sleep that gates rendering itself.
+            // legitimate sleep is the `select!` arm in `run`, which sleeps
+            // until the scheduler's next wake (a registration deadline) or
+            // until the produce-loop rate cap elapses; it never runs inside
+            // `render_frame`. The forbidden pattern is a sleep that gates
+            // rendering itself.
             //
             // We use a stricter check: forbid `tokio::time::sleep` ONLY
-            // in `render_frame`. The `run` body is allowed to use it for
-            // ticker scheduling.
+            // in `render_frame`. The `run` body is allowed to use it to
+            // wait for the next wake.
             if label == "WindowTask::render_frame" && code.contains("tokio::time::sleep") {
                 offenders.push(format!(
                     "{label}:{line_no}: tokio::time::sleep is forbidden inside render_frame — \

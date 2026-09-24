@@ -952,8 +952,8 @@ mod tests {
     }
 
     /// The resolved controller drives the never-settling pulse and must mark
-    /// its own ticker continuous, not bounded work. Settle-based test
-    /// harnesses (`pump_until_idle`) treat bounded tickers as "animation
+    /// its own registration endless, not finite work. Settle-based test
+    /// harnesses (`pump_until_idle`) treat finite registrations as "animation
     /// still settling" and would hang forever on any UI that shows a
     /// pulsing icon. This is the Spinner / ProgressBar / PulseOpacity
     /// contract (audit J2).

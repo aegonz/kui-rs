@@ -396,8 +396,8 @@ impl Harness {
     }
 
     /// Run one rebuild + layout pass if either is currently needed, and
-    /// drive the scheduler binding's frame loop so any active tickers
-    /// (caret blink, `AnimationController`, spinner, …) fire.
+    /// drive the scheduler binding's frame loop so any active frame
+    /// registrations (caret blink, `AnimationController`, spinner, …) fire.
     ///
     /// Rebuild is also triggered when the dirty registry has any pending
     /// marks (e.g., from an external `Observable::set`) even if the

@@ -156,9 +156,9 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         let current = self.value();
         let was_active = controller.is_animating();
         self._subscription = None;
-        // Explicit `stop()` breaks the Arc<ControllerShared> ↔ ticker
-        // callback cycle so the controller actually drops here rather
-        // than living on inside the binding's ticker registration.
+        // Explicit `stop()` pauses the controller's frame registration, so
+        // the binding stops firing it even while another handle keeps the
+        // controller alive.
         if let Some(controller) = self.controller.take() {
             controller.stop();
         }

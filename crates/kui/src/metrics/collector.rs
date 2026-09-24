@@ -1041,17 +1041,17 @@ impl MetricsCollector {
             .store(to_u64(delta.dealloc_bytes), Ordering::Relaxed);
     }
 
-    /// Set the count of animation controllers active at the end of this
-    /// frame's `fire_tickers` pass. Stored (not accumulated) so the
-    /// value reflects the steady-state population.
+    /// Set the count of frame registrations active in this frame's
+    /// `SchedulerBinding::fire` pass, animation controllers among them.
+    /// Stored (not accumulated) so the value reflects the steady-state
+    /// population.
     #[inline]
     pub fn set_active_controllers(&self, count: u64) {
         self.active_controllers.store(count, Ordering::Relaxed);
     }
 
-    /// Increment the count of per-controller ticker callbacks invoked
-    /// this frame. Called once per controller pumped inside
-    /// `fire_tickers`.
+    /// Increment the count of registration closures run this frame.
+    /// Called once per closure that `FrameRegistry::fire` runs.
     #[inline]
     pub fn inc_animator_tick(&self) {
         self.animator_ticks_fired.fetch_add(1, Ordering::Relaxed);

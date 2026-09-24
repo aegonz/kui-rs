@@ -13,7 +13,7 @@ enum CoalesceKey {
     PointerMove,
     SurfaceSize,
     Redraw,
-    /// Animation/ticker frame-interval updates emitted on monitor
+    /// Animation frame-interval updates emitted on monitor
     /// transitions. Only the newest value matters; intermediate ones
     /// are stale by the time the task processes them.
     FrameInterval,

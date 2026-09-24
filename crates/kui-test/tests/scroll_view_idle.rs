@@ -1,4 +1,4 @@
-//! Regression: scrollbar animator tickers must stop firing once their
+//! Regression: scrollbar animator registrations must stop firing once their
 //! curves complete.
 //!
 //! On 2026-05-13 a render spin was observed in client-app where opening
@@ -8,9 +8,9 @@
 //! `ScrollViewElement` only calling `tick(now)` on
 //! `scrollbar_track_alpha` inside `tick_scrollbar_fade`, leaving the
 //! `scrollbar_opacity` and `scrollbar_strip_thickness` animators'
-//! internal tickers (`min_interval=0`) registered with the binding
-//! forever — each frame the binding reported work due at `frame_time`, so
-//! the post-frame re-arm woke the redraw channel every frame.
+//! internal every-frame V0 tickers registered with the binding forever —
+//! each frame the binding reported work due at `frame_time`, so the
+//! post-frame re-arm woke the redraw channel every frame.
 //!
 //! This test stands up a real `ScrollView` inside the headless harness,
 //! lets the scrollbar's initial show animation run to completion, then
@@ -49,8 +49,8 @@ fn scrollbar_idle_settles_binding_after_animations_complete() {
     assert_eq!(
         scheduler.registration_stats().firing(),
         0,
-        "scrollbar animator tickers must unregister once their curves complete; \
-         leftover tickers indicate `tick_scrollbar_fade` is skipping a `tick(now)` call",
+        "scrollbar animator registrations must stop firing once their curves complete; \
+         leftover registrations indicate `tick_scrollbar_fade` is skipping a `tick(now)` call",
     );
     assert!(
         scheduler.next_wake().is_none(),
