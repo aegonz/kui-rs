@@ -1757,7 +1757,6 @@ dependencies = [
  "profiling",
  "puffin",
  "puffin_http",
- "regex-lite",
  "resvg",
  "rstar",
  "rustc-hash 2.1.2",
