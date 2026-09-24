@@ -454,9 +454,9 @@ pub struct ViewContainer {
     /// source of truth and is written through `set_animation_time` /
     /// `binding.handle_begin_frame` together.
     animation_time: Instant,
-    /// Per-window frame scheduler. Owns the ticker registry and the
-    /// `has_scheduled_frame` signal that the test harness uses to decide
-    /// when `pump_until_idle` should stop.
+    /// Per-window frame scheduler. Owns the frame registrations whose
+    /// `registration_stats()` the test harness reads to decide when
+    /// `pump_until_idle` settles.
     scheduler: Arc<SchedulerBinding>,
     /// Registry of dirty element IDs (shared with reactive state primitives).
     dirty_registry: Arc<DirtyRegistry>,
@@ -1234,16 +1234,15 @@ impl ViewContainer {
     ///
     /// `needs_layout` is no longer toggled here. The container's
     /// `layout()` pass always runs `prune_completed_removals` against
-    /// the current animation time and sets `needs_layout` itself when
-    /// any layout-affecting ticker is active.
+    /// the current animation time; fired Layout registrations reach it as
+    /// attributed marks on the dirty registry.
     #[inline]
     pub fn set_animation_time(&mut self, animation_time: Instant) {
         self.animation_time = animation_time;
     }
 
-    /// Borrow this container's scheduler binding. Tests and tools query
-    /// `binding.has_scheduled_frame()` here to learn when a frame loop
-    /// should keep producing frames.
+    /// Borrow this container's scheduler binding. Tests and tools read
+    /// `registration_stats()` and `next_wake()` here.
     #[inline]
     pub fn scheduler(&self) -> &Arc<SchedulerBinding> {
         &self.scheduler
@@ -1385,46 +1384,6 @@ impl ViewContainer {
         self.dirty_registry.record_layout_changed(id);
         self.dirty_registry
             .mark_dirty_with_kind(id, DirtyKind::Paint);
-    }
-
-    /// Whether any active animation must recompute layout this frame.
-    #[inline]
-    pub fn has_active_layout_animation(&self) -> bool {
-        self.scheduler.layout_affecting_count() > 0
-    }
-
-    /// Whether any registered animation source still wants a frame this tick.
-    /// Mirrors [`Self::has_active_layout_animation`] for the render-only
-    /// channel (opacity fades, scrollbar fades, shadow pulses, etc.) and is
-    /// the signal a test harness uses to decide whether `pump_until_idle`
-    /// should auto-advance the fake animation clock.
-    #[inline]
-    pub fn has_active_animation(&self) -> bool {
-        self.scheduler.transient_callback_count() > 0
-    }
-
-    /// Whether the binding wants a frame produced. This is the signal
-    /// test harnesses query from `pump_until_idle`.
-    #[inline]
-    pub fn has_scheduled_frame(&self) -> bool {
-        self.scheduler.has_scheduled_frame() || self.has_active_animation()
-    }
-
-    /// Whether any *bounded* animation is still in flight. Excludes
-    /// continuous tickers (caret blinks, indeterminate spinners) so a
-    /// test harness's `pump_until_idle` can reach idle even while those
-    /// tickers remain registered. Used in place of `has_active_animation`
-    /// for settle-style loops where "infinite" registrations would
-    /// otherwise prevent termination.
-    ///
-    /// Wall-clock timer tasks
-    /// ([`TimerTask`](crate::scheduler::TimerTask)) are not counted
-    /// here — they live entirely inside tokio's runtime and are
-    /// invisible to the binding. Tests that need to drive a timer to
-    /// completion must call `Harness::advance_time(delay)` explicitly.
-    #[inline]
-    pub fn has_bounded_work_pending(&self) -> bool {
-        self.scheduler.has_bounded_tickers()
     }
 
     /// Install a live theme controller for this container.
@@ -1877,7 +1836,6 @@ impl ViewContainer {
         root_constraints: BoxConstraints,
         env: &Environment,
         transaction: &crate::animation::Transaction,
-        layout_animation_active: bool,
     ) -> Size {
         #[cfg(any(test, feature = "test-introspection"))]
         {
@@ -1893,7 +1851,6 @@ impl ViewContainer {
             Some(&self.runtime_context),
             Some(&self.state_storage),
             self.root_safe_area_insets,
-            layout_animation_active,
         );
         let root = self
             .reconciler
@@ -1917,7 +1874,6 @@ impl ViewContainer {
         root_constraints: BoxConstraints,
         env: &Environment,
         transaction: &crate::animation::Transaction,
-        layout_animation_active: bool,
     ) -> (Size, bool) {
         let mut relaid_any = false;
         let mut root_size = self.root_bounds.size;
@@ -1977,12 +1933,8 @@ impl ViewContainer {
                     // be replayed safely in isolation. Fall back to the same
                     // full-root pass used by the coarse layout path; the later
                     // overlay pass then rebuilds each scoped island as well.
-                    root_size = self.full_relayout_for_live_boundary(
-                        root_constraints,
-                        env,
-                        transaction,
-                        layout_animation_active,
-                    );
+                    root_size =
+                        self.full_relayout_for_live_boundary(root_constraints, env, transaction);
                     return (root_size, true);
                 }
                 let Some((parent, depth)) = self.layout_owner.node_topology(id) else {
@@ -2039,7 +1991,6 @@ impl ViewContainer {
                         Some(&self.runtime_context),
                         Some(&self.state_storage),
                         self.root_safe_area_insets,
-                        layout_animation_active,
                     )
                     .at_node(parent, depth.saturating_sub(1));
                     ctx.layout_child_dyn(node, constraints, true)
@@ -2100,19 +2051,6 @@ impl ViewContainer {
             // live census and replay only the layer island. If main-tree
             // pruning also occurred above, its full-layout fallback still wins.
             self.prepare_overlay_structure_for_scoped_layout();
-        }
-        // An active layout-affecting animation (a `schedules_layout(true)`
-        // ticker, e.g. text-field drag-autoscroll) makes this frame's
-        // layout time-dependent. Captured here so the layout pass can tell
-        // `LifecycleElement` to bypass its per-element memo — a cached size
-        // would be time-frozen and stall the animation.
-        let layout_animation_active = self.scheduler.layout_affecting_count() > 0;
-        if layout_animation_active || self.scheduler.take_pending_layout() {
-            self.needs_layout = true;
-            // A time-driven layout animation (e.g. text-field drag-autoscroll)
-            // changes layout without any per-element dirty mark, so the
-            // incremental path cannot see it — force a full relayout.
-            self.needs_full_relayout = true;
         }
 
         if self.dirty_registry.has_layout_changed() {
@@ -2175,7 +2113,7 @@ impl ViewContainer {
             // ── layout-engine-v2 Phase 6: incremental vs full relayout ──
             // A FULL pass drops the owner cache and re-measures the whole tree;
             // it runs on the first frame, on any coarse trigger
-            // (`needs_full_relayout`: resize/theme/safe-area/event/anim),
+            // (`needs_full_relayout`: resize/theme/safe-area/event),
             // and on any topology change (`structural_version` moved). A CONTENT
             // frame keeps the cache warm, marks only the changed subtrees, and
             // re-lays just their relayout boundaries — clean siblings are
@@ -2199,7 +2137,6 @@ impl ViewContainer {
                     Some(&self.runtime_context),
                     Some(&self.state_storage),
                     self.root_safe_area_insets,
-                    layout_animation_active,
                 );
                 let root = self.reconciler.root_mut().expect("root present");
                 // Single-pass: layout_child measures + positions the whole tree.
@@ -2213,12 +2150,7 @@ impl ViewContainer {
                     self.layout_owner.mark_needs_layout(*id);
                 }
                 // Re-lay only the enqueued relayout boundaries.
-                self.drain_dirty_boundaries(
-                    root_constraints,
-                    &frame_environment,
-                    &transaction,
-                    layout_animation_active,
-                )
+                self.drain_dirty_boundaries(root_constraints, &frame_environment, &transaction)
             };
             // Node bounds carried by the a11y tree moved (full pass, or an
             // incremental drain that re-laid ≥1 boundary) → the
@@ -2274,7 +2206,6 @@ impl ViewContainer {
                     Some(&self.runtime_context),
                     Some(&self.state_storage),
                     self.root_safe_area_insets,
-                    layout_animation_active,
                 );
                 if let Some(layer) = Self::overlay_layer_mut_static(&mut self.reconciler) {
                     // Ensure the layer's window_size matches the container's

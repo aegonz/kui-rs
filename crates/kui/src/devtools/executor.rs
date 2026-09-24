@@ -122,8 +122,8 @@ fn pump_until_idle(c: &mut ViewContainer) -> u32 {
     const MAX: u32 = 256;
     let mut i = 0;
     loop {
-        // Intentionally excludes `has_bounded_work_pending()`: this loop never
-        // advances the animation clock or renders, so a pending bounded ticker
+        // Intentionally ignores finite frame registrations: this loop never
+        // advances the animation clock or renders, so a pending registration
         // can never retire here — including it would spin to MAX every time.
         // The live WindowTask owns the frame clock and settles animations.
         let needs = c.needs_rebuild() || c.needs_layout() || c.dirty_registry().has_dirty();
