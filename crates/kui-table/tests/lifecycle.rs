@@ -60,7 +60,7 @@ fn unmount_during_selection_drag_releases_session_ticker_pins_and_routes() {
     harness.mouse_down(MouseButton::Left, 200.0, 100.0);
     harness.move_mouse(360.0, 235.0);
     assert!(harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
     let active = harness.table_diagnostics();
     assert_eq!(active.pinned_body_cells, 1);
     assert_eq!(active.pinned_headers, 1);
@@ -69,7 +69,7 @@ fn unmount_during_selection_drag_releases_session_ticker_pins_and_routes() {
     harness.pump();
 
     assert!(!harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     assert_eq!(fixture.subscription_count(), 0);
     assert_eq!(fixture.active_demand_count(), 0);
 }

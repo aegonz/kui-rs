@@ -1671,7 +1671,7 @@ fn deepest_interactive_cell_descendant_consumes_before_table_selection_and_actio
     assert!(snapshot.cells.regions.is_empty());
     assert_eq!(snapshot.cells.active, None);
     assert!(!harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     let diagnostics = harness.table_diagnostics();
     assert_eq!(diagnostics.pinned_body_cells, 0);
     assert_eq!(diagnostics.pinned_headers, 0);
@@ -1745,7 +1745,7 @@ fn descendant_claimed_pointer_up_synchronously_cleans_the_pending_table_session(
 
     assert_eq!(descendant_taps.load(Ordering::Relaxed), 1);
     assert!(!harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     assert!(selection.snapshot().cells.regions.is_empty());
     let diagnostics = harness.table_diagnostics();
     assert_eq!(diagnostics.pinned_body_cells, 0);
@@ -2214,7 +2214,7 @@ fn edge_drag_autoscroll_uses_one_ticker_and_stays_viewport_bounded() {
     harness.mouse_down(MouseButton::Left, 200.0, 100.0);
     harness.move_mouse(360.0, 295.0);
     assert_eq!(
-        harness.scheduler().layout_affecting_count(),
+        harness.scheduler().registration_stats().layout,
         1,
         "one drag owns exactly one continuous autoscroll ticker",
     );
@@ -2232,7 +2232,7 @@ fn edge_drag_autoscroll_uses_one_ticker_and_stays_viewport_bounded() {
     let diagnostics = harness.table_diagnostics();
     assert!(diagnostics.realized_body_cells <= diagnostics.retained_window_cell_capacity,);
     harness.mouse_up(MouseButton::Left, 360.0, 295.0);
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     assert!(!harness.container_mut().interaction_state().has_session());
     let retained_active = harness.table_diagnostics();
     assert_eq!(
@@ -2263,13 +2263,13 @@ fn structural_source_reset_cancels_drag_session_and_ticker_without_another_point
     harness.mouse_down(MouseButton::Left, 200.0, 100.0);
     harness.move_mouse(360.0, 295.0);
     assert!(harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
 
     fixture.publish_data_ordering();
     harness.pump();
 
     assert!(!harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     let diagnostics = harness.table_diagnostics();
     assert_eq!(diagnostics.pinned_body_cells, 0);
     assert_eq!(diagnostics.pinned_headers, 0);
@@ -2287,7 +2287,7 @@ fn window_blur_synchronously_stops_selection_autoscroll_and_releases_session_own
     harness.mouse_down(MouseButton::Left, 200.0, 100.0);
     harness.move_mouse(360.0, 295.0);
     assert!(harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
 
     let _ = harness.dispatch(InputEvent::WindowFocusLost {
         timestamp: EventTimestamp::now(),
@@ -2295,7 +2295,7 @@ fn window_blur_synchronously_stops_selection_autoscroll_and_releases_session_own
 
     assert!(!harness.container_mut().interaction_state().has_session());
     assert_eq!(
-        harness.scheduler().layout_affecting_count(),
+        harness.scheduler().registration_stats().layout,
         0,
         "session end must stop the single autoscroll ticker synchronously",
     );
@@ -2350,14 +2350,14 @@ fn source_replacement_externally_cancels_drag_and_invalidates_source_local_selec
     harness.mouse_down(MouseButton::Left, 200.0, 100.0);
     harness.move_mouse(360.0, 295.0);
     assert!(harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 1);
+    assert_eq!(harness.scheduler().registration_stats().layout, 1);
     assert!(selection.snapshot().cells.active.is_some());
 
     use_replacement.set(true);
     harness.pump();
 
     assert!(!harness.container_mut().interaction_state().has_session());
-    assert_eq!(harness.scheduler().layout_affecting_count(), 0);
+    assert_eq!(harness.scheduler().registration_stats().layout, 0);
     let snapshot = selection.snapshot();
     assert!(snapshot.rows.is_empty());
     assert!(snapshot.cells.regions.is_empty());

@@ -331,28 +331,22 @@ fn scheduler_binding_is_idle_when_no_ticker_active() {
 }
 
 #[test]
-fn scheduler_binding_tracks_ticker_registrations_through_harness() {
-    use kui::scheduler::TickerProvider;
+fn scheduler_binding_tracks_frame_registrations_through_harness() {
+    use kui::frame::{Activity, ControlFlow, FrameInfo, Lane};
 
     let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
-    let scheduler = h.scheduler().clone();
-    assert_eq!(scheduler.transient_callback_count(), 0);
-
-    // Direct registration (no element involvement) — Step 4 will move
-    // every consumer to this pattern, but Step 1's goal is just to prove
-    // the binding sees registrations made through the harness's container.
-    let mut ticker = scheduler.create_ticker(
-        Box::new(|_| {}),
-        true,
-        std::time::Duration::ZERO,
-        false, // bounded, not continuous
-    );
-    ticker.start();
-    assert_eq!(scheduler.transient_callback_count(), 1);
-    assert!(scheduler.has_bounded_tickers());
-    drop(ticker);
-    assert_eq!(scheduler.transient_callback_count(), 0);
+    assert_eq!(h.registration_stats().firing(), 0);
+    let registration =
+        h.scheduler()
+            .on_frame(Lane::Layout, Activity::Essential, None, |_: &FrameInfo| {
+                ControlFlow::Continue
+            });
+    let stats = h.registration_stats();
+    assert_eq!(stats.finite, 1, "{stats:?}");
+    assert_eq!(stats.layout, 1, "{stats:?}");
+    drop(registration);
+    assert_eq!(h.registration_stats().firing(), 0);
 }
 
 #[test]
@@ -573,39 +567,35 @@ fn pump_until_idle_settles_animated_modal_dismiss_without_explicit_advance_time(
 
 #[test]
 fn pump_until_idle_terminates_when_only_continuous_registrations_are_active() {
-    // Regression for Step 8 of the scheduler rewrite. A continuous
-    // animation registration (caret blink, indeterminate spinner, …) has
-    // a predicate that stays `true` for as long as some external state
-    // says so — it does not flip false when an animation "completes."
-    // `pump_until_idle` must still reach idle in that case: continuous
-    // registrations are excluded from `has_bounded_work_pending()`, the
-    // signal the loop watches.
+    // Regression for Step 8 of the scheduler rewrite. A never-settling
+    // frame registration (caret blink, indeterminate spinner, …) keeps
+    // firing for as long as some external state says so — it does not
+    // stop when an animation "completes." `pump_until_idle` must still
+    // reach idle in that case: endless registrations are excluded from
+    // `has_bounded_work_pending()`, the signal the loop watches.
     //
-    // Continuous tickers (`TickerBuilder::continuous`) are tagged so
-    // the harness can distinguish them from bounded ones and reach
-    // idle without hitting the MAX_ITERATIONS guard. We exercise the
-    // distinction at the harness level by registering a passive
-    // continuous ticker on the binding and asserting `pump_until_idle`
-    // returns.
+    // Endless registrations (`FrameRegistration::endless`) are counted
+    // apart from finite ones, so the harness can reach idle without
+    // hitting the MAX_ITERATIONS guard. We exercise the distinction at
+    // the harness level by registering an endless Paint registration on
+    // the binding and asserting `pump_until_idle` returns.
     use kui::component::Empty;
-    use kui::scheduler::TickerProvider;
+    use kui::frame::{Activity, ControlFlow, FrameInfo, Lane};
 
     let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
 
-    // Register an always-true continuous predicate on the harness's
-    // driver directly. The watchdog ticker registers with the binding
-    // (so `has_scheduled_frame` would say "yes another frame"), but
-    // `has_bounded_work_pending` must return false — continuous
+    // Register an always-continuing registration on the harness's
+    // binding directly. It fires every frame, but
+    // `has_bounded_work_pending` must return false — endless
     // registrations are excluded.
     let _continuous = h
         .scheduler()
-        .clone()
-        .new_passive_ticker()
-        .render_only()
-        .continuous()
-        .start();
-    // Without the continuous-exclusion logic this would loop forever
-    // since the ticker keeps `has_scheduled_frame` true.
+        .on_frame(Lane::Paint, Activity::Essential, None, |_: &FrameInfo| {
+            ControlFlow::Continue
+        })
+        .endless();
+    // Without the endless-exclusion logic this would loop until the
+    // MAX_ITERATIONS guard panics, since the registration fires every frame.
     h.pump_until_idle();
 }

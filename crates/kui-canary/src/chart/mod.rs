@@ -7,14 +7,15 @@ pub mod section;
 use std::sync::Arc;
 
 use kui::component::{
-    BuildContext, DirtyFlags, DirtyKind, Element, EventContext, EventHandler, EventOutcome,
-    InputEvent, LayoutCtx, Lifecycle, View,
+    BuildContext, DirtyFlags, Element, EventContext, EventHandler, EventOutcome, InputEvent,
+    LayoutCtx, Lifecycle, View,
 };
+use kui::frame::{Activity, ControlFlow, Lane};
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size};
 use kui::lifecycle::{LifecycleContext, MountContext};
 use kui::render::RenderContext;
-use kui::scheduler::{Ticker, TickerProvider};
+use kui::scheduler::FrameRegistration;
 use parking_lot::Mutex;
 
 use self::paint::ChartGeometry;
@@ -76,7 +77,7 @@ pub struct ReplicaChartElement {
     grid_lines: usize,
     sections: Mutex<ChartSections>,
     crosshair: Option<Point>,
-    forming_wake: Option<Ticker>,
+    forming_wake: Option<FrameRegistration>,
     dirty: DirtyFlags,
 }
 
@@ -177,18 +178,11 @@ impl Lifecycle for ReplicaChartElement {
         };
         self.feed.attach(Arc::clone(&registry), self.id);
         if self.feed.config().forming_wake {
-            // client-app's FormingSettleWake: a render-only continuous ticker
-            // that marks the chart for paint every frame while ticks flow.
-            let id = self.id;
+            // client-app's FormingSettleWake: an endless Paint registration on
+            // the chart. Each firing repaints it while ticks flow.
             self.forming_wake = Some(
-                ctx.scheduler()
-                    .new_ticker(Box::new(move |_| {
-                        registry.mark_dirty_with_kind(id, DirtyKind::Paint);
-                    }))
-                    .render_only()
-                    .continuous()
-                    .label("canary.forming_settle")
-                    .start(),
+                ctx.on_frame(Lane::Paint, Activity::Essential, |_| ControlFlow::Continue)
+                    .endless(),
             );
         }
     }

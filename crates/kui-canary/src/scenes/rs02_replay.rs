@@ -4,14 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kui::component::{
-    AnyView, BuildContext, DirtyFlags, DirtyKind, Element, LayoutCtx, Lifecycle, View,
-};
+use kui::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, Lifecycle, View};
+use kui::frame::{Activity, ControlFlow, FrameInfo, Lane};
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size};
 use kui::lifecycle::{LifecycleContext, MountContext};
 use kui::render::RenderContext;
-use kui::scheduler::{Ticker, TickerProvider};
+use kui::scheduler::FrameRegistration;
 use kui::style::{Color, Stroke, TextStyle};
 use kui::{LayoutModifiers, VStack};
 use kui_perf_harness::Scene;
@@ -115,7 +114,7 @@ impl View for ReplayTrack {
             id: ElementId::new(),
             clock: Arc::clone(&self.clock),
             feed: Arc::clone(&self.feed),
-            tickers: Vec::new(),
+            registrations: Vec::new(),
             dirty: DirtyFlags::needs_rebuild(),
         }
     }
@@ -131,14 +130,14 @@ pub struct ReplayTrackElement {
     id: ElementId,
     clock: Arc<ReplayClock>,
     feed: Arc<ChartFeed>,
-    tickers: Vec<Ticker>,
+    registrations: Vec<FrameRegistration>,
     dirty: DirtyFlags,
 }
 
 impl ReplayTrackElement {
-    /// Tickers registered at mount.
-    pub fn ticker_count(&self) -> usize {
-        self.tickers.len()
+    /// Frame registrations made at mount.
+    pub fn registration_count(&self) -> usize {
+        self.registrations.len()
     }
 }
 
@@ -179,55 +178,53 @@ impl Element for ReplayTrackElement {
 
 impl Lifecycle for ReplayTrackElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
-        let Some(registry) = ctx.dirty_registry().map(Arc::clone) else {
+        if ctx.dirty_registry().is_none() {
             return;
-        };
-        let scheduler = Arc::clone(ctx.scheduler());
-        let id = self.id;
-        // Playhead: render-only and continuous, on the capped produce path.
-        let (clock, feed, playback) = (
-            Arc::clone(&self.clock),
-            Arc::clone(&self.feed),
-            Arc::clone(&registry),
+        }
+        // Playhead: an endless Paint registration on the track. Elapsed time
+        // is measured from its first firing, as the ticker's lazy epoch was.
+        let (clock, feed) = (Arc::clone(&self.clock), Arc::clone(&self.feed));
+        let mut epoch: Option<Instant> = None;
+        self.registrations.push(
+            ctx.on_frame(Lane::Paint, Activity::Essential, move |info: &FrameInfo| {
+                let start = *epoch.get_or_insert(info.begin);
+                feed.set_scroll_px(clock.on_tick(info.begin.saturating_duration_since(start)));
+                ControlFlow::Continue
+            })
+            .endless(),
         );
-        self.tickers.push(
-            scheduler
-                .new_ticker(Box::new(move |elapsed| {
-                    feed.set_scroll_px(clock.on_tick(elapsed));
-                    playback.mark_dirty_with_kind(id, DirtyKind::Paint);
-                }))
-                .render_only()
-                .continuous()
-                .label("canary.replay.playback")
-                .start(),
+        // Accessibility: rebuilds the track at most every 100 ms. client-app
+        // registers it on the default (layout) lane (PERF-06, its
+        // track_accessibility.rs:41-54). The replica names Rebuild, the lane
+        // its work needs, so it forces no full relayout. The client-app site
+        // moves at the V6 codemod.
+        self.registrations.push(
+            ctx.on_frame(Lane::Rebuild, Activity::Essential, |info: &FrameInfo| {
+                ControlFlow::WaitUntil(info.begin + Duration::from_millis(100))
+            })
+            .endless(),
         );
-        // Accessibility: the default layout lane with a 100 ms floor, exactly as
-        // client-app registers it; registration alone forces full relayouts (PERF-06).
-        let semantic = Arc::clone(&registry);
-        self.tickers.push(
-            scheduler
-                .new_ticker(Box::new(move |_| semantic.mark_dirty_animation(id)))
-                .min_interval(Duration::from_millis(100))
-                .continuous()
-                .label("canary.replay.accessibility")
-                .start(),
-        );
-        // Readout: render-only with an auto-stop condition (STATE-14).
+        // Readout: client-app's auto-stop predicate `now < until` stops the
+        // flash on its first firing (STATE-14). The replica keeps the author's
+        // polarity (true = stop), so RS-02 still reproduces client-app's
+        // readout. The fix is client-app's, at the V6 codemod.
+        // CODEMOD-REVIEW(STATE-14): auto-stop polarity kept (true = stop).
         let until = Instant::now() + READOUT_WINDOW;
-        self.tickers.push(
-            scheduler
-                .new_ticker(Box::new(move |_| {
-                    registry.mark_dirty_with_kind(id, DirtyKind::Paint);
-                }))
-                .render_only()
-                .auto_stop_when(move |now| now < until)
-                .label("canary.replay.readout")
-                .start(),
-        );
+        self.registrations.push(ctx.on_frame(
+            Lane::Paint,
+            Activity::Essential,
+            move |info: &FrameInfo| {
+                if info.begin < until {
+                    ControlFlow::Break
+                } else {
+                    ControlFlow::Continue
+                }
+            },
+        ));
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
-        self.tickers.clear();
+        self.registrations.clear();
     }
 }
 
@@ -419,7 +416,7 @@ mod tests {
             .as_any()
             .downcast_ref::<ReplayTrackElement>()
             .expect("downcast");
-        assert_eq!(track.ticker_count(), 3);
+        assert_eq!(track.registration_count(), 3);
     }
 
     #[test]

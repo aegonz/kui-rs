@@ -28,6 +28,7 @@ use kui::composites::{
     RowMeasurementOwnership, ScrollPhysics, ScrollbarVisibility, TableIndex, VirtualGrid,
     VirtualGridElement,
 };
+use kui::frame::{Activity, ControlFlow, Lane};
 use kui::gesture::Gesture;
 use kui::input::{CursorStyle, Key, KeyboardEvent, Modifiers, MouseButton, NamedKey};
 use kui::interaction::{
@@ -37,7 +38,7 @@ use kui::layout::{BoxConstraints, EdgeInsets, Point, Rect, Size, Transform2D};
 use kui::lifecycle::{LifecycleContext, MountContext};
 use kui::reactive::DirtyRegistry;
 use kui::render::{BoxStyle, RenderContext};
-use kui::scheduler::{RedrawSignal, Ticker, TickerProvider};
+use kui::scheduler::{FrameRegistration, RedrawSignal};
 use kui::state::StateStorage;
 use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
@@ -523,9 +524,9 @@ where
     applied_selection_revisions: Option<crate::selection::SelectionRevisions>,
     interaction: TableInteraction<RowKey, ColumnKey>,
     reorder_autoscroll: Option<ReorderAutoscrollState>,
-    reorder_autoscroll_ticker: Option<Ticker>,
+    reorder_autoscroll_ticker: Option<FrameRegistration>,
     selection_autoscroll: Option<SelectionAutoscrollState>,
-    selection_autoscroll_ticker: Option<Ticker>,
+    selection_autoscroll_ticker: Option<FrameRegistration>,
     pending_reorder_drop_refresh: bool,
     committed_column_layout: Option<ColumnLayoutSnapshot>,
     pending_operation_metrics_relevant: bool,
@@ -3133,15 +3134,15 @@ where
         }
         let last_frame = self.selection_autoscroll.and_then(|state| state.last_frame);
         self.selection_autoscroll = Some(SelectionAutoscrollState { cursor, last_frame });
-        if let Some(ticker) = self.selection_autoscroll_ticker.as_mut() {
-            ticker.start();
+        if let Some(registration) = self.selection_autoscroll_ticker.as_ref() {
+            registration.resume();
         }
     }
 
     fn stop_selection_autoscroll(&mut self) {
         self.selection_autoscroll = None;
-        if let Some(ticker) = self.selection_autoscroll_ticker.as_mut() {
-            ticker.stop();
+        if let Some(registration) = self.selection_autoscroll_ticker.as_ref() {
+            registration.pause();
         }
     }
 
@@ -4318,16 +4319,16 @@ where
             cursor: local,
             last_frame,
         });
-        if let Some(ticker) = self.reorder_autoscroll_ticker.as_mut() {
-            ticker.start();
+        if let Some(registration) = self.reorder_autoscroll_ticker.as_ref() {
+            registration.resume();
         }
     }
 
     fn stop_reorder_autoscroll(&mut self) {
         self.reorder_autoscroll = None;
         self.pending_reorder_drop_refresh = false;
-        if let Some(ticker) = self.reorder_autoscroll_ticker.as_mut() {
-            ticker.stop();
+        if let Some(registration) = self.reorder_autoscroll_ticker.as_ref() {
+            registration.pause();
         }
     }
 
@@ -7837,20 +7838,20 @@ where
         let mut retained = ctx.clone();
         retained.set_current_element_id(None);
         self.mount_ctx = Some(retained.clone());
-        self.reorder_autoscroll_ticker = Some(
-            ctx.scheduler()
-                .new_passive_ticker()
-                .continuous()
-                .label("Table.reorder_autoscroll")
-                .build(),
-        );
-        self.selection_autoscroll_ticker = Some(
-            ctx.scheduler()
-                .new_passive_ticker()
-                .continuous()
-                .label("Table.selection_autoscroll")
-                .build(),
-        );
+        // Autoscroll keep-alives: endless Layout-lane registrations on this
+        // table, because the autoscroll advances inside `layout()`. Each
+        // firing re-lays the table's relayout boundary, never the whole tree
+        // (PERF-06). They stay paused until a drag reaches an edge.
+        let reorder = ctx
+            .on_frame(Lane::Layout, Activity::Essential, |_| ControlFlow::Continue)
+            .endless();
+        reorder.pause();
+        self.reorder_autoscroll_ticker = Some(reorder);
+        let selection = ctx
+            .on_frame(Lane::Layout, Activity::Essential, |_| ControlFlow::Continue)
+            .endless();
+        selection.pause();
+        self.selection_autoscroll_ticker = Some(selection);
         if let Err(error) = self.pending.begin_mount() {
             self.surface_persistent_error(error);
             return;
