@@ -556,7 +556,7 @@ mod tests {
         let (mut mount_ctx, mut rx) = test_mount_context();
 
         let scope = LifecycleScope::new(TextView::new("hello")).on_mount(|ctx| {
-            ctx.request_redraw();
+            ctx.request_redraw(crate::frame::Lane::Rebuild);
         });
         let mut element = scope.build(&mut ctx);
 

@@ -12,6 +12,7 @@
 //! ```
 
 use jiff::{Timestamp, tz::TimeZone};
+use kui::frame::Lane;
 use kui::layout::{Rect, Size, SizeClass};
 use kui::lifecycle::{CancellableTask, MountContext};
 use kui::state::Observable;
@@ -111,7 +112,7 @@ impl ClockWidget {
                 let time_str = format_time_at(timestamp, &timezone, format)
                     .expect("ClockWidget::new validates the strtime format");
                 current_time.set(time_str);
-                redraw.notify();
+                redraw.notify(Lane::Rebuild);
 
                 tokio::select! {
                     _ = cancel.cancelled() => break,

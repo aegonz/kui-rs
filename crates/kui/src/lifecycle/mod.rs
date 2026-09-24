@@ -435,17 +435,15 @@ impl MountContext {
         self.runtime.spawn_supervised(name, factory)
     }
 
-    /// Request a re-render after async state update.
-    ///
-    /// This is a non-blocking operation that signals the UI to redraw.
-    /// Safe to call from background tasks.
+    /// Ask for a frame that does `lane`'s work after an async state update.
+    /// Non-blocking, and safe from background tasks.
     #[inline]
-    pub fn request_redraw(&self) {
-        self.redraw_signal.notify();
+    pub fn request_redraw(&self, lane: Lane) {
+        self.redraw_signal.notify(lane);
     }
 
     /// Borrow the type-safe redraw signal. Async tasks hold a clone
-    /// (`ctx.redraw().clone()`) and call `.notify()` whenever they
+    /// (`ctx.redraw().clone()`) and call `.notify(lane)` whenever they
     /// produce work the UI should observe. See
     /// [[adr-008-unify-request-a-frame]] for the rationale; the prior
     /// `redraw_sender() -> mpsc::Sender<()>` exposed an `.await`able

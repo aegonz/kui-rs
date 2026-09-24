@@ -1273,7 +1273,7 @@ impl ViewContainer {
             self.needs_layout = true;
             // Safe-area insets reshape the whole tree's available space.
             self.needs_full_relayout = true;
-            self.redraw_signal.notify();
+            self.redraw_signal.notify(crate::frame::Lane::Layout);
         }
     }
 
@@ -1611,7 +1611,7 @@ impl ViewContainer {
     /// `has_scheduled_frame` swap coalesces repeated calls within a frame.
     #[inline]
     fn request_redraw(&self) {
-        self.redraw_signal.notify();
+        self.redraw_signal.notify(crate::frame::Lane::Rebuild);
     }
 
     /// Accept an event's incremental target only when the current mounted tree

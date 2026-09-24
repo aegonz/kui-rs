@@ -44,7 +44,7 @@ fn setup_observable_context() -> (
 async fn test_mount_context_request_redraw() {
     let (ctx, mut rx) = setup_test_context();
 
-    ctx.request_redraw();
+    ctx.request_redraw(crate::frame::Lane::Rebuild);
 
     // Should receive the redraw request
     let result = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
@@ -494,10 +494,10 @@ async fn test_redraw_signal_from_task() {
     let handle = ctx.spawn(async move {
         // Simulate async work
         tokio::time::sleep(Duration::from_millis(10)).await;
-        // Request redraw from within the task — `notify` is the only
+        // Request redraw from within the task — `notify(lane)` is the only
         // operation available on `RedrawSignal`, so this cannot block
         // the frame loop the way the old `.send().await` could.
-        redraw.notify();
+        redraw.notify(crate::frame::Lane::Rebuild);
     });
 
     handle.await.unwrap();
@@ -512,9 +512,9 @@ async fn test_multiple_redraw_requests_coalesce() {
     let (ctx, mut rx) = setup_test_context();
 
     // Send multiple redraw requests rapidly
-    ctx.request_redraw();
-    ctx.request_redraw();
-    ctx.request_redraw();
+    ctx.request_redraw(crate::frame::Lane::Rebuild);
+    ctx.request_redraw(crate::frame::Lane::Rebuild);
+    ctx.request_redraw(crate::frame::Lane::Rebuild);
 
     // With channel capacity 1, extras are dropped (which is fine)
     // We should get at least one
