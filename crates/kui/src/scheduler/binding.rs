@@ -385,6 +385,25 @@ impl SchedulerBinding {
         self.wake();
     }
 
+    /// The transitional post-frame re-arm, which is transport until
+    /// loop-input deletes it. It wakes the host when a registration is due
+    /// within the next frame interval, so a registration that fires every
+    /// slot keeps the V0 pacer producing.
+    pub(crate) fn end_frame(&self) {
+        let frame_time = self.current_frame_time();
+        if let Some(due) = self.next_wake()
+            && due <= frame_time + self.frame_interval()
+        {
+            self.wake();
+        }
+    }
+
+    /// Whether a lane request is pending: the V0 link-slot demand probe.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn has_pending_requests(&self) -> bool {
+        self.inner.registry.has_requests()
+    }
+
     /// Attach the window's dirty registry, which `fire` marks with every
     /// fired registration's target on its lane.
     pub(crate) fn attach_dirty_registry(&self, registry: &Arc<DirtyRegistry>) {
@@ -481,15 +500,6 @@ impl SchedulerBinding {
         self.inner
             .external_frame_request
             .swap(false, Ordering::AcqRel)
-    }
-
-    /// Non-consuming peek of the external-frame-request latch, for the KUI v2
-    /// V0 link-slot demand probe (`metrics`). The clean-frame gate still
-    /// consumes the latch with [`Self::take_external_frame_request`].
-    #[cfg(feature = "metrics")]
-    #[inline]
-    pub(crate) fn has_external_frame_request(&self) -> bool {
-        self.inner.external_frame_request.load(Ordering::Acquire)
     }
 
     /// Non-consuming peek of the pending-layout signal (audit C6). The

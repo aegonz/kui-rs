@@ -115,50 +115,31 @@ fn the_layout_pass_never_reads_scheduler_state() {
 }
 
 #[test]
-fn clean_frame_gate_stays_reachable_for_redraw_wakes() {
-    // Audit C6: the redraw branch of `WindowTask::run` must NOT classify
-    // its wake as input — that classification made `can_skip_idle_frame`
-    // unreachable for ticker re-arm wakes (every-frame tickers presented
-    // identical frames at the cap rate forever). Exactly ONE
-    // `woke_for_input = true` may exist in `run`: the event-channel
-    // branch. Redraw sources whose work is registry-invisible raise
-    // explicit render-forcing signals instead, which `render_frame`'s
-    // gate must consume — pinned below.
+fn render_frame_derives_demand_from_fired_lanes() {
+    // ADR-047 rule 2 (KUI v2 V1): a produce attempt fires the registry and
+    // derives its demand from what fired plus the riders. The V0 9-input
+    // clean-frame gate is deleted.
     let src = window_task_source();
-    let in_run = extract_function_body(&src, "pub async fn run")
-        .expect("could not locate WindowTask::run in window_task.rs");
-    let input_classifications = in_run
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(line))
-        .filter(|code| code.contains("woke_for_input = true"))
-        .count();
-    assert_eq!(
-        input_classifications, 1,
-        "WindowTask::run must classify exactly one wake source (the event \
-         channel) as input; classifying redraw wakes as input makes the \
-         clean-frame gate unreachable for every-frame tickers (audit C6)",
-    );
-
     let in_render_frame = extract_function_body(&src, "fn render_frame")
         .expect("could not locate WindowTask::render_frame in window_task.rs");
-    for required in [
-        // External schedule_frame() callers (caret blink, context-menu
-        // open, async notify) carry registry-invisible work.
-        "take_external_frame_request()",
-        // The render thread's transient-skip retry ping (audit C4): the
-        // retry frame is clean by construction and must still publish.
-        "present_retry.swap(false",
-        // request_layout_pass() timers signal through the same channel;
-        // non-consuming probe (the consuming read belongs to layout()).
-        "has_pending_layout()",
-    ] {
-        assert!(
-            in_render_frame.contains(required),
-            "render_frame must gather `{required}` as a clean-frame-gate \
-             input — dropping it silently starves a redraw source that \
-             the gate can no longer see (audits C4/C6)",
-        );
-    }
+    assert!(
+        in_render_frame.contains("scheduler.fire("),
+        "render_frame must fire the registry"
+    );
+    // `= frame_demand(`, not `frame_demand(`: `record_post_frame_demand(`
+    // also appears in render_frame.
+    assert!(
+        in_render_frame.contains("= frame_demand("),
+        "render_frame must derive its demand from the fired lanes"
+    );
+    assert!(
+        in_render_frame.contains("present_retry.swap(false"),
+        "the render thread's retry ping must still force a frame (audit C4)"
+    );
+    assert!(
+        !src.contains("fn can_skip_idle_frame"),
+        "the V0 clean-frame gate is deleted"
+    );
 }
 
 #[test]

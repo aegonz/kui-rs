@@ -55,7 +55,7 @@ use crate::damage::FullDamageReason;
 use crate::event::{
     AppCommand, AppCommandTx, CoalescedWindowEventDrain, WindowEvent, WindowEventRx, WindowGeometry,
 };
-use crate::frame::{ActivityState, FOREGROUND, FrameKind};
+use crate::frame::{ActivityState, FOREGROUND, FrameDemand, FrameKind, Lane};
 use crate::graphics::{Compositor, WindowSurface, select_present_mode};
 use crate::layout::Size;
 use crate::metrics::metrics;
@@ -268,11 +268,11 @@ pub struct WindowTask {
     frame_slot: u64,
     /// Shared with the render thread (audits C4 + C6): set there — BEFORE
     /// the redraw ping — when a transiently skipped present needs a
-    /// re-produce, consumed here once per produced frame as a
-    /// render-forcing input to the clean-frame gate. The retry frame is
-    /// clean by construction (the produced snapshot was lost at present;
-    /// the tree didn't change), so without this input the gate would
-    /// skip it and the render thread's retry latch — cleared only by a
+    /// re-produce, consumed here once per produce attempt as the
+    /// `present_retry` frame rider. The retry frame is clean by
+    /// construction (the produced snapshot was lost at present; the tree
+    /// didn't change), so without this rider the wake would have no demand
+    /// and the render thread's retry latch — cleared only by a
     /// returned present submission — would never ping again: permanently stale
     /// content.
     present_retry: Arc<AtomicBool>,
@@ -288,11 +288,6 @@ pub struct WindowTask {
     /// Redraw-requesting input consumed since the last produced frame.
     #[cfg(feature = "metrics")]
     pending_input: crate::metrics::InputSpan,
-    /// The container's dirty registry, fixed at its construction. Its mark
-    /// generation tells the link-slot keep-alive whether a tick produced
-    /// content.
-    #[cfg(feature = "metrics")]
-    dirty_registry: Arc<crate::reactive::DirtyRegistry>,
 
     /// Receiver for devtools commands injected by the debug socket server.
     /// Attached after construction via [`attach_devtools`] (only when the
@@ -403,7 +398,7 @@ impl WindowTask {
         // render thread request a re-produce after a transiently skipped
         // present (the skipped frame's content would otherwise be lost
         // until an unrelated event); the shared flag tags those pings so
-        // the clean-frame gate cannot skip the retry frame (audit C4+C6).
+        // the retry frame always has demand (audit C4+C6).
         let present_retry = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "metrics")]
         let timings = Arc::new(crate::metrics::WindowTimings::new(
@@ -413,8 +408,6 @@ impl WindowTask {
         ));
         #[cfg(feature = "metrics")]
         let render_timings = RenderTimings::observing(Arc::clone(&timings));
-        #[cfg(feature = "metrics")]
-        let dirty_registry = container.dirty_registry();
         #[cfg(not(feature = "metrics"))]
         let render_timings = RenderTimings::default();
         let render_thread = RenderThread::spawn(
@@ -467,8 +460,6 @@ impl WindowTask {
             timings,
             #[cfg(feature = "metrics")]
             pending_input: crate::metrics::InputSpan::default(),
-            #[cfg(feature = "metrics")]
-            dirty_registry,
             devtools_rx: None,
             #[cfg(feature = "devtools")]
             screenshot_gpu,
@@ -684,7 +675,7 @@ impl WindowTask {
             let next_due_at = if self.needs_render {
                 None
             } else {
-                self.container.scheduler().next_due_at()
+                self.container.scheduler().next_wake()
             };
             let ticker_wake = produce_wake(
                 now,
@@ -695,16 +686,9 @@ impl WindowTask {
                 next_due_at,
             );
 
-            // Track whether this wake was input-driven (event channel). The
-            // clean-frame gate in `render_frame` only skips non-input wakes.
-            // Redraw wakes are NOT classified as input (audit C6): the
-            // scheduler's post-frame ticker re-arm rides that channel, and
-            // blanket-classifying it as input made the gate unreachable for
-            // every-frame tickers. Redraw sources whose work is not visible
-            // to the dirty registry raise explicit render-forcing signals
-            // instead (the scheduler's external-frame-request latch, the
-            // render thread's present-retry flag, the pending-layout
-            // signal), all consumed by `render_frame`'s gate.
+            // Event-channel wakes are input frames (ADR-029; loop-input
+            // re-homes the input rule). Redraw and sleep wakes produce only
+            // when something fired or a rider is pending.
             let mut woke_for_input = false;
             tokio::select! {
                 _ = shutdown.cancelled() => {
@@ -744,16 +728,10 @@ impl WindowTask {
                 // a never-ready future, so this branch can never fire.
                 Some(request) = recv_devtools(&mut self.devtools_rx) => {
                     self.handle_devtools_request(request);
-                    // Injected input may change the view, but that work is
-                    // not always visible to the dirty registry. Raise the
-                    // external-frame-request latch (audit C6: redraw sources
-                    // raise an explicit render-forcing signal that the
-                    // clean-frame gate consumes — they must NOT classify the
-                    // wake as input, which would make the gate unreachable
-                    // for every-frame tickers). `schedule_frame()` both sets
-                    // the latch and pings the redraw channel.
+                    // Injected input may change the view without a registry
+                    // mark: request a Rebuild frame. A lane request is demand.
                     self.needs_render = true;
-                    self.container.scheduler().schedule_frame();
+                    self.container.scheduler().request_frame(Lane::Rebuild);
                 }
             }
 
@@ -768,7 +746,7 @@ impl WindowTask {
             #[cfg(feature = "metrics")]
             let mut became_due_at = None;
             if !self.needs_render
-                && let Some(due) = self.container.scheduler().next_due_at()
+                && let Some(due) = self.container.scheduler().next_wake()
                 && now >= due
             {
                 self.needs_render = true;
@@ -1171,24 +1149,18 @@ impl WindowTask {
         !cfg!(target_os = "macos")
     }
 
-    /// Render one frame.
+    /// Produce one frame, or clean-skip the wake.
     ///
-    /// Frame phases (Flutter-shape):
-    /// 1. Fire — `SchedulerBinding::fire` stamps `current_frame_time` and
-    ///    fires the slot's due registrations, plus the legacy tickers and
-    ///    persistent callbacks until they migrate. State changes those
-    ///    callbacks make become visible to the persistent phase.
-    /// 2. PersistentCallbacks — `begin_draw_phase` / `end_draw_phase`
-    ///    bracket rebuild → layout → paint → present. The heavy work
-    ///    of the frame.
-    /// 3. PostFrameCallbacks — `handle_post_frame_callbacks` drains
-    ///    callbacks scheduled via `add_post_frame` and re-arms
-    ///    `has_scheduled_frame` if more work is due.
+    /// 1. Fire this slot's registrations with `SchedulerBinding::fire`. What
+    ///    fired, plus the riders, is the frame's demand (ADR-047 rule 2).
+    /// 2. With empty demand the wake is clean: nothing is recorded or
+    ///    published. Otherwise rebuild → layout → a11y → record → publish.
+    /// 3. `end_frame`: the transitional re-arm, deleted by loop-input.
     ///
     /// Deadline work (tooltip hover dwell, scrollbar idle fade, caret
     /// blink, long-press) is parked frame registrations (`resume_at` or
-    /// `ControlFlow::WaitUntil`). `next_due_at` folds in their deadlines,
-    /// and phase 1 of the slot at a deadline fires them as demand.
+    /// `ControlFlow::WaitUntil`). `next_wake` folds in their deadlines,
+    /// and step 1 of the slot at a deadline fires them as demand.
     #[allow(clippy::too_many_lines)]
     fn render_frame(&mut self, woke_for_input: bool) {
         profiling::scope!("kui::render_frame");
@@ -1202,14 +1174,9 @@ impl WindowTask {
         self.container.set_animation_time(start);
 
         let scheduler = self.container.scheduler().clone();
-        // KUI v2 V0 link slots: this frame's tick produced content when the
-        // registry's mark generation advanced across it (`record_produced_frame`).
-        // Two read-only loads.
-        #[cfg(feature = "metrics")]
-        let marks_before_tick = self.dirty_registry.mark_generation();
-        // Fire this slot's registrations, plus the legacy tickers until they
-        // migrate. What fired is demand; what is merely registered is not
-        // (ADR-047 rule 2). A fired target is already marked on the registry.
+        // ADR-047 rule 2: fire this slot's registrations. What fired is
+        // demand, and the binding has already marked every fired target;
+        // what is merely registered is not demand.
         let info = frame_info_at(
             self.frame_slot,
             start,
@@ -1223,49 +1190,32 @@ impl WindowTask {
         self.frame_slot = self.frame_slot.wrapping_add(1);
         let fired = scheduler.fire(&info, &self.activity);
         #[cfg(feature = "metrics")]
-        let tick_marked =
-            self.dirty_registry.mark_generation() != marks_before_tick || !fired.is_empty();
-        scheduler.begin_draw_phase();
+        let tick_fired = !fired.is_empty();
 
-        // Clean-frame gate: a non-input wake (a due ticker) that produced no
-        // damage must NOT record + publish a frame — that is the difference
-        // between "a ticker fired" and "the scene changed". Tickers have just
-        // run in `fire`, so the dirty registry now reflects whether anything
-        // wants to repaint; a slot where a registration fired is never
-        // skipped. When clean, close the scheduler phase, drain post-frame
-        // callbacks, and re-park: the render thread keeps the last presented
-        // frame on screen, so nothing goes stale — we only avoid
-        // re-recording + re-presenting an identical frame.
-        //
-        // The two consumed flags are swapped BEFORE the gate so a `true`
-        // can never be lost: a consumed `true` forces this frame to render
-        // and publish (the gate's only skip path is unreachable with
-        // either raised).
-        let external_frame_requested = scheduler.take_external_frame_request();
-        let present_retry_pending = self.present_retry.swap(false, Ordering::AcqRel);
-        if fired.is_empty()
-            && can_skip_idle_frame(
-                woke_for_input,
-                external_frame_requested,
-                present_retry_pending,
-                scheduler.has_pending_layout(),
-                self.container.has_pending_dirty(),
-                scheduler.layout_affecting_count(),
-                self.pending_geometry.is_some(),
-                self.pending_full_damage.is_some(),
-                self.pending_present_mode.is_some(),
-            )
-        {
-            scheduler.recycle(fired);
-            scheduler.end_draw_phase();
-            scheduler.handle_post_frame_callbacks();
+        // The frame's demand is the fired lanes plus the riders that
+        // loop-input re-homes onto the FrameScheduler. Empty demand is a
+        // clean wake: nothing is recorded or published, and the render thread
+        // keeps the last frame on screen. The retry flag is consumed before
+        // the decision, so a raised flag always renders (audit C4).
+        let riders = FrameRiders {
+            input: woke_for_input,
+            present_retry: self.present_retry.swap(false, Ordering::AcqRel),
+            pending_marks: self.container.has_pending_dirty()
+                || self.container.dirty_registry().has_layout_changed(),
+            geometry: self.pending_geometry.is_some(),
+            full_damage: self.pending_full_damage.is_some(),
+            present_mode: self.pending_present_mode.is_some(),
+        };
+        let demand = frame_demand(fired.lanes, riders);
+        scheduler.recycle(fired);
+        if demand.is_empty() {
+            scheduler.end_frame();
             self.needs_render = false;
             self.last_frame_at = Instant::now();
             #[cfg(feature = "metrics")]
             record_clean_skip(&self.timings, &mut self.pending_input, start);
             return;
         }
-        scheduler.recycle(fired);
 
         // Stage geometry for the snapshot. The container resizes here (UI
         // concern, must precede recording); the GPU-surface resize rides the
@@ -1316,7 +1266,7 @@ impl WindowTask {
                 a11y_done: after_a11y,
                 recorded: after_render,
             },
-            tick_marked,
+            tick_fired,
         );
 
         // Append the visible devtools cursor marker over the recorded frame.
@@ -1366,15 +1316,11 @@ impl WindowTask {
             record_frame_phase_metrics(stamps, alloc_snapshot_start);
         }
 
+        // The transitional re-arm (transport until loop-input): wake the host
+        // when a registration is due within the next frame interval.
         {
-            profiling::scope!("kui::end_draw_phase");
-            scheduler.end_draw_phase();
-        }
-        // Drains post-frame callbacks and re-arms `has_scheduled_frame`
-        // if any ticker remains active.
-        {
-            profiling::scope!("kui::post_frame_callbacks");
-            scheduler.handle_post_frame_callbacks();
+            profiling::scope!("kui::end_frame");
+            scheduler.end_frame();
         }
         // KUI v2 V0 link slots (write-only): after the post-frame re-arm,
         // keep demand alive for content already pending, or release a lane
@@ -1384,7 +1330,7 @@ impl WindowTask {
         record_post_frame_demand(
             &self.timings,
             after_publish,
-            tick_marked,
+            tick_fired,
             self.frame_content_pending_now(),
             scheduler.has_scheduled_frame(),
         );
@@ -1453,7 +1399,7 @@ impl WindowTask {
 
     /// Stamp the UI stages and consumed input onto the outgoing snapshot,
     /// and account the produced frame to its link slot, keeping its lane
-    /// demanded when `tick_marked`. Runs before `RenderThread::publish`
+    /// demanded when `tick_fired`. Runs before `RenderThread::publish`
     /// hands the frame over. Write-only: nothing here feeds back into gating
     /// or pacing.
     #[cfg(feature = "metrics")]
@@ -1461,14 +1407,14 @@ impl WindowTask {
         &mut self,
         snapshot: &mut crate::render::FrameSnapshot,
         ui: UiStageInstants,
-        tick_marked: bool,
+        tick_fired: bool,
     ) {
         snapshot.timings = record_produced_frame(
             &self.timings,
             snapshot.frame_id,
             ui,
             &mut self.pending_input,
-            tick_marked,
+            tick_fired,
         );
     }
 
@@ -1575,7 +1521,7 @@ fn ui_frame_timings(
 
 // ---------------------------------------------------------------------------
 // KUI v2 V0 link-slot demand (`metrics`). Write-only: these helpers only
-// record. They never feed a gate input, `needs_render`, `last_frame_at`,
+// record. They never feed `frame_demand`, `needs_render`, `last_frame_at`,
 // `may_render` or `produce_wake`. The free `record_*` helpers read no clock.
 // The `metrics` path reads it elsewhere (`after_a11y` in `render_frame`, the
 // dequeue instant in `note_consumed_input`, and the `set_frame_interval`
@@ -1584,9 +1530,8 @@ fn ui_frame_timings(
 // Demand is ADR-047's "pending content or unprocessed input". It is noted
 // where it arises, before the wake it causes:
 // - redraw-requesting input, at its dequeue instant (`record_input_demand`);
-// - a ticker that became due while the loop slept, at its due instant, and
-//   the clean-frame gate's render-forcing inputs, at the wake
-//   (`record_producer_wake`);
+// - a registration that became due while the loop slept, at its due
+//   instant, and the frame riders, at the wake (`record_producer_wake`);
 // - after a produced frame: from the frame's start when its tick produced
 //   content, so the lane continues (`record_produced_frame`), and from its
 //   publish when content for the next frame is already pending
@@ -1596,25 +1541,22 @@ fn ui_frame_timings(
 // input it consumed.
 //
 // `needs_render` is not demand. The produce loop wakes twice per frame: the
-// scheduler's post-frame ticker re-arm pings the window's redraw channel
-// right after every produced or clean-skipped frame, the redraw arm sets
-// `needs_render` whether or not the ticker will produce anything, and the
-// rate-cap sleep wake then renders. Counting that `needs_render` as demand
-// read the STATE-13 frozen spinner as about 25% missed slots.
+// scheduler's post-frame re-arm (`end_frame`) pings the window's redraw
+// channel right after every produced or clean-skipped frame, the redraw arm
+// sets `needs_render` whether or not anything will fire, and the rate-cap
+// sleep wake then renders. Counting that `needs_render` as demand read the
+// STATE-13 frozen spinner as about 25% missed slots.
 //
-// Demand comes only from lanes that produced content: ADR-047's fired-lane
-// rule. V0 has no lanes, and a scheduler entry cannot tell a passive ticker
-// from a paint-marking one: the Spinner and PulseOpacity register identical
-// render-only, continuous, every-frame tickers. So V0 reads a tick as having
-// produced content when the dirty registry's mark generation advanced across
-// `handle_begin_frame`, where only fired tickers and animations run, and
-// keeps that lane demanded from the frame's start: a lane that produced
-// content this frame is expected to produce the next. The lane ends when a
-// later wake produces or clean-skips, or at the publish when no wake will
-// follow. A passive render-only ticker (the STATE-13 spinner) is therefore
-// not demand. A passive layout-affecting ticker (`schedules_layout(true)`,
-// the `TickerBuilder` default; PERF-06) is: the gate forces a render and a
-// relayout on every wake while one is registered.
+// Demand comes only from lanes that fired: ADR-047 rule 2. `render_frame`
+// reads it from `SchedulerBinding::fire`'s `FiredDemand` (`tick_fired`). A
+// lane that fired this frame stays demanded from the frame's start, because
+// a lane that produced content this frame is expected to produce the next.
+// The lane ends when a later wake produces or clean-skips, or at the publish
+// when no wake will follow. A registration that fires is demand whether or
+// not it marks anything (the Spinner; STATE-13). A registration that is
+// merely registered is not: paused, parked on a deadline, or held by the
+// activity policy. KUI v2 V1 replaced V0's mark-generation approximation
+// ("C-prime") with this rule.
 //
 // Known errors. The figures were measured on 2026-09-23, during review, with
 // a production-loop model that is not committed: it drives these helpers
@@ -1628,8 +1570,8 @@ fn ui_frame_timings(
 // release), and `link_slots_release_a_lane_that_ends_without_a_re_arm` reads
 // a released lane as 0 missed over a 1 s park (118 held). Every other figure
 // (the feed-only 8 against 2 and 33 against 1, the 1.2/1.1/0.9 split, the 20
-// over 102 animation ends, the 597 over a 5 s tail, the 16.7%) comes from the
-// model alone.
+// over 102 animation ends, the 597 over a 5 s tail) comes from the model
+// alone.
 // - Onsets count at any point in a slot (`LinkSlotAccountant`). An onset late
 //   in a slot whose frame starts just after the boundary counts one miss, and
 //   so does an idle publish that the rate cap defers across a boundary. On a
@@ -1640,9 +1582,9 @@ fn ui_frame_timings(
 // - A throttled paint-marking ticker (10 Hz, a blink shape) reads about 3.2
 //   spurious misses a second: 1.2 from its became-due onsets (the wake
 //   latency past the due instant crosses a boundary), 1.1 from its lane ends
-//   (a firing on a clean registry notifies, so its lane holds until the
-//   follow-up rate-cap wake clean-skips), and 0.9 from firings whose UI work
-//   crosses a boundary (the any-point rule above). With 1 ms of wake latency
+//   (a firing on a clean registry wakes the host, so its lane holds until
+//   the follow-up rate-cap wake clean-skips), and 0.9 from firings whose UI
+//   work crosses a boundary (the any-point rule above). With 1 ms of wake latency
 //   it is 4.5 a second, the lane-end term 2.4. A feed that dirties the
 //   registry before a firing releases that lane at the publish: 2.6 a second
 //   under a 20/s feed and 5.0 under 54/s, feed onsets included.
@@ -1654,23 +1596,15 @@ fn ui_frame_timings(
 //   ADR-047 should read hitches from the present-interval distribution in
 //   the FrameTimings ring, and use `slots_missed` for demand-miss rates.
 // - A lane that stops producing content (an animation that ends, a ticker
-//   that stops marking) after a tick that notified stays demanded until the
-//   gate skips the next wake: at most one spurious miss per end (20 over 102
+//   that stops marking) after a tick that woke the host stays demanded until
+//   the next wake clean-skips: at most one spurious miss per end (20 over 102
 //   animation ends). `has_scheduled_frame()` cannot end such a lane, because
-//   the last tick's own mark sets it through `notify` and `schedule_frame`,
-//   so the lane check leaves it out; dropping it changed nothing here. When
-//   it is false after the post-frame re-arm, no wake follows, and
+//   the last tick's own mark sets it through the registry's wake, so the lane
+//   check leaves it out; dropping it changed nothing here. When it is false
+//   after the post-frame re-arm, no wake follows, and
 //   `record_post_frame_demand` releases the lane at the publish. Held
 //   instead, a lane whose last tick ran on an already-dirty registry read
 //   every parked slot as missed (597 over a 5 s idle tail).
-// - Passive layout-affecting tickers read as demand: 16.7% missed at a
-//   10 ms cadence, equal to the truth under this V0 choice, where a strict
-//   fired-lane reading gives 0. PERF-06-shaped scenes will show V0 misses
-//   that V1 will not.
-// - A mark from another thread that lands during the tick counts as the
-//   tick's: at most one spurious miss per occurrence. `handle_begin_frame`
-//   measured about 318 ns with 3 tickers, so under a 54/s feed a mark lands
-//   in the tick on about 2e-5 of frames.
 // - Cross-thread order. A continuing lane is noted with the produce under one
 //   lock of the hub, before `RenderThread::publish` hands the frame over, so
 //   nothing interleaves the two and this frame's own present cannot precede
@@ -1693,15 +1627,13 @@ fn ui_frame_timings(
 //   3 ms and 84 at 6 ms, at most one per end.
 // ---------------------------------------------------------------------------
 
-/// Whether the next producer wake will carry content: the clean-frame gate's
-/// render-forcing inputs (see [`can_skip_idle_frame`]), probed read-only. None
-/// is consumed.
+/// Whether the next producer wake will carry content, probed read-only. It
+/// is true for any rider (pending marks, staged surface work, a present
+/// retry), a pending lane request, or a registration that fires next slot.
+/// Nothing is consumed.
 ///
-/// `has_staged_surface_work` covers staged geometry and full damage. A
-/// staged present mode is left out: `DisplayCapsChanged` stages it without a
-/// wake (audit J11c), so it would hold demand open with no frame coming. A
-/// layout-affecting ticker counts only while a frame is scheduled for it,
-/// because the gate renders every wake it fires on.
+/// A staged present mode is left out: `DisplayCapsChanged` stages it without
+/// a wake (audit J11c), so it would hold demand open with no frame coming.
 #[cfg(feature = "metrics")]
 fn frame_content_pending(
     scheduler: &crate::scheduler::SchedulerBinding,
@@ -1711,10 +1643,9 @@ fn frame_content_pending(
 ) -> bool {
     has_pending_dirty
         || has_staged_surface_work
-        || scheduler.has_external_frame_request()
-        || scheduler.has_pending_layout()
+        || scheduler.has_pending_requests()
         || present_retry.load(Ordering::Acquire)
-        || (scheduler.layout_affecting_count() > 0 && scheduler.has_scheduled_frame())
+        || scheduler.registration_stats().firing() > 0
 }
 
 /// Demand known at a producer wake (see [`record_producer_wake`]).
@@ -1775,8 +1706,8 @@ fn record_input_demand(
     timings.note_demand(dequeued, true);
 }
 
-/// `render_frame`: the clean-frame gate skipped the wake that started at
-/// `start`. Its input never reaches a frame.
+/// `render_frame`: the wake that started at `start` had empty demand and was
+/// clean-skipped. Its input never reaches a frame.
 #[cfg(feature = "metrics")]
 fn record_clean_skip(
     timings: &crate::metrics::WindowTimings,
@@ -1791,8 +1722,8 @@ fn record_clean_skip(
 /// `ui.produce_start`. Accounts it to its link slot and returns its UI
 /// record, carrying the input consumed since the previous frame.
 ///
-/// When `tick_marked` (the registry's mark generation advanced across
-/// `handle_begin_frame`), the lane that produced this frame's content stays
+/// When `tick_fired` (`SchedulerBinding::fire` fired a lane, see
+/// `FiredDemand::is_empty`), the lane that produced this frame's content stays
 /// demanded from the frame's start, so a slot the producer steps over
 /// (PERF-01's T+δ cadence) and every slot a long frame spans count as
 /// missed. Noted from the publish instead, a frame longer than about 2T
@@ -1806,134 +1737,82 @@ fn record_produced_frame(
     frame_id: u64,
     ui: UiStageInstants,
     pending_input: &mut crate::metrics::InputSpan,
-    tick_marked: bool,
+    tick_fired: bool,
 ) -> crate::metrics::FrameTimings {
-    let slot_index = timings.note_produced_keeping_demand(ui.produce_start, tick_marked);
+    let slot_index = timings.note_produced_keeping_demand(ui.produce_start, tick_fired);
     ui_frame_timings(frame_id, slot_index, ui, std::mem::take(pending_input))
 }
 
-/// `render_frame`, after the post-frame re-arm (`handle_post_frame_callbacks`):
+/// `render_frame`, after the post-frame re-arm (`SchedulerBinding::end_frame`):
 /// settle the demand past the published frame.
 ///
 /// Content already pending for the next frame ([`frame_content_pending`])
 /// arrived during this frame, so it keeps demand alive from the publish.
 ///
-/// Otherwise the lane noted with this frame (`tick_marked`, see
+/// Otherwise the lane noted with this frame (`tick_fired`, see
 /// [`record_produced_frame`]) is released at the publish when
 /// `frame_scheduled` (`has_scheduled_frame()`) is false. Read after the
 /// re-arm, that flag is false only when no scheduler ping has gone out since
-/// `handle_begin_frame` cleared it: the tick's own mark did not notify (the
-/// registry was already dirty) and the re-arm did not fire (the lane ended,
-/// or a throttled ticker is not due within a frame). No scheduler wake
+/// `fire` cleared it: the tick's own mark did not wake the host (the registry
+/// was already dirty) and the re-arm did not fire (the lane ended, or a
+/// throttled registration is not due within a frame). No scheduler wake
 /// follows to clean-skip and clear the lane, and a lane held through the park
 /// would read every parked slot as missed. Whatever wakes the loop next
-/// (input, a publish, a due ticker) notes its own demand. When the flag is
-/// true, a redraw wake is already queued, and the rate-cap wake after it
+/// (input, a publish, a due registration) notes its own demand. When the flag
+/// is true, a redraw wake is already queued, and the rate-cap wake after it
 /// renders or clean-skips, which bounds the hold. The same flag cannot guard
-/// the lane itself: the last tick's own mark sets it through `notify` and
-/// `schedule_frame`.
+/// the lane itself: the last tick's own mark sets it through the registry's
+/// wake.
 #[cfg(feature = "metrics")]
 fn record_post_frame_demand(
     timings: &crate::metrics::WindowTimings,
     after_publish: Instant,
-    tick_marked: bool,
+    tick_fired: bool,
     content_pending: bool,
     frame_scheduled: bool,
 ) {
     if content_pending {
         timings.note_demand(after_publish, true);
-    } else if tick_marked && !frame_scheduled {
+    } else if tick_fired && !frame_scheduled {
         timings.note_demand(after_publish, false);
     }
 }
 
-/// Decide whether a producer wake can skip the record + publish pipeline
-/// because nothing visible changed. Redraw wakes are eligible (audit C6)
-/// **only** when none of the explicit work signals below is raised — the
-/// scheduler's post-frame ticker re-arm is the one redraw source whose
-/// work is fully visible to these inputs, and every other wake source
-/// raises one of them. The complete input table (wake source → where it
-/// is set → where it clears):
-///
-/// - `woke_for_input`: event-channel wakes (`event_rx`). Classified per
-///   wake by the produce loop's `select!` arm — not a latch; false again
-///   on the next redraw/sleep wake. Input wakes always render: cursor /
-///   focus / accessibility updates do not all flow through the dirty
-///   registry.
-/// - `external_frame_requested`: any `schedule_frame()` outside the
-///   ticker re-arm (caret-blink timers, context-menu opens, async
-///   notifies, `add_post_frame`, ticker registration) — such callers'
-///   work is not always registry-visible, so the frame must render.
-///   Latched on the scheduler binding at the `schedule_frame()` call;
-///   consumed (swapped false) by `render_frame` immediately before this
-///   gate, so a consumed `true` can never be lost to a skip.
-/// - `present_retry_pending`: the render thread's transient-skip retry
-///   ping (audit C4). Latched by the render thread when a present is
-///   skipped; consumed (swapped false) before this gate. The retry frame
-///   is clean *by construction* — the produced snapshot was lost at
-///   present; the tree didn't change — so without this input the gate
-///   would skip it, and the render thread's retry latch (cleared only by
-///   a returned present submission) would never ping again: silent
-///   permanently-stale content.
-/// - `has_pending_layout`: raised by `request_layout_pass()` (timer
-///   callbacks that mutate state a future layout pass must observe),
-///   which also pings the redraw channel. Probed *non-consuming* here;
-///   the consuming read belongs to `ViewContainer::layout`, which runs
-///   only if the frame renders — the gate must not starve the layout
-///   pass.
-/// - `has_pending_dirty`: any pending mark in the dirty registry
-///   (reactive `set()`s, paint/layout/structural marks), whose
-///   first-mark signal pings the redraw channel. Drained by
-///   rebuild/layout during a rendered frame.
-/// - `layout_affecting_tickers`: count of registered tickers that
-///   request a layout pass on the frames they fire. Incremented at
-///   ticker registration, decremented at unregistration/drop — while
-///   nonzero, every wake renders, because a due ticker's layout work is
-///   not otherwise visible to these probes.
-/// - `has_pending_geometry` / `has_pending_full_damage` /
-///   `has_pending_present_mode`: staged render-thread state (resize or
-///   scale change; un-occlusion repaint; VRR present-mode switch). Each
-///   is staged by an event wake in `process_event` and consumed
-///   (`take()`) only when a frame actually renders past this gate.
-///   Staging and rendering are decoupled by the produce-loop rate cap:
-///   the staging (input) wake can be rate-capped out of rendering, which
-///   defers the render to a later sleep wake where `woke_for_input` is
-///   false — these probes keep that deferred frame from being skipped as
-///   clean. The dirty registry cannot stand in for them: a resize
-///   deliberately does not mark the registry (the render thread's
-///   `resize` forces full damage itself), un-occlusion changes no tree
-///   state (only the swap-chain back buffer is stale), and a
-///   present-mode switch invalidates no frame content at all (it is
-///   never paired with `needs_render`; the probe applies it on the next
-///   wake instead of waiting for the next organic frame).
-///
-/// A skipped frame leaves the last presented frame on screen (the
-/// render thread stays parked on its mailbox), so it can never show stale
-/// content — it only avoids re-recording + re-presenting an identical frame.
-// A damage-gate predicate: its inputs are inherently boolean conditions, so a
-// struct would only add ceremony.
-#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
-#[inline]
-fn can_skip_idle_frame(
-    woke_for_input: bool,
-    external_frame_requested: bool,
-    present_retry_pending: bool,
-    has_pending_layout: bool,
-    has_pending_dirty: bool,
-    layout_affecting_tickers: usize,
-    has_pending_geometry: bool,
-    has_pending_full_damage: bool,
-    has_pending_present_mode: bool,
-) -> bool {
-    !woke_for_input
-        && !external_frame_requested
-        && !present_retry_pending
-        && !has_pending_layout
-        && !has_pending_dirty
-        && layout_affecting_tickers == 0
-        && !has_pending_geometry
-        && !has_pending_full_damage
-        && !has_pending_present_mode
+/// Work that reaches the producer outside the fired lanes. loop-input
+/// re-homes these onto the FrameScheduler. Each rider maps to the lane its
+/// frame needs.
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameRiders {
+    /// An event-channel wake (ADR-029's input frame, until loop-input's input
+    /// rule).
+    input: bool,
+    /// The render thread's transient-skip retry (audit C4).
+    present_retry: bool,
+    /// Marks already pending in the dirty registry: an input handler or an
+    /// async write marked, and its wake coalesced.
+    pending_marks: bool,
+    /// A staged resize or scale change.
+    geometry: bool,
+    /// Staged full damage (un-occlusion).
+    full_damage: bool,
+    /// A staged present-mode change.
+    present_mode: bool,
+}
+
+/// A slot's frame demand: the lanes that fired (ADR-047 rule 2) plus the
+/// riders. Empty demand means the wake is clean and produces nothing.
+fn frame_demand(fired: FrameDemand, riders: FrameRiders) -> FrameDemand {
+    let mut demand = fired;
+    if riders.input || riders.pending_marks {
+        demand.insert(Lane::Rebuild);
+    }
+    if riders.geometry {
+        demand.insert(Lane::Layout);
+    }
+    if riders.present_retry || riders.full_damage || riders.present_mode {
+        demand.insert(Lane::Paint);
+    }
+    demand
 }
 
 fn drain_pending_redraws(redraw_rx: &mut mpsc::Receiver<()>) -> u64 {
@@ -2183,106 +2062,72 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // can_skip_idle_frame (clean-frame gate)
+    // frame_demand: fired lanes plus the riders
     // -----------------------------------------------------------------------
 
-    /// All-clear inputs: a clean, non-input ticker re-arm wake with no
-    /// raised work signals. Each gate test flips exactly one input.
-    fn clean_ticker_wake() -> [bool; 8] {
-        [false; 8]
-    }
-
-    fn gate(inputs: [bool; 8], layout_affecting_tickers: usize) -> bool {
-        let [
-            woke_for_input,
-            external_frame_requested,
-            present_retry_pending,
-            has_pending_layout,
-            has_pending_dirty,
-            has_pending_geometry,
-            has_pending_full_damage,
-            has_pending_present_mode,
-        ] = inputs;
-        can_skip_idle_frame(
-            woke_for_input,
-            external_frame_requested,
-            present_retry_pending,
-            has_pending_layout,
-            has_pending_dirty,
-            layout_affecting_tickers,
-            has_pending_geometry,
-            has_pending_full_damage,
-            has_pending_present_mode,
-        )
+    #[test]
+    fn a_clean_wake_has_no_demand() {
+        assert!(frame_demand(FrameDemand::EMPTY, FrameRiders::default()).is_empty());
     }
 
     #[test]
-    fn skips_a_clean_non_input_ticker_wake() {
-        // Ticker re-arm fired, nothing dirty, no pending work signals —
-        // the frame would be identical to the last, so skip it. This is
-        // the case audit C6 makes reachable: redraw wakes are no longer
-        // blanket-classified as input.
-        assert!(gate(clean_ticker_wake(), 0));
+    fn fired_lanes_are_demand() {
+        let mut fired = FrameDemand::EMPTY;
+        fired.insert(Lane::Paint);
+        assert!(frame_demand(fired, FrameRiders::default()).contains(Lane::Paint));
     }
 
     #[test]
-    fn never_skips_an_input_driven_wake() {
-        // Input wakes always render: cursor, focus and a11y updates
-        // do not all flow through the dirty registry.
-        let mut inputs = clean_ticker_wake();
-        inputs[0] = true;
-        assert!(!gate(inputs, 0));
-    }
-
-    #[test]
-    fn never_skips_an_externally_requested_frame() {
-        // schedule_frame() callers (caret blink, context-menu open, async
-        // notify) carry work that is not always registry-visible (audit C6).
-        let mut inputs = clean_ticker_wake();
-        inputs[1] = true;
-        assert!(!gate(inputs, 0));
-    }
-
-    #[test]
-    fn never_skips_with_a_pending_present_retry() {
-        // Audit C4 interaction: the retry frame is clean BY CONSTRUCTION
-        // (the produced snapshot was lost at present; the tree didn't
-        // change). Skipping it would leave the render thread's retry
-        // latch armed with no second ping — silent permanent stale
-        // content.
-        let mut inputs = clean_ticker_wake();
-        inputs[2] = true;
-        assert!(!gate(inputs, 0));
-    }
-
-    #[test]
-    fn never_skips_with_a_pending_layout_pass() {
-        // request_layout_pass() timers (scrollbar idle fade) signal
-        // through the same redraw channel; the gate must not starve them.
-        let mut inputs = clean_ticker_wake();
-        inputs[3] = true;
-        assert!(!gate(inputs, 0));
-    }
-
-    #[test]
-    fn never_skips_when_the_registry_is_dirty() {
-        let mut inputs = clean_ticker_wake();
-        inputs[4] = true;
-        assert!(!gate(inputs, 0));
-    }
-
-    #[test]
-    fn never_skips_with_a_layout_affecting_ticker_active() {
-        assert!(!gate(clean_ticker_wake(), 1));
-    }
-
-    #[test]
-    fn never_skips_with_pending_surface_work() {
-        for slot in 5..8 {
-            // geometry / full damage / present mode
-            let mut inputs = clean_ticker_wake();
-            inputs[slot] = true;
-            assert!(!gate(inputs, 0), "work signal {slot} must force a render");
+    fn each_rider_maps_to_the_lane_its_frame_needs() {
+        let cases = [
+            (
+                FrameRiders {
+                    input: true,
+                    ..FrameRiders::default()
+                },
+                Lane::Rebuild,
+            ),
+            (
+                FrameRiders {
+                    pending_marks: true,
+                    ..FrameRiders::default()
+                },
+                Lane::Rebuild,
+            ),
+            (
+                FrameRiders {
+                    geometry: true,
+                    ..FrameRiders::default()
+                },
+                Lane::Layout,
+            ),
+            (
+                FrameRiders {
+                    present_retry: true,
+                    ..FrameRiders::default()
+                },
+                Lane::Paint,
+            ),
+            (
+                FrameRiders {
+                    full_damage: true,
+                    ..FrameRiders::default()
+                },
+                Lane::Paint,
+            ),
+            (
+                FrameRiders {
+                    present_mode: true,
+                    ..FrameRiders::default()
+                },
+                Lane::Paint,
+            ),
+        ];
+        for (riders, lane) in cases {
+            assert!(
+                frame_demand(FrameDemand::EMPTY, riders).contains(lane),
+                "{riders:?}"
+            );
         }
     }
 
@@ -2349,24 +2194,24 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Producer-wake simulation: the gate against the REAL scheduler +
-    // registry + consumed flags, sequenced exactly like render_frame
-    // (audit C6, with the C4 retry interaction).
+    // Producer-wake simulation: fired-lane demand against the REAL
+    // scheduler + registry + consumed retry flag, sequenced exactly like
+    // render_frame (ADR-047 rule 2, with the audit C4 retry interaction).
     // -----------------------------------------------------------------------
 
     use crate::animation::{AnimationClock, FakeAnimationClock};
+    use crate::frame::{Activity, ControlFlow, FrameInfo};
     use crate::reactive::DirtyRegistry;
-    use crate::scheduler::{SchedulerBinding, TickerProvider};
+    use crate::scheduler::{FrameRegistration, SchedulerBinding};
 
     struct ProducerSim {
         binding: Arc<SchedulerBinding>,
         registry: Arc<DirtyRegistry>,
         present_retry: Arc<AtomicBool>,
         now: Instant,
-        /// Whether the last wake's tick advanced the registry's mark
-        /// generation.
+        /// Whether the last wake fired a lane (`!FiredDemand::is_empty()`).
         #[cfg(feature = "metrics")]
-        tick_marked: bool,
+        tick_fired: bool,
         /// The scheduler's redraw pings, for [`ProduceLoop`].
         #[cfg(feature = "metrics")]
         redraw_rx: mpsc::Receiver<()>,
@@ -2384,236 +2229,84 @@ mod tests {
             present_retry: Arc::new(AtomicBool::new(false)),
             now: t0,
             #[cfg(feature = "metrics")]
-            tick_marked: false,
+            tick_fired: false,
             #[cfg(feature = "metrics")]
             redraw_rx: _redraw_rx,
         }
     }
 
     impl ProducerSim {
-        /// One producer wake 8 ms after the previous one (see
-        /// [`Self::wake_at`]).
-        fn wake(&mut self, woke_for_input: bool) -> bool {
-            let at = self.now + Duration::from_millis(8);
-            self.wake_at(at, woke_for_input)
+        /// A Spinner-shaped registration: Paint, passive and endless.
+        fn start_passive_spinner(&self) -> FrameRegistration {
+            self.binding
+                .on_frame(Lane::Paint, Activity::Essential, None, |_: &FrameInfo| {
+                    ControlFlow::Continue
+                })
+                .endless()
         }
 
-        /// One producer wake at `at`, mirroring `render_frame`: fire
-        /// tickers, consume the two render-forcing flags, evaluate the
-        /// gate, close the phases and run the post-frame re-arm. Returns
-        /// `true` when the frame would record + publish.
+        /// One producer wake at `at`, mirroring `render_frame`: fire the
+        /// registry, consume the retry flag, derive the frame demand, and run
+        /// the transitional re-arm. Returns `true` when the frame would record
+        /// and publish.
         ///
-        /// The neutrality golden built on this covers the gate's publish
-        /// decisions only. Where production places its instrumentation
-        /// calls, and that `needs_render`, `last_frame_at` and
-        /// `fresh_pointer_input` are unchanged, is covered by review, not
-        /// by the golden.
+        /// The neutrality golden built on this covers publish decisions only.
+        /// Review covers where production places its instrumentation calls,
+        /// and that `needs_render`, `last_frame_at` and `fresh_pointer_input`
+        /// are unchanged.
         fn wake_at(&mut self, at: Instant, woke_for_input: bool) -> bool {
             self.now = at;
-            #[cfg(feature = "metrics")]
-            let marks_before_tick = self.registry.mark_generation();
-            self.binding.handle_begin_frame(self.now);
+            let fired = self.binding.fire(
+                &frame_info_at(0, at, Duration::from_millis(8), FrameKind::Animation),
+                &FOREGROUND,
+            );
             #[cfg(feature = "metrics")]
             {
-                self.tick_marked = self.registry.mark_generation() != marks_before_tick;
+                self.tick_fired = !fired.is_empty();
             }
-            self.binding.begin_draw_phase();
-            let external = self.binding.take_external_frame_request();
-            let retry = self.present_retry.swap(false, Ordering::AcqRel);
-            let skip = can_skip_idle_frame(
-                woke_for_input,
-                external,
-                retry,
-                self.binding.has_pending_layout(),
-                self.registry.has_dirty(),
-                self.binding.layout_affecting_count(),
-                false,
-                false,
-                false,
-            );
-            self.binding.end_draw_phase();
-            self.binding.handle_post_frame_callbacks();
-            if !skip {
-                // A published frame consumes the registry the way the
-                // container's rebuild/paint passes do.
+            let riders = FrameRiders {
+                input: woke_for_input,
+                present_retry: self.present_retry.swap(false, Ordering::AcqRel),
+                pending_marks: self.registry.has_dirty() || self.registry.has_layout_changed(),
+                ..FrameRiders::default()
+            };
+            let publish = !frame_demand(fired.lanes, riders).is_empty();
+            self.binding.recycle(fired);
+            self.binding.end_frame();
+            if publish {
+                // A published frame consumes the registry, as the container's
+                // rebuild, layout and paint passes do.
                 let _ = self.registry.drain_all();
+                let _ = self.registry.drain_layout_changed();
             }
-            !skip
+            publish
         }
-    }
-
-    /// THE audit C6 case: a passive `min_interval == ZERO` no-op ticker
-    /// on an otherwise-clean tree. Pre-fix, every re-arm wake counted as
-    /// input and the gate never evaluated — identical frames published
-    /// at the cap rate forever. Post-fix the publish count stops
-    /// growing once the scene is clean, while the ticker itself keeps
-    /// being serviced (the re-arm stays armed).
-    #[test]
-    fn passive_every_frame_ticker_on_a_clean_tree_stops_publishing() {
-        let mut sim = producer_sim();
-        let _ticker = sim
-            .binding
-            .new_passive_ticker()
-            .schedules_layout(false)
-            .continuous()
-            .start();
-
-        // Registration latches an external request — the first wake
-        // legitimately publishes.
-        assert!(sim.wake(false), "registration frame must publish");
-
-        let mut published = 0;
-        for _ in 0..50 {
-            assert!(
-                sim.binding.has_scheduled_frame(),
-                "the every-frame ticker must keep re-arming wakes"
-            );
-            if sim.wake(false) {
-                published += 1;
-            }
-        }
-        assert_eq!(
-            published, 0,
-            "a no-damage every-frame ticker must stop publishing identical frames once the scene is clean (ADR-031's gate, audit C6)"
-        );
-    }
-
-    /// A ticker whose callback marks the registry (the pulse-dot shape)
-    /// must keep publishing every frame — the gate sees the paint mark.
-    #[test]
-    fn marking_every_frame_ticker_keeps_publishing() {
-        let mut sim = producer_sim();
-        let registry = Arc::clone(&sim.registry);
-        let id = crate::interaction::ElementId::new();
-        let _ticker = sim
-            .binding
-            .new_ticker(Box::new(move |_| {
-                registry.mark_dirty_with_kind(id, crate::component::DirtyKind::Paint);
-            }))
-            .schedules_layout(false)
-            .continuous()
-            .start();
-        assert!(sim.wake(false));
-
-        let mut published = 0;
-        for _ in 0..10 {
-            if sim.wake(false) {
-                published += 1;
-            }
-        }
-        assert_eq!(
-            published, 10,
-            "paint-marking ticks must publish every frame — the gate must only skip wakes that produced no observable work"
-        );
-    }
-
-    /// Audit C4 + C6 interaction, end-to-end at the producer seam: a
-    /// transient-skip retry ping arrives with a CLEAN tree (the snapshot
-    /// was lost at present; nothing re-marked). The consumed
-    /// present-retry flag must force the publish; the very next clean
-    /// wake without the flag skips, proving the flag (not some other
-    /// input) carried the decision.
-    #[test]
-    fn present_retry_ping_with_a_clean_tree_still_publishes() {
-        let mut sim = producer_sim();
-        // Keep an every-frame re-arm alive so wakes keep coming.
-        let _ticker = sim
-            .binding
-            .new_passive_ticker()
-            .schedules_layout(false)
-            .continuous()
-            .start();
-        assert!(sim.wake(false), "registration frame");
-        assert!(!sim.wake(false), "steady state: clean wakes skip");
-
-        // The render thread's transient-skip path: tag, then ping (the
-        // ping is the wake we simulate next).
-        sim.present_retry.store(true, Ordering::Release);
-        assert!(
-            sim.wake(false),
-            "the retry wake must publish despite the clean tree — skipping it would strand the render thread's retry latch"
-        );
-        assert!(
-            !sim.wake(false),
-            "the flag is one-shot: the next clean wake skips again"
-        );
-    }
-
-    /// The caret-blink / context-menu class: an external
-    /// `schedule_frame()` whose work is invisible to the registry must
-    /// still produce a frame.
-    #[test]
-    fn external_schedule_frame_on_a_clean_tree_still_publishes() {
-        let mut sim = producer_sim();
-        let _ticker = sim
-            .binding
-            .new_passive_ticker()
-            .schedules_layout(false)
-            .continuous()
-            .start();
-        assert!(sim.wake(false), "registration frame");
-        assert!(!sim.wake(false), "steady state: clean wakes skip");
-
-        sim.binding.schedule_frame();
-        assert!(
-            sim.wake(false),
-            "an externally requested frame must render even with a clean registry (caret alpha and menu state live outside it)"
-        );
-    }
-
-    /// `request_layout_pass()` timers signal through the same redraw
-    /// channel (the reviewer's caution): the gate must not starve the
-    /// layout pass — and the probe must not consume the signal meant
-    /// for `ViewContainer::layout`.
-    #[test]
-    fn pending_layout_pass_on_a_clean_tree_still_publishes() {
-        let mut sim = producer_sim();
-        let _ticker = sim
-            .binding
-            .new_passive_ticker()
-            .schedules_layout(false)
-            .continuous()
-            .start();
-        assert!(sim.wake(false), "registration frame");
-        assert!(!sim.wake(false), "steady state: clean wakes skip");
-
-        sim.binding.request_layout_pass();
-        assert!(
-            sim.wake(false),
-            "a pending layout pass must force the frame"
-        );
-        assert!(
-            sim.binding.take_pending_layout(),
-            "the gate's probe must leave the signal for the container's consuming read"
-        );
     }
 
     // -----------------------------------------------------------------------
     // Instrumentation neutrality (KUI v2 V0): the publish sequence of a
     // scripted wake series must be identical with FrameTimings recording on
-    // and off. The golden is the behaviour of 7a1aa154.
+    // and off. The golden is V1's fired-lane demand (see NEUTRALITY_GOLDEN).
     // -----------------------------------------------------------------------
 
     /// One scripted producer wake for the neutrality characterization.
     #[derive(Clone, Copy, Debug)]
     enum SimStep {
-        /// Ticker re-arm wake with nothing pending.
+        /// Redraw or sleep wake with nothing pending.
         Clean,
         /// Event-channel (input) wake.
         Input,
         /// Render-thread present-retry ping.
         Retry,
-        /// External `schedule_frame()`.
+        /// A lane request (`request_frame`).
         External,
-        /// `request_layout_pass()` timer.
+        /// A targeted relayout request (`request_layout`).
         LayoutPass,
         /// A paint mark in the dirty registry.
         Mark,
     }
 
-    /// The scripted wake series. The first `Clean` is the ticker
-    /// registration frame, which publishes because registration latches an
-    /// external frame request.
+    /// The scripted wake series.
     const NEUTRALITY_SCRIPT: [SimStep; 12] = [
         SimStep::Clean,
         SimStep::Clean,
@@ -2629,9 +2322,18 @@ mod tests {
         SimStep::Clean,
     ];
 
-    /// Publish decisions for [`NEUTRALITY_SCRIPT`] at 7a1aa154.
+    /// Publish decisions for [`NEUTRALITY_SCRIPT`] under V1's fired-lane
+    /// demand.
+    ///
+    /// Changed on purpose from V0's golden at 7a1aa154
+    /// (`[true, false, true, false, …]`). V0 registered a passive ticker whose
+    /// registration latched an external frame request, so the first `Clean`
+    /// wake published. Under ADR-047 rule 2, registering is never demand: the
+    /// V1 script registers nothing, and its first `Clean` wake is clean. Every
+    /// other decision is unchanged. This pins that instrumentation leaves the
+    /// V1 decisions alone.
     const NEUTRALITY_GOLDEN: [bool; 12] = [
-        true, false, true, false, true, false, true, false, true, false, true, false,
+        false, false, true, false, true, false, true, false, true, false, true, false,
     ];
 
     /// The instrumentation hook points of `WindowTask::run` and
@@ -2639,11 +2341,11 @@ mod tests {
     trait WakeObserver {
         /// `run`: a wake was processed; `woke_for_input` classifies it.
         fn on_wake(&mut self, now: Instant, woke_for_input: bool);
-        /// `render_frame`: the tick ran; `tick_marked` when it advanced the
-        /// registry's mark generation.
+        /// `render_frame`: the registry fired; `tick_fired` when the wake
+        /// fired a lane (`!FiredDemand::is_empty()`).
         #[cfg(feature = "metrics")]
-        fn on_tick(&mut self, tick_marked: bool);
-        /// `render_frame`: the clean-frame gate skipped the wake.
+        fn on_tick(&mut self, tick_fired: bool);
+        /// `render_frame`: the wake had empty demand and was clean-skipped.
         fn on_clean_skip(&mut self, now: Instant);
         /// `render_frame`: a frame was recorded and published.
         fn on_publish(&mut self, now: Instant);
@@ -2655,7 +2357,7 @@ mod tests {
     impl WakeObserver for NoObserver {
         fn on_wake(&mut self, _now: Instant, _woke_for_input: bool) {}
         #[cfg(feature = "metrics")]
-        fn on_tick(&mut self, _tick_marked: bool) {}
+        fn on_tick(&mut self, _tick_fired: bool) {}
         fn on_clean_skip(&mut self, _now: Instant) {}
         fn on_publish(&mut self, _now: Instant) {}
     }
@@ -2663,8 +2365,8 @@ mod tests {
     impl ProducerSim {
         /// One producer wake at `at`, calling `observer` at the points where
         /// `run` and `render_frame` call their instrumentation. A published
-        /// frame consumes the pending layout pass before the end-of-frame
-        /// hooks, as `ViewContainer::layout` does inside `render_frame`.
+        /// frame has consumed the dirty registry (see [`Self::wake_at`])
+        /// before the end-of-frame hooks, as `render_frame`'s passes do.
         fn observed_wake(
             &mut self,
             at: Instant,
@@ -2674,9 +2376,8 @@ mod tests {
             observer.on_wake(at, woke_for_input);
             let published = self.wake_at(at, woke_for_input);
             #[cfg(feature = "metrics")]
-            observer.on_tick(self.tick_marked);
+            observer.on_tick(self.tick_fired);
             if published {
-                let _ = self.binding.take_pending_layout();
                 observer.on_publish(at);
             } else {
                 observer.on_clean_skip(at);
@@ -2697,10 +2398,11 @@ mod tests {
                         self.present_retry.store(true, Ordering::Release);
                     }
                     SimStep::External => {
-                        self.binding.schedule_frame();
+                        self.binding.request_frame(Lane::Rebuild);
                     }
                     SimStep::LayoutPass => {
-                        self.binding.request_layout_pass();
+                        self.binding
+                            .request_layout(crate::interaction::ElementId::new());
                     }
                     SimStep::Mark => {
                         self.registry.mark_dirty_with_kind(
@@ -2721,17 +2423,27 @@ mod tests {
     #[test]
     fn instrumentation_neutral_publish_sequence_matches_golden() {
         let mut sim = producer_sim();
-        let _ticker = sim
-            .binding
-            .new_passive_ticker()
-            .schedules_layout(false)
-            .continuous()
-            .start();
         assert_eq!(
             sim.run_script(&NEUTRALITY_SCRIPT, &mut NoObserver),
             NEUTRALITY_GOLDEN,
-            "the produce/skip sequence is the 7a1aa154 behaviour; instrumentation must not change it"
+            "the produce/skip sequence is V1's fired-lane demand; instrumentation must not change it"
         );
+    }
+
+    /// STATE-13 at the producer: a passive Paint registration that fires
+    /// every slot is demand on every wake. V0 clean-skipped it and froze the
+    /// spinner.
+    #[test]
+    fn a_firing_paint_registration_publishes_every_wake() {
+        let mut sim = producer_sim();
+        let _spinner = sim.start_passive_spinner();
+        let script = [
+            SimStep::Clean,
+            SimStep::Clean,
+            SimStep::Clean,
+            SimStep::Clean,
+        ];
+        assert_eq!(sim.run_script(&script, &mut NoObserver), [true; 4]);
     }
 
     #[cfg(feature = "metrics")]
@@ -2797,8 +2509,8 @@ mod tests {
         present_retry: Arc<AtomicBool>,
         input: crate::metrics::InputSpan,
         next_frame_id: u64,
-        /// The last tick advanced the registry's mark generation.
-        tick_marked: bool,
+        /// The last wake fired a lane (`!FiredDemand::is_empty()`).
+        tick_fired: bool,
         /// Publish to `Queue::present` return.
         present_delay: Duration,
         /// Produce start to publish of the next published frame.
@@ -2823,7 +2535,7 @@ mod tests {
                 present_retry: Arc::clone(&sim.present_retry),
                 input: crate::metrics::InputSpan::default(),
                 next_frame_id: 0,
-                tick_marked: false,
+                tick_fired: false,
                 present_delay,
                 ui_duration: Duration::ZERO,
                 in_flight: std::collections::VecDeque::new(),
@@ -2873,8 +2585,8 @@ mod tests {
             record_producer_wake(&self.timings, &mut self.input, now, demand);
         }
 
-        fn on_tick(&mut self, tick_marked: bool) {
-            self.tick_marked = tick_marked;
+        fn on_tick(&mut self, tick_fired: bool) {
+            self.tick_fired = tick_fired;
         }
 
         fn on_clean_skip(&mut self, now: Instant) {
@@ -2900,12 +2612,12 @@ mod tests {
                 self.next_frame_id,
                 ui,
                 &mut self.input,
-                self.tick_marked,
+                self.tick_fired,
             );
             record_post_frame_demand(
                 &self.timings,
                 after_publish,
-                self.tick_marked,
+                self.tick_fired,
                 self.content_pending(),
                 self.binding.has_scheduled_frame(),
             );
@@ -2925,21 +2637,9 @@ mod tests {
         // Pin the stamp epoch before any instant the script produces.
         let _ = crate::metrics::timing_epoch();
         let mut plain = producer_sim();
-        let _plain_ticker = plain
-            .binding
-            .new_passive_ticker()
-            .schedules_layout(false)
-            .continuous()
-            .start();
         let without = plain.run_script(&NEUTRALITY_SCRIPT, &mut NoObserver);
 
         let mut instrumented = producer_sim();
-        let _instrumented_ticker = instrumented
-            .binding
-            .new_passive_ticker()
-            .schedules_layout(false)
-            .continuous()
-            .start();
         let mut observer = TimingsObserver::new(
             &instrumented,
             Duration::from_millis(8),
@@ -2965,11 +2665,11 @@ mod tests {
         );
     }
 
-    /// The demand probe reads the gate's render-forcing inputs without
-    /// consuming any of them, and a scheduled passive ticker is not content.
+    /// The demand probe reads riders, requests and firing registrations
+    /// without consuming any of them.
     #[cfg(feature = "metrics")]
     #[test]
-    fn frame_content_probe_reads_gate_inputs_without_consuming_them() {
+    fn frame_content_probe_reads_demand_without_consuming_it() {
         let sim = producer_sim();
         let content = |sim: &ProducerSim| {
             frame_content_pending(
@@ -2979,23 +2679,15 @@ mod tests {
                 false,
             )
         };
-        let _spinner = sim
-            .binding
-            .new_passive_ticker()
-            .render_only()
-            .continuous()
-            .start();
-        assert!(content(&sim), "the registration latch is pending content");
+        assert!(!content(&sim), "a fresh window has no content");
+        sim.binding.request_frame(Lane::Rebuild);
+        assert!(content(&sim), "a lane request is content");
         assert!(
-            sim.binding.take_external_frame_request(),
-            "the probe must leave the external latch for the gate"
+            sim.binding.has_pending_requests(),
+            "the probe must not consume the request"
         );
-        assert!(sim.binding.has_scheduled_frame());
-        assert!(
-            !content(&sim),
-            "a scheduled passive ticker is not content (STATE-13)"
-        );
-
+        let _ = sim.binding.fire_at(sim.now);
+        assert!(!content(&sim));
         sim.present_retry.store(true, Ordering::Release);
         assert!(content(&sim));
         assert!(
@@ -3003,26 +2695,16 @@ mod tests {
             "retry not consumed"
         );
         sim.present_retry.store(false, Ordering::Release);
-
-        sim.binding.request_layout_pass();
-        let _ = sim.binding.take_external_frame_request();
-        assert!(content(&sim));
-        assert!(
-            sim.binding.take_pending_layout(),
-            "layout pass not consumed"
-        );
-
         assert!(frame_content_pending(
             &sim.binding,
             false,
             &sim.present_retry,
             true
         ));
-        let _layout_ticker = sim.binding.new_passive_ticker().continuous().start();
-        let _ = sim.binding.take_external_frame_request();
+        let _spinner = sim.start_passive_spinner();
         assert!(
             content(&sim),
-            "the gate renders every wake while a layout-affecting ticker is scheduled"
+            "a firing registration is content (STATE-13 closed)"
         );
     }
 
@@ -3067,15 +2749,15 @@ mod tests {
     #[test]
     fn keep_alive_notes_a_continuing_lane_from_the_frame_start() {
         let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
-        let demanded_slots = |tick_marked, content_pending, frame_scheduled| {
+        let demanded_slots = |tick_fired, content_pending, frame_scheduled| {
             let timings = slot_hub();
             let mut input = crate::metrics::InputSpan::default();
             let after_publish = base + Duration::from_millis(30);
-            let _ = record_produced_frame(&timings, 1, ui_at(base), &mut input, tick_marked);
+            let _ = record_produced_frame(&timings, 1, ui_at(base), &mut input, tick_fired);
             record_post_frame_demand(
                 &timings,
                 after_publish,
-                tick_marked,
+                tick_fired,
                 content_pending,
                 frame_scheduled,
             );
@@ -3206,11 +2888,11 @@ mod tests {
     // -----------------------------------------------------------------------
     // Link-slot acceptance on the real two-wake produce loop (KUI v2 V0).
     //
-    // Production wakes twice per frame: the scheduler's post-frame ticker
-    // re-arm pings the window's redraw channel right after every produced or
-    // skipped frame (the redraw arm; rate-capped, so it renders nothing), and
-    // the rate-cap sleep wake then renders. Each attempt below replays both
-    // wakes through the production helpers.
+    // Production wakes twice per frame: the scheduler's post-frame re-arm
+    // (`end_frame`) pings the window's redraw channel right after every
+    // produced or skipped frame (the redraw arm; rate-capped, so it renders
+    // nothing), and the rate-cap sleep wake then renders. Each attempt below
+    // replays both wakes through the production helpers.
     // -----------------------------------------------------------------------
 
     /// Render-frame end to the redraw-arm wake the re-arm ping causes.
@@ -3234,31 +2916,22 @@ mod tests {
             published
         }
 
-        /// A PulseOpacity-shaped ticker: render-only, continuous, marking
-        /// paint on every tick.
-        fn start_marking_ticker(&self) -> crate::scheduler::Ticker {
+        /// A PulseOpacity-shaped registration: Paint, marking paint on every
+        /// firing.
+        fn start_marking_ticker(&self) -> FrameRegistration {
             let registry = Arc::clone(&self.registry);
             let id = crate::interaction::ElementId::new();
             self.binding
-                .new_ticker(Box::new(move |_| {
-                    registry.mark_dirty_with_kind(id, crate::component::DirtyKind::Paint);
-                }))
-                .render_only()
-                .continuous()
-                .start()
-        }
-
-        /// A Spinner-shaped ticker (STATE-13): render-only, continuous and
-        /// passive. Its registration frame is taken as already published.
-        fn start_passive_spinner(&self) -> crate::scheduler::Ticker {
-            let ticker = self
-                .binding
-                .new_passive_ticker()
-                .render_only()
-                .continuous()
-                .start();
-            assert!(self.binding.take_external_frame_request());
-            ticker
+                .on_frame(
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    move |_: &FrameInfo| {
+                        registry.mark_dirty_with_kind(id, crate::component::DirtyKind::Paint);
+                        ControlFlow::Continue
+                    },
+                )
+                .endless()
         }
     }
 
@@ -3336,7 +3009,7 @@ mod tests {
                     let next_due_at = if self.needs_render {
                         None
                     } else {
-                        self.sim.binding.next_due_at()
+                        self.sim.binding.next_wake()
                     };
                     let now = self.now;
                     self.sleep_until = produce_wake(
@@ -3375,7 +3048,7 @@ mod tests {
                     }
                 }
                 if !self.needs_render
-                    && let Some(due) = self.sim.binding.next_due_at()
+                    && let Some(due) = self.sim.binding.next_wake()
                     && self.now >= due
                 {
                     self.needs_render = true;
@@ -3437,18 +3110,21 @@ mod tests {
             let mut sim = producer_sim();
             let registry = Arc::clone(&sim.registry);
             let id = crate::interaction::ElementId::new();
-            let ticks = Arc::new(AtomicU32::new(0));
-            let ticks_fired = Arc::clone(&ticks);
+            let ticks_fired = Arc::new(AtomicU32::new(0));
             let frames = 10_u32;
-            let _animation = sim
-                .binding
-                .new_ticker(Box::new(move |_| {
+            let _animation = sim.binding.on_frame(
+                Lane::Paint,
+                Activity::Essential,
+                None,
+                move |_: &FrameInfo| {
                     registry.mark_dirty_with_kind(id, crate::component::DirtyKind::Paint);
-                    ticks_fired.fetch_add(1, Ordering::Relaxed);
-                }))
-                .render_only()
-                .auto_stop_when(move |_| ticks.load(Ordering::Relaxed) >= frames)
-                .start();
+                    if ticks_fired.fetch_add(1, Ordering::Relaxed) + 1 >= frames {
+                        ControlFlow::Break
+                    } else {
+                        ControlFlow::Continue
+                    }
+                },
+            );
             let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
             for frame in 0..frames {
                 if publish_before_last_tick && frame == frames - 1 {
@@ -3492,13 +3168,16 @@ mod tests {
         let id = crate::interaction::ElementId::new();
         let _blink = sim
             .binding
-            .new_ticker(Box::new(move |_| {
-                registry.mark_dirty_with_kind(id, crate::component::DirtyKind::Paint);
-            }))
-            .render_only()
-            .continuous()
-            .min_interval(Duration::from_millis(100))
-            .start();
+            .on_frame(
+                Lane::Paint,
+                Activity::Essential,
+                None,
+                move |info: &FrameInfo| {
+                    registry.mark_dirty_with_kind(id, crate::component::DirtyKind::Paint);
+                    ControlFlow::WaitUntil(info.begin + Duration::from_millis(100))
+                },
+            )
+            .endless();
         let mut model = ProduceLoop::new(sim, base);
         let end = base + Duration::from_secs(10);
         if feed_per_second > 0.0 {
@@ -3538,12 +3217,6 @@ mod tests {
             fed.slots_missed <= 36,
             "the feed holds no lane ends: fed {fed:?}, alone {alone:?}"
         );
-    }
-
-    /// Link-slot grid index of `at`, for a grid anchored at `base`.
-    #[cfg(feature = "metrics")]
-    fn grid_slot(base: Instant, at: Instant) -> u128 {
-        at.duration_since(base).as_nanos() / HZ120.as_nanos()
     }
 
     /// (a) PERF-01: a paint-marking ticker produced every 10.29 ms on the
@@ -3618,12 +3291,12 @@ mod tests {
         );
     }
 
-    /// (b) STATE-13: a passive spinner ticker whose every wake is
-    /// clean-skipped (11 ms apart, near the measured 90.8 skips/s) reads as wakes
-    /// plus clean-skipped slots with nothing presented, never as misses.
+    /// (b) STATE-13 closed. V0 clean-skipped every wake of a passive spinner
+    /// and presented nothing. Under fired-lane demand the spinner's firing is
+    /// Paint demand, so every attempt publishes.
     #[cfg(feature = "metrics")]
     #[test]
-    fn link_slots_read_a_frozen_passive_spinner_as_clean_skips_not_misses() {
+    fn link_slots_read_a_fired_spinner_as_produced_frames() {
         let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
         let mut sim = producer_sim();
         let _spinner = sim.start_passive_spinner();
@@ -3632,22 +3305,15 @@ mod tests {
         let attempts = 181_u32;
         for attempt in 0..attempts {
             assert!(
-                !sim.two_wake_attempt(&mut observer, base + period * attempt, false),
-                "the passive spinner's wakes are all clean-skipped"
+                sim.two_wake_attempt(&mut observer, base + period * attempt, false),
+                "every spinner wake publishes"
             );
         }
-        let counters = observer
-            .timings
-            .link_slot_counters(base + period * attempts);
-        assert_eq!(
-            counters.wakes,
-            2 * u64::from(attempts),
-            "two wakes per attempt"
-        );
-        assert!(counters.slots_clean_skipped > 0, "{counters:?}");
-        assert_eq!(counters.frames_produced, 0);
-        assert_eq!(counters.frames_presented, 0);
-        assert_eq!(counters.slots_missed, 0, "{counters:?}");
+        let end = base + period * attempts;
+        observer.commit_presents_until(end);
+        let counters = observer.timings.link_slot_counters(end);
+        assert_eq!(counters.frames_produced, u64::from(attempts));
+        assert_eq!(counters.slots_clean_skipped, 0, "{counters:?}");
     }
 
     /// A steady 120 Hz paint-marking producer whose frame 30 spends `hitch`
@@ -3755,59 +3421,6 @@ mod tests {
         assert_eq!(counters.slots_demanded, 0);
         assert_eq!(counters.slots_missed, 0);
         assert_eq!(counters.frames_produced, 0);
-    }
-
-    /// (e) STATE-13 while the user types: a keystroke every 10 spinner
-    /// wakes, arriving 3 ms before the wake that renders it (the rate cap
-    /// defers it). The only misses are keystroke onset slots: the key
-    /// arrived late in one slot and its frame started early in the next,
-    /// which the accountant's any-point demand rule counts as a miss. The
-    /// passive spinner adds none, before or after the typed frames.
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn link_slots_add_no_spinner_misses_around_typed_frames() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
-        let mut sim = producer_sim();
-        let _spinner = sim.start_passive_spinner();
-        let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
-        let period = Duration::from_millis(11);
-        let keystroke_lead = Duration::from_millis(3);
-        let attempts = 181_u32;
-        let mut onset_misses = 0_u64;
-        for attempt in 0..attempts {
-            let start = base + period * attempt;
-            let keystroke = attempt % 10 == 9;
-            if keystroke {
-                // `process_event`: the key edits text (a paint mark) and
-                // requests a redraw; the rate cap defers the frame.
-                let arrival = start - keystroke_lead;
-                sim.registry.mark_dirty_with_kind(
-                    crate::interaction::ElementId::new(),
-                    crate::component::DirtyKind::Paint,
-                );
-                observer.on_wake(arrival, true);
-                if grid_slot(base, arrival) < grid_slot(base, start) {
-                    onset_misses += 1;
-                }
-            }
-            assert_eq!(
-                sim.two_wake_attempt(&mut observer, start, false),
-                keystroke,
-                "only typed frames publish"
-            );
-        }
-        let end = base + period * attempts;
-        observer.commit_presents_until(end);
-        let counters = observer.timings.link_slot_counters(end);
-        assert_eq!(counters.frames_presented, 18);
-        assert_eq!(
-            onset_misses, 8,
-            "keystrokes whose arrival slot precedes their frame's"
-        );
-        assert_eq!(
-            counters.slots_missed, onset_misses,
-            "every miss is a keystroke onset slot: {counters:?}"
-        );
     }
 
     #[test]
