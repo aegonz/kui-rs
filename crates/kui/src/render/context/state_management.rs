@@ -307,7 +307,10 @@ impl RenderContext {
         // on tree state for visual bounds; clearing the cache here keeps
         // the invariant honest and matches the existing pattern in
         // `add` / `merge` / `drain_primitive_metadata_from`.
-        self.display_list_cache = OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = OnceCell::new();
+        }
     }
 
     /// Pop a clip region from the stack.
@@ -414,7 +417,10 @@ impl RenderContext {
         // `drain_primitive_metadata_from` — the windowed shrink policy
         // must see real mid-frame usage, not the post-wrap length.
         self.primitive_highwater = self.primitive_highwater.max(self.primitive_ids.len());
-        self.display_list_cache = OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = OnceCell::new();
+        }
 
         // Move the drained tail (primitives + ids + sparse overrides)
         // into scratch storage; the loop below re-appends segments in
@@ -779,7 +785,10 @@ impl RenderContext {
         // See note in `push_clip` — defensive invalidation so a future
         // tree-aware `build_display_list` can't silently serve a stale
         // cache after a transform push.
-        self.display_list_cache = OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = OnceCell::new();
+        }
     }
 
     /// Pop the most recent transform from the stack.
@@ -898,7 +907,10 @@ impl RenderContext {
         self.boundary_slices.clear();
         self.boundary_layers.clear();
         self.layer_tree_cache = OnceCell::new();
-        self.display_list_cache = std::cell::OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = std::cell::OnceCell::new();
+        }
         self.inside_repaint_boundary = false;
         self.clip_stack.clear();
         self.current_clip = None;

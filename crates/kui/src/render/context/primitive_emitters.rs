@@ -53,7 +53,10 @@ impl RenderContext {
     /// will be wrapped into a clipped group when [`pop_clip`](Self::pop_clip) is called.
     #[inline]
     pub fn add(&mut self, primitive: Primitive) {
-        self.display_list_cache = std::cell::OnceCell::new();
+        #[cfg(test)]
+        {
+            self.display_list_cache = std::cell::OnceCell::new();
+        }
         if let Some(clip) = self.current_clip {
             // Check if primitive is completely outside clip
             if let Some(bounds) = primitive.bounds()

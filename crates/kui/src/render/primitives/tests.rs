@@ -1064,6 +1064,76 @@ fn transformed_drawing_group_preserves_hash() {
     );
 }
 
+// ---------- `pre_transformed` composes on the parent side (audit J10) ----------
+//
+// These pin `ComposeSide::Parent => transform.then(stored)`. The fixture
+// pair (inner scale(2), outer translate(10, 0)) is deliberately
+// NON-commuting: a translate-then-translate fixture cannot tell the fold
+// direction apart. Ported from the deleted scene IR's
+// `scene_composes_nested_layer_transforms` and
+// `scene_composes_nested_clip_with_non_commuting_transforms`.
+
+/// Folding an outer transform onto an already-transformed child must wrap
+/// it: world = outer ∘ inner, so the unit-origin rect lands at x = 10.
+/// The local-side `transformed` slots the outer transform underneath the
+/// inner one instead (world = inner ∘ outer, x = 20).
+#[test]
+fn pre_transformed_composes_outer_after_inner() {
+    let rect = Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::WHITE);
+    let inner = Transform2D::scale(2.0, 2.0);
+    let outer = Transform2D::translate(10.0, 0.0);
+
+    let Primitive::Rect(parent_side) = rect.pre_transformed(&inner).pre_transformed(&outer) else {
+        panic!("expected a rect");
+    };
+    assert_eq!(
+        parent_side.world_bounds(),
+        Rect::from_xywh(10.0, 0.0, 20.0, 20.0),
+        "pre_transformed must compose outer ∘ inner"
+    );
+
+    let Primitive::Rect(local_side) = rect.transformed(&inner).transformed(&outer) else {
+        panic!("expected a rect");
+    };
+    assert_eq!(
+        local_side.world_bounds(),
+        Rect::from_xywh(20.0, 0.0, 20.0, 20.0),
+        "transformed composes inner ∘ outer, the other side"
+    );
+}
+
+/// The clip fold must agree with the geometry fold under a non-commuting
+/// pair: an inner-local clip maps through outer ∘ inner exactly like the
+/// children it clips.
+#[test]
+fn pre_transformed_composes_clip_and_children_on_the_same_side() {
+    let inner = Transform2D::scale(2.0, 2.0);
+    let outer = Transform2D::translate(10.0, 0.0);
+    let child = Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::WHITE)
+        .pre_transformed(&inner);
+    let group = Primitive::clipped_group(
+        vec![child],
+        inner.transform_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0)),
+    );
+
+    let Primitive::Group(group) = group.pre_transformed(&outer) else {
+        panic!("expected a clipped group");
+    };
+    assert_eq!(
+        group.clip,
+        Some(Rect::from_xywh(10.0, 0.0, 10.0, 10.0)),
+        "the inner clip maps through outer ∘ inner"
+    );
+    let [Primitive::Rect(rect)] = group.primitives.as_slice() else {
+        panic!("expected one rect inside the clipped group");
+    };
+    assert_eq!(
+        rect.world_bounds(),
+        Rect::from_xywh(10.0, 0.0, 20.0, 20.0),
+        "clipped children compose on the same side as the clip"
+    );
+}
+
 #[test]
 fn backdrop_blur_into_primitive_via_from() {
     let b = BackdropBlurPrimitive::new(

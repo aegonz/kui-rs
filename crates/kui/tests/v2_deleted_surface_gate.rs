@@ -13,10 +13,13 @@
 //! `kui::forms` does not match `kui::forms_extra`. A trailing `*` drops the
 //! trailing check and matches every identifier with that prefix
 //! (`LazyVStack*` also matches `LazyVStackElement`). Needles carry path
-//! context or punctuation (`render::Scene`, `.drawing_group(`) where the
-//! bare word survives elsewhere: `kui::scene::SceneId` and
-//! `kui_perf_harness::Scene` stay, and so do the renderer's
-//! `Primitive::drawing_group` and `GroupEffect::DrawingGroup`.
+//! context or punctuation (`render::Scene`, `kui::BlendMode`,
+//! `.drawing_group(`) where the bare word survives elsewhere:
+//! `kui::scene::SceneId`, `kui_perf_harness::Scene` and `usvg::BlendMode`
+//! stay, and so do the renderer's `Primitive::drawing_group` and
+//! `GroupEffect::DrawingGroup`. A path-context needle cannot see a bare name
+//! inside a brace list (`use kui::render::{Scene, ..}`), so for `Scene` and
+//! `BlendMode` the gate covers the qualified paths only.
 //!
 //! [`EXCLUDED`] lists the paths that name the removals on purpose.
 
@@ -82,6 +85,11 @@ const DELETED: &[(&str, &str)] = &[
     ("SceneNode", "X01 scene IR"),
     ("ScenePaint", "X01 scene IR"),
     ("SceneLayer", "X01 scene IR"),
+    ("kui::Scene", "X01 scene IR"),
+    ("component_author::Scene", "X01 scene IR"),
+    ("render::BlendMode", "X01 scene IR"),
+    ("kui::BlendMode", "X01 scene IR"),
+    ("component_author::BlendMode", "X01 scene IR"),
     ("bench_display_list", "X01 export cut"),
 ];
 
@@ -167,6 +175,19 @@ fn needle_matching_respects_identifier_boundaries() {
     assert!(matches_needle("use kui::render::Scene;", "render::Scene"));
     assert!(!matches_needle("use kui::scene::SceneId;", "render::Scene"));
     assert!(!matches_needle("impl Scene for Replay {}", "render::Scene"));
+    assert!(matches_needle(
+        "let scene = kui::Scene::new();",
+        "kui::Scene"
+    ));
+    assert!(!matches_needle("use kui::SceneId;", "kui::Scene"));
+    assert!(!matches_needle(
+        "use kui_perf_harness::Scene;",
+        "kui::Scene"
+    ));
+    assert!(!matches_needle(
+        "group.blend_mode() != usvg::BlendMode::Normal",
+        "kui::BlendMode"
+    ));
 }
 
 #[test]
