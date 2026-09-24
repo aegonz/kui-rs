@@ -14,11 +14,13 @@
 //!
 //! # AnimationSpec
 //!
-//! Indeterminate bars and spinners install a continuous render-only
-//! [`Ticker`] on the per-window [`SchedulerBinding`]. The ticker has no
-//! end — it stays registered as long as the element is mounted in
-//! indeterminate mode and is dropped on unmount. Determinate progress
-//! and idle (mounted but Spinner-less) elements register nothing.
+//! Indeterminate bars and spinners install an endless Paint frame
+//! registration on the per-window
+//! [`SchedulerBinding`](crate::scheduler::SchedulerBinding), targeted at their
+//! own node: every firing repaints the element (STATE-13). The registration
+//! has no end — it fires as long as the element is mounted in indeterminate
+//! mode and is dropped on unmount. A determinate bar keeps its registration
+//! paused, so it fires nothing.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,11 +32,12 @@ use crate::component::{
     Accessible, BuildContext, DirtyFlags, Element, EventContext, EventHandler, EventOutcome,
     InputEvent, Lifecycle, View,
 };
+use crate::frame::{Activity, ControlFlow, Lane};
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, Flexibility, LayoutCtx, Point, Rect, Size};
 use crate::lifecycle::{LifecycleContext, MountContext};
 use crate::render::RenderContext;
-use crate::scheduler::{Ticker, TickerProvider};
+use crate::scheduler::FrameRegistration;
 use crate::style::{Color, Stroke};
 
 // ---------------------------------------------------------------------------
@@ -158,9 +161,9 @@ impl View for ProgressBar {
             // left edge instead of mid-sweep.
             element.epoch = ctx.animation_time();
         }
-        // Sync the ticker with the active state. The indeterminate bar is
-        // a continuous source — flagged so test harnesses can settle while
-        // it remains active.
+        // Sync the Paint registration with the active state. The
+        // indeterminate bar is endless — marked so test harnesses can settle
+        // while it remains active.
         element.refresh_animation_ticker();
         element.dirty.clear_rebuild();
         value_changed | style_changed | mode_changed
@@ -174,28 +177,30 @@ pub struct ProgressBarElement {
     style: ProgressBarStyle,
     accessibility_label: Option<String>,
     animation_active: Arc<AtomicBool>,
-    /// Continuous render-only ticker. Built lazily on mount, then started
-    /// while `animation_active` is set (indeterminate mode), stopped when
+    /// Continuous Paint registration. Built lazily on mount, then resumed
+    /// while `animation_active` is set (indeterminate mode), paused when
     /// the bar switches to determinate. The callback is a no-op — the
     /// renderer reads `epoch` and `animation_time` directly each frame.
-    animation_ticker: Option<Ticker>,
+    animation_ticker: Option<FrameRegistration>,
     epoch: Instant,
     dirty: DirtyFlags,
 }
 
 impl ProgressBarElement {
-    /// Start the ticker while in indeterminate mode; stop it when the bar
-    /// switches to determinate. The ticker must already be built (in
-    /// `on_mount`); pre-mount activity is picked up by the post-mount
-    /// refresh.
+    /// Resume the Paint registration while in indeterminate mode; pause it
+    /// when the bar switches to determinate. The registration must already
+    /// exist (made in `on_mount`); pre-mount activity is picked up by the
+    /// post-mount refresh.
     fn refresh_animation_ticker(&mut self) {
-        let Some(ticker) = self.animation_ticker.as_mut() else {
+        let Some(registration) = self.animation_ticker.as_ref() else {
             return;
         };
         if self.animation_active.load(Ordering::Relaxed) {
-            ticker.start();
+            if !registration.is_active() {
+                registration.resume();
+            }
         } else {
-            ticker.stop();
+            registration.pause();
         }
     }
 
@@ -439,10 +444,10 @@ pub struct SpinnerElement {
     id: ElementId,
     style: SpinnerStyle,
     accessibility_label: Option<String>,
-    /// Frame-paced continuous ticker. Registered with the binding while the
-    /// element is mounted; the renderer reads `epoch` to compute the
+    /// Frame-paced continuous Paint registration. Registered with the binding
+    /// while the element is mounted; the renderer reads `epoch` to compute the
     /// per-frame sweep angle.
-    ticker: Option<Ticker>,
+    ticker: Option<FrameRegistration>,
     epoch: Instant,
     dirty: DirtyFlags,
 }
@@ -573,17 +578,14 @@ fn clamp01(value: f32) -> f32 {
 impl Lifecycle for ProgressBarElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
         if self.animation_ticker.is_none() {
-            // Continuous source — an indeterminate bar never settles on
-            // its own. Render-only because the sweep changes opacity /
-            // position within a fixed bar height.
-            let scheduler = Arc::clone(ctx.scheduler());
-            let ticker = scheduler
-                .new_ticker(Box::new(|_elapsed| {}))
-                .render_only()
-                .continuous()
-                .label("ProgressBar.indeterminate")
-                .build();
-            self.animation_ticker = Some(ticker);
+            // Indeterminate sweep: an endless Paint registration on this bar.
+            // Each firing repaints the bar, and render reads the animation
+            // time (STATE-13).
+            let registration = ctx
+                .on_frame(Lane::Paint, Activity::Essential, |_| ControlFlow::Continue)
+                .endless();
+            registration.pause();
+            self.animation_ticker = Some(registration);
         }
         self.refresh_animation_ticker();
     }
@@ -595,23 +597,17 @@ impl Lifecycle for ProgressBarElement {
 
 impl Lifecycle for SpinnerElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
-        // The spinner is a continuous render-only animation: register a
-        // frame-paced ticker for the element's lifetime. The renderer
-        // reads `epoch` each frame to compute the sweep angle, so the
-        // ticker callback is a no-op — the registration itself keeps
-        // the binding producing frames.
+        // An endless Paint registration on this spinner for its lifetime.
+        // Each firing repaints the spinner (STATE-13; AT-12 requires one
+        // frame per refresh), and render reads `epoch` for the sweep angle.
         self.ticker = Some(
-            ctx.scheduler()
-                .new_passive_ticker()
-                .render_only()
-                .continuous()
-                .label("Spinner")
-                .start(),
+            ctx.on_frame(Lane::Paint, Activity::Essential, |_| ControlFlow::Continue)
+                .endless(),
         );
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
-        // Dropping the ticker auto-stops it via `Ticker::Drop`.
+        // Dropping the Paint registration unregisters it.
         self.ticker = None;
     }
 }
