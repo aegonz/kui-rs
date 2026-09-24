@@ -151,8 +151,8 @@ impl ThemeProviderElement {
 impl Element for ThemeProviderElement {
     fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
         // Thread the themed environment through the layout walk (audit
-        // C-023): subtrees built during layout (scroll-realized rows/cells,
-        // GeometryReader children) must resolve the scoped theme, not the
+        // C-023): subtrees built during layout (scroll-realized cells) must
+        // resolve the scoped theme, not the
         // root env. Cached per the C-022 identity discipline; a revision
         // move layout-invalidates the subtree per the H7 contract — see
         // `StylingScopeElement::layout`.

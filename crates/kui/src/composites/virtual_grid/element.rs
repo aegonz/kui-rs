@@ -98,10 +98,8 @@ impl CellVicinity {
 /// Boxed, object-safe cell builder. Maps a [`CellVicinity`] to optional cell
 /// content; `None` means the cell is empty (no element realized there).
 ///
-/// Mirrors the builder shape used by
-/// [`GeometryReader`](crate::component::layout::GeometryReader) — a boxed
-/// `Fn(...) -> Box<dyn AnyView>` — generalized to an `Option` return so a
-/// sparse grid can leave individual cells blank.
+/// A shared `Fn(...)` builder with an `Option` return, so a sparse grid can
+/// leave individual cells blank.
 pub type CellBuilder = Arc<dyn Fn(CellVicinity) -> Option<GridCell> + Send + Sync>;
 
 /// Legal anchored position plus bounded viewport-local rubber-band displacement.

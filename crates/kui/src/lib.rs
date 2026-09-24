@@ -383,14 +383,14 @@ pub use environment::{
 /// See the [`component`] module for full documentation.
 pub use component::{
     AnimatedOpacity, AnyElement, AnyView, AutoFocus, BuildContext, CanvasView, CircleView,
-    Clickable, CommandContext, ContainerQuery, CursorArea, DirtyFlags, Element, Empty,
-    EventCapture, EventDisposition, EventFocus, EventInvalidation, EventOutcome, Flex, FlexElement,
-    FlexItem, FlexItemElement, FocusReason, FocusShortcut, ForEach, Frame, GraphicView, HStack,
-    Hoverable, If, ImageView, InputEvent, Key as ViewKey, KeyboardCommand, LayoutContext, LineView,
-    Opacity, Padding, PointerGestureEvent, PointerGesturePhase, PointerSignalEvent, Pressable,
-    RectView, ResponsiveContainer, ResponsiveFlexItem, ResponsiveFrame, ResponsiveHidden,
-    ResponsivePadding, SceneScope, SceneSwitch, Spacer, StaticSceneScope, SvgView, SymbolEffect,
-    SymbolView, TextField, TextFieldEscapeBehavior, TextFieldStyle, TextView, ThemeProvider,
+    Clickable, CommandContext, CursorArea, DirtyFlags, Element, Empty, EventCapture,
+    EventDisposition, EventFocus, EventInvalidation, EventOutcome, Flex, FlexElement, FlexItem,
+    FlexItemElement, FocusReason, FocusShortcut, ForEach, Frame, GraphicView, HStack, Hoverable,
+    If, ImageView, InputEvent, Key as ViewKey, KeyboardCommand, LayoutContext, LineView, Opacity,
+    Padding, PointerGestureEvent, PointerGesturePhase, PointerSignalEvent, Pressable, RectView,
+    ResponsiveContainer, ResponsiveFlexItem, ResponsiveFrame, ResponsiveHidden, ResponsivePadding,
+    SceneScope, SceneSwitch, Spacer, StaticSceneScope, SvgView, SymbolEffect, SymbolView,
+    TextField, TextFieldEscapeBehavior, TextFieldStyle, TextView, ThemeProvider,
     ThemeProviderElement, ToolbarLayout, ToolbarLayoutElement, TruncatingText, VStack, View,
     ViewExt, ViewThatFits, ViewTuple, ZStack, truncating_text_with_tooltip,
 };

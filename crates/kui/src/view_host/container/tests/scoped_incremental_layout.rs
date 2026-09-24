@@ -1,7 +1,7 @@
 //! Mounted regressions for scoped incremental-layout attribution and replay.
 
 use super::*;
-use crate::component::layout::{AspectRatio, ContentMode, StylingScope, ZStack};
+use crate::component::layout::{Padding, StylingScope, ZStack};
 use crate::component::{
     BuildContext, Element, EventContext, EventHandler, EventOutcome, LayoutCtx, View,
 };
@@ -49,7 +49,7 @@ impl Element for ScopedLayoutProbeElement {
             .lock()
             .expect("scope-read log mutex poisoned")
             .push(value);
-        constraints.constrain(Size::ZERO)
+        constraints.constrain(Size::new(40.0, 40.0))
     }
 
     fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
@@ -232,7 +232,7 @@ fn incremental_descendant_layout_reenters_environment_provider() {
 
     let (handle, tx) = test_runtime_and_channel();
     let view_factory: ViewFactory = Box::new(move || {
-        Box::new(AspectRatio::new(
+        Box::new(Padding::new(
             StylingScope::new(
                 StylingScope::new(
                     ScopedLayoutProbe {
@@ -243,8 +243,7 @@ fn incremental_descendant_layout_reenters_environment_provider() {
                 ),
                 ScopeValue(11),
             ),
-            1.0,
-            ContentMode::Fit,
+            0.0,
         ))
     });
     let mut container = ViewContainer::with_environment(view_factory, env, handle, tx);
@@ -294,16 +293,15 @@ fn incremental_scope_relayout_marks_the_path_through_a_clean_wrapper() {
 
     let (handle, tx) = test_runtime_and_channel();
     let view_factory: ViewFactory = Box::new(move || {
-        Box::new(AspectRatio::new(
+        Box::new(Padding::new(
             StylingScope::new(
                 ZStack::new((
-                    AspectRatio::new(
+                    Padding::new(
                         ScopedLayoutProbe {
                             id: probe_id,
                             reads: Arc::clone(&probe_reads),
                         },
-                        1.0,
-                        ContentMode::Fit,
+                        0.0,
                     ),
                     CleanSiblingProbe {
                         layouts: Arc::clone(&probe_sibling_layouts),
@@ -311,8 +309,7 @@ fn incremental_scope_relayout_marks_the_path_through_a_clean_wrapper() {
                 )),
                 ScopeValue(42),
             ),
-            1.0,
-            ContentMode::Fit,
+            0.0,
         ))
     });
     let mut container = ViewContainer::with_environment(view_factory, env, handle, tx);

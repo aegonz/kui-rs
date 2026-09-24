@@ -41,7 +41,6 @@
 mod accessibility_modifier;
 mod alignment_guide;
 mod animation;
-mod aspect_ratio;
 mod behavior;
 pub mod cache;
 mod clipped;
@@ -76,7 +75,6 @@ pub use animation::{
     TransactionElement, TransactionModifier, TransformEffect, TransformEffectElement,
     TransitionElement, TransitionView,
 };
-pub use aspect_ratio::{AspectRatio, AspectRatioElement, ContentMode};
 pub use behavior::{
     AllowsHitTesting, AllowsHitTestingElement, Disabled, DisabledElement, Hidden, HiddenElement,
 };
@@ -100,9 +98,9 @@ pub use layers::{Background, BackgroundElement, Overlay, OverlayElement};
 pub use lazy_grid::{GridItem, LazyVGrid, LazyVGridElement};
 pub use padding::{Padding, PaddingElement};
 pub use responsive::{
-    ContainerQuery, ContainerQueryElement, ResponsiveContainer, ResponsiveContainerElement,
-    ResponsiveFrame, ResponsiveFrameElement, ResponsiveHidden, ResponsiveHiddenElement,
-    ResponsivePadding, ResponsivePaddingElement, ViewThatFits, ViewThatFitsElement,
+    ResponsiveContainer, ResponsiveContainerElement, ResponsiveFrame, ResponsiveFrameElement,
+    ResponsiveHidden, ResponsiveHiddenElement, ResponsivePadding, ResponsivePaddingElement,
+    ViewThatFits, ViewThatFitsElement,
 };
 pub use safe_area::{SafeAreaEdge, SafeAreaInset, SafeAreaInsetElement};
 pub use spacer::{Spacer, SpacerElement};

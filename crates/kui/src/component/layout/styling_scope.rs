@@ -134,7 +134,7 @@ where
     /// Identity-stable child-env cache for the LAYOUT walk (audit
     /// C-023). A separate instance from `env_cache`: the layout walk
     /// can see a different parent environment than the render walk
-    /// (e.g. under a `ContainerQuery`, which scopes layout only), and
+    /// (an env-scoping container may scope layout only), and
     /// sharing one single-slot cache would let the two walks evict
     /// each other every frame — re-minting env identities and
     /// regressing C-022.
@@ -189,8 +189,8 @@ where
 {
     fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
         // Thread the scoped environment through the layout walk (audit
-        // C-023): subtrees BUILT during layout (scroll-realized rows/cells,
-        // GeometryReader children) and layout-time env readers must see the
+        // C-023): subtrees BUILT during layout (scroll-realized cells) and
+        // layout-time env readers must see the
         // same scoped values that build/rebuild/render see. The env comes
         // from a layout-walk `ScopedEnvCache`, so quiet passes reuse the
         // same Arc identities and stay fingerprint-stable (audit C-022).
@@ -743,8 +743,8 @@ mod tests {
     }
 
     /// Audit C-023: the scope's environment must be live during LAYOUT —
-    /// subtrees built on the layout path (scroll-realized rows/cells,
-    /// GeometryReader children) and layout-time env readers resolve
+    /// subtrees built on the layout path (scroll-realized cells) and
+    /// layout-time env readers resolve
     /// against `LayoutCtx::environment`, not the build snapshot. Audit
     /// C-022 guard: threading it must not mint a fresh env identity per
     /// pass, or every fingerprint-keyed cache below the scope would miss
