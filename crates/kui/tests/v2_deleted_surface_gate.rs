@@ -109,6 +109,10 @@ const DELETED: &[(&str, &str)] = &[
     ("AnimatedSlot", "X02 AnimatedSignal"),
     ("use_animated_state*", "X02 AnimatedSignal"),
     ("ProxyAnimation", "X02 ProxyAnimation"),
+    ("AlertAction", "X02 .alert"),
+    ("alert_modal", "X02 .alert"),
+    ("confirmation_dialog*", "X02 .alert"),
+    (".alert(", "X02 .alert"),
 ];
 
 /// Directories scanned, relative to the workspace root.
