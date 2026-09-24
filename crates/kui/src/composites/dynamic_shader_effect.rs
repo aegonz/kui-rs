@@ -121,9 +121,10 @@ pub struct ShaderEffectRegistrar {
 impl ShaderEffectRegistrar {
     /// Register an `f64` animation and return a typed handle for it.
     ///
-    /// The element observes the animation on mount and marks itself
-    /// paint-dirty every tick; the handle can be sampled inside the
-    /// uniforms closure via [`UniformContext::animation_value`].
+    /// The element observes the animation on mount and marks itself on
+    /// the Paint lane whenever its value changes, so each tick repaints
+    /// without a rebuild. The handle can be sampled inside the uniforms
+    /// closure via [`UniformContext::animation_value`].
     pub fn add_animation(&mut self, animation: Arc<dyn Animation<f64>>) -> AnimationHandle<f64> {
         let index = self.f64_animations.len();
         self.f64_animations.push(animation);
@@ -273,10 +274,9 @@ impl DynamicShaderEffectElement {
         self.subscriptions = self
             .animations
             .iter()
-            // REVIEW (owner, research D7): the uniforms are read at render, so
-            // Lane::Paint would skip the rebuild. Kept Rebuild, which preserves
-            // behaviour, pending that call.
-            .filter_map(|anim| ctx.observe(anim, crate::frame::Lane::Rebuild))
+            // The uniforms closure runs at render, so a tick only needs a
+            // repaint (ADR-046 decision 24).
+            .filter_map(|anim| ctx.observe(anim, crate::frame::Lane::Paint))
             .collect();
     }
 }
