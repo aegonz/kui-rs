@@ -269,8 +269,7 @@ pub mod component_author {
     pub use crate::reactive::{DirtyRegistry, ReactiveContext, ReactiveValue};
     pub use crate::reconciler::Reconciler;
     pub use crate::render::{
-        BlendMode, BoxStyle, Primitive, RenderContext, Scene, SceneLayer, SceneNode, ScenePaint,
-        ShapeBuilder, VectorSupersamplingPolicy,
+        BoxStyle, Primitive, RenderContext, ShapeBuilder, VectorSupersamplingPolicy,
     };
     pub use crate::responsive::{
         ContainerMetrics, Responsive, ResponsiveCondition, ResponsiveFrameSpec, StyleContext,
@@ -368,8 +367,7 @@ pub use icon_compiler::{
 ///
 /// See the [`render`] module for full documentation.
 pub use render::{
-    BlendMode, BoxStyle, Layer, LayerContent, LayerDiffStats, LayerTreeDiffer, Primitive, Scene,
-    SceneLayer, SceneNode, ScenePaint, ShapeBuilder, VectorSupersamplingPolicy,
+    BoxStyle, Layer, LayerContent, Primitive, ShapeBuilder, VectorSupersamplingPolicy,
 };
 
 /// Environment and theming.

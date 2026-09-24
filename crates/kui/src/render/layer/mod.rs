@@ -5,7 +5,7 @@
 //! (`RecordedPrimitives::primitives`). Alongside that stream, the
 //! framework now builds an `Arc<Layer>` tree that mirrors the
 //! `RepaintBoundary` / group-helper structure. Consecutive frames share
-//! `Arc<Layer>` instances for clean subtrees, so [`LayerTreeDiffer`] can
+//! `Arc<Layer>` instances for clean subtrees, so `LayerTreeDiffer` can
 //! use `Arc::ptr_eq` as a zero-cost cache-hit signal: pointer-equal
 //! subtrees produce zero damage without any recursion.
 //!
@@ -25,7 +25,7 @@ use super::primitives::GroupEffect;
 use super::property_tree::{PropertyNodeRefs, PropertyTreeSet};
 use super::recorded::PrimitiveId;
 
-pub use diff::{LayerDiffStats, LayerTreeDiffer};
+pub(crate) use diff::LayerTreeDiffer;
 
 /// Resolved cumulative property state for a layer.
 ///
@@ -122,7 +122,7 @@ pub struct Layer {
     pub property_refs: PropertyNodeRefs,
     /// Resolved cumulative properties for this layer, flattened out of the
     /// active [`PropertyTreeSet`] at construction time. This is the
-    /// cross-frame-comparable signal [`LayerTreeDiffer`] uses to detect
+    /// cross-frame-comparable signal `LayerTreeDiffer` uses to detect
     /// property-only changes when content arcs are pointer-equal.
     pub properties: LayerProperties,
     /// Layer body — primitives at a leaf, child layers at a container,
@@ -253,7 +253,7 @@ impl Layer {
     ///
     /// Used by `RepaintBoundary` cache hits when the resolved ancestor
     /// properties drifted since capture: resubmitting the captured
-    /// `Arc<Layer>` verbatim would let [`LayerTreeDiffer`]'s `Arc::ptr_eq`
+    /// `Arc<Layer>` verbatim would let `LayerTreeDiffer`'s `Arc::ptr_eq`
     /// fast path report zero damage and freeze the boundary at its
     /// captured position. The rebuilt layer shares `primitives` / `ids`
     /// (or children / effect child) by `Arc::clone`, so the differ's

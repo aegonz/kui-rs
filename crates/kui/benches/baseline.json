@@ -471,286 +471,6 @@
       "alloc_gate": "advisory",
       "identity": "root"
     },
-    "display_list_replay/build_rects/100": {
-      "wall_ns_median": 10261,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 13568,
-          "deallocs": 13568,
-          "alloc_bytes": 6262784,
-          "dealloc_bytes": 6262784
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_replay/build_rects/1000": {
-      "wall_ns_median": 179720,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 116096,
-          "deallocs": 116096,
-          "alloc_bytes": 66531328,
-          "dealloc_bytes": 66531328
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_replay/full_rects/100": {
-      "wall_ns_median": 1380,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 2048000,
-          "dealloc_bytes": 2048000
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_replay/full_rects/1000": {
-      "wall_ns_median": 14771,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 20480000,
-          "dealloc_bytes": 20480000
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_replay/sparse_rects/100": {
-      "wall_ns_median": 606,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 512,
-          "deallocs": 512,
-          "alloc_bytes": 253952,
-          "dealloc_bytes": 253952
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_replay/sparse_rects/1000": {
-      "wall_ns_median": 1028,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 512,
-          "deallocs": 512,
-          "alloc_bytes": 253952,
-          "dealloc_bytes": 253952
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_surface_path/sparse_damage_prep_refs/100": {
-      "wall_ns_median": 357,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 0,
-          "deallocs": 0,
-          "alloc_bytes": 0,
-          "dealloc_bytes": 0
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_surface_path/sparse_damage_prep_refs/1000": {
-      "wall_ns_median": 581,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 0,
-          "deallocs": 0,
-          "alloc_bytes": 0,
-          "dealloc_bytes": 0
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_full_rects/100": {
-      "wall_ns_median": 1469,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 2048000,
-          "dealloc_bytes": 2048000
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_full_rects/1000": {
-      "wall_ns_median": 26353,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 20480000,
-          "dealloc_bytes": 20480000
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_sparse_rects/100": {
-      "wall_ns_median": 609,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 512,
-          "deallocs": 512,
-          "alloc_bytes": 253952,
-          "dealloc_bytes": 253952
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_sparse_rects/1000": {
-      "wall_ns_median": 1666,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 512,
-          "deallocs": 512,
-          "alloc_bytes": 253952,
-          "dealloc_bytes": 253952
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_sparse_rects_refs/100": {
-      "wall_ns_median": 354,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 0,
-          "deallocs": 0,
-          "alloc_bytes": 0,
-          "dealloc_bytes": 0
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_sparse_rects_refs/1000": {
-      "wall_ns_median": 1088,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 0,
-          "deallocs": 0,
-          "alloc_bytes": 0,
-          "dealloc_bytes": 0
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_sparse_rects_reuse/100": {
-      "wall_ns_median": 512,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 0,
-          "deallocs": 0,
-          "alloc_bytes": 0,
-          "dealloc_bytes": 0
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/display_list_sparse_rects_reuse/1000": {
-      "wall_ns_median": 1561,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 0,
-          "deallocs": 0,
-          "alloc_bytes": 0,
-          "dealloc_bytes": 0
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/primitive_full_rects/100": {
-      "wall_ns_median": 1040,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 2048000,
-          "dealloc_bytes": 2048000
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/primitive_full_rects/1000": {
-      "wall_ns_median": 11445,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 128,
-          "deallocs": 128,
-          "alloc_bytes": 20480000,
-          "dealloc_bytes": 20480000
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/primitive_sparse_rects/100": {
-      "wall_ns_median": 404,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 384,
-          "deallocs": 384,
-          "alloc_bytes": 573440,
-          "dealloc_bytes": 573440
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
-    "display_list_vs_primitives/primitive_sparse_rects/1000": {
-      "wall_ns_median": 1598,
-      "alloc": {
-        "measured": {
-          "iters": 128,
-          "allocs": 384,
-          "deallocs": 384,
-          "alloc_bytes": 573440,
-          "dealloc_bytes": 573440
-        }
-      },
-      "alloc_gate": "exact",
-      "identity": "root"
-    },
     "fire_tickers/active/1": {
       "wall_ns_median": 48,
       "alloc": {
@@ -1747,7 +1467,28 @@
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "0ef9719a83bdede1e5e3885ee9960c63fb1515dd",
+          "git_dirty": true,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790249036,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "tween_sample/run_to_completion": {
       "wall_ns_median": 918,
@@ -1830,6 +1571,26 @@
   },
   "retired": [
     "animation_dirty_mark_fanout/listeners/10",
+    "display_list_replay/build_rects/100",
+    "display_list_replay/build_rects/1000",
+    "display_list_replay/full_rects/100",
+    "display_list_replay/full_rects/1000",
+    "display_list_replay/sparse_rects/100",
+    "display_list_replay/sparse_rects/1000",
+    "display_list_surface_path/sparse_damage_prep_refs/100",
+    "display_list_surface_path/sparse_damage_prep_refs/1000",
+    "display_list_vs_primitives/display_list_full_rects/100",
+    "display_list_vs_primitives/display_list_full_rects/1000",
+    "display_list_vs_primitives/display_list_sparse_rects/100",
+    "display_list_vs_primitives/display_list_sparse_rects/1000",
+    "display_list_vs_primitives/display_list_sparse_rects_refs/100",
+    "display_list_vs_primitives/display_list_sparse_rects_refs/1000",
+    "display_list_vs_primitives/display_list_sparse_rects_reuse/100",
+    "display_list_vs_primitives/display_list_sparse_rects_reuse/1000",
+    "display_list_vs_primitives/primitive_full_rects/100",
+    "display_list_vs_primitives/primitive_full_rects/1000",
+    "display_list_vs_primitives/primitive_sparse_rects/100",
+    "display_list_vs_primitives/primitive_sparse_rects/1000",
     "observable_set/bound_no_subscribers"
   ]
 }

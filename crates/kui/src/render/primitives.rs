@@ -345,7 +345,7 @@ impl Primitive {
     /// on the PARENT (world) side: the primitive's existing transform
     /// applies first, then `transform` (`transform.then(&stored)`). This
     /// is the fold direction a parent needs when flattening
-    /// already-transformed children (audit J10, [`super::Scene`]): the
+    /// already-transformed children (audit J10): the
     /// outer transform must wrap the inner one, not slot underneath it.
     pub fn pre_transformed(&self, transform: &Transform2D) -> Self {
         self.transformed_on(transform, ComposeSide::Parent)

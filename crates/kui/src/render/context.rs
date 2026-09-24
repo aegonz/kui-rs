@@ -536,16 +536,18 @@ impl RenderContext {
     /// retained replay path is wired through the GPU backend; this accessor is
     /// lazy so current render/damage callers do not pay to build a display
     /// list unless they explicitly request one.
+    #[cfg(test)]
     #[must_use]
-    pub fn display_list(&self) -> &DisplayList {
+    pub(crate) fn display_list(&self) -> &DisplayList {
         self.display_list_cache
             .get_or_init(|| self.build_display_list())
     }
 
     /// Build an owned retained display list from the current primitive bridge
     /// stream.
+    #[cfg(test)]
     #[must_use]
-    pub fn build_display_list(&self) -> DisplayList {
+    pub(crate) fn build_display_list(&self) -> DisplayList {
         let mut builder = super::display_list::DisplayListBuilder::with_capacity(self.len());
         let mut overrides = self.primitive_property_ref_overrides.iter().peekable();
         for (index, (primitive, id)) in self.primitives.iter().zip(&self.primitive_ids).enumerate()

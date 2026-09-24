@@ -37,9 +37,54 @@
 //!     });
 //! }
 //! ```
+//!
+//! # Crate-internal retained structures (KUI v2 X01)
+//!
+//! The retained display list and the layer-tree differ are crate-internal;
+//! their internals are replaced in V4. The retained scene IR had no consumer
+//! and is deleted. None of these may be named outside the crate:
+//!
+//! ```compile_fail
+//! use kui::render::DisplayList;
+//! ```
+//!
+//! ```compile_fail
+//! use kui::render::display_list::DisplayListReplayScratch;
+//! ```
+//!
+//! ```compile_fail
+//! use kui::render::LayerTreeDiffer;
+//! ```
+//!
+//! ```compile_fail
+//! use kui::render::layer::LayerTreeDiffer;
+//! ```
+//!
+//! The layer family and the boundary-slice recording API stay public (the
+//! kui-canary `SectionCache` builds on them until V4):
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use kui::interaction::ElementId;
+//! use kui::render::{Layer, LayerContent, LayerProperties, RenderContext};
+//! use kui::scene::SceneId;
+//!
+//! fn section_cache_surface(ctx: &mut RenderContext, id: ElementId, layer: &Arc<Layer>) {
+//!     let _captured = ctx.record_to_buffer(|_inner| {});
+//!     let ((), token) = ctx.with_repaint_boundary_slice(id, true, None, |_inner| {});
+//!     if let Some(token) = token {
+//!         ctx.submit_boundary_layer(token, Arc::clone(layer));
+//!     }
+//! }
+//!
+//! let _ = section_cache_surface;
+//! let _ = LayerProperties::ROOT;
+//! let _: Option<(LayerContent, SceneId)> = None;
+//! ```
 
 mod context;
-pub mod display_list;
+pub(crate) mod display_list;
 mod frame_snapshot;
 pub mod golden;
 mod gpu;
@@ -50,18 +95,15 @@ pub mod layer;
 mod primitives;
 pub mod property_tree;
 mod recorded;
-mod scene;
 mod shader_registry;
 
 pub use context::{BoundarySliceToken, BoxStyle, RenderContext, ShapeBuilder};
-pub use display_list::{
-    DisplayList, DisplayListBuilder, DisplayListReplay, DisplayListReplayScratch, DisplayOpHeader,
-    DisplayOpId, DisplayOpKind, DisplayOpRef,
-};
+pub(crate) use display_list::{DisplayList, DisplayListReplay, DisplayListReplayScratch};
 pub use frame_snapshot::{FrameSnapshot, PendingWindowGeometry};
 pub use golden::{assert_primitives_snapshot, primitive_signature};
 pub use gpu::UnifiedRenderer;
-pub use layer::{Layer, LayerContent, LayerDiffStats, LayerProperties, LayerTreeDiffer};
+pub(crate) use layer::LayerTreeDiffer;
+pub use layer::{Layer, LayerContent, LayerProperties};
 pub use primitives::{
     BackdropBlurPrimitive, CirclePrimitive, FillRule, GroupEffect, GroupPrimitive, ImagePrimitive,
     LinePrimitive, PathCommand, PathPrimitive, Primitive, RectPrimitive, ShaderPrimitive,
@@ -74,7 +116,6 @@ pub use property_tree::{
     PropertyTreeSet, ScrollNode, ScrollNodeId, TransformNode, TransformNodeId,
 };
 pub use recorded::{BoundarySlice, PrimitiveId, PrimitiveScope, RecordedPrimitives};
-pub use scene::{BlendMode, Scene, SceneLayer, SceneNode, ScenePaint};
 pub use shader_registry::{
     LayoutField, RegisteredShader, ShaderFlavor, ShaderId, ShaderLayout, ShaderRegistry,
     ShaderSchema, ShaderSource, ShaderUniforms, UniformField, UniformKind, emit_user_uniforms_wgsl,
