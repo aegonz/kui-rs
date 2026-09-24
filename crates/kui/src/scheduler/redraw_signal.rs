@@ -11,11 +11,13 @@
 //! in prose for months, but the type system permitted it unconditionally.
 //!
 //! `RedrawSignal` lifts the contract into the type system: there is no
-//! `.send().await` method, only `.notify()`. The notify call routes
-//! through [`SchedulerBinding::schedule_frame`], which is idempotent
-//! within a frame (`has_scheduled_frame` swap) — so a flurry of dirty
-//! marks, animation ticks, and external task pings collapse to at most
-//! one `try_send` syscall per frame regardless of who calls it.
+//! `.send().await` method, only `.notify(lane)`. A notify is a lane
+//! request: it routes through [`SchedulerBinding::request_frame`], which
+//! records `lane` as demand for the next slot (ADR-047 rule 2) and wakes
+//! the host once per frame (`has_scheduled_frame` swap) — so a flurry of
+//! requests and external task pings collapse to at most one `try_send`
+//! syscall per frame regardless of who calls it. Dirty-registry marks
+//! only wake the host: pending marks are the host's demand, not a request.
 //!
 //! ## Where it comes from
 //!
@@ -25,7 +27,7 @@
 //! let signal = RedrawSignal::from_scheduler(scheduler.clone());
 //! // Hand `signal` to anything that needs to ask for a redraw —
 //! // background tasks, dirty registries, theme controllers, overlays.
-//! signal.notify();
+//! signal.notify(Lane::Rebuild);
 //! ```
 //!
 //! `SchedulerBinding::redraw_signal()` is the canonical accessor when a
@@ -34,6 +36,7 @@
 use std::sync::Arc;
 
 use super::SchedulerBinding;
+use crate::frame::Lane;
 
 /// A clonable, lightweight handle for asking the per-window frame loop to
 /// produce another frame. Wraps a shared `SchedulerBinding`.
@@ -51,19 +54,55 @@ impl RedrawSignal {
         Self { scheduler }
     }
 
-    /// Request another frame. Idempotent within a frame via
-    /// `SchedulerBinding::schedule_frame`'s `has_scheduled_frame` swap —
-    /// the first caller in a frame pays a `try_send` syscall, subsequent
-    /// callers skip even that. Safe to call from any thread, including
-    /// inside `tokio::spawn`ed tasks.
+    /// Ask for a frame that does `lane`'s work. A request is demand for the
+    /// next slot (ADR-047 rule 2), and repeated requests coalesce into one
+    /// host wake. It is safe from any thread, including `tokio::spawn`ed
+    /// tasks.
     #[inline]
-    pub fn notify(&self) {
-        self.scheduler.schedule_frame();
+    pub fn notify(&self, lane: Lane) {
+        self.scheduler.request_frame(lane);
+    }
+
+    /// Wake the host without demand. The produce attempt the wake causes
+    /// reads the waker's own state; `DirtyRegistry` uses this for its marks.
+    #[inline]
+    pub(crate) fn wake(&self) {
+        self.scheduler.wake();
     }
 }
 
 impl std::fmt::Debug for RedrawSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedrawSignal").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::frame::Lane;
+    use crate::interaction::ElementId;
+
+    #[test]
+    fn notify_is_lane_demand_for_the_next_slot() {
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut rx = h.rx;
+        h.signal.notify(Lane::Paint);
+        assert!(rx.try_recv().is_ok(), "a request wakes the host");
+        let fired = h.scheduler.fire_at(h.scheduler.current_frame_time());
+        assert!(fired.lanes.contains(Lane::Paint));
+        assert!(!fired.lanes.contains(Lane::Rebuild));
+    }
+
+    /// A dirty mark wakes the host, but it is not a request. The host reads
+    /// pending marks itself, so a mark made during a frame and serviced by
+    /// that frame never forces another one.
+    #[test]
+    fn a_dirty_mark_wakes_the_host_without_request_demand() {
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut rx = h.rx;
+        h.registry.mark_dirty(ElementId::new());
+        assert!(rx.try_recv().is_ok(), "a mark wakes the host");
+        let fired = h.scheduler.fire_at(h.scheduler.current_frame_time());
+        assert!(fired.is_empty(), "{:?}", fired.lanes);
     }
 }

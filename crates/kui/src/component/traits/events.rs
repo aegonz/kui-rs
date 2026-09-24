@@ -291,7 +291,6 @@ impl EventInvalidation {
     const PAINT_BIT: u8 = 1 << 2;
     const HIT_TEST_BIT: u8 = 1 << 3;
     const ACCESSIBILITY_BIT: u8 = 1 << 4;
-    const FRAME_CALLBACK_BIT: u8 = 1 << 5;
 
     /// No framework work is needed.
     pub const NONE: Self = Self { bits: 0 };
@@ -314,10 +313,6 @@ impl EventInvalidation {
     /// Refresh accessibility metadata.
     pub const ACCESSIBILITY: Self = Self {
         bits: Self::ACCESSIBILITY_BIT,
-    };
-    /// Keep the frame loop alive for scheduled visual work.
-    pub const FRAME_CALLBACK: Self = Self {
-        bits: Self::FRAME_CALLBACK_BIT,
     };
 
     /// Combine independent invalidation requests.
@@ -361,7 +356,7 @@ impl EventInvalidation {
     /// Return true when pixels must be presented.
     #[inline]
     pub const fn needs_paint(self) -> bool {
-        self.needs_layout() || self.contains(Self::PAINT) || self.contains(Self::FRAME_CALLBACK)
+        self.needs_layout() || self.contains(Self::PAINT)
     }
 
     /// Return true when hit-test/spatial data must be refreshed.
@@ -374,12 +369,6 @@ impl EventInvalidation {
     #[inline]
     pub const fn needs_accessibility(self) -> bool {
         self.needs_layout() || self.contains(Self::ACCESSIBILITY)
-    }
-
-    /// Return true when the frame loop should stay scheduled.
-    #[inline]
-    pub const fn needs_frame_callback(self) -> bool {
-        self.contains(Self::FRAME_CALLBACK)
     }
 }
 
@@ -608,21 +597,6 @@ impl EventOutcome {
         Self {
             disposition: EventDisposition::Handled,
             invalidation: EventInvalidation::ACCESSIBILITY,
-            capture: EventCapture::None,
-            focus: EventFocus::None,
-            pointer_session_end_requested: false,
-            layout_target: None,
-            layout_source: None,
-            translated_subtree: None,
-        }
-    }
-
-    /// Event was handled and should keep the frame loop scheduled.
-    #[inline]
-    pub const fn frame_callback() -> Self {
-        Self {
-            disposition: EventDisposition::Handled,
-            invalidation: EventInvalidation::FRAME_CALLBACK,
             capture: EventCapture::None,
             focus: EventFocus::None,
             pointer_session_end_requested: false,
@@ -903,12 +877,6 @@ impl EventOutcome {
     #[inline]
     pub const fn needs_accessibility(&self) -> bool {
         self.invalidation.needs_accessibility()
-    }
-
-    /// Check if this outcome requests frame-loop scheduling.
-    #[inline]
-    pub const fn needs_frame_callback(&self) -> bool {
-        self.invalidation.needs_frame_callback()
     }
 
     /// Check if the event was ignored and requested no side effects.

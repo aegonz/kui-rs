@@ -460,7 +460,7 @@ where
         self.inner.revision.fetch_add(1, Ordering::AcqRel);
         let signals = self.inner.redraw_signals.lock();
         for signal in signals.iter() {
-            signal.notify();
+            signal.notify(crate::frame::Lane::Rebuild);
         }
     }
 }
@@ -481,7 +481,7 @@ where
     fn attach_redraw_signal(&self, signal: crate::scheduler::RedrawSignal) {
         // Deduplication via channel identity isn't available on
         // `RedrawSignal` (it wraps an Arc<SchedulerBinding>). Two
-        // notifies from the same signal collapse in `schedule_frame`'s
+        // notifies from the same signal collapse in `request_frame`'s
         // `has_scheduled_frame` swap anyway, so a duplicate registration
         // costs at most one extra Arc clone in storage.
         self.inner.redraw_signals.lock().push(signal);

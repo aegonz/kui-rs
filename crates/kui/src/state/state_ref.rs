@@ -175,7 +175,7 @@ impl StateRef {
     /// Usually not needed since `set()` handles this automatically,
     /// but useful if you've modified state through other means.
     pub fn request_redraw(&self) {
-        self.redraw_signal.notify();
+        self.redraw_signal.notify(crate::frame::Lane::Rebuild);
     }
 }
 

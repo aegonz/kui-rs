@@ -1,12 +1,13 @@
 //! Thread-safe registry of dirty element IDs.
 //!
 //! The registry supports push-based rendering by optionally holding a
-//! [`RedrawSignal`]. When the first dirty element is marked, it automatically
-//! asks the scheduler to schedule a frame so the render loop wakes up and
-//! processes the changes. Going through `RedrawSignal::notify` (i.e.
-//! `SchedulerBinding::schedule_frame`) means the registry shares the
-//! `has_scheduled_frame` idempotency with every other "request a frame"
-//! caller — see [[adr-008-unify-request-a-frame]].
+//! [`RedrawSignal`]. When the first dirty element is marked, it wakes the
+//! host so the render loop processes the changes. The wake carries no
+//! demand: pending marks are the host's demand, not a lane request, so a
+//! mark made during a frame and serviced by that frame never forces another
+//! one. Going through `RedrawSignal::wake` (i.e. `SchedulerBinding::wake`)
+//! means the registry shares the `has_scheduled_frame` idempotency with
+//! every other waker — see [[adr-008-unify-request-a-frame]].
 
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "metrics")]
@@ -28,9 +29,9 @@ use crate::scheduler::RedrawSignal;
 /// # Push-Based Rendering
 ///
 /// When created with [`with_redraw_signal`](Self::with_redraw_signal), the
-/// registry automatically calls [`RedrawSignal::notify`] when the first
-/// dirty element is marked. The signal routes through
-/// `SchedulerBinding::schedule_frame`, which is idempotent within a frame
+/// registry wakes the host (`RedrawSignal::wake`, no demand) when the first
+/// dirty element is marked. The wake routes through
+/// `SchedulerBinding::wake`, which is idempotent within a frame
 /// (`has_scheduled_frame` swap) — so a flurry of dirty marks collapses to
 /// at most one `try_send` syscall regardless of how many writers fire in
 /// the same frame.
@@ -77,9 +78,9 @@ pub struct DirtyRegistry {
     /// last-write-wins slot where a later transaction could silently discard
     /// a prior disabled/reduced-motion transaction for the same element.
     pending_transactions: Arc<RwLock<FxHashMap<ElementId, Vec<Transaction>>>>,
-    /// Optional handle to ask the per-window scheduler for another frame.
-    /// When Some, `mark_dirty()` calls `notify()` when transitioning from
-    /// empty to non-empty.
+    /// Optional handle to the per-window scheduler. When Some, a mark wakes
+    /// the host on the clean → dirty edge; pending marks are the host's
+    /// demand, not a request.
     redraw_signal: Option<RedrawSignal>,
     /// Monotonic count of mark calls on every lane [`Self::has_dirty`] reads
     /// (KUI v2 V0 link-slot demand, `metrics`). Redundant marks count too, so
@@ -108,8 +109,8 @@ impl DirtyRegistry {
         }
     }
 
-    /// Create a new registry that asks the scheduler to schedule a frame
-    /// whenever the dirty set transitions from empty to non-empty.
+    /// Create a new registry that wakes the host whenever the dirty set
+    /// transitions from empty to non-empty. The wake carries no demand.
     ///
     /// # Example
     ///
@@ -118,7 +119,7 @@ impl DirtyRegistry {
     /// let registry = DirtyRegistry::with_redraw_signal(scheduler.redraw_signal());
     ///
     /// // When state changes, the render loop is automatically notified
-    /// registry.mark_dirty(element_id);  // -> scheduler.schedule_frame()
+    /// registry.mark_dirty(element_id);  // -> scheduler.wake()
     /// ```
     #[inline]
     pub fn with_redraw_signal(signal: RedrawSignal) -> Self {
@@ -213,7 +214,7 @@ impl DirtyRegistry {
         };
 
         if became_first_visual_dirty && let Some(signal) = &self.redraw_signal {
-            signal.notify();
+            signal.wake();
         }
     }
 
@@ -247,7 +248,7 @@ impl DirtyRegistry {
             was_clean && inserted
         };
         if became_first_dirty && let Some(signal) = &self.redraw_signal {
-            signal.notify();
+            signal.wake();
         }
     }
 
@@ -343,7 +344,7 @@ impl DirtyRegistry {
             was_clean && inserted
         };
         if became_first_dirty && let Some(signal) = &self.redraw_signal {
-            signal.notify();
+            signal.wake();
         }
     }
 
@@ -481,16 +482,17 @@ impl DirtyRegistry {
         let was_clean = inner.is_empty();
         let inserted = inner.insert(id);
 
-        // Signal render loop when transitioning from clean to dirty. Going
-        // through the scheduler's `schedule_frame` (via `RedrawSignal`)
-        // shares the `has_scheduled_frame` idempotency with every other
-        // "request a frame" caller — repeated marks in the same frame
-        // coalesce to one `try_send` syscall.
+        // Wake the render loop when transitioning from clean to dirty. Going
+        // through the scheduler's `wake` (via `RedrawSignal`) shares the
+        // `has_scheduled_frame` idempotency with every other waker —
+        // repeated marks in the same frame coalesce to one `try_send`
+        // syscall. The wake is not a request: the pending mark is the
+        // host's demand.
         if was_clean
             && inserted
             && let Some(signal) = &self.redraw_signal
         {
-            signal.notify();
+            signal.wake();
         }
     }
 
@@ -1097,8 +1099,8 @@ mod tests {
     }
 
     /// Build a `(RedrawSignal, mpsc::Receiver<()>)` pair for tests. The
-    /// receiver is the same one the scheduler pings via `schedule_frame`,
-    /// so tests can assert that a dirty mark surfaces as a redraw request.
+    /// receiver is the same one the scheduler pings via `wake`, so tests
+    /// can assert that a dirty mark surfaces as a host wake.
     fn test_redraw_signal() -> (RedrawSignal, tokio::sync::mpsc::Receiver<()>) {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let clock = Arc::new(crate::animation::SystemAnimationClock)

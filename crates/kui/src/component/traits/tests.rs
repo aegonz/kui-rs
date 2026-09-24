@@ -47,8 +47,6 @@ fn test_event_result_layout_and_redraw_flags() {
     assert!(!EventOutcome::hit_test().needs_redraw());
     assert!(EventOutcome::accessibility().needs_accessibility());
     assert!(!EventOutcome::accessibility().needs_redraw());
-    assert!(EventOutcome::frame_callback().needs_frame_callback());
-    assert!(EventOutcome::frame_callback().needs_redraw());
     assert!(!EventOutcome::handled().needs_redraw());
     assert!(!EventOutcome::handled().needs_layout());
 }

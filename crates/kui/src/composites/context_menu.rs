@@ -193,7 +193,7 @@ impl ContextMenuElement {
 
     fn request_redraw(&self) {
         if let Some(signal) = &self.redraw_signal {
-            signal.notify();
+            signal.notify(crate::frame::Lane::Rebuild);
         }
     }
 
@@ -224,7 +224,7 @@ impl ContextMenuElement {
             }
             *state.lock() = MenuState::Closed;
             if let Some(signal) = &redraw_signal {
-                signal.notify();
+                signal.notify(crate::frame::Lane::Rebuild);
             }
         };
 
@@ -248,7 +248,7 @@ impl ContextMenuElement {
         let on_dismiss: crate::overlay::OverlayDismissCallback = Arc::new(move || {
             *dismiss_state.lock() = MenuState::Closed;
             if let Some(signal) = &dismiss_signal {
-                signal.notify();
+                signal.notify(crate::frame::Lane::Rebuild);
             }
         });
 

@@ -474,7 +474,7 @@ pub trait InteractionModifiers: View + Sized {
     ///
     /// ```ignore
     /// my_view.on_mount(|ctx| {
-    ///     ctx.request_redraw();
+    ///     ctx.request_redraw(kui::frame::Lane::Rebuild);
     /// })
     /// ```
     #[inline]
