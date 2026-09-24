@@ -644,21 +644,42 @@
       "identity": "root"
     },
     "frame_steady_state/table/active_scrollbar_drag": {
-      "wall_ns_median": 500577,
+      "wall_ns_median": 517710,
       "alloc": {
         "measured": {
           "iters": 128,
-          "allocs": 690693,
-          "deallocs": 690693,
-          "alloc_bytes": 166001704,
-          "dealloc_bytes": 136162344
+          "allocs": 690692,
+          "deallocs": 690692,
+          "alloc_bytes": 165116960,
+          "dealloc_bytes": 135380000
         }
       },
-      "alloc_gate": "exact",
-      "identity": "root"
+      "alloc_gate": "advisory",
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/count_invariance": {
-      "wall_ns_median": 66288,
+      "wall_ns_median": 62736,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -669,80 +690,206 @@
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/deep_jump": {
-      "wall_ns_median": 505001,
+      "wall_ns_median": 505720,
       "alloc": {
         "measured": {
           "iters": 128,
           "allocs": 754437,
           "deallocs": 754565,
-          "alloc_bytes": 172050856,
-          "dealloc_bytes": 142217128
+          "alloc_bytes": 171347368,
+          "dealloc_bytes": 141513640
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/diagonal": {
-      "wall_ns_median": 152738,
+      "wall_ns_median": 151706,
       "alloc": {
         "measured": {
           "iters": 128,
           "allocs": 81793,
           "deallocs": 81793,
-          "alloc_bytes": 16051208,
-          "dealloc_bytes": 14068744
+          "alloc_bytes": 15991816,
+          "dealloc_bytes": 14009352
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/header_recycle": {
-      "wall_ns_median": 297283,
+      "wall_ns_median": 292377,
       "alloc": {
         "measured": {
           "iters": 128,
           "allocs": 387076,
           "deallocs": 387076,
-          "alloc_bytes": 86799520,
-          "dealloc_bytes": 71931040
+          "alloc_bytes": 86451360,
+          "dealloc_bytes": 71582880
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/horizontal_scroll": {
-      "wall_ns_median": 141472,
+      "wall_ns_median": 143181,
       "alloc": {
         "measured": {
           "iters": 128,
           "allocs": 66049,
           "deallocs": 66049,
-          "alloc_bytes": 13878792,
-          "dealloc_bytes": 11896328
+          "alloc_bytes": 13834760,
+          "dealloc_bytes": 11852296
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/reorder_commit": {
-      "wall_ns_median": 405804,
+      "wall_ns_median": 416671,
       "alloc": {
         "measured": {
           "iters": 128,
           "allocs": 638852,
           "deallocs": 638851,
-          "alloc_bytes": 97932868,
-          "dealloc_bytes": 96198168
+          "alloc_bytes": 97898052,
+          "dealloc_bytes": 96163352
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/resize_commit": {
-      "wall_ns_median": 284592,
+      "wall_ns_median": 283573,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -753,24 +900,66 @@
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/selection_drag": {
-      "wall_ns_median": 271886,
+      "wall_ns_median": 272792,
       "alloc": {
         "measured": {
           "iters": 128,
           "allocs": 80370,
           "deallocs": 79000,
-          "alloc_bytes": 17348315,
-          "dealloc_bytes": 16891724
+          "alloc_bytes": 17314555,
+          "dealloc_bytes": 16859724
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/sparse_selection": {
-      "wall_ns_median": 9806,
+      "wall_ns_median": 9350,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -781,35 +970,98 @@
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/tile_publication": {
-      "wall_ns_median": 268352,
+      "wall_ns_median": 263960,
       "alloc": {
         "measured": {
           "iters": 128,
-          "allocs": 86401,
-          "deallocs": 110197,
-          "alloc_bytes": 10567872,
-          "dealloc_bytes": 12444496
+          "allocs": 86400,
+          "deallocs": 110040,
+          "alloc_bytes": 10521272,
+          "dealloc_bytes": 12388648
         }
       },
       "alloc_gate": "advisory",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/table/vertical_scroll": {
-      "wall_ns_median": 122536,
+      "wall_ns_median": 123176,
       "alloc": {
         "measured": {
           "iters": 128,
           "allocs": 25600,
           "deallocs": 25600,
-          "alloc_bytes": 4233216,
-          "dealloc_bytes": 4233216
+          "alloc_bytes": 4216832,
+          "dealloc_bytes": 4216832
         }
       },
       "alloc_gate": "exact",
-      "identity": "root"
+      "identity": {
+        "own": {
+          "git_sha": "63b165663755dd7d40ba2fa5e5a0a1efddd7a4c0",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1790258767,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
     },
     "frame_steady_state/virtual_grid/active_scrollbar_drag": {
       "wall_ns_median": 261070,
