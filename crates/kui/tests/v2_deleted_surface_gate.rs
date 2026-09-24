@@ -36,7 +36,14 @@ const DELETED: &[(&str, &str)] = &[
     ("FormBuilder", "X01 forms"),
     ("AnyFormControl", "X01 forms"),
     ("form_text_field", "X01 forms"),
-    ("ValidationError", "X01 forms"),
+    ("ValidationError*", "X01 forms"),
+    ("mod forms", "X01 forms"),
+    ("FormStatus", "X01 forms"),
+    ("UpdateOn", "X01 forms"),
+    ("Validators", "X01 forms"),
+    ("AsyncValidator", "X01 forms"),
+    ("BoxValidationFuture", "X01 forms"),
+    ("form_field", "X01 forms"),
 ];
 
 /// Directories scanned, relative to the workspace root.
