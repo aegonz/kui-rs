@@ -55,11 +55,13 @@ use crate::damage::FullDamageReason;
 use crate::event::{
     AppCommand, AppCommandTx, CoalescedWindowEventDrain, WindowEvent, WindowEventRx, WindowGeometry,
 };
+use crate::frame::{ActivityState, FOREGROUND, FrameKind};
 use crate::graphics::{Compositor, WindowSurface, select_present_mode};
 use crate::layout::Size;
 use crate::metrics::metrics;
 use crate::render::PendingWindowGeometry;
 use crate::scene::SceneId;
+use crate::scheduler::frame_info_at;
 use crate::text::DefaultFontFamily;
 use crate::view_host::ViewContainer;
 use crate::window::{LatencyProfile, WindowId, WindowSessionId, set_focused_element};
@@ -256,6 +258,14 @@ pub struct WindowTask {
     /// loop (a slow frame can never ratchet the cap, because the cap is never
     /// derived from frame timing). See the `run` doc comment.
     frame_interval: Duration,
+    /// The window's activity for the frame policy (V1-D17). `key` comes from
+    /// `WindowFocusGained`/`WindowFocusLost` and `occluded` from
+    /// `WindowEvent::Occluded`. `low_power` and `reduce_motion` stay false
+    /// until display-link-host's OS producers land.
+    activity: ActivityState,
+    /// Transitional slot counter for `FrameInfo`, until loop-input's
+    /// FrameScheduler assigns link slots.
+    frame_slot: u64,
     /// Shared with the render thread (audits C4 + C6): set there — BEFORE
     /// the redraw ping — when a transiently skipped present needs a
     /// re-produce, consumed here once per produced frame as a
@@ -447,6 +457,8 @@ impl WindowTask {
             // `last_frame_at` is reset by the initial `render_frame` in
             // `run` before the loop body first consults it.
             frame_interval,
+            activity: FOREGROUND,
+            frame_slot: 0,
             last_frame_at: Instant::now(),
             present_retry,
             #[cfg(feature = "metrics")]
@@ -751,8 +763,8 @@ impl WindowTask {
             let now = Instant::now();
 
             // If a ticker/one-shot became due during the wait, mark
-            // needs_render so the next render produces the handle_begin_frame call
-            // that actually fires them.
+            // needs_render so the next render produces the `fire` call that
+            // actually fires them.
             #[cfg(feature = "metrics")]
             let mut became_due_at = None;
             if !self.needs_render
@@ -877,6 +889,7 @@ impl WindowTask {
                     return;
                 }
                 self.is_occluded = occluded;
+                self.activity.occluded = occluded;
                 if occluded {
                 } else {
                     // Force a render on the next loop iteration: the
@@ -944,6 +957,13 @@ impl WindowTask {
                 // crosshair / drag latency). Cleared by `render_frame`.
                 if matches!(input, InputEvent::MouseMoved { .. }) {
                     self.fresh_pointer_input = true;
+                }
+                // A policy-held registration reports no wake (`next_wake`
+                // skips it), so a focus change produces one attempt: Ambient
+                // registrations resume, or repaint their rest state
+                // (demand-api decision 10).
+                if note_window_focus(&mut self.activity, input) {
+                    self.needs_render = true;
                 }
 
                 // Process the input event through the container.
@@ -1154,10 +1174,10 @@ impl WindowTask {
     /// Render one frame.
     ///
     /// Frame phases (Flutter-shape):
-    /// 1. TransientCallbacks — `handle_begin_frame` stamps
-    ///    `current_frame_time` and fires tickers + persistent callbacks.
-    ///    State changes those callbacks make become visible to the
-    ///    persistent phase.
+    /// 1. Fire — `SchedulerBinding::fire` stamps `current_frame_time` and
+    ///    fires the slot's due registrations, plus the legacy tickers and
+    ///    persistent callbacks until they migrate. State changes those
+    ///    callbacks make become visible to the persistent phase.
     /// 2. PersistentCallbacks — `begin_draw_phase` / `end_draw_phase`
     ///    bracket rebuild → layout → paint → present. The heavy work
     ///    of the frame.
@@ -1169,6 +1189,7 @@ impl WindowTask {
     /// caret-blink wake schedule) ride tokio tasks via `TimerTask::spawn`;
     /// they are invisible to the binding and wake the host loop by
     /// calling `schedule_frame()` directly when their sleep elapses.
+    #[allow(clippy::too_many_lines)]
     fn render_frame(&mut self, woke_for_input: bool) {
         profiling::scope!("kui::render_frame");
         let start = Instant::now();
@@ -1186,20 +1207,35 @@ impl WindowTask {
         // Two read-only loads.
         #[cfg(feature = "metrics")]
         let marks_before_tick = self.dirty_registry.mark_generation();
-        // Phase 1 (TransientCallbacks): fire tickers + persistent callbacks.
-        scheduler.handle_begin_frame(start);
+        // Fire this slot's registrations, plus the legacy tickers until they
+        // migrate. What fired is demand; what is merely registered is not
+        // (ADR-047 rule 2). A fired target is already marked on the registry.
+        let info = frame_info_at(
+            self.frame_slot,
+            start,
+            self.frame_interval,
+            produce_frame_kind(
+                self.frame_id == 0,
+                woke_for_input,
+                self.pending_geometry.is_some(),
+            ),
+        );
+        self.frame_slot = self.frame_slot.wrapping_add(1);
+        let fired = scheduler.fire(&info, &self.activity);
         #[cfg(feature = "metrics")]
-        let tick_marked = self.dirty_registry.mark_generation() != marks_before_tick;
+        let tick_marked =
+            self.dirty_registry.mark_generation() != marks_before_tick || !fired.is_empty();
         scheduler.begin_draw_phase();
 
         // Clean-frame gate: a non-input wake (a due ticker) that produced no
         // damage must NOT record + publish a frame — that is the difference
         // between "a ticker fired" and "the scene changed". Tickers have just
-        // run in `handle_begin_frame`, so the dirty registry now reflects
-        // whether anything wants to repaint. When clean, close the scheduler
-        // phase, drain post-frame callbacks, and re-park: the render thread
-        // keeps the last presented frame on screen, so nothing goes stale —
-        // we only avoid re-recording + re-presenting an identical frame.
+        // run in `fire`, so the dirty registry now reflects whether anything
+        // wants to repaint; a slot where a registration fired is never
+        // skipped. When clean, close the scheduler phase, drain post-frame
+        // callbacks, and re-park: the render thread keeps the last presented
+        // frame on screen, so nothing goes stale — we only avoid
+        // re-recording + re-presenting an identical frame.
         //
         // The two consumed flags are swapped BEFORE the gate so a `true`
         // can never be lost: a consumed `true` forces this frame to render
@@ -1207,17 +1243,20 @@ impl WindowTask {
         // either raised).
         let external_frame_requested = scheduler.take_external_frame_request();
         let present_retry_pending = self.present_retry.swap(false, Ordering::AcqRel);
-        if can_skip_idle_frame(
-            woke_for_input,
-            external_frame_requested,
-            present_retry_pending,
-            scheduler.has_pending_layout(),
-            self.container.has_pending_dirty(),
-            scheduler.layout_affecting_count(),
-            self.pending_geometry.is_some(),
-            self.pending_full_damage.is_some(),
-            self.pending_present_mode.is_some(),
-        ) {
+        if fired.is_empty()
+            && can_skip_idle_frame(
+                woke_for_input,
+                external_frame_requested,
+                present_retry_pending,
+                scheduler.has_pending_layout(),
+                self.container.has_pending_dirty(),
+                scheduler.layout_affecting_count(),
+                self.pending_geometry.is_some(),
+                self.pending_full_damage.is_some(),
+                self.pending_present_mode.is_some(),
+            )
+        {
+            scheduler.recycle(fired);
             scheduler.end_draw_phase();
             scheduler.handle_post_frame_callbacks();
             self.needs_render = false;
@@ -1226,6 +1265,7 @@ impl WindowTask {
             record_clean_skip(&self.timings, &mut self.pending_input, start);
             return;
         }
+        scheduler.recycle(fired);
 
         // Stage geometry for the snapshot. The container resizes here (UI
         // concern, must precede recording); the GPU-surface resize rides the
@@ -1994,6 +2034,32 @@ fn may_render(
     fresh_input || now.saturating_duration_since(last_frame_at) >= frame_interval
 }
 
+/// Feed window focus into the activity policy's input (V1-D17): Ambient
+/// registrations fire only in the key window. Returns whether the key state
+/// changed.
+fn note_window_focus(activity: &mut ActivityState, input: &InputEvent) -> bool {
+    let key = match input {
+        InputEvent::WindowFocusGained { .. } => true,
+        InputEvent::WindowFocusLost { .. } => false,
+        _ => return false,
+    };
+    std::mem::replace(&mut activity.key, key) != key
+}
+
+/// The kind of frame a produce attempt makes, for its `FrameInfo`. This is
+/// transitional until loop-input's FrameScheduler classifies slots.
+const fn produce_frame_kind(initial: bool, woke_for_input: bool, resized: bool) -> FrameKind {
+    if initial {
+        FrameKind::Initial
+    } else if resized {
+        FrameKind::Resize
+    } else if woke_for_input {
+        FrameKind::Input
+    } else {
+        FrameKind::Animation
+    }
+}
+
 /// How long the produce loop should sleep before its next iteration, or `None`
 /// to fall through and render immediately.
 ///
@@ -2049,6 +2115,71 @@ mod tests {
             Some(DevtoolsCursorAction::Move(_)),
         ));
         assert!(devtools_cursor_action(&DevtoolsCommand::WindowFocus { focused: false }).is_none());
+    }
+
+    #[test]
+    fn produce_frame_kind_prefers_initial_then_resize_then_input() {
+        use crate::frame::FrameKind;
+        assert!(matches!(
+            produce_frame_kind(true, true, true),
+            FrameKind::Initial
+        ));
+        assert!(matches!(
+            produce_frame_kind(false, true, true),
+            FrameKind::Resize
+        ));
+        assert!(matches!(
+            produce_frame_kind(false, true, false),
+            FrameKind::Input
+        ));
+        assert!(matches!(
+            produce_frame_kind(false, false, false),
+            FrameKind::Animation
+        ));
+    }
+
+    /// V1-D17: Ambient registrations fire only in the key window, and window
+    /// focus is the key signal.
+    #[test]
+    fn window_focus_events_drive_the_activity_key() {
+        use crate::component::EventTimestamp;
+        use crate::frame::FOREGROUND;
+        let mut activity = FOREGROUND;
+        assert!(
+            note_window_focus(
+                &mut activity,
+                &InputEvent::WindowFocusLost {
+                    timestamp: EventTimestamp::now(),
+                },
+            ),
+            "losing focus changes the activity"
+        );
+        assert!(!activity.key);
+        assert!(!note_window_focus(
+            &mut activity,
+            &InputEvent::MouseMoved {
+                x: 0.0,
+                y: 0.0,
+                timestamp: EventTimestamp::now(),
+            },
+        ));
+        assert!(!activity.key, "other input leaves the key state alone");
+        assert!(note_window_focus(
+            &mut activity,
+            &InputEvent::WindowFocusGained {
+                timestamp: EventTimestamp::now(),
+            },
+        ));
+        assert!(activity.key);
+        assert!(
+            !note_window_focus(
+                &mut activity,
+                &InputEvent::WindowFocusGained {
+                    timestamp: EventTimestamp::now(),
+                },
+            ),
+            "a repeated focus event is no change"
+        );
     }
 
     // -----------------------------------------------------------------------
