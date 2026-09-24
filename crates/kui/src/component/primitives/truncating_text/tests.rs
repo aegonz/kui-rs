@@ -189,6 +189,51 @@ fn arming_while_already_hovered_starts_the_dwell() {
     );
 }
 
+#[test]
+fn observable_gate_flip_requests_a_rebuild_frame() {
+    // A gate flip that changes `should_show()` must wake the host for a
+    // Rebuild frame, whose rebuild reconciles the overlay layer. A flip
+    // nobody can see requests nothing.
+    let env = Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let mut element = truncating_text_with_tooltip("FULL TEXT")
+        .tooltip_delay(std::time::Duration::ZERO)
+        .build(&mut ctx);
+    element.scheduler = Some(Arc::clone(&harness.scheduler));
+    let bounds = Rect::from_xywh(0.0, 0.0, 50.0, 20.0);
+    hover(element.child_tooltip_expect(), 10.0, 10.0, bounds);
+    let mut shown = Vec::new();
+    OverlayProvider::collect_overlay_requests(element.child_tooltip_expect(), &mut shown);
+    assert_eq!(
+        shown.len(),
+        1,
+        "precondition: an armed, hovered, zero-delay tooltip shows"
+    );
+    let now = std::time::Instant::now();
+    let quiet = harness.scheduler.fire_at(now);
+    assert!(
+        quiet.lanes.is_empty(),
+        "precondition: no demand before the flip"
+    );
+    harness.scheduler.recycle(quiet);
+
+    element.apply_gate(false);
+    let flipped = harness.scheduler.fire_at(now);
+    assert!(
+        flipped.lanes.contains(crate::frame::Lane::Rebuild),
+        "hiding a visible tooltip must request a Rebuild frame"
+    );
+    harness.scheduler.recycle(flipped);
+
+    element.apply_gate(false);
+    let unchanged = harness.scheduler.fire_at(now);
+    assert!(
+        unchanged.lanes.is_empty(),
+        "an unobservable gate write must request no frame"
+    );
+}
+
 /// Lay out a `TruncatingTextElement` for `full` in a box of `available_width`
 /// with a real measurer present, and report whether its child tooltip ended up
 /// armed.

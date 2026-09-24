@@ -14,3 +14,6 @@ Icon?
 ._*
 Thumbs.db
 Desktop.ini
+
+# Python bytecode (the codemod test in scripts/codemod/ writes it)
+__pycache__/

@@ -572,9 +572,18 @@ impl TooltipElement {
                 // the deadline in the frame clock's domain, then the
                 // registration parks until the deadline. The firing at the
                 // deadline shows the tooltip, and it is the frame's demand.
+                // A delay the clock cannot represent (`Duration::MAX`) never
+                // elapses: the anchoring firing stops the dwell instead of
+                // overflowing `Instant + Duration`.
                 let registration =
                     scheduler.on_frame(Lane::Rebuild, Activity::Essential, None, move |info| {
-                        let due = *deadline.get_or_insert(info.begin + delay);
+                        let due = match deadline {
+                            Some(due) => due,
+                            None => match info.begin.checked_add(delay) {
+                                Some(due) => *deadline.insert(due),
+                                None => return ControlFlow::Break,
+                            },
+                        };
                         if info.begin < due {
                             return ControlFlow::WaitUntil(due);
                         }
