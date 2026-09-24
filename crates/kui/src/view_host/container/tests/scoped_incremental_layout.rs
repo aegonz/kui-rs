@@ -49,6 +49,18 @@ impl Element for ScopedLayoutProbeElement {
             .lock()
             .expect("scope-read log mutex poisoned")
             .push(value);
+        Element::compute_size(self, constraints)
+    }
+
+    // The probe must be a relayout boundary below the scope. Otherwise the
+    // dirty walk reaches the root whether or not the scope's
+    // `observes_descendant_layout` coordinator forces it up, and the fixtures
+    // stop pinning that wiring. Its size depends only on its constraints.
+    fn sized_by_parent(&self) -> bool {
+        true
+    }
+
+    fn compute_size(&self, constraints: BoxConstraints) -> Size {
         constraints.constrain(Size::new(40.0, 40.0))
     }
 
