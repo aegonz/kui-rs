@@ -242,9 +242,9 @@ impl MountContext {
     /// the element being mounted as its target on `lane`.
     ///
     /// Each firing reports that element as a `lane` target in the slot's
-    /// [`FiredDemand`](crate::scheduler::FiredDemand). Transitional: nothing
-    /// marks it on the window's dirty registry until
-    /// [`SchedulerBinding::fire`] does (demand-api Task 5).
+    /// [`FiredDemand`](crate::scheduler::FiredDemand), and
+    /// [`SchedulerBinding::fire`] marks it on the window's dirty registry for
+    /// `lane`'s work.
     ///
     /// `lane` and `activity` are required (ADR-047 rule 2); a registration
     /// without a lane does not compile. Registering is not demand, but a

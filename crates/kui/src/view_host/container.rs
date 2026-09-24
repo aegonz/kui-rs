@@ -723,6 +723,7 @@ impl ViewContainer {
         let scheduler = SchedulerBinding::new(Arc::new(SystemAnimationClock) as Arc<_>, redraw_tx);
         let redraw_signal = scheduler.redraw_signal();
         let dirty_registry = Arc::new(DirtyRegistry::with_redraw_signal(redraw_signal.clone()));
+        scheduler.attach_dirty_registry(&dirty_registry);
         let (announcer, announcer_sink) = crate::accessibility::Announcer::pair();
 
         // Create state storage for element-local state (`Signal<T>`)
@@ -883,6 +884,7 @@ impl ViewContainer {
         let scheduler = SchedulerBinding::new(Arc::new(SystemAnimationClock) as Arc<_>, redraw_tx);
         let redraw_signal = scheduler.redraw_signal();
         let dirty_registry = Arc::new(DirtyRegistry::with_redraw_signal(redraw_signal.clone()));
+        scheduler.attach_dirty_registry(&dirty_registry);
         let (announcer, announcer_sink) = crate::accessibility::Announcer::pair();
 
         // Create state storage for element-local state (Signal<T>)

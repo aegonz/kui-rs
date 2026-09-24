@@ -1,8 +1,8 @@
 //! Per-window frame scheduling and ticker registry.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use crate::animation::AnimationClock;
 use crate::frame::{Activity, ActivityState, ControlFlow, FOREGROUND, FrameInfo, FrameKind, Lane};
 use crate::interaction::ElementId;
+use crate::reactive::DirtyRegistry;
 
 use super::frame_registry::{FiredDemand, FrameRegistry, RegistrationStats, frame_info_at};
 use super::registration::FrameRegistration;
@@ -225,6 +226,10 @@ struct SchedulerInner {
     /// The last `FiredDemand` handed back through `recycle`. The next `fire`
     /// reuses it, so steady-state firing allocates nothing (PERF-41).
     spare: Mutex<Option<FiredDemand>>,
+    /// The window's dirty registry, marked with each firing's targets. The
+    /// link is weak because the registry holds this binding through its
+    /// redraw signal.
+    marks: Mutex<Weak<DirtyRegistry>>,
 }
 
 /// Boxed per-frame callback invoked from [`SchedulerBinding::add_persistent`].
@@ -256,6 +261,7 @@ impl SchedulerBinding {
                 external_frame_request: AtomicBool::new(false),
                 registry: FrameRegistry::new(now),
                 spare: Mutex::new(None),
+                marks: Mutex::new(Weak::new()),
             },
         })
     }
@@ -292,10 +298,9 @@ impl SchedulerBinding {
     /// `lane` names the work a firing needs, and `activity` says how the
     /// window's activity policy treats it (ADR-047 rule 2). Neither has a
     /// default. When `target` is `Some`, every firing reports that node as a
-    /// `lane` target in the slot's [`FiredDemand`]. Transitional: nothing
-    /// marks it on the window's dirty registry until `fire` does
-    /// (demand-api Task 5). Registering only wakes the host; a firing is
-    /// demand.
+    /// `lane` target in the slot's [`FiredDemand`], and `fire` marks it on the
+    /// window's dirty registry for `lane`'s work. Registering only wakes the
+    /// host; a firing is demand.
     ///
     /// `f` returns [`ControlFlow::Continue`] to fire next slot,
     /// [`ControlFlow::WaitUntil`] to park until an instant, or
@@ -324,8 +329,10 @@ impl SchedulerBinding {
     /// Fire this slot's due registrations and drain its lane requests.
     ///
     /// The returned [`FiredDemand`] is the slot's demand; empty means a clean
-    /// slot. `fire` stamps `info.begin` as the current frame time. Hand the
-    /// value back with [`Self::recycle`].
+    /// slot. `fire` stamps `info.begin` as the current frame time, and marks
+    /// every target on the attached dirty registry for its lane's work once
+    /// the registry's locks are released. Hand the value back with
+    /// [`Self::recycle`].
     pub fn fire(&self, info: &FrameInfo, activity: &ActivityState) -> FiredDemand {
         *self.inner.current_frame_time.lock() = info.begin;
         self.inner
@@ -340,6 +347,7 @@ impl SchedulerBinding {
         let mut fired = self.inner.spare.lock().take().unwrap_or_default();
         fired.clear();
         let active = self.inner.registry.fire(info, activity, &mut fired);
+        self.mark_targets(&fired);
         crate::metrics::metrics().set_active_controllers((legacy + active) as u64);
         fired
     }
@@ -375,6 +383,33 @@ impl SchedulerBinding {
     pub fn request_layout(&self, id: ElementId) {
         self.inner.registry.request_layout(id);
         self.wake();
+    }
+
+    /// Attach the window's dirty registry, which `fire` marks with every
+    /// fired registration's target on its lane.
+    pub(crate) fn attach_dirty_registry(&self, registry: &Arc<DirtyRegistry>) {
+        *self.inner.marks.lock() = Arc::downgrade(registry);
+    }
+
+    fn mark_targets(&self, fired: &FiredDemand) {
+        if fired.paint_targets.is_empty()
+            && fired.layout_targets.is_empty()
+            && fired.rebuild_targets.is_empty()
+        {
+            return;
+        }
+        let Some(registry) = self.inner.marks.lock().upgrade() else {
+            return;
+        };
+        for &id in &fired.rebuild_targets {
+            registry.mark_lane(id, Lane::Rebuild);
+        }
+        for &id in &fired.layout_targets {
+            registry.mark_lane(id, Lane::Layout);
+        }
+        for &id in &fired.paint_targets {
+            registry.mark_lane(id, Lane::Paint);
+        }
     }
 
     /// Test pump: fire the slot that begins at `begin` for a key window.
@@ -581,9 +616,9 @@ impl SchedulerBinding {
     /// with phase reset to `Idle` so the host can subsequently enter
     /// the persistent phase.
     ///
-    /// Transitional: the [`FiredDemand`] is recycled unread, so the fired
-    /// lanes and targets and the drained lane requests are dropped here.
-    /// Only a registration's own side effects reach the frame until the host
+    /// Transitional: `fire` marks the fired targets on the dirty registry,
+    /// but the [`FiredDemand`] is then recycled unread, so the fired lanes and
+    /// the drained untargeted lane requests are dropped here until the host
     /// calls `fire` itself (demand-api Task 6).
     ///
     /// Called exactly once per frame by the host

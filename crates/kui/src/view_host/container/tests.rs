@@ -31,6 +31,7 @@ mod auto_focus;
 mod cursor_pipeline;
 mod event_path_id_verification;
 mod exclusive_session_conformance;
+mod fired_demand;
 mod focus_management;
 mod gesture_claimed_release;
 mod hover_contract;
