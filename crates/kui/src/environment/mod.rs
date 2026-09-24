@@ -108,7 +108,7 @@ impl Environment {
     /// runtime [`TypeId`]. Useful when the caller owns the `Arc` already
     /// and wants to share it across multiple environments — for example
     /// the application-level installers that propagate a single
-    /// `ToastCenter` into every window's environment.
+    /// service into every window's environment.
     #[inline]
     pub fn insert_dyn(&mut self, type_id: TypeId, value: Arc<dyn Any + Send + Sync>) {
         self.values.insert(type_id, value);

@@ -252,7 +252,7 @@ impl App {
     /// Like [`Self::env`] but the value is constructed by a closure that
     /// receives a handle to the tokio runtime. Useful for installing
     /// services that must be built against a real `tokio::runtime::Handle`
-    /// (a `kui_notifications::ToastCenter`, an HTTP client, etc.) without
+    /// (an HTTP client, a notification service, etc.) without
     /// forcing the caller to drive `App::run` from inside an async context.
     ///
     /// The closure runs once during [`Self::run`] right after the runtime
@@ -479,7 +479,7 @@ impl App {
 
         // Resolve any pending runtime-dependent env entries now that the
         // tokio runtime exists. This is the seam apps use to construct a
-        // `ToastCenter` (or similar service) before windows are created.
+        // runtime-bound service before windows are created.
         let runtime_context = async_runtime.context();
         for factory in self.pending_runtime_env.drain(..) {
             self.env_entries.push(factory(&runtime_context));
