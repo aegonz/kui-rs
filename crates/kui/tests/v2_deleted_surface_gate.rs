@@ -69,6 +69,15 @@ const DELETED: &[(&str, &str)] = &[
     ("previous_matched_geometry*", "X01 MatchedGeometry"),
     ("with_matched_geometry", "X01 MatchedGeometry"),
     ("set_matched_geometry", "X01 MatchedGeometry"),
+    ("preview_kit", "X01 #[kui::preview]"),
+    ("kui::preview", "X01 #[kui::preview]"),
+    ("kui_macros::preview", "X01 #[kui::preview]"),
+    ("PreviewEntry", "X01 #[kui::preview]"),
+    ("PreviewFactory", "X01 #[kui::preview]"),
+    ("make_preview_view", "X01 #[kui::preview]"),
+    ("DrawingGroupElement", "X01 drawing_group"),
+    ("DrawingGroup::new(", "X01 drawing_group"),
+    (".drawing_group(", "X01 drawing_group"),
 ];
 
 /// Directories scanned, relative to the workspace root.

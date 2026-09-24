@@ -178,18 +178,6 @@ pub mod window;
 #[cfg(any(test, feature = "testing"))]
 pub mod test_redraw;
 
-mod preview_kit;
-/// Component preview registry types — paired with the `#[kui::preview]`
-/// attribute macro re-exported at the crate root. See [`preview_kit`] for
-/// the full module docs.
-pub mod preview {
-    pub use crate::preview_kit::{PreviewEntry, PreviewFactory, make_preview_view};
-}
-/// `#[kui::preview]` attribute macro. Tags a `View`-returning function as
-/// a preview and emits a `pub static <NAME>_PREVIEW: PreviewEntry` next
-/// to it. See [`preview`] module for the registry types.
-pub use kui_macros::preview;
-
 pub mod prelude;
 
 /// The element/addon-author prelude.

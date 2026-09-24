@@ -86,8 +86,8 @@ pub use content_shape::{ContentShape, ContentShapeElement, HitShape};
 pub use divider::{Divider, DividerElement};
 pub use effects::{
     AnimatedOpacity, AnimatedOpacityElement, Blur, BlurElement, CompositingGroup,
-    CompositingGroupElement, DrawingGroup, DrawingGroupElement, Mask, MaskElement, Opacity,
-    OpacityElement, ShaderEffect, ShaderEffectElement, Shadowed, ShadowedElement,
+    CompositingGroupElement, Mask, MaskElement, Opacity, OpacityElement, ShaderEffect,
+    ShaderEffectElement, Shadowed, ShadowedElement,
 };
 pub use fixed_size::{FixedSize, FixedSizeElement};
 pub use flex::{

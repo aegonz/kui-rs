@@ -3,7 +3,6 @@
 mod animated_opacity;
 mod blur;
 mod compositing_group;
-mod drawing_group;
 mod mask;
 mod opacity;
 mod shader;
@@ -15,7 +14,6 @@ mod tests;
 pub use animated_opacity::{AnimatedOpacity, AnimatedOpacityElement};
 pub use blur::{Blur, BlurElement};
 pub use compositing_group::{CompositingGroup, CompositingGroupElement};
-pub use drawing_group::{DrawingGroup, DrawingGroupElement};
 pub use mask::{Mask, MaskElement};
 pub use opacity::{Opacity, OpacityElement};
 pub use shader::{ShaderEffect, ShaderEffectElement};
