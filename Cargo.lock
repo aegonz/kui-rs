@@ -1745,6 +1745,7 @@ dependencies = [
  "criterion",
  "futures-util",
  "image",
+ "kui-frame",
  "kui-macros",
  "kui-perf-schema",
  "lru",

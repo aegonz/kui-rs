@@ -143,6 +143,7 @@ pub mod damage;
 pub mod devtools;
 pub mod environment;
 pub mod event;
+pub mod frame;
 pub mod gesture;
 pub mod graphic;
 pub mod graphics;
