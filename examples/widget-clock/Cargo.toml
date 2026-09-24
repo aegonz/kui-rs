@@ -1,0 +1,20 @@
+[package]
+name = "widget-clock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Clock widget for KUI-based dashboard layouts"
+license.workspace = true
+repository.workspace = true
+keywords = ["clock", "time", "widget", "ui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kui.workspace = true
+kui-dashboard.workspace = true
+tokio.workspace = true
+jiff.workspace = true

@@ -1,0 +1,3002 @@
+//! Main render entry point and sub-pass runners (main pass, scissor batching, backdrop-blur composite).
+
+//! Unified tessellation-based GPU renderer.
+//!
+//! This renderer converts all primitives (rectangles, circles, lines, text) into
+//! triangles with a unified vertex format, then renders them in ordered scissor
+//! batches. This fixes z-ordering issues between different primitive types that
+//! occur with the multi-pipeline approach while keeping clipping on the GPU
+//! scissor path instead of in the fragment shader.
+//!
+//! # Architecture
+//!
+//! ```text
+//! Primitives → Tessellation → Unified Vertex Buffer → Ordered Scissor Batches
+//! ```
+//!
+//! All geometry uses the same shader and samples from a unified texture atlas:
+//! - Solid colors: UV points to white pixel region
+//! - Text glyphs: UV points to rasterized glyph in atlas
+
+use std::borrow::Cow;
+
+use wgpu::{CommandEncoder, TextureView};
+
+use crate::layout::{Rect, Size};
+
+use super::super::line_aa::LINE_AA_INV_LUT_RANGE_HALF;
+use super::super::types::{
+    BlurUniforms, LineAAUniforms, LineAAVertex, PathAAVertex, RoundedRectVertex,
+    ShaderEngineUniforms, UnifiedVertex, Uniforms,
+};
+use crate::metrics::metrics;
+use crate::render::{BoundarySlice, Primitive, PrimitiveSource};
+
+use super::batch_sort::{self, BatchKind, ClipShape, DrawBatch as BatchSortBatch, PipelineTier};
+use super::boundary_cache::CacheVersion;
+use super::draw_order;
+use super::jobs::full_screen_blur_uniforms;
+use super::occlusion;
+use super::scratch_textures::{ScratchTexture, ScratchTextureKey};
+use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect};
+use super::upload_cache;
+use super::{
+    BackdropBlurJob, BlurOutput, BufferSource, GeometryPipelineVariant, PipelineKind,
+    ShaderEffectOutput, StaticGraphicOutput, UnifiedRenderer, pixel_x_to_ndc, pixel_y_to_ndc,
+};
+
+/// Per-frame ownership of the scratch CPU buffers that `render()`
+/// tessellates into. Taken out of `UnifiedRenderer` at the top of
+/// `render` so helper methods can take `&mut self` without conflicting
+/// with the borrow of the scratch vectors; returned at the end via
+/// [`UnifiedRenderer::return_scratch_buffers`] which also runs the
+/// shrink-window update.
+struct FrameScratch {
+    vertices: Vec<UnifiedVertex>,
+    rounded_rect_vertices: Vec<RoundedRectVertex>,
+    line_aa_vertices: Vec<LineAAVertex>,
+    path_aa_vertices: Vec<PathAAVertex>,
+    indices: Vec<u32>,
+    batches: Vec<DrawBatch>,
+}
+
+/// Pipeline + buffer-source binding state carried across one
+/// `fill_main_pass` invocation. The dispatch helpers compare against
+/// `state.pipeline` / `state.source` to skip redundant `set_pipeline` /
+/// `set_vertex_buffer` calls.
+struct PassDrawState {
+    pipeline: Option<PipelineKind>,
+    /// Currently-bound buffer source. Also keys the index-buffer
+    /// binding (audit E9): the index buffer depends only on the
+    /// source (dynamic vs boundary) — unlike pipelines + vertex
+    /// buffers, which rebind per pipeline transition — so it is bound
+    /// exactly on source transitions via
+    /// [`Self::needs_index_rebind`].
+    source: Option<BufferSource>,
+    /// Most-recently-bound `DrawBatch::BoundaryGeometry` uniform
+    /// override (Wave 1 Phase 6 follow-up). Used to skip a rebind
+    /// when consecutive boundary batches share the same override
+    /// (typical case: many segments of one animated boundary).
+    boundary_uniform_override: BoundaryOverrideState,
+    /// Running per-pass draw-call counter, flushed to the global
+    /// `render_draw_calls` metric once after the pass finishes. Local
+    /// accumulation keeps the per-draw hot path out of the atomic
+    /// counter — on a 3K-draw frame, the per-`fetch_add` cost adds up.
+    draw_calls: u64,
+}
+
+impl PassDrawState {
+    /// True when switching to `source` requires (re)binding that
+    /// source's index buffer — i.e. the bound source is different (or
+    /// nothing is bound yet). Pipeline transitions within one source
+    /// keep the index buffer untouched (audit E9: the previous code
+    /// re-bound it on every pipeline transition, plus once at pass
+    /// entry).
+    fn needs_index_rebind(&self, source: BufferSource) -> bool {
+        self.source != Some(source)
+    }
+}
+
+/// Tri-state tracking the currently-bound boundary uniform override.
+/// See [`PassDrawState::boundary_uniform_override`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryOverrideState {
+    /// No boundary draw has been issued in this pass yet — the next
+    /// boundary batch must rebind unconditionally.
+    Unknown,
+    /// The frame-global default uniforms (origin_offset = 0) are
+    /// currently bound.
+    Default,
+    /// An override at the given scratch index is currently bound.
+    Override(u32),
+}
+
+impl BoundaryOverrideState {
+    /// Compare against the next batch's requested override; returns
+    /// `true` iff the bind groups currently set already match.
+    fn matches(self, requested: Option<u32>) -> bool {
+        match (self, requested) {
+            (Self::Default, None) => true,
+            (Self::Override(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn from_requested(requested: Option<u32>) -> Self {
+        match requested {
+            None => Self::Default,
+            Some(idx) => Self::Override(idx),
+        }
+    }
+}
+
+/// Scissor context shared by every dispatch site of one main-pass
+/// segment (audit C-020 regression): the pass-wide fallback scissor,
+/// the sparse-damage filter, and the actual attachment extent every
+/// emitted scissor must stay inside.
+///
+/// `full` (and every batch scissor) is built against the LOGICAL
+/// viewport at tessellation time, which is not guaranteed to match
+/// the attachment the pass encodes against — retained scissors can
+/// replay across a resize, and wrapper clips legitimately extend past
+/// the fold. `run_for_scissors` intersects with `target` at the choke
+/// point so an out-of-bounds scissor can never reach
+/// `set_scissor_rect` (wgpu validation would reject the WHOLE command
+/// buffer at submit — a black frame).
+#[derive(Clone, Copy)]
+pub(super) struct PassScissors<'a> {
+    /// Fallback scissor for batches without one: the full logical
+    /// viewport.
+    full: ScissorRect,
+    /// Sparse-damage filter; `None` = full repaint.
+    damage: Option<&'a [ScissorRect]>,
+    /// The pass's actual color-attachment rect, at origin.
+    target: ScissorRect,
+}
+
+/// Index-range info for a [`DrawBatch::BoundaryGeometry`] sub-batch.
+/// Bundled to keep `dispatch_boundary_geometry`'s arg count under
+/// clippy's `too_many_arguments` limit.
+struct BoundaryDraw {
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+    uniform_override: Option<u32>,
+    is_opaque: bool,
+    /// Phase C.1.2.5: when `true`, bind the depth-noop pipeline
+    /// variant. Always true for cache replays — boundary vertices
+    /// carry `depth = 0.0` placeholders from the legacy depth-unaware
+    /// tessellator.
+    no_depth: bool,
+}
+
+fn geometry_pipeline_kind(
+    pipeline: GeometryPipeline,
+    variant: GeometryPipelineVariant,
+) -> PipelineKind {
+    match pipeline {
+        GeometryPipeline::Unified => PipelineKind::Unified { variant },
+        GeometryPipeline::RoundedRect => PipelineKind::RoundedRect { variant },
+        GeometryPipeline::LineAA => PipelineKind::LineAA { variant },
+        GeometryPipeline::PathAA => PipelineKind::PathAA { variant },
+    }
+}
+
+/// Map the per-batch (`is_opaque`, `no_depth`) flags to a
+/// [`GeometryPipelineVariant`]. `no_depth` (Phase C.1.2.5) overrides
+/// `is_opaque`: when a batch is flagged no-depth (boundary slice
+/// replay), the depth-noop variant is always bound regardless of the
+/// per-segment opacity classification — boundary contents shouldn't
+/// write depth or be tested against it.
+fn variant_for_batch(is_opaque: bool, no_depth: bool) -> GeometryPipelineVariant {
+    if no_depth {
+        GeometryPipelineVariant::DepthNoop
+    } else if is_opaque {
+        GeometryPipelineVariant::Opaque
+    } else {
+        GeometryPipelineVariant::Translucent
+    }
+}
+
+/// Pipeline variant for promoted-boundary raster composites (audit D5).
+///
+/// The composite quad samples the boundary's snapshot texture and its
+/// uniforms carry a placeholder depth (`StaticGraphicUniforms::depth =
+/// 0.0`), not a `batch_sort` depth slot — the same situation as the
+/// boundary-slice geometry replays that `variant_for_batch` routes to
+/// `DepthNoop` via the `no_depth` flag. Binding the GreaterEqual
+/// static-graphic variant instead depth-rejected the quad wherever any
+/// opaque primitive wrote a positive depth this frame, making stable
+/// boundaries vanish exactly when promotion kicked in. Painter's-order
+/// visibility is preserved by dispatch position (the boundary barrier
+/// in `batch_sort`), exactly like the geometry replays.
+const fn raster_cache_composite_variant() -> GeometryPipelineVariant {
+    GeometryPipelineVariant::DepthNoop
+}
+
+/// Pipeline variant for group-blur and backdrop-blur composites
+/// (audit E3).
+///
+/// `vs_composite` hard-codes `position.z = 0.0` — a placeholder, not a
+/// `batch_sort` depth slot (`BlurUniforms` has no depth field). Under
+/// the GreaterEqual (Translucent) composite pipeline, the quad was
+/// depth-rejected wherever any opaque primitive with a nonzero
+/// submission index wrote a positive depth this frame: frosted panels
+/// vanished exactly over opaque content. DepthNoop (`Always` compare,
+/// no write) matches the promoted-boundary composite (audit D5) —
+/// painter-order dispatch position carries visibility, which E2's
+/// barrier-aware draw-order resolution guarantees (opaque batches
+/// never hoist across the blur's Singleton/EffectGroup barrier).
+const fn blur_composite_variant() -> GeometryPipelineVariant {
+    GeometryPipelineVariant::DepthNoop
+}
+
+/// Above this many damage rects, collapse to the union bounding box:
+/// N×K draw calls can exceed a full repaint cost at high K.
+const MAX_DAMAGE_SCISSORS: usize = 4;
+/// Collapse when the union bbox covers more than this fraction of the
+/// viewport; per-rect scissors save less fragment work than they add draws.
+const DAMAGE_UNION_RATIO: f32 = 0.6;
+
+/// Do any two of these scissors share a pixel?
+///
+/// Cheap pairwise test (K is bounded by [`MAX_DAMAGE_SCISSORS`]) that
+/// lets the common non-overlapping case skip
+/// [`decompose_disjoint_scissors`] and keep its scissors byte-identical
+/// to the per-rect mapping.
+fn scissors_overlap(scissors: &[ScissorRect]) -> bool {
+    scissors
+        .iter()
+        .enumerate()
+        .any(|(i, a)| scissors[i + 1..].iter().any(|b| a.intersect(*b).is_some()))
+}
+
+/// Rewrite a set of possibly-overlapping scissors into an equivalent
+/// set that covers exactly the same pixels with **no pixel in two
+/// rects**.
+///
+/// This is the correctness guarantee `run_for_scissors` needs:
+/// it dispatches every batch once per intersecting damage scissor, so a
+/// translucent primitive lying under two overlapping scissors is
+/// alpha-composited twice on a partial-repaint frame — each scissor
+/// edge becoming a discrete alpha step (client-app's forming-candle
+/// swell halo rendering as nested translucent rectangles where the
+/// last-price row and crosshair strips cross it). Opaque content hides
+/// the bug because a second `Src` write is idempotent.
+///
+/// Classic band decomposition: cut at every distinct y edge, then
+/// inside each horizontal band merge the covered x intervals into
+/// maximal spans. Because every band edge is a rect edge, a rect either
+/// spans a band completely or misses it. Vertically adjacent bands with
+/// identical spans are re-merged so the everyday shapes (disjoint
+/// rects, a crosshair) stay at a handful of scissors instead of one per
+/// band.
+fn decompose_disjoint_scissors(scissors: &[ScissorRect]) -> Vec<ScissorRect> {
+    if scissors.len() < 2 {
+        return scissors.to_vec();
+    }
+
+    let mut edges: Vec<u32> = Vec::with_capacity(scissors.len() * 2);
+    for scissor in scissors {
+        edges.push(scissor.y);
+        edges.push(scissor.bottom());
+    }
+    edges.sort_unstable();
+    edges.dedup();
+
+    let mut out: Vec<ScissorRect> = Vec::new();
+    // Index range in `out` holding the previously emitted band, so a
+    // band with the same spans can grow those rects instead of adding
+    // new ones.
+    let mut prev_band = 0..0;
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+
+    for pair in edges.windows(2) {
+        let (top, bottom) = (pair[0], pair[1]);
+        spans.clear();
+        for scissor in scissors
+            .iter()
+            .filter(|s| s.y <= top && s.bottom() >= bottom)
+        {
+            spans.push((scissor.x, scissor.right()));
+        }
+        if spans.is_empty() {
+            continue;
+        }
+        spans.sort_unstable();
+        // Merge overlapping *and* touching intervals — touching spans
+        // are disjoint either way, but merging keeps the scissor count
+        // (and therefore the draw-call count) down.
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for &(start, end) in &spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+
+        let extends_previous = prev_band.len() == merged.len()
+            && out[prev_band.clone()]
+                .iter()
+                .zip(&merged)
+                .all(|(rect, &(start, end))| {
+                    rect.x == start && rect.right() == end && rect.bottom() == top
+                });
+        if extends_previous {
+            for rect in &mut out[prev_band.clone()] {
+                rect.height += bottom - top;
+            }
+        } else {
+            let band_start = out.len();
+            out.extend(merged.iter().map(|&(start, end)| ScissorRect {
+                x: start,
+                y: top,
+                width: end - start,
+                height: bottom - top,
+            }));
+            prev_band = band_start..out.len();
+        }
+    }
+
+    out
+}
+
+/// Filter `damage_rects` through `ScissorRect::from_clip`, dropping any
+/// rect that misses the viewport and substituting the full-viewport
+/// scissor when the rect entirely contains the viewport. Returns `None`
+/// if `damage_rects` is `None` (full-viewport repaint).
+///
+/// When there are more than [`MAX_DAMAGE_SCISSORS`] rects, or their union
+/// bounding box covers more than [`DAMAGE_UNION_RATIO`] of the viewport,
+/// collapses to a single scissor equal to the clamped union bbox.
+///
+/// The scissors handed to the pass are always pixel-disjoint: damage
+/// rects may overlap (`DamageRegion::coalesce_overlaps` deliberately
+/// keeps crossing strips separate), and `run_for_scissors` draws each
+/// batch once per intersecting scissor, so overlap would composite
+/// translucent content more than once per frame. Overlapping sets go
+/// through [`decompose_disjoint_scissors`]; if that decomposition needs
+/// more than [`MAX_DAMAGE_SCISSORS`] rects, we collapse to the union
+/// bbox instead (one scissor is trivially disjoint).
+fn compute_damage_scissors(
+    viewport: Size,
+    damage_rects: Option<&[Rect]>,
+    full_scissor: ScissorRect,
+) -> Option<Vec<ScissorRect>> {
+    let scissors = damage_rects.map(|rects| {
+        // Compute the union bounding box over all damage rects.
+        let union = rects.iter().fold(Option::<[f32; 4]>::None, |acc, r| {
+            let entry = [r.left(), r.top(), r.right(), r.bottom()];
+            Some(match acc {
+                None => entry,
+                Some([l, t, r2, b]) => [
+                    l.min(entry[0]),
+                    t.min(entry[1]),
+                    r2.max(entry[2]),
+                    b.max(entry[3]),
+                ],
+            })
+        });
+
+        // Base the area test on the COVERED area (sum of the individual
+        // rect areas), not the union bounding box. Two thin perpendicular
+        // strips (e.g. a chart crosshair) have a viewport-spanning union
+        // bbox but a small covered area; collapsing them to the bbox would
+        // force a full repaint. The summed covered area stays small, so the
+        // per-rect path is kept. (The collapse branch below still uses the
+        // union bbox to build the single collapsed scissor.)
+        let should_collapse = rects.len() > MAX_DAMAGE_SCISSORS || {
+            let viewport_area = viewport.width * viewport.height;
+            let covered_area: f32 = rects
+                .iter()
+                .map(|r| (r.right() - r.left()).max(0.0) * (r.bottom() - r.top()).max(0.0))
+                .sum();
+            viewport_area > 0.0 && covered_area / viewport_area > DAMAGE_UNION_RATIO
+        };
+
+        let collapsed = || match union {
+            None => vec![],
+            Some(bbox) => match ScissorRect::from_clip(bbox, viewport) {
+                ClipScissor::Unclipped => vec![full_scissor],
+                ClipScissor::Clipped(scissor) => vec![scissor],
+                ClipScissor::Culled => vec![],
+            },
+        };
+
+        if should_collapse {
+            collapsed()
+        } else {
+            let per_rect = rects
+                .iter()
+                .filter_map(|rect| {
+                    match ScissorRect::from_clip(
+                        [rect.left(), rect.top(), rect.right(), rect.bottom()],
+                        viewport,
+                    ) {
+                        ClipScissor::Unclipped => Some(full_scissor),
+                        ClipScissor::Clipped(scissor) => Some(scissor),
+                        ClipScissor::Culled => None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            // Overlap is decided in *scissor* space, after the
+            // floor/ceil pixel snapping in `from_clip` — two damage
+            // rects that only abut in float space can still share a
+            // pixel row once snapped.
+            if !scissors_overlap(&per_rect) {
+                per_rect
+            } else {
+                let disjoint = decompose_disjoint_scissors(&per_rect);
+                if disjoint.len() > MAX_DAMAGE_SCISSORS {
+                    collapsed()
+                } else {
+                    disjoint
+                }
+            }
+        }
+    });
+    metrics().record_render_damage_scissors(
+        scissors
+            .as_ref()
+            .map_or(1, |scissors| scissors.len() as u64),
+    );
+    scissors
+}
+
+impl UnifiedRenderer {
+    /// Render primitives to the given texture view.
+    ///
+    /// `target_texture` is the underlying texture for `view`. It is required
+    /// for backdrop-blur primitives, which sample the framebuffer behind a
+    /// surface via `copy_texture_to_texture`. The texture must have
+    /// `TextureUsages::COPY_SRC` set; if no backdrop-blur primitives are
+    /// present in `primitives`, `target_texture` is unused and may be any
+    /// texture (the unified pass does not sample it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        target_texture: &wgpu::Texture,
+        primitives: &[Primitive],
+        viewport: Size,
+        scale_factor: f32,
+        damage_rects: Option<&[Rect]>,
+        boundary_slices: &[BoundarySlice],
+    ) {
+        self.render_source(
+            encoder,
+            view,
+            target_texture,
+            primitives,
+            viewport,
+            scale_factor,
+            damage_rects,
+            boundary_slices,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_source<S: PrimitiveSource + ?Sized>(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        target_texture: &wgpu::Texture,
+        source: &S,
+        viewport: Size,
+        scale_factor: f32,
+        damage_rects: Option<&[Rect]>,
+        boundary_slices: &[BoundarySlice],
+    ) {
+        profiling::scope!("unified::render");
+        debug_assert!(
+            boundary_slices.is_empty() || source.as_slice().is_some(),
+            "boundary slices require a contiguous primitive slice"
+        );
+
+        // All dispatch routes through `render_source_v2` after Phase
+        // C.3.3 removed the legacy gated path. Sources that don't
+        // expose a contiguous primitive slice (today: only
+        // `DisplayListReplay`) materialize into a per-renderer scratch
+        // Vec so v2's slice-based occlusion + `batch_sort` +
+        // `draw_order` pipeline can index it. The materialization is a
+        // one-time clone of each `Primitive` (most variants share
+        // `Arc`-backed payloads, so the per-element cost is bounded);
+        // the Vec itself is reused across frames.
+        if let Some(primitives) = source.as_slice() {
+            self.render_source_v2(
+                encoder,
+                view,
+                target_texture,
+                primitives,
+                viewport,
+                scale_factor,
+                damage_rects,
+                boundary_slices,
+            );
+        } else {
+            let mut materialized = std::mem::take(&mut self.scratch_materialized_source);
+            materialized.clear();
+            source.visit_primitives(&mut |primitive| materialized.push(primitive.clone()));
+            self.render_source_v2(
+                encoder,
+                view,
+                target_texture,
+                &materialized,
+                viewport,
+                scale_factor,
+                damage_rects,
+                boundary_slices,
+            );
+            self.scratch_materialized_source = materialized;
+        }
+    }
+
+    #[allow(dead_code)]
+    fn update_viewport_uniforms(&mut self, viewport: Size) {
+        let uniforms = Uniforms {
+            viewport_size: [viewport.width, viewport.height],
+            origin_offset: [0.0, 0.0],
+        };
+        let uniform_array = [uniforms];
+        let uniform_bytes: &[u8] = bytemuck::cast_slice(&uniform_array);
+        if upload_cache::UploadCache::slot_skips(&mut self.upload_cache.uniforms, uniform_bytes) {
+            self.upload_cache.skips += 1;
+        } else {
+            self.queue
+                .write_buffer(&self.uniform_buffer, 0, uniform_bytes);
+            self.upload_cache.writes += 1;
+        }
+    }
+
+    /// Invalidate the per-`RepaintBoundary` geometry cache wholesale when
+    /// any cache-version lane (viewport / scale / atlas generation) drifts.
+    /// The cached vertices embed pixel positions and atlas UVs tied to the
+    /// snapshot-time values; replaying them against changed values would
+    /// render at the wrong size, sample the wrong texels, or both.
+    fn invalidate_stale_boundary_cache(
+        &mut self,
+        viewport: Size,
+        scale_factor: f32,
+    ) -> CacheVersion {
+        let cache_version = CacheVersion::new(viewport, scale_factor, self.atlas.generation());
+        if let Some((_, any)) = self.boundary_geometry_cache.iter().next()
+            && any.version != cache_version
+        {
+            self.boundary_geometry_cache.clear();
+            // ADR-002: the raster cache piggybacks on the boundary
+            // geometry cache's version invariant — its snapshots
+            // embed scale_factor (via the pixel-space dest_rect) and
+            // atlas UVs (text/image content). When CacheVersion
+            // drifts, every cached snapshot is stale. Drop them all.
+            self.boundary_raster_cache.clear();
+        }
+        cache_version
+    }
+
+    fn take_scratch_buffers(&mut self) -> FrameScratch {
+        let mut s = FrameScratch {
+            vertices: std::mem::take(&mut self.scratch_vertices),
+            rounded_rect_vertices: std::mem::take(&mut self.scratch_rounded_rect_vertices),
+            line_aa_vertices: std::mem::take(&mut self.scratch_line_aa_vertices),
+            path_aa_vertices: std::mem::take(&mut self.scratch_path_aa_vertices),
+            indices: std::mem::take(&mut self.scratch_indices),
+            batches: std::mem::take(&mut self.scratch_batches),
+        };
+        s.vertices.clear();
+        s.rounded_rect_vertices.clear();
+        s.line_aa_vertices.clear();
+        s.path_aa_vertices.clear();
+        s.indices.clear();
+        s.batches.clear();
+        s
+    }
+
+    fn return_scratch_buffers(&mut self, scratch: FrameScratch) {
+        let v_used = scratch.vertices.len();
+        let rr_v_used = scratch.rounded_rect_vertices.len();
+        let la_v_used = scratch.line_aa_vertices.len();
+        let pa_v_used = scratch.path_aa_vertices.len();
+        let i_used = scratch.indices.len();
+        let b_used = scratch.batches.len();
+        self.scratch_vertices = scratch.vertices;
+        self.scratch_rounded_rect_vertices = scratch.rounded_rect_vertices;
+        self.scratch_line_aa_vertices = scratch.line_aa_vertices;
+        self.scratch_path_aa_vertices = scratch.path_aa_vertices;
+        self.scratch_indices = scratch.indices;
+        self.scratch_batches = scratch.batches;
+        self.update_scratch_shrink_window(v_used, rr_v_used, la_v_used, pa_v_used, i_used, b_used);
+    }
+
+    fn discard_pending_offscreen_jobs(&mut self) {
+        self.scratch_blur_jobs.clear();
+        self.scratch_static_graphic_jobs.clear();
+        self.scratch_shader_paint_jobs.clear();
+        self.scratch_shader_effect_jobs.clear();
+    }
+
+    fn record_non_empty_render_metrics(&self, primitives_len: usize, scratch: &FrameScratch) {
+        let vertex_count = scratch.vertices.len();
+        let rounded_rect_vertex_count = scratch.rounded_rect_vertices.len();
+        let line_aa_vertex_count = scratch.line_aa_vertices.len();
+        let path_aa_vertex_count = scratch.path_aa_vertices.len();
+        let index_count = scratch.indices.len();
+        let upload_bytes = std::mem::size_of::<Uniforms>()
+            + vertex_count * std::mem::size_of::<UnifiedVertex>()
+            + rounded_rect_vertex_count * std::mem::size_of::<RoundedRectVertex>()
+            + line_aa_vertex_count * std::mem::size_of::<LineAAVertex>()
+            + path_aa_vertex_count * std::mem::size_of::<PathAAVertex>()
+            + index_count * std::mem::size_of::<u32>();
+        metrics().record_render(
+            primitives_len as u64,
+            (vertex_count + rounded_rect_vertex_count + line_aa_vertex_count + path_aa_vertex_count)
+                as u64,
+            index_count as u64,
+            upload_bytes as u64,
+        );
+    }
+
+    fn ensure_buffer_capacities(&mut self, scratch: &FrameScratch) {
+        self.ensure_vertex_capacity(scratch.vertices.len());
+        self.ensure_rounded_rect_vertex_capacity(scratch.rounded_rect_vertices.len());
+        self.ensure_line_aa_vertex_capacity(scratch.line_aa_vertices.len());
+        self.ensure_path_aa_vertex_capacity(scratch.path_aa_vertices.len());
+        self.ensure_index_capacity(scratch.indices.len());
+    }
+
+    /// Update the line-AA uniforms each frame so the shader knows the
+    /// current viewport (for the NDC transform) and the LUT half-range
+    /// (for the d_perp → texel coordinate mapping).
+    fn upload_line_aa_uniforms(&mut self, viewport: Size) {
+        let line_aa_uniforms =
+            LineAAUniforms::new(viewport.width, viewport.height, LINE_AA_INV_LUT_RANGE_HALF);
+        let line_aa_uniform_array = [line_aa_uniforms];
+        let line_aa_uniform_bytes: &[u8] = bytemuck::cast_slice(&line_aa_uniform_array);
+        if upload_cache::UploadCache::slot_skips(
+            &mut self.upload_cache.line_aa_uniforms,
+            line_aa_uniform_bytes,
+        ) {
+            self.upload_cache.skips += 1;
+        } else {
+            self.queue
+                .write_buffer(&self.line_aa_uniform_buffer, 0, line_aa_uniform_bytes);
+            self.upload_cache.writes += 1;
+        }
+    }
+
+    fn apply_upload_delta(
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        bytes: &[u8],
+        slot: &mut Vec<u8>,
+        writes: &mut u64,
+        skips: &mut u64,
+    ) {
+        match upload_cache::UploadCache::slot_delta(slot, bytes) {
+            upload_cache::UploadDelta::Skip => *skips += 1,
+            upload_cache::UploadDelta::Full => {
+                queue.write_buffer(buffer, 0, bytes);
+                *writes += 1;
+            }
+            upload_cache::UploadDelta::Range { offset, len } => {
+                queue.write_buffer(buffer, offset as u64, &bytes[offset..offset + len]);
+                *writes += 1;
+            }
+        }
+    }
+
+    fn upload_vertex_buffers(&mut self, scratch: &FrameScratch) {
+        profiling::scope!("unified::write_vertex_buffers");
+        if !scratch.vertices.is_empty() {
+            Self::apply_upload_delta(
+                &self.queue,
+                &self.vertex_buffer,
+                bytemuck::cast_slice(&scratch.vertices),
+                &mut self.upload_cache.vertices,
+                &mut self.upload_cache.writes,
+                &mut self.upload_cache.skips,
+            );
+        }
+        if !scratch.rounded_rect_vertices.is_empty() {
+            Self::apply_upload_delta(
+                &self.queue,
+                &self.rounded_rect_vertex_buffer,
+                bytemuck::cast_slice(&scratch.rounded_rect_vertices),
+                &mut self.upload_cache.rounded_rect_vertices,
+                &mut self.upload_cache.writes,
+                &mut self.upload_cache.skips,
+            );
+        }
+        if !scratch.line_aa_vertices.is_empty() {
+            Self::apply_upload_delta(
+                &self.queue,
+                &self.line_aa_vertex_buffer,
+                bytemuck::cast_slice(&scratch.line_aa_vertices),
+                &mut self.upload_cache.line_aa_vertices,
+                &mut self.upload_cache.writes,
+                &mut self.upload_cache.skips,
+            );
+        }
+        if !scratch.path_aa_vertices.is_empty() {
+            Self::apply_upload_delta(
+                &self.queue,
+                &self.path_aa_vertex_buffer,
+                bytemuck::cast_slice(&scratch.path_aa_vertices),
+                &mut self.upload_cache.path_aa_vertices,
+                &mut self.upload_cache.writes,
+                &mut self.upload_cache.skips,
+            );
+        }
+        Self::apply_upload_delta(
+            &self.queue,
+            &self.index_buffer,
+            bytemuck::cast_slice(&scratch.indices),
+            &mut self.upload_cache.indices,
+            &mut self.upload_cache.writes,
+            &mut self.upload_cache.skips,
+        );
+    }
+
+    /// Dispatch offscreen jobs (static graphics / blur / shader-effect) and
+    /// walk the main batches list, splitting the main pass at each
+    /// `BackdropBlurComposite` boundary. Each segment runs as one render
+    /// pass; at each boundary the framebuffer rect is blurred and
+    /// composited back, then a new sub-pass with `LoadOp::Load` resumes.
+    #[allow(clippy::too_many_arguments)]
+    fn run_main_passes_with_backdrop_blur(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        target_texture: &wgpu::Texture,
+        viewport: Size,
+        batches: &[DrawBatch],
+        full_scissor: ScissorRect,
+        damage_scissors: Option<&[ScissorRect]>,
+    ) {
+        // The main pass needs a `Depth32Float` attachment for the
+        // opaque-reject path. Cached across frames at the target
+        // texture's pixel size — recreating is free if the size hasn't
+        // changed.
+        let target_size = target_texture.size();
+        let depth_view = Some(self.ensure_depth_view(target_size.width, target_size.height));
+        // audit C-020 regression: the ACTUAL attachment extent for
+        // every scissor set in this pass. `viewport` is the logical
+        // tessellation-time size and may disagree with the texture the
+        // encoder targets; `run_for_scissors` clamps against this.
+        let scissors = PassScissors {
+            full: full_scissor,
+            damage: damage_scissors,
+            target: ScissorRect {
+                x: 0,
+                y: 0,
+                width: target_size.width,
+                height: target_size.height,
+            },
+        };
+
+        // ADR-002: capture all pending boundary raster snapshot jobs
+        // BEFORE anything else. Each job renders the boundary's
+        // retained tessellation into a scratch texture, then inserts
+        // into `boundary_raster_cache`. The promotion flag is flipped
+        // here so a *future* frame's emission swap will engage; this
+        // frame still draws the boundary via `BoundaryGeometry`
+        // batches already in the batch list.
+        let raster_capture_jobs = std::mem::take(&mut self.scratch_boundary_raster_capture_jobs);
+        self.render_boundary_raster_capture_jobs(encoder, &raster_capture_jobs);
+
+        // Take ownership of pending offscreen jobs so the borrow checker is
+        // happy when we hand `&self` to the helpers.
+        let mut static_graphic_jobs = std::mem::take(&mut self.scratch_static_graphic_jobs);
+        let static_graphic_outputs =
+            self.render_static_graphic_jobs(encoder, viewport, &static_graphic_jobs);
+        let mut blur_jobs = std::mem::take(&mut self.scratch_blur_jobs);
+        let blur_outputs = self.render_blur_jobs(encoder, viewport, &blur_jobs);
+        let mut shader_effect_jobs = std::mem::take(&mut self.scratch_shader_effect_jobs);
+        let shader_effect_outputs =
+            self.render_shader_effect_jobs(encoder, viewport, &shader_effect_jobs);
+
+        let backdrop_blur_jobs = std::mem::take(&mut self.scratch_backdrop_blur_jobs);
+
+        let mut segment_start = 0_usize;
+        for batch_index in 0..=batches.len() {
+            let is_boundary = batch_index == batches.len()
+                || matches!(
+                    batches.get(batch_index),
+                    Some(DrawBatch::BackdropBlurComposite { .. })
+                );
+            if !is_boundary {
+                continue;
+            }
+
+            self.render_geometry_segment(
+                encoder,
+                view,
+                depth_view.as_deref(),
+                &batches[segment_start..batch_index],
+                scissors,
+                &static_graphic_outputs,
+                &blur_outputs,
+                &shader_effect_outputs,
+            );
+
+            if let Some(DrawBatch::BackdropBlurComposite {
+                job_index,
+                dest_rect,
+                source_rect,
+                radius,
+                scissor,
+            }) = batches.get(batch_index).copied()
+                && let Some(job) = backdrop_blur_jobs.get(job_index)
+            {
+                Self::run_for_scissors(scissors, scissor, |scissor| {
+                    self.run_backdrop_blur_composite(
+                        encoder,
+                        view,
+                        depth_view.as_deref(),
+                        target_texture,
+                        viewport,
+                        job,
+                        dest_rect,
+                        source_rect,
+                        radius,
+                        scissor,
+                    );
+                });
+            }
+
+            segment_start = batch_index + 1;
+        }
+
+        // Return scratch textures to the pool now that the encoder has
+        // captured their last use.
+        for output in blur_outputs {
+            self.scratch_textures.release(output.final_texture);
+        }
+        for output in shader_effect_outputs {
+            self.scratch_textures.release(output.final_texture);
+        }
+        blur_jobs.clear();
+        self.scratch_blur_jobs = blur_jobs;
+        static_graphic_jobs.clear();
+        self.scratch_static_graphic_jobs = static_graphic_jobs;
+        self.scratch_shader_paint_jobs.clear();
+        shader_effect_jobs.clear();
+        self.scratch_shader_effect_jobs = shader_effect_jobs;
+        // ADR-002: the per-frame raster composite job list is rebuilt
+        // by the next frame's tessellation. The capture-job Vec was
+        // already consumed by `render_boundary_raster_capture_jobs`.
+        self.scratch_boundary_raster_composite_jobs.clear();
+        // Wave 1 Phase 6 follow-up: per-frame uniform overrides for
+        // animated-boundary pre-promotion replay. Bind groups + their
+        // backing buffers are dropped here; the next frame rebuilds
+        // exactly what it needs.
+        self.scratch_boundary_uniform_overrides.clear();
+    }
+
+    /// Complete renderer-owned maintenance after a submitted frame.
+    ///
+    /// Called by [`Surface::render_primitives_with_damage`](crate::graphics::Surface)
+    /// after `queue.submit(...)` so stale retained boundary resources can be
+    /// reclaimed without extending their lifetime into a later frame.
+    pub fn finalize_frame(&mut self) {
+        // Advance GPU pass timing without blocking: start the tagged frame's
+        // completion watch, resolve an earlier timed frame the GPU has
+        // completed, and collect landed readbacks.
+        #[cfg(feature = "gpu-timing")]
+        self.gpu_pass_timer.end_frame(&self.device, &self.queue);
+        // Drop boundary-cache entries that weren't touched this frame.
+        // A boundary that doesn't appear in this frame's slice stream
+        // (because its parent was unmounted, hidden, or restructured)
+        // shouldn't keep its retained tessellation alive indefinitely.
+        // Each dropped entry returns its GPU vertex + index slots so
+        // the boundary buffers' allocators can reuse them.
+        let current = self.frame_counter;
+        let stale_ids: Vec<crate::interaction::ElementId> = self
+            .boundary_geometry_cache
+            .iter()
+            .filter(|(_, entry)| entry.last_used_frame != current)
+            .map(|(id, _)| *id)
+            .collect();
+        let _n_dropped = stale_ids.len();
+        for id in stale_ids {
+            if let Some(entry) = self.boundary_geometry_cache.remove(&id) {
+                for segment in &entry.segments {
+                    self.boundary_buffers
+                        .free_vertex(segment.pipeline, segment.vertex_slot);
+                    self.boundary_buffers.free_index(segment.index_slot);
+                }
+            }
+            // ADR-002: a boundary that drops out of the geometry cache
+            // also drops out of the raster cache — its snapshot would
+            // never be composited again (no live BoundaryGeometryCache
+            // entry to flip `raster_promoted` against), and the
+            // snapshot's bytes are pure leak.
+            self.boundary_raster_cache.remove(id);
+        }
+
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+    }
+
+    /// Tag the timed passes of the next submitted frame with `frame_id`
+    /// (`gpu-timing`). `Compositor::composite` calls this for every frame.
+    /// An offscreen caller, such as a T2 runner, calls it before `render`,
+    /// then submits and calls `finalize_frame`, on a device created with
+    /// `TIMESTAMP_QUERY`.
+    ///
+    /// Frames are sampled. At most one timed frame is in flight, so while an
+    /// earlier timed frame has not yet been resolved, this frame runs
+    /// untimed:
+    /// - 1 frame in 2 is timed when frames are paced (the GPU finishes each
+    ///   frame before the next one);
+    /// - roughly 1 in 3 when they are not, with two or three frames in
+    ///   flight as a swapchain allows;
+    /// - far fewer in unbounded bursts that outrun the GPU.
+    ///
+    /// Compute GPU percentiles over the frames that report. For per-frame
+    /// GPU budgets, pace the frames: a pass that starts while the GPU is
+    /// still busy with earlier frames overlaps that work and reads longer.
+    /// Queries are resolved only after the GPU has completed the frame,
+    /// because on Apple Metal a resolve in the frame's own command buffer
+    /// races the pass's end timestamp and reads `end < begin`.
+    #[cfg(feature = "gpu-timing")]
+    pub fn begin_gpu_timing_frame(&mut self, frame_id: u64) {
+        self.gpu_pass_timer.begin_frame(frame_id);
+    }
+
+    /// Drop the GPU-timing tag of a frame that recorded no timed pass, such
+    /// as one the surface skipped at acquire (`gpu-timing`).
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn cancel_gpu_timing_frame(&mut self) {
+        self.gpu_pass_timer.cancel_frame();
+    }
+
+    /// Move finished main-pass GPU timings into `out` (`gpu-timing`). A
+    /// timed frame's result arrives about two frames after its submit, as
+    /// later frames run `finalize_frame`, or after
+    /// [`Self::flush_gpu_timing`].
+    #[cfg(feature = "gpu-timing")]
+    pub fn drain_gpu_frame_timings(&mut self, out: &mut Vec<crate::metrics::GpuFrameTiming>) {
+        self.gpu_pass_timer.drain_finished(out);
+    }
+
+    /// Finish GPU timing for every frame submitted so far (`gpu-timing`).
+    /// It waits for the timed frame in flight, resolves its queries and
+    /// waits for their readback, so that its result is drainable with
+    /// [`Self::drain_gpu_frame_timings`].
+    ///
+    /// This is for headless callers, such as the kui-canary T2 runner,
+    /// after their last frame's `finalize_frame`. It blocks on the GPU
+    /// (`device.poll` with a wait of at most 10 s each time), so a windowed
+    /// render thread never calls it. There, later frames resolve and collect
+    /// without blocking. `device` must be the device this renderer was
+    /// created with.
+    #[cfg(feature = "gpu-timing")]
+    pub fn flush_gpu_timing(&mut self, device: &wgpu::Device) {
+        debug_assert!(
+            *device == *self.device,
+            "flush_gpu_timing needs the renderer's own device"
+        );
+        self.gpu_pass_timer.flush(device, &self.queue);
+    }
+
+    /// Whether main-pass GPU timing is active on this renderer's device.
+    #[cfg(feature = "gpu-timing")]
+    pub const fn gpu_timing_status(&self) -> crate::metrics::GpuTimingStatus {
+        self.gpu_pass_timer.status()
+    }
+
+    /// Render one contiguous segment of draw batches as a single render
+    /// pass with `LoadOp::Load` (so we can stack on top of any prior
+    /// segment plus any backdrop-blur composite).
+    ///
+    /// `depth_view` is always `Some` after Phase C.3.3 — the dispatch
+    /// path uses depth for opaque-reject and every shape pipeline
+    /// declares a matching depth-stencil state. The `Option` is
+    /// retained so the offscreen scratch passes (which need no depth)
+    /// can pass `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_geometry_segment(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        depth_view: Option<&TextureView>,
+        batches: &[DrawBatch],
+        scissors: PassScissors<'_>,
+        static_graphic_outputs: &[StaticGraphicOutput],
+        blur_outputs: &[BlurOutput],
+        shader_effect_outputs: &[ShaderEffectOutput],
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+        profiling::scope!("unified::render_geometry_segment");
+
+        let depth_stencil_attachment =
+            depth_view.map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    // Clear to far plane: `GreaterEqual` compare passes
+                    // for every primitive's depth in `[0, 1)`.
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            });
+
+        let pass_descriptor = wgpu::RenderPassDescriptor {
+            label: Some("kui_unified_render_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        };
+
+        #[cfg(not(feature = "gpu-timing"))]
+        {
+            let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
+            self.fill_main_pass(
+                &mut render_pass,
+                batches,
+                scissors,
+                static_graphic_outputs,
+                blur_outputs,
+                shader_effect_outputs,
+            );
+        }
+        // `scoped_render_pass` takes `&self`, so the closure can re-borrow
+        // `self` for `fill_main_pass`.
+        #[cfg(feature = "gpu-timing")]
+        self.gpu_pass_timer
+            .scoped_render_pass(encoder, pass_descriptor, |render_pass| {
+                self.fill_main_pass(
+                    render_pass,
+                    batches,
+                    scissors,
+                    static_graphic_outputs,
+                    blur_outputs,
+                    shader_effect_outputs,
+                );
+            });
+    }
+
+    /// Drive one main pass — bind pipelines, set scissors, issue draw calls.
+    ///
+    /// Extracted from [`render_geometry_segment`] so the gpu-timing-on and
+    /// gpu-timing-off paths share one body. Takes `&self` because every
+    /// resource referenced here (pipelines, bind groups, vertex buffers,
+    /// shader-paint scratch jobs) is read-only at draw time.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn fill_main_pass(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        batches: &[DrawBatch],
+        scissors: PassScissors<'_>,
+        static_graphic_outputs: &[StaticGraphicOutput],
+        blur_outputs: &[BlurOutput],
+        shader_effect_outputs: &[ShaderEffectOutput],
+    ) {
+        // No entry-point index-buffer bind (audit E9): the first
+        // geometry/boundary dispatch binds its source's index buffer
+        // via the `needs_index_rebind` transition check; composite
+        // dispatches never read it.
+        let mut state = PassDrawState {
+            pipeline: None,
+            source: None,
+            boundary_uniform_override: BoundaryOverrideState::Unknown,
+            draw_calls: 0,
+        };
+        // Track pipeline rebinds across the batch loop so the per-pass
+        // summary can report how many GPU `set_pipeline` calls the
+        // dispatch state machine actually issued (vs. how many it
+        // elided via the `state.pipeline` cache).
+        let mut last_pipeline: Option<PipelineKind> = None;
+
+        for batch in batches {
+            match *batch {
+                DrawBatch::Geometry {
+                    pipeline,
+                    scissor,
+                    is_opaque,
+                    no_depth,
+                    start_index,
+                    end_index,
+                } => self.dispatch_geometry(
+                    render_pass,
+                    scissors,
+                    &mut state,
+                    pipeline,
+                    scissor,
+                    is_opaque,
+                    no_depth,
+                    start_index..end_index,
+                ),
+                DrawBatch::BoundaryGeometry {
+                    pipeline,
+                    scissor,
+                    is_opaque,
+                    first_index,
+                    index_count,
+                    base_vertex,
+                    uniform_override,
+                } => self.dispatch_boundary_geometry(
+                    render_pass,
+                    scissors,
+                    &mut state,
+                    pipeline,
+                    scissor,
+                    BoundaryDraw {
+                        first_index,
+                        index_count,
+                        base_vertex,
+                        uniform_override,
+                        is_opaque,
+                        // Phase C.1.2.5: cache replay vertices carry
+                        // `depth = 0.0` placeholders — always route
+                        // through the depth-noop pipeline variant so
+                        // they paint regardless of pre-slice depth-
+                        // buffer contents.
+                        no_depth: true,
+                    },
+                ),
+                DrawBatch::BlurComposite {
+                    job_index, scissor, ..
+                } => {
+                    let Some(composite) = blur_outputs.get(job_index) else {
+                        continue;
+                    };
+                    self.dispatch_blur_composite(
+                        render_pass,
+                        scissors,
+                        &mut state,
+                        scissor,
+                        composite,
+                    );
+                }
+                DrawBatch::StaticGraphicComposite {
+                    job_index, scissor, ..
+                } => {
+                    let Some(composite) = static_graphic_outputs.get(job_index) else {
+                        continue;
+                    };
+                    self.dispatch_static_graphic_composite(
+                        render_pass,
+                        scissors,
+                        &mut state,
+                        scissor,
+                        composite,
+                    );
+                }
+                // Boundaries are stripped by the segment splitter; if
+                // one slipped through, skip rather than panic.
+                DrawBatch::BackdropBlurComposite { .. } => {}
+                DrawBatch::ShaderPaint {
+                    job_index, scissor, ..
+                } => {
+                    self.dispatch_shader_paint(
+                        render_pass,
+                        scissors,
+                        &mut state,
+                        scissor,
+                        job_index,
+                    );
+                }
+                DrawBatch::ShaderEffectComposite {
+                    job_index, scissor, ..
+                } => {
+                    let Some(output) = shader_effect_outputs.get(job_index) else {
+                        continue;
+                    };
+                    self.dispatch_shader_effect_composite(
+                        render_pass,
+                        scissors,
+                        &mut state,
+                        scissor,
+                        output,
+                    );
+                }
+                DrawBatch::RasterCacheComposite {
+                    job_index, scissor, ..
+                } => {
+                    let Some(job) = self.scratch_boundary_raster_composite_jobs.get(job_index)
+                    else {
+                        continue;
+                    };
+                    self.dispatch_raster_cache_composite(
+                        render_pass,
+                        scissors,
+                        &mut state,
+                        scissor,
+                        job,
+                    );
+                }
+            }
+            // The dispatch helpers update `state.pipeline` only when they
+            // issue a `set_pipeline`. A change between iterations is a real
+            // GPU pipeline switch; shader/composite arms reset it to `None`,
+            // which also counts as a switch away from the bound geometry
+            // pipeline.
+            if state.pipeline != last_pipeline {
+                last_pipeline = state.pipeline;
+            }
+        }
+        // Flush the locally-accumulated draw-call counter to the global
+        // atomic once at end-of-pass. Per-call atomic adds were measured
+        // at ~400 µs on a 3K-draw frame (chart_grid_stress, macOS Metal,
+        // metrics feature enabled); a single end-of-pass flush keeps the
+        // hot path out of the contended counter.
+        metrics().inc_render_draw_calls(state.draw_calls);
+    }
+
+    /// Bind the geometry pipeline + groups + vertex buffer for the
+    /// dynamic per-frame vertex/index source.
+    ///
+    /// `variant` selects between the three pipeline variants built in
+    /// B.5.3 / C.1.2.5:
+    /// - [`GeometryPipelineVariant::Opaque`] (`Src` blend, depth-write
+    ///   enabled) — participates in early-Z rejection against the
+    ///   depth buffer.
+    /// - [`GeometryPipelineVariant::Translucent`] (`SrcOver` blend, no
+    ///   depth-write) — preserves the painter's-order alpha-composite
+    ///   contract while still reading depth.
+    /// - [`GeometryPipelineVariant::DepthNoop`] (alpha blend, no
+    ///   depth-write, `Always` depth compare) — paints regardless of
+    ///   depth. Used by the snapshot path's just-tessellated boundary
+    ///   slice batches whose vertices carry `depth = 0.0`
+    ///   placeholders.
+    fn bind_geometry_pipeline_dynamic(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        pipeline: GeometryPipeline,
+        variant: GeometryPipelineVariant,
+    ) {
+        // Pick the pipeline variant: opaque / translucent / depth-noop
+        // per `variant`.
+        match pipeline {
+            GeometryPipeline::Unified => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_bind_group(1, self.atlas.bind_group(), &[]);
+                render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            }
+            GeometryPipeline::RoundedRect => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.rounded_rect_pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.rounded_rect_pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.rounded_rect_vertex_buffer.slice(..));
+            }
+            GeometryPipeline::LineAA => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.line_aa_pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.line_aa_pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, &self.line_aa_uniform_bind_group, &[]);
+                render_pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.line_aa_vertex_buffer.slice(..));
+            }
+            GeometryPipeline::PathAA => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.path_aa_pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.path_aa_pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.path_aa_vertex_buffer.slice(..));
+            }
+        }
+        // Index buffer intentionally NOT bound here (audit E9): it
+        // depends only on the buffer source, so the dispatch sites
+        // bind it exactly on source transitions.
+    }
+
+    /// Bind the geometry pipeline + groups + vertex buffer for the
+    /// retained boundary-slice source (Phase 4 stable-slot allocator).
+    ///
+    /// `variant` selects the B.5.3 / C.1.2.5 pipeline variant — see
+    /// [`Self::bind_geometry_pipeline_dynamic`] for details. Under v2,
+    /// cache-replay paths always pass `DepthNoop` because the cached
+    /// vertices carry `depth = 0.0` placeholders from the legacy
+    /// depth-unaware tessellator and would fail `GreaterEqual` against
+    /// any positive pre-slice depth.
+    fn bind_geometry_pipeline_boundary(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        pipeline: GeometryPipeline,
+        variant: GeometryPipelineVariant,
+        uniform_override: Option<u32>,
+    ) {
+        // Pick the right uniform bind group for this pipeline. The
+        // default (`uniform_override = None`) uses the frame-global
+        // bind group built by `update_viewport_uniforms` with
+        // `origin_offset = 0`. A `Some(idx)` override carries a
+        // translate-only `origin_offset` for pre-promotion replay of
+        // an animated boundary (Wave 1 Phase 6 follow-up); the shader
+        // adds it to every vertex position before NDC transform so the
+        // cached captured-frame vertices land at the current world
+        // position.
+        let (unified_bg, line_aa_bg): (&wgpu::BindGroup, &wgpu::BindGroup) = match uniform_override
+        {
+            Some(idx) => {
+                let entry = &self.scratch_boundary_uniform_overrides[idx as usize];
+                (&entry.unified_bg, &entry.line_aa_bg)
+            }
+            None => (&self.uniform_bind_group, &self.line_aa_uniform_bind_group),
+        };
+        // Pick the pipeline variant: opaque / translucent / depth-noop
+        // per `variant`.
+        match pipeline {
+            GeometryPipeline::Unified => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_bind_group(1, self.atlas.bind_group(), &[]);
+                render_pass.set_vertex_buffer(0, self.boundary_buffers.unified.buffer.slice(..));
+            }
+            GeometryPipeline::RoundedRect => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.rounded_rect_pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.rounded_rect_pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass
+                    .set_vertex_buffer(0, self.boundary_buffers.rounded_rect.buffer.slice(..));
+            }
+            GeometryPipeline::LineAA => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.line_aa_pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.line_aa_pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, line_aa_bg, &[]);
+                render_pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.boundary_buffers.line_aa.buffer.slice(..));
+            }
+            GeometryPipeline::PathAA => {
+                let pipeline = match variant {
+                    GeometryPipelineVariant::Opaque => &self.path_aa_pipeline_opaque,
+                    GeometryPipelineVariant::Translucent => &self.path_aa_pipeline,
+                    GeometryPipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
+                };
+                render_pass.set_pipeline(pipeline);
+                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_vertex_buffer(0, self.boundary_buffers.path_aa.buffer.slice(..));
+            }
+        }
+        // Index buffer intentionally NOT bound here (audit E9): it
+        // depends only on the buffer source, so the dispatch sites
+        // bind it exactly on source transitions.
+    }
+
+    /// Dispatch a dynamic-source [`DrawBatch::Geometry`] sub-batch:
+    /// rebind pipeline+buffers if state diverges, then issue
+    /// `draw_indexed` once per scissor in the damage filter.
+    ///
+    /// `no_depth` (Phase C.1.2.5) routes the batch through the
+    /// depth-noop pipeline variant; set by the snapshot path of
+    /// `try_handle_boundary_slice` for its just-tessellated boundary
+    /// content. Surrounding non-boundary batches pass `no_depth =
+    /// false` so they get the normal opaque / translucent treatment.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_geometry(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scissors: PassScissors<'_>,
+        state: &mut PassDrawState,
+        pipeline: GeometryPipeline,
+        scissor: Option<ScissorRect>,
+        is_opaque: bool,
+        no_depth: bool,
+        index_range: std::ops::Range<u32>,
+    ) {
+        let variant = variant_for_batch(is_opaque, no_depth);
+        let desired = geometry_pipeline_kind(pipeline, variant);
+        let needs_rebind =
+            state.pipeline != Some(desired) || state.source != Some(BufferSource::Dynamic);
+        if needs_rebind {
+            // Index buffer is keyed by source alone (audit E9) — skip
+            // it on pipeline-only transitions.
+            if state.needs_index_rebind(BufferSource::Dynamic) {
+                render_pass
+                    .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            self.bind_geometry_pipeline_dynamic(render_pass, pipeline, variant);
+            state.pipeline = Some(desired);
+            state.source = Some(BufferSource::Dynamic);
+        }
+        let mut draws: u64 = 0;
+        Self::run_for_scissors(scissors, scissor, |scissor| {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            render_pass.draw_indexed(index_range.clone(), 0, 0..1);
+            draws += 1;
+        });
+        state.draw_calls += draws;
+    }
+
+    /// Dispatch a boundary-source [`DrawBatch::BoundaryGeometry`]
+    /// sub-batch: rebind pipeline+buffers if state diverges, then issue
+    /// `draw_indexed` against the retained boundary buffer with
+    /// `base_vertex` offset.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_boundary_geometry(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scissors: PassScissors<'_>,
+        state: &mut PassDrawState,
+        pipeline: GeometryPipeline,
+        scissor: Option<ScissorRect>,
+        draw: BoundaryDraw,
+    ) {
+        let variant = variant_for_batch(draw.is_opaque, draw.no_depth);
+        let desired = geometry_pipeline_kind(pipeline, variant);
+        // A pipeline rebind always implies fresh uniform bind groups
+        // (the rebind path calls `set_bind_group` on slot 0). So a
+        // change in `uniform_override` only forces a rebind on its own
+        // when the pipeline+source state is otherwise stable — see
+        // `bind_geometry_pipeline_boundary` for the slot assignments.
+        let needs_rebind = state.pipeline != Some(desired)
+            || state.source != Some(BufferSource::Boundary)
+            || !state
+                .boundary_uniform_override
+                .matches(draw.uniform_override);
+        if needs_rebind {
+            // Index buffer is keyed by source alone (audit E9) — skip
+            // it on pipeline/override-only transitions.
+            if state.needs_index_rebind(BufferSource::Boundary) {
+                render_pass.set_index_buffer(
+                    self.boundary_buffers.index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+            }
+            self.bind_geometry_pipeline_boundary(
+                render_pass,
+                pipeline,
+                variant,
+                draw.uniform_override,
+            );
+            state.pipeline = Some(desired);
+            state.source = Some(BufferSource::Boundary);
+            state.boundary_uniform_override =
+                BoundaryOverrideState::from_requested(draw.uniform_override);
+        }
+        let mut draws: u64 = 0;
+        Self::run_for_scissors(scissors, scissor, |scissor| {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            render_pass.draw_indexed(
+                draw.first_index..draw.first_index + draw.index_count,
+                draw.base_vertex,
+                0..1,
+            );
+            draws += 1;
+        });
+        state.draw_calls += draws;
+    }
+
+    /// Dispatch a group-blur composite quad. Binds the variant selected
+    /// by [`blur_composite_variant`] (DepthNoop, audit E3): the quad's
+    /// `position.z` is a hard-coded 0.0 placeholder, so the
+    /// GreaterEqual variant would reject it against any opaque content
+    /// drawn this frame.
+    fn dispatch_blur_composite(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scissors: PassScissors<'_>,
+        state: &mut PassDrawState,
+        scissor: Option<ScissorRect>,
+        composite: &BlurOutput,
+    ) {
+        render_pass.set_pipeline(self.blur_composite_pipeline_for_variant());
+        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[]);
+        render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
+        state.pipeline = Some(PipelineKind::Composite);
+        let mut draws: u64 = 0;
+        Self::run_for_scissors(scissors, scissor, |scissor| {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            render_pass.draw(0..6, 0..1);
+            draws += 1;
+        });
+        state.draw_calls += draws;
+    }
+
+    /// Dispatch a raster-cache composite — one textured quad sampling
+    /// the boundary's snapshot texture, sized by `dest_rect` and
+    /// clipped by `scissor`. Reuses the static-graphic composite
+    /// shader + layout — both compose an RGBA8 texture at a destination
+    /// rect, so the wiring matches. See ADR-002.
+    ///
+    /// Binds the variant selected by
+    /// [`raster_cache_composite_variant`] (DepthNoop, audit D5): the
+    /// quad's uniform depth is a placeholder, so the GreaterEqual
+    /// variants would reject it against any opaque content drawn this
+    /// frame.
+    ///
+    /// The composite uniform bind group lives on `job`
+    /// (built upfront in `emit_raster_cache_composite`); this path
+    /// just binds and draws.
+    fn dispatch_raster_cache_composite(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scissors: PassScissors<'_>,
+        state: &mut PassDrawState,
+        scissor: Option<ScissorRect>,
+        job: &super::boundary_raster_cache::RasterComposeJob,
+    ) {
+        let pipeline = match raster_cache_composite_variant() {
+            GeometryPipelineVariant::DepthNoop => &self.static_graphic_pipeline_no_depth,
+            GeometryPipelineVariant::Translucent => &self.static_graphic_pipeline,
+            GeometryPipelineVariant::Opaque => &self.static_graphic_pipeline_opaque,
+        };
+        render_pass.set_pipeline(pipeline);
+        render_pass.set_bind_group(0, &job.uniform_bind_group, &[]);
+        render_pass.set_bind_group(1, job.texture_bind_group.as_ref(), &[]);
+        state.pipeline = Some(PipelineKind::Composite);
+        let mut draws: u64 = 0;
+        Self::run_for_scissors(scissors, scissor, |scissor| {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            render_pass.draw(0..6, 0..1);
+            draws += 1;
+        });
+        state.draw_calls += draws;
+    }
+
+    fn dispatch_static_graphic_composite(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scissors: PassScissors<'_>,
+        state: &mut PassDrawState,
+        scissor: Option<ScissorRect>,
+        composite: &StaticGraphicOutput,
+    ) {
+        render_pass.set_pipeline(&self.static_graphic_pipeline);
+        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[]);
+        render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
+        state.pipeline = Some(PipelineKind::Composite);
+        let mut draws: u64 = 0;
+        Self::run_for_scissors(scissors, scissor, |scissor| {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            render_pass.draw(0..6, 0..1);
+            draws += 1;
+        });
+        state.draw_calls += draws;
+    }
+
+    fn dispatch_shader_paint(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scissors: PassScissors<'_>,
+        state: &mut PassDrawState,
+        scissor: Option<ScissorRect>,
+        job_index: usize,
+    ) {
+        let Some(job) = self.scratch_shader_paint_jobs.get(job_index) else {
+            return;
+        };
+        let shader_idx = job.shader_id.raw() as usize;
+        let Some(Some(pipeline)) = self.shader_pipelines.get(shader_idx) else {
+            return;
+        };
+        render_pass.set_pipeline(pipeline);
+        render_pass.set_bind_group(0, &job.engine_bind_group, &[]);
+        render_pass.set_bind_group(1, &job.user_bind_group, &[]);
+        // Reset the cached pipeline tag so a following geometry batch rebinds.
+        state.pipeline = None;
+        let mut draws: u64 = 0;
+        Self::run_for_scissors(scissors, scissor, |scissor| {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            render_pass.draw(0..6, 0..1);
+            draws += 1;
+        });
+        state.draw_calls += draws;
+    }
+
+    fn dispatch_shader_effect_composite(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scissors: PassScissors<'_>,
+        state: &mut PassDrawState,
+        scissor: Option<ScissorRect>,
+        output: &ShaderEffectOutput,
+    ) {
+        let shader_idx = output.shader_id.raw() as usize;
+        let Some(Some(pipeline)) = self.shader_pipelines.get(shader_idx) else {
+            return;
+        };
+        render_pass.set_pipeline(pipeline);
+        render_pass.set_bind_group(0, &output.engine_bind_group, &[]);
+        render_pass.set_bind_group(1, &output.user_bind_group, &[]);
+        render_pass.set_bind_group(2, output.texture_bind_group.as_ref(), &[]);
+        state.pipeline = None;
+        let mut draws: u64 = 0;
+        Self::run_for_scissors(scissors, scissor, |scissor| {
+            render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            render_pass.draw(0..6, 0..1);
+            draws += 1;
+        });
+        state.draw_calls += draws;
+    }
+
+    /// Resolve one batch's scissor against the pass context and invoke
+    /// `f` once per final scissor (once per intersecting damage rect,
+    /// or once outright on full repaints).
+    ///
+    /// audit C-020 regression: every scissor is clamped to the pass's
+    /// ACTUAL attachment extent here, at the single choke point in
+    /// front of `set_scissor_rect`. Batch scissors are built against
+    /// the logical viewport — which can legitimately disagree with the
+    /// attachment (wrapper clips past the fold, retained scissors
+    /// replayed across a resize) — and one escaped scissor makes wgpu
+    /// reject the frame's WHOLE command buffer at submit: a black
+    /// frame. An empty intersection means the batch is entirely
+    /// off-target; its draws are skipped.
+    pub(super) fn run_for_scissors(
+        scissors: PassScissors<'_>,
+        batch_scissor: Option<ScissorRect>,
+        mut f: impl FnMut(ScissorRect),
+    ) {
+        let Some(batch_scissor) = batch_scissor
+            .unwrap_or(scissors.full)
+            .intersect(scissors.target)
+        else {
+            return;
+        };
+        match scissors.damage {
+            Some(damage_scissors) => {
+                for damage in damage_scissors {
+                    if let Some(scissor) = batch_scissor.intersect(*damage) {
+                        f(scissor);
+                    }
+                }
+            }
+            None => f(batch_scissor),
+        }
+    }
+
+    /// Run the framebuffer-sample → Gaussian-blur → composite cycle for a
+    /// single backdrop-blur boundary. Mutates `view` in-place via the
+    /// composite pipeline; the caller owns the encoder lifecycle.
+    ///
+    /// `depth_view` is always `Some` from the main pass after Phase
+    /// C.3.3 — the composite pipeline declares a depth-stencil state
+    /// to match.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_backdrop_blur_composite(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        depth_view: Option<&TextureView>,
+        target_texture: &wgpu::Texture,
+        viewport: Size,
+        job: &BackdropBlurJob,
+        dest_rect: [f32; 4],
+        source_rect: [f32; 4],
+        radius: f32,
+        scissor: ScissorRect,
+    ) {
+        profiling::scope!("unified::backdrop_blur_composite");
+        // Acquire ping-pong scratch textures sized for the source rect.
+        let key =
+            ScratchTextureKey::quantise(job.scratch_width, job.scratch_height, self.scratch_format);
+        let scratch_a = self.scratch_textures.acquire(key);
+        let scratch_b = self.scratch_textures.acquire(key);
+
+        copy_framebuffer_rect_to_scratch(encoder, target_texture, &scratch_a, source_rect);
+
+        let texel_size = [
+            1.0 / scratch_a.key.width as f32,
+            1.0 / scratch_a.key.height as f32,
+        ];
+        self.run_separable_backdrop_blur(encoder, &scratch_a, &scratch_b, texel_size, radius);
+
+        let composite_uniforms = build_backdrop_composite_uniforms(
+            viewport,
+            &scratch_a,
+            job,
+            dest_rect,
+            source_rect,
+            texel_size,
+            radius,
+        );
+        let (uniform_bg, texture_bg) =
+            self.build_backdrop_composite_bind_groups(&composite_uniforms, &scratch_a);
+        self.dispatch_backdrop_composite_pass(
+            encoder,
+            view,
+            depth_view,
+            &uniform_bg,
+            &texture_bg,
+            scissor,
+        );
+
+        // Return scratch textures to the pool.
+        self.scratch_textures.release(scratch_a);
+        self.scratch_textures.release(scratch_b);
+    }
+
+    /// Run the two-pass separable Gaussian: horizontal `scratch_a →
+    /// scratch_b`, then vertical `scratch_b → scratch_a`. The result
+    /// lives in `scratch_a` ready for the composite step.
+    fn run_separable_backdrop_blur(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        scratch_a: &ScratchTexture,
+        scratch_b: &ScratchTexture,
+        texel_size: [f32; 2],
+        radius: f32,
+    ) {
+        let h_uniforms = full_screen_blur_uniforms(texel_size, radius, 0.0);
+        self.run_blur_pass(
+            encoder,
+            "kui_backdrop_blur_h",
+            scratch_a,
+            scratch_b,
+            &h_uniforms,
+        );
+        let v_uniforms = full_screen_blur_uniforms(texel_size, radius, 1.0);
+        self.run_blur_pass(
+            encoder,
+            "kui_backdrop_blur_v",
+            scratch_b,
+            scratch_a,
+            &v_uniforms,
+        );
+    }
+
+    /// Build the per-frame uniform bind group and fetch the scratch
+    /// texture's memoized texture bind group for the backdrop-blur
+    /// composite pass. Pre-E9 this created a fresh texture `BindGroup`
+    /// per composite per frame — N blurred panels cost N
+    /// `create_bind_group` calls every frame, bypassing the frame
+    /// arena; the texture group is immutable per texture lifetime, so
+    /// it now lives on the [`ScratchTexture`] itself.
+    fn build_backdrop_composite_bind_groups(
+        &mut self,
+        composite_uniforms: &BlurUniforms,
+        scratch_a: &ScratchTexture,
+    ) -> (wgpu::BindGroup, std::sync::Arc<wgpu::BindGroup>) {
+        let uniform_bg = self.frame_arena_pool.alloc_uniform_bind_group(
+            &self.queue,
+            &self.blur_uniform_bind_group_layout,
+            Some("kui_backdrop_blur_composite_uniform_bg"),
+            bytemuck::cast_slice(&[*composite_uniforms]),
+        );
+        let texture_bg = scratch_a.blur_texture_bind_group(
+            &self.device,
+            &self.blur_texture_bind_group_layout,
+            &self.blur_sampler,
+        );
+        (uniform_bg, texture_bg)
+    }
+
+    /// Render the final composite pass that draws the blurred
+    /// `scratch_a` back over `view` at the destination rect, clipped to
+    /// `scissor`. `LoadOp::Load` preserves the underlying framebuffer
+    /// content outside the blur region.
+    fn dispatch_backdrop_composite_pass(
+        &self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        depth_view: Option<&TextureView>,
+        uniform_bg: &wgpu::BindGroup,
+        texture_bg: &wgpu::BindGroup,
+        scissor: ScissorRect,
+    ) {
+        // The composite_pipeline declares a depth-stencil state, so
+        // this pass attaches one with `LoadOp::Load` to preserve the
+        // depth written by the surrounding main pass. The `Option` is
+        // kept on the parameter for symmetry with the offscreen pass
+        // helpers, but in practice the main-pass path always passes
+        // `Some`.
+        let depth_stencil_attachment =
+            depth_view.map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kui_backdrop_blur_composite_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(self.blur_composite_pipeline_for_variant());
+        pass.set_bind_group(0, uniform_bg, &[]);
+        pass.set_bind_group(1, texture_bg, &[]);
+        pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+        pass.draw(0..6, 0..1);
+        metrics().inc_render_draw_calls(1);
+    }
+
+    /// Resolve [`blur_composite_variant`] to the matching blur
+    /// composite pipeline object (audit E3). Mirrors the
+    /// `raster_cache_composite_variant` selection for promoted
+    /// boundaries (audit D5).
+    fn blur_composite_pipeline_for_variant(&self) -> &wgpu::RenderPipeline {
+        match blur_composite_variant() {
+            GeometryPipelineVariant::DepthNoop => &self.composite_pipeline_no_depth,
+            GeometryPipelineVariant::Translucent | GeometryPipelineVariant::Opaque => {
+                &self.composite_pipeline
+            }
+        }
+    }
+
+    // ---------- dispatch path (formerly render_passes_v2.rs) ----------
+    //
+    // After Phase C.3.3 the gated v1 dispatch path is gone and what was
+    // `render_source_v2` is the sole dispatch body. The function name
+    // is retained so a reader following call-site chains lands on the
+    // same identifier the pre-C.3.3 history references.
+
+    /// Dispatch entry point. Runs occlusion → batch_sort → draw_order,
+    /// tessellates the resulting batches into per-batch coalesced
+    /// [`DrawBatch::Geometry`] records with per-vertex depth populated
+    /// from `batch.depths`, then hands off to
+    /// [`Self::run_main_passes_with_backdrop_blur`].
+    ///
+    /// `render_source` (the public façade) materializes a
+    /// `PrimitiveSource` into `&[Primitive]` if needed and calls this
+    /// directly.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn render_source_v2(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        view: &TextureView,
+        target_texture: &wgpu::Texture,
+        primitives: &[Primitive],
+        viewport: Size,
+        scale_factor: f32,
+        damage_rects: Option<&[Rect]>,
+        boundary_slices: &[BoundarySlice],
+    ) {
+        profiling::scope!("unified::render_source_v2");
+
+        // Advance the per-frame bump arena ring (Phase B.2). The slot
+        // at `frame_index % 4` had its last write 4 frames ago — well
+        // past GPU retirement, so it's safe to reuse without fences.
+        // All `frame_arena_pool::alloc_*` calls below land in the
+        // freshly-reset slot.
+        self.frame_arena_pool.begin_frame();
+        // F3: snapshot the font-db version once per frame. Every
+        // TextBufferCache key this frame (atlas preparation AND text
+        // tessellation, including boundary-slice and blur-scratch
+        // paths) hashes this snapshot, so a font loaded since the
+        // previous frame makes all older shaped entries unreachable
+        // and text re-shapes against the updated font db. One lock
+        // here keeps the per-primitive cache-hit path lock-free; a
+        // load racing in mid-frame from another thread is picked up
+        // at the next frame's snapshot.
+        self.font_db_version = self.text_system.lock().unwrap().version();
+        self.update_viewport_uniforms(viewport);
+        {
+            // Atlas preparation may mutate the atlas (clear /
+            // defragment / grow), which would shift UVs of
+            // already-cached sprites. Run it before sampling
+            // `atlas.generation()` for the cache version.
+            profiling::scope!("unified::prepare_atlases");
+            self.prepare_text_atlas_source(primitives, scale_factor);
+            self.prepare_image_atlas_source(primitives, scale_factor);
+        }
+        let cache_version = self.invalidate_stale_boundary_cache(viewport, scale_factor);
+
+        // Step 1: occlusion cull. Skipped when boundary slices are
+        // present — slice ranges are indices into the ORIGINAL
+        // `primitives` array; remove_occluded compacts the array and
+        // would invalidate those indices. Re-mapping is possible but
+        // not worth the complexity for C.1.2 (boundary-heavy workloads
+        // tend not to benefit from occlusion anyway, since each slice
+        // is its own small subtree).
+        //
+        // Audit E6: both arms used to deep-clone the full display list
+        // (`primitives.to_vec()`) — recursive Group child Vecs, text
+        // Strings, path command lists — every frame, on the render
+        // thread. Now the boundary arm borrows outright and
+        // `remove_occluded` returns `Cow::Borrowed` unless it actually
+        // dropped something; only a frame with real occlusion pays for
+        // (and only clones) the kept subset.
+        let pruned: Cow<'_, [Primitive]> = if boundary_slices.is_empty() {
+            occlusion::remove_occluded(primitives)
+        } else {
+            Cow::Borrowed(primitives)
+        };
+
+        // Step 2: batch + depth slots. Boundary slices flow through
+        // as `BatchKind::BoundarySlice` hard barriers; their cached
+        // vertex data is dispatched at step 4 via the existing
+        // `try_handle_boundary_slice` helper.
+        //
+        // Phase C.1.3.5: `_flat` returns a parallel `flat_prims` slice
+        // whose entries match `batch_sort`'s next_idx-based indices.
+        // Dispatch resolves every `batch.primitives[i]` against
+        // `flat_prims` (not `pruned`) so primitives nested inside
+        // non-effect Groups are reachable. Without this, any stream
+        // with a multi-child unclipped Group panics with "index out
+        // of bounds" on the first child whose flat index exceeds
+        // pruned.len().
+        let (batches_in, flat_prims) =
+            batch_sort::batch_primitives_with_depth_and_boundaries_flat(&pruned, boundary_slices);
+
+        // Step 3: opaque-reverse / translucent-stable resolve.
+        let new_batches = draw_order::resolve_draw_order(batches_in);
+
+        // Step 4: tessellate per-batch, coalescing into one
+        // `DrawBatch::Geometry` per batch_sort batch. Composite /
+        // singleton primitives fall through to the per-primitive
+        // helpers (they still emit one composite batch each).
+        let mut scratch = self.take_scratch_buffers();
+        let white_uv = self.atlas.white_uv();
+        let mut clip_stack: Vec<[f32; 4]> = Vec::new();
+        for batch in &new_batches {
+            match batch.kind {
+                BatchKind::ClipOpen { clip, .. } => {
+                    let ClipShape::Rect(rect) = clip;
+                    let phys = [
+                        rect.left() * scale_factor,
+                        rect.top() * scale_factor,
+                        rect.right() * scale_factor,
+                        rect.bottom() * scale_factor,
+                    ];
+                    clip_stack.push(phys);
+                }
+                BatchKind::ClipClose { .. } => {
+                    clip_stack.pop();
+                }
+                BatchKind::BoundarySlice { boundary_idx } => {
+                    let clip_rect = clip_stack.last().copied().unwrap_or(UnifiedVertex::NO_CLIP);
+                    self.dispatch_boundary_slice_v2(
+                        &boundary_slices[boundary_idx],
+                        &pruned,
+                        clip_rect,
+                        scale_factor,
+                        viewport,
+                        white_uv,
+                        cache_version,
+                        &mut scratch,
+                    );
+                }
+                BatchKind::EffectGroup { prim_idx } => {
+                    // Group-with-effect: dispatch via
+                    // `tessellate_one_primitive`, which routes through
+                    // `tessellate_group_primitive` and the matching
+                    // `tess_*_group` helper for the effect (Blur,
+                    // Composite, Shader, Mask, etc.). That helper
+                    // renders the children to a scratch texture and
+                    // pushes ONE composite quad into
+                    // `scratch.batches`.
+                    //
+                    // The composite quad goes through its own
+                    // `DrawBatch::*Composite` flavor (not a
+                    // `DrawBatch::Geometry`), so it can't coalesce
+                    // with surrounding batches. That's intrinsic to
+                    // scratch-pass compositing.
+                    let clip_rect = clip_stack.last().copied().unwrap_or(UnifiedVertex::NO_CLIP);
+                    // Phase C.1.3.5: resolve against `flat_prims`,
+                    // not `pruned`. The marker's `prim_idx` was
+                    // assigned by `batch_sort`'s depth-first counter,
+                    // which descends through non-effect Groups.
+                    self.dispatch_effect_group_v2(
+                        flat_prims[prim_idx],
+                        clip_rect,
+                        scale_factor,
+                        viewport,
+                        white_uv,
+                        cache_version,
+                        &mut scratch,
+                    );
+                }
+                BatchKind::Normal | BatchKind::Singleton => {
+                    let clip_rect = clip_stack.last().copied().unwrap_or(UnifiedVertex::NO_CLIP);
+                    // Phase C.1.3.5: resolve against `flat_prims`,
+                    // not `pruned`. `batch.primitives` carries
+                    // depth-first flat indices assigned during
+                    // `batch_sort`'s recursion through non-effect
+                    // Groups; those indices can exceed `pruned.len()`
+                    // whenever a Group has multiple children.
+                    self.emit_v2_batch(
+                        batch,
+                        &flat_prims,
+                        clip_rect,
+                        scale_factor,
+                        viewport,
+                        white_uv,
+                        cache_version,
+                        &mut scratch,
+                    );
+                }
+            }
+        }
+
+        // Skip the frame only when there is literally nothing to draw.
+        if scratch.batches.is_empty() {
+            metrics().record_render(
+                primitives.len() as u64,
+                0,
+                0,
+                std::mem::size_of::<Uniforms>() as u64,
+            );
+            self.discard_pending_offscreen_jobs();
+            self.return_scratch_buffers(scratch);
+            return;
+        }
+        self.record_non_empty_render_metrics(primitives.len(), &scratch);
+
+        let Some(full_scissor) = ScissorRect::from_viewport(viewport) else {
+            self.discard_pending_offscreen_jobs();
+            self.return_scratch_buffers(scratch);
+            return;
+        };
+        let damage_scissors = compute_damage_scissors(viewport, damage_rects, full_scissor);
+
+        self.ensure_buffer_capacities(&scratch);
+        self.upload_line_aa_uniforms(viewport);
+        self.upload_vertex_buffers(&scratch);
+        self.run_main_passes_with_backdrop_blur(
+            encoder,
+            view,
+            target_texture,
+            viewport,
+            &scratch.batches,
+            full_scissor,
+            damage_scissors.as_deref(),
+        );
+
+        self.return_scratch_buffers(scratch);
+    }
+
+    /// Tessellate one batch_sort batch into the scratch buffers,
+    /// patching per-vertex depth from `batch.depths`, and emit ONE
+    /// coalesced `DrawBatch::Geometry`.
+    ///
+    /// Singleton primitives (BackdropBlur, Shader) and StaticGraphic
+    /// pass through to the per-primitive tessellation helper — they
+    /// push their own composite batches, with no draw-call coalescing.
+    /// Phase C.2.1 threads depth into the StaticGraphic composite via
+    /// its uniform buffer (patched after `tessellate_one_primitive`
+    /// returns); Phase C.2.2 does the same for user Shader primitives
+    /// (which are always Singletons per `barrier_kind_for`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn emit_v2_batch(
+        &mut self,
+        batch: &BatchSortBatch,
+        prims: &[&Primitive],
+        clip_rect: [f32; 4],
+        scale_factor: f32,
+        viewport: Size,
+        white_uv: [f32; 2],
+        cache_version: CacheVersion,
+        scratch: &mut FrameScratch,
+    ) {
+        // Singletons and Image-tier batches that include composite
+        // primitives (StaticGraphic, BackdropBlur, Shader) take the
+        // per-primitive tessellate path. That path pushes one bespoke
+        // composite-flavored `DrawBatch` per primitive — no draw-call
+        // coalescing, but the wiring is preserved.
+        //
+        // Phase C.2.2: the explicit `PipelineTier::Shader` arm is gone
+        // since `BatchKind::Singleton` already routes Shader primitives
+        // here (their `barrier_kind_for` is `Some(Singleton)`); the
+        // Shader depth gets patched onto the just-pushed `ShaderPaintJob`
+        // below so its `engine_bind_group` can be rebuilt with the
+        // resolved per-primitive depth.
+        let needs_per_primitive_path = matches!(batch.kind, BatchKind::Singleton)
+            || batch.key.pipeline == PipelineTier::Backdrop;
+
+        if needs_per_primitive_path {
+            for (pos, &p_idx) in batch.primitives.iter().enumerate() {
+                let primitive = prims[p_idx];
+                let depth = batch.depths.get(pos).copied().unwrap_or(0.0);
+                // Phase C.2.2: Shader primitives carry depth through
+                // the engine uniform. After `tessellate_one_primitive`
+                // returns, rebuild the just-pushed job's engine bind
+                // group with the resolved depth. Mirrors C.2.1's
+                // StaticGraphic count-before/count-after safety check
+                // (`tessellate_shader_paint` short-circuits when the
+                // shader pipeline isn't ready, so the push may not
+                // happen — without the count check we'd silently
+                // overwrite an earlier job's depth).
+                let shader_paint_jobs_before = if matches!(primitive, Primitive::Shader(_)) {
+                    self.scratch_shader_paint_jobs.len()
+                } else {
+                    0
+                };
+                self.tessellate_one_primitive(
+                    primitive,
+                    white_uv,
+                    scale_factor,
+                    clip_rect,
+                    viewport,
+                    &mut scratch.vertices,
+                    &mut scratch.rounded_rect_vertices,
+                    &mut scratch.line_aa_vertices,
+                    &mut scratch.path_aa_vertices,
+                    &mut scratch.indices,
+                    &mut scratch.batches,
+                    cache_version,
+                );
+                if matches!(primitive, Primitive::Shader(_))
+                    && self.scratch_shader_paint_jobs.len() > shader_paint_jobs_before
+                {
+                    self.patch_shader_paint_job_depth(depth);
+                }
+            }
+            return;
+        }
+
+        // Detect when a Normal batch contains StaticGraphic primitives;
+        // these also need the composite-batch path even though their
+        // `pipeline_for` classifies as Image (batch_sort co-locates them
+        // with Image, but the renderer needs to push a
+        // `StaticGraphicComposite` not a `Geometry`).
+        //
+        // Phase C.2.1: after each `tessellate_one_primitive` push the
+        // StaticGraphic's depth slot through to the just-added
+        // `StaticGraphicJob` so the composite quad lands at the
+        // correct z (the WGSL vertex shader reads `uniforms.depth`).
+        let any_composite_in_batch = batch.primitives.iter().any(|&i| {
+            matches!(
+                prims[i],
+                Primitive::StaticGraphic(_) | Primitive::BackdropBlur(_) | Primitive::Shader(_)
+            )
+        });
+        if any_composite_in_batch {
+            for (pos, &p_idx) in batch.primitives.iter().enumerate() {
+                let primitive = &prims[p_idx];
+                let depth = batch.depths.get(pos).copied().unwrap_or(0.0);
+                // Patch the per-job depth only when `tessellate_static_graphic`
+                // actually pushed a new job. `static_graphic_resolve_plan`
+                // returns `None` (and the helper early-returns without
+                // pushing) for degenerate inputs — without the
+                // `before`/`after` count check, we'd silently overwrite the
+                // PREVIOUS job's depth with this primitive's depth.
+                let static_graphic_jobs_before = if matches!(primitive, Primitive::StaticGraphic(_))
+                {
+                    self.scratch_static_graphic_jobs.len()
+                } else {
+                    0
+                };
+                self.tessellate_one_primitive(
+                    primitive,
+                    white_uv,
+                    scale_factor,
+                    clip_rect,
+                    viewport,
+                    &mut scratch.vertices,
+                    &mut scratch.rounded_rect_vertices,
+                    &mut scratch.line_aa_vertices,
+                    &mut scratch.path_aa_vertices,
+                    &mut scratch.indices,
+                    &mut scratch.batches,
+                    cache_version,
+                );
+                if matches!(primitive, Primitive::StaticGraphic(_))
+                    && self.scratch_static_graphic_jobs.len() > static_graphic_jobs_before
+                    && let Some(job) = self.scratch_static_graphic_jobs.last_mut()
+                {
+                    job.depth = depth;
+                }
+            }
+            return;
+        }
+
+        // Geometry batch coalescing path:
+        //   - All member primitives share the same `(pipeline, scissor,
+        //     opacity)` triple (batch_sort gates pipeline + opacity
+        //     directly; scissor is fixed by the active clip layer).
+        //   - Tessellate each primitive, capturing the emitted vertex
+        //     range so we can patch its `.depth` field. Capture index
+        //     range so we know what to draw.
+        //   - Push ONE coalesced `DrawBatch::Geometry` covering the
+        //     batch's full index range.
+        let start_index = scratch.indices.len() as u32;
+        let start_unified_v = scratch.vertices.len();
+        let start_rr_v = scratch.rounded_rect_vertices.len();
+        let start_line_v = scratch.line_aa_vertices.len();
+        let start_path_v = scratch.path_aa_vertices.len();
+
+        let mut last_unified_v = start_unified_v;
+        let mut last_rr_v = start_rr_v;
+        let mut last_line_v = start_line_v;
+        let mut last_path_v = start_path_v;
+
+        for (pos, &p_idx) in batch.primitives.iter().enumerate() {
+            let primitive = prims[p_idx];
+            let depth = batch.depths.get(pos).copied().unwrap_or(0.0);
+
+            self.tessellate_primitive(
+                primitive,
+                white_uv,
+                scale_factor,
+                clip_rect,
+                &mut scratch.vertices,
+                &mut scratch.rounded_rect_vertices,
+                &mut scratch.line_aa_vertices,
+                &mut scratch.path_aa_vertices,
+                &mut scratch.indices,
+            );
+
+            // Patch the `.depth` field on every vertex this primitive
+            // just emitted. The per-batch buffer is shared across all
+            // primitives in the batch, but each primitive emits to
+            // exactly one of {unified, rounded_rect, line_aa, path_aa}.
+            for v in &mut scratch.vertices[last_unified_v..] {
+                v.depth = depth;
+            }
+            for v in &mut scratch.rounded_rect_vertices[last_rr_v..] {
+                v.depth = depth;
+            }
+            for v in &mut scratch.line_aa_vertices[last_line_v..] {
+                v.depth = depth;
+            }
+            for v in &mut scratch.path_aa_vertices[last_path_v..] {
+                v.depth = depth;
+            }
+            last_unified_v = scratch.vertices.len();
+            last_rr_v = scratch.rounded_rect_vertices.len();
+            last_line_v = scratch.line_aa_vertices.len();
+            last_path_v = scratch.path_aa_vertices.len();
+        }
+
+        let end_index = scratch.indices.len() as u32;
+        if start_index == end_index {
+            return;
+        }
+
+        // Phase C.1.3.5 follow-up: pipeline mapping centralised on
+        // `GeometryPipeline::from_tier` so this dispatch and the
+        // scratch-pass per-primitive path in
+        // `tessellate_primitive_and_push_batch` cannot drift.
+        // `Backdrop` / `Shader` are already handled by the
+        // per-primitive fallback above; the `None` arm is defensive.
+        let Some(pipeline) = GeometryPipeline::from_tier(batch.key.pipeline) else {
+            return;
+        };
+
+        DrawBatch::push(
+            &mut scratch.batches,
+            pipeline,
+            clip_rect,
+            viewport,
+            batch.key.is_opaque,
+            start_index,
+            end_index,
+        );
+    }
+
+    /// Dispatch a single boundary slice through `try_handle_boundary_slice`.
+    ///
+    /// The helper appends `DrawBatch::BoundaryGeometry` records pointing
+    /// at retained slot ranges (cache hit) or tessellates fresh +
+    /// snapshots the result for next frame (cache miss). Either path
+    /// leaves the scratch buffers in a consistent state for the
+    /// dispatch loop downstream. When the slice is non-cacheable
+    /// (contains Group / StaticGraphic / Shader / BackdropBlur), the
+    /// helper returns `false` and this method falls back to per-
+    /// primitive tessellation over the slice's range.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_boundary_slice_v2(
+        &mut self,
+        slice: &BoundarySlice,
+        prims: &[Primitive],
+        clip_rect: [f32; 4],
+        scale_factor: f32,
+        viewport: Size,
+        white_uv: [f32; 2],
+        cache_version: CacheVersion,
+        scratch: &mut FrameScratch,
+    ) {
+        let handled = self.try_handle_boundary_slice(
+            slice,
+            prims,
+            white_uv,
+            scale_factor,
+            clip_rect,
+            viewport,
+            &mut scratch.vertices,
+            &mut scratch.rounded_rect_vertices,
+            &mut scratch.line_aa_vertices,
+            &mut scratch.path_aa_vertices,
+            &mut scratch.indices,
+            &mut scratch.batches,
+            cache_version,
+        );
+        if !handled {
+            // Non-cacheable slice (contains text, images, groups, or
+            // other non-deterministic primitives) OR a not-yet-cached
+            // animated slice — drive primitives through the
+            // per-primitive tessellator. Each
+            // `tessellate_one_primitive` call pushes its own batch(es)
+            // into scratch.batches; downstream dispatch handles them
+            // exactly as it would non-slice content.
+            //
+            // Phase C.1.2.5: same reasoning as the snapshot path in
+            // `try_handle_boundary_slice` — the per-primitive
+            // tessellator writes `depth = 0.0` placeholders that would
+            // be depth-rejected under the `GreaterEqual` test. Set the
+            // renderer-level `tessellating_boundary_slice_no_depth`
+            // flag so `tessellate_primitive_and_push_batch` tags its
+            // emitted Geometry batches `no_depth = true` (which also
+            // prevents them from coalescing into a surrounding
+            // pre-slice batch that carries the wrong depth-test
+            // variant). The dispatcher binds the depth-noop pipeline
+            // variant for these batches.
+            let prev_no_depth_flag =
+                std::mem::replace(&mut self.tessellating_boundary_slice_no_depth, true);
+            for primitive in &prims[slice.start..slice.end] {
+                self.tessellate_one_primitive(
+                    primitive,
+                    white_uv,
+                    scale_factor,
+                    clip_rect,
+                    viewport,
+                    &mut scratch.vertices,
+                    &mut scratch.rounded_rect_vertices,
+                    &mut scratch.line_aa_vertices,
+                    &mut scratch.path_aa_vertices,
+                    &mut scratch.indices,
+                    &mut scratch.batches,
+                    cache_version,
+                );
+            }
+            self.tessellating_boundary_slice_no_depth = prev_no_depth_flag;
+        }
+    }
+
+    /// Dispatch a single `Primitive::Group` carrying a `GroupEffect`
+    /// through the scratch-pass + composite-quad helpers.
+    ///
+    /// Phase C.1.3: the `EffectGroup` marker in `batch_sort` carries
+    /// the flat index of the group in the outer primitive slice; the
+    /// dispatcher resolves the primitive and routes it through
+    /// `tessellate_one_primitive`, which in turn dispatches to
+    /// `tessellate_group_primitive` and the matching `tess_*_group`
+    /// helper (Blur / Composite / Shader / Mask / VectorSupersample).
+    ///
+    /// Each helper:
+    ///   1. recursively tessellates the group's children into the
+    ///      shared scratch vertex/index buffers (translated so the
+    ///      group origin lands at scratch (0, 0));
+    ///   2. pushes a scratch job (`BlurJob`, `ShaderEffectJob`, etc.)
+    ///      onto the renderer's per-frame job list — the dispatcher
+    ///      executes these scratch passes before the main pass;
+    ///   3. pushes ONE composite `DrawBatch` onto `scratch.batches`
+    ///      (e.g. `DrawBatch::push_blur_composite`,
+    ///      `push_shader_effect_composite`). That composite quad
+    ///      samples the scratch texture and blits it into the main
+    ///      pass at the right position.
+    ///
+    /// The composite batch is a `BlurComposite` /
+    /// `ShaderEffectComposite` flavor — not a `Geometry` — so it
+    /// can't coalesce with surrounding batches. That's intrinsic to
+    /// scratch-pass compositing.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_effect_group_v2(
+        &mut self,
+        primitive: &Primitive,
+        clip_rect: [f32; 4],
+        scale_factor: f32,
+        viewport: Size,
+        white_uv: [f32; 2],
+        cache_version: CacheVersion,
+        scratch: &mut FrameScratch,
+    ) {
+        debug_assert!(
+            matches!(primitive, Primitive::Group(g) if g.effect.is_some()),
+            "EffectGroup marker resolved to a non-group or no-effect group; \
+             batch_sort's prim_idx no longer matches the outer slice"
+        );
+        self.tessellate_one_primitive(
+            primitive,
+            white_uv,
+            scale_factor,
+            clip_rect,
+            viewport,
+            &mut scratch.vertices,
+            &mut scratch.rounded_rect_vertices,
+            &mut scratch.line_aa_vertices,
+            &mut scratch.path_aa_vertices,
+            &mut scratch.indices,
+            &mut scratch.batches,
+            cache_version,
+        );
+    }
+
+    /// Phase C.2.2: patch the most recently pushed `ShaderPaintJob`'s
+    /// depth and rebuild its `engine_bind_group` so the user shader's
+    /// vertex output `position.z` matches `batch_sort`'s per-primitive
+    /// depth slot.
+    ///
+    /// Called from `emit_v2_batch` immediately after a Shader primitive
+    /// goes through `tessellate_one_primitive` (which pushed a job
+    /// with `depth: 0.0` and an engine bind group built at that depth).
+    /// Caller must guarantee the count grew — the helper unwraps
+    /// `last_mut()` and would corrupt the previous job otherwise.
+    fn patch_shader_paint_job_depth(&mut self, depth: f32) {
+        // Read the cached NDC + UV rects before the second `&mut self`
+        // borrow for `frame_arena_pool` — the bind-group allocation
+        // needs the queue + layout from `&self` plus the pool's
+        // `&mut`. Splitting the borrows manually avoids tripping the
+        // borrow checker on `Vec::last_mut()` and the pool at once.
+        let Some((dest_rect_ndc, uv_rect)) = self
+            .scratch_shader_paint_jobs
+            .last()
+            .map(|job| (job.dest_rect_ndc, job.uv_rect))
+        else {
+            return;
+        };
+        let engine_uniforms = ShaderEngineUniforms {
+            dest_rect_ndc,
+            uv_rect,
+            depth,
+            _padding: [0.0; 3],
+        };
+        let engine_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
+            &self.queue,
+            &self.shader_engine_bind_group_layout,
+            Some("kui_shader_engine_bind_group_v2_depth"),
+            bytemuck::bytes_of(&engine_uniforms),
+        );
+        if let Some(job) = self.scratch_shader_paint_jobs.last_mut() {
+            job.depth = depth;
+            job.engine_bind_group = engine_bind_group;
+        }
+    }
+}
+
+/// Copy the framebuffer's `source_rect` (in pixel coords) into the
+/// top-left corner of `scratch_a`, clamping the copy extent so it does
+/// not exceed the scratch texture's quantised dimensions.
+fn copy_framebuffer_rect_to_scratch(
+    encoder: &mut CommandEncoder,
+    target_texture: &wgpu::Texture,
+    scratch_a: &ScratchTexture,
+    source_rect: [f32; 4],
+) {
+    let src_w = (source_rect[2] - source_rect[0]).round().max(1.0) as u32;
+    let src_h = (source_rect[3] - source_rect[1]).round().max(1.0) as u32;
+    let copy_width = src_w.min(scratch_a.key.width);
+    let copy_height = src_h.min(scratch_a.key.height);
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: target_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: source_rect[0].round().max(0.0) as u32,
+                y: source_rect[1].round().max(0.0) as u32,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: &scratch_a.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d {
+            width: copy_width,
+            height: copy_height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+/// Build the composite-pass uniforms that map the destination rect (in
+/// viewport pixel coords) onto the source-rect sub-region of
+/// `scratch_a`. Carries the job's `corner_radii_px` so the composite
+/// shader can mask the rounded corner of the blurred region.
+fn build_backdrop_composite_uniforms(
+    viewport: Size,
+    scratch_a: &ScratchTexture,
+    job: &BackdropBlurJob,
+    dest_rect: [f32; 4],
+    source_rect: [f32; 4],
+    texel_size: [f32; 2],
+    radius: f32,
+) -> BlurUniforms {
+    let dest_min_ndc = [
+        pixel_x_to_ndc(dest_rect[0], viewport.width),
+        pixel_y_to_ndc(dest_rect[1], viewport.height),
+    ];
+    let dest_max_ndc = [
+        pixel_x_to_ndc(dest_rect[2], viewport.width),
+        pixel_y_to_ndc(dest_rect[3], viewport.height),
+    ];
+    let uv_offset_x = (dest_rect[0] - source_rect[0]) / scratch_a.key.width as f32;
+    let uv_offset_y = (dest_rect[1] - source_rect[1]) / scratch_a.key.height as f32;
+    let uv_size_x = (dest_rect[2] - dest_rect[0]) / scratch_a.key.width as f32;
+    let uv_size_y = (dest_rect[3] - dest_rect[1]) / scratch_a.key.height as f32;
+    let dest_width_px = dest_rect[2] - dest_rect[0];
+    let dest_height_px = dest_rect[3] - dest_rect[1];
+    BlurUniforms {
+        texel_size,
+        radius,
+        direction: 0.0,
+        dest_min_ndc,
+        dest_max_ndc,
+        uv_min: [uv_offset_x, uv_offset_y],
+        uv_max: [uv_offset_x + uv_size_x, uv_offset_y + uv_size_y],
+        corner_radii_px: job.corner_radii_px,
+        dest_size_px: [dest_width_px, dest_height_px],
+        _pad: [0.0; 2],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{Rect, Size};
+
+    // ---------- E9(a): index-buffer bind keyed by source ----------
+
+    /// The index buffer depends only on the buffer source. Pipeline
+    /// transitions within one source must not re-bind it; source
+    /// transitions (and the first dispatch of a pass) must.
+    #[test]
+    fn index_rebind_fires_exactly_on_source_transitions() {
+        let mut state = PassDrawState {
+            pipeline: None,
+            source: None,
+            boundary_uniform_override: BoundaryOverrideState::Unknown,
+            draw_calls: 0,
+        };
+        // Fresh pass: nothing bound — both sources need a bind.
+        assert!(state.needs_index_rebind(BufferSource::Dynamic));
+        assert!(state.needs_index_rebind(BufferSource::Boundary));
+
+        // First dynamic dispatch binds; subsequent dynamic dispatches
+        // (regardless of pipeline churn, which PassDrawState tracks
+        // separately) must not.
+        state.source = Some(BufferSource::Dynamic);
+        state.pipeline = Some(PipelineKind::Unified {
+            variant: GeometryPipelineVariant::Opaque,
+        });
+        assert!(!state.needs_index_rebind(BufferSource::Dynamic));
+        state.pipeline = Some(PipelineKind::RoundedRect {
+            variant: GeometryPipelineVariant::Translucent,
+        });
+        assert!(
+            !state.needs_index_rebind(BufferSource::Dynamic),
+            "pipeline-only transition must not re-bind the index buffer"
+        );
+
+        // Switching to boundary requires the boundary index buffer …
+        assert!(state.needs_index_rebind(BufferSource::Boundary));
+        state.source = Some(BufferSource::Boundary);
+        assert!(!state.needs_index_rebind(BufferSource::Boundary));
+        // … and switching back requires the dynamic one again.
+        assert!(state.needs_index_rebind(BufferSource::Dynamic));
+    }
+
+    fn viewport_800x600() -> Size {
+        Size::new(800.0, 600.0)
+    }
+
+    fn full_scissor_800x600() -> ScissorRect {
+        ScissorRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }
+    }
+
+    #[test]
+    fn none_damage_returns_none() {
+        let result = compute_damage_scissors(viewport_800x600(), None, full_scissor_800x600());
+        assert!(result.is_none());
+    }
+
+    /// Audit D5 pin: promoted-boundary raster composites must dispatch
+    /// through the DepthNoop static-graphic variant. The composite
+    /// quad's uniform depth is a placeholder (0.0), so the GreaterEqual
+    /// variants depth-reject it against any opaque primitive that wrote
+    /// a positive depth this frame — stable boundaries would vanish
+    /// exactly when the promotion optimization kicks in (regression
+    /// pixel test:
+    /// `kui-test/tests/pixels.rs::promoted_boundary_raster_composite_paints_over_opaque_content`).
+    #[test]
+    fn raster_cache_composites_select_the_depth_noop_variant() {
+        assert_eq!(
+            raster_cache_composite_variant(),
+            GeometryPipelineVariant::DepthNoop,
+        );
+    }
+
+    /// Audit E3 pin: group-blur and backdrop-blur composite quads must
+    /// dispatch through the DepthNoop composite variant. `vs_composite`
+    /// hard-codes `position.z = 0.0` (no depth field in
+    /// `BlurUniforms`), so the GreaterEqual variant depth-rejects the
+    /// quad against any opaque primitive that wrote a positive depth
+    /// this frame — frosted panels vanish over opaque content
+    /// (regression pixel tests:
+    /// `kui-test/tests/pixels.rs::backdrop_blur_panel_blurs_over_opaque_content`,
+    /// `kui-test/tests/pixels.rs::blur_group_composites_over_opaque_content`).
+    #[test]
+    fn blur_composites_select_the_depth_noop_variant() {
+        assert_eq!(blur_composite_variant(), GeometryPipelineVariant::DepthNoop);
+    }
+
+    /// Companion pin: boundary-slice geometry replays (the `no_depth`
+    /// flag) take the same DepthNoop route — the raster composite and
+    /// the geometry replay must never diverge in depth behavior, or a
+    /// boundary would flicker between visible and depth-rejected at the
+    /// promotion edge.
+    #[test]
+    fn no_depth_batches_select_the_depth_noop_variant() {
+        assert_eq!(
+            variant_for_batch(false, true),
+            GeometryPipelineVariant::DepthNoop,
+        );
+        assert_eq!(
+            variant_for_batch(true, true),
+            GeometryPipelineVariant::DepthNoop,
+            "no_depth must override the opacity classification",
+        );
+    }
+
+    #[test]
+    fn few_small_disjoint_rects_returns_per_rect_scissors() {
+        // K=2 ≤ MAX_DAMAGE_SCISSORS=4: per-rect path, no collapse.
+        let rects = vec![
+            Rect::from_xywh(0.0, 0.0, 50.0, 50.0),
+            Rect::from_xywh(200.0, 200.0, 50.0, 50.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert_eq!(
+            scissors.len(),
+            2,
+            "K≤threshold small rects must produce 2 scissors"
+        );
+    }
+
+    #[test]
+    fn exactly_max_rects_does_not_collapse() {
+        // K=4 == MAX_DAMAGE_SCISSORS: the strict `>` must not collapse here
+        // (guards against an off-by-one regression to `>=`).
+        let rects = vec![
+            Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+            Rect::from_xywh(100.0, 0.0, 10.0, 10.0),
+            Rect::from_xywh(200.0, 0.0, 10.0, 10.0),
+            Rect::from_xywh(300.0, 0.0, 10.0, 10.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert_eq!(scissors.len(), 4, "K==threshold must not collapse");
+    }
+
+    #[test]
+    fn more_than_max_rects_collapses_to_union_bbox() {
+        // 5 small disjoint rects > MAX_DAMAGE_SCISSORS=4 → collapse to 1.
+        let rects = vec![
+            Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+            Rect::from_xywh(100.0, 0.0, 10.0, 10.0),
+            Rect::from_xywh(200.0, 0.0, 10.0, 10.0),
+            Rect::from_xywh(300.0, 0.0, 10.0, 10.0),
+            Rect::from_xywh(400.0, 0.0, 10.0, 10.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert_eq!(scissors.len(), 1, "K>threshold must collapse to 1 scissor");
+        // Union bbox: left=0, top=0, right=410, bottom=10 → width=410, height=10.
+        let s = scissors[0];
+        assert_eq!(s.x, 0);
+        assert_eq!(s.y, 0);
+        assert_eq!(s.width, 410);
+        assert_eq!(s.height, 10);
+    }
+
+    #[test]
+    fn few_rects_covering_large_fraction_collapses_to_union_bbox() {
+        // 2 rects (≤ threshold) but together they cover > 60% of 800×600=480000 px.
+        // Each: 400×400 = 160000, union 800×400 = 320000 (not 60% on their own).
+        // Use two rects whose union bbox = 800×400 = 320000 / 480000 ≈ 66.7% > 0.6.
+        let rects = vec![
+            Rect::from_xywh(0.0, 0.0, 400.0, 400.0),
+            Rect::from_xywh(400.0, 0.0, 400.0, 400.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert_eq!(
+            scissors.len(),
+            1,
+            "union > 60% of viewport must collapse to 1 scissor"
+        );
+        // Union: left=0, top=0, right=800, bottom=400.
+        let s = scissors[0];
+        assert_eq!(s.x, 0);
+        assert_eq!(s.y, 0);
+        assert_eq!(s.width, 800);
+        assert_eq!(s.height, 400);
+    }
+
+    /// Every pair of emitted scissors must be pixel-disjoint, and the
+    /// union of their pixels must equal the union of the input rects'
+    /// pixels. Rasterizes both sets into a coverage grid.
+    fn assert_disjoint_and_covers(scissors: &[ScissorRect], expect_pixels: &[ScissorRect]) {
+        for (i, a) in scissors.iter().enumerate() {
+            for b in &scissors[i + 1..] {
+                assert_eq!(
+                    a.intersect(*b),
+                    None,
+                    "scissors {a:?} and {b:?} overlap — translucent content \
+                     under both would be composited twice"
+                );
+            }
+        }
+        let mut covered = std::collections::HashSet::new();
+        for s in scissors {
+            for y in s.y..s.bottom() {
+                for x in s.x..s.right() {
+                    covered.insert((x, y));
+                }
+            }
+        }
+        let mut expected = std::collections::HashSet::new();
+        for s in expect_pixels {
+            for y in s.y..s.bottom() {
+                for x in s.x..s.right() {
+                    expected.insert((x, y));
+                }
+            }
+        }
+        assert_eq!(
+            covered, expected,
+            "disjoint decomposition must preserve exact damage coverage"
+        );
+    }
+
+    #[test]
+    fn perpendicular_thin_strips_do_not_collapse() {
+        // A chart crosshair: a full-width horizontal strip crossing a
+        // full-height vertical strip. K=2 ≤ MAX_DAMAGE_SCISSORS, so the
+        // count part doesn't collapse. Their union bounding box spans the
+        // whole 800×600 viewport (100% > 60% — the OLD union-bbox test
+        // would have collapsed to a full scissor), but the covered area
+        // (3200 + 2400 = 5600 px ≈ 1.2%) is far below DAMAGE_UNION_RATIO.
+        // The per-rect path must be kept — not a full repaint.
+        //
+        // The two strips CROSS, so they cannot be dispatched as-is:
+        // `run_for_scissors` would draw every batch once per scissor and
+        // composite translucent content twice over the intersection.
+        // The band decomposition splits them into 3 disjoint scissors
+        // (vertical strip above the crossing, the full-width row, the
+        // vertical strip below).
+        let rects = vec![
+            Rect::from_xywh(0.0, 298.0, 800.0, 4.0),
+            Rect::from_xywh(398.0, 0.0, 4.0, 600.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert_eq!(
+            scissors.len(),
+            3,
+            "perpendicular thin strips (small covered area) must not collapse \
+             to a full repaint; they decompose into 3 disjoint scissors"
+        );
+        assert_disjoint_and_covers(
+            &scissors,
+            &[
+                ScissorRect {
+                    x: 0,
+                    y: 298,
+                    width: 800,
+                    height: 4,
+                },
+                ScissorRect {
+                    x: 398,
+                    y: 0,
+                    width: 4,
+                    height: 600,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn nested_overlapping_rects_decompose_without_duplicate_coverage() {
+        // The forming-candle case: a tall halo band with a wide
+        // last-price row crossing it, plus a small body rect fully
+        // inside the halo band. Naive per-rect scissors would composite
+        // the halo up to 3× over the shared pixels.
+        let rects = vec![
+            Rect::from_xywh(100.0, 50.0, 60.0, 300.0),
+            Rect::from_xywh(0.0, 200.0, 800.0, 10.0),
+            Rect::from_xywh(110.0, 180.0, 20.0, 60.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert!(
+            scissors.len() <= MAX_DAMAGE_SCISSORS,
+            "decomposition must stay within the dispatch budget, got {}",
+            scissors.len()
+        );
+        assert_disjoint_and_covers(
+            &scissors,
+            &[
+                ScissorRect {
+                    x: 100,
+                    y: 50,
+                    width: 60,
+                    height: 300,
+                },
+                ScissorRect {
+                    x: 0,
+                    y: 200,
+                    width: 800,
+                    height: 10,
+                },
+                ScissorRect {
+                    x: 110,
+                    y: 180,
+                    width: 20,
+                    height: 60,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn vertically_separated_bands_with_identical_spans_stay_separate() {
+        // The old/new last-price row shape: two strips with the SAME x
+        // extent at different y. The band walk must not fuse them
+        // across the empty band between — that would repaint (and
+        // re-composite) the untouched rows in the gap.
+        let scissors = vec![
+            ScissorRect {
+                x: 10,
+                y: 0,
+                width: 40,
+                height: 10,
+            },
+            ScissorRect {
+                x: 10,
+                y: 20,
+                width: 40,
+                height: 10,
+            },
+        ];
+        let decomposed = decompose_disjoint_scissors(&scissors);
+        assert_eq!(
+            decomposed, scissors,
+            "bands separated by a gap must not be merged vertically"
+        );
+        assert_disjoint_and_covers(&decomposed, &scissors);
+    }
+
+    #[test]
+    fn identical_duplicate_rects_collapse_to_one_scissor() {
+        // Same rect twice — the degenerate overlap. Dispatching both
+        // would composite every translucent primitive under it twice.
+        let rects = vec![
+            Rect::from_xywh(10.0, 20.0, 30.0, 40.0),
+            Rect::from_xywh(10.0, 20.0, 30.0, 40.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert_eq!(scissors.len(), 1, "duplicate damage rects must dedup");
+        assert_eq!(
+            scissors[0],
+            ScissorRect {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            }
+        );
+    }
+
+    #[test]
+    fn overlap_needing_too_many_bands_collapses_to_union_bbox() {
+        // A pinwheel of 4 mutually crossing strips: the disjoint
+        // decomposition needs more than MAX_DAMAGE_SCISSORS rects, so
+        // the union bbox (one trivially disjoint scissor) is used.
+        let rects = vec![
+            Rect::from_xywh(0.0, 100.0, 800.0, 4.0),
+            Rect::from_xywh(0.0, 300.0, 800.0, 4.0),
+            Rect::from_xywh(100.0, 0.0, 4.0, 600.0),
+            Rect::from_xywh(300.0, 0.0, 4.0, 600.0),
+        ];
+        let result =
+            compute_damage_scissors(viewport_800x600(), Some(&rects), full_scissor_800x600());
+        let scissors = result.expect("expected Some");
+        assert_eq!(
+            scissors.len(),
+            1,
+            "an over-budget decomposition must fall back to the union bbox"
+        );
+        assert_eq!(
+            scissors[0],
+            ScissorRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            }
+        );
+    }
+
+    #[test]
+    fn decomposition_is_disjoint_for_random_overlapping_rect_sets() {
+        // Deterministic LCG fuzz: whatever the rect set, the emitted
+        // scissors are pairwise disjoint and cover exactly the input.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for _ in 0..200 {
+            let count = 2 + (next() % 3) as usize; // 2..=4 rects
+            let rects: Vec<Rect> = (0..count)
+                .map(|_| {
+                    let x = (next() % 120) as f32;
+                    let y = (next() % 90) as f32;
+                    let w = 1.0 + (next() % 60) as f32;
+                    let h = 1.0 + (next() % 60) as f32;
+                    Rect::from_xywh(x, y, w, h)
+                })
+                .collect();
+            let per_rect: Vec<ScissorRect> = rects
+                .iter()
+                .filter_map(|r| {
+                    match ScissorRect::from_clip(
+                        [r.left(), r.top(), r.right(), r.bottom()],
+                        viewport_800x600(),
+                    ) {
+                        ClipScissor::Clipped(s) => Some(s),
+                        ClipScissor::Unclipped => Some(full_scissor_800x600()),
+                        ClipScissor::Culled => None,
+                    }
+                })
+                .collect();
+            let decomposed = decompose_disjoint_scissors(&per_rect);
+            assert_disjoint_and_covers(&decomposed, &per_rect);
+        }
+    }
+}

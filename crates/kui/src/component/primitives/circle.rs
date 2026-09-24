@@ -1,0 +1,576 @@
+//! Circle view for drawing circles and ellipses.
+
+use std::sync::Arc;
+
+use crate::animation::{AnimatedField, AnimationChannel, AnimationInvalidation, Transaction};
+use crate::component::context::{BuildContext, LayoutCtx};
+use crate::component::dirty::DirtyFlags;
+use crate::component::traits::{Element, Lifecycle, View};
+use crate::interaction::ElementId;
+use crate::layout::{BoxConstraints, Point, Size};
+use crate::lifecycle::LifecycleContext;
+use crate::reactive::DirtyRegistry;
+use crate::render::RenderContext;
+use crate::scheduler::SchedulerBinding;
+use crate::style::{Color, Stroke};
+
+/// A circle or ellipse view.
+///
+/// By default, creates a circle that fits within the available space.
+/// Use `fixed_radius` to set a specific size.
+///
+/// # Example
+///
+/// ```ignore
+/// CircleView::new()
+///     .fill(Color::RED)
+///     .radius(50.0)
+///
+/// CircleView::ellipse(30.0, 20.0)
+///     .fill(Color::BLUE)
+/// ```
+#[derive(Debug, Clone)]
+pub struct CircleView {
+    /// Fill color (None = transparent).
+    pub fill: Option<Color>,
+    /// Stroke style (None = no stroke).
+    pub stroke: Option<Stroke>,
+    /// Fixed radius (None = fill available space as circle).
+    pub fixed_radius: Option<f32>,
+    /// Ellipse radii (if different from each other).
+    pub ellipse_radii: Option<(f32, f32)>,
+}
+
+impl CircleView {
+    /// Create a new circle view that fills available space.
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            fill: None,
+            stroke: None,
+            fixed_radius: None,
+            ellipse_radii: None,
+        }
+    }
+
+    /// Create a filled circle.
+    #[inline]
+    pub fn filled(color: Color) -> Self {
+        Self {
+            fill: Some(color),
+            stroke: None,
+            fixed_radius: None,
+            ellipse_radii: None,
+        }
+    }
+
+    /// Create an ellipse with specific radii.
+    #[inline]
+    pub fn ellipse(radius_x: f32, radius_y: f32) -> Self {
+        Self {
+            fill: None,
+            stroke: None,
+            fixed_radius: None,
+            ellipse_radii: Some((radius_x, radius_y)),
+        }
+    }
+
+    /// Set the fill color.
+    #[inline]
+    pub fn fill(mut self, color: Color) -> Self {
+        self.fill = Some(color);
+        self
+    }
+
+    /// Set the stroke.
+    #[inline]
+    pub fn stroke(mut self, stroke: Stroke) -> Self {
+        self.stroke = Some(stroke);
+        self
+    }
+
+    /// Set a fixed radius (creates a circle).
+    #[inline]
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.fixed_radius = Some(radius);
+        self.ellipse_radii = None;
+        self
+    }
+
+    /// Set ellipse radii.
+    #[inline]
+    pub fn radii(mut self, radius_x: f32, radius_y: f32) -> Self {
+        self.ellipse_radii = Some((radius_x, radius_y));
+        self.fixed_radius = None;
+        self
+    }
+}
+
+impl Default for CircleView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl View for CircleView {
+    type Element = CircleElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        CircleElement {
+            id: ElementId::new(),
+            dirty: DirtyFlags::needs_rebuild(),
+            fill: self.fill,
+            animated_fill: self.fill.map(AnimatedField::new),
+            stroke: self.stroke,
+            animated_stroke_color: self.stroke.map(|stroke| AnimatedField::new(stroke.color)),
+            fixed_radius: self.fixed_radius,
+            ellipse_radii: self.ellipse_radii,
+            scheduler: None,
+            dirty_registry: None,
+        }
+    }
+
+    fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        let changed = element.fill != self.fill
+            || element.stroke != self.stroke
+            || element.fixed_radius != self.fixed_radius
+            || element.ellipse_radii != self.ellipse_radii;
+
+        let tx = ctx.transaction();
+        update_color_field(
+            &mut element.animated_fill,
+            element.fill,
+            self.fill,
+            &tx,
+            element.scheduler.as_ref(),
+            element.dirty_registry.as_ref(),
+            element.id,
+        );
+        update_color_field(
+            &mut element.animated_stroke_color,
+            element.stroke.map(|stroke| stroke.color),
+            self.stroke.map(|stroke| stroke.color),
+            &tx,
+            element.scheduler.as_ref(),
+            element.dirty_registry.as_ref(),
+            element.id,
+        );
+        element.fill = self.fill;
+        element.stroke = self.stroke;
+        element.fixed_radius = self.fixed_radius;
+        element.ellipse_radii = self.ellipse_radii;
+
+        // Clear dirty flag after rebuild
+        element.dirty.clear_rebuild();
+
+        changed
+    }
+}
+
+/// Element backing for [`CircleView`].
+pub struct CircleElement {
+    id: ElementId,
+    dirty: DirtyFlags,
+    fill: Option<Color>,
+    animated_fill: Option<AnimatedField<Color>>,
+    stroke: Option<Stroke>,
+    animated_stroke_color: Option<AnimatedField<Color>>,
+    fixed_radius: Option<f32>,
+    ellipse_radii: Option<(f32, f32)>,
+    /// Cached at [`Self::on_mount`] so `rebuild` can attach a
+    /// newly-constructed `AnimatedField` (when the fill or stroke
+    /// transitions from `None` → `Some(Color)`) without re-entering
+    /// `MountContext`.
+    scheduler: Option<Arc<SchedulerBinding>>,
+    dirty_registry: Option<Arc<DirtyRegistry>>,
+}
+
+impl Element for CircleElement {
+    fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+        if let Some((rx, ry)) = self.ellipse_radii {
+            // Ellipse with fixed radii — intrinsic-sized; clamp into the box.
+            constraints.constrain(Size::new(rx * 2.0, ry * 2.0))
+        } else if let Some(r) = self.fixed_radius {
+            // Circle with fixed radius — intrinsic-sized; clamp into the box.
+            let diameter = r * 2.0;
+            constraints.constrain(Size::new(diameter, diameter))
+        } else {
+            // Fill available space as a circle (use minimum bounded dimension,
+            // zero on unbounded axes — matching the old `to_finite(0, 0)`).
+            let available = Size::new(
+                if constraints.has_bounded_width() {
+                    constraints.max.width
+                } else {
+                    0.0
+                },
+                if constraints.has_bounded_height() {
+                    constraints.max.height
+                } else {
+                    0.0
+                },
+            );
+            let diameter = available.width.min(available.height);
+            // layout-v2: a circle is square by construction — it cannot honor a
+            // tight, non-square `Exact(100, 200)` box. Clamp the diameter to the
+            // bounded maxima only; raising it to a tight `min` (what
+            // `constraints.constrain` would do) would un-square it back to the
+            // taller axis. The owner's invariant is satisfied because parents
+            // that want a specific box must propose a square/loose constraint.
+            let diameter = diameter
+                .min(constraints.max.width)
+                .min(constraints.max.height);
+            Size::new(diameter, diameter)
+        }
+    }
+
+    fn max_intrinsic_width(&self, _height: f32) -> f32 {
+        if let Some((rx, _)) = self.ellipse_radii {
+            rx * 2.0
+        } else if let Some(r) = self.fixed_radius {
+            r * 2.0
+        } else {
+            0.0
+        }
+    }
+
+    fn max_intrinsic_height(&self, _width: f32) -> f32 {
+        if let Some((_, ry)) = self.ellipse_radii {
+            ry * 2.0
+        } else if let Some(r) = self.fixed_radius {
+            r * 2.0
+        } else {
+            0.0
+        }
+    }
+
+    fn render(&self, ctx: &mut RenderContext, size: Size) {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+
+        // Center in local coordinates
+        let center = Point::new(size.width / 2.0, size.height / 2.0);
+
+        let (radius_x, radius_y) = if let Some((rx, ry)) = self.ellipse_radii {
+            (rx.min(size.width / 2.0), ry.min(size.height / 2.0))
+        } else if let Some(r) = self.fixed_radius {
+            let r = r.min(size.width / 2.0).min(size.height / 2.0);
+            (r, r)
+        } else {
+            let r = size.width.min(size.height) / 2.0;
+            (r, r)
+        };
+
+        if (radius_x - radius_y).abs() < f32::EPSILON {
+            // Circle
+            if let Some(fill) = self.render_fill() {
+                ctx.fill_circle(center, radius_x, fill);
+            }
+            if let Some(stroke) = self.render_stroke() {
+                ctx.stroke_circle(center, radius_x, stroke);
+            }
+        } else {
+            // Ellipse
+            if let Some(fill) = self.render_fill() {
+                ctx.fill_ellipse(center, radius_x, radius_y, fill);
+            }
+            // Note: stroke_ellipse would need to be added to RenderContext
+            // For now, we skip ellipse stroke
+        }
+    }
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn participates_in_hit_testing(&self) -> bool {
+        true
+    }
+
+    fn as_lifecycle(&self) -> Option<&dyn Lifecycle> {
+        Some(self)
+    }
+
+    fn as_lifecycle_mut(&mut self) -> Option<&mut dyn Lifecycle> {
+        Some(self)
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+impl CircleElement {
+    fn render_fill(&self) -> Option<Color> {
+        self.animated_fill
+            .as_ref()
+            .map(AnimatedField::value)
+            .or(self.fill)
+    }
+
+    fn render_stroke(&self) -> Option<Stroke> {
+        self.stroke.map(|stroke| Stroke {
+            color: self
+                .animated_stroke_color
+                .as_ref()
+                .map(AnimatedField::value)
+                .unwrap_or(stroke.color),
+            ..stroke
+        })
+    }
+}
+
+fn update_color_field(
+    field: &mut Option<AnimatedField<Color>>,
+    old: Option<Color>,
+    new: Option<Color>,
+    transaction: &Transaction,
+    scheduler: Option<&Arc<SchedulerBinding>>,
+    registry: Option<&Arc<DirtyRegistry>>,
+    id: ElementId,
+) {
+    match (field.as_mut(), old, new) {
+        (Some(field), Some(_), Some(new)) => {
+            field.set_target(
+                new,
+                transaction.effective_animation(AnimationChannel::Color),
+            );
+        }
+        (_, _, Some(new)) => {
+            let mut fresh = AnimatedField::new(new);
+            if let Some(scheduler) = scheduler {
+                let subscriber = registry.map(|r| (Arc::clone(r), id));
+                fresh.attach_explicit(scheduler, subscriber, AnimationInvalidation::Paint);
+            }
+            *field = Some(fresh);
+        }
+        _ => {
+            *field = None;
+        }
+    }
+}
+
+impl Lifecycle for CircleElement {
+    fn on_mount(&mut self, ctx: &mut crate::lifecycle::MountContext) {
+        if let Some(field) = self.animated_fill.as_mut() {
+            field.attach(ctx, AnimationInvalidation::Paint);
+        }
+        if let Some(field) = self.animated_stroke_color.as_mut() {
+            field.attach(ctx, AnimationInvalidation::Paint);
+        }
+        self.scheduler = Some(Arc::clone(ctx.scheduler()));
+        self.dirty_registry = ctx.dirty_registry().cloned();
+    }
+
+    fn on_unmount(&mut self, _ctx: &LifecycleContext) {
+        if let Some(field) = self.animated_fill.as_mut() {
+            field.detach();
+        }
+        if let Some(field) = self.animated_stroke_color.as_mut() {
+            field.detach();
+        }
+        self.scheduler = None;
+        self.dirty_registry = None;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animation::{AnimationSpec, Transaction};
+    use crate::environment::Environment;
+    use crate::layout::LayoutOwner;
+    use crate::lifecycle::MountContext;
+    use std::time::Duration;
+
+    fn test_element(
+        fill: Option<Color>,
+        stroke: Option<Stroke>,
+        fixed_radius: Option<f32>,
+        ellipse_radii: Option<(f32, f32)>,
+    ) -> CircleElement {
+        CircleElement {
+            id: ElementId::new(),
+            dirty: DirtyFlags::needs_rebuild(),
+            fill,
+            animated_fill: fill.map(AnimatedField::new),
+            stroke,
+            animated_stroke_color: stroke.map(|stroke| AnimatedField::new(stroke.color)),
+            fixed_radius,
+            ellipse_radii,
+            scheduler: None,
+            dirty_registry: None,
+        }
+    }
+
+    #[test]
+    fn test_circle_view_new() {
+        let view = CircleView::new();
+        assert!(view.fill.is_none());
+        assert!(view.stroke.is_none());
+        assert!(view.fixed_radius.is_none());
+        assert!(view.ellipse_radii.is_none());
+    }
+
+    #[test]
+    fn test_circle_view_filled() {
+        let view = CircleView::filled(Color::RED);
+        assert_eq!(view.fill, Some(Color::RED));
+    }
+
+    #[tokio::test]
+    async fn optional_fill_field_animates_after_late_insert() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let mut element = CircleView::new().build(&mut ctx);
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), h.scheduler);
+        crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
+
+        assert!(element.animated_fill.is_none());
+
+        CircleView::filled(Color::RED).rebuild(&mut element, &mut ctx);
+        assert!(element.animated_fill.is_some());
+
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        CircleView::filled(Color::BLUE).rebuild(&mut element, &mut ctx);
+        assert!(
+            element
+                .animated_fill
+                .as_ref()
+                .expect("field")
+                .is_animating()
+        );
+    }
+
+    #[test]
+    fn test_circle_view_ellipse() {
+        let view = CircleView::ellipse(30.0, 20.0);
+        assert_eq!(view.ellipse_radii, Some((30.0, 20.0)));
+    }
+
+    #[test]
+    fn test_circle_view_builder() {
+        let view = CircleView::new().fill(Color::BLUE).radius(50.0);
+
+        assert_eq!(view.fill, Some(Color::BLUE));
+        assert_eq!(view.fixed_radius, Some(50.0));
+    }
+
+    #[test]
+    fn test_circle_view_build() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let view = CircleView::filled(Color::RED);
+        let element = view.build(&mut ctx);
+        assert_eq!(element.fill, Some(Color::RED));
+    }
+
+    #[test]
+    fn test_circle_view_rebuild() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+
+        let view1 = CircleView::filled(Color::RED);
+        let mut element = view1.build(&mut ctx);
+
+        let view2 = CircleView::filled(Color::BLUE);
+        let changed = view2.rebuild(&mut element, &mut ctx);
+
+        assert!(changed);
+        assert_eq!(element.fill, Some(Color::BLUE));
+    }
+
+    #[test]
+    fn test_circle_element_layout_fixed() {
+        let env = Environment::new();
+        let mut owner = LayoutOwner::new();
+        let transaction = Transaction::default();
+        let mut ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+
+        let mut element = test_element(Some(Color::RED), None, Some(25.0), None);
+
+        let size = element.layout(BoxConstraints::loose(Size::new(100.0, 100.0)), &mut ctx);
+        assert_eq!(size, Size::new(50.0, 50.0));
+    }
+
+    #[test]
+    fn test_circle_element_layout_fill() {
+        let env = Environment::new();
+        let mut owner = LayoutOwner::new();
+        let transaction = Transaction::default();
+        let mut ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+
+        let mut element = test_element(Some(Color::RED), None, None, None);
+
+        // Non-square proposal - should use minimum dimension
+        let size = element.layout(BoxConstraints::tight(Size::new(100.0, 200.0)), &mut ctx);
+        assert_eq!(size, Size::new(100.0, 100.0));
+    }
+
+    #[test]
+    fn test_circle_element_layout_ellipse() {
+        let env = Environment::new();
+        let mut owner = LayoutOwner::new();
+        let transaction = Transaction::default();
+        let mut ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+
+        let mut element = test_element(Some(Color::RED), None, None, Some((30.0, 20.0)));
+
+        let size = element.layout(BoxConstraints::loose(Size::new(100.0, 100.0)), &mut ctx);
+        assert_eq!(size, Size::new(60.0, 40.0));
+    }
+
+    #[test]
+    fn test_circle_element_render() {
+        let mut render_ctx = RenderContext::new();
+        let element = test_element(Some(Color::RED), None, Some(25.0), None);
+
+        element.render(&mut render_ctx, Size::new(100.0, 100.0));
+        assert_eq!(render_ctx.len(), 1);
+    }
+
+    #[test]
+    fn test_circle_element_render_empty_bounds() {
+        let mut render_ctx = RenderContext::new();
+        let element = test_element(Some(Color::RED), None, Some(25.0), None);
+
+        element.render(&mut render_ctx, Size::ZERO);
+        assert!(render_ctx.is_empty());
+    }
+
+    #[test]
+    fn test_circle_element_render_ellipse() {
+        let mut render_ctx = RenderContext::new();
+        let element = test_element(Some(Color::RED), None, None, Some((30.0, 20.0)));
+
+        element.render(&mut render_ctx, Size::new(100.0, 100.0));
+        assert_eq!(render_ctx.len(), 1);
+    }
+
+    #[test]
+    fn test_circle_element_has_element_id() {
+        let element = test_element(None, None, None, None);
+        let _ = element.element_id();
+    }
+
+    #[test]
+    fn test_circle_element_dirty_flags() {
+        let mut element = test_element(None, None, None, None);
+
+        // Initially dirty
+        assert!(element.dirty_flags().needs_rebuild);
+
+        // Can clear
+        element.dirty_flags_mut().unwrap().clear_rebuild();
+        assert!(!element.dirty_flags().needs_rebuild);
+    }
+}

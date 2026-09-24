@@ -1,0 +1,170 @@
+//! Window management and tracking.
+//!
+//! This module provides the [`WindowManager`] which maintains a registry of
+//! all open windows and their associated resources. It handles the mapping
+//! between kui's [`WindowId`] and winit's native window identifiers.
+
+use rustc_hash::FxHashMap;
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use winit::window::Window;
+
+use super::WindowId;
+use crate::accessibility::AccessKitWinitAdapter;
+use crate::event::WindowEventTx;
+use crate::window::DisplayInfo;
+
+/// An entry in the window manager containing a window and its event channel.
+///
+/// `WindowEntry` is minimal - it only holds what's needed for event routing
+/// on the main thread. All rendering resources (Surface, Container, Renderer)
+/// are owned by the async WindowTask.
+///
+/// # Architecture
+///
+/// ```text
+/// Main Thread                         Async Runtime (Tokio)
+/// ┌─────────────────────────┐        ┌─────────────────────────────────┐
+/// │ WindowEntry             │        │ WindowTask                      │
+/// │ ├── window: Arc<Window> │        │ ├── surface: WindowSurface      │
+/// │ └── event_tx ───────────────────►│ ├── container: ViewContainer    │
+/// │     (fire & forget)     │        │ ├── renderer: GpuRenderer       │
+/// └─────────────────────────┘        │ └── event_rx                    │
+///                                    │     (owns all rendering)        │
+///                                    └─────────────────────────────────┘
+/// ```
+pub(crate) struct WindowEntry {
+    /// The winit window handle wrapped in an `Arc` for shared ownership.
+    pub window: Arc<Window>,
+
+    /// Sender for this window's event channel.
+    ///
+    /// Used by the main thread to send events (mouse, keyboard, resize)
+    /// to the async WindowTask. When this sender is dropped (on window close),
+    /// the receiver returns `None` and the task terminates.
+    pub event_tx: WindowEventTx,
+
+    /// AccessKit platform adapter for this window.
+    pub accessibility_adapter: AccessKitWinitAdapter,
+
+    /// Last-seen `DisplayInfo` for this window, used to debounce monitor-cross
+    /// log messages so we only log on actual capability changes rather than
+    /// on every `Moved` event.
+    pub last_display_info: RefCell<Option<DisplayInfo>>,
+}
+
+/// Manages all open windows and their event channels.
+///
+/// `WindowManager` is the central registry for windows in the application.
+/// It maintains bidirectional mappings between kui's [`WindowId`] and winit's
+/// native window identifiers, allowing efficient lookup in both directions.
+///
+/// # Responsibilities
+///
+/// - Tracking all open windows
+/// - Mapping between kui `WindowId` and winit `WindowId`
+/// - Providing event channel access for event routing
+/// - Cleaning up when windows are closed
+///
+/// # Thread Safety
+///
+/// `WindowManager` is not thread-safe and should only be accessed from
+/// the main thread where the winit event loop runs.
+pub(crate) struct WindowManager {
+    /// Maps kui `WindowId` to window entries.
+    windows: FxHashMap<WindowId, WindowEntry>,
+
+    /// Maps winit's native `WindowId` to kui's `WindowId`.
+    ///
+    /// This reverse mapping is needed because winit events arrive with
+    /// winit's `WindowId`, but we need to look up our internal `WindowId`
+    /// to route events correctly.
+    winit_to_id: FxHashMap<winit::window::WindowId, WindowId>,
+}
+
+impl WindowManager {
+    /// Creates a new empty window manager.
+    pub fn new() -> Self {
+        Self {
+            windows: FxHashMap::default(),
+            winit_to_id: FxHashMap::default(),
+        }
+    }
+
+    /// Registers a new window with the manager.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The kui `WindowId` for this window
+    /// * `window` - The winit window handle (wrapped in `Arc`)
+    /// * `event_tx` - The sender for this window's event channel
+    pub fn insert(
+        &mut self,
+        id: WindowId,
+        window: Arc<Window>,
+        event_tx: WindowEventTx,
+        accessibility_adapter: AccessKitWinitAdapter,
+    ) {
+        let winit_id = window.id();
+        self.windows.insert(
+            id,
+            WindowEntry {
+                window,
+                event_tx,
+                accessibility_adapter,
+                last_display_info: RefCell::new(None),
+            },
+        );
+        self.winit_to_id.insert(winit_id, id);
+    }
+
+    /// Returns a reference to the window entry for the given ID.
+    pub fn get(&self, id: WindowId) -> Option<&WindowEntry> {
+        self.windows.get(&id)
+    }
+
+    /// Returns a reference to the window entry for the given winit ID.
+    pub fn get_entry_by_winit_id(&self, winit_id: winit::window::WindowId) -> Option<&WindowEntry> {
+        let id = self.get_by_winit_id(winit_id)?;
+        self.windows.get(&id)
+    }
+
+    /// Returns a mutable reference to the window entry for the given ID.
+    pub fn get_mut(&mut self, id: WindowId) -> Option<&mut WindowEntry> {
+        self.windows.get_mut(&id)
+    }
+
+    /// Looks up a kui `WindowId` from a winit native window ID.
+    ///
+    /// This is primarily used in the event loop to convert winit's
+    /// event window IDs to kui's internal IDs.
+    pub fn get_by_winit_id(&self, winit_id: winit::window::WindowId) -> Option<WindowId> {
+        self.winit_to_id.get(&winit_id).copied()
+    }
+
+    /// Removes a window from the manager and returns its entry.
+    ///
+    /// This removes both the window entry and the winit ID mapping.
+    /// The returned entry's event_tx will be dropped, closing the channel
+    /// and causing the async WindowTask to terminate.
+    pub fn remove(&mut self, id: WindowId) -> Option<WindowEntry> {
+        if let Some(entry) = self.windows.remove(&id) {
+            self.winit_to_id.remove(&entry.window.id());
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if there are no windows registered.
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+}
+
+impl Default for WindowManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}

@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUST_TOOLCHAIN: 1.96.0
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - name: Verify Rust toolchain pin
+        run: test "$(rustc --version | awk '{print $2}')" = "$RUST_TOOLCHAIN"
+      - run: cargo fmt --all -- --check
+
+  advisories:
+    name: advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Verify Rust toolchain pin
+        run: test "$(rustc --version | awk '{print $2}')" = "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: Install cargo-deny
+        env:
+          RUSTFLAGS: ""
+        run: cargo install --locked cargo-deny --version 0.20.2
+      - name: RustSec advisories (locked graph, deny.toml)
+        # -D advisory-not-detected fails on stale deny.toml exceptions.
+        run: cargo deny --locked --workspace check -D advisory-not-detected advisories
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - name: Verify Rust toolchain pin
+        run: test "$(rustc --version | awk '{print $2}')" = "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: System deps (wgpu / cosmic-text)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libudev-dev
+      - name: Check every target and feature
+        run: cargo check --locked --workspace --all-targets --all-features
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # The workspace links dozens of large test binaries; with full
+      # debuginfo they exhaust the ~14 GB runner disk (ld dies with
+      # SIGBUS mid-link). Debuginfo is useless in CI — drop it.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Verify Rust toolchain pin
+        run: test "$(rustc --version | awk '{print $2}')" = "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: System deps (wgpu / cosmic-text)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libudev-dev \
+            mesa-vulkan-drivers \
+            libvulkan1
+      - name: Instrumentation neutrality with metrics off (KUI v2 V0)
+        run: cargo test --locked -p kui --lib instrumentation_neutral
+      - run: cargo test --locked --workspace --all-features --no-fail-fast
+
+  macos:
+    name: test (macOS)
+    runs-on: macos-14
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - name: Verify Rust toolchain pin
+        run: test "$(rustc --version | awk '{print $2}')" = "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features --no-fail-fast

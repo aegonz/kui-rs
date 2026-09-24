@@ -1,0 +1,141 @@
+Phase 3 post-optimisation baseline — measured at the end of Steps 0–5
+(master plan at .claude/plans/i-need-you-to-functional-moon.md). Compare
+against `baseline-phase3-pre.txt` for the per-step deltas.
+
+Host:   Apple M4 Pro, macOS 26.4.1
+Rust:   rustc 1.95.0 (59807616e 2026-04-14)
+Commit: HEAD after Step 5 lands (Step 6 unsafe candidates deferred —
+        requires GPU-side tessellation benches not in scope here).
+
+Time samples are criterion's `[lower mean upper]` confidence interval
+from full-sample mode. Alloc-budget lines are the steady-state per-iter
+counts (final sample window, after warmup convergence).
+
+================================================================================
+keyed_list_churn — KeyedListElement::reconcile_views with windowing churn
+================================================================================
+keyed_list_churn/window/50                  2.644 µs / 2.650 µs / 2.656 µs
+  [alloc-budget]  allocs/iter=77.000    (pre: 85)        -9%
+                  alloc_bytes/iter=10272 (pre: 18512)   -45%
+
+keyed_list_churn/window/100                 5.191 µs / 5.201 µs / 5.212 µs
+  [alloc-budget]  allocs/iter=152.000   (pre: 160)       -5%
+                  alloc_bytes/iter=20544 (pre: 37008)   -44%
+
+  Remaining allocs/iter are per-element `build_any` / `reconcile_any`
+  costs (5 element rebuilds per churn iteration on window/50 plus
+  retained-removal Arc clones); these come from the reconciler hot
+  path, not from `KeyedList::reconcile_views` scratch.
+
+  Step 1 delivered the alloc-byte halving with a small wall-time
+  regression on N=100 (+5%) and large wall-time wins on N=10
+  (-13 to -25% across the stable/reverse/churn variants).
+
+================================================================================
+layout_dirty_path — ViewContainer::layout on a 5-deep VStack with dirty toggle
+================================================================================
+layout_dirty_path/vstack_depth_5            1.240 µs / 1.247 µs / 1.254 µs
+  [alloc-budget]  allocs/iter=25.000    (pre: 28)       -11%
+                  alloc_bytes/iter=1784  (pre: 2152)    -17%
+
+  Steps 2 and 3 cumulatively dropped 3 allocs/iter (focus_targets +
+  focus_path Vec growth; second Environment::clone). Wall time fell
+  from 1.45 µs → 1.24 µs (-15%).
+
+================================================================================
+hit_test_deep_path — MouseMoved through 10-deep VStack tree
+================================================================================
+hit_test_deep_path/vstack_depth_10          499 ns / 500 ns / 502 ns
+  [alloc-budget]  allocs/iter=5.000     (pre: 7)        -29%
+                  alloc_bytes/iter=1072  (pre: 1168)     -8%
+
+  Step 5 reduced ctx.path grow allocs via a single `Vec::with_capacity(16)`
+  and dropped the path-clone via `mem::take`. Wall time fell ~7%.
+
+  Remaining 5 allocs come from `HitTestContext::new()` allocating the
+  two pre-reserved Vec buffers (path + transform_stack) per call;
+  full elimination requires promoting `HitTestContext` to a scratch
+  field on `ViewContainer`, which cascades `&self` → `&mut self`
+  across all `hit_test_*` callers. Deferred.
+
+================================================================================
+arc_clone_churn — ViewContainer::layout on trivial RectView with dirty toggle
+================================================================================
+arc_clone_churn/trivial_rect                678 ns / 682 ns / 686 ns
+  [alloc-budget]  allocs/iter=12.000    (pre: 14)       -14%
+                  alloc_bytes/iter=1152  (pre: 1456)    -21%
+
+  Step 3 (Environment::clone dedup) collapsed the per-layout double-
+  clone into a single shared local. Wall time fell from 713 ns → 682 ns
+  (-4%).
+
+================================================================================
+render_steady_state — ViewContainer::render on a 5-deep VStack (NEW IN STEP 4)
+================================================================================
+render_steady_state/vstack_depth_5          114 ns / 115 ns / 117 ns
+  [alloc-budget]  allocs/iter=0.000     (pre: 1)        -100%
+                  alloc_bytes/iter=0     (pre: 272)     -100%
+
+  Step 4 verification group. Initial run showed 1 alloc/iter from
+  `set_environment(env.clone())`; switched to `clone_from(&env)` with a
+  hand-written `Clone` impl on `Environment` that reuses the FxHashMap
+  bucket array. Render hot path is now zero-alloc in steady state.
+
+================================================================================
+frame_steady_state — no-op-frame budget (unchanged from Phase 0)
+================================================================================
+frame_steady_state/reconcile_unchanged_1000  6.95 ns / 6.97 ns / 6.98 ns
+  [alloc-budget]  allocs/iter=0.000  alloc_bytes/iter=0
+frame_steady_state/layout_unchanged_vstack   2.23 ns / 2.24 ns / 2.25 ns
+  [alloc-budget]  allocs/iter=0.000  alloc_bytes/iter=0
+
+  Phase 0 already had these at zero; Phase 3 work did not regress them.
+
+================================================================================
+Phase 3 exit-gate evaluation
+================================================================================
+Goal: 0 allocs/iter on the four churn benches.
+  keyed_list_churn:   NOT REACHED (77/152 — remaining is per-element
+                      build/reconcile; needs separate work in the
+                      reconciler hot path)
+  layout_dirty_path:  NOT REACHED (25 — BuildContext, MountContext,
+                      LifecycleContext internal allocs)
+  hit_test_deep_path: NOT REACHED (5 — HitTestContext per-call
+                      Vec::with_capacity allocs; needs scratch
+                      promotion + &mut self cascade)
+  arc_clone_churn:    NOT REACHED (12 — same context internal allocs
+                      as layout_dirty_path, plus install_root_metrics
+                      Arc::new on resize)
+  render_steady_state: REACHED (Step 4 — newly at 0)
+  frame_steady_state:  REACHED (Phase 0 — unchanged at 0)
+
+Goal: no existing bench >2% wall-time regression.
+  for_each_reorder/churn_10pct/100: +6.3% (Step 1 KeyedList scratch
+                                            trade-off, documented)
+  for_each_reorder/stable/100:     +6.2% (same)
+  All other Phase 0 groups: within ±3%.
+
+Goal: at least one bench shows >5% wall-time improvement.
+  render_steady_state:  -16% (Step 4)
+  layout_dirty_path:    -15% (Steps 2+3 cumulative)
+  arc_clone_churn:      -23% (Steps 2+3 cumulative)
+  for_each_reorder/stable/10:  -23% (Step 1 small-N win)
+  for_each_reorder/reverse/10: -22% (same)
+  for_each_reorder/churn_10pct/10: -14% (same)
+
+================================================================================
+Step 6 (unsafe candidates) — DEFERRED
+================================================================================
+The three named candidates (image quad emission, glyph vertex
+generation, dispatch hot loop in `tess_primitives.rs` / `tess_dispatch.rs`)
+are GPU-tessellation code paths not exercised by any current bench
+group. Per the plan, unsafe additions are gated on a ≥15% bench-bar
+delta, so Step 6 requires:
+
+1. New GPU-tessellation benches that drive these code paths.
+2. Measuring the unsafe variant against the safe baseline.
+3. Landing only the candidates that clear the 15% bar, each with a
+   `SAFETY:` block and (where applicable) a property test.
+
+That work is out of scope for the current Phase 3 sweep and was
+deferred to a follow-up audit pass.

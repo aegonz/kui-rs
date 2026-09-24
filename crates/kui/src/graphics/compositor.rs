@@ -1,0 +1,931 @@
+//! GPU compositor: submits a [`FrameSnapshot`] to a surface for present.
+//!
+//! [`Compositor`] owns the GPU [`WindowSurface`] and the three damage
+//! trackers, and consumes ONLY a [`FrameSnapshot`] — it holds no reference
+//! to the component tree or [`ViewContainer`][crate::view_host::ViewContainer].
+//! This is the unit a later phase moves to a dedicated render thread; for
+//! now it runs inline on the window task and behaves identically to the
+//! previous in-line damage + render block.
+
+use crate::damage::{DamageRegion, FullDamageReason, PrimitiveDamageTracker};
+use crate::graphics::{RenderStageStamps, SurfaceFrameOutcome, SurfaceFrameStatus, WindowSurface};
+use crate::layout::Size;
+use crate::metrics::metrics;
+use crate::render::{FrameSnapshot, LayerTreeDiffer, RecordedPrimitives};
+use crate::text::TextMeasurer;
+use wgpu::PresentMode;
+
+/// Owns the GPU surface and damage state for one window, consuming
+/// [`FrameSnapshot`]s and presenting them.
+pub struct Compositor {
+    /// GPU surface for this window (owns swap chain and renderer).
+    surface: WindowSurface,
+    /// Accumulated repaint damage in logical window coordinates.
+    damage: DamageRegion,
+    /// Previous submitted primitive list for paint-only damage derivation.
+    primitive_damage: PrimitiveDamageTracker,
+    /// Phase 3 layer-tree damage differ. Used in place of
+    /// `primitive_damage` for frames where at least one `RepaintBoundary`
+    /// submitted an [`Arc<Layer>`][crate::render::Layer]; otherwise the
+    /// primitive tracker runs against the flat stream as before.
+    layer_damage: LayerTreeDiffer,
+}
+
+impl Compositor {
+    /// Build a compositor from a freshly created [`WindowSurface`].
+    ///
+    /// Seeds the initial full-damage baseline for `size` and threads the
+    /// [`TextMeasurer`] into the primitive damage tracker.
+    pub fn new(surface: WindowSurface, size: Size, text_measurer: TextMeasurer) -> Self {
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        Self {
+            surface,
+            damage,
+            primitive_damage: PrimitiveDamageTracker::with_text_measurer(text_measurer),
+            layer_damage: LayerTreeDiffer::new(),
+        }
+    }
+
+    /// Compute damage, render, and submit one frame for present from `snapshot`.
+    ///
+    /// Reconstructs a borrowed [`RecordedPrimitives`] from the snapshot's
+    /// owned `Vec`s, runs the damage diff against this compositor's own
+    /// trackers (using `snapshot.viewport`), records damage-region metrics,
+    /// then submits the primitive stream to the GPU surface. Returns the
+    /// surface frame status; call [`Self::on_frame_submitted`] with it to
+    /// drive the post-submission damage lifecycle.
+    ///
+    /// Takes the snapshot mutably (audit C-017): the surface's
+    /// sparse-damage-with-slices path splices its damage clears into
+    /// `snapshot.primitives` in place instead of re-cloning the full
+    /// stream into scratch. The damage diff above consumed the stream
+    /// before any mutation; afterwards the snapshot is spent — the
+    /// render loop recycles it as a shell, whose buffers are cleared
+    /// before reuse.
+    pub fn composite(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+        let recorded = RecordedPrimitives::with_layer_tree(
+            &snapshot.primitives,
+            &snapshot.primitive_ids,
+            &snapshot.boundary_slices,
+            snapshot.layer_root.as_ref(),
+        );
+
+        update_damage_for_frame(
+            &mut self.damage,
+            &mut self.layer_damage,
+            &mut self.primitive_damage,
+            snapshot.viewport,
+            recorded,
+        );
+        let mut stamps = RenderStageStamps::new();
+        stamps.mark_damage_diffed();
+        // Note: we DELIBERATELY do not early-return on empty damage.
+        // Previously this path skipped `surface.render*` to save GPU work,
+        // but bypassing present also bypassed swapchain pacing — meaning a ticker that
+        // re-armed without producing damage could spin the host loop at full
+        // CPU. With every frame submitted in Fifo mode, a later acquire blocks
+        // when the finite swapchain buffers fill, naturally gating the loop.
+        // The GPU cost of a no-damage present is microseconds: the renderer
+        // skips draw work when `damage.rects()` is empty.
+        record_damage_region_metrics(&self.damage);
+
+        #[cfg(feature = "gpu-timing")]
+        self.surface.begin_gpu_timing_frame(snapshot.frame_id);
+        profiling::scope!("kui::gpu_render_and_present");
+        // GPU work: acquire swapchain texture, encode, submit to queue,
+        // present.
+        let outcome = self.surface.render_frame_primitives_with_damage_stamped(
+            &mut snapshot.primitives,
+            snapshot.scale_factor as f32,
+            Some(&self.damage),
+            &snapshot.boundary_slices,
+            stamps,
+        );
+        // A frame skipped at acquire never reaches `finalize_frame`. Drop its
+        // GPU-timing tag, so that a later untagged render is not timed under
+        // its id.
+        #[cfg(feature = "gpu-timing")]
+        if !outcome.status().is_submitted() {
+            self.surface.cancel_gpu_timing_frame();
+        }
+        outcome
+    }
+
+    /// Drive the post-submission damage lifecycle from a [`composite`] status.
+    ///
+    /// Once WGPU's present-scheduling call returns, clear accumulated damage
+    /// (KUI has submitted the newest content) and
+    /// return `true`. On a [`Skipped`] frame, retain the damage so the next
+    /// returned present submission still paints the right content, and return `false`.
+    ///
+    /// This is the damage half of the old window-task
+    /// `apply_surface_frame_status`; it now lives on the compositor because
+    /// the compositor owns the damage state and runs on the render thread.
+    /// The `needs_render` half stays on the UI thread.
+    ///
+    /// [`composite`]: Self::composite
+    /// [`Skipped`]: SurfaceFrameStatus::Skipped
+    pub fn on_frame_submitted(&mut self, status: SurfaceFrameStatus) -> bool {
+        if status.is_submitted() {
+            self.damage.clear();
+            true
+        } else {
+            // Skipped frame: retain damage so the next returned present submission
+            // paints the right content.
+            false
+        }
+    }
+
+    /// Resize the GPU surface to a new physical size and force full damage.
+    ///
+    /// Resizes the swap chain, marks the new viewport fully damaged with
+    /// `reason`, and invalidates the primitive tracker so the next diff is a
+    /// clean reseed.
+    pub fn resize(
+        &mut self,
+        physical_width: u32,
+        physical_height: u32,
+        logical_size: Size,
+        reason: FullDamageReason,
+    ) {
+        self.surface.resize(physical_width, physical_height);
+        self.damage.mark_full_with_reason(logical_size, reason);
+        self.primitive_damage.invalidate();
+    }
+
+    /// Mark the whole viewport fully damaged and reseed the primitive
+    /// tracker, without touching the surface.
+    pub fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason) {
+        self.damage.mark_full_with_reason(size, reason);
+        self.primitive_damage.invalidate();
+    }
+
+    /// Reconfigure the surface present mode (no-op if unchanged).
+    #[inline]
+    pub fn reconfigure_present_mode(&mut self, new_mode: PresentMode) {
+        self.surface.reconfigure_present_mode(new_mode);
+    }
+
+    /// Present modes advertised by the surface at creation time.
+    #[inline]
+    pub fn available_present_modes(&self) -> &[PresentMode] {
+        self.surface.available_present_modes()
+    }
+
+    /// Move finished main-pass GPU timings into `out` (`gpu-timing`).
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn drain_gpu_frame_timings(
+        &mut self,
+        out: &mut Vec<crate::metrics::GpuFrameTiming>,
+    ) {
+        self.surface.drain_gpu_frame_timings(out);
+    }
+
+    /// Whether main-pass GPU timing is active (`gpu-timing`).
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn gpu_timing_status(&self) -> crate::metrics::GpuTimingStatus {
+        self.surface.gpu_timing_status()
+    }
+}
+
+/// Update `damage` from the freshly recorded primitives.
+///
+/// Three paths:
+/// - Full damage (initial frame, resize): seed both trackers so the
+///   next frame's diff is grounded in this frame's content.
+/// - Layer-tree path (Phase 3): the layer differ produces rects.
+/// - Legacy flat-primitive diff: no boundaries this frame.
+fn update_damage_for_frame(
+    damage: &mut DamageRegion,
+    layer_damage: &mut LayerTreeDiffer,
+    primitive_damage: &mut PrimitiveDamageTracker,
+    size: Size,
+    recorded_primitives: RecordedPrimitives<'_>,
+) {
+    profiling::scope!("kui::damage_diff");
+    if damage.is_full_damage() {
+        primitive_damage.replace_recorded(recorded_primitives);
+        if let Some(root) = recorded_primitives.layer_tree() {
+            layer_damage.reset();
+            let _ = layer_damage.diff(root);
+        } else {
+            layer_damage.reset();
+        }
+    } else if let Some(root) = recorded_primitives.layer_tree() {
+        // Phase 3 path: the layer-tree diff drives damage for
+        // boundary-owned content, and the primitive tracker diffs the
+        // non-boundary tail (audit D1) — primitives outside every slice
+        // are invisible to the layer differ, so without the tail diff a
+        // live crosshair over a cached chart base would freeze on
+        // screen. The layer rects are handed INTO the tracker so the
+        // effect-dependency expansion runs over the frame's merged
+        // damage while the previous frame's primitive stream is still
+        // retained (audit D6) — the call also updates the tracker's
+        // `previous` so a subsequent layer-less frame doesn't diff
+        // against stale data.
+        profiling::scope!("kui::layer_damage_diff");
+        let layer_rects = layer_damage.diff(root);
+        let frame_damage = primitive_damage.diff_tail_with_layer_damage_and_replace(
+            recorded_primitives,
+            &layer_rects,
+            size,
+        );
+        damage.merge(frame_damage);
+    } else {
+        // No boundaries this frame: legacy flat diff. Reset the layer
+        // differ so a future boundary-bearing frame is treated as
+        // first-frame-after-fresh-mount and conservatively damages
+        // everything.
+        layer_damage.reset();
+        let primitive_damage_rects =
+            primitive_damage.diff_recorded_and_replace(recorded_primitives, size);
+        damage.merge(primitive_damage_rects);
+    }
+    damage.normalize_for_viewport(size);
+}
+
+fn record_damage_region_metrics(damage: &DamageRegion) {
+    let bounding_area = damage
+        .bounding_rect()
+        .map_or(0.0, |rect| rect.width() * rect.height());
+    metrics().record_damage_region(
+        damage.rects().len() as u64,
+        damage.coalesced_rect_count(),
+        damage.sparse_area().ceil().max(0.0) as u64,
+        bounding_area.ceil().max(0.0) as u64,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::interaction::ElementId;
+    use crate::layout::Rect;
+    use crate::render::{BoundarySlice, Layer, Primitive, PrimitiveId};
+    use crate::style::Color;
+
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn compositor_is_send() {
+        // Phase 2 moves the compositor to a dedicated render thread; it
+        // must be `Send` to cross the channel.
+        assert_send::<Compositor>();
+    }
+
+    #[test]
+    fn on_frame_submitted_clears_damage_and_reports_submitted() {
+        // The damage half of the old `apply_surface_frame_status`: a
+        // submitted frame clears accumulated damage and reports `true`.
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(320.0, 240.0));
+        assert!(present_lifecycle(
+            &mut damage,
+            SurfaceFrameStatus::Submitted
+        ));
+        assert!(damage.is_empty(), "present must clear damage");
+    }
+
+    #[test]
+    fn on_frame_submitted_retains_damage_on_skip() {
+        // A skipped frame retains damage so the next returned present submission
+        // paints the right content, and reports `false`.
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(640.0, 480.0));
+        assert!(!present_lifecycle(
+            &mut damage,
+            SurfaceFrameStatus::Skipped(crate::graphics::SkipReason::Transient)
+        ));
+        assert_eq!(
+            damage.rect(),
+            Some(Rect::from_xywh(0.0, 0.0, 640.0, 480.0)),
+            "skip must retain damage for the next successful frame",
+        );
+    }
+
+    /// Mirror of [`Compositor::on_frame_submitted`] operating on a bare
+    /// [`DamageRegion`] so the lifecycle can be unit-tested without a GPU
+    /// surface. Kept in lockstep with the method it documents.
+    fn present_lifecycle(damage: &mut DamageRegion, status: SurfaceFrameStatus) -> bool {
+        if status.is_submitted() {
+            damage.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[test]
+    fn update_damage_full_seeds_trackers_and_keeps_full_rect() {
+        // A full-damage region (initial frame) must stay full after the
+        // diff: the trackers are reseeded, not diffed, so the whole
+        // viewport remains damaged for this frame.
+        let size = Size::new(100.0, 80.0);
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+
+        let primitives = [Primitive::filled_rect(
+            Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+            Color::RED,
+        )];
+        let ids = [PrimitiveId::root(0)];
+        let recorded = RecordedPrimitives::new(&primitives, &ids);
+
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            recorded,
+        );
+
+        assert!(damage.is_full_damage());
+        assert_eq!(
+            damage.rect(),
+            Some(Rect::from_xywh(0.0, 0.0, 100.0, 80.0)),
+            "full damage must cover the whole viewport after reseed",
+        );
+    }
+
+    /// Build one frame's recorded stream for the D1 scenario: a single
+    /// boundary slice owning `primitives[0]` plus a tail primitive at
+    /// index 1, and a layer tree whose only leaf is the boundary's
+    /// picture. The leaf `Arc` is supplied by the caller so frame 2 can
+    /// resubmit the exact same `Arc` (cache hit), while the container
+    /// root is rebuilt per frame exactly like
+    /// `RenderContext::build_layer_tree` does.
+    fn boundary_plus_tail_frame(
+        boundary_id: ElementId,
+        leaf: &Arc<Layer>,
+        boundary_primitive: Primitive,
+        tail_primitive: Primitive,
+        cache_hit: bool,
+    ) -> (
+        Vec<Primitive>,
+        Vec<PrimitiveId>,
+        Vec<BoundarySlice>,
+        Arc<Layer>,
+    ) {
+        let primitives = vec![boundary_primitive, tail_primitive];
+        let ids = vec![PrimitiveId::element(boundary_id, 0), PrimitiveId::root(0)];
+        let slices = vec![BoundarySlice {
+            boundary_id,
+            start: 0,
+            end: 1,
+            cache_hit,
+            replay_delta: None,
+        }];
+        let root = Layer::container(ElementId::from_raw(9999), vec![Arc::clone(leaf)]);
+        (primitives, ids, slices, root)
+    }
+
+    #[test]
+    fn boundary_plus_changed_tail_damages_the_tail() {
+        // Audit D1: with a boundary on screen the damage path is the
+        // layer-tree diff — but primitives OUTSIDE every boundary (the
+        // "tail": live crosshair over a cached chart base) must still be
+        // diffed. A tail-only change must produce damage covering the
+        // tail primitive's bounds even when the boundary layer is a
+        // cache-hit (`Arc::ptr_eq`) resubmission.
+        let size = Size::new(200.0, 200.0);
+        let boundary_id = ElementId::from_raw(7);
+        let boundary_rect = Rect::from_xywh(100.0, 100.0, 20.0, 20.0);
+        let tail_rect = Rect::from_xywh(0.0, 0.0, 50.0, 50.0);
+
+        let boundary_primitive = Primitive::filled_rect(boundary_rect, Color::RED);
+        let leaf_primitives: Arc<[Primitive]> = Arc::from(vec![boundary_primitive.clone()]);
+        let leaf_ids: Arc<[PrimitiveId]> = Arc::from(vec![PrimitiveId::element(boundary_id, 0)]);
+        let leaf = Layer::picture(boundary_id, boundary_rect, leaf_primitives, leaf_ids);
+
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+
+        // Frame 1: boundary + tail rect in color A. Full damage seeds
+        // both trackers.
+        let (primitives1, ids1, slices1, root1) = boundary_plus_tail_frame(
+            boundary_id,
+            &leaf,
+            boundary_primitive.clone(),
+            Primitive::filled_rect(tail_rect, Color::RED),
+            false,
+        );
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_layer_tree(&primitives1, &ids1, &slices1, Some(&root1)),
+        );
+        damage.clear();
+
+        // Frame 2: identical boundary Arc (cache hit), tail rect changes
+        // color A -> B at the same geometry.
+        let (primitives2, ids2, slices2, root2) = boundary_plus_tail_frame(
+            boundary_id,
+            &leaf,
+            boundary_primitive,
+            Primitive::filled_rect(tail_rect, Color::BLUE),
+            true,
+        );
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_layer_tree(&primitives2, &ids2, &slices2, Some(&root2)),
+        );
+
+        assert!(
+            !damage.is_empty(),
+            "a changed tail primitive must produce damage on the layer-tree path",
+        );
+        let bounds = damage.rect().expect("damage present");
+        assert!(
+            bounds.intersects(&tail_rect),
+            "damage must intersect the changed tail rect {tail_rect:?}, got {bounds:?}",
+        );
+    }
+
+    #[test]
+    fn boundary_plus_stable_tail_emits_zero_damage() {
+        // Companion invariant to `boundary_plus_changed_tail_damages_the_tail`:
+        // a stable boundary (same Arc) plus a byte-identical tail must
+        // still produce ZERO damage — the tail diff must not regress the
+        // cache-hit fast path.
+        let size = Size::new(200.0, 200.0);
+        let boundary_id = ElementId::from_raw(7);
+        let boundary_rect = Rect::from_xywh(100.0, 100.0, 20.0, 20.0);
+        let tail_rect = Rect::from_xywh(0.0, 0.0, 50.0, 50.0);
+
+        let boundary_primitive = Primitive::filled_rect(boundary_rect, Color::RED);
+        let leaf_primitives: Arc<[Primitive]> = Arc::from(vec![boundary_primitive.clone()]);
+        let leaf_ids: Arc<[PrimitiveId]> = Arc::from(vec![PrimitiveId::element(boundary_id, 0)]);
+        let leaf = Layer::picture(boundary_id, boundary_rect, leaf_primitives, leaf_ids);
+
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+
+        for (frame, cache_hit) in [(1, false), (2, true)] {
+            let (primitives, ids, slices, root) = boundary_plus_tail_frame(
+                boundary_id,
+                &leaf,
+                boundary_primitive.clone(),
+                Primitive::filled_rect(tail_rect, Color::RED),
+                cache_hit,
+            );
+            update_damage_for_frame(
+                &mut damage,
+                &mut layer_damage,
+                &mut primitive_damage,
+                size,
+                RecordedPrimitives::with_layer_tree(&primitives, &ids, &slices, Some(&root)),
+            );
+            if frame == 1 {
+                damage.clear();
+            }
+        }
+
+        assert!(
+            damage.is_empty(),
+            "stable boundary + stable tail must stay zero-damage; got {:?}",
+            damage.rects(),
+        );
+    }
+
+    /// Build the production damage-pipeline input for a frame that mixes
+    /// the imperative `RenderContext::with_repaint_boundary` API (a slice
+    /// with no submitted layer) and an element `RepaintBoundary` (a slice
+    /// whose id is present in the submitted layer tree).
+    fn imperative_plus_element_boundary_frame(
+        imperative_id: ElementId,
+        element_id: ElementId,
+        element_leaf: &Arc<Layer>,
+        imperative_primitive: Primitive,
+        element_primitive: Primitive,
+        imperative_cache_hit: bool,
+        element_cache_hit: bool,
+    ) -> (
+        Vec<Primitive>,
+        Vec<PrimitiveId>,
+        Vec<BoundarySlice>,
+        Arc<Layer>,
+    ) {
+        let primitives = vec![imperative_primitive, element_primitive];
+        let ids = vec![
+            PrimitiveId::element(imperative_id, 0),
+            PrimitiveId::element(element_id, 0),
+        ];
+        let slices = vec![
+            BoundarySlice {
+                boundary_id: imperative_id,
+                start: 0,
+                end: 1,
+                cache_hit: imperative_cache_hit,
+                replay_delta: None,
+            },
+            BoundarySlice {
+                boundary_id: element_id,
+                start: 1,
+                end: 2,
+                cache_hit: element_cache_hit,
+                replay_delta: None,
+            },
+        ];
+        let root = Layer::container(ElementId::from_raw(9999), vec![Arc::clone(element_leaf)]);
+        (primitives, ids, slices, root)
+    }
+
+    #[test]
+    fn mixed_layer_frame_diffs_changed_imperative_boundary_slice() {
+        // Audit F16 production path: submitting any element boundary layer
+        // selects the layer-tree damage path for the whole frame. An
+        // imperative boundary slice has no corresponding layer, so its
+        // changed bytes must still be diffed by PrimitiveDamageTracker.
+        let size = Size::new(240.0, 160.0);
+        let imperative_id = ElementId::from_raw(41);
+        let element_id = ElementId::from_raw(42);
+        let imperative_rect = Rect::from_xywh(10.0, 10.0, 40.0, 30.0);
+        let element_rect = Rect::from_xywh(160.0, 20.0, 30.0, 30.0);
+
+        let element_primitive = Primitive::filled_rect(element_rect, Color::GREEN);
+        let element_leaf = Layer::picture(
+            element_id,
+            element_rect,
+            Arc::from(vec![element_primitive.clone()]),
+            Arc::from(vec![PrimitiveId::element(element_id, 0)]),
+        );
+
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+
+        let (primitives1, ids1, slices1, root1) = imperative_plus_element_boundary_frame(
+            imperative_id,
+            element_id,
+            &element_leaf,
+            Primitive::filled_rect(imperative_rect, Color::RED),
+            element_primitive.clone(),
+            false,
+            false,
+        );
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_layer_tree(&primitives1, &ids1, &slices1, Some(&root1)),
+        );
+        damage.clear();
+
+        let (primitives2, ids2, slices2, root2) = imperative_plus_element_boundary_frame(
+            imperative_id,
+            element_id,
+            &element_leaf,
+            Primitive::filled_rect(imperative_rect, Color::BLUE),
+            element_primitive,
+            false,
+            true,
+        );
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_layer_tree(&primitives2, &ids2, &slices2, Some(&root2)),
+        );
+
+        assert!(
+            damage
+                .rects()
+                .iter()
+                .any(|rect| rect.intersects(&imperative_rect)),
+            "the layer-tree path must retain primitive diff ownership for the changed \
+             imperative boundary {imperative_rect:?}; got {:?}",
+            damage.rects(),
+        );
+    }
+
+    #[test]
+    fn layerless_cache_hit_is_verified_against_last_consumed_frame() {
+        // Audit F17 production path: frame B is produced and dropped by the
+        // mailbox after re-capturing BLUE. Frame C legitimately reports a
+        // cache hit relative to B, but the compositor last consumed frame A
+        // (RED). Trusting only C's annotation would skip real A -> C damage.
+        let size = Size::new(120.0, 80.0);
+        let boundary_id = ElementId::from_raw(51);
+        let rect = Rect::from_xywh(15.0, 12.0, 45.0, 30.0);
+        let ids = [PrimitiveId::element(boundary_id, 0)];
+
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+
+        // Consumed frame A.
+        let frame_a = [Primitive::filled_rect(rect, Color::RED)];
+        let miss = [BoundarySlice {
+            boundary_id,
+            start: 0,
+            end: 1,
+            cache_hit: false,
+            replay_delta: None,
+        }];
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_boundaries(&frame_a, &ids, &miss),
+        );
+        damage.clear();
+
+        // Produced frame B (BLUE, cache miss) is intentionally absent here:
+        // FrameMailbox dropped it before the compositor consumed it.
+
+        // Consumed frame C replays B's BLUE capture as a producer-side hit.
+        let frame_c = [Primitive::filled_rect(rect, Color::BLUE)];
+        let producer_hit = [BoundarySlice {
+            boundary_id,
+            start: 0,
+            end: 1,
+            cache_hit: true,
+            replay_delta: None,
+        }];
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_boundaries(&frame_c, &ids, &producer_hit),
+        );
+
+        assert!(
+            damage.rects().iter().any(|damage| damage.intersects(&rect)),
+            "a producer-side cache hit must be demoted when its bytes differ from the \
+             last compositor-consumed frame; got {:?}",
+            damage.rects(),
+        );
+    }
+
+    /// Audit D6: `expand_effect_dependencies` (a BackdropBlur must
+    /// re-render its FULL sample bounds whenever damage intersects them
+    /// — the GPU source copy reads the retained framebuffer, so partial
+    /// redraws mix stale blur output into the copy) ran on the
+    /// flat/segmented path but NOT on the layer path: D1's tail diff
+    /// mirrors range bookkeeping only. A tail rect changing inside a
+    /// blur's sample bounds on a boundary-bearing frame damaged only
+    /// the rect — stale blur fringe.
+    #[test]
+    fn boundary_bearing_frame_expands_tail_damage_to_blur_sample_bounds() {
+        use crate::layout::CornerRadii;
+        use crate::render::BackdropBlurPrimitive;
+
+        let size = Size::new(200.0, 160.0);
+        let boundary_id = ElementId::from_raw(7);
+        let boundary_rect = Rect::from_xywh(150.0, 10.0, 20.0, 20.0);
+
+        let boundary_primitive = Primitive::filled_rect(boundary_rect, Color::RED);
+        let leaf_primitives: Arc<[Primitive]> = Arc::from(vec![boundary_primitive.clone()]);
+        let leaf_ids: Arc<[PrimitiveId]> = Arc::from(vec![PrimitiveId::element(boundary_id, 0)]);
+        let leaf = Layer::picture(boundary_id, boundary_rect, leaf_primitives, leaf_ids);
+
+        // Tail: a small rect INSIDE the blur's sample region, then the
+        // blur itself. sample_bounds = blur bounds (20,20 → 50,50)
+        // outset by radius 12 → (8, 8, 54, 54); the boundary sits
+        // outside it so the cache-hit layer contributes nothing.
+        let blur = Primitive::BackdropBlur(BackdropBlurPrimitive::new(
+            Rect::from_xywh(20.0, 20.0, 30.0, 30.0),
+            CornerRadii::ZERO,
+            12.0,
+        ));
+        let sample_bounds = Rect::from_xywh(8.0, 8.0, 54.0, 54.0);
+        let tail_rect = Rect::from_xywh(12.0, 12.0, 8.0, 8.0);
+
+        let frame = |tail_color: Color,
+                     cache_hit: bool|
+         -> (
+            Vec<Primitive>,
+            Vec<PrimitiveId>,
+            Vec<BoundarySlice>,
+            Arc<Layer>,
+        ) {
+            let primitives = vec![
+                boundary_primitive.clone(),
+                Primitive::filled_rect(tail_rect, tail_color),
+                blur.clone(),
+            ];
+            let ids = vec![
+                PrimitiveId::element(boundary_id, 0),
+                PrimitiveId::root(0),
+                PrimitiveId::root(1),
+            ];
+            let slices = vec![BoundarySlice {
+                boundary_id,
+                start: 0,
+                end: 1,
+                cache_hit,
+                replay_delta: None,
+            }];
+            let root = Layer::container(ElementId::from_raw(9999), vec![Arc::clone(&leaf)]);
+            (primitives, ids, slices, root)
+        };
+
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+
+        // Frame 1 seeds; frame 2 changes the tail rect's color inside
+        // the blur's sample bounds while the boundary stays a cache hit.
+        let (primitives1, ids1, slices1, root1) = frame(Color::RED, false);
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_layer_tree(&primitives1, &ids1, &slices1, Some(&root1)),
+        );
+        damage.clear();
+
+        let (primitives2, ids2, slices2, root2) = frame(Color::GREEN, true);
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::with_layer_tree(&primitives2, &ids2, &slices2, Some(&root2)),
+        );
+
+        assert!(
+            !damage.is_empty(),
+            "a changed tail primitive must produce damage",
+        );
+        assert!(
+            damage
+                .rects()
+                .iter()
+                .any(|rect| rect.contains_rect(&sample_bounds)),
+            "damage must cover the blur's FULL sample bounds {sample_bounds:?} \
+             (retained-framebuffer source copy), not just the changed rect; \
+             got {:?}",
+            damage.rects(),
+        );
+    }
+
+    /// D6 companion: the flat path and the layer path must produce the
+    /// SAME expanded damage coverage for the same scene — the layer
+    /// path's expansion reuses `expand_effect_dependencies` with the
+    /// same prev/current primitive streams the flat path threads.
+    #[test]
+    fn flat_and_layer_paths_expand_effects_equivalently() {
+        use crate::layout::CornerRadii;
+        use crate::render::BackdropBlurPrimitive;
+
+        let size = Size::new(200.0, 160.0);
+        let boundary_id = ElementId::from_raw(7);
+        let boundary_rect = Rect::from_xywh(150.0, 10.0, 20.0, 20.0);
+
+        let boundary_primitive = Primitive::filled_rect(boundary_rect, Color::RED);
+        let leaf_primitives: Arc<[Primitive]> = Arc::from(vec![boundary_primitive.clone()]);
+        let leaf_ids: Arc<[PrimitiveId]> = Arc::from(vec![PrimitiveId::element(boundary_id, 0)]);
+        let leaf = Layer::picture(boundary_id, boundary_rect, leaf_primitives, leaf_ids);
+
+        let blur = Primitive::BackdropBlur(BackdropBlurPrimitive::new(
+            Rect::from_xywh(20.0, 20.0, 30.0, 30.0),
+            CornerRadii::ZERO,
+            12.0,
+        ));
+        let tail_rect = Rect::from_xywh(12.0, 12.0, 8.0, 8.0);
+
+        let primitives_for = |tail_color: Color| -> Vec<Primitive> {
+            vec![
+                boundary_primitive.clone(),
+                Primitive::filled_rect(tail_rect, tail_color),
+                blur.clone(),
+            ]
+        };
+        let ids = vec![
+            PrimitiveId::element(boundary_id, 0),
+            PrimitiveId::root(0),
+            PrimitiveId::root(1),
+        ];
+
+        // Drive the SAME two-frame scene through both paths: identical
+        // primitive streams and ids; the layer run adds the boundary
+        // slice + cache-hit Arc, the flat run records no slices.
+        let run = |with_layers: bool| -> Vec<Rect> {
+            let mut damage = DamageRegion::new();
+            damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+            let mut layer_damage = LayerTreeDiffer::new();
+            let mut primitive_damage = PrimitiveDamageTracker::new();
+
+            for (frame, color) in [(1, Color::RED), (2, Color::GREEN)] {
+                let primitives = primitives_for(color);
+                let slices = if with_layers {
+                    vec![BoundarySlice {
+                        boundary_id,
+                        start: 0,
+                        end: 1,
+                        cache_hit: frame == 2,
+                        replay_delta: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let root = with_layers
+                    .then(|| Layer::container(ElementId::from_raw(9999), vec![Arc::clone(&leaf)]));
+                update_damage_for_frame(
+                    &mut damage,
+                    &mut layer_damage,
+                    &mut primitive_damage,
+                    size,
+                    RecordedPrimitives::with_layer_tree(&primitives, &ids, &slices, root.as_ref()),
+                );
+                if frame == 1 {
+                    damage.clear();
+                }
+            }
+
+            let mut rects = damage.rects().to_vec();
+            rects.sort_by(|a, b| {
+                (a.origin.x, a.origin.y, a.size.width, a.size.height)
+                    .partial_cmp(&(b.origin.x, b.origin.y, b.size.width, b.size.height))
+                    .expect("finite damage rects")
+            });
+            rects
+        };
+
+        let flat = run(false);
+        let layered = run(true);
+        assert_eq!(
+            flat, layered,
+            "flat and layer damage paths must produce identical expanded \
+             coverage for the same scene",
+        );
+    }
+
+    #[test]
+    fn update_damage_steady_state_diffs_moved_primitive() {
+        // Frame 1: full damage reseeds the tracker. Frame 2 (not full):
+        // a moved primitive must produce sparse damage covering both the
+        // old and new positions, proving the diff runs against the
+        // snapshot-derived stream rather than re-marking everything.
+        let size = Size::new(200.0, 200.0);
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+
+        let frame1 = [Primitive::filled_rect(
+            Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+            Color::RED,
+        )];
+        let ids = [PrimitiveId::root(0)];
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::new(&frame1, &ids),
+        );
+        damage.clear();
+
+        let frame2 = [Primitive::filled_rect(
+            Rect::from_xywh(50.0, 50.0, 10.0, 10.0),
+            Color::RED,
+        )];
+        update_damage_for_frame(
+            &mut damage,
+            &mut layer_damage,
+            &mut primitive_damage,
+            size,
+            RecordedPrimitives::new(&frame2, &ids),
+        );
+
+        assert!(!damage.is_full_damage());
+        assert!(
+            !damage.is_empty(),
+            "a moved primitive must produce sparse damage",
+        );
+        let bounds = damage.rect().expect("damage present");
+        // A move damages both the vacated and the new position.
+        assert!(
+            bounds.contains_rect(&Rect::from_xywh(0.0, 0.0, 10.0, 10.0)),
+            "damage must cover the primitive's old position, got {bounds:?}",
+        );
+        assert!(
+            bounds.contains_rect(&Rect::from_xywh(50.0, 50.0, 10.0, 10.0)),
+            "damage must cover the primitive's new position, got {bounds:?}",
+        );
+    }
+}

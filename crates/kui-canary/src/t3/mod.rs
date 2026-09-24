@@ -1,0 +1,9 @@
+//! T3: real kui-canary windows on the owner's Mac (owner-run: opens windows).
+
+pub mod gaps;
+pub mod load;
+pub mod pointer;
+pub mod resize;
+mod runner;
+
+pub use runner::{PARK_MIN_PUBLISHES, PARK_THRESHOLD, T3Config, run_t3};

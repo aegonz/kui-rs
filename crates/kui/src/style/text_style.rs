@@ -1,0 +1,495 @@
+//! Text styling types (placeholder implementation).
+//!
+//! Text rendering is deferred - these types define the interface
+//! that will be used when text rendering is implemented.
+
+use super::Color;
+use crate::layout::Align2;
+
+/// Font weight for text rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontWeight {
+    /// Thin (100)
+    Thin,
+    /// Extra Light (200)
+    ExtraLight,
+    /// Light (300)
+    Light,
+    /// Normal/Regular (400)
+    #[default]
+    Normal,
+    /// Medium (500)
+    Medium,
+    /// Semi Bold (600)
+    SemiBold,
+    /// Bold (700)
+    Bold,
+    /// Extra Bold (800)
+    ExtraBold,
+    /// Black (900)
+    Black,
+}
+
+impl FontWeight {
+    /// Convert to numeric weight (100-900).
+    #[inline]
+    pub const fn to_numeric(self) -> u16 {
+        match self {
+            Self::Thin => 100,
+            Self::ExtraLight => 200,
+            Self::Light => 300,
+            Self::Normal => 400,
+            Self::Medium => 500,
+            Self::SemiBold => 600,
+            Self::Bold => 700,
+            Self::ExtraBold => 800,
+            Self::Black => 900,
+        }
+    }
+
+    /// Create from numeric weight (rounds to nearest).
+    #[inline]
+    pub const fn from_numeric(weight: u16) -> Self {
+        match weight {
+            0..=150 => Self::Thin,
+            151..=250 => Self::ExtraLight,
+            251..=350 => Self::Light,
+            351..=450 => Self::Normal,
+            451..=550 => Self::Medium,
+            551..=650 => Self::SemiBold,
+            651..=750 => Self::Bold,
+            751..=850 => Self::ExtraBold,
+            _ => Self::Black,
+        }
+    }
+}
+
+/// Font style (normal or italic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontStyle {
+    /// Normal upright text.
+    #[default]
+    Normal,
+    /// Italic text.
+    Italic,
+}
+
+/// Text decoration (underline, strikethrough).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TextDecoration {
+    /// Underline the text.
+    pub underline: bool,
+    /// Strike through the text.
+    pub strikethrough: bool,
+}
+
+impl TextDecoration {
+    /// No decoration.
+    pub const NONE: Self = Self {
+        underline: false,
+        strikethrough: false,
+    };
+
+    /// Underlined text.
+    pub const UNDERLINE: Self = Self {
+        underline: true,
+        strikethrough: false,
+    };
+
+    /// Strikethrough text.
+    pub const STRIKETHROUGH: Self = Self {
+        underline: false,
+        strikethrough: true,
+    };
+}
+
+/// Text overflow behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextOverflow {
+    /// Clip text at the boundary.
+    #[default]
+    Clip,
+    /// Show ellipsis (...) when text overflows.
+    Ellipsis,
+    /// Allow text to overflow its bounds.
+    Visible,
+}
+
+/// Glyph shaping mode for text layout.
+///
+/// Selects how aggressively the shaper rewrites glyph runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextShaping {
+    /// Full OpenType shaping: ligatures, kerning, contextual alternates,
+    /// and complex scripts. This is the default and what most UI text wants.
+    #[default]
+    Advanced,
+    /// Minimal shaping: each character is mapped 1:1 to its glyph.
+    /// Disables ligatures, contextual substitutions, and kerning. Useful
+    /// for password masks and other contexts where you need predictable,
+    /// literal glyph layout.
+    Basic,
+}
+
+/// Complete text style configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyle {
+    /// Font family name (e.g., "JetBrainsMono Nerd Font", "Inter").
+    ///
+    /// If `None`, uses the system default sans-serif font.
+    /// The name should match a font installed on the system or loaded via `App::font()`.
+    pub font_family: Option<String>,
+    /// Font size in pixels.
+    pub font_size: f32,
+    /// Text color.
+    pub color: Color,
+    /// Font weight.
+    pub weight: FontWeight,
+    /// Font style (normal/italic).
+    pub style: FontStyle,
+    /// Text decoration (underline, strikethrough).
+    pub decoration: TextDecoration,
+    /// Line height multiplier (1.0 = single spaced).
+    pub line_height: f32,
+    /// Letter spacing in pixels (0.0 = normal).
+    pub letter_spacing: f32,
+    /// Text alignment within its bounds.
+    pub align: Align2,
+    /// Overflow behavior.
+    pub overflow: TextOverflow,
+    /// Maximum number of lines (0 = unlimited).
+    pub max_lines: u32,
+    /// Shaping mode (advanced/basic).
+    pub shaping: TextShaping,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            font_size: 14.0,
+            color: Color::WHITE,
+            weight: FontWeight::Normal,
+            style: FontStyle::Normal,
+            decoration: TextDecoration::NONE,
+            line_height: 1.4,
+            letter_spacing: 0.0,
+            align: Align2::LEFT_TOP,
+            overflow: TextOverflow::Clip,
+            max_lines: 0,
+            shaping: TextShaping::Advanced,
+        }
+    }
+}
+
+impl TextStyle {
+    /// Create a new text style with default values.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the font family by name.
+    ///
+    /// The name should match a font installed on the system or loaded via `App::font()`.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// TextStyle::new().font_family("JetBrainsMono Nerd Font")
+    /// TextStyle::new().font_family("Inter")
+    /// ```
+    #[inline]
+    pub fn font_family(mut self, family: impl Into<String>) -> Self {
+        self.font_family = Some(family.into());
+        self
+    }
+
+    /// Set the font size.
+    #[inline]
+    pub fn font_size(mut self, size: f32) -> Self {
+        self.font_size = size;
+        self
+    }
+
+    /// Set the text color.
+    #[inline]
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Set the font weight.
+    #[inline]
+    pub fn weight(mut self, weight: FontWeight) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// Set the font style.
+    #[inline]
+    pub fn style(mut self, style: FontStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Set italic style.
+    #[inline]
+    pub fn italic(mut self) -> Self {
+        self.style = FontStyle::Italic;
+        self
+    }
+
+    /// Set bold weight.
+    #[inline]
+    pub fn bold(mut self) -> Self {
+        self.weight = FontWeight::Bold;
+        self
+    }
+
+    /// Set the text decoration.
+    #[inline]
+    pub fn decoration(mut self, decoration: TextDecoration) -> Self {
+        self.decoration = decoration;
+        self
+    }
+
+    /// Add underline.
+    #[inline]
+    pub fn underline(mut self) -> Self {
+        self.decoration.underline = true;
+        self
+    }
+
+    /// Add strikethrough.
+    #[inline]
+    pub fn strikethrough(mut self) -> Self {
+        self.decoration.strikethrough = true;
+        self
+    }
+
+    /// Set line height multiplier.
+    #[inline]
+    pub fn line_height(mut self, height: f32) -> Self {
+        self.line_height = height;
+        self
+    }
+
+    /// Set letter spacing.
+    #[inline]
+    pub fn letter_spacing(mut self, spacing: f32) -> Self {
+        self.letter_spacing = spacing;
+        self
+    }
+
+    /// Set text alignment.
+    #[inline]
+    pub fn align(mut self, align: Align2) -> Self {
+        self.align = align;
+        self
+    }
+
+    /// Set overflow behavior.
+    #[inline]
+    pub fn overflow(mut self, overflow: TextOverflow) -> Self {
+        self.overflow = overflow;
+        self
+    }
+
+    /// Set maximum number of lines.
+    #[inline]
+    pub fn max_lines(mut self, max: u32) -> Self {
+        self.max_lines = max;
+        self
+    }
+
+    /// Create a single-line style with ellipsis overflow.
+    #[inline]
+    pub fn single_line(mut self) -> Self {
+        self.max_lines = 1;
+        self.overflow = TextOverflow::Ellipsis;
+        self
+    }
+
+    /// Set the shaping mode.
+    #[inline]
+    pub fn shaping(mut self, shaping: TextShaping) -> Self {
+        self.shaping = shaping;
+        self
+    }
+
+    /// Disable ligatures, contextual substitutions, and kerning.
+    ///
+    /// Equivalent to `shaping(TextShaping::Basic)`. Useful for password masks
+    /// and other text where shaper rewrites are undesirable.
+    #[inline]
+    pub fn disable_ligatures(mut self) -> Self {
+        self.shaping = TextShaping::Basic;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Align2;
+
+    #[test]
+    fn test_font_weight_all_values() {
+        assert_eq!(FontWeight::Thin.to_numeric(), 100);
+        assert_eq!(FontWeight::ExtraLight.to_numeric(), 200);
+        assert_eq!(FontWeight::Light.to_numeric(), 300);
+        assert_eq!(FontWeight::Normal.to_numeric(), 400);
+        assert_eq!(FontWeight::Medium.to_numeric(), 500);
+        assert_eq!(FontWeight::SemiBold.to_numeric(), 600);
+        assert_eq!(FontWeight::Bold.to_numeric(), 700);
+        assert_eq!(FontWeight::ExtraBold.to_numeric(), 800);
+        assert_eq!(FontWeight::Black.to_numeric(), 900);
+    }
+
+    #[test]
+    fn test_font_weight_from_numeric() {
+        assert_eq!(FontWeight::from_numeric(0), FontWeight::Thin);
+        assert_eq!(FontWeight::from_numeric(150), FontWeight::Thin);
+        assert_eq!(FontWeight::from_numeric(151), FontWeight::ExtraLight);
+        assert_eq!(FontWeight::from_numeric(250), FontWeight::ExtraLight);
+        assert_eq!(FontWeight::from_numeric(251), FontWeight::Light);
+        assert_eq!(FontWeight::from_numeric(350), FontWeight::Light);
+        assert_eq!(FontWeight::from_numeric(351), FontWeight::Normal);
+        assert_eq!(FontWeight::from_numeric(450), FontWeight::Normal);
+        assert_eq!(FontWeight::from_numeric(451), FontWeight::Medium);
+        assert_eq!(FontWeight::from_numeric(550), FontWeight::Medium);
+        assert_eq!(FontWeight::from_numeric(551), FontWeight::SemiBold);
+        assert_eq!(FontWeight::from_numeric(650), FontWeight::SemiBold);
+        assert_eq!(FontWeight::from_numeric(651), FontWeight::Bold);
+        assert_eq!(FontWeight::from_numeric(750), FontWeight::Bold);
+        assert_eq!(FontWeight::from_numeric(751), FontWeight::ExtraBold);
+        assert_eq!(FontWeight::from_numeric(850), FontWeight::ExtraBold);
+        assert_eq!(FontWeight::from_numeric(851), FontWeight::Black);
+        assert_eq!(FontWeight::from_numeric(1000), FontWeight::Black);
+    }
+
+    #[test]
+    fn test_font_style() {
+        assert_eq!(FontStyle::default(), FontStyle::Normal);
+        let _ = FontStyle::Italic;
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn test_text_decoration() {
+        assert_eq!(TextDecoration::default(), TextDecoration::NONE);
+        assert!(!TextDecoration::NONE.underline);
+        assert!(!TextDecoration::NONE.strikethrough);
+        assert!(TextDecoration::UNDERLINE.underline);
+        assert!(!TextDecoration::UNDERLINE.strikethrough);
+        assert!(!TextDecoration::STRIKETHROUGH.underline);
+        assert!(TextDecoration::STRIKETHROUGH.strikethrough);
+    }
+
+    #[test]
+    fn test_text_overflow() {
+        assert_eq!(TextOverflow::default(), TextOverflow::Clip);
+        let _ = TextOverflow::Ellipsis;
+        let _ = TextOverflow::Visible;
+    }
+
+    #[test]
+    fn test_text_style_default() {
+        let style = TextStyle::default();
+        assert_eq!(style.font_family, None);
+        assert_eq!(style.font_size, 14.0);
+        assert_eq!(style.color, Color::WHITE);
+        assert_eq!(style.weight, FontWeight::Normal);
+        assert_eq!(style.style, FontStyle::Normal);
+        assert_eq!(style.decoration, TextDecoration::NONE);
+        assert_eq!(style.line_height, 1.4);
+        assert_eq!(style.letter_spacing, 0.0);
+        assert_eq!(style.align, Align2::LEFT_TOP);
+        assert_eq!(style.overflow, TextOverflow::Clip);
+        assert_eq!(style.max_lines, 0);
+        assert_eq!(style.shaping, TextShaping::Advanced);
+    }
+
+    #[test]
+    fn test_text_shaping_default_is_advanced() {
+        assert_eq!(TextShaping::default(), TextShaping::Advanced);
+    }
+
+    #[test]
+    fn test_text_style_shaping_setter() {
+        let style = TextStyle::new().shaping(TextShaping::Basic);
+        assert_eq!(style.shaping, TextShaping::Basic);
+    }
+
+    #[test]
+    fn test_text_style_disable_ligatures_helper() {
+        let style = TextStyle::new().disable_ligatures();
+        assert_eq!(style.shaping, TextShaping::Basic);
+    }
+
+    #[test]
+    fn test_text_style_font_family() {
+        let style = TextStyle::new().font_family("JetBrainsMono Nerd Font");
+        assert_eq!(
+            style.font_family,
+            Some("JetBrainsMono Nerd Font".to_string())
+        );
+    }
+
+    #[test]
+    fn test_text_style_builder() {
+        let style = TextStyle::new()
+            .font_size(16.0)
+            .color(Color::RED)
+            .bold()
+            .italic()
+            .underline();
+
+        assert_eq!(style.font_size, 16.0);
+        assert_eq!(style.color, Color::RED);
+        assert_eq!(style.weight, FontWeight::Bold);
+        assert_eq!(style.style, FontStyle::Italic);
+        assert!(style.decoration.underline);
+    }
+
+    #[test]
+    fn test_text_style_all_setters() {
+        let style = TextStyle::new()
+            .font_size(20.0)
+            .color(Color::BLUE)
+            .weight(FontWeight::Medium)
+            .style(FontStyle::Italic)
+            .decoration(TextDecoration::STRIKETHROUGH)
+            .line_height(1.5)
+            .letter_spacing(0.5)
+            .align(Align2::CENTER_CENTER)
+            .overflow(TextOverflow::Ellipsis)
+            .max_lines(3);
+
+        assert_eq!(style.font_size, 20.0);
+        assert_eq!(style.color, Color::BLUE);
+        assert_eq!(style.weight, FontWeight::Medium);
+        assert_eq!(style.style, FontStyle::Italic);
+        assert_eq!(style.decoration, TextDecoration::STRIKETHROUGH);
+        assert_eq!(style.line_height, 1.5);
+        assert_eq!(style.letter_spacing, 0.5);
+        assert_eq!(style.align, Align2::CENTER_CENTER);
+        assert_eq!(style.overflow, TextOverflow::Ellipsis);
+        assert_eq!(style.max_lines, 3);
+    }
+
+    #[test]
+    fn test_text_style_strikethrough() {
+        let style = TextStyle::new().strikethrough();
+        assert!(style.decoration.strikethrough);
+        assert!(!style.decoration.underline);
+    }
+
+    #[test]
+    fn test_text_style_single_line() {
+        let style = TextStyle::new().single_line();
+        assert_eq!(style.max_lines, 1);
+        assert_eq!(style.overflow, TextOverflow::Ellipsis);
+    }
+}

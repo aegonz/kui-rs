@@ -1,0 +1,25 @@
+# cargo-deny policy for the KUI workspace (roadmap Q01, finding QA-05).
+#
+# Run: cargo deny --locked --workspace check -D advisory-not-detected advisories
+# CI runs the same command in the `advisories` job of .github/workflows/ci.yml
+# and daily in .github/workflows/advisories.yml.
+#
+# Every vulnerability, unsound and unmaintained advisory fails the gate. An
+# exception needs an applicability reason, a named owner and a review date,
+# and is removed as soon as the advisory no longer matches:
+# `-D advisory-not-detected` turns a stale exception into a failure (cargo-deny
+# only warns about it by default).
+
+[graph]
+# Include optional features (profile-with-puffin, devtools, dhat-heap, ...)
+# so the gate covers every configuration the workspace can build.
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is unmaintained. It is reached only through puffin behind kui's optional profile-with-puffin feature, never in shipping builds. Owner: Leandro. Review by 2026-12-31: drop the exception when puffin leaves bincode 1 or the feature is removed." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1 is unmaintained. It is reached through fontdb (via cosmic-text; usvg is built without its text feature) and owned_ttf_parser (via ab_glyph in winit's Wayland decorations); there is no maintained drop-in on cosmic-text 0.19. Owner: Leandro. Review by 2026-12-31 or at the V2 TextEngine seam, whichever comes first." },
+]

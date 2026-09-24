@@ -1,0 +1,12 @@
+## Workspace-wide clippy configuration.
+##
+## See the Phase 2 KUI audit (plans/i-need-you-to-functional-moon.md):
+## the function-size policy is an 80-LOC target with a 120-LOC hard cap.
+## Clippy's default `too-many-lines` threshold is 100, which fires inside
+## the 80–120 grey zone where the plan says splits aren't required. Lift
+## the threshold to match the documented ceiling.
+##
+## Boundary cases above 120 should either be split or carry a per-fn
+## `#[allow(clippy::too_many_lines)]` with a rustdoc rationale (no
+## silent allows).
+too-many-lines-threshold = 120

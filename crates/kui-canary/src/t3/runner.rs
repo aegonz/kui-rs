@@ -1,0 +1,1106 @@
+//! T3: real kui-canary windows. Every entry point opens windows (owner-run).
+//!
+//! The slim canary builds RS-01 to RS-03 only. A script on another scene
+//! (RS-04 tabs, RS-06 resize, RS-07 table, RS-08 two windows) fails in
+//! `windows_for` before a window opens.
+
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use kui::layout::Rect;
+use kui::metrics::{FrameMetrics, PresentSubmissionMetrics, WindowTimings, stamp_ns};
+use kui::window::{WindowInjector, window_injector};
+use kui::{
+    App, DynView, LatencyProfile, WindowController, WindowError, WindowInstancePolicy,
+    WindowOpenRequest, WindowOptions, WindowSessionContext, WindowSessionId,
+};
+use kui_perf_harness::frame_timings::WindowTimingsReader;
+use kui_perf_harness::{FrameSample, ReportContext, aggregate_with_present_submission_metrics};
+use kui_perf_schema::{DriverMode, FrameTimingsSection, Metric, NotCapturedReason};
+use kui_test::Harness;
+
+use super::gaps::{PresentLog, count_parks};
+use super::load::{LoadedHost, default_threads};
+use super::pointer::{PointerSweep, pace_until};
+use super::resize::{RESIZE_INTERVAL, resize_size_at};
+use crate::probe::ReplicaReadings;
+use crate::report::{
+    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, ProfileName, WindowedExtras,
+};
+use crate::scene::{CanaryScene, LiveStimulus, SceneConfig, SceneId, T3Script, Tier};
+use crate::scenes::build_scene;
+use crate::weights::ReplicaWeights;
+
+/// A HOST-15 park: a present gap at least this long…
+pub const PARK_THRESHOLD: Duration = Duration::from_millis(250);
+/// …that spans at least this many feed publishes.
+pub const PARK_MIN_PUBLISHES: usize = 5;
+
+/// client-app's default font family (`src/app/bootstrap.rs:50`).
+///
+/// The plan shares this with RS-05's fresh-process tier (`t1_cold`), which
+/// the slim canary does not build; move it there when RS-05 lands.
+const CLIENT_APP_FONT: &str = "JetBrainsMono Nerd Font";
+
+const WARMUP: Duration = Duration::from_secs(1);
+const OCCLUSION_LIMIT: Duration = Duration::from_secs(5);
+const SESSION_WAIT: Duration = Duration::from_secs(20);
+const IDLE_BEFORE_TRIAL: Duration = Duration::from_secs(10);
+const PRIMARY_KIND: &str = "canary_primary";
+const SECONDARY_KIND: &str = "canary_secondary";
+
+/// One windowed run.
+#[derive(Clone, Debug)]
+pub struct T3Config {
+    /// The scenario.
+    pub script: T3Script,
+    /// LowLatency120Hz (Immediate on ProMotion) or Balanced (Fifo).
+    pub profile: LatencyProfile,
+    /// The panel's refresh rate as the owner declares it (120 internal, 60 external).
+    pub refresh_hz: u32,
+    /// Measured interval after a 1 s warm-up.
+    pub duration: Duration,
+    /// Run the 2x-cores loaded-host spinners.
+    pub loaded_host: bool,
+    /// Replica weights.
+    pub weights: ReplicaWeights,
+}
+
+struct Windows {
+    report_scene: SceneId,
+    primary: Arc<dyn CanaryScene>,
+    secondary: Option<Arc<dyn CanaryScene>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Regions {
+    pointer: Option<Rect>,
+}
+
+struct DriverInputs {
+    config: T3Config,
+    primary: Arc<dyn CanaryScene>,
+    secondary: Option<Arc<dyn CanaryScene>>,
+    regions: Regions,
+    primary_cell: Arc<OnceLock<WindowSessionContext>>,
+    secondary_cell: Arc<OnceLock<WindowSessionContext>>,
+    /// Raised by `run_t3` once `App::run` returns.
+    app_exited: Arc<AtomicBool>,
+}
+
+/// Why the measured interval ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntervalEnd {
+    /// The configured duration elapsed with every window open.
+    Elapsed,
+    /// The primary window presented only occluded frames for `OCCLUSION_LIMIT`.
+    Occluded,
+    /// A window closed, or the app exited, `after` this much of the interval.
+    Closed { after: Duration },
+}
+
+struct DriverOutcome {
+    end: IntervalEnd,
+    samples: Vec<FrameSample>,
+    missed_submissions: u64,
+    present_baseline: PresentSubmissionMetrics,
+    primary: FrameTimingsSection,
+    secondary: Option<FrameTimingsSection>,
+    presented_ns: Vec<u64>,
+    duration: Duration,
+    /// `stamp_ns` of the interval's start and end.
+    interval_ns: RangeInclusive<u64>,
+    loaded_threads: u32,
+}
+
+/// Open the script's window(s), measure, close them and report.
+///
+/// Owner-run: this opens native windows on the current display.
+pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
+    let windows = windows_for(config)?;
+    let regions = probe_regions(config)?;
+    windows.primary.setup();
+    if let Some(secondary) = &windows.secondary {
+        secondary.setup();
+    }
+    let primary_cell = Arc::new(OnceLock::new());
+    let secondary_cell = Arc::new(OnceLock::new());
+    let app_exited = Arc::new(AtomicBool::new(false));
+    let driver = spawn_driver(DriverInputs {
+        config: config.clone(),
+        primary: Arc::clone(&windows.primary),
+        secondary: windows.secondary.clone(),
+        regions,
+        primary_cell: Arc::clone(&primary_cell),
+        secondary_cell: Arc::clone(&secondary_cell),
+        app_exited: Arc::clone(&app_exited),
+    });
+    // client-app's App uses this default font (`src/app/bootstrap.rs:50`), so
+    // T3 shapes and rasterizes the same faces the app does.
+    let mut app = App::new()
+        .default_font(CLIENT_APP_FONT)
+        .window_scene(
+            PRIMARY_KIND,
+            WindowInstancePolicy::Singleton,
+            scene_factory(&windows.primary, &primary_cell),
+        )
+        .open_initial_window(WindowOpenRequest::new(
+            PRIMARY_KIND,
+            window_options(windows.primary.as_ref(), config.profile, "KUI canary"),
+        ));
+    if let Some(secondary) = &windows.secondary {
+        app = app
+            .window_scene(
+                SECONDARY_KIND,
+                WindowInstancePolicy::Singleton,
+                scene_factory(secondary, &secondary_cell),
+            )
+            .open_initial_window(WindowOpenRequest::new(
+                SECONDARY_KIND,
+                window_options(secondary.as_ref(), config.profile, "KUI canary secondary"),
+            ));
+    }
+    app.run();
+    // The event loop exits when the last window closes, whoever closed it; a
+    // driver still measuring must stop rather than time an absent window.
+    app_exited.store(true, Ordering::Release);
+    let present_final = final_present_epoch();
+    let outcome = driver
+        .join()
+        .map_err(|_| anyhow!("the T3 driver thread panicked"))??;
+    build_report(config, &windows, outcome, &present_final)
+}
+
+fn windows_for(config: &T3Config) -> Result<Windows> {
+    let id = config.script.scene();
+    let scene = build_scene(id, SceneConfig::t3(config.script, config.weights.clone()))
+        .with_context(|| {
+            format!(
+                "T3 script {} runs on {} {}, which is not built in the slim canary",
+                config.script.label(),
+                id.code(),
+                id.name()
+            )
+        })?;
+    if config.script == T3Script::TwoWindows {
+        let primary = scene.companion().context("RS-08 has an RS-01 companion")?;
+        return Ok(Windows {
+            report_scene: SceneId::Rs08,
+            primary,
+            secondary: Some(scene),
+        });
+    }
+    Ok(Windows {
+        report_scene: scene.id(),
+        primary: scene,
+        secondary: None,
+    })
+}
+
+fn probe_regions(config: &T3Config) -> Result<Regions> {
+    let id = match config.script {
+        T3Script::TwoWindows => SceneId::Rs01,
+        script => script.scene(),
+    };
+    let probe = build_scene(id, SceneConfig::t1(config.weights.clone()))
+        .with_context(|| format!("probe scene {} is not built in the slim canary", id.code()))?;
+    let factory = Arc::clone(&probe);
+    let (width, height) = probe.size();
+    let mut harness = Harness::builder()
+        .size(width, height)
+        .scale_factor(probe.scale_factor())
+        .build(move || factory.root_blueprint());
+    harness.pump_until_idle();
+    probe.after_warmup(&mut harness);
+    Ok(Regions {
+        pointer: probe.pointer_region(),
+    })
+}
+
+fn scene_factory(
+    scene: &Arc<dyn CanaryScene>,
+    cell: &Arc<OnceLock<WindowSessionContext>>,
+) -> impl Fn(WindowSessionContext) -> DynView + Send + Sync + 'static {
+    let scene = Arc::clone(scene);
+    let cell = Arc::clone(cell);
+    move |session| {
+        let _ = cell.set(session);
+        DynView::new(scene.root_blueprint())
+    }
+}
+
+fn window_options(scene: &dyn CanaryScene, profile: LatencyProfile, title: &str) -> WindowOptions {
+    let (width, height) = scene.size();
+    WindowOptions::new(title)
+        .size(width as u32, height as u32)
+        .latency_profile(profile)
+        .focus_on_open(true)
+}
+
+fn spawn_driver(inputs: DriverInputs) -> JoinHandle<Result<DriverOutcome>> {
+    thread::Builder::new()
+        .name("kui-canary-t3-driver".to_owned())
+        .spawn(move || drive(&inputs))
+        .expect("spawning the T3 driver thread")
+}
+
+fn drive(inputs: &DriverInputs) -> Result<DriverOutcome> {
+    let primary = wait_for_session(&inputs.primary_cell)?;
+    let primary_id = primary.session_id();
+    let controller = primary.controller().clone();
+    let secondary_id = match &inputs.secondary {
+        Some(_) => match wait_for_session(&inputs.secondary_cell) {
+            Ok(session) => Some(session.session_id()),
+            Err(error) => {
+                // Close the open window so the event loop exits and `run_t3`
+                // returns the error instead of waiting forever in `App::run`.
+                return after_close(Err(error), close_session(&controller, primary_id));
+            }
+        },
+        None => None,
+    };
+    let result = measure(inputs, primary_id, secondary_id);
+    let secondary_closed = secondary_id.map_or(Ok(()), |id| close_session(&controller, id));
+    let primary_closed = close_session(&controller, primary_id);
+    after_close(result, secondary_closed.and(primary_closed))
+}
+
+/// The driver's result once it has tried to close its windows.
+///
+/// A failed close leaves `App::run` waiting until the owner closes the window
+/// by hand; the run then fails with the close error rather than reporting.
+fn after_close<T>(result: Result<T>, closed: Result<()>) -> Result<T> {
+    match (result, closed) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(close)) => Err(close),
+        (Err(error), Err(close)) => Err(error.context(format!(
+            "the T3 driver also failed to close its windows: {close:#}"
+        ))),
+    }
+}
+
+fn measure(
+    inputs: &DriverInputs,
+    primary_id: WindowSessionId,
+    secondary_id: Option<WindowSessionId>,
+) -> Result<DriverOutcome> {
+    let primary_timings = wait_for_timings(primary_id)?;
+    let secondary_timings = secondary_id.map(wait_for_timings).transpose()?;
+    thread::sleep(WARMUP);
+    // kui-canary always enables kui's `testing` feature, so a missing
+    // injector means the window already closed.
+    let injector = window_injector(primary_id).context(
+        "the window closed during the warm-up (or registered no injector: kui `testing` feature)",
+    )?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut stimuli = inputs.primary.live_stimuli();
+    if let Some(secondary) = &inputs.secondary {
+        stimuli.extend(secondary.live_stimuli());
+    }
+    let workers = spawn_stimuli(stimuli, &stop);
+    let script = spawn_script(inputs.config.script, injector, inputs.regions, &stop);
+    let load = inputs
+        .config
+        .loaded_host
+        .then(|| LoadedHost::start(default_threads()));
+    let loaded_threads = load.as_ref().map_or(0, LoadedHost::threads);
+    let (present_baseline, baseline_metrics) = aligned_baseline();
+    let mut sampler = MetricsSampler::starting_at(baseline_metrics);
+    let started = Instant::now();
+    let mut reader = WindowTimingsReader::start(Arc::clone(&primary_timings), started);
+    let mut secondary_reader =
+        secondary_timings.map(|timings| WindowTimingsReader::start(timings, started));
+    let mut log = PresentLog::start(&primary_timings);
+    let end = run_interval(
+        started,
+        inputs.config.duration,
+        || windows_open(&inputs.app_exited, primary_id, secondary_id),
+        || {
+            reader.poll();
+            if let Some(active) = secondary_reader.as_mut() {
+                active.poll();
+            }
+            log.poll(&primary_timings);
+            sampler.poll()?;
+            Ok(log.occluded_for(OCCLUSION_LIMIT))
+        },
+    );
+    // One instant ends the interval, before the stimuli stop: the rates'
+    // duration, the link slots, the live frame counters and the present log
+    // all stop here, so no stop/join tail enters one and not the others.
+    let ended = Instant::now();
+    log.poll(&primary_timings);
+    let primary = reader.finish(ended);
+    let secondary = secondary_reader.map(|active| active.finish(ended));
+    stop.store(true, Ordering::Release);
+    for worker in workers {
+        let _ = worker.join();
+    }
+    let _ = script.join();
+    drop(load);
+    Ok(DriverOutcome {
+        end: end?,
+        samples: sampler.samples,
+        missed_submissions: sampler.missed,
+        present_baseline,
+        primary,
+        secondary,
+        presented_ns: log.presented_ns().to_vec(),
+        duration: ended.duration_since(started),
+        interval_ns: stamp_ns(started)..=stamp_ns(ended),
+        loaded_threads,
+    })
+}
+
+/// Whether the app still runs and every window of the run is still open.
+///
+/// The event loop unregisters a window's injector on both close paths (the
+/// owner closing it, `handle_close_requested`, and a controller close,
+/// `close_session`), and `run_t3` raises `app_exited` once `App::run` returns.
+fn windows_open(
+    app_exited: &AtomicBool,
+    primary: WindowSessionId,
+    secondary: Option<WindowSessionId>,
+) -> bool {
+    !app_exited.load(Ordering::Acquire)
+        && window_injector(primary).is_some()
+        && secondary.is_none_or(|id| window_injector(id).is_some())
+}
+
+/// Poll about once a millisecond until the interval ends.
+///
+/// `open` says whether every window is still open; `poll` reads the run's
+/// counters and says whether the primary window has been occluded for too
+/// long. A closed window presents nothing, so closure is checked first: its
+/// silence must read neither as occlusion nor as a finished interval.
+fn run_interval(
+    started: Instant,
+    duration: Duration,
+    mut open: impl FnMut() -> bool,
+    mut poll: impl FnMut() -> Result<bool>,
+) -> Result<IntervalEnd> {
+    loop {
+        if !open() {
+            return Ok(IntervalEnd::Closed {
+                after: started.elapsed(),
+            });
+        }
+        if poll()? {
+            return Ok(IntervalEnd::Occluded);
+        }
+        if started.elapsed() >= duration {
+            return Ok(IntervalEnd::Elapsed);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Fail a run whose interval did not run its whole length on a visible window.
+fn check_interval(end: IntervalEnd, configured: Duration) -> Result<()> {
+    match end {
+        IntervalEnd::Elapsed => Ok(()),
+        IntervalEnd::Occluded => bail!(
+            "the window was occluded for {} s; T3 needs a visible window (MOD-14)",
+            OCCLUSION_LIMIT.as_secs()
+        ),
+        IntervalEnd::Closed { after } => bail!(
+            "the window closed after {} ms of the {} ms interval; T3 needs the whole interval",
+            millis(after),
+            millis(configured)
+        ),
+    }
+}
+
+fn wait_for_session(cell: &OnceLock<WindowSessionContext>) -> Result<&WindowSessionContext> {
+    let deadline = Instant::now() + SESSION_WAIT;
+    loop {
+        if let Some(session) = cell.get() {
+            return Ok(session);
+        }
+        if Instant::now() >= deadline {
+            bail!("the window never opened");
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_for_timings(session: WindowSessionId) -> Result<Arc<WindowTimings>> {
+    let deadline = Instant::now() + SESSION_WAIT;
+    loop {
+        if let Some(timings) = kui::metrics::window_timings(session) {
+            return Ok(timings);
+        }
+        if Instant::now() >= deadline {
+            bail!("window timings for session {session} were never registered");
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Close `session`, retrying while the command queue is full.
+///
+/// A window that is already gone counts as closed. Any other failure is
+/// logged at once, since `App::run` keeps waiting for that window.
+fn close_session(controller: &WindowController, session: WindowSessionId) -> Result<()> {
+    loop {
+        match close_attempt(pollster::block_on(controller.close(session))) {
+            Ok(true) => return Ok(()),
+            Ok(false) => thread::sleep(Duration::from_millis(1)),
+            Err(error) => {
+                let error = error.context(format!("closing T3 window {session}"));
+                tracing::error!("{error:#}; close the window by hand to end the run");
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Whether one close attempt finished (`false`: the queue is full, retry).
+fn close_attempt(result: Result<(), WindowError>) -> Result<bool> {
+    match result {
+        Ok(())
+        | Err(
+            WindowError::MissingSession(_)
+            | WindowError::ClosedSession(_)
+            | WindowError::CommandChannelClosed
+            | WindowError::ResponseDropped,
+        ) => Ok(true),
+        Err(WindowError::CommandQueueFull) => Ok(false),
+        Err(error) => Err(anyhow!("the window controller refused the close: {error}")),
+    }
+}
+
+/// A present-submission cursor and a metrics snapshot at one submission count.
+///
+/// The sampler then attributes or counts as missed every submission after the
+/// baseline, as kui-perf-harness's windowed driver does.
+fn aligned_baseline() -> (PresentSubmissionMetrics, FrameMetrics) {
+    loop {
+        let present = kui::metrics::collect_present_submission_metrics();
+        let metrics = kui::metrics::collect_metrics();
+        if present.present_submission_count == metrics.present_submission_count {
+            return (present, metrics);
+        }
+        thread::yield_now();
+    }
+}
+
+/// The final present-submission cursor, once every render thread has exited.
+///
+/// A render thread can still submit while the event loop winds down, so the
+/// cursor waits for it, as kui-perf-harness's windowed driver does.
+fn final_present_epoch() -> PresentSubmissionMetrics {
+    loop {
+        let present = kui::metrics::collect_present_submission_metrics();
+        if present.active_render_threads == 0 {
+            return present;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn spawn_stimuli(
+    stimuli: Vec<Arc<dyn LiveStimulus>>,
+    stop: &Arc<AtomicBool>,
+) -> Vec<JoinHandle<()>> {
+    stimuli
+        .into_iter()
+        .map(|stimulus| {
+            let stop = Arc::clone(stop);
+            thread::spawn(move || {
+                let started = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    stimulus.step(started.elapsed());
+                    thread::sleep(stimulus.period());
+                }
+            })
+        })
+        .collect()
+}
+
+fn spawn_script(
+    script: T3Script,
+    injector: WindowInjector,
+    regions: Regions,
+    stop: &Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    let stop = Arc::clone(stop);
+    thread::spawn(move || run_script(script, injector, regions, &stop))
+}
+
+fn run_script(script: T3Script, injector: WindowInjector, regions: Regions, stop: &AtomicBool) {
+    match script {
+        T3Script::Crosshair { hz } => sweep(injector, regions.pointer, hz, stop),
+        T3Script::Replay { .. } => sweep(injector, regions.pointer, 120, stop),
+        T3Script::InactivePulseCaret => {
+            let _ = injector.window_focus(false);
+        }
+        T3Script::IdleToActive { trials } => {
+            idle_to_active(injector, regions.pointer, trials, stop)
+        }
+        T3Script::LiveResize => live_resize(injector, stop),
+        // RS-07's wheel flings and thumb drag replay its own schedules
+        // (`scenes::rs07_table_100k`), which the slim canary does not build;
+        // `windows_for` rejects these scripts before a window opens.
+        T3Script::TableWheel | T3Script::TableThumbDrag | T3Script::TableUpserts => {
+            tracing::warn!(
+                "{} needs RS-07, which is not built in the slim canary",
+                script.label()
+            );
+        }
+        T3Script::LiveTicks
+        | T3Script::Spinner
+        | T3Script::StaticIdle
+        | T3Script::SparseFeedSoak { .. }
+        | T3Script::TabCycle
+        | T3Script::TwoWindows => {}
+    }
+}
+
+fn steps(interval: Duration, count: u64) -> Duration {
+    interval * u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+fn sweep(injector: WindowInjector, region: Option<Rect>, hz: u32, stop: &AtomicBool) {
+    let Some(region) = region else {
+        tracing::warn!("no pointer region; the sweep is skipped");
+        return;
+    };
+    let sweep = PointerSweep { region, hz };
+    let started = Instant::now();
+    let mut index = 0_u64;
+    while !stop.load(Ordering::Acquire) {
+        let (x, y) = sweep.position(index);
+        let _ = injector.mouse_moved(x, y);
+        index += 1;
+        pace_until(started + steps(sweep.interval(), index));
+    }
+}
+
+fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn idle_to_active(injector: WindowInjector, region: Option<Rect>, trials: u32, stop: &AtomicBool) {
+    let Some(region) = region else {
+        tracing::warn!("no pointer region; the idle-to-active trials are skipped");
+        return;
+    };
+    let (x, y) = PointerSweep { region, hz: 1 }.position(0);
+    for trial in 0..trials {
+        if !sleep_unless_stopped(IDLE_BEFORE_TRIAL, stop) {
+            return;
+        }
+        let _ = injector.mouse_moved(x + trial as f32, y);
+    }
+}
+
+fn live_resize(injector: WindowInjector, stop: &AtomicBool) {
+    let started = Instant::now();
+    let mut index = 0_u64;
+    while !stop.load(Ordering::Acquire) {
+        let (width, height) = resize_size_at(index);
+        let _ = injector.request_inner_size(width, height);
+        index += 1;
+        pace_until(started + steps(RESIZE_INTERVAL, index));
+    }
+}
+
+struct MetricsSampler {
+    last: FrameMetrics,
+    last_wall: Instant,
+    samples: Vec<FrameSample>,
+    missed: u64,
+}
+
+impl MetricsSampler {
+    fn starting_at(baseline: FrameMetrics) -> Self {
+        Self {
+            last: baseline,
+            last_wall: Instant::now(),
+            samples: Vec::new(),
+            missed: 0,
+        }
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        self.observe(kui::metrics::collect_metrics(), Instant::now())
+    }
+
+    /// Attribute the submissions since the last snapshot to `current`.
+    ///
+    /// Counters that move backwards or saturate fail the run, as in
+    /// kui-perf-harness's windowed sampler, rather than dropping the sample.
+    fn observe(&mut self, current: FrameMetrics, now: Instant) -> Result<()> {
+        ensure!(
+            !current.present_submission_saturated,
+            "the present-submission metrics saturated during the T3 run"
+        );
+        let observed = current
+            .present_submission_count
+            .checked_sub(self.last.present_submission_count)
+            .context("the present-submission count moved backwards during the T3 run")?;
+        if observed == 0 {
+            return Ok(());
+        }
+        if observed == 1 {
+            let sample = FrameSample::from_cumulative_metrics_interval(
+                self.samples.len() as u64,
+                now.saturating_duration_since(self.last_wall),
+                &current,
+                &self.last,
+                1,
+            )
+            .context("the cumulative frame metrics moved backwards during the T3 run")?;
+            self.samples.push(sample);
+        } else {
+            self.missed += observed - 1;
+        }
+        self.last = current;
+        self.last_wall = now;
+        Ok(())
+    }
+}
+
+fn per_second_milli(count: u64, duration: Duration) -> u64 {
+    let seconds = duration.as_secs_f64().max(1e-9);
+    (count as f64 / seconds * 1_000.0).round() as u64
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn build_report(
+    config: &T3Config,
+    windows: &Windows,
+    outcome: DriverOutcome,
+    present_final: &PresentSubmissionMetrics,
+) -> Result<CanaryRunReport> {
+    check_interval(outcome.end, config.duration)?;
+    // The stimuli start publishing just before the interval and stop just
+    // after it; count only the publishes inside it.
+    let publishes: Vec<u64> = windows
+        .primary
+        .feed_publish_stamps()
+        .into_iter()
+        .filter(|stamp| outcome.interval_ns.contains(stamp))
+        .collect();
+    let threshold_ns = u64::try_from(PARK_THRESHOLD.as_nanos()).unwrap_or(u64::MAX);
+    let parks = count_parks(
+        &outcome.presented_ns,
+        &publishes,
+        threshold_ns,
+        PARK_MIN_PUBLISHES,
+    );
+    let context = ReportContext::detect(windows.report_scene.name(), DriverMode::Windowed, 1.0);
+    let app = if outcome.samples.is_empty() {
+        Metric::NotCaptured(NotCapturedReason::NoPresentedFrames)
+    } else {
+        let interval = present_final
+            .checked_delta_since(&outcome.present_baseline)
+            .context("the present-submission epoch changed, moved backwards or saturated")?;
+        let mut app = aggregate_with_present_submission_metrics(
+            &context,
+            &outcome.samples,
+            Some(&interval),
+            Metric::Measured(outcome.primary.clone()),
+        );
+        if let Metric::Measured(delivery) = &mut app.delivery {
+            delivery.sampler_missed_submission_count = outcome.missed_submissions;
+        }
+        Metric::Measured(app)
+    };
+    let slots = outcome.primary.link_slots;
+    let submitted = outcome.primary.outcomes.submitted;
+    let classes = if submitted == 0 {
+        Vec::new()
+    } else {
+        vec![ClassSection {
+            class: config.script.class(),
+            frames: submitted,
+            ui_ns: outcome.primary.spans.ui_ns.clone(),
+            render_cpu_ns: outcome.primary.spans.render_cpu_ns.clone(),
+            gpu_busy_ns: outcome.primary.gpu.busy_ns.clone(),
+            primitives: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+        }]
+    };
+    let extras = WindowedExtras {
+        latency_profile: ProfileName::from(config.profile),
+        declared_refresh_hz: config.refresh_hz,
+        duration_ms: millis(outcome.duration),
+        loaded_host_threads: outcome.loaded_threads,
+        presented_per_s_milli: per_second_milli(slots.frames_presented, outcome.duration),
+        wakes_per_s_milli: per_second_milli(slots.wakes, outcome.duration),
+        primary_timings: outcome.primary,
+        secondary_timings: Metric::from_option(outcome.secondary, NotCapturedReason::NoWindowTask),
+        parks,
+        park_threshold_ms: millis(PARK_THRESHOLD),
+        feed_publishes: publishes.len() as u64,
+        sampler_missed_submissions: outcome.missed_submissions,
+    };
+    let report = CanaryRunReport {
+        schema_version: CANARY_REPORT_VERSION,
+        scene: windows.report_scene,
+        tier: Tier::T3,
+        script: Some(config.script),
+        weights: config.weights.clone(),
+        app,
+        readings: ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement),
+        classes,
+        windowed: Metric::Measured(extras),
+    };
+    report.validate()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(script: T3Script) -> T3Config {
+        T3Config {
+            script,
+            profile: LatencyProfile::LowLatency120Hz,
+            refresh_hz: 120,
+            duration: Duration::from_secs(1),
+            loaded_host: false,
+            weights: ReplicaWeights::default(),
+        }
+    }
+
+    #[test]
+    fn a_single_window_script_runs_its_scene_alone() {
+        let windows = windows_for(&config(T3Script::LiveTicks)).expect("windows");
+        assert_eq!(windows.report_scene, SceneId::Rs01);
+        assert_eq!(windows.primary.id(), SceneId::Rs01);
+        assert!(windows.secondary.is_none());
+    }
+
+    #[test]
+    fn scripts_on_scenes_the_slim_canary_does_not_build_are_rejected() {
+        for script in [
+            T3Script::TabCycle,
+            T3Script::LiveResize,
+            T3Script::TableWheel,
+            T3Script::TableThumbDrag,
+            T3Script::TableUpserts,
+            T3Script::TwoWindows,
+        ] {
+            let Err(error) = windows_for(&config(script)) else {
+                panic!("{} runs on an unbuilt scene", script.label());
+            };
+            assert!(
+                error.to_string().contains("not built in the slim canary"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_headless_probe_finds_the_crosshair_region() {
+        let regions = probe_regions(&config(T3Script::Crosshair { hz: 120 })).expect("probe");
+        let region = regions.pointer.expect("chart region");
+        assert!(
+            region.size.width > 400.0 && region.size.height > 300.0,
+            "{region:?}"
+        );
+    }
+
+    #[test]
+    fn rates_are_per_second_in_thousandths() {
+        assert_eq!(per_second_milli(97, Duration::from_secs(1)), 97_000);
+        assert_eq!(per_second_milli(0, Duration::from_secs(10)), 0);
+    }
+
+    const HOUR: Duration = Duration::from_hours(1);
+
+    #[test]
+    fn a_window_closing_mid_interval_ends_the_measurement_at_once() {
+        let mut checks = 0;
+        let mut polls = 0;
+        let end = run_interval(
+            Instant::now(),
+            HOUR,
+            || {
+                checks += 1;
+                checks < 3
+            },
+            || {
+                polls += 1;
+                // Fail fast instead of measuring the absent window for an hour.
+                ensure!(polls < 100, "still measuring after the window closed");
+                Ok(false)
+            },
+        )
+        .expect("interval");
+        let IntervalEnd::Closed { after } = end else {
+            panic!("an hour-long interval ended with {end:?} after its window closed");
+        };
+        assert!(after < Duration::from_secs(1), "{after:?}");
+        assert_eq!(polls, 2, "nothing is read once the window is gone");
+    }
+
+    #[test]
+    fn a_closed_window_is_not_read_as_occlusion() {
+        let end = run_interval(Instant::now(), HOUR, || false, || Ok(true)).expect("interval");
+        assert!(matches!(end, IntervalEnd::Closed { .. }), "{end:?}");
+    }
+
+    #[test]
+    fn the_interval_ends_on_occlusion_or_after_its_duration() {
+        let occluded = run_interval(Instant::now(), HOUR, || true, || Ok(true)).expect("interval");
+        assert_eq!(occluded, IntervalEnd::Occluded);
+        let short = Duration::from_millis(5);
+        let elapsed = run_interval(Instant::now(), short, || true, || Ok(false)).expect("interval");
+        assert_eq!(elapsed, IntervalEnd::Elapsed);
+    }
+
+    #[test]
+    fn a_sampler_failure_ends_the_interval_with_its_error() {
+        let error = run_interval(
+            Instant::now(),
+            HOUR,
+            || true,
+            || bail!("counters went back"),
+        )
+        .expect_err("sampler failure");
+        assert_eq!(error.to_string(), "counters went back");
+    }
+
+    #[test]
+    fn a_window_with_no_registered_injector_or_a_finished_app_is_not_open() {
+        let never_opened = WindowSessionId::next();
+        assert!(!windows_open(&AtomicBool::new(false), never_opened, None));
+        assert!(!windows_open(&AtomicBool::new(true), never_opened, None));
+    }
+
+    #[test]
+    fn a_run_cut_short_by_a_closed_window_is_refused() {
+        let closed = IntervalEnd::Closed {
+            after: Duration::from_millis(1_200),
+        };
+        let error = check_interval(closed, HOUR).expect_err("closed early");
+        assert_eq!(
+            error.to_string(),
+            "the window closed after 1200 ms of the 3600000 ms interval; \
+             T3 needs the whole interval"
+        );
+        assert!(check_interval(IntervalEnd::Occluded, HOUR).is_err());
+        check_interval(IntervalEnd::Elapsed, HOUR).expect("a whole interval");
+    }
+
+    fn metrics(present_submissions: u64) -> FrameMetrics {
+        FrameMetrics {
+            present_submission_count: present_submissions,
+            ..FrameMetrics::default()
+        }
+    }
+
+    #[test]
+    fn the_sampler_attributes_single_submissions_and_counts_bursts_as_missed() {
+        let now = Instant::now();
+        let mut sampler = MetricsSampler::starting_at(metrics(5));
+        sampler.observe(metrics(5), now).expect("unchanged");
+        sampler.observe(metrics(6), now).expect("one submission");
+        sampler.observe(metrics(9), now).expect("a burst");
+        assert_eq!(sampler.samples.len(), 1);
+        assert_eq!(sampler.missed, 2);
+    }
+
+    #[test]
+    fn present_counters_that_move_backwards_or_saturate_fail_the_sampler() {
+        let mut sampler = MetricsSampler::starting_at(metrics(5));
+        let error = sampler
+            .observe(metrics(4), Instant::now())
+            .expect_err("backwards");
+        assert!(error.to_string().contains("moved backwards"), "{error:#}");
+        let saturated = FrameMetrics {
+            present_submission_saturated: true,
+            ..metrics(6)
+        };
+        assert!(sampler.observe(saturated, Instant::now()).is_err());
+    }
+
+    #[test]
+    fn closing_a_window_that_is_already_gone_succeeds_and_other_failures_surface() {
+        let session = WindowSessionId::next();
+        for gone in [
+            WindowError::MissingSession(session),
+            WindowError::ClosedSession(session),
+            WindowError::CommandChannelClosed,
+            WindowError::ResponseDropped,
+        ] {
+            assert!(close_attempt(Err(gone)).expect("already gone"));
+        }
+        assert!(close_attempt(Ok(())).expect("closed"));
+        assert!(!close_attempt(Err(WindowError::CommandQueueFull)).expect("retry"));
+        let refused = WindowError::PayloadSerialization("refused".to_owned());
+        assert!(close_attempt(Err(refused)).is_err());
+    }
+
+    #[test]
+    fn a_failed_close_fails_the_driver_and_keeps_any_measurement_error() {
+        assert_eq!(after_close(Ok(1), Ok(())).expect("closed"), 1);
+        let close_only = after_close(Ok(1), Err(anyhow!("close refused"))).expect_err("close");
+        assert_eq!(close_only.to_string(), "close refused");
+        let both = after_close::<u32>(
+            Err(anyhow!("measure failed")),
+            Err(anyhow!("close refused")),
+        )
+        .expect_err("both");
+        let text = format!("{both:#}");
+        assert!(
+            text.contains("measure failed") && text.contains("close refused"),
+            "{text}"
+        );
+    }
+
+    fn empty_section() -> FrameTimingsSection {
+        let hub = Arc::new(WindowTimings::new(
+            WindowSessionId::next(),
+            Duration::from_millis(1),
+            8,
+        ));
+        let now = Instant::now();
+        WindowTimingsReader::start(hub, now).finish(now)
+    }
+
+    fn outcome(interval_ns: RangeInclusive<u64>) -> DriverOutcome {
+        DriverOutcome {
+            end: IntervalEnd::Elapsed,
+            samples: Vec::new(),
+            missed_submissions: 0,
+            present_baseline: PresentSubmissionMetrics::default(),
+            primary: empty_section(),
+            secondary: None,
+            presented_ns: Vec::new(),
+            duration: Duration::from_secs(1),
+            interval_ns,
+            loaded_threads: 0,
+        }
+    }
+
+    fn pause() -> u64 {
+        thread::sleep(Duration::from_millis(2));
+        let stamp = stamp_ns(Instant::now());
+        thread::sleep(Duration::from_millis(2));
+        stamp
+    }
+
+    #[test]
+    fn a_run_without_samples_reports_no_app_section_and_only_its_own_publishes() {
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let feed = windows.primary.live_stimuli().pop().expect("RS-01's feed");
+        // 50 ticks/s: 5 publishes before, 5 inside and 5 (plus a mock) after.
+        feed.step(Duration::from_millis(100));
+        let started = pause();
+        feed.step(Duration::from_millis(200));
+        let ended = pause();
+        feed.step(Duration::from_millis(300));
+        let report = build_report(
+            &config,
+            &windows,
+            outcome(started..=ended),
+            &PresentSubmissionMetrics::default(),
+        )
+        .expect("a valid report");
+        assert!(
+            matches!(
+                report.app,
+                Metric::NotCaptured(NotCapturedReason::NoPresentedFrames)
+            ),
+            "{:?}",
+            report.app
+        );
+        let Metric::Measured(extras) = &report.windowed else {
+            panic!("a T3 report carries its windowed extras");
+        };
+        assert_eq!(extras.feed_publishes, 5);
+        assert_eq!(extras.presented_per_s_milli, 0);
+    }
+
+    #[test]
+    fn a_run_cut_short_builds_no_report() {
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let mut cut = outcome(0..=u64::MAX);
+        cut.end = IntervalEnd::Closed {
+            after: Duration::from_millis(300),
+        };
+        let error = build_report(&config, &windows, cut, &PresentSubmissionMetrics::default())
+            .expect_err("closed early");
+        assert!(
+            error.to_string().contains("closed after 300 ms"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn samples_in_one_present_submission_epoch_make_the_app_section() {
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let collector = kui::metrics::MetricsCollector::new();
+        let mut run = outcome(0..=u64::MAX);
+        run.present_baseline = collector.collect_present_submission_metrics();
+        collector.record_frame_publication(1, false);
+        collector.record_present_submission(
+            Some(Duration::from_millis(12)),
+            Some(Duration::from_millis(5)),
+        );
+        run.samples.push(FrameSample::from_metrics(
+            0,
+            Duration::from_millis(8),
+            &collector.collect(),
+        ));
+        run.missed_submissions = 2;
+        let report = build_report(
+            &config,
+            &windows,
+            run,
+            &collector.collect_present_submission_metrics(),
+        )
+        .expect("a valid report");
+        let Metric::Measured(app) = &report.app else {
+            panic!("samples make an app section: {:?}", report.app);
+        };
+        let delivery = app.delivery.measured().expect("windowed delivery");
+        assert_eq!(delivery.present_submission_count, 1);
+        assert_eq!(delivery.sampler_missed_submission_count, 2);
+    }
+
+    #[test]
+    fn samples_against_another_present_submission_epoch_fail_the_report() {
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let earlier = kui::metrics::MetricsCollector::new();
+        let later = kui::metrics::MetricsCollector::new();
+        let mut run = outcome(0..=u64::MAX);
+        run.present_baseline = earlier.collect_present_submission_metrics();
+        run.samples.push(FrameSample::from_metrics(
+            0,
+            Duration::from_millis(8),
+            &later.collect(),
+        ));
+        let error = build_report(
+            &config,
+            &windows,
+            run,
+            &later.collect_present_submission_metrics(),
+        )
+        .expect_err("mismatched epochs");
+        assert!(error.to_string().contains("epoch"), "{error:#}");
+    }
+}

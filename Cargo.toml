@@ -1,0 +1,186 @@
+[workspace]
+members = ["crates/*", "examples/widget-clock"]
+resolver = "3"
+
+[workspace.package]
+version = "0.32.1"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aegonz/kui-rs"
+publish = false
+
+[workspace.dependencies]
+arc-swap = "1"
+kui = { path = "crates/kui" }
+kui-calendar = { path = "crates/kui-calendar" }
+kui-coordination = { path = "crates/kui-coordination" }
+kui-dashboard = { path = "crates/kui-dashboard" }
+kui-macros = { path = "crates/kui-macros" }
+kui-notifications = { path = "crates/kui-notifications" }
+kui-test = { path = "crates/kui-test" }
+kui-perf-schema = { path = "crates/kui-perf-schema" }
+winit = "0.30"
+accesskit = "0.25"
+accesskit_winit = "0.34"
+accesskit_consumer = "0.39"
+image = { version = "0.25", default-features = false, features = ["png"] }
+arboard = { version = "3", features = ["image-data"] }
+wgpu = "30"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util"] }
+tokio-util = "0.7"
+pollster = "0.4"
+# Keep framework and consumer warning callsites in ordinary release builds.
+# Debug/trace remain available when a profile enables debug assertions.
+tracing = { version = "0.1", features = ["release_max_level_warn"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = "0.19"
+unicode-segmentation = "1"
+jiff = { version = "0.2", default-features = false, features = [
+    "std",
+    "tz-fat",
+    "tzdb-bundle-always",
+    "perf-inline",
+] }
+rustc-hash = "2"
+rpds = "1.2.1"
+smallvec = "1"
+uuid = { version = "1", features = ["v7"] }
+rstar = "0.12"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lru = "0.18"
+lyon_tessellation = "1.0"
+resvg = { version = "0.47", default-features = false }
+usvg = { version = "0.47", default-features = false }
+profiling = { version = "1.0.18", default-features = false }
+puffin = "0.20"
+puffin_http = "0.17"
+# KUI v2 V0 GPU pass timing (crates/kui `gpu-timing`). 0.28 is the first
+# release on wgpu 30 (wgpu ^30.0.0, default-features = false).
+wgpu-profiler = { version = "0.28", default-features = false }
+thiserror = "2"
+futures-util = "0.3"
+regex-lite = "0.1"
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", default-features = false, features = [
+    "std",
+    "NSScreen",
+] }
+objc2-foundation = { version = "0.2", features = [
+    "NSBundle",
+    "NSString",
+    "NSError",
+    "NSDictionary",
+    "NSArray",
+    "NSSet",
+    "NSURL",
+    "NSData",
+] }
+block2 = "0.5"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+criterion = "0.8"
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+
+# Dependency graph policy is better enforced by cargo-deny/audit tooling, where
+# unavoidable transitive version splits can be reviewed explicitly.
+multiple_crate_versions = "allow"
+
+# This workspace contains framework APIs and app scaffolding. Keep behavior
+# strict while avoiding public API documentation churn during active framework
+# design.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+# KUI is a geometry-heavy UI/rendering framework. These pedantic/nursery lints
+# produce broad low-signal churn for coordinate math, builder APIs, generated
+# layout tests, and documentation prose. Keep the strict lint groups enabled so
+# new correctness and safety diagnostics still fail, but document these
+# framework-specific exceptions centrally.
+assigning_clones = "allow"
+branches_sharing_code = "allow"
+cast_lossless = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+default_trait_access = "allow"
+derive_partial_eq_without_eq = "allow"
+doc_markdown = "allow"
+explicit_iter_loop = "allow"
+float_cmp = "allow"
+if_not_else = "allow"
+ignored_unit_patterns = "allow"
+imprecise_flops = "allow"
+items_after_statements = "allow"
+manual_let_else = "allow"
+manual_midpoint = "allow"
+map_unwrap_or = "allow"
+match_same_arms = "allow"
+match_wildcard_for_single_variants = "allow"
+missing_const_for_fn = "allow"
+missing_fields_in_debug = "allow"
+needless_collect = "allow"
+needless_pass_by_ref_mut = "allow"
+needless_pass_by_value = "allow"
+no_effect_underscore_binding = "allow"
+option_if_let_else = "allow"
+or_fun_call = "allow"
+redundant_clone = "allow"
+redundant_closure_for_method_calls = "allow"
+redundant_pub_crate = "allow"
+return_self_not_must_use = "allow"
+self_only_used_in_recursion = "allow"
+semicolon_if_nothing_returned = "allow"
+significant_drop_tightening = "allow"
+single_char_pattern = "allow"
+single_match_else = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
+suboptimal_flops = "allow"
+trivially_copy_pass_by_ref = "allow"
+unchecked_time_subtraction = "allow"
+uninlined_format_args = "allow"
+unused_self = "allow"
+use_self = "allow"
+used_underscore_binding = "allow"
+useless_let_if_seq = "allow"
+# Form validators return `Result<T, ValidationError>` from user-facing
+# parser closures. `ValidationError` carries a `String` message plus
+# typed params, so the Err variant is intentionally rich.
+result_large_err = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false
+
+# Tuned for the perfcheck bench loop: parallel codegen + thin LTO trade
+# ~2 % wall-time perf for ~40 % shorter cold link time, which matters when
+# the workspace grows ~12 [[bench]] targets (one per subsystem).
+[profile.bench]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+debug = "line-tables-only"

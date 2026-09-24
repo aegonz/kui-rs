@@ -1,0 +1,14 @@
+{
+  "host": "Darwin arm64",
+  "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "captured_at": "epoch+1780088563s",
+  "benches": {
+    "keyboard_dispatch/autofocus_root": {
+      "wall_ns_mean": 24,
+      "allocs_per_iter": 0,
+      "alloc_bytes_per_iter": 0,
+      "deallocs_per_iter": 0,
+      "dealloc_bytes_per_iter": 0
+    }
+  }
+}

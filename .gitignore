@@ -1,0 +1,16 @@
+/target
+
+# Agent-local state: per-machine Claude Code settings + worktree
+# scratch dirs. Plans under `.claude/plans/` are committed (they
+# document active workstreams), but machine-local state is not.
+/.claude/settings.local.json
+/.claude/worktrees/
+
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+Thumbs.db
+Desktop.ini

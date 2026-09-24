@@ -1,0 +1,2 @@
+[alias]
+perfcheck = "run --locked -p kui-perfcheck --release --"

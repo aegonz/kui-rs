@@ -1,0 +1,1989 @@
+//! Per-window rendering surface management.
+//!
+//! This module provides [`WindowSurface`] which manages the GPU surface
+//! and swap chain for rendering to a specific window.
+
+use std::sync::Arc;
+#[cfg(feature = "metrics")]
+use std::time::Instant;
+
+use tracing::{error, warn};
+use wgpu::{
+    Device, PresentMode, Queue, Surface, SurfaceColorSpace, SurfaceConfiguration, Texture,
+    TextureFormat, TextureUsages,
+};
+use winit::window::Window;
+
+use super::GraphicsContext;
+use crate::damage::DamageRegion;
+use crate::layout::{Rect, Size};
+use crate::render::{
+    BoundarySlice, DisplayList, DisplayListReplay, DisplayListReplayScratch,
+    PrependedPrimitiveSource, Primitive, PrimitiveSource, UnifiedRenderer,
+};
+use crate::style::Color;
+
+/// Default clear color using Catppuccin Mocha "Base" (#1e1e2e).
+///
+/// This dark purple-gray color provides a comfortable background for
+/// data-dense interfaces, reducing eye strain during extended use.
+///
+/// # Color Values
+///
+/// - Hex: `#1e1e2e`
+/// - sRGB: (30, 30, 46)
+/// - Linear: (0.012, 0.012, 0.027)
+///
+/// Note: `wgpu::Color` expects linear RGB values. The GPU applies sRGB
+/// gamma correction when rendering to an sRGB surface, so we must provide
+/// linear values to get the correct color on screen.
+pub const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.012, // sRGB 30/255 → linear
+    g: 0.012, // sRGB 30/255 → linear
+    b: 0.027, // sRGB 46/255 → linear
+    a: 1.0,
+};
+
+const CLEAR_STYLE_COLOR: Color = Color::rgb(30, 30, 46);
+
+/// Result of attempting to render and submit one surface frame for present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceFrameStatus {
+    /// [`wgpu::Queue::present`] returned after scheduling the swapchain texture.
+    ///
+    /// This is not compositor acceptance or display completion. WGPU 30 has no
+    /// portable callback for either boundary.
+    Submitted,
+    /// No present submission was made because the surface was unavailable.
+    Skipped(SkipReason),
+}
+
+/// Render-thread stage instants captured during one surface-frame attempt.
+///
+/// With the `metrics` feature, each field holds the instant a stage finished
+/// (KUI v2 V0 FrameTimings). Without it, the struct is zero-sized and every
+/// `mark_*` call compiles to nothing, so shipping builds read no clocks.
+///
+/// The struct is `#[non_exhaustive]`: its fields exist only with `metrics`,
+/// so code outside KUI builds it with [`RenderStageStamps::new`] or
+/// [`Default`], never with a struct literal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RenderStageStamps {
+    /// The damage diff finished (compositor).
+    #[cfg(feature = "metrics")]
+    pub damage_diffed: Option<Instant>,
+    /// `Surface::get_current_texture` returned a drawable.
+    #[cfg(feature = "metrics")]
+    pub acquired: Option<Instant>,
+    /// `CommandEncoder::finish` returned for the frame's commands (prep,
+    /// encode and the retained-frame copy). wgpu-core validates, tracks and
+    /// encodes the recorded commands inside `finish`, so this stamp closes
+    /// the whole encode and encoded→submitted is `Queue::submit` alone.
+    #[cfg(feature = "metrics")]
+    pub encoded: Option<Instant>,
+    /// `Queue::submit` returned.
+    #[cfg(feature = "metrics")]
+    pub submitted: Option<Instant>,
+    /// `Queue::present` returned.
+    #[cfg(feature = "metrics")]
+    pub present_called: Option<Instant>,
+}
+
+impl RenderStageStamps {
+    /// No stage reached yet.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(feature = "metrics")]
+            damage_diffed: None,
+            #[cfg(feature = "metrics")]
+            acquired: None,
+            #[cfg(feature = "metrics")]
+            encoded: None,
+            #[cfg(feature = "metrics")]
+            submitted: None,
+            #[cfg(feature = "metrics")]
+            present_called: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_damage_diffed(&mut self) {
+        #[cfg(feature = "metrics")]
+        {
+            self.damage_diffed = Some(Instant::now());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_acquired(&mut self) {
+        #[cfg(feature = "metrics")]
+        {
+            self.acquired = Some(Instant::now());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_encoded(&mut self) {
+        #[cfg(feature = "metrics")]
+        {
+            self.encoded = Some(Instant::now());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_submitted(&mut self) {
+        #[cfg(feature = "metrics")]
+        {
+            self.submitted = Some(Instant::now());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_present_called(&mut self) {
+        #[cfg(feature = "metrics")]
+        {
+            self.present_called = Some(Instant::now());
+        }
+    }
+}
+
+/// Outcome of one surface-frame attempt.
+///
+/// With the `metrics` feature, the outcome carries the render-stage instants
+/// reached, including the exact instant captured immediately after
+/// [`wgpu::Queue::present`] returns. Keeping that boundary in the outcome
+/// prevents later renderer finalization or compositor bookkeeping from
+/// inflating present-submission latency. Skipped outcomes carry only the
+/// stages reached before the skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceFrameOutcome {
+    status: SurfaceFrameStatus,
+    stamps: RenderStageStamps,
+}
+
+impl SurfaceFrameOutcome {
+    /// A returned `Queue::present`. Marks the present-call stage now.
+    ///
+    /// Call this immediately after `Queue::present` returns, before any
+    /// other work (renderer finalisation, bookkeeping). The present-call
+    /// instant it stamps is `present_submission_at` (`metrics`), which feeds
+    /// the `render_thread_present_submission` span and its gated perfcheck
+    /// row, so any work in between inflates that row.
+    #[inline]
+    fn submitted(mut stamps: RenderStageStamps) -> Self {
+        stamps.mark_present_called();
+        Self {
+            status: SurfaceFrameStatus::Submitted,
+            stamps,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn skipped(reason: SkipReason) -> Self {
+        Self::skipped_with(reason, RenderStageStamps::new())
+    }
+
+    /// A skip that keeps the stages reached before it.
+    #[inline]
+    pub(crate) const fn skipped_with(reason: SkipReason, stamps: RenderStageStamps) -> Self {
+        Self {
+            status: SurfaceFrameStatus::Skipped(reason),
+            stamps,
+        }
+    }
+
+    /// Return the surface status used by submission recovery and damage
+    /// lifecycle policy.
+    #[inline]
+    pub const fn status(self) -> SurfaceFrameStatus {
+        self.status
+    }
+
+    /// Render-stage instants reached during this attempt. The struct is
+    /// zero-sized without `metrics`.
+    #[inline]
+    pub const fn stamps(self) -> RenderStageStamps {
+        self.stamps
+    }
+
+    /// Return the exact `Queue::present` return instant, when one exists.
+    #[cfg(feature = "metrics")]
+    #[inline]
+    pub(crate) const fn present_submission_at(self) -> Option<Instant> {
+        self.stamps.present_called
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn for_test(status: SurfaceFrameStatus) -> Self {
+        Self {
+            status,
+            stamps: RenderStageStamps::new(),
+        }
+    }
+
+    #[cfg(all(test, feature = "metrics"))]
+    #[inline]
+    pub(crate) const fn from_parts_for_test(
+        status: SurfaceFrameStatus,
+        stamps: RenderStageStamps,
+    ) -> Self {
+        Self { status, stamps }
+    }
+
+    #[cfg(all(test, feature = "metrics"))]
+    #[inline]
+    pub(crate) const fn submitted_at(present_submission_at: Instant) -> Self {
+        let mut stamps = RenderStageStamps::new();
+        stamps.present_called = Some(present_submission_at);
+        Self {
+            status: SurfaceFrameStatus::Submitted,
+            stamps,
+        }
+    }
+}
+
+/// Why a frame did not reach a present submission.
+///
+/// The render thread keys its recovery policy on this: a [`Transient`]
+/// skip is worth one re-produce request (the frame's content would
+/// otherwise be lost until an unrelated event), while an [`Occluded`]
+/// skip is not — the OS will not present an invisible window, and the
+/// un-occlude event already triggers a full-damage re-render.
+///
+/// [`Transient`]: SkipReason::Transient
+/// [`Occluded`]: SkipReason::Occluded
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The OS reports the window as not visible; presenting is pointless
+    /// until an un-occlude event re-renders with full damage.
+    Occluded,
+    /// Transient surface unavailability: lost/outdated swap chain (the
+    /// surface was reconfigured before returning), acquire timeout, or a
+    /// validation failure. A retry against the recovered surface can
+    /// succeed.
+    Transient,
+}
+
+impl SurfaceFrameStatus {
+    /// Return true when WGPU's present-scheduling call returned.
+    #[inline]
+    pub const fn is_submitted(self) -> bool {
+        matches!(self, Self::Submitted)
+    }
+}
+
+/// Selects the appropriate present mode based on low-latency preference and
+/// display capabilities.
+///
+/// # Present Modes Considered
+///
+/// - **Mailbox**: Triple-buffered, tear-free, no vsync wait. Available on
+///   Vulkan / DX12 / GL backends. **Not exposed by the Metal backend** —
+///   see `wgpu-hal/src/metal/adapter.rs`.
+/// - **Immediate**: No vsync wait, may tear on backends that surface raw
+///   scanout. On macOS this just toggles `CAMetalLayer.displaySyncEnabled
+///   = NO`; the Core Animation compositor still paces presentation against
+///   the panel, so tearing is rare in practice on M-series internal
+///   displays and external ProMotion/Adaptive-Sync displays. On 60 Hz
+///   fixed-refresh external monitors it can produce visible tearing.
+/// - **AutoVsync**: Driver's preferred vsync-on mode. Tear-free, blocks on
+///   the next display refresh.
+/// - **Fifo**: Plain double-buffered vsync. Guaranteed available on all
+///   backends and used as the ultimate fallback.
+///
+/// # Low-Latency Ladder
+///
+/// When `low_latency = true` (driven by [`crate::window::LatencyProfile::
+/// LowLatency120Hz`]), the ladder is:
+///
+/// 1. **Mailbox** if available (Vulkan / DX12 / GL) — best of all worlds;
+///    tear-free triple buffer, no vsync wait.
+/// 2. **Immediate** if available AND `safe_for_immediate` is `true` — the
+///    macOS / Metal path; only selected when the display is high-refresh-
+///    capable (ProMotion / VRR) so that tearing risk is low.
+/// 3. Fall through to the default vsync ladder.
+///
+/// The `safe_for_immediate` guard means `LowLatency120Hz` degrades
+/// gracefully on external 60 Hz panels: the vsync fallback avoids tearing
+/// without the caller needing special-case logic.
+///
+/// Historical note: the Phase D implementation always chose Immediate on
+/// Metal. ADR-025 introduced the `safe_for_immediate` gate to prevent
+/// tearing on non-VRR external monitors.
+///
+/// # Arguments
+///
+/// * `available` - The slice of present modes the surface advertises
+///   (`SurfaceCapabilities::present_modes`).
+/// * `low_latency` - If true, prefer Mailbox / Immediate over vsync.
+/// * `safe_for_immediate` - If true, the display is high-refresh-capable
+///   (ProMotion / VRR) and selecting Immediate is considered safe.
+///   Computed from [`crate::window::DisplayInfo::is_high_refresh_capable`].
+///
+/// # Returns
+///
+/// The selected `PresentMode`.
+pub(crate) fn select_present_mode(
+    available: &[PresentMode],
+    low_latency: bool,
+    safe_for_immediate: bool,
+) -> PresentMode {
+    if low_latency {
+        // Mailbox: tear-free triple buffer, no vsync. Vulkan/DX12/GL.
+        if available.contains(&PresentMode::Mailbox) {
+            return PresentMode::Mailbox;
+        }
+        // Immediate: no vsync wait. Only safe when the panel can hide tearing
+        // (ProMotion / VRR). On 60 Hz fixed-refresh panels we choose vsync.
+        if safe_for_immediate && available.contains(&PresentMode::Immediate) {
+            return PresentMode::Immediate;
+        }
+        if safe_for_immediate {
+            warn!(
+                "Low-latency requested but neither Mailbox nor Immediate available; \
+                 falling back to VSync"
+            );
+        }
+    }
+
+    // Default: vsync-on. AutoVsync lets the backend pick the smartest vsync
+    // variant; Fifo is the universal fallback (guaranteed by every backend).
+    if available.contains(&PresentMode::AutoVsync) {
+        PresentMode::AutoVsync
+    } else {
+        PresentMode::Fifo
+    }
+}
+
+/// A GPU rendering surface attached to a specific window.
+///
+/// `WindowSurface` manages the swap chain and rendering operations for a
+/// single window. Each window in the application has its own surface,
+/// allowing independent rendering and presentation.
+///
+/// # Window Isolation
+///
+/// Each surface is **bound to exactly one OS window** at creation time.
+/// This binding cannot change - the surface will always render to that
+/// specific window. This means:
+///
+/// - Window A's surface can ONLY render to Window A
+/// - Window B's surface can ONLY render to Window B
+/// - There is no way for Window A to accidentally draw on Window B
+///
+/// Even though all surfaces share the same GPU device and command queue
+/// (for efficiency), the destination is determined by which surface's
+/// swap chain texture you're drawing to.
+///
+/// ```text
+/// Window A (800x600)          Window B (1920x1080)
+/// ┌─────────────────┐         ┌─────────────────────────┐
+/// │                 │         │                         │
+/// │  Surface A      │         │  Surface B              │
+/// │  (own textures) │         │  (own textures)         │
+/// │                 │         │                         │
+/// └─────────────────┘         └─────────────────────────┘
+///         ▲                            ▲
+///         │                            │
+///    render() only             render() only
+///    affects this              affects this
+/// ```
+///
+/// # Responsibilities
+///
+/// - Managing the wgpu surface and swap chain configuration
+/// - Handling window resize events (swap chain must match window size)
+/// - Acquiring frames for rendering
+/// - Presenting rendered frames to the window
+///
+/// # Swap Chain & Resizing
+///
+/// The "swap chain" is a set of textures that the GPU renders to. When the
+/// window is resized, these textures must be recreated to match the new size:
+///
+/// 1. OS sends `WindowEvent::Resized` to our event loop
+/// 2. Event loop calls `surface.resize(new_width, new_height)`
+/// 3. Surface reconfigures its swap chain with new dimensions
+/// 4. Next `render()` call uses correctly-sized textures
+///
+/// The swap chain uses:
+/// - **VSync**: `AutoVsync` mode for smooth presentation
+/// - **Format**: sRGB preferred for correct color reproduction
+/// - **Frame Latency**: 2 frames for smooth animation
+///
+/// # Example
+///
+/// ```ignore
+/// // Create a surface for a window
+/// let surface = WindowSurface::new(&graphics_context, window.clone());
+///
+/// // Handle resize (called from WindowEvent::Resized handler)
+/// surface.resize(new_width, new_height);
+///
+/// // Render a frame
+/// surface.render();
+/// ```
+pub struct WindowSurface {
+    /// The wgpu surface representing the window's drawable area.
+    ///
+    /// The surface is the connection between wgpu and the windowing system,
+    /// allowing rendered content to be displayed in the window.
+    ///
+    /// # Isolation Guarantee
+    ///
+    /// This surface is permanently bound to one specific OS window (set at
+    /// creation time via `instance.create_surface(window)`). The binding is
+    /// immutable - you cannot redirect this surface to render to a different
+    /// window. This guarantees that rendering operations on this surface
+    /// will only ever affect the window it was created for.
+    surface: Surface<'static>,
+
+    /// Current configuration for the swap chain.
+    ///
+    /// Contains the surface size, format, and presentation settings.
+    /// Updated when the window is resized.
+    config: SurfaceConfiguration,
+
+    /// Reference to the shared GPU device.
+    ///
+    /// Used for reconfiguring the surface on resize and creating
+    /// command encoders for rendering.
+    device: Arc<Device>,
+
+    /// Reference to the shared command queue.
+    ///
+    /// Used for submitting render commands to the GPU.
+    queue: Arc<Queue>,
+
+    /// GPU renderer for primitives.
+    renderer: UnifiedRenderer,
+
+    /// Retained framebuffer used for correct partial-damage presentation.
+    retained_frame: Option<RetainedFrame>,
+
+    /// Whether the surface supports copying the retained frame to the swapchain.
+    retained_presentation: bool,
+
+    /// `true` when the wgpu-queried capability list includes
+    /// `PresentMode::Immediate`. Captured at construction time and used by
+    /// adaptive present-mode logic to short-circuit a reconfigure when
+    /// Immediate is not even an option on this backend.
+    supports_immediate: bool,
+
+    /// Present modes advertised by this surface. Captured at construction
+    /// and exposed via `available_present_modes()` so `WindowTask` can call
+    /// `select_present_mode` without duplicating policy.
+    available_present_modes: Vec<PresentMode>,
+
+    /// Reusable storage for sparse retained DisplayList replay.
+    display_list_replay_scratch: DisplayListReplayScratch,
+
+    /// Reusable storage for retained-frame sparse damage preparation.
+    retained_render_scratch: RetainedRenderScratch,
+}
+
+/// Primitive stream for one frame in either ownership mode (audit
+/// C-017).
+///
+/// `Slice` and `Replay` serve the public borrowed entries unchanged.
+/// `Owned` is the render-thread present-submission path: the frame's own buffer is
+/// handed in mutably so the sparse-damage-with-slices branch of
+/// [`WindowSurface::render_retained_frame`] can splice the damage
+/// clears into it in place instead of re-cloning the full stream into
+/// scratch — the third of the per-frame stream copies the audit
+/// flagged. Implements [`PrimitiveSource`] itself so every non-splicing
+/// branch renders it like any other source.
+enum FrameStream<'a> {
+    /// Borrowed contiguous stream (public slice entries).
+    Slice(&'a [Primitive]),
+    /// Sparse retained display-list replay (never carries slices).
+    Replay(&'a DisplayListReplay<'a>),
+    /// Frame-owned buffer from the render-thread present-submission path.
+    Owned(&'a mut Vec<Primitive>),
+}
+
+impl PrimitiveSource for FrameStream<'_> {
+    #[inline]
+    fn as_slice(&self) -> Option<&[Primitive]> {
+        match self {
+            Self::Slice(primitives) => Some(primitives),
+            Self::Replay(replay) => replay.as_slice(),
+            Self::Owned(primitives) => Some(primitives),
+        }
+    }
+
+    #[inline]
+    fn visit_primitives(&self, visitor: &mut dyn FnMut(&Primitive)) {
+        match self {
+            Self::Slice(primitives) => primitives.visit_primitives(visitor),
+            Self::Replay(replay) => replay.visit_primitives(visitor),
+            Self::Owned(primitives) => primitives.as_slice().visit_primitives(visitor),
+        }
+    }
+}
+
+struct RetainedFrame {
+    texture: Texture,
+    width: u32,
+    height: u32,
+}
+
+impl RetainedFrame {
+    fn new(device: &Device, format: TextureFormat, width: u32, height: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kui_retained_frame"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        Self {
+            texture,
+            width,
+            height,
+        }
+    }
+
+    #[inline]
+    const fn matches_size(&self, width: u32, height: u32) -> bool {
+        self.width == width && self.height == height
+    }
+}
+
+/// Reusable CPU-side storage for retained-frame partial damage rendering.
+///
+/// Sparse retained presentation needs physical damage scissors, damage-clear
+/// primitives, and sometimes shifted boundary slices / scoped primitive streams.
+/// Keeping those buffers on the surface avoids per-frame allocation churn before
+/// the renderer even starts tessellation.
+#[derive(Debug, Default)]
+pub struct RetainedRenderScratch {
+    physical_damage: Vec<Rect>,
+    clear_primitives: Vec<Primitive>,
+    scoped_primitives: Vec<Primitive>,
+    shifted_slices: Vec<BoundarySlice>,
+}
+
+impl RetainedRenderScratch {
+    /// Create empty retained-render scratch storage.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            physical_damage: Vec::new(),
+            clear_primitives: Vec::new(),
+            scoped_primitives: Vec::new(),
+            shifted_slices: Vec::new(),
+        }
+    }
+
+    /// Prepare sparse damage buffers while retaining existing capacity.
+    pub fn prepare_sparse_damage(&mut self, damage: &DamageRegion, scale_factor: f32) {
+        self.physical_damage.clear();
+        self.clear_primitives.clear();
+        self.scoped_primitives.clear();
+        self.shifted_slices.clear();
+
+        self.physical_damage.extend(
+            damage
+                .rects()
+                .iter()
+                .map(|rect| logical_to_physical_damage(*rect, scale_factor)),
+        );
+        self.clear_primitives
+            .extend(damage.rects().iter().copied().map(clear_damage_primitive));
+    }
+
+    /// Physical damage rects prepared by the last sparse damage pass.
+    #[inline]
+    #[must_use]
+    pub fn physical_damage(&self) -> &[Rect] {
+        &self.physical_damage
+    }
+
+    /// Damage-clear primitives prepared by the last sparse damage pass.
+    #[inline]
+    #[must_use]
+    pub fn clear_primitives(&self) -> &[Primitive] {
+        &self.clear_primitives
+    }
+
+    fn set_scoped_primitives(&mut self, primitives: &[Primitive]) {
+        self.scoped_primitives.clear();
+        self.scoped_primitives
+            .reserve(self.clear_primitives.len() + primitives.len());
+        self.scoped_primitives
+            .extend_from_slice(&self.clear_primitives);
+        self.scoped_primitives.extend_from_slice(primitives);
+    }
+
+    /// Prepend the prepared damage clears into the frame's OWN primitive
+    /// buffer (audit C-017). Owned-stream counterpart of
+    /// [`Self::set_scoped_primitives`], which builds the same combined
+    /// stream (clears ++ recorded primitives) by re-cloning the full
+    /// stream into scratch — recursive for `Primitive::Group` children,
+    /// i.e. every clipped subtree, every sparse boundary frame. The
+    /// splice shifts the existing elements in place instead: no
+    /// per-primitive clone (the clears themselves are heap-free solid
+    /// rects), no allocation once the buffer has headroom, and the
+    /// headroom persists because the buffer circulates through the
+    /// mailbox shell pool.
+    fn splice_damage_clears_into(&self, primitives: &mut Vec<Primitive>) {
+        primitives.splice(0..0, self.clear_primitives.iter().cloned());
+    }
+
+    fn scoped_primitives(&self) -> &[Primitive] {
+        &self.scoped_primitives
+    }
+
+    fn set_shifted_slices(&mut self, boundary_slices: &[BoundarySlice]) {
+        self.shifted_slices.clear();
+        self.shifted_slices.reserve(boundary_slices.len());
+        let shift = self.clear_primitives.len();
+        for slice in boundary_slices {
+            self.shifted_slices.push(BoundarySlice {
+                boundary_id: slice.boundary_id,
+                start: slice.start + shift,
+                end: slice.end + shift,
+                cache_hit: slice.cache_hit,
+                replay_delta: slice.replay_delta,
+            });
+        }
+    }
+
+    fn shifted_slices(&self) -> &[BoundarySlice] {
+        &self.shifted_slices
+    }
+
+    #[cfg(test)]
+    fn capacities(&self) -> (usize, usize) {
+        (
+            self.physical_damage.capacity(),
+            self.clear_primitives.capacity(),
+        )
+    }
+}
+
+impl WindowSurface {
+    /// Creates a new rendering surface for the given window.
+    ///
+    /// This initializes the wgpu surface, queries its capabilities,
+    /// selects an appropriate format, and configures the swap chain.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The shared graphics context
+    /// * `window` - The window to create a surface for (wrapped in `Arc`)
+    /// * `low_latency` - If true, prefer Mailbox/Immediate present modes
+    ///
+    /// # Surface Format Selection
+    ///
+    /// The surface format is selected with preference for sRGB formats
+    /// to ensure correct color reproduction. If no sRGB format is available,
+    /// the first supported format is used as a fallback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if surface creation fails (e.g., incompatible window handle).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let window = Arc::new(event_loop.create_window(attrs)?);
+    /// let surface = WindowSurface::new(&context, window, false);
+    /// ```
+    pub fn new(
+        context: &GraphicsContext,
+        window: Arc<Window>,
+        low_latency: bool,
+        shader_registry: &crate::render::ShaderRegistry,
+    ) -> Self {
+        let size = window.inner_size();
+
+        // Query display capabilities before moving `window` into create_surface.
+        //
+        // On macOS the window has been made visible but may not yet be placed
+        // on an NSScreen at this point, so `DisplayInfo::for_window` can return
+        // None even on a 120Hz ProMotion panel. Defaulting that None to `false`
+        // pessimistically forced vsync (Fifo) at startup, adding latency on
+        // high-refresh displays. Default the None case to the caller's
+        // `low_latency` intent instead (optimistic); the reactive
+        // `DisplayCapsChanged` path corrects the mode once the window is placed.
+        // Non-macOS keeps the original conservative `false` default.
+        let safe_for_immediate = crate::window::DisplayInfo::for_window(window.as_ref())
+            .map(|d| d.is_high_refresh_capable())
+            .unwrap_or(cfg!(target_os = "macos") && low_latency);
+
+        // Create the surface from the window handle
+        let surface = context
+            .instance
+            .create_surface(window)
+            .expect("Failed to create surface");
+
+        // Query surface capabilities for this adapter
+        let caps = surface.get_capabilities(&context.adapter);
+
+        // Prefer sRGB format for correct color reproduction
+        let format = caps
+            .formats
+            .iter()
+            .find(|f| f.is_srgb())
+            .copied()
+            .unwrap_or(caps.formats[0]);
+
+        // Determine whether Immediate is available (captured for later adaptive logic).
+        let supports_immediate = caps.present_modes.contains(&PresentMode::Immediate);
+        let available_present_modes = caps.present_modes.clone();
+
+        // Select present mode based on low-latency preference and display caps.
+        let present_mode =
+            select_present_mode(&caps.present_modes, low_latency, safe_for_immediate);
+
+        let (surface_usage, retained_presentation) = surface_usage_for_caps(caps.usages);
+        if !retained_presentation {
+            warn!(
+                ?caps.usages,
+                "Surface does not support COPY_DST; falling back to full direct presentation"
+            );
+        }
+
+        // Configure the swap chain
+        let config = SurfaceConfiguration {
+            // Keep usage within adapter/surface capabilities. COPY_DST enables
+            // retained-frame presentation; when unavailable we fall back to
+            // full direct rendering.
+            usage: surface_usage,
+            // Selected texture format
+            format,
+            // `Auto` reproduces wgpu's pre-30 color handling (sRGB for
+            // non-fp16 formats) and is supported for every format in
+            // `caps.formats`.
+            color_space: SurfaceColorSpace::Auto,
+            // Initial size (clamped to at least 1x1)
+            width: size.width.max(1),
+            height: size.height.max(1),
+            // Present mode based on low-latency setting
+            present_mode,
+            // Use the first supported alpha mode
+            alpha_mode: caps.alpha_modes[0],
+            // No additional view formats needed
+            view_formats: vec![],
+            // Allow up to 2 frames in flight for smooth animation
+            desired_maximum_frame_latency: 2,
+        };
+
+        surface.configure(&context.device, &config);
+
+        // Create the GPU renderer with shared text system
+        let renderer = UnifiedRenderer::new(
+            context.device.clone(),
+            context.queue.clone(),
+            format,
+            context.text_system.clone(),
+            shader_registry,
+        );
+
+        Self {
+            surface,
+            config,
+            device: context.device.clone(),
+            queue: context.queue.clone(),
+            renderer,
+            retained_frame: None,
+            retained_presentation,
+            supports_immediate,
+            available_present_modes,
+            display_list_replay_scratch: DisplayListReplayScratch::new(),
+            retained_render_scratch: RetainedRenderScratch::new(),
+        }
+    }
+
+    /// Resizes the surface to match a new window size.
+    ///
+    /// This should be called whenever the window is resized to update
+    /// the swap chain dimensions. The surface is reconfigured with the
+    /// new size while preserving other settings.
+    ///
+    /// # What Happens During Resize
+    ///
+    /// When you resize a window, the swap chain textures become invalid
+    /// because they're the wrong size. This method:
+    ///
+    /// 1. Updates the internal configuration with new dimensions
+    /// 2. Calls `surface.configure()` which:
+    ///    - Releases the old swap chain textures
+    ///    - Allocates new textures matching the new size
+    ///    - Configures the GPU to render at the new resolution
+    ///
+    /// ```text
+    /// Before resize:              After resize:
+    /// ┌──────────┐                ┌────────────────────┐
+    /// │ 800x600  │   ────────►    │     1200x900       │
+    /// │ textures │                │     textures       │
+    /// └──────────┘                └────────────────────┘
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `width` - New width in physical pixels
+    /// * `height` - New height in physical pixels
+    ///
+    /// # Note
+    ///
+    /// Zero-sized dimensions are ignored to prevent invalid surface
+    /// configurations. This can happen during window minimization.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // In window resize handler (event_loop.rs)
+    /// WindowEvent::Resized(size) => {
+    ///     surface.resize(size.width, size.height);
+    /// }
+    /// ```
+    pub fn resize(&mut self, width: u32, height: u32) {
+        // Ignore zero-sized resize (happens when window is minimized)
+        if width > 0 && height > 0 {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface.configure(&self.device, &self.config);
+            self.retained_frame = None;
+        }
+    }
+
+    /// Returns the texture format used by this surface.
+    ///
+    /// This is needed when creating render pipelines or textures that
+    /// will be rendered to this surface.
+    ///
+    /// # Returns
+    ///
+    /// The `TextureFormat` of the surface's swap chain textures.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let format = surface.format();
+    /// let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+    ///     fragment: Some(FragmentState {
+    ///         targets: &[Some(ColorTargetState {
+    ///             format,
+    ///             ..Default::default()
+    ///         })],
+    ///         ..
+    ///     }),
+    ///     ..
+    /// });
+    /// ```
+    pub fn format(&self) -> TextureFormat {
+        self.config.format
+    }
+
+    /// Switch the present mode of a live surface without recreating it.
+    ///
+    /// Used when the window crosses onto a monitor with different
+    /// capabilities (e.g. M-series internal ProMotion → external 60 Hz panel).
+    /// `wgpu::Surface::configure` is safe to call mid-frame: it tears down
+    /// the current swap chain and rebuilds it with the new config.
+    ///
+    /// No-op if the requested mode equals the current `present_mode`.
+    pub fn reconfigure_present_mode(&mut self, new_mode: PresentMode) {
+        if self.config.present_mode == new_mode {
+            return;
+        }
+        self.config.present_mode = new_mode;
+        self.surface.configure(&self.device, &self.config);
+        self.retained_frame = None;
+    }
+
+    /// Current configured present mode. Exposed for diagnostics and so the
+    /// `WindowTask` can decide whether a `reconfigure_present_mode` call
+    /// would be a no-op.
+    #[inline]
+    #[must_use]
+    pub const fn present_mode(&self) -> PresentMode {
+        self.config.present_mode
+    }
+
+    /// `true` when the surface's capabilities advertise `PresentMode::Immediate`.
+    ///
+    /// Captured at construction from the wgpu-queried capability list. Used
+    /// by adaptive present-mode logic to know if Immediate is even an option
+    /// on this backend before deciding to switch to it.
+    #[inline]
+    #[must_use]
+    pub const fn supports_immediate(&self) -> bool {
+        self.supports_immediate
+    }
+
+    /// The list of present modes available at surface-creation time.
+    ///
+    /// Used by `WindowTask`'s `DisplayCapsChanged` arm to call
+    /// `select_present_mode` with the live caps and the new
+    /// `safe_for_immediate` signal — keeping policy logic in one place.
+    ///
+    /// The returned slice reflects caps at construction; the set does not
+    /// change across the lifetime of a surface on the same adapter.
+    #[inline]
+    #[must_use]
+    pub fn available_present_modes(&self) -> &[PresentMode] {
+        &self.available_present_modes
+    }
+
+    /// Renders a frame to the surface.
+    ///
+    /// This method performs a complete render cycle:
+    /// 1. Acquires the next swap chain texture
+    /// 2. Creates a command encoder
+    /// 3. Begins a render pass that clears to [`CLEAR_COLOR`]
+    /// 4. Submits commands to the GPU
+    /// 5. Presents the frame to the window
+    ///
+    /// # Error Handling
+    ///
+    /// Surface errors are handled gracefully:
+    /// - **Lost/Outdated**: Surface is reconfigured automatically
+    /// - **OutOfMemory/Other**: Error is logged, frame is skipped
+    /// - **Timeout**: Error is logged, frame is skipped
+    ///
+    /// # Performance
+    ///
+    /// This method may block waiting for a swap chain texture if all
+    /// textures are in use (frame latency exceeded). The `AutoVsync`
+    /// present mode also synchronizes with the display refresh rate.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // Called on RedrawRequested event
+    /// if let Some(entry) = windows.get(id) {
+    ///     entry.surface.render();
+    /// }
+    /// ```
+    pub fn render(&mut self) -> SurfaceFrameOutcome {
+        self.retained_frame = None;
+
+        // Acquire the next frame from the swap chain
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            // Surface needs reconfiguration (e.g., after resize race)
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                error!("Surface timeout");
+                return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                return SurfaceFrameOutcome::skipped(SkipReason::Occluded);
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                error!("Surface validation error");
+                return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+            }
+        };
+
+        // Create a view into the swap chain texture
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Create command encoder for this frame
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("render_encoder"),
+            });
+
+        // Begin render pass that clears to the background color
+        {
+            let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            // Render pass ends when _render_pass is dropped
+        }
+
+        // Submit commands and present
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(frame);
+        SurfaceFrameOutcome::submitted(RenderStageStamps::new())
+    }
+
+    /// Renders primitives to the surface.
+    ///
+    /// This method performs a complete render cycle with primitives:
+    /// 1. Acquires the next swap chain texture
+    /// 2. Renders changed pixels into the retained framebuffer
+    /// 3. Copies the retained framebuffer to the swap chain texture
+    /// 4. Presents the frame to the window
+    ///
+    /// # Arguments
+    ///
+    /// * `primitives` - The list of primitives to render
+    /// * `scale_factor` - The window scale factor for HiDPI rendering
+    ///
+    /// # Error Handling
+    ///
+    /// Surface errors are handled gracefully (same as `render()`).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let primitives = ctx.into_primitives();
+    /// surface.render_primitives(&primitives, 2.0);
+    /// ```
+    pub fn render_primitives(
+        &mut self,
+        primitives: &[Primitive],
+        scale_factor: f32,
+    ) -> SurfaceFrameOutcome {
+        self.render_primitives_with_damage(primitives, scale_factor, None, &[])
+    }
+
+    /// Renders a retained display list through the existing primitive renderer.
+    ///
+    /// This is the initial DisplayList bridge: the surface accepts retained
+    /// display-list input while the renderer backend still consumes primitive
+    /// streams.
+    pub fn render_display_list(
+        &mut self,
+        display_list: &DisplayList,
+        scale_factor: f32,
+    ) -> SurfaceFrameOutcome {
+        self.render_primitives(display_list.primitives(), scale_factor)
+    }
+
+    /// Renders only display-list ops intersecting sparse damage rectangles.
+    ///
+    /// Boundary slices are intentionally not forwarded here. Sparse
+    /// DisplayList replay has already filtered paint ops by damage, while
+    /// boundary slices are indexed against the full primitive stream.
+    pub fn render_display_list_with_damage(
+        &mut self,
+        display_list: &DisplayList,
+        scale_factor: f32,
+        damage: Option<&DamageRegion>,
+    ) -> SurfaceFrameOutcome {
+        if let Some(damage) = damage {
+            let retained_width = self.config.width.max(1);
+            let retained_height = self.config.height.max(1);
+            let retained_recreated = self
+                .retained_frame
+                .as_ref()
+                .is_none_or(|frame| !frame.matches_size(retained_width, retained_height));
+            let logical_viewport =
+                logical_viewport_for_physical(self.config.width, self.config.height, scale_factor);
+            if !should_replay_sparse_display_list(
+                self.retained_presentation,
+                retained_recreated,
+                damage,
+                logical_viewport,
+            ) {
+                return self.render_primitives_with_damage(
+                    display_list.primitives(),
+                    scale_factor,
+                    Some(damage),
+                    &[],
+                );
+            }
+
+            let mut scratch = std::mem::take(&mut self.display_list_replay_scratch);
+            let outcome = {
+                let replay =
+                    display_list.replay_intersecting_refs_into(damage.rects(), &mut scratch);
+                self.render_display_list_replay_with_damage(&replay, scale_factor, Some(damage))
+            };
+            self.display_list_replay_scratch = scratch;
+            outcome
+        } else {
+            self.render_display_list(display_list, scale_factor)
+        }
+    }
+
+    /// Render primitives constrained to an optional logical damage rectangle.
+    ///
+    /// `boundary_slices` carries per-`RepaintBoundary` annotations from the
+    /// framework's primitive recording (see
+    /// [`RecordedPrimitives::boundary_slices`][crate::render::RecordedPrimitives::boundary_slices]).
+    /// The unified renderer uses them to short-circuit tessellation for
+    /// cached-and-unchanged boundary slices. Pass `&[]` for non-boundary
+    /// scenes.
+    pub fn render_primitives_with_damage(
+        &mut self,
+        primitives: &[Primitive],
+        scale_factor: f32,
+        damage: Option<&DamageRegion>,
+        boundary_slices: &[BoundarySlice],
+    ) -> SurfaceFrameOutcome {
+        self.render_frame_stream_with_damage(
+            FrameStream::Slice(primitives),
+            scale_factor,
+            damage,
+            boundary_slices,
+            RenderStageStamps::new(),
+        )
+    }
+
+    /// Owned-stream variant of [`Self::render_primitives_with_damage`]
+    /// (audit C-017): the caller hands the frame's own primitive buffer,
+    /// so the sparse-damage-with-slices path can splice the damage
+    /// clears into it in place instead of re-cloning the full stream
+    /// into scratch. The buffer may come back with the clears prepended
+    /// — the frame is spent after present and the shell recycler clears
+    /// it before reuse. This is the render-thread present-submission path; the
+    /// borrowed entry remains for callers that only hold a slice.
+    pub fn render_frame_primitives_with_damage(
+        &mut self,
+        primitives: &mut Vec<Primitive>,
+        scale_factor: f32,
+        damage: Option<&DamageRegion>,
+        boundary_slices: &[BoundarySlice],
+    ) -> SurfaceFrameOutcome {
+        self.render_frame_primitives_with_damage_stamped(
+            primitives,
+            scale_factor,
+            damage,
+            boundary_slices,
+            RenderStageStamps::new(),
+        )
+    }
+
+    /// [`Self::render_frame_primitives_with_damage`], carrying the stage
+    /// stamps the caller already took (the compositor's damage-diff stamp),
+    /// so that the outcome reports every render-thread stage.
+    pub(crate) fn render_frame_primitives_with_damage_stamped(
+        &mut self,
+        primitives: &mut Vec<Primitive>,
+        scale_factor: f32,
+        damage: Option<&DamageRegion>,
+        boundary_slices: &[BoundarySlice],
+        stamps: RenderStageStamps,
+    ) -> SurfaceFrameOutcome {
+        self.render_frame_stream_with_damage(
+            FrameStream::Owned(primitives),
+            scale_factor,
+            damage,
+            boundary_slices,
+            stamps,
+        )
+    }
+
+    fn render_display_list_replay_with_damage(
+        &mut self,
+        replay: &DisplayListReplay<'_>,
+        scale_factor: f32,
+        damage: Option<&DamageRegion>,
+    ) -> SurfaceFrameOutcome {
+        self.render_frame_stream_with_damage(
+            FrameStream::Replay(replay),
+            scale_factor,
+            damage,
+            &[],
+            RenderStageStamps::new(),
+        )
+    }
+
+    fn render_frame_stream_with_damage(
+        &mut self,
+        stream: FrameStream<'_>,
+        scale_factor: f32,
+        damage: Option<&DamageRegion>,
+        boundary_slices: &[BoundarySlice],
+        mut stamps: RenderStageStamps,
+    ) -> SurfaceFrameOutcome {
+        let frame = match self.acquire_next_frame() {
+            Ok(frame) => frame,
+            Err(reason) => return SurfaceFrameOutcome::skipped_with(reason, stamps),
+        };
+        stamps.mark_acquired();
+
+        let encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("render_encoder"),
+            });
+
+        if !self.retained_presentation {
+            return self.render_non_retained_frame(
+                frame,
+                &stream,
+                scale_factor,
+                boundary_slices,
+                encoder,
+                stamps,
+            );
+        }
+
+        self.render_retained_frame(
+            frame,
+            stream,
+            scale_factor,
+            damage,
+            boundary_slices,
+            encoder,
+            stamps,
+        )
+    }
+
+    /// Acquire the next swap-chain frame. Lost/Outdated reconfigure
+    /// the surface; Timeout / Validation log; Occluded is silent.
+    /// All four return `Err(SkipReason)` for the
+    /// caller to bubble up, carrying whether the skip is worth a retry
+    /// ([`SkipReason::Transient`]) or not ([`SkipReason::Occluded`]).
+    fn acquire_next_frame(&mut self) -> Result<wgpu::SurfaceTexture, SkipReason> {
+        // `get_current_texture` is the swap-chain back-buffer acquire. In a
+        // vsync present mode (Fifo / AutoVsync) this is where the GPU paces
+        // the producer: it blocks until a buffer is free.
+
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                Err(SkipReason::Transient)
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                error!("Surface timeout");
+                Err(SkipReason::Transient)
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => Err(SkipReason::Occluded),
+            wgpu::CurrentSurfaceTexture::Validation => {
+                error!("Surface validation error");
+                Err(SkipReason::Transient)
+            }
+        }
+    }
+
+    /// Fast path: no retained scratch texture. Clears the swap-chain
+    /// view, renders directly into it, and presents.
+    fn render_non_retained_frame(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        source: &(impl PrimitiveSource + ?Sized),
+        scale_factor: f32,
+        boundary_slices: &[BoundarySlice],
+        mut encoder: wgpu::CommandEncoder,
+        mut stamps: RenderStageStamps,
+    ) -> SurfaceFrameOutcome {
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        clear_retained_frame(&mut encoder, &view);
+        let viewport = Size::new(self.config.width as f32, self.config.height as f32);
+        self.renderer.render_source(
+            &mut encoder,
+            &view,
+            &frame.texture,
+            source,
+            viewport,
+            scale_factor,
+            None,
+            boundary_slices,
+        );
+        let command_buffer = encoder.finish();
+        stamps.mark_encoded();
+        self.queue.submit(std::iter::once(command_buffer));
+        stamps.mark_submitted();
+        self.queue.present(frame);
+        let outcome = SurfaceFrameOutcome::submitted(stamps);
+        self.renderer.finalize_frame();
+        outcome
+    }
+
+    /// Retained path: keep a persistent off-screen texture so partial
+    /// repaints accumulate frame-to-frame. Either prepends
+    /// `clear_damage_primitive`s to scope rendering to the damage
+    /// rects (and shifts boundary slice indices to match) or clears
+    /// the retained view wholesale for a full repaint.
+    ///
+    /// The sparse-damage-with-slices branch needs the combined stream
+    /// (clears ++ primitives) contiguous because slice ranges index it:
+    /// an [`FrameStream::Owned`] frame splices the clears into its own
+    /// buffer in place (audit C-017); a borrowed one still pays the
+    /// legacy full-stream clone into scratch.
+    #[allow(clippy::too_many_arguments)]
+    fn render_retained_frame(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        mut stream: FrameStream<'_>,
+        scale_factor: f32,
+        damage: Option<&DamageRegion>,
+        boundary_slices: &[BoundarySlice],
+        mut encoder: wgpu::CommandEncoder,
+        mut stamps: RenderStageStamps,
+    ) -> SurfaceFrameOutcome {
+        let retained_recreated = self.ensure_retained_frame();
+        let retained = self
+            .retained_frame
+            .as_ref()
+            .expect("retained frame should exist before primitive rendering");
+        let retained_view = retained
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let physical_viewport = Size::new(self.config.width as f32, self.config.height as f32);
+        let logical_viewport =
+            logical_viewport_for_physical(self.config.width, self.config.height, scale_factor);
+        let force_full_render =
+            should_render_full_retained_frame(retained_recreated, damage, logical_viewport);
+        let mut scratch = std::mem::take(&mut self.retained_render_scratch);
+        if let Some(damage) = damage
+            && !force_full_render
+        {
+            scratch.prepare_sparse_damage(damage, scale_factor);
+
+            if boundary_slices.is_empty() {
+                let scoped_source =
+                    PrependedPrimitiveSource::new(scratch.clear_primitives(), &stream);
+                self.renderer.render_source(
+                    &mut encoder,
+                    &retained_view,
+                    &retained.texture,
+                    &scoped_source,
+                    physical_viewport,
+                    scale_factor,
+                    Some(scratch.physical_damage()),
+                    &[],
+                );
+            } else {
+                scratch.set_shifted_slices(boundary_slices);
+                let combined: &[Primitive] = match &mut stream {
+                    // audit C-017: the frame owns its buffer — shift the
+                    // clears in, no full-stream clone.
+                    FrameStream::Owned(primitives) => {
+                        scratch.splice_damage_clears_into(primitives);
+                        primitives.as_slice()
+                    }
+                    borrowed => {
+                        let primitives = borrowed
+                            .as_slice()
+                            .expect("boundary slices require a contiguous primitive slice");
+                        scratch.set_scoped_primitives(primitives);
+                        scratch.scoped_primitives()
+                    }
+                };
+
+                self.renderer.render_source(
+                    &mut encoder,
+                    &retained_view,
+                    &retained.texture,
+                    combined,
+                    physical_viewport,
+                    scale_factor,
+                    Some(scratch.physical_damage()),
+                    scratch.shifted_slices(),
+                );
+            }
+        } else {
+            clear_retained_frame(&mut encoder, &retained_view);
+            self.renderer.render_source(
+                &mut encoder,
+                &retained_view,
+                &retained.texture,
+                &stream,
+                physical_viewport,
+                scale_factor,
+                None,
+                boundary_slices,
+            );
+        }
+        self.retained_render_scratch = scratch;
+
+        copy_retained_frame_to_surface(&mut encoder, retained, &frame.texture);
+        let command_buffer = encoder.finish();
+        stamps.mark_encoded();
+        self.queue.submit(std::iter::once(command_buffer));
+        stamps.mark_submitted();
+        self.queue.present(frame);
+        let outcome = SurfaceFrameOutcome::submitted(stamps);
+        self.renderer.finalize_frame();
+        outcome
+    }
+
+    /// Returns the current surface size.
+    #[inline]
+    pub fn size(&self) -> Size {
+        Size::new(self.config.width as f32, self.config.height as f32)
+    }
+
+    /// Get a TextMeasurer for use in layout.
+    ///
+    /// The TextMeasurer shares the underlying TextSystem with the renderer,
+    /// allowing accurate text measurement during layout.
+    pub fn text_measurer(&self) -> crate::text::TextMeasurer {
+        self.renderer.text_measurer()
+    }
+
+    /// Tag this frame's timed passes with `frame_id` (`gpu-timing`).
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn begin_gpu_timing_frame(&mut self, frame_id: u64) {
+        self.renderer.begin_gpu_timing_frame(frame_id);
+    }
+
+    /// Drop the GPU-timing tag of a frame skipped at acquire (`gpu-timing`).
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn cancel_gpu_timing_frame(&mut self) {
+        self.renderer.cancel_gpu_timing_frame();
+    }
+
+    /// Move finished main-pass GPU timings into `out` (`gpu-timing`).
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn drain_gpu_frame_timings(
+        &mut self,
+        out: &mut Vec<crate::metrics::GpuFrameTiming>,
+    ) {
+        self.renderer.drain_gpu_frame_timings(out);
+    }
+
+    /// Whether main-pass GPU timing is active (`gpu-timing`).
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn gpu_timing_status(&self) -> crate::metrics::GpuTimingStatus {
+        self.renderer.gpu_timing_status()
+    }
+
+    fn ensure_retained_frame(&mut self) -> bool {
+        let width = self.config.width.max(1);
+        let height = self.config.height.max(1);
+        if self
+            .retained_frame
+            .as_ref()
+            .is_some_and(|frame| frame.matches_size(width, height))
+        {
+            return false;
+        }
+
+        self.retained_frame = Some(RetainedFrame::new(
+            &self.device,
+            self.config.format,
+            width,
+            height,
+        ));
+        true
+    }
+}
+
+fn clear_retained_frame(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("retained_frame_clear_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+fn clear_damage_primitive(rect: Rect) -> Primitive {
+    Primitive::filled_rect(rect, CLEAR_STYLE_COLOR)
+}
+
+fn copy_retained_frame_to_surface(
+    encoder: &mut wgpu::CommandEncoder,
+    retained: &RetainedFrame,
+    surface_texture: &Texture,
+) {
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &retained.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: surface_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d {
+            width: retained.width,
+            height: retained.height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn surface_usage_for_caps(caps_usage: TextureUsages) -> (TextureUsages, bool) {
+    let optional_copy_usage = TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
+    let usage = TextureUsages::RENDER_ATTACHMENT | (caps_usage & optional_copy_usage);
+    (usage, usage.contains(TextureUsages::COPY_DST))
+}
+
+fn logical_viewport_for_physical(width: u32, height: u32, scale_factor: f32) -> Size {
+    let scale_factor = scale_factor.max(f32::EPSILON);
+    Size::new(width as f32 / scale_factor, height as f32 / scale_factor)
+}
+
+fn should_render_full_retained_frame(
+    retained_recreated: bool,
+    damage: Option<&DamageRegion>,
+    logical_viewport: Size,
+) -> bool {
+    retained_recreated
+        || damage.is_none()
+        || damage.is_some_and(|damage| {
+            damage.is_full_damage()
+                || damage
+                    .rects()
+                    .iter()
+                    .any(|rect| damage_covers_viewport(*rect, logical_viewport))
+        })
+}
+
+fn should_replay_sparse_display_list(
+    retained_presentation: bool,
+    retained_recreated: bool,
+    damage: &DamageRegion,
+    logical_viewport: Size,
+) -> bool {
+    retained_presentation
+        && !should_render_full_retained_frame(retained_recreated, Some(damage), logical_viewport)
+}
+
+fn damage_covers_viewport(rect: Rect, viewport: Size) -> bool {
+    rect.left() <= 0.0
+        && rect.top() <= 0.0
+        && rect.right() >= viewport.width
+        && rect.bottom() >= viewport.height
+}
+
+fn logical_to_physical_damage(rect: Rect, scale_factor: f32) -> Rect {
+    Rect::from_xywh(
+        rect.origin.x * scale_factor,
+        rect.origin.y * scale_factor,
+        rect.size.width * scale_factor,
+        rect.size.height * scale_factor,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_present_mode_default_prefers_autovsync() {
+        let modes = [PresentMode::AutoVsync, PresentMode::Fifo];
+        assert_eq!(
+            select_present_mode(&modes, false, true),
+            PresentMode::AutoVsync
+        );
+    }
+
+    #[test]
+    fn select_present_mode_default_falls_back_to_fifo() {
+        // Metal advertises only Fifo + Immediate.
+        let modes = [PresentMode::Fifo, PresentMode::Immediate];
+        assert_eq!(select_present_mode(&modes, false, true), PresentMode::Fifo);
+    }
+
+    #[test]
+    fn select_present_mode_low_latency_prefers_mailbox_when_available() {
+        // Vulkan / DX12 / GL surface advertises Mailbox.
+        let modes = [
+            PresentMode::Fifo,
+            PresentMode::Mailbox,
+            PresentMode::Immediate,
+        ];
+        assert_eq!(
+            select_present_mode(&modes, true, true),
+            PresentMode::Mailbox
+        );
+    }
+
+    #[test]
+    fn select_present_mode_low_latency_falls_through_when_no_low_modes() {
+        // Pathological backend: no Mailbox, no Immediate. Honour vsync.
+        let modes = [PresentMode::AutoVsync, PresentMode::Fifo];
+        assert_eq!(
+            select_present_mode(&modes, true, true),
+            PresentMode::AutoVsync
+        );
+    }
+
+    #[test]
+    fn select_present_mode_low_latency_ultimate_fallback_is_fifo() {
+        // Most restrictive surface: Fifo only (the universal guarantee).
+        let modes = [PresentMode::Fifo];
+        assert_eq!(select_present_mode(&modes, true, true), PresentMode::Fifo);
+    }
+
+    #[test]
+    fn select_present_mode_low_latency_falls_back_to_fifo_on_non_promotion_monitor() {
+        let modes = [PresentMode::Fifo, PresentMode::Immediate];
+        // ProMotion claim is false → Immediate is unsafe → must pick a vsync mode.
+        assert_eq!(select_present_mode(&modes, true, false), PresentMode::Fifo);
+    }
+
+    #[test]
+    fn select_present_mode_low_latency_picks_immediate_when_safe() {
+        // This is the macOS-specific win: wgpu-hal/metal advertises exactly
+        // Fifo + Immediate. Phase D made Immediate the low-latency pick;
+        // ADR-025 gates it on `safe_for_immediate` so tearing is avoided on
+        // non-VRR external monitors.
+        let modes = [PresentMode::Fifo, PresentMode::Immediate];
+        assert_eq!(
+            select_present_mode(&modes, true, true),
+            PresentMode::Immediate
+        );
+    }
+
+    #[test]
+    fn logical_viewport_accounts_for_scale_factor() {
+        assert_eq!(
+            logical_viewport_for_physical(1280, 960, 2.0),
+            Size::new(640.0, 480.0)
+        );
+    }
+
+    #[test]
+    fn retained_frame_recreation_forces_full_render() {
+        let damage = damage_region_with_rect(Rect::from_xywh(10.0, 10.0, 20.0, 20.0));
+        assert!(should_render_full_retained_frame(
+            true,
+            Some(&damage),
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    #[test]
+    fn missing_damage_means_full_render() {
+        assert!(should_render_full_retained_frame(
+            false,
+            None,
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    #[test]
+    fn viewport_sized_damage_means_full_render() {
+        let damage = damage_region_with_rect(Rect::from_xywh(0.0, 0.0, 640.0, 480.0));
+        assert!(should_render_full_retained_frame(
+            false,
+            Some(&damage),
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    #[test]
+    fn sparse_damage_can_render_partially() {
+        let damage = damage_region_with_rect(Rect::from_xywh(10.0, 10.0, 20.0, 20.0));
+        assert!(!should_render_full_retained_frame(
+            false,
+            Some(&damage),
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    #[test]
+    fn sparse_display_list_replay_requires_retained_presentation() {
+        let damage = damage_region_with_rect(Rect::from_xywh(10.0, 10.0, 20.0, 20.0));
+        assert!(!should_replay_sparse_display_list(
+            false,
+            false,
+            &damage,
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    #[test]
+    fn sparse_display_list_replay_requires_existing_retained_frame() {
+        let damage = damage_region_with_rect(Rect::from_xywh(10.0, 10.0, 20.0, 20.0));
+        assert!(!should_replay_sparse_display_list(
+            true,
+            true,
+            &damage,
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    #[test]
+    fn sparse_display_list_replay_rejects_viewport_sized_damage() {
+        let damage = damage_region_with_rect(Rect::from_xywh(0.0, 0.0, 640.0, 480.0));
+        assert!(!should_replay_sparse_display_list(
+            true,
+            false,
+            &damage,
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    #[test]
+    fn sparse_display_list_replay_accepts_retained_sparse_damage() {
+        let damage = damage_region_with_rect(Rect::from_xywh(10.0, 10.0, 20.0, 20.0));
+        assert!(should_replay_sparse_display_list(
+            true,
+            false,
+            &damage,
+            Size::new(640.0, 480.0)
+        ));
+    }
+
+    fn damage_region_with_rect(rect: Rect) -> DamageRegion {
+        let mut damage = DamageRegion::new();
+        damage.mark_rect(rect);
+        damage
+    }
+
+    #[test]
+    fn logical_damage_converts_to_physical_scissor() {
+        assert_eq!(
+            logical_to_physical_damage(Rect::from_xywh(4.0, 8.0, 16.0, 20.0), 2.0),
+            Rect::from_xywh(8.0, 16.0, 32.0, 40.0)
+        );
+    }
+
+    #[test]
+    fn surface_usage_enables_retained_presentation_when_copy_dst_is_supported() {
+        let (usage, retained) = surface_usage_for_caps(
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        );
+
+        assert!(retained);
+        assert!(usage.contains(TextureUsages::RENDER_ATTACHMENT));
+        assert!(usage.contains(TextureUsages::COPY_DST));
+    }
+
+    #[test]
+    fn surface_usage_falls_back_without_copy_dst() {
+        let (usage, retained) =
+            surface_usage_for_caps(TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
+
+        assert!(!retained);
+        assert!(usage.contains(TextureUsages::RENDER_ATTACHMENT));
+        assert!(!usage.contains(TextureUsages::COPY_DST));
+    }
+
+    #[test]
+    fn damage_clear_primitive_uses_framework_background_color() {
+        let Primitive::Rect(rect) = clear_damage_primitive(Rect::from_xywh(1.0, 2.0, 3.0, 4.0))
+        else {
+            panic!("clear primitive should be a rectangle");
+        };
+        assert_eq!(rect.bounds, Rect::from_xywh(1.0, 2.0, 3.0, 4.0));
+        assert_eq!(
+            rect.fill,
+            Some(crate::style::Paint::Solid(CLEAR_STYLE_COLOR))
+        );
+    }
+
+    /// Audit C-017: the sparse-damage-with-slices path must not re-clone
+    /// the full primitive stream. `splice_damage_clears_into` prepends
+    /// the damage clears into the frame's OWN buffer — an in-place shift
+    /// with no per-primitive clone (nested `Group` children keep their
+    /// buffer identity) and zero allocations once the buffer has
+    /// headroom for the clears.
+    #[test]
+    fn c017_splice_damage_clears_prepends_in_place_without_cloning() {
+        use crate::alloc_counter::AllocSnapshot;
+        use crate::style::Color;
+
+        let mut damage = DamageRegion::new();
+        damage.mark_rect(Rect::from_xywh(4.0, 8.0, 16.0, 20.0));
+        damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
+        let mut scratch = RetainedRenderScratch::new();
+        scratch.prepare_sparse_damage(&damage, 2.0);
+        let clear_count = scratch.clear_primitives().len();
+        let expected_clears = scratch.clear_primitives().to_vec();
+
+        let children = vec![Primitive::filled_rect(
+            Rect::from_xywh(1.0, 1.0, 2.0, 2.0),
+            Color::RED,
+        )];
+        let mut primitives = vec![
+            Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::BLUE),
+            Primitive::clipped_group(children, Rect::from_xywh(0.0, 0.0, 50.0, 50.0)),
+        ];
+        let original = primitives.clone();
+        let group_children_ptr = match &primitives[1] {
+            Primitive::Group(group) => group.primitives.as_ptr(),
+            other => panic!("expected Primitive::Group, got {other:?}"),
+        };
+        // Steady state: the frame buffer has headroom for the clears
+        // (shell capacities persist through the mailbox pool).
+        primitives.reserve(clear_count);
+        let buffer_ptr = primitives.as_ptr();
+
+        let before = AllocSnapshot::current_thread();
+        scratch.splice_damage_clears_into(&mut primitives);
+        let delta = AllocSnapshot::current_thread().delta_since(before);
+        assert_eq!(
+            delta.allocs, 0,
+            "prepending the damage clears must not allocate (audit C-017)"
+        );
+        assert_eq!(
+            primitives.as_ptr(),
+            buffer_ptr,
+            "the frame's own buffer must be reused in place"
+        );
+        assert_eq!(
+            &primitives[..clear_count],
+            &expected_clears[..],
+            "the clears must land first, in damage-rect order"
+        );
+        assert_eq!(
+            &primitives[clear_count..],
+            &original[..],
+            "the recorded stream must follow, verbatim"
+        );
+        let shifted_children_ptr = match &primitives[clear_count + 1] {
+            Primitive::Group(group) => group.primitives.as_ptr(),
+            other => panic!("expected Primitive::Group, got {other:?}"),
+        };
+        assert_eq!(
+            shifted_children_ptr, group_children_ptr,
+            "Group children must move with the shift, not be cloned (audit C-017)"
+        );
+    }
+
+    /// Audit C-017 behavior pin: the owned in-place splice and the
+    /// legacy borrowed scratch copy must feed the renderer the exact
+    /// same combined stream (clears ++ recorded primitives) with the
+    /// same shifted slice ranges — the GPU input is byte-identical, so
+    /// pixel output cannot change.
+    #[test]
+    fn c017_owned_and_borrowed_sparse_slice_streams_are_identical() {
+        use crate::interaction::ElementId;
+        use crate::style::Color;
+
+        let mut damage = DamageRegion::new();
+        damage.mark_rect(Rect::from_xywh(4.0, 8.0, 16.0, 20.0));
+        damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
+        let mut scratch = RetainedRenderScratch::new();
+        scratch.prepare_sparse_damage(&damage, 2.0);
+
+        let primitives = vec![
+            Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::BLUE),
+            Primitive::filled_rect(Rect::from_xywh(10.0, 0.0, 10.0, 10.0), Color::RED),
+            Primitive::filled_rect(Rect::from_xywh(20.0, 0.0, 10.0, 10.0), Color::GREEN),
+        ];
+        let slices = vec![BoundarySlice {
+            boundary_id: ElementId::from_raw(7),
+            start: 1,
+            end: 3,
+            cache_hit: true,
+            replay_delta: None,
+        }];
+
+        // Borrowed path: clone into scratch, shift slices.
+        scratch.set_scoped_primitives(&primitives);
+        scratch.set_shifted_slices(&slices);
+        let borrowed_stream = scratch.scoped_primitives().to_vec();
+        let borrowed_slices = scratch.shifted_slices().to_vec();
+
+        // Owned path: splice into the frame's own buffer, shift slices.
+        let mut owned_stream = primitives;
+        scratch.splice_damage_clears_into(&mut owned_stream);
+        scratch.set_shifted_slices(&slices);
+
+        assert_eq!(owned_stream, borrowed_stream);
+        assert_eq!(scratch.shifted_slices(), &borrowed_slices[..]);
+    }
+
+    #[test]
+    fn retained_render_scratch_reuses_sparse_damage_buffers() {
+        let mut damage = DamageRegion::new();
+        damage.mark_rect(Rect::from_xywh(4.0, 8.0, 16.0, 20.0));
+        damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
+        let mut scratch = RetainedRenderScratch::new();
+
+        scratch.prepare_sparse_damage(&damage, 2.0);
+        assert_eq!(
+            scratch.physical_damage(),
+            &[
+                Rect::from_xywh(8.0, 16.0, 32.0, 40.0),
+                Rect::from_xywh(64.0, 96.0, 16.0, 24.0),
+            ]
+        );
+        assert_eq!(scratch.clear_primitives().len(), 2);
+        let capacities_after_first_prepare = scratch.capacities();
+        assert!(capacities_after_first_prepare.0 >= 2);
+        assert!(capacities_after_first_prepare.1 >= 2);
+
+        let mut smaller_damage = DamageRegion::new();
+        smaller_damage.mark_rect(Rect::from_xywh(1.0, 2.0, 3.0, 4.0));
+        scratch.prepare_sparse_damage(&smaller_damage, 3.0);
+
+        assert_eq!(
+            scratch.physical_damage(),
+            &[Rect::from_xywh(3.0, 6.0, 9.0, 12.0)]
+        );
+        assert_eq!(scratch.clear_primitives().len(), 1);
+        assert_eq!(scratch.capacities(), capacities_after_first_prepare);
+    }
+
+    #[test]
+    fn skipped_outcomes_carry_the_stamps_reached_before_the_skip() {
+        let mut stamps = RenderStageStamps::new();
+        stamps.mark_damage_diffed();
+        let outcome = SurfaceFrameOutcome::skipped_with(SkipReason::Transient, stamps);
+        assert_eq!(
+            outcome.status(),
+            SurfaceFrameStatus::Skipped(SkipReason::Transient)
+        );
+        assert_eq!(outcome.stamps(), stamps);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_submitted_outcome_marks_present_call_after_every_earlier_stage() {
+        let mut stamps = RenderStageStamps::new();
+        stamps.mark_damage_diffed();
+        stamps.mark_acquired();
+        stamps.mark_encoded();
+        stamps.mark_submitted();
+        let outcome = SurfaceFrameOutcome::submitted(stamps);
+        let reached = outcome.stamps();
+        let ordered = [
+            reached.damage_diffed,
+            reached.acquired,
+            reached.encoded,
+            reached.submitted,
+            reached.present_called,
+        ];
+        assert!(ordered.iter().all(Option::is_some));
+        assert!(ordered.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(outcome.present_submission_at(), reached.present_called);
+    }
+
+    #[cfg(not(feature = "metrics"))]
+    #[test]
+    fn render_stage_stamps_are_zero_sized_without_metrics() {
+        assert_eq!(std::mem::size_of::<RenderStageStamps>(), 0);
+        assert_eq!(
+            std::mem::size_of::<SurfaceFrameOutcome>(),
+            std::mem::size_of::<SurfaceFrameStatus>()
+        );
+    }
+}

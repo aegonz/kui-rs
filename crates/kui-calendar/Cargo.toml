@@ -1,0 +1,22 @@
+[package]
+name = "kui-calendar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Calendar month grid widget for the KUI framework"
+keywords = ["gui", "calendar", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kui.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+kui-test.workspace = true
+tokio.workspace = true

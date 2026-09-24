@@ -1,0 +1,19 @@
+[package]
+name = "kui-perf-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Versioned performance report schema shared by the KUI perf harness, perfcheck and kui-canary"
+license.workspace = true
+repository.workspace = true
+keywords = ["benchmark", "perf", "schema", "kui"]
+categories = ["development-tools::testing"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

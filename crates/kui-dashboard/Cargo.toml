@@ -1,0 +1,22 @@
+[package]
+name = "kui-dashboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Dashboard widget grid and runtime for the KUI framework"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "dashboard", "grid", "widget", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kui.workspace = true
+rustc-hash.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

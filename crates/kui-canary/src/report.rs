@@ -1,0 +1,442 @@
+//! Canary reports: one run with per-class distributions, and the cold tier.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use kui::LatencyProfile;
+use kui_perf_schema::{
+    AppReport, CaptureIdentity, Distribution, FrameTimingsSection, Metric, write_json_atomic,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::probe::ReplicaReadings;
+use crate::scene::{ColdTransition, FrameClass, SceneId, T3Script, Tier};
+use crate::weights::ReplicaWeights;
+
+/// Version of [`CanaryRunReport`] and [`ColdTierReport`].
+pub const CANARY_REPORT_VERSION: u32 = 1;
+/// Document kind used in errors.
+pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
+/// Document kind used in cold-tier errors.
+pub const COLD_REPORT_DOCUMENT: &str = "canary cold-tier report";
+
+/// Distributions of one frame class in a run.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassSection {
+    /// The class.
+    pub class: FrameClass,
+    /// Frames in the class.
+    pub frames: u64,
+    /// UI produce time (T1: rebuild + layout + primitive emission; T3: FrameTimings `ui_ns`).
+    pub ui_ns: Metric<Distribution>,
+    /// Render-thread CPU (T1/T2: encode and submit; T3: dequeue to present call).
+    pub render_cpu_ns: Metric<Distribution>,
+    /// Main-pass GPU busy time (T2 and T3 with `gpu-timing`).
+    pub gpu_busy_ns: Metric<Distribution>,
+    /// Primitives per frame.
+    pub primitives: Metric<Distribution>,
+}
+
+impl ClassSection {
+    /// A class has frames and well-formed distributions.
+    ///
+    /// Populations are not pinned to `frames`: a T3 span population counts
+    /// FrameTimings records, which include overwritten frames.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.frames > 0,
+            "{CANARY_REPORT_DOCUMENT}: class {} has no frames",
+            self.class.name()
+        );
+        for (field, metric) in [
+            ("ui_ns", &self.ui_ns),
+            ("render_cpu_ns", &self.render_cpu_ns),
+            ("gpu_busy_ns", &self.gpu_busy_ns),
+            ("primitives", &self.primitives),
+        ] {
+            metric.validate_distribution(CANARY_REPORT_DOCUMENT, field, None)?;
+        }
+        Ok(())
+    }
+}
+
+/// A window latency profile as recorded in reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProfileName {
+    /// `LatencyProfile::LowLatency120Hz` (Immediate on ProMotion).
+    #[serde(rename = "low_latency_120hz")]
+    LowLatency120Hz,
+    /// `LatencyProfile::Balanced` (Fifo).
+    #[serde(rename = "balanced")]
+    Balanced,
+}
+
+impl ProfileName {
+    /// The KUI profile.
+    pub const fn profile(self) -> LatencyProfile {
+        match self {
+            Self::LowLatency120Hz => LatencyProfile::LowLatency120Hz,
+            Self::Balanced => LatencyProfile::Balanced,
+        }
+    }
+
+    /// The report and file-name form.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LowLatency120Hz => "low_latency_120hz",
+            Self::Balanced => "balanced",
+        }
+    }
+
+    /// Parse `low-latency`, `low_latency_120hz` or `balanced`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "low-latency" | "low_latency_120hz" => Some(Self::LowLatency120Hz),
+            "balanced" => Some(Self::Balanced),
+            _ => None,
+        }
+    }
+}
+
+impl From<LatencyProfile> for ProfileName {
+    fn from(profile: LatencyProfile) -> Self {
+        match profile {
+            LatencyProfile::LowLatency120Hz => Self::LowLatency120Hz,
+            LatencyProfile::Balanced => Self::Balanced,
+        }
+    }
+}
+
+/// What only a windowed (T3) run observes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowedExtras {
+    /// The window's latency profile.
+    pub latency_profile: ProfileName,
+    /// Panel refresh rate the owner declared for the run (120 internal, 60 external).
+    pub declared_refresh_hz: u32,
+    /// Measured interval length.
+    pub duration_ms: u64,
+    /// Background spinner threads of the loaded-host runner (0 when quiet).
+    pub loaded_host_threads: u32,
+    /// The primary window's FrameTimings over the interval.
+    pub primary_timings: FrameTimingsSection,
+    /// The second window's FrameTimings (RS-08).
+    pub secondary_timings: Metric<FrameTimingsSection>,
+    /// Presented frames per second, in thousandths.
+    pub presented_per_s_milli: u64,
+    /// Producer wakes per second, in thousandths.
+    pub wakes_per_s_milli: u64,
+    /// Present gaps of at least `park_threshold_ms` spanning feed publishes (HOST-15).
+    pub parks: u64,
+    /// The park threshold.
+    pub park_threshold_ms: u64,
+    /// Feed publishes during the interval.
+    pub feed_publishes: u64,
+    /// Present submissions the metrics sampler could not attribute to one frame.
+    pub sampler_missed_submissions: u64,
+}
+
+/// One canary run.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanaryRunReport {
+    /// [`CANARY_REPORT_VERSION`].
+    pub schema_version: u32,
+    /// The scene.
+    pub scene: SceneId,
+    /// The tier.
+    pub tier: Tier,
+    /// The windowed script (T3 only).
+    pub script: Option<T3Script>,
+    /// The replica weights that produced the run.
+    pub weights: ReplicaWeights,
+    /// The kui-perf-schema report; not captured for a windowed run that presented nothing.
+    pub app: Metric<AppReport>,
+    /// Structural readings.
+    pub readings: ReplicaReadings,
+    /// Per-class distributions.
+    pub classes: Vec<ClassSection>,
+    /// Windowed observations (T3 only).
+    pub windowed: Metric<WindowedExtras>,
+}
+
+impl CanaryRunReport {
+    /// Check every invariant `calibrate` and `reproduce` rely on.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == CANARY_REPORT_VERSION,
+            "{CANARY_REPORT_DOCUMENT}: schema_version {} (expected {CANARY_REPORT_VERSION})",
+            self.schema_version
+        );
+        if let Metric::Measured(app) = &self.app {
+            app.validate()?;
+        }
+        for class in &self.classes {
+            class.validate()?;
+        }
+        match (self.tier, &self.windowed) {
+            (Tier::T3, Metric::Measured(extras)) => {
+                ensure!(
+                    self.script.is_some(),
+                    "{CANARY_REPORT_DOCUMENT}: a T3 run names its script"
+                );
+                extras.primary_timings.validate(CANARY_REPORT_DOCUMENT)?;
+                if let Metric::Measured(secondary) = &extras.secondary_timings {
+                    secondary.validate(CANARY_REPORT_DOCUMENT)?;
+                }
+            }
+            (Tier::T3, Metric::NotCaptured(_)) => {
+                bail!("{CANARY_REPORT_DOCUMENT}: a T3 run must carry windowed extras")
+            }
+            (_, Metric::Measured(_)) => {
+                bail!("{CANARY_REPORT_DOCUMENT}: only a T3 run has windowed extras")
+            }
+            (_, Metric::NotCaptured(_)) => ensure!(
+                self.app.is_measured(),
+                "{CANARY_REPORT_DOCUMENT}: an offscreen run must carry its app report"
+            ),
+        }
+        Ok(())
+    }
+}
+
+/// Validate, then write `report` atomically.
+pub fn write_canary_report(path: &Path, report: &CanaryRunReport) -> Result<()> {
+    report.validate()?;
+    write_json_atomic(path, report).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Parse and validate a [`CanaryRunReport`].
+pub fn parse_canary_report(json: &str) -> Result<CanaryRunReport> {
+    let report: CanaryRunReport = serde_json::from_str(json)?;
+    report.validate()?;
+    Ok(report)
+}
+
+/// One fresh-process transition measurement (RS-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColdSample {
+    /// The transition.
+    pub transition: ColdTransition,
+    /// UI time of the transition frame.
+    pub ui_ns: u64,
+    /// Render CPU of the transition frame (encode, glyph and icon raster).
+    pub render_ns: u64,
+    /// The transition's critical path.
+    pub total_ns: u64,
+}
+
+/// K fresh processes of one transition; gates read `total_ns.max`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColdTierReport {
+    /// [`CANARY_REPORT_VERSION`].
+    pub schema_version: u32,
+    /// The transition.
+    pub transition: ColdTransition,
+    /// Processes measured.
+    pub runs: u64,
+    /// Capture provenance.
+    pub identity: CaptureIdentity,
+    /// The replica weights.
+    pub weights: ReplicaWeights,
+    /// Critical path per process.
+    pub total_ns: Distribution,
+    /// UI time per process.
+    pub ui_ns: Distribution,
+    /// Render CPU per process.
+    pub render_ns: Distribution,
+}
+
+impl ColdTierReport {
+    /// Aggregate the samples of one transition.
+    pub fn from_samples(
+        transition: ColdTransition,
+        identity: CaptureIdentity,
+        weights: ReplicaWeights,
+        samples: &[ColdSample],
+    ) -> Result<Self> {
+        ensure!(
+            samples.iter().all(|sample| sample.transition == transition),
+            "{COLD_REPORT_DOCUMENT}: samples of another transition"
+        );
+        let pick = |field: fn(&ColdSample) -> u64| {
+            let values: Vec<u64> = samples.iter().map(field).collect();
+            Distribution::from_samples(&values)
+                .with_context(|| format!("{COLD_REPORT_DOCUMENT}: no samples"))
+        };
+        let report = Self {
+            schema_version: CANARY_REPORT_VERSION,
+            transition,
+            runs: samples.len() as u64,
+            identity,
+            weights,
+            total_ns: pick(|sample| sample.total_ns)?,
+            ui_ns: pick(|sample| sample.ui_ns)?,
+            render_ns: pick(|sample| sample.render_ns)?,
+        };
+        report.validate()?;
+        Ok(report)
+    }
+
+    /// Populations match `runs`.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == CANARY_REPORT_VERSION,
+            "{COLD_REPORT_DOCUMENT}: schema_version {}",
+            self.schema_version
+        );
+        for (field, distribution) in [
+            ("total_ns", &self.total_ns),
+            ("ui_ns", &self.ui_ns),
+            ("render_ns", &self.render_ns),
+        ] {
+            distribution.validate(COLD_REPORT_DOCUMENT, field)?;
+            ensure!(
+                distribution.samples == self.runs,
+                "{COLD_REPORT_DOCUMENT}: {field} has {} samples for {} runs",
+                distribution.samples,
+                self.runs
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Validate, then write a cold-tier report atomically.
+pub fn write_cold_report(path: &Path, report: &ColdTierReport) -> Result<()> {
+    report.validate()?;
+    write_json_atomic(path, report).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Parse and validate a [`ColdTierReport`].
+pub fn parse_cold_report(json: &str) -> Result<ColdTierReport> {
+    let report: ColdTierReport = serde_json::from_str(json)?;
+    report.validate()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kui::FrameMetrics;
+    use kui_perf_harness::{FrameSample, ReportContext, aggregate};
+    use kui_perf_schema::{DriverMode, NotCapturedReason};
+
+    use super::*;
+    use crate::probe::ReplicaReadings;
+
+    fn offscreen_app() -> AppReport {
+        let context = ReportContext::detect("report_test", DriverMode::Offscreen, 2.0);
+        let samples: Vec<FrameSample> = (0..4)
+            .map(|frame| {
+                FrameSample::from_metrics(
+                    frame,
+                    Duration::from_micros(500),
+                    &FrameMetrics::default(),
+                )
+                .with_render_split(
+                    Duration::from_micros(100),
+                    Duration::from_micros(200),
+                    Duration::ZERO,
+                )
+            })
+            .collect();
+        aggregate(&context, &samples)
+    }
+
+    fn t1_report() -> CanaryRunReport {
+        CanaryRunReport {
+            schema_version: CANARY_REPORT_VERSION,
+            scene: SceneId::Rs01,
+            tier: Tier::T1,
+            script: None,
+            weights: ReplicaWeights::default(),
+            app: Metric::Measured(offscreen_app()),
+            readings: ReplicaReadings::not_captured(NotCapturedReason::NoFramesRecorded),
+            classes: vec![ClassSection {
+                class: FrameClass::LiveTick,
+                frames: 3,
+                ui_ns: Metric::from_option(
+                    Distribution::from_samples(&[10, 20, 30]),
+                    NotCapturedReason::NoFramesRecorded,
+                ),
+                render_cpu_ns: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+                gpu_busy_ns: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+                primitives: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+            }],
+            windowed: Metric::NotCaptured(NotCapturedReason::OffscreenDriver),
+        }
+    }
+
+    #[test]
+    fn a_t1_report_round_trips_through_json() {
+        let report = t1_report();
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert_eq!(parse_canary_report(&json).expect("parse"), report);
+    }
+
+    #[test]
+    fn a_wrong_schema_version_is_rejected() {
+        let mut report = t1_report();
+        report.schema_version = 0;
+        assert!(report.validate().is_err());
+    }
+
+    #[test]
+    fn a_t3_report_without_windowed_extras_is_rejected() {
+        let mut report = t1_report();
+        report.tier = Tier::T3;
+        report.script = Some(T3Script::LiveTicks);
+        assert!(report.validate().is_err());
+    }
+
+    #[test]
+    fn an_empty_class_is_rejected() {
+        let mut report = t1_report();
+        report.classes[0].frames = 0;
+        assert!(report.validate().is_err());
+    }
+
+    #[test]
+    fn the_cold_tier_gates_on_the_worst_process() {
+        let identity = offscreen_app().identity;
+        let samples: Vec<ColdSample> = [4_000_000, 9_000_000, 5_000_000]
+            .into_iter()
+            .map(|total_ns| ColdSample {
+                transition: ColdTransition::FirstBoldItalic,
+                ui_ns: total_ns / 2,
+                render_ns: total_ns / 2,
+                total_ns,
+            })
+            .collect();
+        let report = ColdTierReport::from_samples(
+            ColdTransition::FirstBoldItalic,
+            identity,
+            ReplicaWeights::default(),
+            &samples,
+        )
+        .expect("three samples");
+        assert_eq!(report.runs, 3);
+        assert_eq!(report.total_ns.max, 9_000_000);
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert_eq!(parse_cold_report(&json).expect("parse"), report);
+    }
+
+    #[test]
+    fn profile_names_parse_both_forms() {
+        assert_eq!(
+            ProfileName::parse("low-latency"),
+            Some(ProfileName::LowLatency120Hz)
+        );
+        assert_eq!(ProfileName::parse("balanced"), Some(ProfileName::Balanced));
+        assert_eq!(
+            serde_json::to_value(ProfileName::LowLatency120Hz).expect("serialize"),
+            "low_latency_120hz"
+        );
+    }
+}

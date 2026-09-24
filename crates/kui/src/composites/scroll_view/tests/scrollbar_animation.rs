@@ -1,0 +1,551 @@
+//! ScrollView scrollbar animation tests (was: mod scrollbar_animation).
+
+use super::support::*;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::super::SCROLLBAR_EXPAND_IN;
+use crate::animation::{AnimationChannel, AnimationPolicy};
+use crate::layout::Axis;
+use crate::scheduler::SchedulerBinding;
+
+fn build_always_visible_vertical() -> (ScrollViewElement, Rect, Arc<SchedulerBinding>) {
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut build_ctx = _harness.build_context(&env);
+    let mut owner = crate::layout::LayoutOwner::new();
+    let transaction = crate::animation::Transaction::default();
+    let mut layout_ctx = crate::component::LayoutCtx::for_test(&mut owner, &env, &transaction);
+    let view = ScrollView::new(RectView::new().fill(Color::BLACK).size(300.0, 2000.0))
+        .scrollbar_visibility(ScrollbarVisibility::Always);
+    let mut element = view.build(&mut build_ctx);
+    // layout-v2: single-pass `layout` both measures and positions children,
+    // so the scrollbar slot's cached bounds are populated here — the old
+    // explicit `layout_children` pass is gone.
+    Element::layout(
+        &mut element,
+        crate::layout::BoxConstraints::tight(Size::new(200.0, 200.0)),
+        &mut layout_ctx,
+    );
+    let bounds = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
+    let binding = attach_scrollbar_animators(&mut element);
+    (element, bounds, binding)
+}
+
+/// Force the hover flag on the vertical axis and tick the
+/// fade/expand logic so the animation kicks in.
+fn force_hover_and_tick(element: &mut ScrollViewElement, now: Instant) {
+    element.shared.lock().hover_axis = Some(Axis::Vertical);
+    element.tick_scrollbar_fade(now);
+}
+
+#[test]
+fn hover_animates_strip_from_thickness_to_thickness_expanded() {
+    let (mut element, _bounds, binding) = build_always_visible_vertical();
+    let style = element.scrollbar_style().clone();
+    let t0 = binding.current_frame_time();
+    // At rest, the strip thickness equals the resting width.
+    let rest = element.scrollbar_strip_thickness.value();
+    assert!(
+        (rest - style.thickness).abs() < f32::EPSILON,
+        "rest strip = {rest}, expected {}",
+        style.thickness
+    );
+    force_hover_and_tick(&mut element, t0);
+    assert!(
+        (element.scrollbar_strip_thickness.target() - style.thickness_expanded).abs()
+            < f32::EPSILON,
+        "hover should retarget thickness to thickness_expanded"
+    );
+    // Anchor frame: the expand ticker anchors its epoch to the first
+    // frame that fires it (lazy epoch), reporting elapsed 0 here.
+    pump(&binding, t0);
+    // Mid-animation sample should sit strictly between the two.
+    pump(&binding, t0 + SCROLLBAR_EXPAND_IN / 2);
+    let mid_thickness = element.scrollbar_strip_thickness.value();
+    assert!(
+        mid_thickness > style.thickness && mid_thickness < style.thickness_expanded,
+        "mid expand: {mid_thickness} between {} and {}",
+        style.thickness,
+        style.thickness_expanded
+    );
+    // After the full duration the strip has reached its target.
+    pump(
+        &binding,
+        t0 + SCROLLBAR_EXPAND_IN + Duration::from_millis(1),
+    );
+    let landed = element.scrollbar_strip_thickness.value();
+    assert!(
+        (landed - style.thickness_expanded).abs() < f32::EPSILON,
+        "post-expand: {landed}, expected {}",
+        style.thickness_expanded
+    );
+}
+
+#[test]
+fn hover_animates_track_alpha_zero_to_one() {
+    let (mut element, _bounds, binding) = build_always_visible_vertical();
+    let t0 = binding.current_frame_time();
+    assert!(element.scrollbar_track_alpha.value().abs() < f32::EPSILON);
+    force_hover_and_tick(&mut element, t0);
+    assert!(
+        (element.scrollbar_track_alpha.target() - 1.0).abs() < f32::EPSILON,
+        "hover should retarget track alpha to 1.0"
+    );
+    // Anchor frame: lazy epoch — the expand ticker reports elapsed 0 here.
+    pump(&binding, t0);
+    pump(&binding, t0 + SCROLLBAR_EXPAND_IN / 2);
+    let mid = element.scrollbar_track_alpha.value();
+    assert!(
+        mid > 0.0 && mid < 1.0,
+        "mid track alpha = {mid}, expected (0,1)"
+    );
+    pump(
+        &binding,
+        t0 + SCROLLBAR_EXPAND_IN + Duration::from_millis(1),
+    );
+    let landed = element.scrollbar_track_alpha.value();
+    assert!((landed - 1.0).abs() < f32::EPSILON, "post-expand: {landed}");
+}
+
+#[test]
+fn leaving_hover_animates_back_to_rest_thickness() {
+    let (mut element, _bounds, binding) = build_always_visible_vertical();
+    let style = element.scrollbar_style().clone();
+    let t0 = binding.current_frame_time();
+    force_hover_and_tick(&mut element, t0);
+    // Jump to the settled hovered state.
+    let post = t0 + SCROLLBAR_EXPAND_IN + Duration::from_millis(1);
+    pump(&binding, post);
+    // Leave hover and tick again.
+    element.shared.lock().hover_axis = None;
+    element.tick_scrollbar_fade(post);
+    assert!(
+        (element.scrollbar_strip_thickness.target() - style.thickness).abs() < f32::EPSILON,
+        "leave-hover should retarget strip back to rest thickness"
+    );
+    assert!(
+        element.scrollbar_track_alpha.target().abs() < f32::EPSILON,
+        "leave-hover should retarget track alpha back to 0"
+    );
+}
+
+#[test]
+fn hit_test_slot_stays_at_thickness_expanded_independent_of_animation() {
+    let (element, _bounds, _binding) = build_always_visible_vertical();
+    let style = element.scrollbar_style().clone();
+    let slot_idx = element
+        .scrollbar_slot(Axis::Vertical)
+        .expect("vertical slot");
+    let slot = element.cached_child_bounds()[slot_idx];
+    // At rest, the painted strip is at `thickness` but the slot
+    // (hit-test hot-zone) is pinned to `thickness_expanded`.
+    assert!(
+        (slot.width() - style.thickness_expanded).abs() < f32::EPSILON,
+        "slot width = {}, expected {}",
+        slot.width(),
+        style.thickness_expanded
+    );
+}
+
+#[test]
+fn animation_policy_disabled_snaps_scrollbar_animations() {
+    // Build with AnimationPolicy::Disabled installed in the env.
+    let mut env = Environment::new();
+    env.insert(AnimationPolicy::Disabled);
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut build_ctx = _harness.build_context(&env);
+    let mut owner = crate::layout::LayoutOwner::new();
+    let transaction = crate::animation::Transaction::default();
+    let mut layout_ctx = crate::component::LayoutCtx::for_test(&mut owner, &env, &transaction);
+    let view = ScrollView::new(RectView::new().fill(Color::BLACK).size(300.0, 2000.0))
+        .scrollbar_visibility(ScrollbarVisibility::Always);
+    let mut element = view.build(&mut build_ctx);
+    Element::layout(
+        &mut element,
+        crate::layout::BoxConstraints::tight(Size::new(200.0, 200.0)),
+        &mut layout_ctx,
+    );
+    let binding = attach_scrollbar_animators(&mut element);
+    let style = element.scrollbar_style().clone();
+    let t0 = binding.current_frame_time();
+    element.shared.lock().hover_axis = Some(Axis::Vertical);
+    element.tick_scrollbar_fade(t0);
+    // Disabled policy makes the effective animation duration zero.
+    // Pump a single frame so the controller settles immediately.
+    pump(&binding, t0 + Duration::from_nanos(1));
+    let strip = element.scrollbar_strip_thickness.value();
+    let alpha = element.scrollbar_track_alpha.value();
+    assert!(
+        (strip - style.thickness_expanded).abs() < f32::EPSILON,
+        "disabled policy: expected snap to {}, got {strip}",
+        style.thickness_expanded
+    );
+    assert!(
+        (alpha - 1.0).abs() < f32::EPSILON,
+        "disabled policy: expected track alpha 1.0, got {alpha}"
+    );
+}
+
+#[test]
+fn animation_policy_reduced_motion_snaps_layout_keeps_opacity() {
+    // Strip thickness is a Layout-channel animation and snaps
+    // under ReducedMotion. Track alpha is Opacity-channel and is
+    // shortened but still tweens.
+    let mut env = Environment::new();
+    env.insert(AnimationPolicy::ReducedMotion);
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut build_ctx = _harness.build_context(&env);
+    let mut owner = crate::layout::LayoutOwner::new();
+    let transaction = crate::animation::Transaction::default();
+    let mut layout_ctx = crate::component::LayoutCtx::for_test(&mut owner, &env, &transaction);
+    let view = ScrollView::new(RectView::new().fill(Color::BLACK).size(300.0, 2000.0))
+        .scrollbar_visibility(ScrollbarVisibility::Always);
+    let mut element = view.build(&mut build_ctx);
+    Element::layout(
+        &mut element,
+        crate::layout::BoxConstraints::tight(Size::new(200.0, 200.0)),
+        &mut layout_ctx,
+    );
+    let binding = attach_scrollbar_animators(&mut element);
+    let style = element.scrollbar_style().clone();
+    let t0 = binding.current_frame_time();
+    element.shared.lock().hover_axis = Some(Axis::Vertical);
+    element.tick_scrollbar_fade(t0);
+    // Layout-channel snap: pump a frame; controller's effective
+    // duration is zero so it settles immediately.
+    pump(&binding, t0 + Duration::from_nanos(1));
+    let strip = element.scrollbar_strip_thickness.value();
+    assert!(
+        (strip - style.thickness_expanded).abs() < f32::EPSILON,
+        "ReducedMotion (Layout): expected snap to {}, got {strip}",
+        style.thickness_expanded
+    );
+    // Opacity-channel still tweens, just briefly. At t0 (no frame
+    // pumped past the kick-off yet from the policy's reduced-motion
+    // pov) it is strictly less than its target.
+    let alpha_at_start = element.scrollbar_track_alpha.value();
+    assert!(
+        alpha_at_start < 1.0,
+        "ReducedMotion (Opacity): track should still tween, got {alpha_at_start}"
+    );
+}
+
+// ====================================================================
+// All scrollbar visual ticks ride the paint-only dirty path (audit H9)
+// ====================================================================
+
+fn assert_animator_tick_is_paint_only(
+    animator: &mut crate::animation::AnimatedField<f32>,
+    target: f32,
+    host_id: crate::interaction::ElementId,
+    binding: &Arc<SchedulerBinding>,
+    registry: &Arc<DirtyRegistry>,
+) {
+    let before = animator.value();
+    assert_ne!(before, target, "test target must advance the animator");
+    registry.clear();
+
+    animator.set_target(
+        target,
+        AnimationSpec::linear(Duration::from_millis(200))
+            .resolve(AnimationPolicy::Normal, AnimationChannel::Opacity),
+    );
+    let t0 = binding.current_frame_time();
+    pump(binding, t0);
+    pump(binding, t0 + Duration::from_millis(100));
+
+    assert_ne!(
+        animator.value(),
+        before,
+        "the animator must advance before its dirty routing is asserted"
+    );
+    assert!(
+        !registry.is_dirty(host_id),
+        "a scrollbar visual tick must not request rebuild"
+    );
+    assert!(
+        !registry.has_layout_changed(),
+        "a scrollbar visual tick must not request layout"
+    );
+    assert!(
+        registry.drain_paint_only().contains(&host_id),
+        "a scrollbar visual tick must request paint"
+    );
+    assert_eq!(
+        binding.layout_affecting_count(),
+        0,
+        "scrollbar visual controllers must never register as layout-affecting"
+    );
+}
+
+#[test]
+fn all_scrollbar_animators_are_paint_only() {
+    let (mut opacity_element, _) = make_interactive_vertical_scroll();
+    let opacity_id = opacity_element.id;
+    let (opacity_binding, opacity_registry) =
+        attach_scrollbar_animators_with_registry(&mut opacity_element);
+    assert_animator_tick_is_paint_only(
+        &mut opacity_element.scrollbar_opacity,
+        0.25,
+        opacity_id,
+        &opacity_binding,
+        &opacity_registry,
+    );
+
+    let (mut thickness_element, _) = make_interactive_vertical_scroll();
+    let thickness_id = thickness_element.id;
+    let expanded = thickness_element.scrollbar_style().thickness_expanded;
+    let (thickness_binding, thickness_registry) =
+        attach_scrollbar_animators_with_registry(&mut thickness_element);
+    assert_animator_tick_is_paint_only(
+        &mut thickness_element.scrollbar_strip_thickness,
+        expanded,
+        thickness_id,
+        &thickness_binding,
+        &thickness_registry,
+    );
+
+    let (mut track_element, _) = make_interactive_vertical_scroll();
+    let track_id = track_element.id;
+    let (track_binding, track_registry) =
+        attach_scrollbar_animators_with_registry(&mut track_element);
+    assert_animator_tick_is_paint_only(
+        &mut track_element.scrollbar_track_alpha,
+        1.0,
+        track_id,
+        &track_binding,
+        &track_registry,
+    );
+}
+
+#[test]
+fn animated_field_detach_stops_old_scheduler_and_remounts_cleanly() {
+    let t0 = Instant::now();
+    let old_clock = Arc::new(FakeAnimationClock::new(t0));
+    let (old_tx, _old_rx) = mpsc::channel(8);
+    let old_binding = SchedulerBinding::new(old_clock as Arc<dyn AnimationClock>, old_tx);
+    let old_registry = Arc::new(DirtyRegistry::new());
+    let host_id = crate::interaction::ElementId::new();
+    let mut animator = crate::animation::AnimatedField::new(0.0);
+    animator.attach_explicit(
+        &old_binding,
+        Some((Arc::clone(&old_registry), host_id)),
+        AnimationInvalidation::Paint,
+    );
+    animator.set_target(
+        1.0,
+        AnimationSpec::linear(Duration::from_millis(200))
+            .resolve(AnimationPolicy::Normal, AnimationChannel::Opacity),
+    );
+    assert_eq!(old_binding.transient_callback_count(), 1);
+    pump(&old_binding, t0);
+    pump(&old_binding, t0 + Duration::from_millis(50));
+    assert!(old_registry.drain_paint_only().contains(&host_id));
+
+    animator.detach();
+    assert_eq!(
+        old_binding.transient_callback_count(),
+        0,
+        "detaching must unregister the old scheduler ticker immediately"
+    );
+    old_registry.clear();
+    pump(&old_binding, t0 + Duration::from_millis(100));
+    assert!(
+        old_registry.drain_paint_only().is_empty(),
+        "the old registry must receive no marks after detach"
+    );
+
+    let remount_time = t0 + Duration::from_millis(150);
+    let new_clock = Arc::new(FakeAnimationClock::new(remount_time));
+    let (new_tx, _new_rx) = mpsc::channel(8);
+    let new_binding = SchedulerBinding::new(new_clock as Arc<dyn AnimationClock>, new_tx);
+    let new_registry = Arc::new(DirtyRegistry::new());
+    animator.attach_explicit(
+        &new_binding,
+        Some((Arc::clone(&new_registry), host_id)),
+        AnimationInvalidation::Paint,
+    );
+    animator.set_target(
+        0.5,
+        AnimationSpec::linear(Duration::from_millis(200))
+            .resolve(AnimationPolicy::Normal, AnimationChannel::Opacity),
+    );
+    pump(&new_binding, remount_time);
+    pump(&new_binding, remount_time + Duration::from_millis(50));
+
+    assert!(new_registry.drain_paint_only().contains(&host_id));
+    assert!(old_registry.drain_paint_only().is_empty());
+    animator.detach();
+    assert_eq!(new_binding.transient_callback_count(), 0);
+}
+
+/// Mount a freshly-built scroll view through the blessed walk so the
+/// three animation fields attach via the production `attach` path
+/// (`Lifecycle::on_mount` installs their paint-only listeners), against a
+/// [`FakeAnimationClock`]-backed binding and a caller-visible dirty registry.
+fn mounted_scroll_view() -> (
+    ScrollViewElement,
+    Arc<SchedulerBinding>,
+    Arc<DirtyRegistry>,
+    tokio::runtime::Runtime,
+    Instant,
+) {
+    let env = Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut build_ctx = harness.build_context(&env);
+    let view = ScrollView::new(RectView::new().fill(Color::BLACK).size(300.0, 2000.0))
+        .scrollbar_visibility(ScrollbarVisibility::Always);
+    let mut element = view.build(&mut build_ctx);
+
+    let t0 = Instant::now();
+    let clock = Arc::new(FakeAnimationClock::new(t0));
+    let (tx, _rx) = mpsc::channel(8);
+    let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
+    let registry = Arc::new(DirtyRegistry::new());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut mount_ctx =
+        crate::lifecycle::MountContext::new(runtime.handle().clone(), Arc::clone(&binding))
+            .with_dirty_registry(Arc::clone(&registry));
+    crate::reconciler::Reconciler::mount_tree(&mut element, &mut mount_ctx);
+
+    let mut owner = crate::layout::LayoutOwner::new();
+    let transaction = crate::animation::Transaction::default();
+    let mut layout_ctx = crate::component::LayoutCtx::for_test(&mut owner, &env, &transaction);
+    Element::layout(
+        &mut element,
+        crate::layout::BoxConstraints::tight(Size::new(200.0, 200.0)),
+        &mut layout_ctx,
+    );
+    (element, binding, registry, runtime, t0)
+}
+
+/// Audit H9: all scrollbar animator values feed `render()` through the shared
+/// mirror, never layout, so every tick must mark the host **paint-only**, not
+/// rebuild-dirty. The rebuild route ran recompose + reconcile + layout per
+/// tick of every scrollbar animation.
+#[test]
+fn scrollbar_fade_tick_marks_paint_only_not_rebuild() {
+    let (mut element, binding, registry, _runtime, t0) = mounted_scroll_view();
+    let host_id = element.id;
+    let _ = registry.drain_all();
+
+    element.scrollbar_track_alpha.set_target(
+        1.0,
+        AnimationSpec::linear(Duration::from_millis(200))
+            .resolve(AnimationPolicy::Normal, AnimationChannel::Opacity),
+    );
+    // Anchor frame (lazy epoch), then advance so the value listener fires.
+    pump(&binding, t0);
+    pump(&binding, t0 + Duration::from_millis(100));
+    assert!(
+        element.scrollbar_track_alpha.value() > 1e-3,
+        "track-alpha fade must have advanced"
+    );
+
+    assert!(
+        !registry.is_dirty(host_id),
+        "render-only fade tick must not mark the host rebuild-dirty"
+    );
+    let paint = registry.drain_paint_only();
+    assert!(
+        paint.contains(&host_id),
+        "render-only fade tick must mark the host paint-only"
+    );
+}
+
+/// Companion guard: the hit-test slot is fixed at `thickness_expanded`; the
+/// animated strip thickness affects paint only and must not relayout a Table
+/// coordination ancestor on every hover-animation tick.
+#[test]
+fn strip_thickness_tick_marks_paint_only_without_layout() {
+    let (mut element, binding, registry, _runtime, t0) = mounted_scroll_view();
+    let host_id = element.id;
+    let _ = registry.drain_all();
+
+    let expanded = element.scrollbar_style().thickness_expanded;
+    element.scrollbar_strip_thickness.set_target(
+        expanded,
+        AnimationSpec::linear(Duration::from_millis(200))
+            .resolve(AnimationPolicy::Normal, AnimationChannel::Layout),
+    );
+    pump(&binding, t0);
+    pump(&binding, t0 + Duration::from_millis(100));
+
+    assert!(
+        !registry.is_dirty(host_id),
+        "strip-thickness ticks must not recompose the host"
+    );
+    assert!(
+        !registry.has_layout_changed(),
+        "painted strip thickness must not request layout"
+    );
+    assert!(registry.drain_paint_only().contains(&host_id));
+    assert_eq!(binding.layout_affecting_count(), 0);
+}
+
+#[test]
+fn completed_idle_timer_handle_is_rearmed_by_new_scroll_activity() {
+    let (mut element, _binding, _registry, runtime, t0) = mounted_scroll_view();
+    element.scrollbar_visibility = ScrollbarVisibility::Auto;
+    element.shared.lock().visibility = ScrollbarVisibility::Auto;
+    element.scrollbar_idle_handle = Some(crate::scheduler::TimerTask::spawn(
+        runtime.handle(),
+        async {},
+    ));
+    runtime.block_on(tokio::task::yield_now());
+    assert!(
+        element
+            .scrollbar_idle_handle
+            .as_ref()
+            .is_some_and(crate::scheduler::TimerTask::is_finished),
+        "precondition: retained one-shot handle already completed",
+    );
+
+    element.note_scroll_change(t0);
+
+    assert!(
+        element
+            .scrollbar_idle_handle
+            .as_ref()
+            .is_some_and(|task| !task.is_finished()),
+        "new input after a timer fire must replace the dead handle with a live deadline worker",
+    );
+}
+
+/// Audit H9 follow-through: with fade ticks on the paint path, no layout
+/// pass runs between ticks — so `render()` itself must refresh the shared
+/// scrollbar mirror, or the scrollbar children would paint the value from
+/// the LAST layout pass for the whole fade (a visually frozen fade).
+#[test]
+fn render_refreshes_shared_scrollbar_visuals_without_a_layout_pass() {
+    let (mut element, binding, _registry, _runtime, t0) = mounted_scroll_view();
+
+    element.scrollbar_track_alpha.set_target(
+        1.0,
+        AnimationSpec::linear(Duration::from_millis(200))
+            .resolve(AnimationPolicy::Normal, AnimationChannel::Opacity),
+    );
+    pump(&binding, t0);
+    pump(&binding, t0 + Duration::from_millis(100));
+    let live = element.scrollbar_track_alpha.value();
+    assert!(
+        live > 1e-3,
+        "precondition: the animator advanced past its start"
+    );
+
+    // Paint-only frame: NO layout pass between the tick and the render.
+    let mut rc = crate::render::RenderContext::new();
+    Element::render(&element, &mut rc, Size::new(200.0, 200.0));
+
+    let mirrored = element.shared.lock().track_alpha;
+    assert!(
+        (mirrored - live).abs() < 1e-3,
+        "render must mirror the live animated value into shared \
+         (live {live}, mirrored {mirrored})"
+    );
+}

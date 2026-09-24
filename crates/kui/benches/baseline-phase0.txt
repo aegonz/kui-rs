@@ -1,0 +1,102 @@
+Phase 0 baseline — criterion-measured wall time + per-iteration allocations
+for every benchmark in `crates/kui/benches/reconciliation.rs`. Captured at the
+end of Phase 0 (master plan at .claude/plans/i-need-you-to-functional-moon.md)
+so subsequent phases can diff against a known reference.
+
+Host:   Apple M4 Pro, macOS 26.4.1
+Rust:   rustc 1.95.0 (59807616e 2026-04-14)
+Commit: ran on `main` after the five Phase 0 commits land.
+
+Time samples are criterion's `[lower mean upper]` confidence interval. The
+`alloc-budget` lines report the cumulative allocation delta across every
+sample call (criterion warmup + 100 measurement samples), divided by the
+total iterations across those samples — `0.000` means literally zero
+allocations were observed by the global counting allocator over the entire
+measurement window.
+
+================================================================================
+clean_tree_reconcile — root dirty-check on a clean 1000-element tree
+================================================================================
+clean_tree_reconcile/1000_elements          59.27 ns / 59.57 ns / 59.92 ns
+
+================================================================================
+vstack_rebuild — full rebuild with N children, structure unchanged
+================================================================================
+vstack_rebuild/children/10                  448.51 ns / 451.10 ns / 454.23 ns
+vstack_rebuild/children/50                  1.6022 µs / 1.6109 µs / 1.6231 µs
+vstack_rebuild/children/100                 2.9344 µs / 2.9405 µs / 2.9464 µs
+vstack_rebuild/children/500                 13.970 µs / 13.981 µs / 13.993 µs
+
+================================================================================
+vstack_partial_rebuild — full rebuild, one child colour toggled per iteration
+================================================================================
+vstack_partial_rebuild/children/10          451.59 ns / 453.87 ns / 455.82 ns
+vstack_partial_rebuild/children/50          1.5959 µs / 1.5982 µs / 1.6005 µs
+vstack_partial_rebuild/children/100         2.9356 µs / 2.9464 µs / 2.9597 µs
+vstack_partial_rebuild/children/500         14.109 µs / 14.165 µs / 14.238 µs
+
+================================================================================
+layout_cache — layout call with cache hit vs forced miss
+================================================================================
+layout_cache/hit                            1.9895 ns / 1.9984 ns / 2.0087 ns
+layout_cache/miss                           109.99 ns / 112.80 ns / 115.37 ns
+
+================================================================================
+memo — Memo wrapper skip rate
+================================================================================
+memo/without_memo                           14.269 ns / 14.274 ns / 14.279 ns
+memo/with_memo                              3.9642 ns / 3.9655 ns / 3.9669 ns
+memo/with_memo_changed                      28.996 ns / 29.049 ns / 29.104 ns
+
+================================================================================
+for_each_reorder — ForEach with N keyed items, stable / reverse / 10% churn
+================================================================================
+for_each_reorder/stable/10                  436.02 ns / 437.41 ns / 438.82 ns
+for_each_reorder/reverse/10                 444.15 ns / 445.26 ns / 446.51 ns
+for_each_reorder/churn_10pct/10             623.20 ns / 625.62 ns / 628.22 ns
+for_each_reorder/stable/50                  1.5980 µs / 1.6007 µs / 1.6039 µs
+for_each_reorder/reverse/50                 1.5732 µs / 1.5802 µs / 1.5879 µs
+for_each_reorder/churn_10pct/50             2.5499 µs / 2.5584 µs / 2.5677 µs
+for_each_reorder/stable/100                 2.8889 µs / 2.8970 µs / 2.9051 µs
+for_each_reorder/reverse/100                2.9524 µs / 2.9610 µs / 2.9694 µs
+for_each_reorder/churn_10pct/100            4.9701 µs / 4.9839 µs / 5.0014 µs
+
+================================================================================
+nested_layout — HStack inside ForEach, depth scaling
+================================================================================
+nested_layout/depth/2                       75.192 ns / 75.439 ns / 75.736 ns
+nested_layout/depth/4                       80.931 ns / 81.173 ns / 81.432 ns
+nested_layout/depth/8                       89.715 ns / 90.008 ns / 90.413 ns
+
+================================================================================
+frame_steady_state — no-op-frame budget (NEW in Phase 0)
+================================================================================
+frame_steady_state/reconcile_unchanged_1000  7.98 ns / 8.03 ns / 8.09 ns
+  [alloc-budget]  allocs/iter=0.000  deallocs/iter=0.000
+                  alloc_bytes/iter=0  dealloc_bytes/iter=0
+                  (cumulative across 12,457,700 iterations)
+
+frame_steady_state/layout_unchanged_vstack   1.99 ns / 2.00 ns / 2.01 ns
+  [alloc-budget]  allocs/iter=0.000  deallocs/iter=0.000
+                  alloc_bytes/iter=0  dealloc_bytes/iter=0
+                  (cumulative across 49,566,700 iterations)
+
+================================================================================
+Notes for Phase 1+ diffs
+================================================================================
+* Steady-state allocation budget is **already zero** on these two
+  scenarios because the reconciler short-circuits on a clean dirty
+  flag (reconciler/mod.rs:222) and layout returns the cached size
+  (layout_cache/hit). Phase 3 will add benches that exercise the
+  *dirty* paths (keyed_list with churn, layout cache miss) so the
+  allocation hot spots from the audit (keyed_list.rs:86, container.rs:1034)
+  show up as non-zero baselines that can be driven toward zero.
+* Wall times in this file are skewed by ~5–10 ns per allocation by
+  the CountingAllocator wrapper installed in the bench binary. For
+  cross-comparison against external benchmarks, subtract the alloc
+  overhead — but for Phase-to-Phase diffs in this repo the overhead
+  is constant and cancels.
+* Re-capture this file with `cargo bench --package kui 2>&1 | tee
+  /tmp/raw.txt`, then hand-edit this file from the criterion summary
+  to keep it human-readable. The raw criterion output is too noisy
+  to commit verbatim.

@@ -1,0 +1,16 @@
+{
+  "git_sha": "7a1aa154a84f074d596d303b24f9d357aa546f91",
+  "git_dirty": false,
+  "rustc_release": "1.96.0",
+  "rustc_commit_hash": "0000000000000000000000000000000000000196",
+  "target_triple": "aarch64-apple-darwin",
+  "os": "macos",
+  "arch": "aarch64",
+  "os_version": "27.0.0",
+  "cpu_brand": "Apple M4 Pro",
+  "logical_cores": 14,
+  "build_profile": "release",
+  "calibration_id": {"measured": "fixture-m4pro"},
+  "captured_at_unix_s": 1790000000,
+  "gpu": {"not_captured": "driver_lacks_measurement"}
+}
