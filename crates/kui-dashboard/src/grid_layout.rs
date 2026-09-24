@@ -3,9 +3,9 @@
 //! GridLayout divides its available space into a grid of cells and positions
 //! children (typically [`GridItem`]s) based on their `GridRect` coordinates.
 //!
-//! Unlike the CSS-grid-style [`Grid`](super::Grid), GridLayout uses simple
-//! cell coordinates (column, row, width, height) for positioning, similar
-//! to dashboard widgets.
+//! Unlike kui's CSS-grid-style [`Grid`](kui::component::layout::Grid),
+//! GridLayout uses simple cell coordinates (column, row, width, height) for
+//! positioning, similar to dashboard widgets.
 //!
 //! # Example
 //!

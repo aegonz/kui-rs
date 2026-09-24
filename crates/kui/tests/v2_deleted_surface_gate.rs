@@ -47,6 +47,15 @@ const DELETED: &[(&str, &str)] = &[
     ("kui-notifications", "X01 kui-notifications"),
     ("kui_notifications", "X01 kui-notifications"),
     ("ToastCenter", "X01 kui-notifications"),
+    ("GridTrack", "X01 dashboard Grid"),
+    ("GridTrackSize", "X01 dashboard Grid"),
+    ("DynGridCells", "X01 dashboard Grid"),
+    ("GridCellElement", "X01 dashboard Grid"),
+    ("GridHitResult", "X01 dashboard Grid"),
+    ("GridPlacement", "X01 dashboard Grid"),
+    ("MessageBus", "X01 dashboard MessageBus"),
+    ("BoxedMessage", "X01 dashboard MessageBus"),
+    ("with_message_bus", "X01 dashboard MessageBus"),
 ];
 
 /// Directories scanned, relative to the workspace root.
