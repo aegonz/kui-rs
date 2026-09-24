@@ -1247,6 +1247,13 @@ async fn paint_only_frame_drains_due_tooltip_provider_sync() {
     assert_eq!(factory_calls.load(Ordering::SeqCst), calls_before);
 
     tokio::time::sleep(Duration::from_millis(10)).await;
+    // The dwell is a frame registration. The first firing anchors its 1 ms
+    // deadline, and the next firing past that deadline raises the overlay sync.
+    let now = std::time::Instant::now();
+    let _ = container.scheduler().fire_at(now);
+    let _ = container
+        .scheduler()
+        .fire_at(now + Duration::from_millis(1));
     container
         .dirty_registry()
         .mark_dirty_with_kind(provider_id, crate::component::DirtyKind::Paint);

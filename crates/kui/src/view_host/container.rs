@@ -528,14 +528,14 @@ pub struct ViewContainer {
     active_momentum_target: Option<ActiveMomentumTarget>,
     /// Wall-clock one-shot for the active press's long-press deadline
     /// (audit G3). Armed when a press with a pending long-press starts
-    /// (the scrollbar idle-fade `TimerTask` pattern); the task sleeps
-    /// until `started_at + long_press_min_duration` and then wakes the
-    /// window task via [`RedrawSignal::notify`], whose frame pumps
-    /// [`Self::pump_long_press_deadline`]. Dropped (auto-aborting the
-    /// task) on release / cancel / slop-poisoning, and after the fire.
-    pub(super) long_press_timer: Option<crate::scheduler::TimerTask>,
+    /// (the scrollbar idle-fade deadline pattern); the deadline registration
+    /// parks until `started_at + long_press_min_duration` and then fires a
+    /// Rebuild frame, whose rebuild pumps
+    /// [`Self::pump_long_press_deadline`]. Dropped (cancelling the
+    /// registration) on release / cancel / slop-poisoning, and after the fire.
+    pub(super) long_press_timer: Option<crate::scheduler::FrameRegistration>,
     /// Deadline the armed `long_press_timer` targets, used to skip
-    /// re-spawning a task for an unchanged deadline.
+    /// re-registering for an unchanged deadline.
     long_press_deadline_armed: Option<Instant>,
     /// Actual input timestamp that armed the current long-press deadline.
     /// Deadline-fired session promotion reuses it instead of fabricating a

@@ -4,6 +4,7 @@ use super::super::{
     AnyElement, DragPhase, EventContext, EventOutcome, EventPhase, Gesture, GestureArena,
     InputEvent, LatchedPath, Point, PressPhase, Rect, ViewContainer,
 };
+use crate::frame::{Activity, ControlFlow, Lane};
 
 /// Position at which an INITIATING gesture activates, or `None` for
 /// continuation / terminal phases (audit C-011).
@@ -185,13 +186,12 @@ impl ViewContainer {
 
     /// Reconcile the wall-clock long-press deadline timer with the
     /// arena's current deadline (audit G3, the scrollbar idle-fade
-    /// `TimerTask` pattern). When a press with a pending long-press is
-    /// active, a one-shot tokio task sleeps until the deadline and
-    /// wakes the window task via [`RedrawSignal::notify`]; the woken
-    /// frame's rebuild runs [`Self::pump_long_press_deadline`], which
+    /// deadline pattern). When a press with a pending long-press is
+    /// active, a deadline registration fires at the deadline; the
+    /// woken frame's rebuild runs [`Self::pump_long_press_deadline`], which
     /// fires the gesture without any input event arriving. Dropping
-    /// the [`TimerTask`](crate::scheduler::TimerTask) aborts the task,
-    /// so release / cancel / slop-poisoning disarm for free.
+    /// the [`FrameRegistration`](crate::scheduler::FrameRegistration)
+    /// cancels it, so release / cancel / slop-poisoning disarm for free.
     pub(in crate::view_host::container) fn sync_long_press_deadline_timer(&mut self) {
         let deadline = self.gesture_arena.long_press_deadline();
         if deadline == self.long_press_deadline_armed {
@@ -202,11 +202,16 @@ impl ViewContainer {
             self.long_press_source_timestamp = None;
         }
         self.long_press_timer = deadline.map(|deadline| {
-            let signal = self.redraw_signal.clone();
-            crate::scheduler::TimerTask::spawn(self.runtime_context.handle(), async move {
-                tokio::time::sleep_until(deadline.into()).await;
-                signal.notify();
-            })
+            // A Rebuild-lane deadline registration. Its firing is the frame's
+            // demand, and that frame's rebuild runs
+            // `pump_long_press_deadline`.
+            let registration =
+                self.scheduler
+                    .on_frame(Lane::Rebuild, Activity::Essential, None, |_| {
+                        ControlFlow::Break
+                    });
+            registration.resume_at(deadline);
+            registration
         });
     }
 

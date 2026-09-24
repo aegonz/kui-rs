@@ -8,7 +8,7 @@
 use crate::component::ElementNode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::component::primitives::TextView;
 use crate::component::retained::RetainedRemovals;
@@ -16,13 +16,14 @@ use crate::component::{
     AnyView, BuildContext, DirtyFlags, Element, EventHandler, EventInvalidation, LayoutCtx,
     Lifecycle, OverlayProvider, OverlayProviderRegistry, View,
 };
+use crate::frame::{Activity, ControlFlow, Lane};
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, CornerRadii, EdgeInsets, Point, Rect, Size, Transform2D};
 use crate::lifecycle::{LifecycleContext, MountContext};
 use crate::reactive::dependency::{DirectDependency, SubscriberTarget};
 use crate::reconciler::Reconciler;
 use crate::render::{BoxStyle, RenderContext};
-use crate::scheduler::{SchedulerBinding, TimerTask};
+use crate::scheduler::{FrameRegistration, SchedulerBinding};
 use crate::state::Binding;
 use crate::style::{Color, Shadow, Stroke};
 
@@ -201,24 +202,21 @@ pub struct TooltipElement {
     /// Current hover state.
     hovered: bool,
     /// `true` once the hover-delay has elapsed for the current hover.
-    /// Flipped by the spawned tokio task after sleeping for `delay`;
-    /// flipped back to `false` when the hover ends. Shared with the task
-    /// through an [`Arc`] so the task can write without holding `&mut self`.
+    /// Flipped by the dwell registration once the frame clock passes
+    /// `delay`; flipped back to `false` when the hover ends. Shared with the
+    /// registration's closure through an [`Arc`] so it can write without
+    /// holding `&mut self`.
     delay_elapsed: Arc<AtomicBool>,
-    /// Keep-alive for the pending hover-delay tokio task. Dropping aborts
-    /// the task — that's exactly what we want when the pointer leaves or
-    /// `set_hovered` is called again. Empty when the task has finished or
-    /// no hover is currently in flight.
-    delay_task: Option<TimerTask>,
-    /// Scheduler binding captured at mount. Used by the delay task to
-    /// call `schedule_frame()` once the delay elapses so the overlay
-    /// host reconciles. `None` before mount; tests construct the
-    /// element via `build` and then either go through `on_mount` or
-    /// flip `delay_elapsed` directly.
+    /// The hover-dwell registration; dropping it cancels the dwell. That is
+    /// exactly what we want when the pointer leaves or `set_hovered` is
+    /// called again. Empty when no hover is currently in flight.
+    delay_task: Option<FrameRegistration>,
+    /// Scheduler binding captured at mount. The dwell registers on it, and
+    /// a follow-cursor move requests a Rebuild frame from it so the overlay
+    /// host reconciles. `None` before mount; tests construct the element via
+    /// `build` and then either go through `on_mount` or flip `delay_elapsed`
+    /// directly.
     scheduler: Option<Arc<SchedulerBinding>>,
-    /// Tokio runtime handle captured at mount. Used to spawn the
-    /// delay task. `None` before mount.
-    runtime: Option<tokio::runtime::Handle>,
     /// Clone-shared tree-clean overlay-sync signal captured at mount.
     overlay_registry: Option<OverlayProviderRegistry>,
     retained: RetainedRemovals,
@@ -248,7 +246,6 @@ impl<V: View> View for Tooltip<V> {
             delay_elapsed: Arc::new(AtomicBool::new(false)),
             delay_task: None,
             scheduler: None,
-            runtime: None,
             overlay_registry: None,
             retained: RetainedRemovals::default(),
             dirty: DirtyFlags::needs_rebuild(),
@@ -499,7 +496,7 @@ impl TooltipElement {
     /// (typical) unhovered cell it changes nothing — reporting those flips
     /// would schedule 2N wasted wake-ups per relayout for a table of N
     /// truncated subtitles. A dwell begun here with a nonzero delay needs no
-    /// immediate frame either: the timer task schedules one when it fires.
+    /// immediate frame either: the dwell registration's firing is its frame.
     pub(crate) fn set_armed(&mut self, armed: bool) -> bool {
         if self.armed == armed {
             return false;
@@ -540,9 +537,9 @@ impl TooltipElement {
         // layout time), `set_armed` begins the dwell from this flag.
         let shown_before = self.should_show();
         self.hovered = hovered;
-        // Dropping the previous task aborts it via `AbortOnDrop`, so a
+        // Dropping the previous dwell registration cancels it, so a
         // mouse-out before the delay elapses won't later flash the
-        // tooltip up. A subsequent re-hover spawns a fresh task.
+        // tooltip up. A subsequent re-hover registers a fresh dwell.
         self.delay_task = None;
         if hovered && self.armed {
             self.begin_dwell();
@@ -558,28 +555,36 @@ impl TooltipElement {
     }
 
     /// Begin the hover dwell for the current hover: a zero delay is satisfied
-    /// immediately; otherwise spawn the one-shot delay task that flips
-    /// `delay_elapsed` and wakes the host. Callers guarantee `armed && hovered`.
+    /// immediately; otherwise register the one-shot dwell that flips
+    /// `delay_elapsed` once the frame clock passes the delay. Callers
+    /// guarantee `armed && hovered`.
     fn begin_dwell(&mut self) {
         if self.delay.is_zero() {
             self.delay_elapsed.store(true, Ordering::Relaxed);
         } else {
             self.delay_elapsed.store(false, Ordering::Relaxed);
-            if let (Some(runtime), Some(scheduler)) = (&self.runtime, &self.scheduler) {
+            if let Some(scheduler) = &self.scheduler {
                 let flag = Arc::clone(&self.delay_elapsed);
-                let scheduler = Arc::clone(scheduler);
                 let overlay_registry = self.overlay_registry.clone();
                 let delay = self.delay;
-                self.delay_task = Some(TimerTask::spawn(runtime, async move {
-                    tokio::time::sleep(delay).await;
-                    flag.store(true, Ordering::Relaxed);
-                    if let Some(registry) = overlay_registry {
-                        registry.request_sync();
-                    }
-                    // Wake the host loop so the overlay layer
-                    // reconciles and the tooltip appears.
-                    scheduler.schedule_frame();
-                }));
+                let mut deadline: Option<Instant> = None;
+                // A Rebuild-lane dwell registration. The first firing anchors
+                // the deadline in the frame clock's domain, then the
+                // registration parks until the deadline. The firing at the
+                // deadline shows the tooltip, and it is the frame's demand.
+                let registration =
+                    scheduler.on_frame(Lane::Rebuild, Activity::Essential, None, move |info| {
+                        let due = *deadline.get_or_insert(info.begin + delay);
+                        if info.begin < due {
+                            return ControlFlow::WaitUntil(due);
+                        }
+                        flag.store(true, Ordering::Relaxed);
+                        if let Some(registry) = &overlay_registry {
+                            registry.request_sync();
+                        }
+                        ControlFlow::Break
+                    });
+                self.delay_task = Some(registration);
             }
         }
     }
@@ -609,7 +614,7 @@ impl TooltipElement {
         if self.should_show() {
             self.request_overlay_sync();
             if let Some(scheduler) = &self.scheduler {
-                scheduler.schedule_frame();
+                scheduler.request_frame(Lane::Rebuild);
             }
             EventInvalidation::PAINT
         } else {
@@ -1599,23 +1604,21 @@ impl ModalElement {
 impl Lifecycle for TooltipElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
         self.scheduler = Some(Arc::clone(ctx.scheduler()));
-        self.runtime = Some(ctx.runtime().clone());
         self.overlay_registry = ctx.overlay_providers().cloned();
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
-        // Drop any pending hover-delay task; `TimerTask` aborts it. Reset
+        // Drop any pending hover-dwell registration, which cancels it. Reset
         // `hovered` with the rest of the dwell state: it mirrors the hover
         // trackers and an unmounted element can no longer be a tracker's
         // target — a latched `true` would make `set_hovered(true)`'s
         // equal-value early-return swallow the next genuine enter after any
-        // future remount, leaving the dwell timer permanently unspawnable.
+        // future remount, leaving the dwell permanently unregistrable.
         self.hovered = false;
         self.delay_task = None;
         self.delay_elapsed.store(false, Ordering::Relaxed);
         self.retained.unmount_all();
         self.scheduler = None;
-        self.runtime = None;
         self.overlay_registry = None;
     }
 

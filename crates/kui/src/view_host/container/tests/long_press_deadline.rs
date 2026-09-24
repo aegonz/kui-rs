@@ -11,8 +11,8 @@
 //! the arena always used the global 500 ms default.
 //!
 //! The fix arms a wall-clock deadline when a press starts (the
-//! scrollbar idle-fade `TimerTask` pattern — the timer wakes the window
-//! task via `RedrawSignal::notify`, and the frame's rebuild pump
+//! scrollbar idle-fade deadline pattern — a Rebuild-lane deadline
+//! registration fires at the deadline, and the frame's rebuild pump
 //! evaluates the arena's deadline), re-checks slop at fire time, emits
 //! through the arena's normal dispatch, and honors a per-press
 //! `RecognizerConfig` override sourced from the latched path's
