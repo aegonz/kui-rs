@@ -47,9 +47,9 @@ pub enum Admission {
     Paused,
 }
 
-/// Ambient caps and pauses. `o1()` holds O1's owner-approved values plus
-/// two proposals, pending the owner: the Low Power interval and the Reduce
-/// Motion pause.
+/// Ambient caps and pauses. `o1()` holds O1's owner-approved values,
+/// including the Low Power interval and the Reduce Motion pause that
+/// ADR-046 decision 20(b) ratified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActivityPolicy {
     /// Minimum interval between ambient firings (O1: the pulse at about
@@ -71,8 +71,8 @@ impl ActivityPolicy {
     /// registrations return `ControlFlow::WaitUntil(last_toggle + CARET_TOGGLE)`.
     pub const CARET_TOGGLE: Duration = Duration::from_millis(500);
 
-    /// Proposed, pending the owner: Low Power halves the ambient rate
-    /// (about 15 fps).
+    /// O1: Low Power halves the ambient rate (about 15 fps). Ratified by
+    /// ADR-046 decision 20(b).
     pub const LOW_POWER_AMBIENT_INTERVAL: Duration = Duration::from_nanos(66_666_667);
 
     /// The ADR-047 O1 policy.
@@ -89,11 +89,11 @@ impl ActivityPolicy {
     ///
     /// - Essential: paused only while occluded (nothing is visible).
     /// - Ambient: paused when the window is not key, is occluded, or Reduce
-    ///   Motion is on (the Reduce Motion pause is proposed, pending the
-    ///   owner); otherwise capped to one firing per `ambient_interval`, or
-    ///   per `low_power_ambient_interval` under Low Power. Until
-    ///   `last_fire + interval − admission_slack` it answers `At` that
-    ///   instant, and `Now` from then on.
+    ///   Motion is on (the Reduce Motion pause is ratified by ADR-046
+    ///   decision 20(b)); otherwise capped to one firing per
+    ///   `ambient_interval`, or per `low_power_ambient_interval` under Low
+    ///   Power. Until `last_fire + interval − admission_slack` it answers
+    ///   `At` that instant, and `Now` from then on.
     pub fn admit(
         &self,
         activity: Activity,
