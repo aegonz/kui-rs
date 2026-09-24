@@ -6,8 +6,8 @@
 //! be in scope.
 
 use crate::component::layout::{
-    Background, Blur, Clipped, CompositingGroup, DrawingGroup, FontScope, Mask, Opacity, Overlay,
-    ShaderEffect, Shadowed, StylingScope,
+    Background, Blur, Clipped, CompositingGroup, FontScope, Mask, Opacity, Overlay, ShaderEffect,
+    Shadowed, StylingScope,
 };
 use crate::component::traits::View;
 use crate::composites::{
@@ -138,23 +138,6 @@ pub trait VisualModifiers: View + Sized {
     #[inline]
     fn mask<MaskView: View>(self, mask: MaskView) -> Mask<Self, MaskView> {
         Mask::new(self, mask)
-    }
-
-    /// Flatten this view's subtree into an offscreen scratch texture
-    /// and tag the output with a stable structural hash so identical
-    /// subtrees can be served from a renderer-side cache without
-    /// re-rasterization.
-    ///
-    /// Mirrors SwiftUI `.drawingGroup()`. Use this for expensive,
-    /// largely-static subtrees (icon-heavy chrome, gradients,
-    /// complex paths) that change rarely but render every frame.
-    /// v1 falls back to the same path as `.compositing_group()` —
-    /// the hash is recorded on the primitive so the future LRU
-    /// scratch-texture cache can short-circuit re-rasterization
-    /// without any modifier-side changes.
-    #[inline]
-    fn drawing_group(self) -> DrawingGroup<Self> {
-        DrawingGroup::new(self)
     }
 
     /// Apply a [`Shadow`] to this view.

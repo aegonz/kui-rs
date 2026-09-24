@@ -4,15 +4,11 @@
 //! - `#[derive(Animatable)]` for product types — decomposes a struct
 //!   into a tuple of its field's animatable data and re-composes on
 //!   the way out.
-//! - `#[kui::preview]` attribute for component preview registration.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{
-    Data, DeriveInput, Fields, ItemFn, Lit, Meta, MetaNameValue, Token, parse_macro_input,
-    punctuated::Punctuated,
-};
+use syn::{Data, DeriveInput, Fields, parse_macro_input};
 
 /// Derive [`kui::Animatable`] for a struct whose fields are all
 /// `Animatable`. The associated `Data` type becomes a nested tuple of
@@ -191,101 +187,4 @@ where
     let head = &idents[0];
     let tail = nest_pattern_idents(&idents[1..]);
     quote! { ( #head, #tail ) }
-}
-
-/// Register a function as a KUI preview.
-///
-/// The wrapped function must take no arguments and return a `View`. The
-/// macro emits the original function unchanged plus a `pub static
-/// <NAME_UPPER>_PREVIEW: ::kui::preview::PreviewEntry` containing the
-/// metadata a host harness needs to enumerate and render previews.
-///
-/// `module_path` is captured at the call site via the standard
-/// `module_path!()` macro. `name` defaults to the title-cased function
-/// identifier; pass `#[preview(name = "Custom Label")]` to override.
-///
-/// ```ignore
-/// use kui::{TextView, View};
-///
-/// #[kui::preview]
-/// fn small_label() -> impl View {
-///     TextView::new("Hello")
-/// }
-///
-/// // Generated alongside:
-/// // pub static SMALL_LABEL_PREVIEW: ::kui::preview::PreviewEntry = ...;
-/// ```
-#[proc_macro_attribute]
-pub fn preview(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let name_override = match parse_preview_attrs(attr) {
-        Ok(name) => name,
-        Err(err) => return err.to_compile_error().into(),
-    };
-
-    let func = parse_macro_input!(item as ItemFn);
-    let fn_ident = &func.sig.ident;
-    let const_ident = format_ident!("{}_PREVIEW", fn_ident.to_string().to_uppercase());
-
-    let display_name = name_override.unwrap_or_else(|| title_case(&fn_ident.to_string()));
-
-    let expanded = quote! {
-        #func
-
-        #[allow(non_upper_case_globals)]
-        pub static #const_ident: ::kui::preview::PreviewEntry = ::kui::preview::PreviewEntry {
-            name: #display_name,
-            module_path: ::std::module_path!(),
-            factory: || ::kui::preview::make_preview_view(#fn_ident),
-        };
-    };
-
-    TokenStream::from(expanded)
-}
-
-fn parse_preview_attrs(attr: TokenStream) -> Result<Option<String>, syn::Error> {
-    if attr.is_empty() {
-        return Ok(None);
-    }
-    let attr2: TokenStream2 = attr.into();
-    let parsed: Punctuated<Meta, Token![,]> =
-        syn::parse::Parser::parse2(Punctuated::parse_terminated, attr2)?;
-    let mut name = None;
-    for meta in parsed {
-        match meta {
-            Meta::NameValue(MetaNameValue {
-                path,
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: Lit::Str(s), ..
-                    }),
-                ..
-            }) if path.is_ident("name") => {
-                name = Some(s.value());
-            }
-            other => {
-                return Err(syn::Error::new_spanned(
-                    other,
-                    "unsupported attribute; only `name = \"...\"` is recognised",
-                ));
-            }
-        }
-    }
-    Ok(name)
-}
-
-fn title_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut next_upper = true;
-    for c in s.chars() {
-        if c == '_' {
-            out.push(' ');
-            next_upper = true;
-        } else if next_upper {
-            out.extend(c.to_uppercase());
-            next_upper = false;
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
