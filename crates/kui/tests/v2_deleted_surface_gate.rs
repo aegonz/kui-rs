@@ -94,6 +94,13 @@ const DELETED: &[(&str, &str)] = &[
     // deletions plan, X02 (V1-D02)
     ("LazyVStack*", "X02 LazyVStack"),
     ("lazy_vstack", "X02 LazyVStack"),
+    ("GeometryReader*", "X02 GeometryReader"),
+    ("GeometryProxy", "X02 GeometryReader"),
+    ("geometry_reader", "X02 GeometryReader"),
+    ("ContainerQuery*", "X02 ContainerQuery"),
+    ("AspectRatio*", "X02 AspectRatio"),
+    ("ContentMode", "X02 AspectRatio"),
+    (".aspect_ratio(", "X02 AspectRatio"),
 ];
 
 /// Directories scanned, relative to the workspace root.

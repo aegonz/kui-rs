@@ -91,7 +91,7 @@ impl ResponsiveContainerElement {
 impl Element for ResponsiveContainerElement {
     fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
         // layout-v2: a `ResponsiveContainer` is a transparent boundary — its
-        // child (a `ResponsiveFrame`, a `ContainerQuery`, ...) resolves its own
+        // child (a `ResponsiveFrame`, a `ResponsivePadding`, ...) resolves its own
         // size against the container metrics. Propose LOOSE constraints
         // (min 0, same max) so a child that resolves to e.g. a 50%-of-400 = 200
         // width keeps that 200; passing the incoming (tight) constraint straight

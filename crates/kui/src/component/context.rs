@@ -1732,8 +1732,8 @@ impl<'a> LayoutCtx<'a> {
     /// [`Self::invalidate_layout_subtree`] — otherwise an interposed
     /// constraints firewall (e.g. a fixed-size frame) lets descendants
     /// cache-hit on identical constraints and serve sizes measured under
-    /// the old environment. `ContainerQuery` and the overlay layer do
-    /// this; new scoping containers must follow the same discipline.
+    /// the old environment. `StylingScope`, `ThemeProvider` and the overlay
+    /// layer do this; new scoping containers must follow the same discipline.
     #[inline]
     pub fn layout_child_in_env(
         &mut self,
@@ -1812,7 +1812,7 @@ impl<'a> LayoutCtx<'a> {
     /// of each node misses the owner's (id, constraints) cache and
     /// re-measures (audit H7).
     ///
-    /// For env-scoping containers (`ContainerQuery`, the overlay layer):
+    /// For env-scoping containers (`StylingScope`, the overlay layer):
     /// call this BEFORE laying the child when the value injected into the
     /// scoped `Environment` differs from the previous pass. The cache does
     /// not key on the environment, so without this an interposed

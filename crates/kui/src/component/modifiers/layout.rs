@@ -6,9 +6,8 @@
 //! be in scope.
 
 use crate::component::layout::{
-    AlignmentGuide, AspectRatio, ContentMode, FixedSize, FlexItem, Frame, Hidden, Padding,
-    ResponsiveFlexItem, ResponsiveFrame, ResponsiveHidden, ResponsivePadding, SafeAreaEdge,
-    SafeAreaInset, ZIndex,
+    AlignmentGuide, FixedSize, FlexItem, Frame, Hidden, Padding, ResponsiveFlexItem,
+    ResponsiveFrame, ResponsiveHidden, ResponsivePadding, SafeAreaEdge, SafeAreaInset, ZIndex,
 };
 use crate::component::traits::View;
 use crate::layout::{
@@ -21,26 +20,6 @@ use crate::responsive::{Responsive, ResponsiveFrameSpec};
 /// Auto-implemented for every [`View`]. Importing this trait brings the
 /// methods below into scope; importing only [`super::ViewExt`] does not.
 pub trait LayoutModifiers: View + Sized {
-    /// Force the wrapped subtree to lay out at a specific width-to-height
-    /// ratio. Mirrors SwiftUI's `.aspectRatio(_:contentMode:)`.
-    ///
-    /// `mode = ContentMode::Fit` letterboxes — picks the largest rectangle
-    /// of `ratio` that fits inside the proposed size. `ContentMode::Fill`
-    /// covers — picks the smallest rectangle of `ratio` that covers the
-    /// proposed size (overflow is the consumer's problem; pair with a
-    /// scroll view or future `.clip_shape`).
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // 16:9 video preview that letterboxes inside its slot.
-    /// VideoPreview::new().aspect_ratio(16.0 / 9.0, ContentMode::Fit)
-    /// ```
-    #[inline]
-    fn aspect_ratio(self, ratio: f32, mode: ContentMode) -> AspectRatio<Self> {
-        AspectRatio::new(self, ratio, mode)
-    }
-
     /// Hide the wrapped subtree visually while preserving its layout footprint.
     ///
     /// When `hidden` is true, the subtree still measures and reserves space
@@ -311,8 +290,7 @@ pub trait LayoutModifiers: View + Sized {
     /// The style resolves at layout time against the nearest
     /// [`ResponsiveContainer`](crate::component::layout::ResponsiveContainer)
     /// — analogous to CSS container queries on flex properties. Use this
-    /// when only flex grow/shrink/basis differ across breakpoints; reach for
-    /// `ContainerQuery` only if the structure itself changes.
+    /// when only flex grow/shrink/basis differ across breakpoints.
     #[inline]
     fn flex_responsive(
         self,

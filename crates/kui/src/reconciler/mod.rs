@@ -1058,11 +1058,6 @@ impl Reconciler {
     /// structural gate on [`Self::mount_tree`] starved a fresh child of
     /// its `on_mount`. This is interim insurance while the G1
     /// structural-outcome contract beds in — remove it once trusted.
-    ///
-    /// The former GeometryReader scope-out is gone: since audit A10 the
-    /// reader retains a `MountContext` while live and deep-mounts its
-    /// layout-built children itself, so its subtree satisfies this
-    /// invariant like everyone else's.
     #[cfg(debug_assertions)]
     fn debug_assert_subtree_mounted(element: &mut dyn AnyElement) {
         debug_assert!(
