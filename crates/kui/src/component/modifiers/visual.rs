@@ -10,9 +10,7 @@ use crate::component::layout::{
     Shadowed, StylingScope,
 };
 use crate::component::traits::View;
-use crate::composites::{
-    AlertAction, RepaintBoundary, alert_modal, confirmation_dialog_modal, popover, sheet_modal,
-};
+use crate::composites::{RepaintBoundary, popover, sheet_modal};
 use crate::environment::{
     ControlSize, Density, EnvFont, ForegroundColor, LineLimit, MinimumScaleFactor, Tint,
     TruncationMode,
@@ -469,36 +467,6 @@ pub trait VisualModifiers: View + Sized {
         F: Fn(&mut crate::overlay::OverlayStackBuilder) + Send + Sync + 'static,
     {
         crate::overlay::OverlayStack::new(self, builder)
-    }
-
-    /// Show a binding-driven alert modal with a structured title /
-    /// message / actions layout. Mirrors SwiftUI `.alert(_:isPresented:)`.
-    ///
-    /// Dismissal — Esc, backdrop click, or any action being tapped —
-    /// writes `false` back into `is_presented`.
-    #[inline]
-    fn alert(
-        self,
-        is_presented: Binding<bool>,
-        title: impl Into<String>,
-        message: Option<String>,
-        actions: Vec<AlertAction>,
-    ) -> Modal<Self> {
-        alert_modal(self, is_presented, title, message, actions)
-    }
-
-    /// Show a binding-driven confirmation dialog. Same shape as
-    /// [`Self::alert`] but the destructive action is rendered in red.
-    /// Mirrors SwiftUI `.confirmationDialog(_:isPresented:)`.
-    #[inline]
-    fn confirmation_dialog(
-        self,
-        is_presented: Binding<bool>,
-        title: impl Into<String>,
-        message: Option<String>,
-        actions: Vec<AlertAction>,
-    ) -> Modal<Self> {
-        confirmation_dialog_modal(self, is_presented, title, message, actions)
     }
 
     /// Show a binding-driven sheet modal. Mirrors SwiftUI
