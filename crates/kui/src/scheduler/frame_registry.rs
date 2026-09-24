@@ -1,0 +1,789 @@
+//! The per-window registry of typed frame registrations (KUI v2, ADR-047
+//! rule 2).
+//!
+//! `fire` runs every due registration once per produce attempt and reports
+//! what fired, which is the slot's demand. It takes the slab lock once to
+//! snapshot the cells into a reused buffer, then one lock per due
+//! registration (its body). It allocates nothing once the buffers have grown
+//! (PERF-41). Closures run with no scheduler lock held except their own
+//! body's, so a closure may register, pause, resume or drop any
+//! registration, itself included. Dropped registrations are freed after the
+//! pass, outside every lock (STATE-09).
+
+use std::mem;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use kui_frame::{ActivityPolicy, Admission};
+use parking_lot::Mutex;
+
+use crate::frame::{Activity, ActivityState, FrameDemand, FrameInfo, FrameKind, Lane, SlotIndex};
+use crate::interaction::ElementId;
+
+use super::registration::{FrameCallback, RegistrationCell};
+
+/// What fired in one slot: the frame's demand (ADR-047 rule 2).
+///
+/// `lanes` is the union of the fired registrations' lanes and the lane
+/// requests drained this slot. The target lists name the nodes those
+/// registrations and `request_layout` mark, plus the targets of Ambient
+/// registrations entering an activity pause, which repaint once to draw their
+/// rest state. By the time `SchedulerBinding::fire`
+/// returns, it has already applied the marks to the window's `DirtyRegistry`.
+/// Hand the value back with `SchedulerBinding::recycle` so the next slot
+/// reuses its buffers.
+#[derive(Debug, Clone)]
+pub struct FiredDemand {
+    /// Lanes that fired or were requested this slot.
+    pub lanes: FrameDemand,
+    /// Nodes to re-lay: attributed relayouts, never the whole tree.
+    pub layout_targets: Vec<ElementId>,
+    /// Nodes to repaint from their retained primitives.
+    pub paint_targets: Vec<ElementId>,
+    /// Nodes to rebuild.
+    pub rebuild_targets: Vec<ElementId>,
+}
+
+impl Default for FiredDemand {
+    fn default() -> Self {
+        Self {
+            lanes: FrameDemand::EMPTY,
+            layout_targets: Vec::new(),
+            paint_targets: Vec::new(),
+            rebuild_targets: Vec::new(),
+        }
+    }
+}
+
+impl FiredDemand {
+    /// Nothing fired and nothing was requested: a clean slot.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.lanes.is_empty()
+    }
+
+    /// Empty the demand, keeping the buffers' capacity.
+    pub(crate) fn clear(&mut self) {
+        self.lanes = FrameDemand::EMPTY;
+        self.layout_targets.clear();
+        self.paint_targets.clear();
+        self.rebuild_targets.clear();
+    }
+
+    fn push_target(&mut self, lane: Lane, id: ElementId) {
+        match lane {
+            Lane::Paint => self.paint_targets.push(id),
+            Lane::Layout => self.layout_targets.push(id),
+            Lane::Rebuild => self.rebuild_targets.push(id),
+        }
+    }
+}
+
+/// A window's registrations by what they do next. Each registration counts
+/// once, in `finite`, `endless`, `ambient`, `waiting` or `paused`; `layout`
+/// also counts the firing ones on `Lane::Layout`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegistrationStats {
+    /// Essential registrations that fire next slot and settle on their own:
+    /// the work a test harness waits for.
+    pub finite: usize,
+    /// Registrations marked `endless` that fire next slot.
+    pub endless: usize,
+    /// Ambient registrations, not marked endless, that fire next slot.
+    pub ambient: usize,
+    /// Active registrations parked on a future deadline.
+    pub waiting: usize,
+    /// Registrations paused by `pause`, by their own `Break`, or by the
+    /// activity policy.
+    pub paused: usize,
+    /// Firing registrations on `Lane::Layout`.
+    pub layout: usize,
+}
+
+impl RegistrationStats {
+    /// Registrations that fire on the next slot.
+    #[inline]
+    pub const fn firing(&self) -> usize {
+        self.finite + self.endless + self.ambient
+    }
+}
+
+/// A [`FrameInfo`] for the slot that begins at `begin` on a `period` grid and
+/// is presented one period later. The transitional host (until loop-input's
+/// FrameScheduler) and tests build frames with it.
+pub(crate) fn frame_info_at(
+    slot: u64,
+    begin: Instant,
+    period: Duration,
+    kind: FrameKind,
+) -> FrameInfo {
+    FrameInfo {
+        slot: SlotIndex(slot),
+        begin,
+        target: begin + period,
+        deadline: begin + period,
+        period,
+        kind,
+    }
+}
+
+const LANES: [Lane; 3] = [Lane::Paint, Lane::Layout, Lane::Rebuild];
+
+const fn lane_bit(lane: Lane) -> u8 {
+    match lane {
+        Lane::Paint => 1,
+        Lane::Layout => 2,
+        Lane::Rebuild => 4,
+    }
+}
+
+/// The registration slab plus the per-slot lane requests.
+pub(crate) struct FrameRegistry {
+    epoch: Instant,
+    policy: ActivityPolicy,
+    cells: Mutex<Vec<Arc<RegistrationCell>>>,
+    /// Reused snapshot buffer for `fire`.
+    scratch: Mutex<Vec<Arc<RegistrationCell>>>,
+    /// Reused buffer that carries dropped cells out of the slab lock.
+    graveyard: Mutex<Vec<Arc<RegistrationCell>>>,
+    requested: AtomicU8,
+    requested_layout: Mutex<Vec<ElementId>>,
+    #[cfg(test)]
+    body_locks: AtomicUsize,
+}
+
+impl FrameRegistry {
+    pub(crate) fn new(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            policy: ActivityPolicy::o1(),
+            cells: Mutex::new(Vec::new()),
+            scratch: Mutex::new(Vec::new()),
+            graveyard: Mutex::new(Vec::new()),
+            requested: AtomicU8::new(0),
+            requested_layout: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            body_locks: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn register(
+        &self,
+        lane: Lane,
+        activity: Activity,
+        target: Option<ElementId>,
+        callback: FrameCallback,
+    ) -> Arc<RegistrationCell> {
+        let cell = Arc::new(RegistrationCell::new(
+            lane, activity, target, self.epoch, callback,
+        ));
+        self.cells.lock().push(Arc::clone(&cell));
+        cell
+    }
+
+    /// A lane request: demand for the next slot.
+    pub(crate) fn request(&self, lane: Lane) {
+        self.requested.fetch_or(lane_bit(lane), Ordering::AcqRel);
+    }
+
+    /// A targeted relayout request: Layout demand plus `id` as a layout target.
+    pub(crate) fn request_layout(&self, id: ElementId) {
+        self.requested_layout.lock().push(id);
+        self.request(Lane::Layout);
+    }
+
+    pub(crate) fn has_requests(&self) -> bool {
+        self.requested.load(Ordering::Acquire) != 0
+    }
+
+    /// Fire every due registration for `info` under `activity`, and add what
+    /// fired, plus the drained requests, to `out`. Returns how many
+    /// registrations were active.
+    pub(crate) fn fire(
+        &self,
+        info: &FrameInfo,
+        activity: &ActivityState,
+        out: &mut FiredDemand,
+    ) -> usize {
+        let requested = self.requested.swap(0, Ordering::AcqRel);
+        for lane in LANES {
+            if requested & lane_bit(lane) != 0 {
+                out.lanes.insert(lane);
+            }
+        }
+        out.layout_targets.append(&mut self.requested_layout.lock());
+
+        let mut scratch = mem::take(&mut *self.scratch.lock());
+        scratch.extend(self.cells.lock().iter().cloned());
+        let mut active = 0;
+        for cell in &scratch {
+            if cell.is_active() {
+                active += 1;
+                self.fire_cell(cell, info, activity, out);
+            }
+        }
+        scratch.clear();
+        *self.scratch.lock() = scratch;
+        self.sweep();
+        active
+    }
+
+    fn fire_cell(
+        &self,
+        cell: &RegistrationCell,
+        info: &FrameInfo,
+        activity: &ActivityState,
+        out: &mut FiredDemand,
+    ) {
+        // The policy's pause reads only the activity state, so it is decided
+        // before the due check, with no lock. Entering the pause repaints an
+        // Ambient target once so it draws its rest state (kui-frame
+        // `Admission::Paused`); the closure does not run. Leaving the pause
+        // resumes the registration at its own `next_at`.
+        if self.policy.admit(cell.activity, activity, None, info.begin) == Admission::Paused {
+            if !cell.is_policy_paused() {
+                cell.set_policy_paused(true);
+                if matches!(cell.activity, Activity::Ambient)
+                    && let Some(id) = cell.target
+                {
+                    out.lanes.insert(cell.lane);
+                    out.push_target(cell.lane, id);
+                }
+            }
+            return;
+        }
+        cell.set_policy_paused(false);
+        if cell.next_at().is_some_and(|at| at > info.begin) {
+            return;
+        }
+        let mut body = cell.body.lock();
+        #[cfg(test)]
+        self.body_locks.fetch_add(1, Ordering::Relaxed);
+        // The ambient rate cap needs the last firing.
+        if let Admission::At(at) =
+            self.policy
+                .admit(cell.activity, activity, body.last_fire, info.begin)
+            && at > info.begin
+        {
+            cell.set_next_at(Some(at));
+            return;
+        }
+        cell.begin_call();
+        let flow = (body.callback)(info);
+        body.last_fire = Some(info.begin);
+        drop(body);
+        cell.finish_call(flow);
+        crate::metrics::metrics().inc_animator_tick();
+        out.lanes.insert(cell.lane);
+        if let Some(id) = cell.target {
+            out.push_target(cell.lane, id);
+        }
+    }
+
+    /// Free dropped registrations. Their closures drop here, after every
+    /// scheduler lock is released (STATE-09).
+    fn sweep(&self) {
+        let mut graveyard = mem::take(&mut *self.graveyard.lock());
+        self.cells.lock().retain(|cell| {
+            if cell.is_dropped() {
+                graveyard.push(Arc::clone(cell));
+                false
+            } else {
+                true
+            }
+        });
+        graveyard.clear();
+        *self.graveyard.lock() = graveyard;
+    }
+
+    /// The earliest instant a registration or request needs a frame. It is
+    /// `due_now` for registrations due every slot and for pending requests.
+    /// Paused and policy-paused registrations never wake the host.
+    pub(crate) fn next_wake(&self, due_now: Instant) -> Option<Instant> {
+        let earliest = {
+            let cells = self.cells.lock();
+            cells
+                .iter()
+                .filter(|cell| cell.is_active() && !cell.is_policy_paused())
+                .map(|cell| cell.next_at().unwrap_or(due_now))
+                .min()
+        };
+        if self.has_requests() {
+            Some(earliest.map_or(due_now, |at| at.min(due_now)))
+        } else {
+            earliest
+        }
+    }
+
+    /// The registrations by what they do next, as seen from `due_now`.
+    pub(crate) fn stats(&self, due_now: Instant) -> RegistrationStats {
+        let mut stats = RegistrationStats::default();
+        let cells = self.cells.lock();
+        for cell in cells.iter() {
+            if cell.is_dropped() {
+                continue;
+            }
+            if !cell.is_active() || cell.is_policy_paused() {
+                stats.paused += 1;
+                continue;
+            }
+            if cell.next_at().is_some_and(|at| at > due_now) {
+                stats.waiting += 1;
+                continue;
+            }
+            if matches!(cell.lane, Lane::Layout) {
+                stats.layout += 1;
+            }
+            if cell.is_endless() {
+                stats.endless += 1;
+            } else if matches!(cell.activity, Activity::Ambient) {
+                stats.ambient += 1;
+            } else {
+                stats.finite += 1;
+            }
+        }
+        stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::{Weak, mpsc};
+    use std::thread;
+
+    use super::*;
+    use crate::frame::{ControlFlow, FOREGROUND};
+    use crate::scheduler::FrameRegistration;
+
+    const PERIOD: Duration = Duration::from_micros(8_333);
+
+    fn info(begin: Instant) -> FrameInfo {
+        frame_info_at(0, begin, PERIOD, FrameKind::Animation)
+    }
+
+    fn register(
+        registry: &FrameRegistry,
+        lane: Lane,
+        activity: Activity,
+        target: Option<ElementId>,
+        f: impl FnMut(&FrameInfo) -> ControlFlow + Send + 'static,
+    ) -> FrameRegistration {
+        FrameRegistration::new(
+            registry.register(lane, activity, target, Box::new(f)),
+            Weak::new(),
+        )
+    }
+
+    fn counter() -> (Arc<AtomicU32>, Arc<AtomicU32>) {
+        let count = Arc::new(AtomicU32::new(0));
+        (Arc::clone(&count), count)
+    }
+
+    #[test]
+    fn fired_lanes_and_targets_come_from_due_registrations() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let (paint_id, layout_id) = (ElementId::new(), ElementId::new());
+        let _paint = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            Some(paint_id),
+            |_| ControlFlow::Continue,
+        );
+        let _layout = register(
+            &registry,
+            Lane::Layout,
+            Activity::Essential,
+            Some(layout_id),
+            |_| ControlFlow::Continue,
+        );
+        let _rebuild = register(&registry, Lane::Rebuild, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        let mut out = FiredDemand::default();
+        assert_eq!(registry.fire(&info(t0), &FOREGROUND, &mut out), 3);
+        assert!(out.lanes.contains(Lane::Paint));
+        assert!(out.lanes.contains(Lane::Layout));
+        assert!(out.lanes.contains(Lane::Rebuild));
+        assert_eq!(out.paint_targets, vec![paint_id]);
+        assert_eq!(out.layout_targets, vec![layout_id]);
+        assert!(
+            out.rebuild_targets.is_empty(),
+            "an untargeted firing marks no node"
+        );
+    }
+
+    /// ADR-047 rule 2: a registration that does not fire is not demand.
+    #[test]
+    fn a_registration_that_does_not_fire_is_not_demand() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let paused = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        paused.pause();
+        let parked = register(&registry, Lane::Layout, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        parked.resume_at(t0 + Duration::from_secs(1));
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &FOREGROUND, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn wait_until_parks_the_registration_until_its_deadline() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let (count, seen) = counter();
+        let _parked = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |frame| {
+                count.fetch_add(1, Ordering::Relaxed);
+                ControlFlow::WaitUntil(frame.begin + Duration::from_millis(100))
+            },
+        );
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &FOREGROUND, &mut out);
+        out.clear();
+        registry.fire(&info(t0 + Duration::from_millis(50)), &FOREGROUND, &mut out);
+        assert!(out.is_empty(), "a parked registration is not due");
+        registry.fire(
+            &info(t0 + Duration::from_millis(100)),
+            &FOREGROUND,
+            &mut out,
+        );
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+        assert!(out.lanes.contains(Lane::Paint));
+    }
+
+    /// STATE-04: a registration stopped by its own `Break` restarts with the
+    /// same closure.
+    #[test]
+    fn break_pauses_and_resume_restarts_the_same_closure() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let (count, seen) = counter();
+        let registration = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                if count.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+                    ControlFlow::Break
+                } else {
+                    ControlFlow::Continue
+                }
+            },
+        );
+        let mut out = FiredDemand::default();
+        for frame in 0..5_u32 {
+            registry.fire(&info(t0 + PERIOD * frame), &FOREGROUND, &mut out);
+        }
+        assert_eq!(seen.load(Ordering::Relaxed), 3);
+        assert!(!registration.is_active());
+        registration.resume();
+        registry.fire(&info(t0 + PERIOD * 5), &FOREGROUND, &mut out);
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            4,
+            "the original closure ran again"
+        );
+    }
+
+    struct Flag(Arc<AtomicBool>);
+
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// STATE-09: dropping another registration, or itself, inside a firing
+    /// completes. The dropped closure is freed at the end of the pass.
+    #[test]
+    fn drops_inside_a_firing_complete_and_free_after_the_pass() {
+        let t0 = Instant::now();
+        let registry = Arc::new(FrameRegistry::new(t0));
+        let freed = Arc::new(AtomicBool::new(false));
+        let flag = Flag(Arc::clone(&freed));
+        let victim = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                let _keep = &flag;
+                ControlFlow::Continue
+            },
+        );
+        // A Mutex, not a bare Option: clippy's nursery `collection_is_never_read`
+        // rejects an Option that is only ever `take`n.
+        let victim = Mutex::new(Some(victim));
+        let _killer = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                drop(victim.lock().take());
+                ControlFlow::Break
+            },
+        );
+        let own: Arc<Mutex<Option<FrameRegistration>>> = Arc::default();
+        let own_in = Arc::clone(&own);
+        let suicidal = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                own_in.lock().take();
+                ControlFlow::Continue
+            },
+        );
+        *own.lock() = Some(suicidal);
+
+        let (tx, rx) = mpsc::channel();
+        let worker_registry = Arc::clone(&registry);
+        let worker = thread::spawn(move || {
+            let mut out = FiredDemand::default();
+            worker_registry.fire(&info(t0), &FOREGROUND, &mut out);
+            tx.send(()).expect("receiver alive");
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("a drop inside a firing must not deadlock");
+        worker.join().expect("worker thread");
+        assert!(
+            freed.load(Ordering::SeqCst),
+            "the dropped closure is freed after the pass"
+        );
+        assert!(own.lock().is_none());
+        assert_eq!(registry.stats(t0).firing(), 0, "{:?}", registry.stats(t0));
+    }
+
+    /// PERF-41: one body lock per due registration per pass.
+    #[test]
+    fn each_due_registration_takes_one_body_lock_per_pass() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let _registrations: Vec<_> = (0..10)
+            .map(|_| {
+                register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+                    ControlFlow::Continue
+                })
+            })
+            .collect();
+        let before = registry.body_locks.load(Ordering::Relaxed);
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &FOREGROUND, &mut out);
+        assert_eq!(registry.body_locks.load(Ordering::Relaxed) - before, 10);
+    }
+
+    /// PERF-41: once its buffers have grown, `fire` allocates nothing.
+    #[test]
+    fn steady_state_fire_allocates_nothing() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let lanes = [Lane::Paint, Lane::Layout, Lane::Rebuild];
+        let _registrations: Vec<_> = (0..9)
+            .map(|index| {
+                register(
+                    &registry,
+                    lanes[index % 3],
+                    Activity::Essential,
+                    Some(ElementId::new()),
+                    |_| ControlFlow::Continue,
+                )
+            })
+            .collect();
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &FOREGROUND, &mut out);
+        let before = crate::alloc_counter::thread_snapshot();
+        for frame in 1..=16_u32 {
+            out.clear();
+            registry.fire(&info(t0 + PERIOD * frame), &FOREGROUND, &mut out);
+        }
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert_eq!(delta.allocs, 0, "{delta:?}");
+    }
+
+    /// V1-D17: Ambient registrations pause outside the key window and
+    /// Essential ones keep firing.
+    #[test]
+    fn ambient_registrations_pause_outside_the_key_window() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let (ambient_count, ambient_seen) = counter();
+        let (essential_count, essential_seen) = counter();
+        let _ambient = register(&registry, Lane::Paint, Activity::Ambient, None, move |_| {
+            ambient_count.fetch_add(1, Ordering::Relaxed);
+            ControlFlow::Continue
+        });
+        let essential = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                essential_count.fetch_add(1, Ordering::Relaxed);
+                ControlFlow::Continue
+            },
+        );
+        let background = ActivityState {
+            key: false,
+            ..FOREGROUND
+        };
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &background, &mut out);
+        assert_eq!(ambient_seen.load(Ordering::Relaxed), 0);
+        assert_eq!(essential_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(registry.stats(t0).paused, 1);
+        drop(essential);
+        out.clear();
+        registry.fire(&info(t0 + PERIOD), &background, &mut out);
+        assert_eq!(
+            registry.next_wake(t0 + PERIOD),
+            None,
+            "a paused ambient never wakes the host"
+        );
+    }
+
+    /// kui-frame `Admission::Paused`: entering the pause repaints an Ambient
+    /// target once, so it draws its rest state, and then stays quiet. The
+    /// closure never runs while the registration rests.
+    #[test]
+    fn a_pausing_ambient_target_repaints_once_for_its_rest_state() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let id = ElementId::new();
+        let (count, seen) = counter();
+        let caret = register(
+            &registry,
+            Lane::Paint,
+            Activity::Ambient,
+            Some(id),
+            move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                ControlFlow::Continue
+            },
+        );
+        let background = ActivityState {
+            key: false,
+            ..FOREGROUND
+        };
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &background, &mut out);
+        assert_eq!(
+            out.paint_targets,
+            vec![id],
+            "entering the pause repaints the rest state"
+        );
+        assert!(caret.is_resting());
+        out.clear();
+        registry.fire(&info(t0 + PERIOD), &background, &mut out);
+        assert!(out.is_empty(), "a resting registration is not demand");
+        assert_eq!(seen.load(Ordering::Relaxed), 0, "the closure never ran");
+        out.clear();
+        registry.fire(&info(t0 + PERIOD * 2), &FOREGROUND, &mut out);
+        assert!(!caret.is_resting());
+        assert_eq!(
+            out.paint_targets,
+            vec![id],
+            "back in the key window, it fires"
+        );
+    }
+
+    /// V1-D17 / O1: a Continue ambient registration runs at about 30 fps. If
+    /// this fails because kui-frame's `ActivityPolicy::o1()` does not cap
+    /// Ambient, stop and report: the cap belongs to kui-frame.
+    #[test]
+    fn a_continuing_ambient_registration_is_capped_near_30_fps() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let (count, seen) = counter();
+        let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            ControlFlow::Continue
+        });
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &FOREGROUND, &mut out);
+        registry.fire(&info(t0 + PERIOD), &FOREGROUND, &mut out);
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            1,
+            "the second 120 Hz slot is capped"
+        );
+        let wake = registry
+            .next_wake(t0 + PERIOD)
+            .expect("the capped pulse wakes later");
+        assert!(
+            wake >= t0 + Duration::from_millis(30),
+            "{:?}",
+            wake.duration_since(t0)
+        );
+    }
+
+    #[test]
+    fn requests_fold_into_lanes_and_layout_targets() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let id = ElementId::new();
+        registry.request(Lane::Rebuild);
+        registry.request_layout(id);
+        assert!(registry.has_requests());
+        assert_eq!(registry.next_wake(t0), Some(t0));
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &FOREGROUND, &mut out);
+        assert!(out.lanes.contains(Lane::Rebuild));
+        assert!(out.lanes.contains(Lane::Layout));
+        assert_eq!(out.layout_targets, vec![id]);
+        assert!(!registry.has_requests());
+    }
+
+    #[test]
+    fn stats_classify_every_registration_once() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let _finite = register(&registry, Lane::Layout, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        let _endless = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        })
+        .endless();
+        let _ambient = register(&registry, Lane::Paint, Activity::Ambient, None, |_| {
+            ControlFlow::Continue
+        });
+        let waiting = register(&registry, Lane::Rebuild, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        waiting.resume_at(t0 + Duration::from_millis(700));
+        let paused = register(&registry, Lane::Layout, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        paused.pause();
+        assert_eq!(
+            registry.stats(t0),
+            RegistrationStats {
+                finite: 1,
+                endless: 1,
+                ambient: 1,
+                waiting: 1,
+                paused: 1,
+                layout: 1,
+            }
+        );
+        assert_eq!(registry.stats(t0).firing(), 3);
+        assert_eq!(registry.next_wake(t0), Some(t0));
+    }
+}

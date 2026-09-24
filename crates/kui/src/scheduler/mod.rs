@@ -1,31 +1,73 @@
-//! Frame scheduling and ticker primitives.
+//! Frame scheduling: the per-window [`SchedulerBinding`] and its registry of
+//! typed frame registrations (KUI v2, ADR-047 rule 2).
 //!
-//! `SchedulerBinding` owns the per-window frame clock and the ticker registry.
-//! It is the single source of truth for "is another frame needed" — both the
-//! production frame loop (`window_task::render_frame`) and the test harness
-//! (`Harness::pump`) consult [`SchedulerBinding::has_scheduled_frame`] to
-//! decide whether to keep producing frames.
+//! Every registration names a [`Lane`](crate::frame::Lane) and an
+//! [`Activity`](crate::frame::Activity), with no default:
+//! [`SchedulerBinding::on_frame`] and
+//! [`MountContext::on_frame`](crate::lifecycle::MountContext::on_frame).
 //!
-//! Tickers are the only animation primitive. A `Ticker` is created through a
-//! [`TickerProvider`] (typically obtained from a `MountContext`), registered
-//! with the binding when `start()` is called, and unregistered when it is
-//! `stop()`ed or dropped. On each `handle_begin_frame`, the binding fires every
-//! active ticker's callback with the elapsed `Duration` since the ticker
-//! started.
-//!
-//! Higher-level abstractions (`AnimationController`, typed `Animation<T>`
-//! adapters, and implicit animations) are layered on top in
-//! `crate::animation` — this module owns only the scheduling contract.
-//!
-//! This module is part of the Flutter-style scheduler restructuring; see
-//! `~/.claude/plans/i-want-to-introduce-hazy-pike.md` for the broader plan.
+//! The host calls [`SchedulerBinding::fire`] once per produce attempt, and the
+//! returned [`FiredDemand`] is the slot's demand. Registering, resuming or
+//! requesting wakes the host but is not demand; only a firing or an explicit
+//! lane request is.
 
 mod binding;
+mod frame_registry;
 mod redraw_signal;
+mod registration;
 mod ticker;
 mod timer_task;
 
 pub use binding::{PersistentHandle, SchedulerBinding, SchedulerPhase};
+pub use frame_registry::{FiredDemand, RegistrationStats};
 pub use redraw_signal::RedrawSignal;
+pub use registration::FrameRegistration;
 pub use ticker::{Ticker, TickerBuilder, TickerProvider};
 pub use timer_task::TimerTask;
+
+/// Every frame registration names its [`Lane`](crate::frame::Lane). Leaving
+/// the lane out does not compile (KUI v2 V1 exit criterion; ADR-047 rule 2).
+///
+/// ```compile_fail
+/// use kui::frame::{Activity, ControlFlow, FrameInfo};
+/// use kui::lifecycle::MountContext;
+///
+/// fn register(ctx: &MountContext) {
+///     let _frames = ctx.on_frame(Activity::Essential, |_: &FrameInfo| ControlFlow::Continue);
+/// }
+/// ```
+///
+/// The same registration with its lane compiles:
+///
+/// ```no_run
+/// use kui::frame::{Activity, ControlFlow, FrameInfo, Lane};
+/// use kui::lifecycle::MountContext;
+///
+/// fn register(ctx: &MountContext) {
+///     let _frames = ctx.on_frame(Lane::Paint, Activity::Essential, |_: &FrameInfo| ControlFlow::Continue);
+/// }
+/// ```
+///
+/// On the binding, too:
+///
+/// ```compile_fail
+/// use std::sync::Arc;
+/// use kui::frame::{Activity, ControlFlow, FrameInfo};
+/// use kui::scheduler::SchedulerBinding;
+///
+/// fn register(binding: &Arc<SchedulerBinding>) {
+///     let _frames = binding.on_frame(Activity::Essential, None, |_: &FrameInfo| ControlFlow::Continue);
+/// }
+/// ```
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use kui::frame::{Activity, ControlFlow, FrameInfo, Lane};
+/// use kui::scheduler::SchedulerBinding;
+///
+/// fn register(binding: &Arc<SchedulerBinding>) {
+///     let _frames = binding.on_frame(Lane::Paint, Activity::Essential, None, |_: &FrameInfo| ControlFlow::Continue);
+/// }
+/// ```
+#[cfg(doctest)]
+pub struct OnFrameRequiresALane;

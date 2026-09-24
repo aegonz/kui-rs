@@ -9,6 +9,11 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::animation::AnimationClock;
+use crate::frame::{Activity, ActivityState, ControlFlow, FOREGROUND, FrameInfo, FrameKind, Lane};
+use crate::interaction::ElementId;
+
+use super::frame_registry::{FiredDemand, FrameRegistry, RegistrationStats, frame_info_at};
+use super::registration::FrameRegistration;
 
 use super::ticker::{
     AutoStopPredicate, SharedTickerId, TickerBuilder, TickerCallback, TickerId, TickerProvider,
@@ -215,6 +220,11 @@ struct SchedulerInner {
     /// ARE gate-visible (dirty registry / layout-affecting count), so
     /// re-arm wakes on a clean tree are the one case the gate may skip.
     external_frame_request: AtomicBool,
+    /// Typed frame registrations (KUI v2, ADR-047 rule 2).
+    registry: FrameRegistry,
+    /// The last `FiredDemand` handed back through `recycle`. The next `fire`
+    /// reuses it, so steady-state firing allocates nothing (PERF-41).
+    spare: Mutex<Option<FiredDemand>>,
 }
 
 /// Boxed per-frame callback invoked from [`SchedulerBinding::add_persistent`].
@@ -244,6 +254,8 @@ impl SchedulerBinding {
                 post_frame: Mutex::new(Vec::new()),
                 pending_layout: AtomicBool::new(false),
                 external_frame_request: AtomicBool::new(false),
+                registry: FrameRegistry::new(now),
+                spare: Mutex::new(None),
             },
         })
     }
@@ -273,6 +285,96 @@ impl SchedulerBinding {
     #[inline]
     pub fn redraw_signal(self: &Arc<Self>) -> super::RedrawSignal {
         super::RedrawSignal::from_scheduler(self.clone())
+    }
+
+    /// Register `f` to run on frames while the returned handle lives.
+    ///
+    /// `lane` names the work a firing needs, and `activity` says how the
+    /// window's activity policy treats it (ADR-047 rule 2). Neither has a
+    /// default. When `target` is `Some`, every firing marks that node on
+    /// `lane`. Registering only wakes the host; a firing is demand.
+    ///
+    /// `f` returns [`ControlFlow::Continue`] to fire next slot,
+    /// [`ControlFlow::WaitUntil`] to park until an instant, or
+    /// [`ControlFlow::Break`] to pause while keeping the closure for `resume`.
+    pub fn on_frame(
+        self: &Arc<Self>,
+        lane: Lane,
+        activity: Activity,
+        target: Option<ElementId>,
+        f: impl FnMut(&FrameInfo) -> ControlFlow + Send + 'static,
+    ) -> FrameRegistration {
+        let cell = self
+            .inner
+            .registry
+            .register(lane, activity, target, Box::new(f));
+        self.wake();
+        FrameRegistration::new(cell, Arc::downgrade(self))
+    }
+
+    /// Fire this slot's due registrations and drain its lane requests.
+    ///
+    /// The returned [`FiredDemand`] is the slot's demand; empty means a clean
+    /// slot. `fire` stamps `info.begin` as the current frame time. Hand the
+    /// value back with [`Self::recycle`].
+    pub fn fire(&self, info: &FrameInfo, activity: &ActivityState) -> FiredDemand {
+        *self.inner.current_frame_time.lock() = info.begin;
+        self.inner
+            .has_scheduled_frame
+            .store(false, Ordering::Release);
+        // Transitional (deleted with the ticker surface, demand-api Task 20):
+        // tickers that have not migrated yet still fire on every produce
+        // attempt.
+        self.fire_tickers(info.begin);
+        self.fire_persistents(info.begin);
+        let legacy = self.inner.tickers.lock().len();
+        let mut fired = self.inner.spare.lock().take().unwrap_or_default();
+        fired.clear();
+        let active = self.inner.registry.fire(info, activity, &mut fired);
+        crate::metrics::metrics().set_active_controllers((legacy + active) as u64);
+        fired
+    }
+
+    /// Return a [`FiredDemand`] so the next [`Self::fire`] reuses its buffers.
+    pub fn recycle(&self, fired: FiredDemand) {
+        *self.inner.spare.lock() = Some(fired);
+    }
+
+    /// The earliest instant a registration or lane request needs the host.
+    /// It is the current frame time for registrations due every slot, and the
+    /// deadline for parked ones. `None` when nothing is active: the window is
+    /// idle.
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.inner.registry.next_wake(self.current_frame_time())
+    }
+
+    /// This window's registrations by what they do next.
+    pub fn registration_stats(&self) -> RegistrationStats {
+        self.inner.registry.stats(self.current_frame_time())
+    }
+
+    /// Ask for a frame that does `lane`'s work: demand for the next slot.
+    /// Repeated requests coalesce into one host wake.
+    pub fn request_frame(&self, lane: Lane) {
+        self.inner.registry.request(lane);
+        self.wake();
+    }
+
+    /// Ask for an attributed relayout of `id` next slot. The layout pass walks
+    /// `id` up to its nearest relayout boundary (PERF-07); this is never a
+    /// full-tree relayout.
+    pub fn request_layout(&self, id: ElementId) {
+        self.inner.registry.request_layout(id);
+        self.wake();
+    }
+
+    /// Test pump: fire the slot that begins at `begin` for a key window.
+    #[cfg(test)]
+    pub(crate) fn fire_at(&self, begin: Instant) -> FiredDemand {
+        self.fire(
+            &frame_info_at(0, begin, self.frame_interval(), FrameKind::Animation),
+            &FOREGROUND,
+        )
     }
 
     /// Request the host produce another frame. Pings the redraw channel and
@@ -310,6 +412,13 @@ impl SchedulerBinding {
             // frame regardless of how many callers requested a redraw.
             let _ = self.inner.redraw_tx.try_send(());
         }
+    }
+
+    /// Wake the host without demand, coalesced per frame: the host runs a
+    /// produce attempt, fires what is due, and produces only if something
+    /// fired or is pending.
+    pub(crate) fn wake(&self) {
+        self.schedule_tick_frame();
     }
 
     /// Consume the external-frame-request latch (audit C6). Called once
@@ -367,7 +476,8 @@ impl SchedulerBinding {
     /// Number of currently registered tickers (active + paused).
     #[inline]
     pub fn transient_callback_count(&self) -> usize {
-        self.inner.tickers.lock().len()
+        let legacy = self.inner.tickers.lock().len();
+        legacy + self.registration_stats().firing()
     }
 
     /// Subset of [`Self::transient_callback_count`] that requested a layout
@@ -463,15 +573,13 @@ impl SchedulerBinding {
     /// post-frame callbacks via [`Self::handle_post_frame_callbacks`].
     pub fn handle_begin_frame(&self, frame_time: Instant) {
         self.transition_phase(SchedulerPhase::Idle, SchedulerPhase::TransientCallbacks);
-        *self.inner.current_frame_time.lock() = frame_time;
-        // Clear the scheduled-frame flag at the start of the frame; tickers
-        // that remain active will re-set it via
-        // `handle_post_frame_callbacks` if appropriate.
-        self.inner
-            .has_scheduled_frame
-            .store(false, Ordering::Release);
-        self.fire_tickers(frame_time);
-        self.fire_persistents(frame_time);
+        // Transitional (deleted with the ticker surface, demand-api Task 20):
+        // the legacy entry point runs `fire`, which also fires the tickers.
+        let fired = self.fire(
+            &frame_info_at(0, frame_time, self.frame_interval(), FrameKind::Animation),
+            &FOREGROUND,
+        );
+        self.recycle(fired);
         self.transition_phase(SchedulerPhase::TransientCallbacks, SchedulerPhase::Idle);
     }
 
@@ -540,7 +648,8 @@ impl SchedulerBinding {
     /// runtime and the binding never sees them.
     pub fn next_due_at(&self) -> Option<Instant> {
         let frame_time = self.current_frame_time();
-        self.inner
+        let legacy = self
+            .inner
             .tickers
             .lock()
             .values()
@@ -551,7 +660,13 @@ impl SchedulerBinding {
                 // the anchor if it ever exists.
                 None => t.started_at.unwrap_or(frame_time),
             })
-            .min()
+            .min();
+        // Transitional: registrations join the legacy tickers until the
+        // ticker surface is deleted.
+        match (legacy, self.next_wake()) {
+            (Some(legacy), Some(registered)) => Some(legacy.min(registered)),
+            (legacy, registered) => legacy.or(registered),
+        }
     }
 
     /// Register a ticker. Internal entry point called by [`Ticker::start`].
@@ -604,7 +719,8 @@ impl SchedulerBinding {
     /// active. Test harnesses use this to decide whether `pump_until_idle`
     /// should keep producing frames.
     pub fn has_bounded_tickers(&self) -> bool {
-        self.inner.tickers.lock().values().any(|t| !t.is_continuous)
+        let legacy = self.inner.tickers.lock().values().any(|t| !t.is_continuous);
+        legacy || self.registration_stats().finite > 0
     }
 
     fn remove_persistent(&self, id: u64) {
@@ -740,3 +856,6 @@ impl TickerProvider for Arc<SchedulerBinding> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod frame_tests;

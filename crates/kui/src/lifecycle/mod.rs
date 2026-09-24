@@ -42,9 +42,10 @@ use tokio::task::JoinHandle;
 
 use crate::animation::{Animation, AnimationExt, ListenerHandle};
 use crate::component::{AnyElement, ComponentServices, OverlayProviderRegistry};
+use crate::frame::{Activity, ControlFlow, FrameInfo, Lane};
 use crate::interaction::ElementId;
 use crate::reactive::DirtyRegistry;
-use crate::scheduler::{RedrawSignal, SchedulerBinding};
+use crate::scheduler::{FrameRegistration, RedrawSignal, SchedulerBinding};
 
 mod cancellable;
 mod runtime;
@@ -235,6 +236,33 @@ impl MountContext {
     #[inline]
     pub fn current_element_id(&self) -> Option<ElementId> {
         self.current_element_id
+    }
+
+    /// Register `f` to run on frames while the returned handle lives, marking
+    /// the element being mounted on `lane` each time it fires.
+    ///
+    /// `lane` and `activity` are required (ADR-047 rule 2); a registration
+    /// without a lane does not compile. Registering is not demand, but a
+    /// firing is. `f` returns [`ControlFlow::Continue`] to fire next slot,
+    /// [`ControlFlow::WaitUntil`] to park until an instant, or
+    /// [`ControlFlow::Break`] to pause. The handle's `resume` restarts the same
+    /// closure. Outside `on_mount`, where there is no current element, the
+    /// registration has no target and marks nothing itself.
+    pub fn on_frame(
+        &self,
+        lane: Lane,
+        activity: Activity,
+        f: impl FnMut(&FrameInfo) -> ControlFlow + Send + 'static,
+    ) -> FrameRegistration {
+        self.scheduler()
+            .on_frame(lane, activity, self.current_element_id, f)
+    }
+
+    /// Ask for an attributed relayout of `id` next slot (PERF-07). The layout
+    /// pass walks `id` up to its nearest relayout boundary; this is never a
+    /// full-tree relayout.
+    pub fn request_layout(&self, id: ElementId) {
+        self.scheduler().request_layout(id);
     }
 
     /// Mount `element` and all of its descendants through the framework's
