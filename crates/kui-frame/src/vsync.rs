@@ -113,8 +113,8 @@ pub const fn sanitize_period(period: Duration) -> Duration {
 /// thread (`link_thread::LinkThread`) polls it at
 /// [`VsyncSource::next_deadline`]. A late poll delivers one tick, for the
 /// latest grid point at or before `now`; the points it missed are skipped,
-/// never queued. `start` anchors the grid on `Instant::now()`, the one clock
-/// read in this crate outside [`SystemClock`](crate::SystemClock).
+/// never queued. `start` anchors the grid on `Instant::now()`; the crate doc
+/// lists every clock read in this crate.
 pub struct DeadlineGrid {
     period: Duration,
     sink: Arc<dyn LinkSink>,
