@@ -251,11 +251,12 @@ fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::{DeadlineGrid, LinkTick};
+    use crate::{DeadlineGrid, LinkTick, VsyncKind};
 
     #[derive(Default)]
     struct Log {
@@ -295,6 +296,40 @@ mod tests {
 
     fn idle_source(log: &Arc<Log>) -> Box<dyn VsyncSource> {
         Box::new(DeadlineGrid::new(Duration::from_millis(8), log.clone()))
+    }
+
+    /// A source that ticks from an OS callback, as a display link does: the
+    /// link thread never polls it, so only its `stop` ends its ticks.
+    struct CallbackSource(Arc<AtomicBool>);
+
+    impl VsyncSource for CallbackSource {
+        fn start(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+
+        fn stop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+
+        fn is_running(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn kind(&self) -> VsyncKind {
+            VsyncKind::ViewDisplayLink
+        }
+    }
+
+    /// Whether `done` holds within 2 s.
+    fn wait_until(done: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(2);
+        while !done() {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        true
     }
 
     #[test]
@@ -406,5 +441,58 @@ mod tests {
     #[test]
     fn the_global_link_thread_is_one_thread() {
         assert!(std::ptr::eq(LinkThread::global(), LinkThread::global()));
+    }
+
+    #[test]
+    fn set_period_reaches_the_source() {
+        let thread = LinkThread::spawn("kui-link-test-period");
+        let log = Arc::new(Log::default());
+        let handle = thread.register(
+            Box::new(DeadlineGrid::new(Duration::from_millis(4), log.clone())),
+            log.clone(),
+        );
+        let period = Duration::from_millis(6);
+        handle.set_period(period);
+        handle.start();
+        assert!(wait_until(|| log.tick_count() >= 1), "the grid ticks");
+        handle.stop();
+        let first = log.ticks.lock().expect("ticks")[0];
+        assert_eq!(first.period, period);
+        assert_eq!(first.target - first.timestamp, period);
+    }
+
+    #[test]
+    fn dropping_the_handle_stops_a_callback_source() {
+        let thread = LinkThread::spawn("kui-link-test-callback-drop");
+        let running = Arc::new(AtomicBool::new(false));
+        let handle = thread.register(
+            Box::new(CallbackSource(running.clone())),
+            Arc::new(Log::default()),
+        );
+        handle.start();
+        assert!(wait_until(|| running.load(Ordering::SeqCst)), "started");
+        drop(handle);
+        assert!(
+            wait_until(|| !running.load(Ordering::SeqCst)),
+            "a dropped handle stops its source"
+        );
+    }
+
+    #[test]
+    fn dropping_the_thread_stops_its_running_sources() {
+        let thread = LinkThread::spawn("kui-link-test-shutdown");
+        let running = Arc::new(AtomicBool::new(false));
+        let handle = thread.register(
+            Box::new(CallbackSource(running.clone())),
+            Arc::new(Log::default()),
+        );
+        handle.start();
+        assert!(wait_until(|| running.load(Ordering::SeqCst)), "started");
+        drop(thread);
+        assert!(
+            wait_until(|| !running.load(Ordering::SeqCst)),
+            "shutting the thread down stops a running source"
+        );
+        drop(handle);
     }
 }
