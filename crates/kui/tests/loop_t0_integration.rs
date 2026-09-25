@@ -11,9 +11,10 @@
 //!   than it (2 or more events in the previous slot) and content demand (a
 //!   lane request, a state write through the `STATE` wake) produce at the
 //!   L(k) deadline the loop arms on its link;
-//! - while the pointer is active an animation waits for L(k), so a pointer
-//!   event at the tick renders at once in a frame that fires the animation;
-//!   an idle pointer leaves the animation at its tick;
+//! - while the pointer is active (an event in the previous two slots, or
+//!   its next event may land before L(k)) an animation waits for L(k), so a
+//!   pointer event at the tick renders at once in a frame that fires the
+//!   animation; an idle pointer leaves the animation at its tick;
 //! - occlusion stops frames and the link, and exposure produces one frame;
 //! - `FrameIntervalChanged` reaches the link and the next frame's period;
 //! - a transient present skip re-produces (`RETRY`);
@@ -217,6 +218,18 @@ impl Manual {
         for _ in 0..ms {
             self.step_ms();
         }
+    }
+
+    /// Step onto the next tick exactly and deliver it, also from off the
+    /// millisecond grid (after `fire_armed`). No deadline may be armed
+    /// before it: the jump would skip it.
+    fn step_to_next_tick(&mut self) {
+        let tick_at = self.base + PERIOD * self.next_tick;
+        let armed = self.link.lock().armed;
+        assert!(armed.is_none_or(|at| at >= tick_at), "{armed:?}");
+        self.clock.set(tick_at - Duration::from_millis(1));
+        self.step_ms();
+        assert_eq!(self.now(), tick_at);
     }
 
     fn send(&mut self, event: WindowEvent) {
@@ -609,19 +622,24 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
         frames += 1;
     }
 
-    // The pointer stops. The slot after its last event still waits for
-    // L(k); the one after that is back at its tick.
-    run.steps(8);
-    assert_eq!(run.harness.probe().frames.len(), frames);
-    let fired_at = run.fire_armed();
+    // The pointer stops. The two slots after its last event still wait for
+    // L(k), for an event that could come; the one after them is back at
+    // its tick.
+    for waited in 0..2 {
+        run.step_to_next_tick();
+        let tick = run.now();
+        assert_eq!(run.harness.probe().frames.len(), frames + waited);
+        let fired_at = run.fire_armed();
+        assert!(fired_at > tick, "{fired_at:?}");
+        let state = run.harness.probe();
+        assert_eq!(state.frames.len(), frames + waited + 1, "{state:?}");
+        let frame = state.frames[frames + waited];
+        assert_eq!((frame.at, frame.kind), (fired_at, FrameKind::Animation));
+    }
+    run.step_to_next_tick();
     let state = run.harness.probe();
-    assert_eq!(state.frames.len(), frames + 1, "{state:?}");
-    let frame = state.frames[frames];
-    assert_eq!((frame.at, frame.kind), (fired_at, FrameKind::Animation));
-    run.steps(8);
-    let state = run.harness.probe();
-    assert_eq!(state.frames.len(), frames + 2, "{state:?}");
-    let frame = state.frames[frames + 1];
+    assert_eq!(state.frames.len(), frames + 3, "{state:?}");
+    let frame = state.frames[frames + 2];
     assert_eq!((frame.at, frame.kind), (run.now(), FrameKind::Animation));
     assert_eq!(
         fired_kinds().last(),

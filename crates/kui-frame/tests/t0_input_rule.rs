@@ -2,16 +2,18 @@
 //! produces at once when its slot is free; while it arrives faster than the
 //! refresh rate (2 or more events in the previous slot) the slot's one frame
 //! waits for L(k) = V(k+1) − (p95(u+h+r+g) + m) and takes the newest event.
-//! An event whose slot another frame took waits in the next slot for its
-//! successor when that lands before L(k), so a pointer at the refresh rate
-//! never locks one slot behind. Registration (animation) frames wait for
-//! L(k) while the pointer is active (an event in the previous slot), so a
-//! pointer event before L(k) produces at once in the animation's frame; an
-//! idle pointer leaves them at the tick. Key input is immediate;
-//! content-only demand produces at L(k); input frames never pipeline. At
-//! 120 Hz injection both rules meet the K-latency gate over a phase sweep,
-//! beside nothing, a content feed or an animation, and no event lags a full
-//! slot.
+//! An event waits for its successor instead when that may land before L(k)
+//! in the slot its frame would take (predicted from the pointer's smoothed
+//! cadence, no later than T, give or take its jitter), so a pointer never
+//! locks one slot behind. Registration (animation) frames wait for L(k)
+//! while the pointer is active (an event in the previous two slots, or its
+//! next event may land before L(k)), so a pointer event before L(k)
+//! produces at once in the animation's frame; an idle pointer leaves them at
+//! the tick. Key input is immediate; content-only demand produces at L(k);
+//! input frames never pipeline. Over phase sweeps beside nothing, a content
+//! feed or an animation, under both rules: at 60, 100 and 120 Hz injection
+//! the K-latency gate holds, and at those rates and 125 Hz, jittered by up
+//! to ±1 ms, no event lags a full slot.
 
 mod common;
 
@@ -35,6 +37,9 @@ const PHASE_STEP: Duration = Duration::from_micros(250);
 const CONTENT_EVERY: Duration = Duration::from_millis(20);
 
 const HZ_1000: Duration = Duration::from_millis(1);
+const HZ_240: Duration = Duration::from_nanos(4_166_667);
+const HZ_125: Duration = Duration::from_millis(8);
+const HZ_100: Duration = Duration::from_millis(10);
 
 /// L(k) once the estimator holds `WORK` (reported as u; h = r = g = 0).
 fn warm_latch(sim: &Sim, k: u64) -> Instant {
@@ -86,8 +91,152 @@ enum Beside {
     Animation,
 }
 
-/// 120 Hz injection: one pointer event per slot at V(k) + φ, for φ from 0
-/// to T in `PHASE_STEP`s, beside nothing, a content feed or an animation.
+/// A pointer sweep's injection: one event every `every` from V(20) + φ
+/// until V(220), each moved by up to ±`jitter` (a fixed pseudo-random
+/// sequence), for φ from 0 to T in `PHASE_STEP`s.
+#[derive(Clone, Copy, Debug)]
+struct Injection {
+    every: Duration,
+    jitter: Duration,
+}
+
+impl Injection {
+    const fn periodic(every: Duration) -> Self {
+        Self {
+            every,
+            jitter: Duration::ZERO,
+        }
+    }
+
+    fn events(self, sim: &Sim, phase: Duration) -> Vec<Instant> {
+        let (from, to) = (sim.vsync(20) + phase, sim.vsync(220));
+        let jitter_ns = u64::try_from(self.jitter.as_nanos()).unwrap();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        std::iter::successors(Some(from), |at| Some(*at + self.every))
+            .take_while(|at| *at < to)
+            .map(|at| {
+                if jitter_ns == 0 {
+                    return at;
+                }
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let offset = Duration::from_nanos((seed >> 33) % (2 * jitter_ns + 1));
+                at + offset - self.jitter
+            })
+            .collect()
+    }
+}
+
+/// One phase sweep's outcome, from slot 40 on (the estimate is warm there:
+/// L(k) = V(k) + 5.833 ms).
+struct Sweep {
+    /// One line per phase: its p50 and p99, flagged when the p99 is over
+    /// the gate or an event lags a full slot.
+    report: Vec<String>,
+    /// Every phase's input→produce latencies, sorted.
+    pooled: Vec<Duration>,
+    /// Whether some phase's p99 is over the gate.
+    over: bool,
+    /// Events, over the sweep, that lag a full slot: one before L(k) must
+    /// land on V(k+1), one after it on V(k+2) at the latest.
+    lagged: usize,
+}
+
+impl Sweep {
+    fn run(rule: InputRule, beside: Beside, injection: Injection) -> Self {
+        let mut report = Vec::new();
+        let mut pooled = Vec::new();
+        let (mut over, mut lagged_total) = (false, 0);
+        let mut phase = Duration::ZERO;
+        while phase < T120 {
+            let mut sim = Sim::steady(300);
+            sim.sched.set_input_rule(rule);
+            sim.work = WORK;
+            if beside == Beside::Animation {
+                sim.animate_forever();
+            }
+            let events = injection.events(&sim, phase);
+            for &at in &events {
+                sim.pointer(at);
+            }
+            if beside == Beside::ContentFeed {
+                let (mut at, to) = (sim.vsync(20) + Duration::from_micros(100), sim.vsync(220));
+                while at < to {
+                    sim.content(at);
+                    at += CONTENT_EVERY;
+                }
+            }
+            let end = sim.vsync(240);
+            sim.run_until(end);
+            assert!(sim.published_per_slot().values().all(|n| *n == 1));
+            let mut latencies = Vec::new();
+            let mut lagged = 0;
+            for &at in &events {
+                let k = u64::try_from(sim.physical_slot(at)).unwrap();
+                if k < 40 {
+                    continue;
+                }
+                let frame = taking_frame(&sim, at);
+                latencies.push(frame.at - at + WORK);
+                let latest = if at < warm_latch(&sim, k) {
+                    sim.vsync(k + 1)
+                } else {
+                    sim.vsync(k + 2)
+                };
+                if frame.info.target > latest {
+                    lagged += 1;
+                }
+            }
+            latencies.sort_unstable();
+            let (p50, p99) = (percentile(&latencies, 0.50), percentile(&latencies, 0.99));
+            let phase_over = p99 > GATE_P99;
+            over |= phase_over;
+            lagged_total += lagged;
+            report.push(format!(
+                "φ {phase:?}: p50 {p50:?}, p99 {p99:?}{}{}",
+                if phase_over {
+                    "  <- p99 over the gate"
+                } else {
+                    ""
+                },
+                if lagged == 0 {
+                    String::new()
+                } else {
+                    format!("  <- {lagged} events lag a full slot")
+                }
+            ));
+            pooled.extend(latencies);
+            phase += PHASE_STEP;
+        }
+        assert_eq!(report.len(), 34, "φ = 0, 0.25 ms, …, 8.25 ms");
+        pooled.sort_unstable();
+        eprintln!(
+            "{rule:?} beside {beside:?}, {injection:?}: over the sweep p50 {:?}, p99 {:?}, \
+             max {:?}; {lagged_total} of {} events lag a full slot",
+            percentile(&pooled, 0.50),
+            percentile(&pooled, 0.99),
+            pooled[pooled.len() - 1],
+            pooled.len()
+        );
+        Self {
+            report,
+            pooled,
+            over,
+            lagged: lagged_total,
+        }
+    }
+
+    fn p50(&self) -> Duration {
+        percentile(&self.pooled, 0.50)
+    }
+
+    fn p99(&self) -> Duration {
+        percentile(&self.pooled, 0.99)
+    }
+}
+
+/// The K-latency gate over a phase sweep, and no event lags a full slot.
 ///
 /// - p99 holds at every phase, since a phase-locked injector sits at one φ.
 /// - p50 and p99 hold over the whole sweep, the drifting injector AT-02
@@ -96,79 +245,57 @@ enum Beside {
 ///   k+1's frame at its start, T − φ later (2 to 3.5 ms at φ from L(k) to
 ///   T − 1 ms), and each later event then does the same. Produced at once
 ///   after L(k), it would reach the same vsync, V(k+2).
-/// - No event lags a full slot: one before L(k) lands on V(k+1), one after
-///   it on V(k+2) at the latest.
-fn assert_one_event_per_slot_meets_the_gate(rule: InputRule, beside: Beside) {
-    let mut report = Vec::new();
-    let mut failed = false;
-    let mut pooled = Vec::new();
-    let mut phase = Duration::ZERO;
-    while phase < T120 {
-        let mut sim = Sim::steady(300);
-        sim.sched.set_input_rule(rule);
-        sim.work = WORK;
-        if beside == Beside::Animation {
-            sim.animate_forever();
-        }
-        let events: Vec<Instant> = (20..220).map(|k| sim.vsync(k) + phase).collect();
-        for &at in &events {
-            sim.pointer(at);
-        }
-        if beside == Beside::ContentFeed {
-            let (mut at, to) = (sim.vsync(20) + Duration::from_micros(100), sim.vsync(220));
-            while at < to {
-                sim.content(at);
-                at += CONTENT_EVERY;
-            }
-        }
-        let end = sim.vsync(240);
-        sim.run_until(end);
-        assert!(sim.published_per_slot().values().all(|n| *n == 1));
-        // From slot 40 on the estimate is warm: L(k) = V(k) + 5.833 ms.
-        let mut latencies = Vec::new();
-        let mut lagged = Vec::new();
-        for (k, &at) in (40..).zip(&events[20..]) {
-            let frame = taking_frame(&sim, at);
-            latencies.push(frame.at - at + WORK);
-            let latest = if at < warm_latch(&sim, k) {
-                sim.vsync(k + 1)
-            } else {
-                sim.vsync(k + 2)
-            };
-            if frame.info.target > latest {
-                lagged.push(k);
-            }
-        }
-        latencies.sort_unstable();
-        let (p50, p99) = (percentile(&latencies, 0.50), percentile(&latencies, 0.99));
-        let over = p99 > GATE_P99;
-        failed |= over || !lagged.is_empty();
-        report.push(format!(
-            "φ {phase:?}: p50 {p50:?}, p99 {p99:?}{}{}",
-            if over { "  <- p99 over the gate" } else { "" },
-            if lagged.is_empty() {
-                String::new()
-            } else {
-                format!("  <- {} events lag a full slot", lagged.len())
-            }
-        ));
-        pooled.extend(latencies);
-        phase += PHASE_STEP;
-    }
-    assert_eq!(report.len(), 34, "φ = 0, 0.25 ms, …, 8.25 ms");
-    pooled.sort_unstable();
-    let (p50, p99) = (percentile(&pooled, 0.50), percentile(&pooled, 0.99));
-    failed |= p50 > GATE_P50 || p99 > GATE_P99;
-    eprintln!(
-        "{rule:?} beside {beside:?}: over the sweep p50 {p50:?}, p99 {p99:?}, max {:?}",
-        pooled[pooled.len() - 1]
-    );
+fn assert_the_sweep_meets_the_gate(rule: InputRule, beside: Beside, injection: Injection) {
+    let sweep = Sweep::run(rule, beside, injection);
+    let (p50, p99) = (sweep.p50(), sweep.p99());
     assert!(
-        !failed,
-        "{rule:?} beside {beside:?}: over the sweep p50 {p50:?} (gate {GATE_P50:?}), \
-         p99 {p99:?} (gate {GATE_P99:?}); per phase:\n{}",
-        report.join("\n")
+        !sweep.over && sweep.lagged == 0 && p50 <= GATE_P50 && p99 <= GATE_P99,
+        "{rule:?} beside {beside:?}, {injection:?}: over the sweep p50 {p50:?} (gate \
+         {GATE_P50:?}), p99 {p99:?} (gate {GATE_P99:?}), {} events lag a full slot; per \
+         phase:\n{}",
+        sweep.lagged,
+        sweep.report.join("\n")
     );
+}
+
+/// 120 Hz injection: one pointer event per slot at V(k) + φ.
+fn assert_one_event_per_slot_meets_the_gate(rule: InputRule, beside: Beside) {
+    assert_the_sweep_meets_the_gate(rule, beside, Injection::periodic(T120));
+}
+
+/// No event lags a full slot over a phase sweep, and p50 holds. p99 cannot
+/// hold for every injection. Slightly faster than the refresh rate
+/// (125 Hz), the pointer's phase drifts across L(k) once every 25 slots,
+/// and the event that waits for its successor there carries that wait (up
+/// to 8 ms) in its input→produce latency. With receipt jitter, an event
+/// whose successor may land before L(k) waits the same way. Either still
+/// lands on the vsync it could make.
+fn assert_no_event_lags_a_full_slot(rule: InputRule, beside: Beside, injection: Injection) {
+    let sweep = Sweep::run(rule, beside, injection);
+    let p50 = sweep.p50();
+    assert!(
+        sweep.lagged == 0 && p50 <= GATE_P50,
+        "{rule:?} beside {beside:?}, {injection:?}: over the sweep p50 {p50:?} (gate \
+         {GATE_P50:?}), {} events lag a full slot; per phase:\n{}",
+        sweep.lagged,
+        sweep.report.join("\n")
+    );
+}
+
+/// Pointer rates at and below the refresh rate that a phase sweep injects:
+/// 60, 100, 120 and 125 Hz.
+const RATES: [Duration; 4] = [T60, HZ_100, T120, HZ_125];
+
+/// Every rate at or below the refresh rate, jittered by up to ±`jitter`,
+/// under both rules, beside nothing, a content feed or an animation.
+fn assert_a_jittered_pointer_never_lags_a_full_slot(jitter: Duration) {
+    for every in RATES {
+        for rule in [InputRule::LateLatch, InputRule::Bypass] {
+            for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
+                assert_no_event_lags_a_full_slot(rule, beside, Injection { every, jitter });
+            }
+        }
+    }
 }
 
 #[test]
@@ -202,11 +329,147 @@ fn the_bypass_rule_over_an_animation_meets_the_latency_gate_over_a_phase_sweep()
 }
 
 #[test]
+fn a_125_hz_pointer_never_lags_a_full_slot_over_a_phase_sweep() {
+    // The most common USB mouse rate, one event every 8 ms on a 120 Hz
+    // display: its phase drifts 0.33 ms per slot across L(k). The event
+    // just after L(k-1) rides slot k's frame, and its successor lands 8 ms
+    // later, before L(k): that frame must wait for it, or the successor
+    // finds slot k taken and lands one vsync late.
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
+            assert_no_event_lags_a_full_slot(rule, beside, Injection::periodic(HZ_125));
+        }
+    }
+}
+
+#[test]
+fn a_pointer_below_the_refresh_rate_meets_the_latency_gate_over_a_phase_sweep() {
+    // 60 Hz and 100 Hz leave a slot without an event every 2 or 6 slots.
+    // The animation must still wait for L(k) there, or it takes the slot at
+    // its tick and the next event rides the slot after.
+    for injection in [T60, HZ_100].map(Injection::periodic) {
+        for rule in [InputRule::LateLatch, InputRule::Bypass] {
+            for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
+                assert_the_sweep_meets_the_gate(rule, beside, injection);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_jittered_pointer_never_lags_a_full_slot_over_a_phase_sweep() {
+    // Receipt jitter moves events across L(k), so a successor predicted
+    // just after L(k) can land just before it, and across the slot
+    // boundary, which leaves some slots without an event. The successor
+    // window widens by the pointer's own jitter to cover both.
+    assert_a_jittered_pointer_never_lags_a_full_slot(Duration::from_micros(300));
+}
+
+#[test]
+fn a_badly_jittered_pointer_never_lags_a_full_slot_over_a_phase_sweep() {
+    assert_a_jittered_pointer_never_lags_a_full_slot(Duration::from_millis(1));
+}
+
+#[test]
+fn a_jittered_pointer_faster_than_the_refresh_rate_never_lags_a_full_slot_over_a_phase_sweep() {
+    // 240 Hz: with jitter a slot sometimes gets one event, so the next is
+    // not fast. Its first event must still wait when the second may land
+    // before L(k). Each frame waits for L(k) or for the last event before
+    // it, so p50 over every event is not the gate's measure: the gate reads
+    // the newest event (`a_fast_pointer_meets_the_latency_gate_from_its_newest_event`).
+    for jitter in [Duration::from_micros(300), Duration::from_millis(1)] {
+        for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
+            let injection = Injection {
+                every: HZ_240,
+                jitter,
+            };
+            let sweep = Sweep::run(InputRule::LateLatch, beside, injection);
+            assert_eq!(
+                sweep.lagged,
+                0,
+                "beside {beside:?}, {injection:?}: events lag a full slot; per phase:\n{}",
+                sweep.report.join("\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_slow_pointer_that_speeds_up_does_not_lock_one_slot_behind() {
+    // A 60 Hz pointer (every other slot at V(k) + 2 ms) until slot 40, whose
+    // slot a key press takes first, then 120 Hz. Its cadence says the next
+    // event is 2 periods away, but a successor is never predicted later
+    // than one: slot 41's frame waits for the event at V(41) + 2 ms, the
+    // first at the new rate, and both land on V(42). The change of rate
+    // widens the jitter envelope, so for a few slots each frame waits for
+    // L(k); once it decays, each produces at its event.
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        let mut sim = Sim::steady(300);
+        sim.sched.set_input_rule(rule);
+        sim.work = WORK;
+        let phase = Duration::from_millis(2);
+        for k in (20..=40).step_by(2).chain(41..80) {
+            let at = sim.vsync(k) + phase;
+            sim.pointer(at);
+        }
+        let key = sim.vsync(40) + Duration::from_micros(1_500);
+        sim.key(key);
+        let end = sim.vsync(100);
+        sim.run_until(end);
+        assert_eq!(frame_in(&sim, 40).at, key, "{rule:?}");
+        let first = sim.vsync(40) + phase;
+        assert_eq!(
+            taking_frame(&sim, first).info.target,
+            sim.vsync(42),
+            "{rule:?}"
+        );
+        for k in 41..80 {
+            let at = sim.vsync(k) + phase;
+            let frame = taking_frame(&sim, at);
+            assert_eq!(frame.info.target, sim.vsync(k + 1), "{rule:?}, slot {k}");
+            if k >= 60 {
+                assert_eq!(frame.at, at, "{rule:?}, slot {k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pointer_that_resumes_after_a_pause_does_not_lock_one_slot_behind() {
+    // Beside an animation the pointer pauses from slot 40 to 80, so slot
+    // 80's animation takes its tick and the event at V(80) + 2 ms rides
+    // slot 81's frame. A gap of 40 slots is a pause, so the cadence starts
+    // over and predicts the successor one period later: slot 81's frame
+    // waits for the event at V(81) + 2 ms and takes both.
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        let mut sim = Sim::steady(300);
+        sim.sched.set_input_rule(rule);
+        sim.work = WORK;
+        sim.animate_forever();
+        let phase = Duration::from_millis(2);
+        for k in (20..40).chain(80..120) {
+            let at = sim.vsync(k) + phase;
+            sim.pointer(at);
+        }
+        let end = sim.vsync(140);
+        sim.run_until(end);
+        let frame = frame_in(&sim, 80);
+        assert_eq!(frame.at, sim.vsync(80), "{rule:?}");
+        assert_eq!(frame.info.kind, FrameKind::Animation, "{rule:?}");
+        for k in 81..120 {
+            let frame = frame_in(&sim, k);
+            assert_eq!(frame.at, sim.vsync(k) + phase, "{rule:?}, slot {k}");
+            assert_eq!(frame.info.target, sim.vsync(k + 1), "{rule:?}, slot {k}");
+        }
+    }
+}
+
+#[test]
 fn a_pointer_event_before_the_latch_point_rides_the_animation_frame() {
-    // A live chart under a crosshair: while the pointer is active (an event
-    // in the previous slot) the animation's frame waits for L(k), so the
-    // pointer event at V(k) + 2 ms produces at once and the same frame
-    // fires the animation. One frame per slot, at the event.
+    // A live chart under a crosshair: while the pointer is active the
+    // animation's frame waits for L(k), so the pointer event at V(k) + 2 ms
+    // produces at once and the same frame fires the animation. One frame
+    // per slot, at the event.
     let mut sim = Sim::steady(300);
     sim.work = WORK;
     sim.animate_forever();
@@ -246,13 +509,15 @@ fn an_idle_pointer_leaves_animation_frames_at_their_tick() {
         assert_eq!(frame.at, sim.vsync(k), "slot {k}");
         assert_eq!(frame.info.kind, FrameKind::Animation, "slot {k}");
     }
-    // The slot after the last event still waits for L(k), for an event that
-    // could come.
-    let frame = frame_in(&sim, 100);
-    assert_eq!(frame.at, warm_latch(&sim, 100));
-    assert_eq!(frame.info.kind, FrameKind::Animation);
-    // A quiet slot later, the animation is back at its tick.
-    for k in 101..160 {
+    // The two slots after the last event still wait for L(k), for an event
+    // that could come (a pointer below the refresh rate skips slots).
+    for k in [100, 101] {
+        let frame = frame_in(&sim, k);
+        assert_eq!(frame.at, warm_latch(&sim, k), "slot {k}");
+        assert_eq!(frame.info.kind, FrameKind::Animation, "slot {k}");
+    }
+    // Two quiet slots later, the animation is back at its tick.
+    for k in 102..160 {
         let frame = frame_in(&sim, k);
         assert_eq!(frame.at, sim.vsync(k), "slot {k}");
         assert_eq!(frame.info.kind, FrameKind::Animation, "slot {k}");
