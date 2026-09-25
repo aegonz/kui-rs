@@ -81,6 +81,10 @@ pub trait VsyncSource: Send {
     /// nothing. Called by the source's driver (the link thread in the app).
     /// The default does nothing: a source that ticks from an OS callback is
     /// never polled.
+    ///
+    /// After a poll at `now`, [`Self::next_deadline`] must be `None` or later
+    /// than `now`: the link thread polls again as soon as it is due, so a
+    /// deadline left at or before `now` spins that thread.
     fn poll(&mut self, _now: Instant) {}
 
     /// The display's refresh period changed.
