@@ -8,6 +8,7 @@
 //! own `LinkControl`) or use the process link thread.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::LinkControl;
@@ -19,9 +20,10 @@ use winit::window::{CursorGrabMode, CursorIcon};
 use crate::event::{
     ControlChannelsTx, WindowEvent, WindowEventTx, create_control_channels, create_window_channel,
 };
-use crate::graphics::{SurfaceFrameOutcome, SurfaceFrameStatus};
+use crate::graphics::{SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus};
 use crate::layout::Size;
 use crate::render::FrameSnapshot;
+use crate::scheduler::SchedulerBinding;
 use crate::view_host::{ViewContainer, ViewFactory};
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
@@ -39,6 +41,8 @@ pub struct ProducedFrame {
     pub kind: FrameKind,
     /// The loop's clock sample for the step.
     pub at: Instant,
+    /// The frame's refresh period (`FrameInfo::period`).
+    pub period: Duration,
     /// `false` for a clean step.
     pub published: bool,
 }
@@ -68,6 +72,8 @@ pub struct ProbeState {
     pub link_ticks: u64,
     /// Wakes that carried an armed deadline.
     pub deadlines: u64,
+    /// Wakes that carried a render-thread retry request.
+    pub retries: u64,
     /// Whether the loop is in its wait now.
     pub parked: bool,
     /// Every step, in order.
@@ -92,10 +98,11 @@ impl LoopProbe {
         self.state.lock().events_processed += count;
     }
 
-    pub(crate) fn wake(&self, link: bool, deadline: bool) {
+    pub(crate) fn wake(&self, link: bool, deadline: bool, retry: bool) {
         let mut state = self.state.lock();
         state.link_ticks += u64::from(link);
         state.deadlines += u64::from(deadline);
+        state.retries += u64::from(retry);
     }
 
     pub(crate) fn produced(&self, frame: ProducedFrame) {
@@ -165,10 +172,13 @@ struct Sent {
 /// A running window frame loop with a null host and a counting presenter.
 pub struct LoopHarness {
     runtime: tokio::runtime::Runtime,
-    events: WindowEventTx,
+    /// `None` once [`Self::close`] dropped it.
+    events: Option<WindowEventTx>,
     wake: Arc<WakeSlot>,
+    scheduler: Arc<SchedulerBinding>,
     probe: Arc<LoopProbe>,
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
+    transient_skips: Arc<AtomicU32>,
     shutdown: CancellationToken,
     join: Option<tokio::task::JoinHandle<()>>,
     _control: ControlChannelsTx,
@@ -186,9 +196,11 @@ impl LoopHarness {
             .expect("loop harness runtime");
         let container =
             ViewContainer::new(view, runtime.handle().clone(), Arc::clone(&config.wake));
+        let scheduler = Arc::clone(container.scheduler());
         let (events, event_rx) = create_window_channel();
         let (control, _control_rx) = create_control_channels();
         let presented = Arc::new(Mutex::new(Vec::new()));
+        let transient_skips = Arc::new(AtomicU32::new(0));
         let id = WindowId::next();
         let session_id = WindowSessionId::next();
         #[cfg(feature = "metrics")]
@@ -204,6 +216,7 @@ impl LoopHarness {
         let render_thread = RenderThread::spawn_with(
             CountingPresenter {
                 presented: Arc::clone(&presented),
+                transient_skips: Arc::clone(&transient_skips),
             },
             id,
             Arc::clone(&config.wake),
@@ -233,10 +246,12 @@ impl LoopHarness {
         let join = runtime.spawn(Box::pin(task.run(shutdown.clone())));
         Self {
             runtime,
-            events,
+            events: Some(events),
             wake: config.wake,
+            scheduler,
             probe,
             presented,
+            transient_skips,
             shutdown,
             join: Some(join),
             _control: control,
@@ -246,8 +261,25 @@ impl LoopHarness {
 
     /// Send a window event.
     pub fn send(&mut self, event: WindowEvent) {
-        self.events.send(event).expect("window event channel open");
+        self.events
+            .as_ref()
+            .expect("window event channel open")
+            .send(event)
+            .expect("window event channel open");
         self.sent.events_processed += 1;
+    }
+
+    /// The window's scheduler binding, for frame requests from outside the
+    /// loop.
+    pub fn scheduler(&self) -> &Arc<SchedulerBinding> {
+        &self.scheduler
+    }
+
+    /// Skip the next `count` presents transiently, as a lost or outdated
+    /// swap chain does. The render thread then asks the loop for a
+    /// re-produce (`WakeReason::RETRY`).
+    pub fn skip_presents(&self, count: u32) {
+        self.transient_skips.store(count, Ordering::SeqCst);
     }
 
     /// Deliver a link tick, as the link thread would.
@@ -288,6 +320,16 @@ impl LoopHarness {
             .unwrap_or_else(|| panic!("fewer than {count} frames within {timeout:?}"))
     }
 
+    /// Wait until `done` holds. Panics after `timeout`.
+    pub fn wait_until(&self, timeout: Duration, done: impl Fn(&ProbeState) -> bool) -> ProbeState {
+        self.probe.wait_until(timeout, done).unwrap_or_else(|| {
+            panic!(
+                "the frame loop's report did not reach the condition within {timeout:?}: {:?}",
+                self.probe.snapshot()
+            )
+        })
+    }
+
     /// A copy of the loop's report.
     pub fn probe(&self) -> ProbeState {
         self.probe.snapshot()
@@ -317,6 +359,15 @@ impl LoopHarness {
             self.runtime.block_on(join).expect("window task");
         }
     }
+
+    /// Close the window's event channel, as the main thread does when the
+    /// window closes, and join the loop without cancelling it.
+    pub fn close(mut self) {
+        self.events = None;
+        if let Some(join) = self.join.take() {
+            self.runtime.block_on(join).expect("window task");
+        }
+    }
 }
 
 impl Drop for LoopHarness {
@@ -337,16 +388,25 @@ impl WindowHost for NullHost {
     fn set_cursor_grab(&self, _mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
         Ok(())
     }
-
-    fn request_redraw(&self) {}
 }
 
 struct CountingPresenter {
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
+    /// Presents still to skip transiently ([`LoopHarness::skip_presents`]).
+    transient_skips: Arc<AtomicU32>,
 }
 
 impl PresentFrame for CountingPresenter {
     fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+        let skip = self
+            .transient_skips
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if skip {
+            return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+        }
         self.presented.lock().push(PresentedFrame {
             frame_id: snapshot.frame_id,
             viewport: snapshot.viewport,

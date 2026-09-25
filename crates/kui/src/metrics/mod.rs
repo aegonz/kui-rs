@@ -81,30 +81,22 @@
 //!   unchanged, so input totals over a ring batch skip `Overwritten`
 //!   records. Only `Submitted` records feed the input-latency histograms.
 //! - **Link-slot demand.** Demand is ADR-047's "pending content or
-//!   unprocessed input", noted where it arises: redraw-requesting input at
-//!   its dequeue, a registration that became due while the produce loop
-//!   slept, the frame riders at a wake, and content already pending after a
-//!   publish. `needs_render` alone is not demand. A frame whose
-//!   `SchedulerBinding::fire` fired a lane (ADR-047 rule 2) keeps that lane
-//!   demanded from the frame's start
-//!   (`WindowTimings::note_produced_in_slot`) until a later wake
-//!   produces or clean-skips, or is released at the publish when no wake
-//!   will follow. An occluded window demands nothing.
-//! - **Known errors of that rule.** They are listed with their review
-//!   measurements in `app/window_task.rs`, in the link-slot demand block.
-//!   - Demand counts at any point in a slot, so a feed-driven window
-//!     over-reads `slots_missed` (a 20/s feed reads 8 missed against a
-//!     truth of 2).
-//!   - A throttled paint-marking ticker (10 Hz) reads about 3.2 spurious
-//!     misses a second.
+//!   unprocessed input". The window task notes it where it arises:
+//!   redraw-requesting input at its dequeue, lane requests and dirty-mark
+//!   wakes, geometry, and a registration due at a loop iteration. A frame
+//!   whose `SchedulerBinding::fire` fired a lane (ADR-047 rule 2) keeps
+//!   demand active from the frame's start
+//!   (`WindowTimings::note_produced_in_slot`). The window task releases it
+//!   when it waits with no demand noted since its last produce: the
+//!   registration stopped, or it is parked until a later instant. An
+//!   occluded window demands nothing.
+//! - **Known errors of that rule.**
+//!   - Demand counts at any point in a slot, so a feed-driven window can
+//!     over-read `slots_missed` (V0's loop read 8 missed for a 20/s feed
+//!     against a truth of 2; V1 has not re-measured it).
 //!   - A present that lands after its produce slot closed adds one miss
 //!     (`late_presents` counts it). Read hitches from the present-interval
 //!     distribution in the ring, and `slots_missed` for demand-miss rates.
-//!   - A lane that stops producing content adds at most one miss per end.
-//!   - The render thread can commit a present between the publish and the
-//!     post-publish demand note. The slots up to that commit then
-//!     undercount pending content, or overcount a released lane, by at most
-//!     ceil(present latency / refresh interval) slots each time.
 
 mod collector;
 mod frame_metrics;

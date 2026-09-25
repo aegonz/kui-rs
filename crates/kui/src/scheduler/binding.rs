@@ -141,6 +141,16 @@ impl SchedulerBinding {
         self.inner.registry.next_wake(self.current_frame_time())
     }
 
+    /// [`Self::next_wake`] without the lane requests: the registrations'
+    /// wake alone, which the window task reports to its frame scheduler as
+    /// `SchedulerEvent::Registrations`. A lane request reaches the window
+    /// task as a wake bit, which is content demand (KUI v2 V1, decision 7).
+    pub(crate) fn next_registration_wake(&self) -> Option<Instant> {
+        self.inner
+            .registry
+            .next_registration_wake(self.current_frame_time())
+    }
+
     /// This window's registrations by what they do next.
     pub fn registration_stats(&self) -> RegistrationStats {
         self.inner.registry.stats(self.current_frame_time())

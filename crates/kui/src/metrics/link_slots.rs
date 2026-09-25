@@ -34,8 +34,9 @@ use serde::Serialize;
 /// later slot is still attributed to its frame's produce slot.
 pub const SLOT_CLOSE_LAG: u64 = 2;
 
-/// Grid period used when a caller supplies a zero period (120 Hz).
-pub const DEFAULT_SLOT_PERIOD: Duration = Duration::from_micros(8_333);
+/// Grid period used when a caller supplies a zero period: kui-frame's
+/// 120 Hz default, so the accountant and the scheduler share one value.
+pub const DEFAULT_SLOT_PERIOD: Duration = kui_frame::vsync::DEFAULT_PERIOD;
 
 const OPEN_SLOTS: usize = SLOT_CLOSE_LAG as usize + 1;
 
@@ -125,13 +126,14 @@ impl LinkSlotAccountant {
         anchor_index.saturating_add(slots)
     }
 
-    /// The producer loop woke.
+    /// The window's frame loop woke.
     pub fn note_wake(&mut self, at: Instant) {
         self.advance_at(at);
         self.counters.wakes += 1;
     }
 
-    /// Whether a frame is pending at `at` (`needs_render` and not occluded).
+    /// Whether demand is pending at `at`: the window task's demand notes,
+    /// `false` when its loop waits with none noted or the window is occluded.
     pub fn note_demand(&mut self, at: Instant, active: bool) {
         let index = self.advance_at(at);
         self.demand_active = active;

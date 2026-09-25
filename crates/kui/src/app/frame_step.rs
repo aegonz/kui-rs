@@ -42,8 +42,6 @@ pub trait WindowHost: Send + Sync {
     fn set_ime_allowed(&self, allowed: bool);
     /// `Window::set_cursor_grab`.
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError>;
-    /// `Window::request_redraw`.
-    fn request_redraw(&self);
 }
 
 impl WindowHost for Window {
@@ -61,10 +59,6 @@ impl WindowHost for Window {
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
         Self::set_cursor_grab(self, mode)
-    }
-
-    fn request_redraw(&self) {
-        Self::request_redraw(self);
     }
 }
 
@@ -339,13 +333,13 @@ impl FrameStep {
     /// Redraw-requesting input received on the main thread at `received` was
     /// dequeued at `now`. The next frame must render, and with `metrics` it
     /// rides that frame's input-latency record. Input taken while the window
-    /// is occluded is not recorded: nothing presents it.
+    /// is occluded is not recorded: nothing presents it. The window task
+    /// notes the link-slot demand.
     pub(crate) fn note_input(&mut self, received: Instant, now: Instant, occluded: bool) {
         self.input_consumed = true;
         #[cfg(feature = "metrics")]
         if !occluded {
             self.pending_input.note(received, now);
-            self.timings.note_demand(now, true);
         }
         #[cfg(not(feature = "metrics"))]
         let _ = (received, now, occluded);
@@ -562,13 +556,6 @@ impl FrameStep {
     /// Stage a full repaint that is not a resize (un-occlusion).
     pub(crate) fn stage_full_damage(&mut self, reason: FullDamageReason) {
         self.pending_full_damage = Some(reason);
-    }
-
-    /// Ask winit for a redraw (un-occlusion). It dispatches to the main
-    /// thread synchronously.
-    pub(crate) fn request_host_redraw(&self) {
-        profiling::scope!("kui::host_dispatch");
-        self.host.request_redraw();
     }
 
     /// Focus, scene and cursor sync after an input event.

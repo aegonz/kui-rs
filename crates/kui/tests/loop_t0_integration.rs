@@ -6,6 +6,17 @@
 //! - Resized frames are link-driven and uncapped (MR-15 step 1);
 //! - 0 parked iterations with pending demand under an injected 1 ms delay.
 //!
+//! They also pin the loop's own mechanisms (V1-D09 and decisions 3, 7, 8):
+//! - a hot pointer frame and content demand (a lane request, a state write
+//!   through the `STATE` wake) produce at the L(k) deadline the loop arms on
+//!   its link;
+//! - occlusion stops frames and the link, and exposure produces one frame;
+//! - `FrameIntervalChanged` reaches the link and the next frame's period;
+//! - a transient present skip re-produces (`RETRY`);
+//! - window focus reaches the frame step's activity;
+//! - an overrunning loop (every step longer than its slot) still sees
+//!   shutdown and a closed event channel.
+//!
 //! Run: `cargo test -p kui --features testing --test loop_t0_integration`.
 //! With `KUI_T0_SEQUENCE_OUT=<path>` the scripted 1000 Hz scenario writes its
 //! produce sequence there; the plan's neutrality check diffs it between
@@ -14,17 +25,23 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use kui::app::testing::{LoopHarness, LoopHarnessConfig, ProbeState, ProducedFrame};
 use kui::app::wake::WakeSlot;
 use kui::component::{AnyView, Empty, EventTimestamp, InputEvent};
-use kui::composites::Spinner;
+use kui::composites::{PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
 use kui::layout::Size;
+use kui::state::Observable;
+use kui::view_host::ViewFactory;
+use kui::{Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
-use kui_frame::{Clock, DeadlineGrid, LinkSink, LinkTick, ManualClock, SystemClock};
+use kui_frame::{
+    Clock, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick, ManualClock, SystemClock,
+};
 
 const PERIOD: Duration = Duration::from_millis(8);
 const REFRESH: Duration = Duration::from_micros(8_333);
@@ -79,6 +96,7 @@ fn published(state: &ProbeState) -> Vec<ProducedFrame> {
 struct ScriptState {
     running: bool,
     armed: Option<Instant>,
+    period: Option<Duration>,
 }
 
 /// The test's link: it records what the loop drives and fires nothing by
@@ -105,7 +123,9 @@ impl LinkControl for ScriptedLink {
         self.lock().armed = Some(at);
     }
 
-    fn set_period(&self, _period: Duration) {}
+    fn set_period(&self, period: Duration) {
+        self.lock().period = Some(period);
+    }
 }
 
 /// A scripted scenario: manual time in 1 ms steps, grid ticks every
@@ -119,7 +139,7 @@ struct Manual {
 }
 
 impl Manual {
-    fn start(view: fn() -> Box<dyn AnyView>) -> Self {
+    fn start(view: ViewFactory) -> Self {
         let base = Instant::now();
         let clock = Arc::new(ManualClock::new(base));
         let link = ScriptedLink::default();
@@ -132,7 +152,7 @@ impl Manual {
                 size: size(),
                 park_delay: Duration::ZERO,
             },
-            Box::new(view),
+            view,
         );
         harness.settle(SETTLE);
         Self {
@@ -179,9 +199,37 @@ impl Manual {
         }
     }
 
+    fn steps(&mut self, ms: u32) {
+        for _ in 0..ms {
+            self.step_ms();
+        }
+    }
+
     fn send(&mut self, event: WindowEvent) {
         self.harness.send(event);
         self.harness.settle(SETTLE);
+    }
+
+    /// Wait for the loop to handle a wake the test raised outside `send`,
+    /// `tick` and `fire_deadline`: its next wait after `parks` waits.
+    fn parked_after(&self, parks: u64) -> ProbeState {
+        self.harness
+            .wait_until(SETTLE, |state| state.parks > parks && state.parked)
+    }
+
+    /// Move the clock to exactly the deadline the loop armed on its link,
+    /// fire it, and settle. Returns the deadline.
+    fn fire_armed(&mut self) -> Instant {
+        let at = self
+            .link
+            .lock()
+            .armed
+            .take()
+            .expect("the loop armed a deadline on its link");
+        self.clock.set(at);
+        self.harness.fire_deadline(at);
+        self.harness.settle(SETTLE);
+        at
     }
 }
 
@@ -198,7 +246,7 @@ fn write_sequence(state: &ProbeState) {
 
 #[test]
 fn at_most_one_published_frame_per_slot_under_1000_hz_pointer_input() {
-    let mut run = Manual::start(empty);
+    let mut run = Manual::start(Box::new(empty));
     let start = run.harness.probe().frames.len();
     for n in 0..240_u64 {
         run.step_ms();
@@ -222,7 +270,7 @@ fn at_most_one_published_frame_per_slot_under_1000_hz_pointer_input() {
 
 #[test]
 fn a_pointer_in_a_quiet_slot_renders_at_once() {
-    let mut run = Manual::start(empty);
+    let mut run = Manual::start(Box::new(empty));
     for _ in 0..40 {
         run.step_ms();
     }
@@ -247,7 +295,7 @@ fn a_pointer_in_a_quiet_slot_renders_at_once() {
 
 #[test]
 fn resized_frames_are_link_driven_and_uncapped() {
-    let mut run = Manual::start(empty);
+    let mut run = Manual::start(Box::new(empty));
     let start = run.harness.probe().frames.len();
     let mut width = 400_u32;
     for _ in 0..80 {
@@ -361,4 +409,340 @@ fn a_wake_with_a_free_slot_renders_within_1ms() {
         p50 <= Duration::from_millis(1),
         "wake-to-produce p50 {p50:?}"
     );
+}
+
+/// Content demand that `raise` raises waits for the deadline the loop arms
+/// on its link: nothing produces before it, the deadline lies inside the
+/// slot after its start, and the frame starts exactly there.
+fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce()) {
+    // Slot 2's tick: the link runs, the slot is free, the pointer is quiet,
+    // and the view's mount work (a Reactive scope's first rebuild) is done.
+    run.steps(16);
+    assert!(run.link.lock().running);
+    assert_eq!(run.link.lock().armed, None, "no demand before the raise");
+    let before = run.harness.probe();
+    let raised = run.now();
+    raise();
+    let state = run.parked_after(before.parks);
+    assert_eq!(
+        state.frames.len(),
+        before.frames.len(),
+        "content demand waits for L(k), not the slot start (V1-D09)"
+    );
+    let armed = run
+        .link
+        .lock()
+        .armed
+        .expect("the loop armed L(k) on its link");
+    assert!(
+        armed > raised && armed < raised + PERIOD,
+        "L(k) lies inside the slot, after its start: {:?}",
+        armed.saturating_duration_since(raised)
+    );
+    let fired = run.fire_armed();
+    let state = run.harness.probe();
+    assert_eq!(state.frames.len(), before.frames.len() + 1, "{state:?}");
+    let frame = state.frames[before.frames.len()];
+    assert_eq!(frame.at, fired, "the frame starts at the armed deadline");
+    assert_eq!(frame.kind, FrameKind::Content);
+    assert!(frame.published);
+}
+
+#[test]
+fn a_hot_pointer_frame_produces_at_the_armed_latch() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8); // slot 1's tick
+    let at = run.now();
+    run.send(pointer(at, 1));
+    let first = *run.harness.probe().frames.last().expect("a frame");
+    assert_eq!(
+        first.at, at,
+        "the first pointer after a quiet slot renders at once"
+    );
+    run.steps(8); // slot 2's tick: the pointer is hot
+    let before = run.harness.probe().frames.len();
+    let received = run.now();
+    run.send(pointer(received, 3));
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        before,
+        "a hot pointer frame waits for L(k)"
+    );
+    let armed = run
+        .link
+        .lock()
+        .armed
+        .expect("the loop armed L(k) on its link");
+    assert!(
+        armed > received && armed < received + PERIOD,
+        "L(k) lies inside the slot, after its start: {:?}",
+        armed.saturating_duration_since(received)
+    );
+    // No further event: the armed deadline alone produces the frame.
+    let fired = run.fire_armed();
+    let state = run.harness.probe();
+    assert_eq!(state.frames.len(), before + 1, "{state:?}");
+    let frame = state.frames[before];
+    assert_eq!(frame.at, fired, "the frame starts at the armed deadline");
+    assert_eq!(frame.kind, FrameKind::Input);
+    assert!(frame.published);
+    run.harness.shutdown();
+}
+
+#[test]
+fn a_lane_request_in_a_free_slot_produces_at_the_armed_latch() {
+    let mut run = Manual::start(Box::new(empty));
+    let scheduler = Arc::clone(run.harness.scheduler());
+    assert_content_waits_for_the_armed_latch(&mut run, || {
+        scheduler.request_frame(Lane::Paint);
+    });
+    run.harness.shutdown();
+}
+
+#[test]
+fn a_state_write_produces_through_the_state_wake() {
+    let value = Observable::new(0_u32);
+    let read = value.clone();
+    let mut run = Manual::start(Box::new(move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            let _ = ctx.read(&read);
+            Empty
+        })) as Box<dyn AnyView>
+    }));
+    // The write marks the scope on the dirty registry, which wakes the loop
+    // with `STATE` and no lane: only the pending marks make it demand.
+    assert_content_waits_for_the_armed_latch(&mut run, || value.set(1));
+    run.harness.shutdown();
+}
+
+#[test]
+fn occlusion_stops_frames_and_the_link_and_exposure_produces_one_frame() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8); // slot 1's tick: the link is running
+    assert!(run.link.lock().running);
+    let before = run.harness.probe().frames.len();
+    run.send(WindowEvent::Occluded { occluded: true });
+    assert!(!run.link.lock().running, "occlusion stops the link");
+    let at = run.now();
+    run.send(pointer(at, 1));
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(500, 300, 1.0),
+    });
+    run.send(WindowEvent::RedrawRequested);
+    run.steps(40);
+    let state = run.harness.probe();
+    assert_eq!(
+        state.frames.len(),
+        before,
+        "an occluded window produces nothing: {:?}",
+        &state.frames[before..]
+    );
+    assert!(!run.link.lock().running, "the link stays stopped");
+    assert_eq!(
+        state.parks_with_pending_unarmed, 0,
+        "an occluded wait is not a HOST-15 park"
+    );
+    let exposed = run.now();
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(40);
+    let state = run.harness.probe();
+    let frames = &state.frames[before..];
+    assert_eq!(frames.len(), 1, "exposure produces one frame: {frames:?}");
+    assert_eq!(frames[0].at, exposed, "at once");
+    assert!(frames[0].published);
+    let presented = run.harness.presented_until(SETTLE, |frames| {
+        frames
+            .last()
+            .is_some_and(|frame| frame.viewport.width == 500.0)
+    });
+    assert_eq!(
+        presented.last().map(|frame| frame.viewport.width),
+        Some(500.0),
+        "the exposure frame carries the geometry staged while occluded"
+    );
+    run.harness.shutdown();
+}
+
+#[test]
+fn a_frame_interval_change_reaches_the_link_and_the_next_frame() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    assert!(!run.link.lock().running, "idle: no tick carries a period");
+    let period = Duration::from_millis(16);
+    run.send(WindowEvent::FrameIntervalChanged { interval: period });
+    assert_eq!(
+        run.link.lock().period,
+        Some(period),
+        "the link's grid follows"
+    );
+    let at = run.now();
+    run.send(pointer(at, 1));
+    let frame = *run.harness.probe().frames.last().expect("a frame");
+    assert_eq!(frame.at, at);
+    assert_eq!(
+        frame.period, period,
+        "the next frame runs on the new period"
+    );
+    run.harness.shutdown();
+}
+
+#[test]
+fn a_transient_present_skip_re_produces() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let presented = run.harness.presented_until(SETTLE, |_| true).len();
+    let before = run.harness.probe().frames.len();
+    run.harness.skip_presents(1);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    // The render thread skips that present and asks for a re-produce.
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 1 && state.parked);
+    for _ in 0..3 * 8 {
+        if run.harness.probe().frames.len() > before + 1 {
+            break;
+        }
+        run.step_ms();
+    }
+    let state = run.harness.probe();
+    let frames = &state.frames[before..];
+    assert_eq!(
+        frames.len(),
+        2,
+        "the skipped frame and its retry: {frames:?}"
+    );
+    assert!(
+        frames.iter().all(|frame| frame.published),
+        "the retry publishes, though nothing in the tree changed: {frames:?}"
+    );
+    let after = run
+        .harness
+        .presented_until(SETTLE, |frames| frames.len() > presented);
+    assert_eq!(
+        after.len(),
+        presented + 1,
+        "the retry reaches the presenter"
+    );
+    run.harness.shutdown();
+}
+
+fn focus(gained: bool) -> WindowEvent {
+    let timestamp = EventTimestamp {
+        instant: Instant::now(),
+        tick: 0,
+    };
+    WindowEvent::Input(if gained {
+        InputEvent::WindowFocusGained { timestamp }
+    } else {
+        InputEvent::WindowFocusLost { timestamp }
+    })
+}
+
+fn published_over(harness: &LoopHarness, window: Duration) -> usize {
+    let before = published(&harness.probe()).len();
+    std::thread::sleep(window);
+    published(&harness.probe()).len() - before
+}
+
+#[test]
+fn window_focus_reaches_the_frame_step() {
+    let wake = WakeSlot::new();
+    let link = real_link(&wake);
+    let mut harness = LoopHarness::start(
+        LoopHarnessConfig {
+            clock: Arc::new(SystemClock),
+            wake,
+            link,
+            period: REFRESH,
+            size: size(),
+            park_delay: Duration::ZERO,
+        },
+        Box::new(|| Box::new(PulseOpacity::new(Empty)) as Box<dyn AnyView>),
+    );
+    let window = Duration::from_millis(300);
+    std::thread::sleep(Duration::from_millis(100));
+    let key = published_over(&harness, window);
+    harness.send(focus(false));
+    // The attempt under the new activity pauses the ambient pulse.
+    std::thread::sleep(Duration::from_millis(100));
+    let not_key = published_over(&harness, window);
+    harness.send(focus(true));
+    let key_again = published_over(&harness, window);
+    harness.shutdown();
+    eprintln!("ambient pulse over {window:?}: key {key}, not key {not_key}, key again {key_again}");
+    assert!(key >= 4, "an ambient pulse runs in the key window: {key}");
+    assert_eq!(
+        not_key, 0,
+        "the frame step fires under the window's activity: an ambient pulse pauses outside the key window"
+    );
+    assert!(key_again >= 4, "focus resumes the pulse: {key_again}");
+}
+
+/// Every sample reads 12 ms after the previous one, so every frame step
+/// overruns its 8 ms slot and the loop never waits.
+struct OverrunClock {
+    base: Instant,
+    samples: AtomicU64,
+}
+
+impl Clock for OverrunClock {
+    fn now(&self) -> Instant {
+        let n = self.samples.fetch_add(1, Ordering::Relaxed);
+        self.base + Duration::from_millis(12 * n)
+    }
+}
+
+struct NullLink;
+
+impl LinkControl for NullLink {
+    fn start(&self) {}
+
+    fn stop(&self) {}
+
+    fn arm_deadline(&self, _at: Instant) {}
+
+    fn set_period(&self, _period: Duration) {}
+}
+
+fn overrunning() -> LoopHarness {
+    let harness = LoopHarness::start(
+        LoopHarnessConfig {
+            clock: Arc::new(OverrunClock {
+                base: Instant::now(),
+                samples: AtomicU64::new(0),
+            }),
+            wake: WakeSlot::new(),
+            link: Box::new(NullLink),
+            period: PERIOD,
+            size: size(),
+            park_delay: Duration::ZERO,
+        },
+        Box::new(|| Box::new(Spinner::new()) as Box<dyn AnyView>),
+    );
+    let state = harness.wait_for_frames(1_000, SETTLE);
+    assert_eq!(state.parks, 0, "every step overran: the loop never waited");
+    harness
+}
+
+fn joins_within(timeout: Duration, join: impl FnOnce() + Send + 'static) {
+    let (done, joined) = mpsc::channel();
+    std::thread::spawn(move || {
+        join();
+        let _ = done.send(());
+    });
+    joined
+        .recv_timeout(timeout)
+        .expect("the overrunning loop exited and joined");
+}
+
+#[test]
+fn an_overrunning_loop_still_sees_shutdown() {
+    let harness = overrunning();
+    joins_within(Duration::from_secs(5), move || harness.shutdown());
+}
+
+#[test]
+fn an_overrunning_loop_still_sees_its_window_close() {
+    let harness = overrunning();
+    joins_within(Duration::from_secs(5), move || harness.close());
 }

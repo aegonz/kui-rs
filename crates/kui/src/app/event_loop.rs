@@ -853,8 +853,8 @@ fn window_vsync(
     window: &Window,
     wake: &Arc<WakeSlot>,
 ) -> (std::time::Duration, Box<dyn kui_frame::VsyncSource>) {
-    let period = animation_frame_interval_for_window(window)
-        .unwrap_or(super::window_task::DEFAULT_FRAME_PERIOD);
+    let period =
+        animation_frame_interval_for_window(window).unwrap_or(kui_frame::vsync::DEFAULT_PERIOD);
     let sink: Arc<dyn kui_frame::LinkSink> = Arc::clone(wake) as Arc<dyn kui_frame::LinkSink>;
     (period, Box::new(kui_frame::DeadlineGrid::new(period, sink)))
 }
@@ -1205,9 +1205,9 @@ impl AppHandler {
     }
 
     /// Window visibility changed (covered by another window, off-screen,
-    /// minimized). While occluded, the `WindowTask` suspends rendering so
-    /// the loop doesn't spin on `surface.get_current_texture` returning
-    /// `Outdated` and the post-frame self-re-request rebounding.
+    /// minimized). While occluded, the `WindowTask`'s frame scheduler idles
+    /// and its link stops, so nothing presents to an invisible surface; the
+    /// exposure produces one full-damage frame.
     fn handle_occluded(&self, id: WindowId, occluded: bool) {
         if let Some(entry) = self.windows.get(id) {
             let _ = entry.event_tx.send(WindowEvent::Occluded { occluded });
