@@ -10,7 +10,6 @@
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
-#[cfg(feature = "metrics")]
 use std::time::Instant;
 
 use crate::graphics::{Compositor, SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus};
@@ -59,14 +58,23 @@ impl RenderThread {
     ///
     /// Must be called after main-thread surface creation; the compositor
     /// crosses to the thread exactly once here. `window_id` only names the
-    /// thread for debuggers/crash reports. The render thread signals `wake`
-    /// with `RETRY` after a transiently skipped present (see
-    /// [`render_loop`]); the bit both wakes the producer and tags the wake,
-    /// so the producer's clean check must not skip the retry frame (audits
-    /// C4 + C6). `timings` receives one FrameTimings record per published
+    /// thread. The render thread signals `wake` with `RETRY` after a
+    /// transiently skipped present and records each submitted frame's render
+    /// cost on it. `timings` receives one FrameTimings record per published
     /// frame.
     pub(crate) fn spawn(
         compositor: Compositor,
+        window_id: impl std::fmt::Debug,
+        wake: Arc<WakeSlot>,
+        timings: RenderTimings,
+    ) -> Self {
+        Self::spawn_with(compositor, window_id, wake, timings)
+    }
+
+    /// [`Self::spawn`] for any presenter (the `testing` loop harness uses a
+    /// counting presenter).
+    pub(crate) fn spawn_with<P: PresentFrame + Send + 'static>(
+        presenter: P,
         window_id: impl std::fmt::Debug,
         wake: Arc<WakeSlot>,
         timings: RenderTimings,
@@ -80,7 +88,7 @@ impl RenderThread {
         let handle = std::thread::Builder::new()
             .name(format!("kui-render-{window_id:?}"))
             .spawn(move || {
-                render_loop(compositor, &consumer, &wake, &loop_timings);
+                render_loop(presenter, &consumer, &wake, &loop_timings);
             })
             .expect("spawn render thread");
         Self {
@@ -162,7 +170,7 @@ impl Drop for RenderThread {
 ///
 /// Production passes the [`Compositor`]; tests inject a scripted presenter
 /// so the loop's skip-recovery policy is testable without a GPU surface.
-trait PresentFrame {
+pub(crate) trait PresentFrame {
     /// Present one dequeued snapshot, returning the surface frame status.
     ///
     /// Takes the snapshot mutably (audit C-017): the compositor's
@@ -250,6 +258,10 @@ impl PresentFrame for Compositor {
 /// This is only a scheduling boundary; WGPU exposes no portable compositor or
 /// display-completion callback, so KUI does not claim input-to-photon latency.
 ///
+/// In every build, each returned present submission records its dequeue →
+/// present-return time on `wake` ([`WakeSlot::note_render_cost`]): the stage
+/// cost `r` of the window's late-latch.
+///
 /// Applies the render-thread surface mutations carried on each snapshot
 /// (present mode, resize, forced full damage) *before* compositing, in that
 /// order, so the frame is presented against the surface state it was recorded
@@ -319,11 +331,15 @@ fn render_loop_with_clock(
         );
         #[cfg(not(feature = "metrics"))]
         let _ = (clock, metrics, timings);
+        // Stage cost `r` for the window's late-latch (every build, so pacing
+        // never depends on `metrics`): dequeue → present return.
+        let dequeued_at = Instant::now();
         let outcome = presenter.present_frame(&mut snapshot);
 
         match outcome.status() {
             SurfaceFrameStatus::Submitted => {
                 retry_requested = false;
+                wake.note_render_cost(dequeued_at.elapsed());
                 #[cfg(feature = "metrics")]
                 {
                     let (publish_latency, render_latency) = outcome
@@ -521,10 +537,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "metrics")]
     struct FixedPresenter(SurfaceFrameStatus);
 
-    #[cfg(feature = "metrics")]
     impl PresentFrame for FixedPresenter {
         fn present_frame(&mut self, _snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
             SurfaceFrameOutcome::for_test(self.0)
@@ -1410,6 +1424,26 @@ mod tests {
         assert_eq!(
             timings.gpu_timing_status(),
             crate::metrics::GpuTimingStatus::Active
+        );
+    }
+
+    #[test]
+    fn a_submitted_frame_records_its_render_cost() {
+        use super::super::wake::WakeSlot;
+
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(1));
+        mailbox.shutdown();
+        let wake = WakeSlot::new();
+        render_loop(
+            FixedPresenter(SurfaceFrameStatus::Submitted),
+            &mailbox,
+            &wake,
+            &RenderTimings::default(),
+        );
+        assert!(
+            wake.render_cost().is_some(),
+            "Dequeued→present return is measured in every build"
         );
     }
 }
