@@ -38,6 +38,7 @@ mod hover_contract;
 mod ime;
 mod keyboard_commands;
 mod latched_gesture_routing;
+mod layout_owner_retirement;
 mod long_press_deadline;
 mod modal_lifecycle;
 mod outside_press_blur;

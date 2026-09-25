@@ -278,3 +278,173 @@ fn source_publish_and_operations_touch_only_intersecting_realized_cells() {
     );
     assert_eq!(operation_root_runs.load(Ordering::Relaxed), 1);
 }
+
+// ---- Layout-owner retirement under selection-drag autoscroll ----
+//
+// Autoscroll keeps the frame incremental (the keep-alive is a Layout-lane
+// frame registration that re-lays only the table's relayout boundary), and
+// every autoscroll step recycles body cells and headers without advancing the
+// structural version. Their layout-owner records must leave with them;
+// before retirement was routed from the unmount walk into the owner, about 66
+// dead records accumulated per frame.
+
+const DRAG_ROWS: u64 = 1_000_000_000;
+const DRAG_COLUMNS: u64 = 1_000_000_000;
+const DRAG_COLUMN_WIDTH: f64 = 80.0;
+const DRAG_FRAMES: usize = 256;
+
+fn selection_drag_table(
+    selection: Arc<kui_table::TableSelectionController<u64>>,
+) -> Table<Arc<str>, u64, u64> {
+    use kui::RectView;
+    use kui::component::primitives::TextView;
+    use kui_table::{
+        ColumnCapabilities, ColumnWidth, SyntheticTableColumnSource, SyntheticTableDataSource,
+        TableColumnDescriptor,
+    };
+
+    let data: Arc<dyn TableDataSource<Arc<str>, u64, u64>> =
+        Arc::new(SyntheticTableDataSource::new(
+            TableIndex::new(DRAG_ROWS),
+            Arc::<str>::from("cell"),
+            |row| row.get(),
+        ));
+    let width = ColumnWidth::fixed(DRAG_COLUMN_WIDTH).unwrap();
+    let columns = Arc::new(
+        SyntheticTableColumnSource::new(TableIndex::new(DRAG_COLUMNS), width, move |column| {
+            let label: Arc<str> = Arc::from(format!("Column {}", column.get()));
+            let header_label = Arc::clone(&label);
+            TableColumnDescriptor::custom(
+                column.get(),
+                label,
+                width,
+                ColumnCapabilities::default(),
+                Arc::new(move |_| {
+                    Box::new(TextView::new(header_label.to_string())) as Box<dyn AnyView>
+                }),
+                Arc::new(|_| {
+                    Box::new(RectView::new().size(DRAG_COLUMN_WIDTH as f32, ROW_HEIGHT as f32))
+                        as Box<dyn AnyView>
+                }),
+                Arc::new(|input: &Arc<str>| Arc::clone(input)),
+            )
+        })
+        .unwrap(),
+    );
+    let columns: Arc<dyn TableColumnSource<Arc<str>, u64>> = columns;
+    Table::new(data, columns)
+        .row_height(RowHeight::uniform(ROW_HEIGHT).unwrap())
+        .frozen_columns(TableIndex::new(1))
+        .physics(ScrollPhysics::disabled())
+        .scrollbar_visibility(ScrollbarVisibility::Always)
+        .selection_controller(selection)
+}
+
+fn live_element_ids(harness: &mut Harness) -> rustc_hash::FxHashSet<kui::interaction::ElementId> {
+    fn collect(
+        node: &dyn kui::component::AnyElement,
+        out: &mut rustc_hash::FxHashSet<kui::interaction::ElementId>,
+    ) {
+        out.insert(node.element_id());
+        for child in node.children() {
+            collect(child.as_ref(), out);
+        }
+    }
+    let mut out = rustc_hash::FxHashSet::default();
+    if let Some(root) = harness.container_mut().reconciler().root() {
+        collect(root, &mut out);
+    }
+    out
+}
+
+/// The owner holds exactly the live tree (no record of an unmounted
+/// element, none missing) and its relayout queue is drained.
+fn assert_owner_matches_live_tree(harness: &mut Harness, frame: usize) {
+    let owner = harness.container_mut().layout_owner_node_ids_snapshot();
+    let live = live_element_ids(harness);
+    let dead = owner.iter().filter(|id| !live.contains(id)).count();
+    assert_eq!(
+        dead,
+        0,
+        "frame {frame}: {dead} layout-owner records belong to unmounted elements \
+         (owner {} vs live tree {})",
+        owner.len(),
+        live.len(),
+    );
+    assert_eq!(
+        owner.len(),
+        live.len(),
+        "frame {frame}: the owner census must be exactly the live tree",
+    );
+    assert!(
+        harness
+            .container_mut()
+            .layout_owner_pending_ids_snapshot()
+            .is_empty(),
+        "frame {frame}: the owner's relayout queue must drain every frame",
+    );
+    assert!(
+        harness
+            .container_mut()
+            .layout_owner_pending_set_snapshot()
+            .is_empty(),
+        "frame {frame}: the owner's relayout membership set must drain every frame",
+    );
+}
+
+#[test]
+fn selection_drag_autoscroll_retires_layout_owner_records() {
+    use kui::component::{EventTimestamp, InputEvent};
+    use kui::input::MouseButton;
+    use kui_table::TableSelectionController;
+    use std::time::Duration;
+
+    let selection = Arc::new(TableSelectionController::new());
+    let table_selection = Arc::clone(&selection);
+    let mut harness = Harness::builder()
+        .size(VIEWPORT.width, VIEWPORT.height)
+        .record_dispatch(false)
+        .build(move || -> Box<dyn AnyView> {
+            Box::new(selection_drag_table(Arc::clone(&table_selection)))
+        });
+    harness.pump_until_idle();
+    harness.mouse_down(MouseButton::Left, 120.0, 100.0);
+    harness.move_mouse(200.0, 150.0);
+    harness.move_mouse(240.0, 170.0);
+    assert!(harness.container_mut().interaction_state().has_session());
+    let full_passes = harness.full_relayout_passes();
+
+    let mut direction = 1.0_f32;
+    for frame in 1..=DRAG_FRAMES {
+        harness.advance_time(Duration::from_millis(16));
+        let before = harness.table_position();
+        let _ = harness.dispatch_settle_once(InputEvent::MouseMoved {
+            x: 790.0,
+            y: 590.0 - direction,
+            timestamp: EventTimestamp::now(),
+        });
+        let after = harness.table_position();
+        assert_ne!(
+            after.rows, before.rows,
+            "frame {frame}: rows must autoscroll"
+        );
+        assert_ne!(
+            after.columns, before.columns,
+            "frame {frame}: columns must autoscroll",
+        );
+        direction = -direction;
+        // The census equals the live tree every frame, so it is bounded by
+        // the table's realized window (itself pinned by the window-bound
+        // invariants) rather than by how far the drag has scrolled.
+        assert_owner_matches_live_tree(&mut harness, frame);
+    }
+
+    assert_eq!(
+        harness.full_relayout_passes(),
+        full_passes,
+        "every autoscroll frame must take the incremental drain (else the test is vacuous)",
+    );
+    harness.mouse_up(MouseButton::Left, 790.0, 590.0 - direction);
+    selection.clear();
+    harness.pump_until_idle();
+}

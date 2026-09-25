@@ -150,6 +150,17 @@ pub struct StateStorage {
     next_generation: u64,
     /// Last completed state slot pattern for each element or view factory.
     slot_patterns: FxHashMap<ElementId, Vec<usize>>,
+    /// Retirement log: every element id [`Self::remove_element`] tore down
+    /// since the view host last drained it. `None` (the default) records
+    /// nothing; a `ViewContainer` opts in so its retained per-element layout
+    /// state can forget elements that left the tree on frames that never
+    /// reach a full relayout (layout-time recycling in `VirtualGrid` and the
+    /// table header recycler retires cells without a structural change).
+    /// `remove_element` already runs once per unmounted node under this
+    /// storage's write lock, so the push costs one amortized-free `Vec`
+    /// append; the host drains the buffer in place, so steady state never
+    /// allocates.
+    retired_elements: Option<Vec<ElementId>>,
     /// Dirty registry for marking elements when state changes
     dirty_registry: Arc<DirtyRegistry>,
     /// Handle to request redraws. Stored alongside the registry for
@@ -170,6 +181,7 @@ impl StateStorage {
             generations: FxHashMap::default(),
             next_generation: 0,
             slot_patterns: FxHashMap::default(),
+            retired_elements: None,
             dirty_registry,
             redraw_signal,
             #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
@@ -414,7 +426,9 @@ impl StateStorage {
     /// invalid both while the entry is absent and after recreation, because a
     /// recreated owner receives a fresh storage-wide lifecycle generation.
     /// Route maps are cleared for every owned cell; later lease drops are
-    /// harmless token removals against an already-empty map.
+    /// harmless token removals against an already-empty map. When
+    /// retirement logging is on ([`Self::log_retired_elements`]) the id is
+    /// also appended to the retirement log.
     pub fn remove_element(&mut self, element_id: ElementId) {
         // Drop the owner entry outright. A later allocation of the same id
         // receives a fresh storage-wide generation, so stale keys and
@@ -432,6 +446,29 @@ impl StateStorage {
             }
         }
         self.slot_patterns.remove(&element_id);
+        if let Some(retired) = &mut self.retired_elements {
+            retired.push(element_id);
+        }
+    }
+
+    /// Start recording every id [`Self::remove_element`] retires, for the
+    /// owning view host to consume with [`Self::drain_retired_elements`].
+    /// Idempotent. Storage no host drains must stay unlogged, or the log
+    /// itself would grow without bound.
+    pub(crate) fn log_retired_elements(&mut self) {
+        self.retired_elements.get_or_insert_with(Vec::new);
+    }
+
+    /// Hand every id retired since the last drain to `retire`, in retirement
+    /// order, and empty the log. The log keeps its capacity, so once it has
+    /// grown to the largest per-frame retirement batch, logging and draining
+    /// never allocate. A no-op when retirement logging is off.
+    pub(crate) fn drain_retired_elements(&mut self, mut retire: impl FnMut(ElementId)) {
+        if let Some(retired) = &mut self.retired_elements {
+            for id in retired.drain(..) {
+                retire(id);
+            }
+        }
     }
 
     /// Get the redraw signal.
@@ -1146,6 +1183,50 @@ mod tests {
         assert!(
             !storage.is_valid(signal.key()),
             "stale keys must stay invalid after the entry is dropped"
+        );
+    }
+
+    /// The retirement log is opt-in (unlogged storage must not grow a log no
+    /// host drains), records every removed id including stateless ones, and
+    /// drains in place so its capacity is reused.
+    #[test]
+    fn retirement_log_is_opt_in_and_drains_in_place() {
+        let (registry, tx) = test_registry_and_channel();
+        let mut storage = StateStorage::new(registry, tx);
+        let [unlogged, stateful, stateless] =
+            [ElementId::new(), ElementId::new(), ElementId::new()];
+        let mut drained = Vec::new();
+
+        storage.remove_element(unlogged);
+        storage.drain_retired_elements(|id| drained.push(id));
+        assert!(drained.is_empty(), "retirement logging is off by default");
+
+        storage.log_retired_elements();
+        let _ = direct_state(
+            &mut storage,
+            stateful,
+            StateSlot::Positional(0),
+            OwnerInvalidation::Always,
+            1_u8,
+        );
+        storage.remove_element(stateful);
+        storage.remove_element(stateless);
+        storage.drain_retired_elements(|id| drained.push(id));
+        assert_eq!(drained, vec![stateful, stateless]);
+
+        drained.clear();
+        storage.drain_retired_elements(|id| drained.push(id));
+        assert!(drained.is_empty(), "a drained log restarts empty");
+
+        let before = crate::alloc_counter::AllocSnapshot::current_thread();
+        storage.remove_element(unlogged);
+        storage.remove_element(stateless);
+        storage.drain_retired_elements(|id| drained.push(id));
+        let delta = crate::alloc_counter::AllocSnapshot::current_thread().delta_since(before);
+        assert_eq!(drained, vec![unlogged, stateless]);
+        assert_eq!(
+            delta.allocs, 0,
+            "a batch within the log's retained capacity must not allocate",
         );
     }
 
