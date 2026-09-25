@@ -182,6 +182,16 @@ impl ViewContainer {
             // scoped-eligible.
             self.poison_scoped_paint_clear();
         }
+        // Forget the owner records of everything unmounted since the last
+        // drain (this rebuild's reconcile and overlay sync, and any event
+        // dispatch before it). Draining here as well as in `layout()` keeps
+        // the retirement log bounded by one rebuild's retirements even for a
+        // host that rebuilds without laying out. Every record the owner holds
+        // was written by an earlier layout pass (reconcile and mount write
+        // none), so each forget drops a stale record, including that of an
+        // id this rebuild retired and re-mounted; the re-mounted element's
+        // fresh record is written by the next layout, after this drain.
+        self.forget_retired_layout_nodes();
         should_rebuild_tree || overlay_change.any()
     }
 

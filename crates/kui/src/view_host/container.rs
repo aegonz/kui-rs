@@ -1861,6 +1861,11 @@ impl ViewContainer {
     /// (the teardown handle every production unmount path already carries);
     /// this drains that log in place and forgets each id: O(retired) per
     /// call, no scan, and no allocation in steady state.
+    ///
+    /// Runs at the end of every [`Self::rebuild`] and twice per
+    /// [`Self::layout`] (before the dirty marks, and after the root and
+    /// overlay passes), so the log never carries more than one entry point's
+    /// retirements, whichever of the two a host calls.
     fn forget_retired_layout_nodes(&mut self) {
         let layout_owner = &mut self.layout_owner;
         self.state_storage
@@ -2106,11 +2111,12 @@ impl ViewContainer {
             // pruning also occurred above, its full-layout fallback still wins.
             self.prepare_overlay_structure_for_scoped_layout();
         }
-        // Forget elements retired since the last layout (rebuild, event, and
-        // the removals pruned just above) before this frame's dirty marks,
-        // so a mark on a dead id is a no-op instead of dirtying the live
-        // ancestors its stale record still links to. Runs ahead of the
-        // early-out so the retirement log never outlives a quiet frame.
+        // Forget elements retired since the last drain (events dispatched
+        // after the last rebuild, which drains its own, and the removals
+        // pruned just above) before this frame's dirty marks, so a mark on a
+        // dead id is a no-op instead of dirtying the live ancestors its stale
+        // record still links to. Runs ahead of the early-out so the
+        // retirement log never outlives a quiet frame.
         self.forget_retired_layout_nodes();
 
         if self.dirty_registry.has_layout_changed() {

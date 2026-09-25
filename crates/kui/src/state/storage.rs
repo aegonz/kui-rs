@@ -21,6 +21,13 @@ use crate::scheduler::RedrawSignal;
 use super::key::{StateKey, StateSlot};
 use super::signal::Signal;
 
+/// Ids the retirement log holds before it first grows (2 KiB per window).
+/// Sized above the largest per-frame retirement batch measured in the
+/// steady-state benches (a kui-table selection-drag autoscroll frame peaks
+/// between 128 and 256 recycled cells and headers), so logging on a steady
+/// frame never allocates.
+const RETIREMENT_LOG_CAPACITY: usize = 256;
+
 /// Whether writes implicitly invalidate the element that owns a state cell.
 ///
 /// Reactive-scope state uses [`Never`](Self::Never): creation is not a read,
@@ -157,9 +164,9 @@ pub struct StateStorage {
     /// reach a full relayout (layout-time recycling in `VirtualGrid` and the
     /// table header recycler retires cells without a structural change).
     /// `remove_element` already runs once per unmounted node under this
-    /// storage's write lock, so the push costs one amortized-free `Vec`
-    /// append; the host drains the buffer in place, so steady state never
-    /// allocates.
+    /// storage's write lock, so the push is a plain `Vec` append into a
+    /// buffer pre-sized at opt-in; the host drains it in place on every
+    /// rebuild and layout, so steady state never allocates.
     retired_elements: Option<Vec<ElementId>>,
     /// Dirty registry for marking elements when state changes
     dirty_registry: Arc<DirtyRegistry>,
@@ -453,22 +460,34 @@ impl StateStorage {
 
     /// Start recording every id [`Self::remove_element`] retires, for the
     /// owning view host to consume with [`Self::drain_retired_elements`].
-    /// Idempotent. Storage no host drains must stay unlogged, or the log
-    /// itself would grow without bound.
+    /// Idempotent. The log is pre-sized to [`RETIREMENT_LOG_CAPACITY`] here,
+    /// once, so a host that drains it on every frame never allocates for it.
+    /// Storage no host drains must stay unlogged, or the log itself would
+    /// grow without bound.
     pub(crate) fn log_retired_elements(&mut self) {
-        self.retired_elements.get_or_insert_with(Vec::new);
+        self.retired_elements
+            .get_or_insert_with(|| Vec::with_capacity(RETIREMENT_LOG_CAPACITY));
     }
 
     /// Hand every id retired since the last drain to `retire`, in retirement
-    /// order, and empty the log. The log keeps its capacity, so once it has
-    /// grown to the largest per-frame retirement batch, logging and draining
-    /// never allocate. A no-op when retirement logging is off.
+    /// order, and empty the log. The log keeps its capacity, so logging and
+    /// draining allocate only when one batch outgrows the pre-sized buffer
+    /// (and then once, to the new high-water mark). A no-op when retirement
+    /// logging is off.
     pub(crate) fn drain_retired_elements(&mut self, mut retire: impl FnMut(ElementId)) {
         if let Some(retired) = &mut self.retired_elements {
             for id in retired.drain(..) {
                 retire(id);
             }
         }
+    }
+
+    /// `(len, capacity)` of the retirement log, or `None` when logging is off.
+    #[cfg(test)]
+    pub(crate) fn retirement_log_len_and_capacity(&self) -> Option<(usize, usize)> {
+        self.retired_elements
+            .as_ref()
+            .map(|retired| (retired.len(), retired.capacity()))
     }
 
     /// Get the redraw signal.
