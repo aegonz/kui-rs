@@ -891,8 +891,6 @@ impl WindowTask {
                 // Also drive the produce-loop rate cap from the monitor's
                 // nominal refresh (see `frame_interval` field / `run` doc).
                 self.frame_interval = interval;
-                #[cfg(feature = "metrics")]
-                self.timings.set_frame_interval(Instant::now(), interval);
             }
 
             WindowEvent::DisplayCapsChanged { safe_for_immediate } => {
@@ -1505,9 +1503,9 @@ fn ui_frame_timings(
 // KUI v2 V0 link-slot demand (`metrics`). Write-only: these helpers only
 // record. They never feed `frame_demand`, `needs_render`, `last_frame_at`,
 // `may_render` or `produce_wake`. The free `record_*` helpers read no clock.
-// The `metrics` path reads it elsewhere (`after_a11y` in `render_frame`, the
-// dequeue instant in `note_consumed_input`, and the `set_frame_interval`
-// instant in `process_event`), and none of those instants feeds pacing.
+// The `metrics` path reads it elsewhere (`after_a11y` in `render_frame` and
+// the dequeue instant in `note_consumed_input`), and neither instant feeds
+// pacing.
 //
 // Demand is ADR-047's "pending content or unprocessed input". It is noted
 // where it arises, before the wake it causes:
@@ -1711,9 +1709,11 @@ fn record_clean_skip(
 /// (PERF-01's T+δ cadence) and every slot a long frame spans count as
 /// missed. Noted from the publish instead, a frame longer than about 2T
 /// would open the slots it spans without demand, and any hitch would read as
-/// at most two misses. The lane is noted with the produce under one lock of
-/// the hub, so a present the render thread commits concurrently cannot open
-/// a slot between the two.
+/// at most two misses. This loop's `frame_slot` counts produce attempts, not
+/// refresh slots, so it cannot anchor
+/// `WindowTimings::note_produced_in_slot`: the produce and the lane take two
+/// locks of the hub, and a present the render thread commits between them can
+/// open a slot without the lane's demand.
 #[cfg(feature = "metrics")]
 fn record_produced_frame(
     timings: &crate::metrics::WindowTimings,
@@ -1722,7 +1722,10 @@ fn record_produced_frame(
     pending_input: &mut crate::metrics::InputSpan,
     tick_fired: bool,
 ) -> kui_frame::timings::FrameTimings {
-    let slot_index = timings.note_produced_keeping_demand(ui.produce_start, tick_fired);
+    let slot_index = timings.note_produced(ui.produce_start);
+    if tick_fired {
+        timings.note_demand(ui.produce_start, true);
+    }
     ui_frame_timings(frame_id, slot_index, ui, std::mem::take(pending_input))
 }
 

@@ -87,7 +87,7 @@
 //!   publish. `needs_render` alone is not demand. A frame whose
 //!   `SchedulerBinding::fire` fired a lane (ADR-047 rule 2) keeps that lane
 //!   demanded from the frame's start
-//!   (`WindowTimings::note_produced_keeping_demand`) until a later wake
+//!   (`WindowTimings::note_produced_in_slot`) until a later wake
 //!   produces or clean-skips, or is released at the publish when no wake
 //!   will follow. An occluded window demands nothing.
 //! - **Known errors of that rule.** They are listed with their review
