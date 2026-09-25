@@ -7,9 +7,13 @@
 //! - 0 parked iterations with pending demand under an injected 1 ms delay.
 //!
 //! They also pin the loop's own mechanisms (V1-D09 and decisions 3, 7, 8):
-//! - a hot pointer frame and content demand (a lane request, a state write
-//!   through the `STATE` wake) produce at the L(k) deadline the loop arms on
-//!   its link;
+//! - a pointer at the refresh rate renders at once, while a pointer faster
+//!   than it (2 or more events in the previous slot) and content demand (a
+//!   lane request, a state write through the `STATE` wake) produce at the
+//!   L(k) deadline the loop arms on its link;
+//! - while the pointer is active an animation waits for L(k), so a pointer
+//!   event at the tick renders at once in a frame that fires the animation;
+//!   an idle pointer leaves the animation at its tick;
 //! - occlusion stops frames and the link, and exposure produces one frame;
 //! - `FrameIntervalChanged` reaches the link and the next frame's period;
 //! - a transient present skip re-produces (`RETRY`);
@@ -43,7 +47,8 @@ use kui::view_host::ViewFactory;
 use kui::{Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
-    Clock, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick, ManualClock, SystemClock,
+    Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick, ManualClock,
+    SystemClock,
 };
 
 const PERIOD: Duration = Duration::from_millis(8);
@@ -458,7 +463,7 @@ fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce
 }
 
 #[test]
-fn a_hot_pointer_frame_produces_at_the_armed_latch() {
+fn a_pointer_at_the_refresh_rate_renders_at_once() {
     let mut run = Manual::start(Box::new(empty));
     run.steps(8); // slot 1's tick
     let at = run.now();
@@ -468,14 +473,54 @@ fn a_hot_pointer_frame_produces_at_the_armed_latch() {
         first.at, at,
         "the first pointer after a quiet slot renders at once"
     );
-    run.steps(8); // slot 2's tick: the pointer is hot
+    run.steps(8); // slot 2's tick: one event in slot 1, the refresh rate
     let before = run.harness.probe().frames.len();
     let received = run.now();
     run.send(pointer(received, 3));
+    let state = run.harness.probe();
+    assert_eq!(
+        state.frames.len(),
+        before + 1,
+        "a pointer at the refresh rate does not wait for L(k): {state:?}"
+    );
+    let frame = state.frames[before];
+    assert_eq!(frame.at, received);
+    assert_eq!(frame.kind, FrameKind::Input);
+    assert!(frame.published);
+    run.harness.shutdown();
+}
+
+#[test]
+fn a_fast_pointer_frame_produces_at_the_armed_latch() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8); // slot 1's tick
+    let at = run.now();
+    run.send(pointer(at, 1));
+    let state = run.harness.probe();
+    let first = *state.frames.last().expect("a frame");
+    assert_eq!(
+        first.at, at,
+        "the first pointer after a quiet slot renders at once"
+    );
+    // A second event in slot 1 rides slot 2's frame, and makes the pointer
+    // faster than the refresh rate there.
+    let rendered = state.frames.len();
+    run.steps(1);
+    let second = run.now();
+    run.send(pointer(second, 3));
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        rendered,
+        "slot 1 already rendered"
+    );
+    run.steps(7); // slot 2's tick
+    let before = run.harness.probe().frames.len();
+    let received = run.now();
+    run.send(pointer(received, 5));
     assert_eq!(
         run.harness.probe().frames.len(),
         before,
-        "a hot pointer frame waits for L(k)"
+        "a fast pointer frame waits for L(k)"
     );
     let armed = run
         .link
@@ -495,6 +540,94 @@ fn a_hot_pointer_frame_produces_at_the_armed_latch() {
     assert_eq!(frame.at, fired, "the frame starts at the armed deadline");
     assert_eq!(frame.kind, FrameKind::Input);
     assert!(frame.published);
+    run.harness.shutdown();
+}
+
+#[test]
+fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
+    // A live chart under a crosshair: an endless animation that logs the
+    // kind of every frame that fires it.
+    let mut run = Manual::start(Box::new(empty));
+    let fired = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&fired);
+    let parks = run.harness.probe().parks;
+    let _animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |info| {
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(info.kind);
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    let fired_kinds = || fired.lock().unwrap_or_else(PoisonError::into_inner).clone();
+
+    // An idle pointer: the animation takes each slot at its tick (slot 1's
+    // frame also carries the window's startup demand).
+    run.steps(16);
+    let tick = run.now();
+    let state = run.harness.probe();
+    let frame = *state.frames.last().expect("a frame");
+    assert_eq!((frame.at, frame.kind), (tick, FrameKind::Animation));
+    // The pointer starts after that frame: its event rides slot 3's frame.
+    run.send(pointer(tick, 2));
+    let mut frames = run.harness.probe().frames.len();
+    assert_eq!(frames, state.frames.len(), "slot 2 already rendered");
+
+    // While the pointer is active each tick leaves the animation waiting
+    // for L(k), and the pointer event at the tick produces at once, in a
+    // frame that also fires the animation.
+    for n in [4, 6, 8] {
+        run.steps(8);
+        let tick = run.now();
+        assert_eq!(
+            run.harness.probe().frames.len(),
+            frames,
+            "the animation waits for L(k) while the pointer is active"
+        );
+        let armed = run
+            .link
+            .lock()
+            .armed
+            .expect("the loop armed L(k) on its link");
+        assert!(armed > tick && armed < tick + PERIOD, "{armed:?}");
+        let firings = fired_kinds().len();
+        run.send(pointer(tick, n));
+        let state = run.harness.probe();
+        assert_eq!(state.frames.len(), frames + 1, "{state:?}");
+        let frame = state.frames[frames];
+        assert_eq!((frame.at, frame.kind), (tick, FrameKind::Input));
+        assert!(frame.published);
+        let kinds = fired_kinds();
+        assert_eq!(kinds.len(), firings + 1, "{kinds:?}");
+        assert_eq!(
+            kinds.last(),
+            Some(&FrameKind::Input),
+            "the pointer's frame fires the animation"
+        );
+        frames += 1;
+    }
+
+    // The pointer stops. The slot after its last event still waits for
+    // L(k); the one after that is back at its tick.
+    run.steps(8);
+    assert_eq!(run.harness.probe().frames.len(), frames);
+    let fired_at = run.fire_armed();
+    let state = run.harness.probe();
+    assert_eq!(state.frames.len(), frames + 1, "{state:?}");
+    let frame = state.frames[frames];
+    assert_eq!((frame.at, frame.kind), (fired_at, FrameKind::Animation));
+    run.steps(8);
+    let state = run.harness.probe();
+    assert_eq!(state.frames.len(), frames + 2, "{state:?}");
+    let frame = state.frames[frames + 1];
+    assert_eq!((frame.at, frame.kind), (run.now(), FrameKind::Animation));
+    assert_eq!(
+        fired_kinds().last(),
+        Some(&FrameKind::Animation),
+        "an idle pointer leaves the animation at its tick"
+    );
     run.harness.shutdown();
 }
 
