@@ -16,7 +16,7 @@
 //!    feedback loop: one slow startup frame ratchets the cadence ceiling
 //!    upward and locks the app at the slower rate forever.
 //!
-//! 3. **Demand is what fired.** `render_frame` fires the registry and
+//! 3. **Demand is what fired.** `FrameStep::run` fires the registry and
 //!    derives its demand from the fired lanes plus the riders (ADR-047
 //!    rule 2), and the layout pass never reads scheduler state (PERF-06).
 //!
@@ -33,14 +33,16 @@ fn window_task_render_loop_does_not_introduce_host_pacing() {
     let src = window_task_source();
     let in_run = extract_function_body(&src, "pub async fn run")
         .expect("could not locate WindowTask::run in window_task.rs");
-    let in_render_frame = extract_function_body(&src, "fn render_frame")
-        .expect("could not locate WindowTask::render_frame in window_task.rs");
+    let step_src =
+        fs::read_to_string(src_root().join("app/frame_step.rs")).expect("read app/frame_step.rs");
+    let in_render_frame = extract_function_body(&step_src, "pub fn run(")
+        .expect("could not locate FrameStep::run in frame_step.rs");
 
     let mut offenders: Vec<String> = Vec::new();
 
     for (label, body) in [
         ("WindowTask::run", in_run),
-        ("WindowTask::render_frame", in_render_frame),
+        ("FrameStep::run", in_render_frame),
     ] {
         for (line_no, line) in body.lines().enumerate() {
             let trimmed = line.trim();
@@ -49,15 +51,15 @@ fn window_task_render_loop_does_not_introduce_host_pacing() {
             // legitimate sleep is the `select!` arm in `run`, which sleeps
             // until the scheduler's next wake (a registration deadline) or
             // until the produce-loop rate cap elapses; it never runs inside
-            // `render_frame`. The forbidden pattern is a sleep that gates
+            // `FrameStep::run`. The forbidden pattern is a sleep that gates
             // rendering itself.
             //
             // We use a stricter check: forbid `tokio::time::sleep` ONLY
-            // in `render_frame`. The `run` body is allowed to use it to
-            // wait for the next wake.
-            if label == "WindowTask::render_frame" && code.contains("tokio::time::sleep") {
+            // in `FrameStep::run`. The `WindowTask::run` body is allowed to
+            // use it to wait for the next wake.
+            if label == "FrameStep::run" && code.contains("tokio::time::sleep") {
                 offenders.push(format!(
-                    "{label}:{line_no}: tokio::time::sleep is forbidden inside render_frame — \
+                    "{label}:{line_no}: tokio::time::sleep is forbidden inside FrameStep::run — \
                      vsync via surface.present() is the only pacing primitive",
                 ));
             }
@@ -107,26 +109,27 @@ fn the_layout_pass_never_reads_scheduler_state() {
 }
 
 #[test]
-fn render_frame_derives_demand_from_fired_lanes() {
-    // ADR-047 rule 2 (KUI v2 V1): a produce attempt fires the registry and
-    // derives its demand from what fired plus the riders. The V0 9-input
-    // clean-frame gate is deleted, and the deleted-surface gate pins that.
-    let src = window_task_source();
-    let in_render_frame = extract_function_body(&src, "fn render_frame")
-        .expect("could not locate WindowTask::render_frame in window_task.rs");
+fn frame_step_derives_demand_from_fired_lanes() {
+    // ADR-047 rule 2 (KUI v2 V1): a step fires the registry and derives its
+    // demand from what fired plus the riders; the render thread's retry
+    // always forces a frame (audit C4).
+    let step_src =
+        fs::read_to_string(src_root().join("app/frame_step.rs")).expect("read app/frame_step.rs");
+    let run = extract_function_body(&step_src, "pub fn run(")
+        .expect("could not locate FrameStep::run in frame_step.rs");
     assert!(
-        in_render_frame.contains("scheduler.fire("),
-        "render_frame must fire the registry"
-    );
-    // `= frame_demand(`, not `frame_demand(`: `record_post_frame_demand(`
-    // also appears in render_frame.
-    assert!(
-        in_render_frame.contains("= frame_demand("),
-        "render_frame must derive its demand from the fired lanes"
+        run.contains("scheduler.fire("),
+        "FrameStep::run must fire the registry"
     );
     assert!(
-        in_render_frame.contains("std::mem::take(&mut self.present_retry)"),
-        "the render thread's retry ping must still force a frame (audit C4)"
+        run.contains("self.is_clean("),
+        "FrameStep::run must derive its demand"
+    );
+    let is_clean = extract_function_body(&step_src, "fn is_clean(")
+        .expect("could not locate FrameStep::is_clean");
+    assert!(
+        is_clean.contains("self.retry_pending"),
+        "a present retry must force a frame"
     );
 }
 

@@ -65,6 +65,7 @@
 mod clipboard;
 mod event_loop;
 pub(crate) mod frame_mailbox;
+mod frame_step;
 mod render_thread;
 mod runtime;
 pub mod wake;
@@ -74,6 +75,8 @@ pub use clipboard::{
     ClipboardError, ClipboardImage, ClipboardResult, ClipboardService, MemoryClipboardService,
     SystemClipboardService,
 };
+#[cfg(feature = "testing")]
+pub use frame_step::{FrameStep, FrameStepParts, StepOutcome, WindowHost};
 
 use std::any::TypeId;
 use std::sync::Arc;

@@ -405,7 +405,7 @@ impl Harness {
     /// code relies on a redraw signal to wake the render loop in that
     /// case, and the harness has no such loop.
     ///
-    /// Mirrors production `window_task::render_frame`:
+    /// Mirrors production `FrameStep::run` (`kui::app::frame_step`):
     /// `set_animation_time` + `binding.fire(&info, &activity)` open the frame,
     /// and rebuild + layout + render run inside it. The harness pumps
     /// explicitly, so it needs no host re-arm after the frame.
@@ -458,7 +458,7 @@ impl Harness {
         // Always run layout — `ViewContainer::layout` is the only path
         // that prunes completed exit transitions, and it short-circuits
         // internally when nothing actually needs a re-measure. Production
-        // `window_task::render_frame` already calls `layout()` every
+        // `FrameStep::run` already calls `layout()` every
         // frame for the same reason.
         let layout_start = Instant::now();
         self.container.layout();
