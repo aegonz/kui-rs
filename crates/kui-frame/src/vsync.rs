@@ -33,6 +33,9 @@ pub struct LinkTick {
 pub trait LinkSink: Send + Sync {
     /// A vsync happened.
     fn tick(&self, tick: LinkTick);
+
+    /// A deadline armed through `LinkHandle::arm_deadline` came due at `at`.
+    fn deadline(&self, _at: Instant) {}
 }
 
 /// Which kind of source drives a window. Exactly the three V1 sources, as
@@ -60,6 +63,20 @@ pub trait VsyncSource: Send {
     fn is_running(&self) -> bool;
     /// The source's kind.
     fn kind(&self) -> VsyncKind;
+
+    /// When the link thread must next call [`Self::poll`], for a source it
+    /// drives by deadline (the grid). `None` for a stopped source and for
+    /// one that ticks from an OS callback (the display links).
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Deliver the tick due at `now`, if any. Called by the link thread only.
+    fn poll(&mut self, _now: Instant) {}
+
+    /// The display's refresh period changed. Only the grid uses it; a
+    /// display link follows the display by itself.
+    fn set_period(&mut self, _period: Duration) {}
 }
 
 /// Floor for any refresh period: a shorter one is a corrupt monitor report.
@@ -77,14 +94,14 @@ pub const fn sanitize_period(period: Duration) -> Duration {
     }
 }
 
-/// A deadline grid: ticks at `start + n·T`, polled by its driver.
+/// A deadline grid: ticks at `start + n·T`, polled by the link thread.
 ///
-/// It is passive and owns no thread: its driver calls [`poll`](Self::poll)
-/// at [`next_deadline`](Self::next_deadline) (loop-input's process link
-/// thread in the app, a test directly). A late poll delivers one tick, for
-/// the latest grid point at or before `now`; the points it missed are
-/// skipped, never queued. `start` anchors the grid on `Instant::now()`, the
-/// one clock read in this crate outside [`SystemClock`](crate::SystemClock).
+/// It owns no thread and has no phase lock to the display: the process link
+/// thread (`link_thread::LinkThread`) polls it at
+/// [`VsyncSource::next_deadline`]. A late poll delivers one tick, for the
+/// latest grid point at or before `now`; the points it missed are skipped,
+/// never queued. `start` anchors the grid on `Instant::now()`, the one clock
+/// read in this crate outside [`SystemClock`](crate::SystemClock).
 pub struct DeadlineGrid {
     period: Duration,
     sink: Arc<dyn LinkSink>,
@@ -102,14 +119,42 @@ impl DeadlineGrid {
         }
     }
 
-    /// The grid point the driver must next poll at; `None` while stopped.
-    pub const fn next_deadline(&self) -> Option<Instant> {
+    /// Change the period (sanitized). The pending deadline keeps its place;
+    /// the new period applies from the next tick.
+    pub fn set_period(&mut self, period: Duration) {
+        self.period = sanitize_period(period);
+    }
+
+    /// The current period.
+    pub const fn period(&self) -> Duration {
+        self.period
+    }
+}
+
+impl VsyncSource for DeadlineGrid {
+    fn start(&mut self) {
+        if self.next.is_none() {
+            self.next = Some(Instant::now() + self.period);
+        }
+    }
+
+    fn stop(&mut self) {
+        self.next = None;
+    }
+
+    fn is_running(&self) -> bool {
+        self.next.is_some()
+    }
+
+    fn kind(&self) -> VsyncKind {
+        VsyncKind::DeadlineGrid
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
         self.next
     }
 
-    /// Deliver the tick due at `now`, if any: the latest grid point at or
-    /// before `now`. A stopped grid, or one polled early, delivers nothing.
-    pub fn poll(&mut self, now: Instant) {
+    fn poll(&mut self, now: Instant) {
         let Some(due) = self.next else {
             return;
         };
@@ -131,30 +176,8 @@ impl DeadlineGrid {
         });
     }
 
-    /// Change the period (sanitized). The pending deadline keeps its place;
-    /// the new period applies from the next tick.
-    pub fn set_period(&mut self, period: Duration) {
+    fn set_period(&mut self, period: Duration) {
         self.period = sanitize_period(period);
-    }
-}
-
-impl VsyncSource for DeadlineGrid {
-    fn start(&mut self) {
-        if self.next.is_none() {
-            self.next = Some(Instant::now() + self.period);
-        }
-    }
-
-    fn stop(&mut self) {
-        self.next = None;
-    }
-
-    fn is_running(&self) -> bool {
-        self.next.is_some()
-    }
-
-    fn kind(&self) -> VsyncKind {
-        VsyncKind::DeadlineGrid
     }
 }
 
@@ -246,5 +269,68 @@ mod tests {
         assert_eq!(tick.period, Duration::from_millis(5));
         assert_eq!(tick.target, first + Duration::from_millis(5));
         assert_eq!(grid.next_deadline(), Some(first + Duration::from_millis(5)));
+    }
+}
+
+#[cfg(test)]
+mod polled_grid_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct TickLog(Mutex<Vec<LinkTick>>);
+
+    impl LinkSink for TickLog {
+        fn tick(&self, tick: LinkTick) {
+            self.0.lock().expect("tick log").push(tick);
+        }
+    }
+
+    #[test]
+    fn a_polled_grid_ticks_one_period_apart_and_skips_missed_ticks() {
+        let period = Duration::from_millis(4);
+        let log = Arc::new(TickLog::default());
+        let mut grid = DeadlineGrid::new(period, log.clone());
+        assert_eq!(grid.next_deadline(), None, "a stopped grid is never due");
+        grid.start();
+        let first = grid.next_deadline().expect("a running grid has a deadline");
+        grid.poll(first - Duration::from_micros(1));
+        assert!(
+            log.0.lock().expect("log").is_empty(),
+            "no tick before its deadline"
+        );
+        grid.poll(first);
+        grid.poll(first + Duration::from_micros(12_500));
+        let ticks = log.0.lock().expect("log").clone();
+        assert_eq!(ticks.len(), 2, "missed ticks are skipped, never queued");
+        assert_eq!(ticks[0].timestamp, first);
+        assert_eq!(ticks[0].target, first + period);
+        assert_eq!(
+            ticks[1].timestamp,
+            first + Duration::from_millis(12),
+            "the latest grid instant at or before now"
+        );
+        assert_eq!(ticks[1].period, period);
+        assert_eq!(
+            grid.next_deadline(),
+            Some(first + Duration::from_millis(16))
+        );
+        grid.set_period(Duration::from_millis(5));
+        grid.poll(first + Duration::from_millis(16));
+        let last = *log.0.lock().expect("log").last().expect("tick");
+        assert_eq!(
+            last.target,
+            first + Duration::from_millis(21),
+            "a new period applies from the next tick"
+        );
+        grid.stop();
+        assert_eq!(grid.next_deadline(), None);
+    }
+
+    #[test]
+    fn the_default_link_sink_ignores_deadlines() {
+        TickLog::default().deadline(Instant::now());
     }
 }
