@@ -1506,8 +1506,8 @@ fn ui_frame_timings(
     slot_index: u64,
     ui: UiStageInstants,
     input: crate::metrics::InputSpan,
-) -> crate::metrics::FrameTimings {
-    use crate::metrics::{FrameStage, FrameTimings};
+) -> kui_frame::timings::FrameTimings {
+    use kui_frame::timings::{FrameStage, FrameTimings};
 
     let mut record = FrameTimings::new(frame_id);
     record.slot_index = slot_index;
@@ -1739,7 +1739,7 @@ fn record_produced_frame(
     ui: UiStageInstants,
     pending_input: &mut crate::metrics::InputSpan,
     tick_fired: bool,
-) -> crate::metrics::FrameTimings {
+) -> kui_frame::timings::FrameTimings {
     let slot_index = timings.note_produced_keeping_demand(ui.produce_start, tick_fired);
     ui_frame_timings(frame_id, slot_index, ui, std::mem::take(pending_input))
 }
@@ -2450,7 +2450,8 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn ui_frame_timings_stamp_every_ui_stage_and_the_consumed_input() {
-        use crate::metrics::{FrameStage, InputSpan, stamp_ns, timing_epoch};
+        use crate::metrics::InputSpan;
+        use kui_frame::timings::{FrameStage, stamp_ns, timing_epoch};
 
         let base = timing_epoch() + Duration::from_secs(2);
         let ui = UiStageInstants {
@@ -2517,7 +2518,7 @@ mod tests {
         /// Produce start to publish of the next published frame.
         ui_duration: Duration,
         /// Produced frames the render thread has not committed yet.
-        in_flight: std::collections::VecDeque<crate::metrics::FrameTimings>,
+        in_flight: std::collections::VecDeque<kui_frame::timings::FrameTimings>,
         /// `run`'s became-due instant for the next wake.
         became_due_at: Option<Instant>,
     }
@@ -2557,7 +2558,7 @@ mod tests {
         /// The render thread: commit every in-flight frame whose
         /// `Queue::present` returned by `until`.
         fn commit_presents_until(&mut self, until: Instant) {
-            use crate::metrics::{FrameStage, stamp_ns};
+            use kui_frame::timings::{FrameStage, stamp_ns};
 
             while self.in_flight.front().is_some_and(|record| {
                 record.stamp(FrameStage::PresentCalled) <= Some(stamp_ns(until))
@@ -2595,7 +2596,7 @@ mod tests {
         }
 
         fn on_publish(&mut self, now: Instant) {
-            use crate::metrics::{FrameOutcome, FrameStage};
+            use kui_frame::timings::{FrameOutcome, FrameStage};
 
             self.next_frame_id += 1;
             let after_publish = now + self.ui_duration;
@@ -2636,7 +2637,7 @@ mod tests {
     #[test]
     fn instrumentation_neutral_with_frame_timings_recording() {
         // Pin the stamp epoch before any instant the script produces.
-        let _ = crate::metrics::timing_epoch();
+        let _ = kui_frame::timings::timing_epoch();
         let mut plain = producer_sim();
         let without = plain.run_script(&NEUTRALITY_SCRIPT, &mut NoObserver);
 
@@ -2719,10 +2720,10 @@ mod tests {
     #[cfg(feature = "metrics")]
     fn commit_presented(
         timings: &crate::metrics::WindowTimings,
-        mut record: crate::metrics::FrameTimings,
+        mut record: kui_frame::timings::FrameTimings,
         at: Instant,
     ) {
-        use crate::metrics::{FrameOutcome, FrameStage};
+        use kui_frame::timings::{FrameOutcome, FrameStage};
 
         record.set_stamp(FrameStage::PresentCalled, at);
         record.outcome = FrameOutcome::Submitted;
@@ -2749,7 +2750,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn keep_alive_notes_a_continuing_lane_from_the_frame_start() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let demanded_slots = |tick_fired, content_pending, frame_scheduled| {
             let timings = slot_hub();
             let mut input = crate::metrics::InputSpan::default();
@@ -2793,7 +2794,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn became_due_demand_counts_from_the_due_instant() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let missed = |became_due_at| {
             let timings = slot_hub();
             let mut input = crate::metrics::InputSpan::default();
@@ -2823,7 +2824,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn an_occluded_wake_clears_demand() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let missed = |is_occluded| {
             let timings = slot_hub();
             let mut input = crate::metrics::InputSpan::default();
@@ -2847,7 +2848,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn input_consumed_around_an_occlusion_does_not_ride_the_next_frame() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let timings = slot_hub();
         let mut input = crate::metrics::InputSpan::default();
         let occluded = WakeDemand {
@@ -3107,7 +3108,7 @@ mod tests {
         use std::sync::atomic::AtomicU32;
 
         for publish_before_last_tick in [false, true] {
-            let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+            let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
             let mut sim = producer_sim();
             let registry = Arc::clone(&sim.registry);
             let id = crate::interaction::ElementId::new();
@@ -3163,7 +3164,7 @@ mod tests {
     fn throttled_marking_ticker_scene(
         feed_per_second: f64,
     ) -> (crate::metrics::LinkSlotCounters, u32) {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let sim = producer_sim();
         let registry = Arc::clone(&sim.registry);
         let id = crate::interaction::ElementId::new();
@@ -3226,7 +3227,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn link_slots_read_the_perf_01_cadence_as_missed_refreshes() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let mut sim = producer_sim();
         let _pulse = sim.start_marking_ticker();
         let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
@@ -3257,7 +3258,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn link_slots_read_a_fed_perf_01_cadence_as_missed_refreshes() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let mut sim = producer_sim();
         let _pulse = sim.start_marking_ticker();
         let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
@@ -3298,7 +3299,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn link_slots_read_a_fired_spinner_as_produced_frames() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let mut sim = producer_sim();
         let _spinner = sim.start_passive_spinner();
         let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
@@ -3325,7 +3326,7 @@ mod tests {
     /// demand is active repeats round(interval / T) - 1 refreshes.
     #[cfg(feature = "metrics")]
     fn hitch_scenario(hitch: Duration) -> (crate::metrics::LinkSlotCounters, u64) {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let mut sim = producer_sim();
         let _pulse = sim.start_marking_ticker();
         let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
@@ -3383,7 +3384,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn link_slots_read_a_steady_120_hz_producer_as_missing_nothing() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let mut sim = producer_sim();
         let _pulse = sim.start_marking_ticker();
         let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
@@ -3408,7 +3409,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn link_slots_read_an_idle_window_as_demanding_nothing() {
-        let base = crate::metrics::timing_epoch() + Duration::from_secs(1);
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let sim = producer_sim();
         let mut observer = TimingsObserver::new(&sim, HZ120, HZ120);
         for wake in 0..20_u32 {

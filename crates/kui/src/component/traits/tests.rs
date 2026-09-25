@@ -637,7 +637,7 @@ fn test_input_event_is_focus_event() {
 fn event_timestamps_never_precede_the_timing_epoch() {
     let timestamp = EventTimestamp::now();
     assert!(
-        timestamp.instant >= crate::metrics::timing_epoch(),
+        timestamp.instant >= kui_frame::timings::timing_epoch(),
         "an event instant must not precede the FrameTimings epoch"
     );
     let mut span = crate::metrics::InputSpan::default();

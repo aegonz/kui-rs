@@ -121,7 +121,7 @@ impl RenderThread {
             snapshot.published_at = Some(published_at);
             snapshot
                 .timings
-                .set_stamp(crate::metrics::FrameStage::Published, published_at);
+                .set_stamp(kui_frame::timings::FrameStage::Published, published_at);
             snapshot
         };
         // `Ok(None)`: nothing was displaced. `Err(snapshot)`: shutdown is
@@ -184,7 +184,7 @@ trait PresentFrame {
 
     /// Move finished GPU frame timings into `out` (`gpu-timing`).
     #[cfg(feature = "gpu-timing")]
-    fn drain_gpu_frame_timings(&mut self, _out: &mut Vec<crate::metrics::GpuFrameTiming>) {}
+    fn drain_gpu_frame_timings(&mut self, _out: &mut Vec<kui_frame::timings::GpuFrameTiming>) {}
 
     /// Whether GPU pass timing is active for this presenter (`gpu-timing`).
     #[cfg(feature = "gpu-timing")]
@@ -242,7 +242,7 @@ impl PresentFrame for Compositor {
     }
 
     #[cfg(feature = "gpu-timing")]
-    fn drain_gpu_frame_timings(&mut self, out: &mut Vec<crate::metrics::GpuFrameTiming>) {
+    fn drain_gpu_frame_timings(&mut self, out: &mut Vec<kui_frame::timings::GpuFrameTiming>) {
         Compositor::drain_gpu_frame_timings(self, out);
     }
 
@@ -316,7 +316,7 @@ fn render_loop_with_clock(
         sink.set_gpu_timing_status(presenter.gpu_timing_status());
     }
     #[cfg(feature = "gpu-timing")]
-    let mut gpu_frames: Vec<crate::metrics::GpuFrameTiming> = Vec::with_capacity(8);
+    let mut gpu_frames: Vec<kui_frame::timings::GpuFrameTiming> = Vec::with_capacity(8);
     // One re-produce request per failure episode: set when a transient
     // skip pings the producer, cleared by the next returned present submission.
     let mut retry_requested = false;
@@ -327,7 +327,7 @@ fn render_loop_with_clock(
         let render_thread_started_at = clock.now();
         #[cfg(feature = "metrics")]
         snapshot.timings.set_stamp(
-            crate::metrics::FrameStage::Dequeued,
+            kui_frame::timings::FrameStage::Dequeued,
             render_thread_started_at,
         );
         #[cfg(not(feature = "metrics"))]
@@ -396,7 +396,7 @@ fn render_loop_with_clock(
         #[cfg(feature = "metrics")]
         {
             snapshot.published_at = None;
-            snapshot.timings = crate::metrics::FrameTimings::default();
+            snapshot.timings = kui_frame::timings::FrameTimings::default();
         }
         mailbox.recycle_shell(snapshot);
     }
@@ -409,10 +409,10 @@ fn render_loop_with_clock(
 fn commit_render_timings(
     timings: &RenderTimings,
     frame_id: u64,
-    record: &mut crate::metrics::FrameTimings,
+    record: &mut kui_frame::timings::FrameTimings,
     outcome: SurfaceFrameOutcome,
 ) {
-    use crate::metrics::{FrameOutcome, FrameStage};
+    use kui_frame::timings::{FrameOutcome, FrameStage};
 
     let Some(sink) = timings.sink() else {
         return;
@@ -448,10 +448,10 @@ fn retire_displaced(timings: &RenderTimings, mut displaced: FrameSnapshot) -> Fr
     if let Some(sink) = timings.sink() {
         let mut record = displaced.timings;
         record.frame_id = displaced.frame_id;
-        record.outcome = crate::metrics::FrameOutcome::Overwritten;
+        record.outcome = kui_frame::timings::FrameOutcome::Overwritten;
         sink.commit_frame(record);
     }
-    displaced.timings = crate::metrics::FrameTimings::default();
+    displaced.timings = kui_frame::timings::FrameTimings::default();
     displaced
 }
 
@@ -461,7 +461,7 @@ fn retire_displaced(timings: &RenderTimings, mut displaced: FrameSnapshot) -> Fr
 fn amend_gpu_timings(
     timings: &RenderTimings,
     presenter: &mut impl PresentFrame,
-    scratch: &mut Vec<crate::metrics::GpuFrameTiming>,
+    scratch: &mut Vec<kui_frame::timings::GpuFrameTiming>,
 ) {
     presenter.drain_gpu_frame_timings(scratch);
     if let Some(sink) = timings.sink() {
@@ -1026,9 +1026,9 @@ mod tests {
     #[cfg(feature = "metrics")]
     fn a_submitted_frame_commits_every_render_stage_and_its_input_latency() {
         use crate::graphics::RenderStageStamps;
-        use crate::metrics::{
-            FrameOutcome, FrameStage, FrameTimings, InputSpan, PresentedSource, stamp_ns,
-            timing_epoch,
+        use crate::metrics::InputSpan;
+        use kui_frame::timings::{
+            FrameOutcome, FrameStage, FrameTimings, PresentedSource, stamp_ns, timing_epoch,
         };
 
         let input_at = timing_epoch() + Duration::from_millis(100);
@@ -1126,7 +1126,7 @@ mod tests {
         dequeued_at: Instant,
         outcome: SurfaceFrameOutcome,
     ) -> (
-        crate::metrics::FrameTimings,
+        kui_frame::timings::FrameTimings,
         Arc<crate::metrics::WindowTimings>,
     ) {
         let mailbox = FrameMailbox::new();
@@ -1155,7 +1155,9 @@ mod tests {
     #[test]
     #[cfg(feature = "metrics")]
     fn a_skipped_frame_commits_its_outcome_without_a_presented_time() {
-        use crate::metrics::{FrameOutcome, FrameStage, PresentedSource, stamp_ns, timing_epoch};
+        use kui_frame::timings::{
+            FrameOutcome, FrameStage, PresentedSource, stamp_ns, timing_epoch,
+        };
 
         let dequeued_at = timing_epoch() + Duration::from_secs(3);
         let (record, timings) = commit_one_frame(
@@ -1177,7 +1179,9 @@ mod tests {
     #[cfg(feature = "metrics")]
     fn an_occluded_frame_commits_skipped_occluded_without_a_presented_time() {
         use crate::graphics::RenderStageStamps;
-        use crate::metrics::{FrameOutcome, FrameStage, PresentedSource, stamp_ns, timing_epoch};
+        use kui_frame::timings::{
+            FrameOutcome, FrameStage, PresentedSource, stamp_ns, timing_epoch,
+        };
 
         let dequeued_at = timing_epoch() + Duration::from_secs(5);
         let diffed_at = dequeued_at + Duration::from_micros(80);
@@ -1208,7 +1212,7 @@ mod tests {
     #[test]
     #[cfg(feature = "metrics")]
     fn an_overwritten_frame_is_committed_before_its_shell_is_recycled() {
-        use crate::metrics::{FrameOutcome, FrameStage, FrameTimings, stamp_ns, timing_epoch};
+        use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, stamp_ns, timing_epoch};
 
         let timings = observed_timings();
         let produce_start = timing_epoch() + Duration::from_secs(4);
@@ -1234,7 +1238,8 @@ mod tests {
     #[cfg(feature = "metrics")]
     fn displaced_input_is_measured_once_on_the_frame_that_shows_it() {
         use crate::graphics::RenderStageStamps;
-        use crate::metrics::{FrameOutcome, FrameTimings, InputSpan, stamp_ns, timing_epoch};
+        use crate::metrics::InputSpan;
+        use kui_frame::timings::{FrameOutcome, FrameTimings, stamp_ns, timing_epoch};
 
         let input_at = timing_epoch() + Duration::from_millis(200);
         let dequeued_at = input_at + Duration::from_millis(10);
@@ -1327,7 +1332,7 @@ mod tests {
     #[test]
     #[cfg(feature = "metrics")]
     fn a_frame_pending_at_shutdown_is_drained_and_committed() {
-        use crate::metrics::FrameOutcome;
+        use kui_frame::timings::FrameOutcome;
 
         let mailbox = Arc::new(FrameMailbox::new());
         let collector = Arc::new(crate::metrics::MetricsCollector::new());
@@ -1394,7 +1399,7 @@ mod tests {
     #[test]
     #[cfg(feature = "metrics")]
     fn frames_without_a_timings_sink_still_recycle_clean_shells() {
-        use crate::metrics::{FrameStage, FrameTimings};
+        use kui_frame::timings::{FrameStage, FrameTimings};
 
         let mailbox = FrameMailbox::new();
         let collector = crate::metrics::MetricsCollector::new();
@@ -1420,13 +1425,13 @@ mod tests {
 
     #[cfg(feature = "gpu-timing")]
     struct GpuReportingPresenter {
-        pending: Vec<crate::metrics::GpuFrameTiming>,
+        pending: Vec<kui_frame::timings::GpuFrameTiming>,
     }
 
     #[cfg(feature = "gpu-timing")]
     impl PresentFrame for GpuReportingPresenter {
         fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
-            self.pending.push(crate::metrics::GpuFrameTiming {
+            self.pending.push(kui_frame::timings::GpuFrameTiming {
                 frame_id: snapshot.frame_id,
                 pass_count: 2,
                 degenerate_pass_count: 0,
@@ -1436,7 +1441,7 @@ mod tests {
             SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted)
         }
 
-        fn drain_gpu_frame_timings(&mut self, out: &mut Vec<crate::metrics::GpuFrameTiming>) {
+        fn drain_gpu_frame_timings(&mut self, out: &mut Vec<kui_frame::timings::GpuFrameTiming>) {
             out.append(&mut self.pending);
         }
 

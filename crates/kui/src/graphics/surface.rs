@@ -1454,7 +1454,7 @@ impl WindowSurface {
     #[cfg(feature = "gpu-timing")]
     pub(crate) fn drain_gpu_frame_timings(
         &mut self,
-        out: &mut Vec<crate::metrics::GpuFrameTiming>,
+        out: &mut Vec<kui_frame::timings::GpuFrameTiming>,
     ) {
         self.renderer.drain_gpu_frame_timings(out);
     }

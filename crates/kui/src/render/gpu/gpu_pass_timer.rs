@@ -89,10 +89,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
+use kui_frame::timings::GpuFrameTiming;
 use wgpu::{CommandEncoder, Device, Queue, RenderPass, RenderPassDescriptor};
 
 use crate::metrics::{
-    GpuFrameTiming, GpuTimingStatus, gpu_pass_label, parse_gpu_pass_label, summarize_pass_ranges,
+    GpuTimingStatus, gpu_pass_label, parse_gpu_pass_label, summarize_pass_ranges,
 };
 
 /// wgpu-profiler's pending-frame limit. It drops the newest pending frame

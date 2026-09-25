@@ -477,7 +477,7 @@ pub trait CanaryScene: Scene {
     fn drag_track(&self) -> Option<Rect> {
         None
     }
-    /// `kui::metrics::stamp_ns` of every feed publish (HOST-15 park detection).
+    /// `kui_frame::timings::stamp_ns` of every feed publish (HOST-15 park detection).
     fn feed_publish_stamps(&self) -> Vec<u64> {
         Vec::new()
     }

@@ -1,4 +1,8 @@
-//! Per-frame stage stamps for the KUI v2 V0 FrameTimings ring (`metrics`).
+//! Per-frame stage stamps (KUI v2; moved from `kui::metrics` in V1).
+//!
+//! `kui::metrics` owns the ring, the per-window hub and the link-slot
+//! accountant; this module owns the record types, so the frame loop, the
+//! perf harness and kui-canary share one definition.
 //!
 //! Every stamp is nanoseconds since the process-wide [`timing_epoch`], so
 //! records from different windows and threads share one clock domain. A
@@ -9,7 +13,32 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::gpu_timing::GpuFrameTiming;
+/// One frame's main-pass GPU timing, from pass-level timestamp writes.
+///
+/// Durations only: wgpu-profiler reports times in an undefined origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GpuFrameTiming {
+    /// The frame these passes belong to.
+    pub frame_id: u64,
+    /// Timed passes in the frame.
+    pub pass_count: u32,
+    /// Passes whose timestamps were missing or had `end <= begin`. On Apple
+    /// Metal, resolving a frame's queries before the GPU has completed it
+    /// reads a stale end value (`end < begin`). `gpu-timing` resolves only
+    /// completed frames, so a nonzero count points at the driver.
+    pub degenerate_pass_count: u32,
+    /// Sum of valid pass durations.
+    pub busy_ns: u64,
+    /// First valid pass begin → last valid pass end.
+    pub span_ns: u64,
+}
+
+impl GpuFrameTiming {
+    /// True when at least one pass was timed and none was degenerate.
+    pub const fn is_valid(&self) -> bool {
+        self.pass_count > 0 && self.degenerate_pass_count == 0
+    }
+}
 
 static TIMING_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -50,8 +79,8 @@ pub const FRAME_STAGE_COUNT: usize = 12;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[repr(u8)]
 pub enum FrameStage {
-    /// UI: `render_frame` entry. This is V0's BeginFrame; there is no display
-    /// link yet.
+    /// UI: `FrameStep::run` entry, the loop's clock sample for the frame. The
+    /// frame's link slot is in `slot_index`, `link_timestamp` and `link_target`.
     ProduceStart = 0,
     /// UI: `ViewContainer::rebuild` returned.
     Rebuilt = 1,
@@ -169,9 +198,14 @@ pub struct InputLatency {
 pub struct FrameTimings {
     /// The window's frame counter for this snapshot.
     pub frame_id: u64,
-    /// Link slot of `ProduceStart`. V0 uses a deadline grid; V1 uses the
-    /// display link.
+    /// The scheduler's `SlotIndex` of the slot this frame was produced for.
     pub slot_index: u64,
+    /// The frame's link slot start, V(k), as a stamp (`0` = none). With the
+    /// V1 deadline grid this is the grid tick; display-link-host makes it the
+    /// display link's timestamp.
+    pub link_timestamp: u64,
+    /// The frame's link target, V(k+1), as a stamp (`0` = none).
+    pub link_target: u64,
     /// Stage stamps indexed by [`FrameStage::index`]; 0 means not reached.
     pub stamps_ns: [u64; FRAME_STAGE_COUNT],
     /// Redraw-requesting input events consumed since the previous frame.
@@ -215,6 +249,13 @@ impl FrameTimings {
     /// Stamp `stage` at `at`.
     pub fn set_stamp(&mut self, stage: FrameStage, at: Instant) {
         self.stamps_ns[stage.index()] = stamp_ns(at);
+    }
+
+    /// Record the frame's link slot boundaries: `begin` = V(k), `target` =
+    /// V(k+1).
+    pub fn set_link(&mut self, begin: Instant, target: Instant) {
+        self.link_timestamp = stamp_ns(begin);
+        self.link_target = stamp_ns(target);
     }
 
     /// The stamp of `stage`, if reached.
@@ -399,5 +440,33 @@ mod tests {
         assert_eq!(record.input_to_present_call(), None);
         assert_eq!(record.input_pickup_ns(), None);
         assert_eq!(record.input_dequeued_to_present_call_ns(), None);
+    }
+
+    #[test]
+    fn link_stamps_record_the_frame_slot_boundaries() {
+        let mut record = FrameTimings::new(3);
+        assert_eq!(
+            (record.link_timestamp, record.link_target),
+            (0, 0),
+            "no link stamps until the frame step sets them"
+        );
+        record.set_link(
+            at(Duration::from_millis(8)),
+            at(Duration::from_micros(16_333)),
+        );
+        assert_eq!(record.link_timestamp, 8_000_000);
+        assert_eq!(record.link_target, 16_333_000);
+    }
+
+    #[test]
+    fn gpu_frame_timing_is_valid_only_with_clean_passes() {
+        let mut gpu = GpuFrameTiming {
+            frame_id: 1,
+            pass_count: 2,
+            ..GpuFrameTiming::default()
+        };
+        assert!(gpu.is_valid());
+        gpu.degenerate_pass_count = 1;
+        assert!(!gpu.is_valid());
     }
 }

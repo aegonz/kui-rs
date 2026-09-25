@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
-
-use super::frame_timings::{
+use kui_frame::timings::{
     FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, timing_epoch,
 };
+use parking_lot::Mutex;
+
 use super::frame_timings_ring::FrameTimingsRing;
 use super::gpu_timing::GpuTimingStatus;
 use super::input_latency::InputLatencyHistograms;
@@ -209,7 +209,8 @@ pub fn window_timings_sessions() -> Vec<WindowSessionId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::{InputSpan, PresentedSource};
+    use crate::metrics::InputSpan;
+    use kui_frame::timings::PresentedSource;
 
     fn window_timings_for_test() -> WindowTimings {
         WindowTimings::new(WindowSessionId::next(), Duration::from_millis(10), 16)

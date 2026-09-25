@@ -19,6 +19,7 @@ workspace = true
 testing = []
 
 [dependencies]
+serde.workspace = true
 
 [dev-dependencies]
 kui-frame = { path = ".", features = ["testing"] }

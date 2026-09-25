@@ -45,15 +45,15 @@
 //! KUI v2 V0 per-window frame instrumentation. These modules are compiled
 //! only with `metrics`; `gpu-timing` adds GPU main-pass times:
 //!
-//! - `frame_timings`: `FrameTimings` records (12 UI and render stage stamps,
-//!   consumed input, outcome, presented time and its provenance) on a
-//!   process-wide `timing_epoch`.
+//! - `kui_frame::timings` (not here since V1): the `FrameTimings` record
+//!   types and the process-wide `timing_epoch`. This module keeps the ring,
+//!   the hub and the accountant.
 //! - `frame_timings_ring`: the allocation-free per-window `FrameTimingsRing`.
 //! - `link_slots`: the `LinkSlotAccountant` (demanded, produced, presented
 //!   and missed slots).
 //! - `input_latency`: `InputSpan` and the input→present / input→presented
 //!   histograms (the 11535e84 probe, restored as data).
-//! - `gpu_timing`: `GpuFrameTiming` and pass-label helpers. With
+//! - `gpu_timing`: `GpuTimingStatus` and pass-label helpers. With
 //!   `gpu-timing`, main passes are sampled, at most one timed frame in
 //!   flight, and each result is amended into its ring record frames later.
 //! - `window_timings`: the `WindowTimings` hub and the `window_timings`
@@ -109,8 +109,6 @@
 mod collector;
 mod frame_metrics;
 #[cfg(feature = "metrics")]
-mod frame_timings;
-#[cfg(feature = "metrics")]
 mod frame_timings_ring;
 #[cfg(feature = "metrics")]
 mod gpu_timing;
@@ -131,17 +129,12 @@ pub use collector::{
 };
 pub use frame_metrics::FrameMetrics;
 #[cfg(feature = "metrics")]
-pub use frame_timings::{
-    FRAME_STAGE_COUNT, FrameOutcome, FrameStage, FrameTimings, InputLatency, PresentedSource,
-    instant_from_stamp_ns, stamp_ns, timing_epoch,
-};
-#[cfg(feature = "metrics")]
 pub use frame_timings_ring::{
     DEFAULT_FRAME_TIMINGS_CAPACITY, FrameTimingsRing, GPU_AMEND_SCAN, RingRead,
 };
 #[cfg(feature = "metrics")]
 pub use gpu_timing::{
-    GpuFrameTiming, GpuTimingStatus, gpu_pass_label, parse_gpu_pass_label, summarize_pass_ranges,
+    GpuTimingStatus, gpu_pass_label, parse_gpu_pass_label, summarize_pass_ranges,
 };
 #[cfg(feature = "metrics")]
 pub use input_latency::{InputLatencyHistograms, InputSpan};

@@ -955,7 +955,7 @@ impl UnifiedRenderer {
     /// later frames run `finalize_frame`, or after
     /// [`Self::flush_gpu_timing`].
     #[cfg(feature = "gpu-timing")]
-    pub fn drain_gpu_frame_timings(&mut self, out: &mut Vec<crate::metrics::GpuFrameTiming>) {
+    pub fn drain_gpu_frame_timings(&mut self, out: &mut Vec<kui_frame::timings::GpuFrameTiming>) {
         self.gpu_pass_timer.drain_finished(out);
     }
 

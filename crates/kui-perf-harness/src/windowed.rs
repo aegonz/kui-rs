@@ -729,7 +729,8 @@ mod tests {
         stop_sampler_and_capture, wait_for_window_timings,
     };
     use kui::WindowSessionId;
-    use kui::metrics::{FrameOutcome, FrameTimings, WindowTimings, register_window_timings};
+    use kui::metrics::{WindowTimings, register_window_timings};
+    use kui_frame::timings::{FrameOutcome, FrameTimings};
     use kui_perf_schema::{AllocatorMode, DriverMode, Metric, NotCapturedReason};
 
     use crate::aggregate::{FrameSample, test_context};
