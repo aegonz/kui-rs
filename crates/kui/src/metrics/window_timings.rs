@@ -106,25 +106,25 @@ impl WindowTimings {
         self.slots.lock().note_produced(at)
     }
 
-    /// Recorder: a frame started production at `at` and, when
-    /// `lane_continues`, the lane that produced its content stays demanded
-    /// from `at` (window task). Both are noted under one lock, so a present
-    /// the render thread commits concurrently cannot open a slot between
-    /// them without demand. Returns the frame's slot.
+    /// Recorder: a frame of scheduler slot `info.slot` started production at
+    /// `at` (window task, KUI v2 V1). It anchors the slot grid on the slot,
+    /// counts the produce and, when `lane_continues`, keeps demand active from
+    /// `at`. All under one lock, so a present the render thread commits
+    /// concurrently cannot open a slot between them. Returns the frame's slot.
     #[doc(hidden)]
-    pub fn note_produced_keeping_demand(&self, at: Instant, lane_continues: bool) -> u64 {
+    pub fn note_produced_in_slot(
+        &self,
+        info: &kui_frame::FrameInfo,
+        at: Instant,
+        lane_continues: bool,
+    ) -> u64 {
         let mut slots = self.slots.lock();
+        slots.anchor(info.slot, info.begin, info.period);
         let slot = slots.note_produced(at);
         if lane_continues {
             slots.note_demand(at, true);
         }
         slot
-    }
-
-    /// Recorder: the monitor refresh changed (window task).
-    #[doc(hidden)]
-    pub fn set_frame_interval(&self, at: Instant, interval: Duration) {
-        self.slots.lock().set_period(at, interval);
     }
 
     /// Recorder: commit a terminal frame record (render thread, or
@@ -274,31 +274,34 @@ mod tests {
         );
     }
 
+    fn frame_info(slot: u64, begin: Instant) -> kui_frame::FrameInfo {
+        let period = Duration::from_millis(10);
+        kui_frame::FrameInfo {
+            slot: kui_frame::SlotIndex(slot),
+            begin,
+            target: begin + period,
+            deadline: begin + period,
+            period,
+            kind: kui_frame::FrameKind::Content,
+        }
+    }
+
     #[test]
-    fn a_produced_frame_can_keep_its_lane_demanded_from_its_start() {
-        let base = timing_epoch() + Duration::from_secs(1);
-        let demanded = |lane_continues| {
+    fn a_produce_anchors_on_its_slot_and_keeps_a_continuing_lane() {
+        let demanded = |lane_continues: bool| {
             let timings = window_timings_for_test();
+            let base = timing_epoch() + Duration::from_secs(1);
             assert_eq!(
-                timings.note_produced_keeping_demand(base, lane_continues),
-                0
+                timings.note_produced_in_slot(&frame_info(7, base), base, lane_continues),
+                7
             );
-            // Slots 0-2 close at 55 ms: the produce slot and the two after it.
+            // Slots 7-9 close at 55 ms: the produce slot and the two after it.
             timings
                 .link_slot_counters(base + Duration::from_millis(55))
                 .slots_demanded
         };
         assert_eq!(demanded(true), 3);
         assert_eq!(demanded(false), 1);
-    }
-
-    #[test]
-    fn a_frame_interval_change_repartitions_future_slots() {
-        let timings = window_timings_for_test();
-        let base = timing_epoch() + Duration::from_secs(1);
-        timings.note_wake(base);
-        timings.set_frame_interval(base + Duration::from_millis(25), Duration::from_millis(5));
-        assert_eq!(timings.note_produced(base + Duration::from_millis(31)), 3);
     }
 
     #[test]

@@ -1,10 +1,11 @@
-//! Link-slot accounting (KUI v2 V0, `metrics`).
+//! Link-slot accounting (KUI v2, `metrics`).
 //!
-//! A *slot* is one display refresh interval. V0 has no display link, so
-//! slots form a deadline grid of the window's nominal refresh period,
-//! anchored at the first event. V1 drives the same accountant from the
-//! display link's timestamps. Counters follow the 120 Hz frame budget's
-//! definitions:
+//! A *slot* is one display refresh interval. Since V1 the grid is anchored on
+//! the window's `FrameScheduler` slots: every produced frame calls
+//! [`LinkSlotAccountant::anchor`] with its `FrameInfo` slot, start and period,
+//! and instants between produces map to slots by extrapolating from the last
+//! anchor. Before the first anchor, the grid starts at the first event.
+//! Counters follow the 120 Hz frame budget's definitions:
 //! - a slot is *demanded* while a frame is pending;
 //! - it is *produced* when a frame starts production in it;
 //! - it is *presented* when a frame produced in it reaches `Queue::present`;
@@ -87,6 +88,7 @@ struct SlotState {
 pub struct LinkSlotAccountant {
     period: Duration,
     anchor: Option<(Instant, u64)>,
+    linked: bool,
     low: u64,
     current: u64,
     demand_active: bool,
@@ -101,6 +103,7 @@ impl LinkSlotAccountant {
         Self {
             period: sanitize_period(period),
             anchor: None,
+            linked: false,
             low: 0,
             current: 0,
             demand_active: false,
@@ -115,7 +118,7 @@ impl LinkSlotAccountant {
     }
 
     /// The slot containing `at`. The first call anchors slot 0 at `at`.
-    pub fn slot_of(&mut self, at: Instant) -> u64 {
+    fn slot_of(&mut self, at: Instant) -> u64 {
         let (anchor_at, anchor_index) = *self.anchor.get_or_insert((at, self.current));
         let elapsed = at.saturating_duration_since(anchor_at).as_nanos();
         let slots = u64::try_from(elapsed / self.period.as_nanos()).unwrap_or(u64::MAX);
@@ -169,20 +172,35 @@ impl LinkSlotAccountant {
         }
     }
 
-    /// The refresh period changed at `at`. The current slot keeps its
-    /// index, and later slots use `period`.
+    /// Anchor the grid on a scheduler slot: `slot` began at `begin` and lasts
+    /// `period` (KUI v2 V1). Later instants map to slots by extrapolating from
+    /// this anchor until the next one.
     ///
-    /// Re-anchoring stretches the current slot by up to one old period, so a
-    /// call with the current period is a no-op: the grid keeps its phase, and
-    /// repeated announcements of an unchanged period cannot hide misses.
-    pub fn set_period(&mut self, at: Instant, period: Duration) {
-        let period = sanitize_period(period);
-        if period == self.period {
-            return;
+    /// The scheduler's numbering wins. The first anchor, and any anchor behind
+    /// the open window (the scheduler renumbered), close every open slot and
+    /// restart the window at `slot`, so a renumbering never counts the index
+    /// gap as closed or missed slots.
+    pub fn anchor(&mut self, slot: kui_frame::SlotIndex, begin: Instant, period: Duration) {
+        let index = slot.0;
+        if !self.linked || index < self.low {
+            if self.anchor.is_some() {
+                for closing in self.low..=self.current {
+                    self.close(closing);
+                }
+            }
+            self.low = index;
+            self.current = index;
+            self.slots[slot_position(index)] = SlotState {
+                index,
+                demanded: self.demand_active,
+                ..SlotState::default()
+            };
+            self.linked = true;
+        } else {
+            self.advance_to(index);
         }
-        let index = self.advance_at(at);
-        self.period = period;
-        self.anchor = Some((at, index));
+        self.period = sanitize_period(period);
+        self.anchor = Some((begin, index));
     }
 
     /// Close every slot that ended at least [`SLOT_CLOSE_LAG`] slots before
@@ -426,36 +444,54 @@ mod tests {
     }
 
     #[test]
-    fn a_period_change_reanchors_future_slots() {
+    fn anchoring_on_a_scheduler_slot_adopts_its_index() {
         let base = Instant::now();
         let mut accountant = LinkSlotAccountant::new(PERIOD);
         accountant.note_wake(base);
-        accountant.set_period(after(base, 25_000), Duration::from_millis(5));
-        assert_eq!(accountant.period(), Duration::from_millis(5));
-        assert_eq!(accountant.slot_of(after(base, 27_000)), 2);
-        assert_eq!(accountant.slot_of(after(base, 31_000)), 3);
+        accountant.anchor(kui_frame::SlotIndex(40), after(base, 3_000), PERIOD);
+        assert_eq!(accountant.note_produced(after(base, 3_500)), 40);
+        assert_eq!(
+            accountant.note_produced(after(base, 13_500)),
+            41,
+            "extrapolates one period past the anchor"
+        );
     }
 
     #[test]
-    fn repeating_the_current_period_keeps_the_slot_grid() {
-        // A T+δ producer (a frame every 12 ms on a 10 ms grid) with demand
-        // marked in every slot. Re-announcing the unchanged period before
-        // every frame must not re-anchor the grid, which would stretch each
-        // slot and hide the missed refreshes.
+    fn a_renumbering_anchor_does_not_count_the_index_gap() {
         let base = Instant::now();
-        let mut steady = LinkSlotAccountant::new(PERIOD);
-        let mut reannounced = LinkSlotAccountant::new(PERIOD);
-        for frame in 0..12 {
-            let at = after(base, frame * 12_000);
-            animate_frame(&mut steady, at);
-            reannounced.set_period(at, PERIOD);
-            animate_frame(&mut reannounced, at);
-        }
-        let end = after(base, 200_000);
-        let expected = steady.counters_at(end);
-        assert!(expected.slots_missed > 0, "the T+δ producer misses slots");
-        assert_eq!(reannounced.counters_at(end), expected);
-        assert_eq!(reannounced.slot_of(end), steady.slot_of(end));
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_wake(base);
+        accountant.anchor(kui_frame::SlotIndex(1_000), after(base, 1_000), PERIOD);
+        let counters = accountant.counters_at(after(base, 1_000));
+        assert_eq!(counters.slots_closed, 1, "only the pre-anchor slot closes");
+        assert_eq!(counters.slots_missed, 0);
+    }
+
+    #[test]
+    fn an_anchor_carries_the_scheduler_period() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.anchor(kui_frame::SlotIndex(5), base, Duration::from_millis(5));
+        assert_eq!(accountant.period(), Duration::from_millis(5));
+        assert_eq!(accountant.note_produced(after(base, 11_000)), 7);
+    }
+
+    #[test]
+    fn a_demanded_slot_between_anchors_is_missed() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.anchor(kui_frame::SlotIndex(10), base, PERIOD);
+        accountant.note_demand(base, true);
+        let produced = accountant.note_produced(base);
+        accountant.note_presented(produced, after(base, 1_000));
+        accountant.note_demand(after(base, 2_000), true);
+        accountant.anchor(kui_frame::SlotIndex(12), after(base, 20_000), PERIOD);
+        let counters = accountant.counters_at(after(base, 50_000));
+        assert_eq!(
+            counters.slots_missed, 2,
+            "slots 11 and 12 were demanded and not presented"
+        );
     }
 
     #[test]
