@@ -2,34 +2,8 @@
 
 use std::ops::Range;
 
+use kui_frame::timings::GpuFrameTiming;
 use serde::Serialize;
-
-/// One frame's main-pass GPU timing, from pass-level timestamp writes.
-///
-/// Durations only: wgpu-profiler reports times in an undefined origin.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct GpuFrameTiming {
-    /// The frame these passes belong to.
-    pub frame_id: u64,
-    /// Timed passes in the frame.
-    pub pass_count: u32,
-    /// Passes whose timestamps were missing or had `end <= begin`. On Apple
-    /// Metal, resolving a frame's queries before the GPU has completed it
-    /// reads a stale end value (`end < begin`). `gpu-timing` resolves only
-    /// completed frames, so a nonzero count points at the driver.
-    pub degenerate_pass_count: u32,
-    /// Sum of valid pass durations.
-    pub busy_ns: u64,
-    /// First valid pass begin → last valid pass end.
-    pub span_ns: u64,
-}
-
-impl GpuFrameTiming {
-    /// True when at least one pass was timed and none was degenerate.
-    pub const fn is_valid(&self) -> bool {
-        self.pass_count > 0 && self.degenerate_pass_count == 0
-    }
-}
 
 /// Whether GPU pass timing is active for a window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]

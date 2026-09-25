@@ -1,11 +1,11 @@
 //! FrameTimings summaries for windowed drivers (KUI v2 V0).
 //!
 //! `kui-perf-schema` cannot depend on `kui`, so its `FrameTimingsSection`
-//! mirrors `kui::metrics` by name. This module converts one capture
-//! interval of a window's FrameTimings ring into that section. Its tests
-//! pin the mirror: stage names, span stage pairs, link-slot fields
-//! (through exhaustive destructuring) and GPU states (through an exhaustive
-//! match).
+//! mirrors `kui_frame::timings` and `kui::metrics` by name. This module
+//! converts one capture interval of a window's FrameTimings ring into that
+//! section. Its tests pin the mirror: stage names, span stage pairs,
+//! link-slot fields (through exhaustive destructuring) and GPU states
+//! (through an exhaustive match).
 //!
 //! Counting rules:
 //! - Every record counts in `records`. A `FrameOutcome::Pending` record
@@ -33,10 +33,8 @@ use std::collections::TryReserveError;
 use std::sync::Arc;
 use std::time::Instant;
 
-use kui::metrics::{
-    FrameOutcome, FrameStage, FrameTimings, GPU_AMEND_SCAN, GpuTimingStatus, LinkSlotCounters,
-    PresentedSource, WindowTimings,
-};
+use kui::metrics::{GPU_AMEND_SCAN, GpuTimingStatus, LinkSlotCounters, WindowTimings};
+use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource};
 use kui_perf_schema::{
     Distribution, FrameOutcomeCounts, FrameSpans, FrameTimingsSection, GpuTimingSection,
     GpuTimingState, InputLatencySection, LinkSlotSection, Metric, NotCapturedReason,
@@ -379,7 +377,7 @@ mod tests {
     use std::time::Duration;
 
     use kui::WindowSessionId;
-    use kui::metrics::{GpuFrameTiming, stamp_ns, timing_epoch};
+    use kui_frame::timings::{GpuFrameTiming, stamp_ns, timing_epoch};
     use kui_perf_schema::{FRAME_SPAN_STAGES, FRAME_STAGE_NAMES};
 
     use super::*;

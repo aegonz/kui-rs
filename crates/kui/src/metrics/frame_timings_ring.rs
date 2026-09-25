@@ -18,10 +18,8 @@
 //! [`read_since`](FrameTimingsRing::read_since) batch by `frame_id`, or
 //! filters it by outcome.
 
+use kui_frame::timings::{FrameTimings, GpuFrameTiming};
 use parking_lot::Mutex;
-
-use super::frame_timings::FrameTimings;
-use super::gpu_timing::GpuFrameTiming;
 
 /// Default ring capacity: about 8.5 s at 120 Hz.
 pub const DEFAULT_FRAME_TIMINGS_CAPACITY: usize = 1024;

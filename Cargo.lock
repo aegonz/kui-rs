@@ -1793,6 +1793,7 @@ dependencies = [
  "anyhow",
  "clap",
  "kui",
+ "kui-frame",
  "kui-perf-harness",
  "kui-perf-schema",
  "kui-test",
@@ -1839,6 +1840,7 @@ name = "kui-frame"
 version = "0.32.1"
 dependencies = [
  "kui-frame",
+ "serde",
 ]
 
 [[package]]
@@ -1858,6 +1860,7 @@ dependencies = [
  "clap",
  "dhat",
  "kui",
+ "kui-frame",
  "kui-perf-schema",
  "kui-test",
  "parking_lot",

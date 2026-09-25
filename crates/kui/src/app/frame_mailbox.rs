@@ -157,7 +157,7 @@ impl FrameMailbox {
         );
         #[cfg(feature = "metrics")]
         debug_assert!(
-            shell.timings == crate::metrics::FrameTimings::default(),
+            shell.timings == kui_frame::timings::FrameTimings::default(),
             "a recycled snapshot shell must not retain frame timings — commit them first"
         );
         let mut pool = self.shell_pool.lock().expect("shell pool poisoned");
@@ -235,8 +235,8 @@ impl Default for FrameMailbox {
 /// allocates.
 #[cfg(feature = "metrics")]
 fn fold_displaced_input(
-    survivor: &mut crate::metrics::FrameTimings,
-    displaced: &crate::metrics::FrameTimings,
+    survivor: &mut kui_frame::timings::FrameTimings,
+    displaced: &kui_frame::timings::FrameTimings,
 ) {
     if displaced.input_count == 0 {
         return;
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     #[cfg(feature = "metrics")]
     fn displaced_shell_keeps_frame_timings_for_the_producer_to_commit() {
-        use crate::metrics::{FrameStage, FrameTimings};
+        use kui_frame::timings::{FrameStage, FrameTimings};
 
         let mailbox = FrameMailbox::new();
         let mut older = snapshot(1);
@@ -709,7 +709,8 @@ mod tests {
     /// dequeued_us)`, in microseconds after the timing epoch.
     #[cfg(feature = "metrics")]
     fn snapshot_with_input(frame_id: u64, inputs: &[(u64, u64)]) -> FrameSnapshot {
-        use crate::metrics::{FrameTimings, InputSpan, timing_epoch};
+        use crate::metrics::InputSpan;
+        use kui_frame::timings::{FrameTimings, timing_epoch};
 
         let mut frame = snapshot(frame_id);
         frame.timings = FrameTimings::new(frame_id);
@@ -726,7 +727,9 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     fn stamp_us(micros: u64) -> u64 {
-        crate::metrics::stamp_ns(crate::metrics::timing_epoch() + Duration::from_micros(micros))
+        kui_frame::timings::stamp_ns(
+            kui_frame::timings::timing_epoch() + Duration::from_micros(micros),
+        )
     }
 
     #[test]
@@ -825,7 +828,7 @@ mod tests {
     fn recycling_a_shell_with_uncommitted_timings_panics_in_debug() {
         let mailbox = FrameMailbox::new();
         let mut shell = snapshot(1);
-        shell.timings = crate::metrics::FrameTimings::new(1);
+        shell.timings = kui_frame::timings::FrameTimings::new(1);
         mailbox.recycle_shell(shell);
     }
 }

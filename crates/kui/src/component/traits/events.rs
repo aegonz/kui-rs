@@ -38,14 +38,14 @@ impl EventTimestamp {
     /// Each call increments the global tick counter, ensuring unique ticks.
     ///
     /// With the `metrics` feature it pins the FrameTimings epoch
-    /// ([`crate::metrics::timing_epoch`]) before it reads the clock, so every
+    /// ([`kui_frame::timings::timing_epoch`]) before it reads the clock, so every
     /// event instant is at or after the epoch by construction. After the
     /// first call that costs one `OnceLock` read and never allocates.
     #[inline]
     pub fn now() -> Self {
         static TICK: AtomicU64 = AtomicU64::new(0);
         #[cfg(feature = "metrics")]
-        crate::metrics::timing_epoch();
+        kui_frame::timings::timing_epoch();
         Self {
             instant: Instant::now(),
             tick: TICK.fetch_add(1, Ordering::Relaxed),

@@ -11,13 +11,13 @@ use std::sync::Arc;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 
+#[cfg(feature = "metrics")]
+use kui_frame::timings::FrameTimings;
 use wgpu::PresentMode;
 
 use crate::damage::FullDamageReason;
 use crate::event::WindowGeometry;
 use crate::layout::Size;
-#[cfg(feature = "metrics")]
-use crate::metrics::FrameTimings;
 
 use super::layer::Layer;
 use super::{BoundarySlice, Primitive, PrimitiveId};
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     #[cfg(feature = "metrics")]
     fn reused_snapshot_shell_clears_frame_timings() {
-        use crate::metrics::{FrameStage, FrameTimings};
+        use kui_frame::timings::{FrameStage, FrameTimings};
 
         let mut snapshot = FrameSnapshot::from_recording(vec![], vec![], vec![], None);
         snapshot.timings = FrameTimings::new(9);

@@ -24,7 +24,8 @@
 //!
 //! The crate depends on serde only, never on `kui` or wgpu, so
 //! `kui-perfcheck` stays a light binary. `kui-perf-harness` pins the
-//! FrameTimings mirror types against `kui::metrics` with parity tests.
+//! FrameTimings mirror types against `kui_frame::timings` and `kui::metrics`
+//! with parity tests.
 
 mod alloc;
 mod app;

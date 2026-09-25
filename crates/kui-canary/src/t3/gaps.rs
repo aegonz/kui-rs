@@ -2,7 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use kui::metrics::{FrameOutcome, FrameTimings, WindowTimings};
+use kui::metrics::WindowTimings;
+use kui_frame::timings::{FrameOutcome, FrameTimings};
 
 /// Presented stamps of one window, read incrementally from its FrameTimings ring.
 pub struct PresentLog {

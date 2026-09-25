@@ -147,7 +147,7 @@ impl ChartFeed {
         self.mocks.load(Ordering::Acquire)
     }
 
-    /// `kui::metrics::stamp_ns` of every publish.
+    /// `kui_frame::timings::stamp_ns` of every publish.
     pub fn publish_stamps(&self) -> Vec<u64> {
         self.stamps.lock().clone()
     }
@@ -156,7 +156,7 @@ impl ChartFeed {
         {
             let mut stamps = self.stamps.lock();
             if stamps.len() < MAX_STAMPS {
-                stamps.push(kui::metrics::stamp_ns(Instant::now()));
+                stamps.push(kui_frame::timings::stamp_ns(Instant::now()));
             }
         }
         let targets = self.targets.lock().clone();

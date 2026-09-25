@@ -22,6 +22,7 @@ gpu-timing = ["kui/gpu-timing"]
 anyhow.workspace = true
 clap.workspace = true
 kui = { workspace = true, features = ["metrics", "testing"] }
+kui-frame.workspace = true
 kui-perf-harness = { path = "../kui-perf-harness" }
 kui-perf-schema.workspace = true
 kui-test = { workspace = true, features = ["pixels"] }

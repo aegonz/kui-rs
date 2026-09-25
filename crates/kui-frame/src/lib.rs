@@ -12,9 +12,12 @@
 //!   driver polls. The macOS display links (`vsync::macos`) land in the
 //!   display-link-host plan. They and the thread-QoS module are the only
 //!   modules that may relax `unsafe_code` (denied here, not forbidden).
+//! - [`timings`]: the FrameTimings record types and their stamp clock.
 //!
-//! The crate depends on nothing, and nothing in it reads a clock except
-//! [`SystemClock`] and the grid's `start`. It has no feature that changes
+//! The crate depends only on `serde` (the timing records derive
+//! `Serialize`). Nothing that schedules reads a clock except
+//! [`SystemClock`] and the grid's `start`; [`timings::timing_epoch`] reads
+//! `Instant::now` once, for stamps only. It has no feature that changes
 //! scheduling. The `testing` feature adds `ManualClock`, `ScriptedLink` and
 //! `LinkScript` for the T0 suite (`cargo test -p kui-frame`).
 
@@ -27,6 +30,7 @@ mod info;
 mod latch;
 mod scheduler;
 mod slot;
+pub mod timings;
 pub mod vsync;
 
 pub use activity::{ActivityPolicy, ActivityState, Admission};

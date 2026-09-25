@@ -9,7 +9,8 @@
 
 use std::time::Instant;
 
-use super::frame_timings::{FrameTimings, PresentedSource, stamp_ns, timing_epoch};
+use kui_frame::timings::{FrameTimings, PresentedSource, stamp_ns, timing_epoch};
+
 use super::latency_histogram::{FrameLatencyHistogram, latency_bucket_index};
 
 /// Redraw-requesting input the UI thread consumed since the previous
@@ -133,7 +134,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::metrics::{FrameStage, timing_epoch};
+    use kui_frame::timings::{FrameStage, timing_epoch};
 
     fn at_us(micros: u64) -> Instant {
         timing_epoch() + Duration::from_micros(micros)

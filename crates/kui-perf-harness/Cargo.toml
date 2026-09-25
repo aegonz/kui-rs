@@ -18,6 +18,7 @@ workspace = true
 # collect FrameMetrics, and the feature has zero release impact when the
 # library is built standalone.
 kui = { workspace = true, features = ["metrics", "testing"] }
+kui-frame.workspace = true
 kui-test = { workspace = true, features = ["pixels"] }
 anyhow.workspace = true
 kui-perf-schema.workspace = true

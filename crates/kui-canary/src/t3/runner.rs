@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kui::layout::Rect;
-use kui::metrics::{FrameMetrics, PresentSubmissionMetrics, WindowTimings, stamp_ns};
+use kui::metrics::{FrameMetrics, PresentSubmissionMetrics, WindowTimings};
 use kui::window::{WindowInjector, window_injector};
 use kui::{
     App, DynView, LatencyProfile, WindowController, WindowError, WindowInstancePolicy,
     WindowOpenRequest, WindowOptions, WindowSessionContext, WindowSessionId,
 };
+use kui_frame::timings::stamp_ns;
 use kui_perf_harness::frame_timings::WindowTimingsReader;
 use kui_perf_harness::{FrameSample, ReportContext, aggregate_with_present_submission_metrics};
 use kui_perf_schema::{DriverMode, FrameTimingsSection, Metric, NotCapturedReason};

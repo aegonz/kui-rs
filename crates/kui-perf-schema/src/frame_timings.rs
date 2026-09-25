@@ -1,17 +1,17 @@
-//! Report section for the KUI v2 V0 FrameTimings instrumentation.
+//! Report section for the KUI v2 FrameTimings instrumentation.
 //!
-//! This crate cannot depend on `kui`, so these types mirror `kui::metrics`
-//! by name: `FrameStage` through `FRAME_STAGE_NAMES`, and `FrameOutcome`,
-//! `PresentedSource`, `LinkSlotCounters` and `GpuTimingStatus` field by
-//! field. `kui-perf-harness` pins the mirror with parity tests and
-//! exhaustive conversions.
+//! This crate cannot depend on `kui`, so these types mirror
+//! `kui_frame::timings` and `kui::metrics` by name: `FrameStage` through
+//! `FRAME_STAGE_NAMES`, and `FrameOutcome`, `PresentedSource`,
+//! `LinkSlotCounters` and `GpuTimingStatus` field by field. `kui-perf-harness`
+//! pins the mirror with parity tests and exhaustive conversions.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::SchemaError;
 use crate::metric::{Distribution, Metric};
 
-/// `kui::metrics::FrameStage::name()` of every stage, in pipeline order.
+/// `kui_frame::timings::FrameStage::name()` of every stage, in pipeline order.
 pub const FRAME_STAGE_NAMES: [&str; 12] = [
     "produce_start",
     "rebuilt",
@@ -44,7 +44,7 @@ pub const FRAME_SPAN_STAGES: [(&str, &str, &str); 13] = [
     ("present_call_ns", "submitted", "present_called"),
 ];
 
-/// Committed records by terminal outcome (`kui::metrics::FrameOutcome`).
+/// Committed records by terminal outcome (`kui_frame::timings::FrameOutcome`).
 ///
 /// `FrameOutcome::Pending` has no count: records are never committed in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -161,7 +161,7 @@ impl FrameSpans {
     }
 }
 
-/// Submitted frames by presented-time source (`kui::metrics::PresentedSource`).
+/// Submitted frames by presented-time source (`kui_frame::timings::PresentedSource`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresentedSourceCounts {
@@ -250,7 +250,7 @@ pub enum GpuTimingState {
     Active,
 }
 
-/// Main-pass GPU timing (`kui::metrics::GpuFrameTiming`).
+/// Main-pass GPU timing (`kui_frame::timings::GpuFrameTiming`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuTimingSection {
