@@ -12,6 +12,9 @@
 //! Bits coalesce, so a burst of requests costs one wake. `wait` returns at
 //! once while any bit is pending; otherwise it awaits the notify, whose stored
 //! permit makes a signal between the check and the await impossible to lose.
+//! A signal raised while the task is not parked leaves such a permit behind;
+//! `wait` re-checks the bits after every notification, so it absorbs that
+//! permit and returns only when a reason is pending: no empty iterations.
 //! The window task drains the bits with `take` at the top of each iteration.
 
 use std::sync::Arc;
@@ -92,6 +95,7 @@ impl WakeReason {
 
 /// A window's wake slot: reason bits, the newest link tick, the newest
 /// presented feedback and the render thread's last render cost.
+#[derive(Debug)]
 pub struct WakeSlot {
     reasons: AtomicU32,
     link: Mutex<Option<LinkTick>>,
@@ -113,18 +117,19 @@ impl WakeSlot {
     }
 
     /// Set `reason` and wake the window task. Safe from any thread; never
-    /// blocks.
+    /// awaits.
     pub fn signal(&self, reason: WakeReason) {
         self.reasons.fetch_or(reason.0, Ordering::AcqRel);
         self.notify.notify_one();
     }
 
     /// Wait until a reason is pending. Returns at once when one already is.
+    /// A notify permit left by a signal that found no waiter is absorbed:
+    /// `wait` returns only when a reason is pending.
     pub async fn wait(&self) {
-        if self.reasons.load(Ordering::Acquire) != 0 {
-            return;
+        while self.reasons.load(Ordering::Acquire) == 0 {
+            self.notify.notified().await;
         }
-        self.notify.notified().await;
     }
 
     /// Drain the pending reasons.
@@ -175,7 +180,9 @@ impl LinkSink for WakeSlot {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
 
     use kui_frame::{Lane, LinkSink, LinkTick, Presented};
@@ -191,6 +198,15 @@ mod tests {
         let taken = wake.take();
         assert!(taken.contains(WakeReason::PAINT) && taken.contains(WakeReason::LAYOUT));
         assert!(!taken.contains(WakeReason::LINK));
+        assert!(taken.contains(WakeReason::PAINT.union(WakeReason::LAYOUT)));
+        assert!(
+            !WakeReason::PAINT.contains(WakeReason::PAINT.union(WakeReason::LAYOUT)),
+            "contains needs every bit, not any"
+        );
+        assert!(
+            !taken.contains(WakeReason::NONE),
+            "the empty set is never contained"
+        );
         assert!(wake.take().is_empty(), "take drains the slot");
     }
 
@@ -207,7 +223,9 @@ mod tests {
             WakeReason::STATE.lanes().is_empty(),
             "a no-lane wake is not a lane request"
         );
+        assert_eq!(WakeReason::from_lane(Lane::Paint), WakeReason::PAINT);
         assert_eq!(WakeReason::from_lane(Lane::Layout), WakeReason::LAYOUT);
+        assert_eq!(WakeReason::from_lane(Lane::Rebuild), WakeReason::REBUILD);
     }
 
     #[test]
@@ -249,6 +267,7 @@ mod tests {
             wake.take_presented().map(|presented| presented.frame_id),
             Some(7)
         );
+        assert!(wake.take_presented().is_none(), "take_presented drains");
     }
 
     #[test]
@@ -257,6 +276,12 @@ mod tests {
         assert_eq!(wake.render_cost(), None);
         wake.note_render_cost(Duration::from_micros(630));
         assert_eq!(wake.render_cost(), Some(Duration::from_micros(630)));
+        wake.note_render_cost(Duration::ZERO);
+        assert_eq!(
+            wake.render_cost(),
+            Some(Duration::from_nanos(1)),
+            "a zero cost still reads as noted"
+        );
     }
 
     #[test]
@@ -272,6 +297,37 @@ mod tests {
                 .await
                 .expect("a pending signal must not park");
         });
+    }
+
+    #[test]
+    fn a_pending_signal_satisfies_every_wait_until_taken() {
+        let wake = WakeSlot::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        wake.signal(WakeReason::PAINT);
+        assert!(pin!(wake.wait()).poll(&mut cx).is_ready());
+        assert!(
+            pin!(wake.wait()).poll(&mut cx).is_ready(),
+            "the bit, not the notify permit, is what satisfies a wait"
+        );
+    }
+
+    #[test]
+    fn a_leftover_permit_never_returns_an_empty_wait() {
+        let wake = WakeSlot::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        // No waiter is registered, so the notify stores a permit that the
+        // fast path leaves behind.
+        wake.signal(WakeReason::PAINT);
+        assert!(pin!(wake.wait()).poll(&mut cx).is_ready());
+        assert!(wake.take().contains(WakeReason::PAINT));
+        let mut waiting = pin!(wake.wait());
+        assert!(
+            waiting.as_mut().poll(&mut cx).is_pending(),
+            "a wait with no reason pending must park, whatever permit is left"
+        );
+        wake.signal(WakeReason::LAYOUT);
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+        assert!(wake.take().contains(WakeReason::LAYOUT));
     }
 
     #[test]
