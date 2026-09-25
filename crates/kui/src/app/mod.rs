@@ -67,6 +67,7 @@ mod event_loop;
 pub(crate) mod frame_mailbox;
 mod render_thread;
 mod runtime;
+pub mod wake;
 mod window_task;
 
 pub use clipboard::{
