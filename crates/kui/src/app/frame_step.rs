@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kui_frame::{ActivityState, Clock, FrameDemand, Produce};
+use kui_frame::{ActivityState, Clock, FrameDemand, Lane, Produce};
 use wgpu::PresentMode;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
@@ -73,6 +73,8 @@ impl WindowHost for Window {
 pub enum StepOutcome {
     /// A frame was recorded and published to the render thread.
     Published {
+        /// The published snapshot's frame id.
+        frame_id: u64,
         /// Stage cost `u`: the step's own time on the loop's clock.
         ui: Duration,
     },
@@ -307,6 +309,7 @@ impl FrameStep {
         // Frame marker for the optional Puffin CPU profiler.
         profiling::finish_frame!();
         StepOutcome::Published {
+            frame_id: self.frame_id,
             ui: after_publish.saturating_duration_since(now),
         }
     }
@@ -331,12 +334,6 @@ impl FrameStep {
     /// target marked, and its wake coalesced.
     pub(crate) fn has_pending_marks(&self) -> bool {
         self.container.has_pending_dirty() || self.container.dirty_registry().has_layout_changed()
-    }
-
-    /// The V0 produce loop classified this wake as input (Task 10 only; the
-    /// V1 loop reports input through [`Self::note_input`]).
-    pub(crate) fn note_input_wake(&mut self) {
-        self.input_consumed = true;
     }
 
     /// Redraw-requesting input received on the main thread at `received` was
@@ -530,6 +527,55 @@ impl FrameStep {
             ui,
             std::mem::take(&mut self.pending_input),
         );
+    }
+}
+
+impl FrameStep {
+    /// Request `lane` for the next frame (it forces the frame to render).
+    pub(crate) fn request(&mut self, lane: Lane) {
+        self.requested.insert(lane);
+    }
+
+    /// Request every lane of `demand` for the next frame.
+    pub(crate) fn request_lanes(&mut self, demand: FrameDemand) {
+        self.requested = self.requested.union(demand);
+    }
+
+    /// The window's activity, which `SchedulerBinding::fire` pauses ambient
+    /// registrations by.
+    pub(crate) fn set_activity(&mut self, activity: ActivityState) {
+        self.activity = activity;
+    }
+
+    /// Drop the input consumed so far (the window was covered).
+    pub(crate) fn clear_consumed_input(&mut self) {
+        #[cfg(feature = "metrics")]
+        self.pending_input.clear();
+    }
+
+    /// Stage `geometry` to ride the next produced frame.
+    pub(crate) fn stage_geometry(&mut self, geometry: WindowGeometry, reason: FullDamageReason) {
+        self.scale_factor = geometry.scale_factor;
+        self.pending_geometry = Some(PendingWindowGeometry::new(geometry, reason));
+    }
+
+    /// Stage a full repaint that is not a resize (un-occlusion).
+    pub(crate) fn stage_full_damage(&mut self, reason: FullDamageReason) {
+        self.pending_full_damage = Some(reason);
+    }
+
+    /// Ask winit for a redraw (un-occlusion). It dispatches to the main
+    /// thread synchronously.
+    pub(crate) fn request_host_redraw(&self) {
+        profiling::scope!("kui::host_dispatch");
+        self.host.request_redraw();
+    }
+
+    /// Focus, scene and cursor sync after an input event.
+    pub(crate) fn sync_after_input(&mut self) {
+        self.update_global_focus_snapshot();
+        self.sync_active_scene_state();
+        self.apply_cursor_if_changed();
     }
 }
 

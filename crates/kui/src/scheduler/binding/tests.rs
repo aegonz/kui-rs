@@ -145,28 +145,6 @@ fn fire_marks_targets_on_the_attached_registry() {
 }
 
 #[test]
-fn frame_interval_seed_is_stored_verbatim_above_the_floor() {
-    let (binding, _rx) = make_binding();
-    binding.set_frame_interval(Duration::from_millis(33));
-    assert_eq!(binding.frame_interval(), Duration::from_millis(33));
-    binding.set_frame_interval(Duration::from_micros(16_667));
-    assert_eq!(binding.frame_interval(), Duration::from_micros(16_667));
-    binding.set_frame_interval(Duration::from_micros(8_333));
-    assert_eq!(binding.frame_interval(), Duration::from_micros(8_333));
-}
-
-#[test]
-fn frame_interval_below_floor_is_lifted_to_the_floor() {
-    let (binding, _rx) = make_binding();
-    // The debug build asserts instead; the floor applies in release builds.
-    if cfg!(debug_assertions) {
-        return;
-    }
-    binding.set_frame_interval(Duration::from_micros(100));
-    assert_eq!(binding.frame_interval(), super::MIN_FRAME_INTERVAL);
-}
-
-#[test]
 fn a_frame_request_signals_its_lane_on_the_wake_slot() {
     use kui_frame::Lane;
 

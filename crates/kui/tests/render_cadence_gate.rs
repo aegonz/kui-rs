@@ -1,268 +1,214 @@
-//! Render-cadence gate.
+//! Render-cadence gate (KUI v2 V1; P8 grep gates for the loop-input plan).
 //!
-//! Asserts framework invariants that prevent the 30 FPS lock-in bug
-//! (Phase 1) from regressing:
+//! V1 replaced V0's end-of-frame pacer with link-driven production: a
+//! `kui_frame::FrameScheduler` on the process `LinkThread`, woken through the
+//! window's `WakeSlot`. These greps make the replacement mechanical:
 //!
-//! 1. **No host-side render pacing.** The window task's render loop must
-//!    not call `tokio::time::sleep` for the purpose of pacing renders. The
-//!    OS vsync gates cadence via `surface.present()` in Fifo
-//!    [`PresentMode`][crate::graphics::surface] — host-side sleeps would
-//!    reintroduce the cap the Phase 1 rewrite deleted.
+//! 1. `WindowTask::run` samples its clock exactly once per iteration and
+//!    never calls `Instant::now()` itself.
+//! 2. No deleted pacer symbol survives in `crates/kui/src`.
+//! 3. The scheduler binding sends no re-arm: no channel, and one wake site.
+//! 4. Nothing on the frame path waits on a tokio timer (whole-ms rounding).
+//! 5. The frame step never writes the refresh period (the Phase 1 30 FPS
+//!    lock-in feedback loop stays gone).
+//! 6. The layout pass never reads scheduler state (PERF-06, demand-api's
+//!    gate, kept through the rewrite).
 //!
-//! 2. **No measurement-feedback into `frame_interval`.** The scheduler's
-//!    `frame_interval` is a one-shot display-property hint seeded at
-//!    window-create from the monitor's refresh rate. Re-feeding observed
-//!    present-to-present cadence back into it creates a self-reinforcing
-//!    feedback loop: one slow startup frame ratchets the cadence ceiling
-//!    upward and locks the app at the slower rate forever.
-//!
-//! 3. **Demand is what fired.** `FrameStep::run` fires the registry and
-//!    derives its demand from the fired lanes plus the riders (ADR-047
-//!    rule 2), and the layout pass never reads scheduler state (PERF-06).
-//!
-//! Source-level grep gates (#1, #2) mirror the `animation_time_gate.rs`
-//! pattern. Adding a `tokio::time::sleep(_)` to `window_task.rs::run`,
-//! or adding a `set_frame_interval` / `set_animation_frame_interval`
-//! call inside any rendering path, should fail this test.
+//! Every gate reads production code only: `//` comments, each file's
+//! `#[cfg(test)] mod tests` onward, and unit-test files (`tests.rs`, and
+//! `tests/` directories under `src`) are ignored.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const DELETED_PACER_SYMBOLS: &[&str] = &[
+    "may_render",
+    "produce_wake",
+    "initial_frame_interval",
+    "last_frame_at",
+    "fresh_pointer_input",
+    "has_scheduled_frame",
+    "schedule_tick_frame",
+    "redraw_rx",
+    "redraw_tx",
+    "drain_pending_redraws",
+    "can_skip_idle_frame",
+    "run_step",
+    "synthesized_produce",
+];
+
 #[test]
-fn window_task_render_loop_does_not_introduce_host_pacing() {
-    let src = window_task_source();
-    let in_run = extract_function_body(&src, "pub async fn run")
+fn run_samples_the_clock_once_per_iteration() {
+    let src = production(&src_root().join("app/window_task.rs"));
+    let run = extract_function_body(&src, "pub async fn run")
         .expect("could not locate WindowTask::run in window_task.rs");
-    let step_src =
-        fs::read_to_string(src_root().join("app/frame_step.rs")).expect("read app/frame_step.rs");
-    let in_render_frame = extract_function_body(&step_src, "pub fn run(")
-        .expect("could not locate FrameStep::run in frame_step.rs");
-
-    let mut offenders: Vec<String> = Vec::new();
-
-    for (label, body) in [
-        ("WindowTask::run", in_run),
-        ("FrameStep::run", in_render_frame),
-    ] {
-        for (line_no, line) in body.lines().enumerate() {
-            let trimmed = line.trim();
-            let code = trimmed.split("//").next().unwrap_or(trimmed);
-            // tokio::time::sleep introduces a host-side pace point. The
-            // legitimate sleep is the `select!` arm in `run`, which sleeps
-            // until the scheduler's next wake (a registration deadline) or
-            // until the produce-loop rate cap elapses; it never runs inside
-            // `FrameStep::run`. The forbidden pattern is a sleep that gates
-            // rendering itself.
-            //
-            // We use a stricter check: forbid `tokio::time::sleep` ONLY
-            // in `FrameStep::run`. The `WindowTask::run` body is allowed to
-            // use it to wait for the next wake.
-            if label == "FrameStep::run" && code.contains("tokio::time::sleep") {
-                offenders.push(format!(
-                    "{label}:{line_no}: tokio::time::sleep is forbidden inside FrameStep::run — \
-                     vsync via surface.present() is the only pacing primitive",
-                ));
-            }
-            // Re-introducing measurement-feedback: `set_frame_interval`
-            // or `set_animation_frame_interval` inside the render path
-            // recreates the loop that previously locked the app at 30 FPS.
-            if code.contains("set_frame_interval(")
-                || code.contains("set_animation_frame_interval(")
-            {
-                offenders.push(format!(
-                    "{label}:{line_no}: frame-interval mutation inside the render path is \
-                     forbidden — the scheduler's frame_interval is a one-shot monitor \
-                     refresh-rate hint, not a measurement feedback channel",
-                ));
-            }
-        }
-    }
-
+    assert_eq!(
+        run.matches("self.clock.now()").count(),
+        1,
+        "WindowTask::run must take exactly one clock sample per iteration (V1-D08)"
+    );
     assert!(
-        offenders.is_empty(),
-        "Render-cadence gate violated. Host pacing or measurement feedback has been \
-         reintroduced to the window task render loop. Phase 1 of the render-pipeline \
-         rewrite deliberately deleted these patterns to fix the 30 FPS lock-in bug \
-         (see plans/i-want-to-introduce-hazy-pike.md). Offenders:\n{}",
-        offenders.join("\n"),
+        !run.contains("Instant::now()"),
+        "WindowTask::run must read time only through its injected Clock"
     );
 }
 
 #[test]
+fn no_deleted_pacer_symbol_survives() {
+    let mut offenders = Vec::new();
+    for path in rust_files(&src_root()) {
+        let src = production(&path);
+        for (line_no, line) in src.lines().enumerate() {
+            for symbol in DELETED_PACER_SYMBOLS {
+                if contains_word(line, symbol) {
+                    offenders.push(format!("{}:{}: {symbol}", path.display(), line_no + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "V0 pacer symbols are deleted in V1 (loop-input plan):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_scheduler_binding_sends_no_rearm() {
+    for file in ["scheduler/binding.rs", "scheduler/redraw_signal.rs"] {
+        let src = production(&src_root().join(file));
+        for forbidden in ["mpsc", "try_send", "schedule_tick_frame", "fn end_frame"] {
+            assert!(
+                !src.contains(forbidden),
+                "{file} must not contain `{forbidden}`"
+            );
+        }
+    }
+    let binding = production(&src_root().join("scheduler/binding.rs"));
+    assert_eq!(
+        binding.matches("wake.signal(").count(),
+        1,
+        "the frame-request entry is the binding's only wake site; a second one is a re-arm"
+    );
+}
+
+#[test]
+fn the_frame_path_waits_on_no_tokio_timer() {
+    for file in ["app/window_task.rs", "app/frame_step.rs", "app/wake.rs"] {
+        let src = production(&src_root().join(file));
+        assert!(
+            !src.contains("tokio::time"),
+            "{file}: frame-path waits go through the link thread, never a tokio timer"
+        );
+    }
+}
+
+#[test]
+fn the_frame_step_never_writes_the_period() {
+    let src = production(&src_root().join("app/frame_step.rs"));
+    for forbidden in [
+        "set_period(",
+        "SchedulerEvent::Period",
+        "set_frame_interval(",
+    ] {
+        assert!(
+            !src.contains(forbidden),
+            "frame_step.rs must not write the refresh period (`{forbidden}`)"
+        );
+    }
+}
+
+#[test]
 fn the_layout_pass_never_reads_scheduler_state() {
-    // PERF-06 (KUI v2 V1): relayout comes only from fired, targeted Layout
-    // lanes, which arrive as attributed marks on the dirty registry. V0
-    // forced a full relayout on every pass while any layout-lane ticker was
-    // registered, and threaded an unread layout-animation flag through every
-    // layout context. The deleted-surface gate pins that flag's deletion.
-    let src = container_source();
+    // PERF-06 (KUI v2 V1, demand-api): relayout comes only from fired,
+    // targeted Layout lanes, which arrive as attributed marks on the dirty
+    // registry. V0 forced a full relayout on every pass while any
+    // layout-lane registration was live. The deleted-surface gate pins the
+    // deletion of the flag that carried it.
+    let src = production(&src_root().join("view_host/container.rs"));
     let body = extract_function_body(&src, "pub fn layout(&mut self) -> Size")
         .expect("could not locate ViewContainer::layout in container.rs");
     for (line_no, line) in body.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or(line);
         assert!(
-            !code.contains("self.scheduler"),
+            !line.contains("self.scheduler"),
             "ViewContainer::layout:{line_no}: the layout pass reads scheduler state: {}",
             line.trim()
         );
     }
 }
 
-#[test]
-fn frame_step_derives_demand_from_fired_lanes() {
-    // ADR-047 rule 2 (KUI v2 V1): a step fires the registry and derives its
-    // demand from what fired plus the riders; the render thread's retry
-    // always forces a frame (audit C4).
-    let step_src =
-        fs::read_to_string(src_root().join("app/frame_step.rs")).expect("read app/frame_step.rs");
-    let run = extract_function_body(&step_src, "pub fn run(")
-        .expect("could not locate FrameStep::run in frame_step.rs");
-    assert!(
-        run.contains("scheduler.fire("),
-        "FrameStep::run must fire the registry"
-    );
-    assert!(
-        run.contains("self.is_clean("),
-        "FrameStep::run must derive its demand"
-    );
-    let is_clean = extract_function_body(&step_src, "fn is_clean(")
-        .expect("could not locate FrameStep::is_clean");
-    assert!(
-        is_clean.contains("self.retry_pending"),
-        "a present retry must force a frame"
-    );
-}
-
-#[test]
-fn scheduler_binding_does_not_clamp_frame_interval_upper_bound() {
-    // `MAX_FRAME_INTERVAL` was the 32 ms ceiling whose interaction with
-    // the measurement-feedback loop ratcheted the cadence upward. Phase 1
-    // deleted both the feedback path AND the ceiling — re-adding the
-    // constant (in code, not in doc-comments mentioning history) signals
-    // someone is trying to bring back the clamp.
-    let binding_src = scheduler_binding_source();
-    for (idx, line) in binding_src.lines().enumerate() {
-        let trimmed = line.trim_start();
-        // Skip doc-comments and ordinary comments — historical
-        // references to the deleted constant are expected there.
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        assert!(
-            !line.contains("MAX_FRAME_INTERVAL"),
-            "binding.rs:{}: MAX_FRAME_INTERVAL referenced outside a comment — \
-             Phase 1 deleted this constant alongside the measurement-feedback \
-             loop. Re-introducing it would allow the 30 FPS lock-in bug to \
-             return. Line was: {}",
-            idx + 1,
-            line.trim(),
-        );
-    }
-    // Belt-and-braces: the seeder must not clamp from above. We grep for
-    // `.clamp(` because that's the structural marker of "two-sided clamp"
-    // pre-Phase-1.
-    let setter = extract_function_body(&binding_src, "pub fn set_frame_interval")
-        .expect("could not locate SchedulerBinding::set_frame_interval");
-    assert!(
-        !setter.contains(".clamp("),
-        "set_frame_interval must not use `.clamp(...)` — pre-Phase-1 the \
-         clamp's upper bound (MAX_FRAME_INTERVAL = 32 ms) was the locking \
-         ceiling. Use `Duration::max(MIN_FRAME_INTERVAL)` if a floor is \
-         needed.",
-    );
-}
-
-#[test]
-fn frame_interval_is_stable_across_simulated_frames() {
-    // Behavioral check: pump 200 simulated frame phases through the
-    // scheduler and verify `frame_interval` does not drift. The Phase 1
-    // rewrite stripped the only call site that mutated this value from
-    // inside the frame loop; this test pins that property in place.
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    use kui::animation::{AnimationClock, FakeAnimationClock};
-    use kui::scheduler::SchedulerBinding;
-
-    let tx = kui::app::wake::WakeSlot::new();
-    let clock = Arc::new(FakeAnimationClock::new(Instant::now())) as Arc<dyn AnimationClock>;
-    let binding = SchedulerBinding::new(clock, tx);
-    let seeded = Duration::from_micros(16_667);
-    binding.set_frame_interval(seeded);
-
-    let mut t = Instant::now();
-    for _ in 0..200 {
-        let fired = binding.fire(
-            &kui::frame::FrameInfo {
-                slot: kui::frame::SlotIndex(0),
-                begin: t,
-                target: t + seeded,
-                deadline: t + seeded,
-                period: seeded,
-                kind: kui::frame::FrameKind::Animation,
-            },
-            &kui::frame::FOREGROUND,
-        );
-        binding.recycle(fired);
-        t += Duration::from_millis(16);
-    }
-    assert_eq!(
-        binding.frame_interval(),
-        seeded,
-        "frame_interval drifted across 200 simulated frames — measurement \
-         feedback has been reintroduced somewhere",
-    );
-}
-
-fn window_task_source() -> String {
-    let path = src_root().join("app/window_task.rs");
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
-fn scheduler_binding_source() -> String {
-    let path = src_root().join("scheduler/binding.rs");
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
-fn container_source() -> String {
-    let path = src_root().join("view_host/container.rs");
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
 fn src_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
-/// Slice out the body of a function whose declaration begins with
-/// `marker` (e.g. `"fn render_frame"` or `"pub async fn run"`). Returns
-/// the text between the opening `{` and its matching `}`. The slice
-/// includes nested blocks; the matcher only cares about brace balance.
+/// Production `.rs` files under `dir`. Unit-test files are skipped: a
+/// `tests.rs` file or a `tests/` directory holds only a `#[cfg(test)]`
+/// module's body, and the Task 7 codemod keeps test variable names such as
+/// `redraw_tx`.
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|name| name != "tests") {
+                files.extend(rust_files(&path));
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && path.file_name().is_some_and(|name| name != "tests.rs")
+        {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// The file's code up to its `#[cfg(test)] mod tests`, with `//` comments
+/// removed.
+fn production(path: &Path) -> String {
+    let src = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let lines: Vec<&str> = src.lines().collect();
+    let end = lines
+        .windows(2)
+        .position(|pair| {
+            pair[0].trim() == "#[cfg(test)]" && pair[1].trim_start().starts_with("mod tests")
+        })
+        .unwrap_or(lines.len());
+    lines[..end]
+        .iter()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn contains_word(line: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(word).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+/// The body of the function whose declaration starts with `marker`.
 fn extract_function_body<'a>(src: &'a str, marker: &str) -> Option<&'a str> {
     let start = src.find(marker)?;
-    let after_marker = &src[start..];
-    let body_open = after_marker.find('{')?;
-    let body_start = start + body_open + 1;
+    let body_start = start + src[start..].find('{')? + 1;
     let bytes = src.as_bytes();
     let mut depth = 1_i32;
-    let mut i = body_start;
-    while i < bytes.len() {
-        match bytes[i] {
+    for (offset, byte) in bytes[body_start..].iter().enumerate() {
+        match byte {
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&src[body_start..i]);
+                    return Some(&src[body_start..body_start + offset]);
                 }
             }
             _ => {}
         }
-        i += 1;
     }
     None
 }
-
-#[allow(dead_code)]
-fn _path_helper(_p: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -271,12 +217,16 @@ mod tests {
     #[test]
     fn extract_function_body_balances_nested_braces() {
         let src = "fn foo() { if x { y } else { z } } fn bar() {}";
-        let body = extract_function_body(src, "fn foo").unwrap();
-        assert_eq!(body.trim(), "if x { y } else { z }");
+        assert_eq!(
+            extract_function_body(src, "fn foo").map(str::trim),
+            Some("if x { y } else { z }")
+        );
     }
 
     #[test]
-    fn extract_function_body_returns_none_for_missing_marker() {
-        assert!(extract_function_body("fn foo() {}", "fn bar").is_none());
+    fn contains_word_respects_identifier_boundaries() {
+        assert!(contains_word("let x = may_render(a);", "may_render"));
+        assert!(!contains_word("let x = may_render_later;", "may_render"));
+        assert!(!contains_word("fn dismay_render() {}", "may_render"));
     }
 }

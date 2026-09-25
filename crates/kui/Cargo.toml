@@ -39,7 +39,7 @@ test-introspection = []
 # a production build: `kui = { ..., features = ["testing"] }`. The
 # fixture is also auto-enabled under `#[cfg(test)]` for kui's own
 # tests. See plan A11.
-testing = []
+testing = ["kui-frame/testing"]
 # Enable CPU-side scope profiling via the `profiling` facade crate's puffin
 # backend. Without this feature, every `profiling::scope!` macro expands to
 # nothing (zero runtime cost). With it enabled, scopes feed puffin's in-process

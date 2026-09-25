@@ -6,31 +6,25 @@
 //! render thread (see [`render_thread`](super::render_thread)). The main
 //! winit thread stays free for event routing only.
 //!
-//! # Architecture: UI thread produces, render thread submits presents
+//! # Architecture (KUI v2 V1)
 //!
 //! ```text
-//! UI thread (this WindowTask, tokio)        Render thread (owns Compositor)
-//! ──────────────────────────────────        ───────────────────────────────
-//! events → update container state           loop:
-//! loop:                                        wait_for_snapshot() ← parks
-//!   drain events, fire registrations           (apply resize/mode/damage)
-//!   apply_pending_geometry (UI half)           composite + Queue::present
-//!                                                (later acquire supplies pacing)
-//!   rebuild → layout                           on_frame_submitted (damage)
-//!   record primitives → FrameSnapshot
-//!   mailbox.publish(snapshot) ──────────────▶ latest-wins single-slot mailbox
-//!   needs_render = false; loop                 (drop-old backpressure)
+//! link thread ──tick/deadline──┐        render thread ──RETRY/cost──┐
+//! scheduler binding ──lanes────┼──▶ WakeSlot (bits + Notify) ◀──────┘
+//!                              │
+//! WindowTask::run, per iteration:
+//!   now = clock.now()                       (the one clock sample)
+//!   events + wake bits → FrameScheduler::observe(..)
+//!   step(now): Produce → FrameStep::run → loop
+//!              WaitUntil(t) → link.arm_deadline(t) → wait
+//!              Idle → wait
 //! ```
 //!
-//! Key properties:
-//! - The UI thread never blocks on GPU/vsync — it hands off a frame and
-//!   loops. A slow present cannot stall event handling or the next frame's
-//!   layout.
-//! - Latest-wins: if the UI outruns the render thread, only the newest
-//!   snapshot survives; vsync paces the render thread.
-//! - Idle = both threads parked (UI on its event/deadline `select!`, render on
-//!   the mailbox), zero CPU.
-//! - Frame cadence is still vsync — it just lives on the render thread now.
+//! - Rendering happens at the top of the loop when a slot is due, so the loop
+//!   never parks with a due frame (HOST-15).
+//! - No tokio timer on the frame path: deadlines fire from the link thread.
+//! - One frame per link slot; clean steps publish nothing; the link stops
+//!   after 2 idle slots, and idle windows render nothing.
 //!
 //! # Thread Safety
 //!
@@ -43,6 +37,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kui_frame::link_thread::{LinkControl, LinkThread};
+use kui_frame::{
+    ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, LATCH_RESERVE, Lane,
+    LinkSink, Produce, SchedulerConfig, SchedulerEvent, VsyncSource,
+};
 use tokio_util::sync::CancellationToken;
 use winit::window::Window;
 
@@ -51,17 +50,19 @@ use wgpu::PresentMode;
 use crate::component::InputEvent;
 use crate::damage::FullDamageReason;
 use crate::event::{AppCommandTx, CoalescedWindowEventDrain, WindowEvent, WindowEventRx};
-use crate::frame::{ActivityState, Lane};
 use crate::graphics::{Compositor, WindowSurface, select_present_mode};
 use crate::layout::Size;
 use crate::metrics::metrics;
-use crate::render::PendingWindowGeometry;
-use crate::scheduler::frame_info_at;
 use crate::text::DefaultFontFamily;
 use crate::view_host::ViewContainer;
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
+use super::frame_step::{FrameStep, FrameStepParts, StepOutcome, WindowHost};
 use super::render_thread::{RenderThread, RenderTimings};
+use super::wake::{WakeReason, WakeSlot};
+
+/// Refresh period when the creation monitor reports none (120 Hz).
+pub(crate) const DEFAULT_FRAME_PERIOD: Duration = Duration::from_micros(8_333);
 
 /// Configuration for creating a [`WindowTask`].
 ///
@@ -80,9 +81,17 @@ pub struct WindowTaskConfig {
     pub container: ViewContainer,
     /// Receiver for events from main thread.
     pub event_rx: WindowEventRx,
-    /// The window's wake slot: the scheduler binding and the render thread
-    /// signal it.
-    pub wake: Arc<super::wake::WakeSlot>,
+    /// The window's wake slot: the scheduler binding, the render thread and
+    /// the link thread signal it.
+    pub wake: Arc<WakeSlot>,
+    /// The window's vsync source. `WindowTask::new` registers it with the
+    /// process link thread.
+    pub vsync: Box<dyn VsyncSource>,
+    /// The frame loop's clock (production: `kui_frame::SystemClock`).
+    pub clock: Arc<dyn Clock>,
+    /// The display refresh period at creation; the frame scheduler owns it
+    /// from here (`FrameIntervalChanged` → `SchedulerEvent::Period`).
+    pub period: Duration,
     /// Sender for main-thread commands.
     pub command_tx: AppCommandTx,
     /// Initial window size.
@@ -91,14 +100,6 @@ pub struct WindowTaskConfig {
     pub default_font_family: Option<String>,
     /// Latency/event-drain policy for this window.
     pub latency_profile: LatencyProfile,
-    /// Monitor-derived display refresh interval at creation, seeding the
-    /// produce-loop rate cap (audit C3). `None` when the window has no
-    /// current monitor (or it reports no refresh rate) — the cap then
-    /// starts at the 120 Hz default until `FrameIntervalChanged`
-    /// corrects it. Without this seed, a never-moved window on a 60 Hz
-    /// display produced ~2x frames forever, half dropped at the mailbox
-    /// (`FrameIntervalChanged` fires only from move / scale changes).
-    pub frame_interval: Option<Duration>,
     /// Shared live GPU handles for the UI-thread offscreen screenshotter
     /// (devtools `Screenshot` command). The render thread owns the on-screen
     /// surface; this carries cloned `Arc<Device>` / `Arc<Queue>` /
@@ -108,6 +109,28 @@ pub struct WindowTaskConfig {
     /// supply them (it always supplies them today).
     #[cfg(feature = "devtools")]
     pub screenshot_gpu: Option<crate::devtools::ScreenshotGpu>,
+}
+
+/// What `WindowTask::from_parts` assembles: everything `new` builds from the
+/// winit window and the GPU surface, so the `testing` harness can supply its
+/// own host, presenter, clock and link.
+pub(crate) struct WindowTaskParts {
+    pub id: WindowId,
+    pub session_id: WindowSessionId,
+    pub host: Arc<dyn WindowHost>,
+    pub render_thread: RenderThread,
+    pub available_present_modes: Vec<PresentMode>,
+    pub container: ViewContainer,
+    pub event_rx: WindowEventRx,
+    pub wake: Arc<WakeSlot>,
+    pub link: Box<dyn LinkControl>,
+    pub clock: Arc<dyn Clock>,
+    pub period: Duration,
+    pub command_tx: AppCommandTx,
+    pub size: Size,
+    pub latency_profile: LatencyProfile,
+    #[cfg(feature = "metrics")]
+    pub timings: Arc<crate::metrics::WindowTimings>,
 }
 
 /// Async task that produces frames for one window.
@@ -120,7 +143,7 @@ pub struct WindowTaskConfig {
 ///
 /// # Ownership
 ///
-/// The task owns a [`FrameStep`](super::frame_step::FrameStep), which owns:
+/// The task owns a [`FrameStep`], which owns:
 /// - [`RenderThread`]: the producer handle to the render thread (which owns
 ///   the GPU `WindowSurface`, swap chain, renderer, and damage state).
 /// - `ViewContainer`: component tree, reconciler, overlay manager.
@@ -130,13 +153,15 @@ pub struct WindowTaskConfig {
 /// 1. Created by main thread during `create_window()`.
 /// 2. `WindowSurface` created on main thread (macOS requirement).
 /// 3. The surface is wrapped in a `Compositor` and moved onto the render
-///    thread in `WindowTask::new`; the task is then moved to tokio via
-///    `runtime.spawn_supervised(...)`.
+///    thread in `WindowTask::new`, and the window's vsync source is
+///    registered with the process link thread; the task is then moved to
+///    tokio via `runtime.spawn_supervised(...)`.
 /// 4. Task runs until the event channel closes or shutdown is cancelled.
-/// 5. On exit the render thread is shut down and joined; all resources drop.
+/// 5. On exit the link stops, and the render thread is shut down and joined;
+///    all resources drop.
 pub struct WindowTask {
     /// One production step: container, render thread and staged frame state.
-    step: super::frame_step::FrameStep,
+    step: FrameStep,
 
     /// Present modes the surface advertised at creation (captured before the
     /// compositor moved to the render thread). The UI thread reads these to
@@ -147,22 +172,29 @@ pub struct WindowTask {
     /// Receiver for events from the main thread.
     event_rx: WindowEventRx,
 
-    /// The window's wake slot: the scheduler binding and the render thread
-    /// signal it.
-    wake: Arc<super::wake::WakeSlot>,
+    /// The window's wake slot: the scheduler binding, the render thread and
+    /// the link thread signal it.
+    wake: Arc<WakeSlot>,
 
-    /// Whether we need to render (state changed since last render).
-    needs_render: bool,
-
-    /// `true` while the OS has marked the window as occluded (covered by
-    /// other windows, off-screen, or minimized). While occluded the
-    /// render loop suspends — `surface.get_current_texture()` returns
-    /// `Outdated` / `Occluded` for every frame submitted to an invisible
-    /// window, which used to spin the loop at thousands of frames per
-    /// second through the `request_redraw → Skipped → request_redraw`
-    /// rebound. We resume rendering when winit reports the window has
-    /// become visible again via [`WindowEvent::Occluded`] `{occluded: false}`.
-    is_occluded: bool,
+    /// The window's link (production: a `LinkHandle` on the process link
+    /// thread).
+    link: Box<dyn LinkControl>,
+    /// Whether the loop last started the link.
+    link_running: bool,
+    /// The deadline armed on the link, if any.
+    armed: Option<Instant>,
+    /// When to produce: one frame per slot, the input rule, idle stop.
+    scheduler: FrameScheduler,
+    /// The loop's clock; `run` samples it once per iteration.
+    clock: Arc<dyn Clock>,
+    /// Key window, occlusion, Low Power and Reduce Motion.
+    activity: ActivityState,
+    #[cfg(feature = "testing")]
+    probe: Option<Arc<super::testing::LoopProbe>>,
+    #[cfg(feature = "testing")]
+    park_delay: Duration,
+    #[cfg(feature = "testing")]
+    demand_pending: bool,
 
     /// Latency/event-drain policy for this window.
     latency_profile: LatencyProfile,
@@ -175,32 +207,6 @@ pub struct WindowTask {
     /// VRR / ProMotion capabilities.
     low_latency: bool,
 
-    /// Set when a `MouseMoved` arrived since the last produced frame. Lets
-    /// the produce-loop rate cap (`may_render` / `produce_wake`) treat fresh
-    /// pointer input as on-demand — bypassing the cap so crosshair / drag
-    /// latency stays minimal. Cleared when `run_step` publishes a frame.
-    fresh_pointer_input: bool,
-    /// Instant the most recent frame was produced (published to the render
-    /// thread). Together with `frame_interval` this rate-caps the produce
-    /// loop to the display refresh (see [`may_render`] / [`produce_wake`]).
-    ///
-    /// Under `Immediate` / `Mailbox` present (the `LowLatency120Hz` profile)
-    /// the render thread no longer vsync-gates the producer, so without this
-    /// cap the loop free-runs — measured ~2000+ produced fps with ~95% of
-    /// frames dropped unpresented at the latest-wins mailbox.
-    last_frame_at: Instant,
-    /// Display refresh interval used as the produce-loop rate cap. Seeded to a
-    /// 120 Hz default and refreshed from the monitor on `FrameIntervalChanged`.
-    ///
-    /// This is the monitor's *nominal* refresh — a fixed hardware constant —
-    /// NOT a measured present-to-present duration. Capping to it therefore
-    /// cannot reintroduce the old self-reinforcing `frame_interval` feedback
-    /// loop (a slow frame can never ratchet the cap, because the cap is never
-    /// derived from frame timing). See the `run` doc comment.
-    frame_interval: Duration,
-    /// Origin of the synthesized slot grid the V0 loop hands `FrameStep`
-    /// (`synthesized_produce`), until the link-driven loop lands.
-    slot_epoch: Instant,
     /// Keeps this window's FrameTimings discoverable through
     /// `kui::metrics::window_timings` for the window's lifetime. Dropping it
     /// unregisters the window. The render thread holds its own `Arc`.
@@ -263,10 +269,6 @@ fn devtools_cursor_action(
 
 impl WindowTask {
     /// Creates a new window task from configuration.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Configuration containing all required parameters
     pub fn new(config: WindowTaskConfig) -> Self {
         #[cfg(feature = "devtools")]
         let screenshot_gpu = config.screenshot_gpu;
@@ -278,92 +280,138 @@ impl WindowTask {
             mut container,
             event_rx,
             wake,
+            vsync,
+            clock,
+            period,
             command_tx,
             size,
             default_font_family,
             latency_profile,
-            frame_interval,
             ..
         } = config;
-
-        // Inject the TextMeasurer into the environment for text layout
+        // Inject the TextMeasurer into the environment for text layout, and
+        // the default font family if set.
         let text_measurer = surface.text_measurer();
         container.environment_mut().insert(text_measurer.clone());
-
-        // Inject the default font family if set
         if let Some(family) = default_font_family {
             container
                 .environment_mut()
                 .insert(DefaultFontFamily::new(family));
         }
-
-        let low_latency = latency_profile.low_latency_present_mode();
-        let frame_interval = initial_frame_interval(frame_interval);
-
         let compositor = Compositor::new(surface, size, text_measurer);
         // Capture the surface's advertised present modes before the
         // compositor moves to the render thread — the UI thread can no
         // longer query the surface once it has crossed the boundary.
         let available_present_modes = compositor.available_present_modes().to_vec();
-        // Move the compositor to its dedicated render thread. Surface
-        // creation already happened on the main thread; this is the single
-        // hand-off across the thread boundary. The wake slot lets the
-        // render thread request a re-produce after a transiently skipped
-        // present (the skipped frame's content would otherwise be lost
-        // until an unrelated event); its `RETRY` bit tags that wake so the
-        // retry frame always has demand (audit C4+C6).
         #[cfg(feature = "metrics")]
         let timings = Arc::new(crate::metrics::WindowTimings::new(
             session_id,
-            frame_interval,
+            period,
             crate::metrics::DEFAULT_FRAME_TIMINGS_CAPACITY,
         ));
         #[cfg(feature = "metrics")]
         let render_timings = RenderTimings::observing(Arc::clone(&timings));
         #[cfg(not(feature = "metrics"))]
         let render_timings = RenderTimings::default();
+        // Move the compositor to its dedicated render thread: the single
+        // hand-off across the thread boundary. The render thread signals the
+        // wake slot with `RETRY` after a transiently skipped present, so the
+        // retry frame always has demand (audit C4+C6).
         let render_thread = RenderThread::spawn(compositor, id, Arc::clone(&wake), render_timings);
-        let step = super::frame_step::FrameStep::new(super::frame_step::FrameStepParts {
+        let sink: Arc<dyn LinkSink> = Arc::clone(&wake) as Arc<dyn LinkSink>;
+        let link = Box::new(LinkThread::global().register(vsync, sink));
+        #[cfg_attr(not(feature = "devtools"), allow(unused_mut))]
+        let mut task = Self::from_parts(WindowTaskParts {
             id,
             session_id,
             host: window,
             render_thread,
-            container,
-            command_tx,
-            size,
-            clock: Arc::new(kui_frame::SystemClock),
-            #[cfg(feature = "metrics")]
-            timings: Arc::clone(&timings),
-        });
-
-        Self {
-            step,
             available_present_modes,
+            container,
             event_rx,
             wake,
-            needs_render: true, // Render initial frame
-            is_occluded: false,
+            link,
+            clock,
+            period,
+            command_tx,
+            size,
             latency_profile,
-            low_latency,
-            fresh_pointer_input: false,
-            // Produce-loop rate cap, seeded from the creation monitor
-            // (audit C3); 120 Hz default only when the monitor is unknown,
-            // until `FrameIntervalChanged` reports the real refresh.
-            // `last_frame_at` is reset by the initial `run_step` in `run`
-            // before the loop body first consults it.
-            frame_interval,
-            slot_epoch: Instant::now(),
-            last_frame_at: Instant::now(),
-            #[cfg(feature = "metrics")]
-            _timings_registration: crate::metrics::register_window_timings(&timings),
             #[cfg(feature = "metrics")]
             timings,
+        });
+        #[cfg(feature = "devtools")]
+        {
+            task.screenshot_gpu = screenshot_gpu;
+        }
+        task
+    }
+
+    /// Assemble a window task. The scheduler starts with the window active
+    /// and the initial geometry pending, so the first iteration produces the
+    /// first frame.
+    pub(crate) fn from_parts(parts: WindowTaskParts) -> Self {
+        let low_latency = parts.latency_profile.low_latency_present_mode();
+        let mut scheduler = FrameScheduler::new(SchedulerConfig {
+            period: parts.period,
+            idle_slots_before_stop: 2,
+            latch_reserve: LATCH_RESERVE,
+            pipelining: false,
+        });
+        let activity = ActivityState::ACTIVE;
+        scheduler.observe(SchedulerEvent::Activity(activity));
+        scheduler.observe(SchedulerEvent::Geometry);
+        let step = FrameStep::new(FrameStepParts {
+            id: parts.id,
+            session_id: parts.session_id,
+            host: parts.host,
+            render_thread: parts.render_thread,
+            container: parts.container,
+            command_tx: parts.command_tx,
+            size: parts.size,
+            clock: Arc::clone(&parts.clock),
+            #[cfg(feature = "metrics")]
+            timings: Arc::clone(&parts.timings),
+        });
+        Self {
+            step,
+            event_rx: parts.event_rx,
+            wake: parts.wake,
+            link: parts.link,
+            link_running: false,
+            armed: None,
+            scheduler,
+            clock: parts.clock,
+            activity,
+            available_present_modes: parts.available_present_modes,
+            latency_profile: parts.latency_profile,
+            low_latency,
+            #[cfg(feature = "metrics")]
+            _timings_registration: crate::metrics::register_window_timings(&parts.timings),
+            #[cfg(feature = "metrics")]
+            timings: parts.timings,
             devtools_rx: None,
             #[cfg(feature = "devtools")]
-            screenshot_gpu,
+            screenshot_gpu: None,
             #[cfg(feature = "devtools")]
             screenshotter: None,
+            #[cfg(feature = "testing")]
+            probe: None,
+            #[cfg(feature = "testing")]
+            park_delay: Duration::ZERO,
+            #[cfg(feature = "testing")]
+            demand_pending: false,
         }
+    }
+
+    /// Report to `probe` and delay each park by `park_delay` (`testing`).
+    #[cfg(feature = "testing")]
+    pub(crate) fn attach_probe(
+        &mut self,
+        probe: Arc<super::testing::LoopProbe>,
+        park_delay: Duration,
+    ) {
+        self.probe = Some(probe);
+        self.park_delay = park_delay;
     }
 
     /// Attach a devtools command receiver after construction. The event loop
@@ -502,209 +550,70 @@ impl WindowTask {
         self.step.set_scale_factor(scale_factor);
     }
 
-    /// Runs the window task until the channel closes.
+    /// Run the window's frame loop until the event channel closes or the app
+    /// shuts down, then join the render thread.
     ///
-    /// Each iteration:
-    /// 1. Block on whichever fires first: shutdown, an input event, a
-    ///    `WakeSlot` signal, or the next registration deadline.
-    /// 2. Apply updates from the woken branch.
-    /// 3. If `needs_render` (and not occluded, and not rate-capped), run
-    ///    `run_step()`, whose [`FrameStep::run`](super::frame_step::FrameStep::run)
-    ///    records a [`FrameSnapshot`][crate::render::FrameSnapshot] and
-    ///    *publishes* it to the render thread, then returns immediately — no
-    ///    GPU work, no vsync wait on this thread.
-    ///
-    /// Pacing has two layers:
-    /// - On the render thread, `Fifo` present blocks on vsync. When the window
-    ///   uses `Fifo`, that block is what gates cadence.
-    /// - On the UI thread, a produce-loop rate cap (`may_render` /
-    ///   `produce_wake`, keyed on `last_frame_at` + `frame_interval`) limits
-    ///   production to roughly the display refresh. This matters under the
-    ///   `LowLatency120Hz` profile, which selects `Immediate` / `Mailbox`:
-    ///   present no longer blocks, so without the cap a registration firing
-    ///   every slot (animation / replay) spins the producer at thousands of
-    ///   fps, all but ~one-per-refresh dropped at the latest-wins mailbox.
-    ///   Fresh pointer input bypasses the cap so crosshair / drag latency
-    ///   stays on-demand.
-    ///   When idle the loop parks on its `select!` — zero CPU.
-    ///
-    /// Crucially, `frame_interval` is the monitor's *nominal* refresh (seeded
-    /// from `FrameIntervalChanged`), a fixed hardware constant — NOT a measured
-    /// present-to-present duration. The previous single-thread design measured
-    /// `frame_interval` from actual frame timing and fed it back into the same
-    /// `frame_interval`, a self-reinforcing loop where one slow startup frame
-    /// ratcheted the cadence to a 32 ms ceiling (`MAX_FRAME_INTERVAL`) and
-    /// locked the app at 30 FPS forever. Because the cap here is never derived
-    /// from frame timing, a slow frame can never ratchet it — that feedback
-    /// path stays gone.
-    ///
-    /// The task exits when the event channel closes (window closed) or the
-    /// app runtime is shutting down; it then shuts down and joins the render
-    /// thread.
-    ///
-    /// Wrapped in a `"window"` tracing span so every log line emitted on
-    /// behalf of this window — including from view callbacks rebuilt
-    /// inside `process_event_batch` — automatically carries
-    /// `window_id` as a field. This is the canonical answer to
-    /// "which window did that come from" in the release log.
+    /// Each iteration takes one clock sample, handles what woke it (window
+    /// events, then wake bits: link ticks, deadlines, lane requests, render
+    /// retries, presented feedback), and asks the frame scheduler. `Produce`
+    /// runs the frame step at once and loops. `WaitUntil` arms the deadline on
+    /// the link thread. The loop waits only when the scheduler has nothing due,
+    /// so it never parks with a due frame (HOST-15), and nothing on the frame
+    /// path waits on a millisecond-rounded tokio timer (MR-01).
     pub async fn run(mut self, shutdown: CancellationToken) {
-        // Initial render so the first frame is on screen as soon as
-        // possible — establishes the swap chain and damage baseline.
-        self.run_step(true);
-
+        let mut stashed: Option<WindowEvent> = None;
+        let mut woke = false;
         loop {
-            // Sleep target: the scheduler's next wake. If a frame
-            // registration is due at a known future instant, wake then.
-            // If `needs_render` is set, fall through immediately (zero
-            // sleep) so the loop iterates and renders. If nothing is
-            // pending, block on the event channel and the wake slot
-            // indefinitely — zero CPU when idle.
-            // Compute the wake target through the produce-loop rate cap.
-            // `next_due_at` is queried only when idle (preserving the original
-            // fast path). `produce_wake` returns `None` to fall through and
-            // render immediately, or a sleep duration that paces the producer
-            // to `frame_interval` — fresh pointer input bypasses the cap.
-            let now = Instant::now();
-            let next_due_at = if self.needs_render {
-                None
-            } else {
-                self.step.container.scheduler().next_wake()
-            };
-            let ticker_wake = produce_wake(
-                now,
-                self.needs_render,
-                self.fresh_pointer_input,
-                self.last_frame_at,
-                self.frame_interval,
-                next_due_at,
-            );
-
-            // Event-channel wakes are input frames (ADR-029; loop-input
-            // re-homes the input rule). Redraw and sleep wakes produce only
-            // when something fired or a rider is pending.
-            let mut woke_for_input = false;
+            let now = self.clock.now();
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &self.probe {
+                probe.iteration();
+            }
+            if std::mem::take(&mut woke) {
+                self.note_loop_wake(now);
+            }
+            if let Some(first) = stashed.take().or_else(|| self.event_rx.try_recv().ok()) {
+                self.process_event_batch(first, now);
+            }
+            self.observe_wake(now);
+            self.observe_registrations(now);
+            match self.scheduler.step(now) {
+                Decision::Produce(produce) => {
+                    self.produce(&produce, now);
+                    continue;
+                }
+                Decision::WaitUntil(at) => self.arm(at),
+                Decision::Idle => {}
+            }
+            self.sync_link();
+            self.before_park();
             tokio::select! {
-                _ = shutdown.cancelled() => {
-                    break;
-                }
-                event = self.event_rx.recv() => {
-                    match event {
-                        Some(event) => {
-                            self.process_event_batch(event);
-                            woke_for_input = true;
-                        }
-                        None => {
-                            // Channel closed - window is closing
-                            break;
-                        }
-                    }
-                }
-                () = self.wake.wait() => {
-                    self.absorb_wake();
-                }
-                _ = tokio::time::sleep(ticker_wake.unwrap_or(Duration::ZERO)),
-                    if ticker_wake.is_some() => {
-                    }
-                // Devtools command channel. The arm is always present so the
-                // `select!` macro parses identically in both feature states
-                // (this tokio version does not accept `#[cfg]` on an arm).
-                // When the `devtools` feature is off, `recv_devtools` parks on
-                // a never-ready future, so this branch can never fire.
+                biased;
+                () = shutdown.cancelled() => break,
+                event = self.event_rx.recv() => match event {
+                    Some(event) => stashed = Some(event),
+                    None => break,
+                },
+                () = self.wake.wait() => {}
+                // The arm is always present so `select!` parses identically in
+                // both feature states; without `devtools` it never fires.
                 Some(request) = recv_devtools(&mut self.devtools_rx) => {
                     self.handle_devtools_request(request);
-                    // Injected input may change the view without a registry
-                    // mark: request a Rebuild frame. A lane request is demand.
-                    self.needs_render = true;
-                    self.step.container.scheduler().request_frame(Lane::Rebuild);
+                    // Injected commands can change the view invisibly to the
+                    // registry: force a Rebuild-lane frame.
+                    self.wake.signal(WakeReason::REBUILD);
                 }
             }
-
-            // One wall-clock sample serves both post-wake checks below —
-            // the became-due registration check and the producer rate cap
-            // (audit J11b: this path sampled `Instant::now()` twice).
-            let now = Instant::now();
-
-            // If a registration became due during the wait, mark
-            // needs_render so the next render produces the `fire` call that
-            // actually fires them.
-            #[cfg(feature = "metrics")]
-            let mut became_due_at = None;
-            if !self.needs_render
-                && let Some(due) = self.step.container.scheduler().next_wake()
-                && now >= due
-            {
-                self.needs_render = true;
-                #[cfg(feature = "metrics")]
-                {
-                    became_due_at = Some(due);
-                }
-            }
-            // KUI v2 V0 link-slot accounting (write-only): the demand that
-            // caused this wake, then the wake.
-            #[cfg(feature = "metrics")]
-            {
-                let demand = WakeDemand {
-                    became_due_at,
-                    content_pending: self.frame_content_pending_now(),
-                    is_occluded: self.is_occluded,
-                };
-                record_producer_wake(&self.timings, &mut self.step.pending_input, now, demand);
-            }
-
-            // Skip the render pipeline while the window is occluded. The
-            // OS will not present any frame we submit, and
-            // `get_current_texture` returns `Outdated` / `Occluded` so the
-            // post-frame `request_redraw` would rebound and spin the
-            // loop. We keep `needs_render` set so the next un-occlude
-            // event still fires a render with all accumulated state.
-            // Produce a frame only when due AND not rate-capped. Fresh pointer
-            // input bypasses the cap (crosshair stays on-demand); otherwise the
-            // producer runs at most once per `frame_interval`. A rate-capped
-            // frame leaves `needs_render` set, so the next `produce_wake` sleeps
-            // out the remaining interval instead of spinning.
-            let may_render_now = may_render(
-                now,
-                self.last_frame_at,
-                self.frame_interval,
-                self.fresh_pointer_input,
-            );
-            if self.needs_render && !self.is_occluded && may_render_now {
-                self.run_step(woke_for_input);
-            }
+            woke = true;
         }
-
-        // Window is closing: shut the mailbox so the render thread's
-        // `wait_for_snapshot` returns `None`, then join it. A brief blocking
-        // join at teardown is acceptable. Idempotent — `RenderThread::drop`
-        // is a safety net if we ever exit `run` by some other path.
+        self.link.stop();
         self.step.shutdown();
     }
 
-    /// V0 produce loop → FrameStep bridge (deleted in Task 12). It keeps the
-    /// V0 semantics: an input wake forces the frame, `last_frame_at` is the
-    /// publish instant (or the skip instant), and only a produced frame
-    /// clears the pointer bypass.
-    fn run_step(&mut self, woke_for_input: bool) {
-        let now = Instant::now();
-        if woke_for_input {
-            self.step.note_input_wake();
-        }
-        let produce = synthesized_produce(now, self.frame_interval, self.slot_epoch);
-        match self.step.run(&produce, now) {
-            super::frame_step::StepOutcome::Published { ui } => {
-                self.last_frame_at = now + ui;
-                self.fresh_pointer_input = false;
-            }
-            super::frame_step::StepOutcome::Clean => self.last_frame_at = now,
-        }
-        self.needs_render = false;
-    }
-
     /// Process one event and a bounded number of queued events.
-    fn process_event_batch(&mut self, first_event: WindowEvent) {
+    fn process_event_batch(&mut self, first_event: WindowEvent, now: Instant) {
         let mut drain = CoalescedWindowEventDrain::new();
         drain.push(first_event);
-
         let max_events = self.latency_profile.max_events_per_frame().max(1);
         let mut drained = 1;
         while drained < max_events {
@@ -716,350 +625,356 @@ impl WindowTask {
                 Err(_) => break,
             }
         }
-
         let (events, stats): (Vec<WindowEvent>, crate::event::EventDrainStats) = drain.finish();
         metrics().record_event_drain(
             stats.input_events as u64,
             stats.output_events as u64,
             stats.coalesced_events as u64,
         );
-
+        #[cfg(feature = "testing")]
+        if let Some(probe) = &self.probe {
+            probe.events(stats.input_events as u64);
+        }
         for event in events {
-            self.process_event(event);
+            self.process_event(event, now);
         }
-
-        self.absorb_wake();
     }
 
-    /// Fold pending wake reasons into the produce loop's flags. Any reason
-    /// requests a frame; `RETRY` also tags it as a present retry, which the
-    /// clean-frame check must not skip.
-    fn absorb_wake(&mut self) {
+    /// Drain the wake bits into scheduler events.
+    fn observe_wake(&mut self, now: Instant) {
         let reasons = self.wake.take();
-        if !reasons.is_empty() {
-            self.needs_render = true;
+        if reasons.is_empty() {
+            return;
         }
-        if reasons.contains(super::wake::WakeReason::RETRY) {
+        #[cfg(feature = "testing")]
+        if let Some(probe) = &self.probe {
+            probe.wake(
+                reasons.contains(WakeReason::LINK),
+                reasons.contains(WakeReason::DEADLINE),
+            );
+        }
+        if reasons.contains(WakeReason::DEADLINE) {
+            self.armed = None;
+        }
+        if reasons.contains(WakeReason::LINK)
+            && let Some(tick) = self.wake.take_link()
+        {
+            self.scheduler.observe(SchedulerEvent::Link(tick));
+        }
+        if reasons.contains(WakeReason::PRESENTED)
+            && let Some(presented) = self.wake.take_presented()
+        {
+            self.scheduler.observe(SchedulerEvent::Presented(presented));
+        }
+        let mut lanes = reasons.lanes();
+        if reasons.contains(WakeReason::RETRY) {
             self.step.retry_pending = true;
+            lanes.insert(Lane::Paint);
+        }
+        if !lanes.is_empty() {
+            self.step.request_lanes(lanes);
+            self.demand(lanes, now);
+        }
+        // A no-lane wake with marks pending is content demand (demand-api's
+        // `pending_marks` rider): an async write or an input handler marked.
+        // The step's clean check reads the marks itself.
+        if reasons.contains(WakeReason::STATE) && self.step.has_pending_marks() {
+            let mut rebuild = FrameDemand::EMPTY;
+            rebuild.insert(Lane::Rebuild);
+            self.demand(rebuild, now);
         }
     }
 
-    /// Processes a single event, updating state without rendering.
+    /// Report the registrations' next wake, as kui-frame's host contract
+    /// asks: `Continue` when one is due now, `WaitUntil(t)` for the earliest
+    /// parked one, `Break` when none is active. A due registration makes an
+    /// `Animation` frame at the slot start (at L(k) while the pointer is hot);
+    /// the frame step's `fire` runs it.
+    fn observe_registrations(&mut self, now: Instant) {
+        let flow = match self.step.container.scheduler().next_wake() {
+            None => ControlFlow::Break,
+            Some(at) if at <= now => ControlFlow::Continue,
+            Some(at) => ControlFlow::WaitUntil(at),
+        };
+        if flow == ControlFlow::Continue {
+            self.note_demand(now);
+        }
+        self.scheduler.observe(SchedulerEvent::Registrations(flow));
+    }
+
+    /// Run the frame step for a `Produce` decision and report its cost.
+    fn produce(&mut self, produce: &Produce, now: Instant) {
+        #[cfg(feature = "testing")]
+        {
+            self.demand_pending = false;
+        }
+        if self.activity.occluded {
+            // An occluded window presents nothing. Un-occlusion stages full
+            // damage and a Geometry demand, which produces the next frame.
+            return;
+        }
+        let outcome = self.step.run(produce, now);
+        #[cfg(feature = "testing")]
+        if let Some(probe) = &self.probe {
+            probe.produced(super::testing::ProducedFrame {
+                slot: produce.info.slot.0,
+                kind: produce.info.kind,
+                at: now,
+                published: matches!(outcome, StepOutcome::Published { .. }),
+            });
+        }
+        // A clean step reports no `Completed`: kui-frame counts it as
+        // published, so it keeps its slot and cannot spin (decision 6).
+        if let StepOutcome::Published { frame_id, ui } = outcome {
+            // Decision 1: g is its budget; r is measured once a frame was
+            // submitted; h is inside the latch reserve.
+            let budgets = self.scheduler.budgets();
+            self.scheduler.observe(SchedulerEvent::StageCosts {
+                u: ui,
+                h: Duration::ZERO,
+                r: self.wake.render_cost().unwrap_or(budgets.render),
+                g: budgets.gpu,
+            });
+            self.scheduler.observe(SchedulerEvent::Completed {
+                published: Some(frame_id),
+            });
+        }
+    }
+
+    /// Arm the scheduler's deadline on the link thread. Re-arming replaces
+    /// the pending deadline there, so a stale one never fires.
+    fn arm(&mut self, at: Instant) {
+        if self.armed != Some(at) {
+            self.link.arm_deadline(at);
+            self.armed = Some(at);
+        }
+    }
+
+    /// Start or stop the link as the scheduler wants it.
+    fn sync_link(&mut self) {
+        let want = self.scheduler.wants_link();
+        if want != self.link_running {
+            if want {
+                self.link.start();
+            } else {
+                self.link.stop();
+            }
+            self.link_running = want;
+        }
+    }
+
+    /// Bookkeeping just before the loop waits. With `testing`, report the
+    /// park (demand pending, no deadline armed and the link stopped is the
+    /// HOST-15 shape) and apply the injected delay.
+    fn before_park(&mut self) {
+        #[cfg(feature = "testing")]
+        {
+            let pending_unarmed = self.demand_pending && self.armed.is_none() && !self.link_running;
+            if let Some(probe) = &self.probe {
+                probe.park(pending_unarmed);
+            }
+            if !self.park_delay.is_zero() {
+                std::thread::sleep(self.park_delay);
+            }
+        }
+    }
+
+    /// Frame demand arrived at `now`.
+    fn demand(&mut self, demand: FrameDemand, now: Instant) {
+        self.scheduler.observe(SchedulerEvent::Demand(demand));
+        self.note_demand(now);
+    }
+
+    /// Link-slot demand note (`metrics`) and the testing park check.
+    fn note_demand(&mut self, now: Instant) {
+        #[cfg(feature = "metrics")]
+        if !self.activity.occluded {
+            self.timings.note_demand(now, true);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = now;
+        #[cfg(feature = "testing")]
+        {
+            self.demand_pending = true;
+        }
+    }
+
+    /// Link-slot wake note (`metrics`).
+    fn note_loop_wake(&self, now: Instant) {
+        #[cfg(feature = "metrics")]
+        self.timings.note_wake(now);
+        #[cfg(not(feature = "metrics"))]
+        let _ = now;
+    }
+
+    /// Request `lane` for the next frame, forcing it to render.
+    fn request(&mut self, lane: Lane, now: Instant) {
+        self.step.request(lane);
+        let mut demand = FrameDemand::EMPTY;
+        demand.insert(lane);
+        self.demand(demand, now);
+    }
+
+    /// Geometry demand: staged geometry or full damage must ride a frame.
+    fn observe_geometry(&mut self, now: Instant) {
+        self.scheduler.observe(SchedulerEvent::Geometry);
+        self.note_demand(now);
+    }
+
+    /// Update the activity state everywhere it is read.
     ///
-    /// Events are processed immediately to update internal state.
-    /// Rendering is deferred to the fixed-rate render loop.
+    /// A change also asks for one produce attempt (demand-api decision 10):
+    /// `next_wake` skips policy-held registrations, so only a `fire` under
+    /// the new state resumes them or repaints their rest state. No lane is
+    /// requested from the step, so the attempt is clean unless something
+    /// fires or marks.
+    fn set_activity(&mut self, activity: ActivityState) {
+        let changed = activity != self.activity;
+        self.activity = activity;
+        self.step.set_activity(activity);
+        self.scheduler.observe(SchedulerEvent::Activity(activity));
+        if changed {
+            let mut attempt = FrameDemand::EMPTY;
+            attempt.insert(Lane::Paint);
+            self.scheduler.observe(SchedulerEvent::Demand(attempt));
+        }
+    }
+
+    /// An input event received on the main thread at `received`. Every input
+    /// informs the scheduler (the input rule needs pointer timing); only one
+    /// that needs a frame forces the next step to render.
+    fn input(&mut self, received: Instant, pointer: bool, needs_frame: bool, now: Instant) {
+        self.scheduler
+            .observe(SchedulerEvent::Input { received, pointer });
+        if needs_frame {
+            self.step.note_input(received, now, self.activity.occluded);
+            self.note_demand(now);
+        }
+    }
+
+    /// Update state for one window event, and tell the scheduler what it means.
     #[allow(clippy::too_many_lines)]
-    fn process_event(&mut self, event: WindowEvent) {
+    fn process_event(&mut self, event: WindowEvent, now: Instant) {
         match event {
             WindowEvent::Resized { geometry } => {
-                // Just track the resize, don't apply yet. Multiple resizes
-                // coalesce to the last one; it rides the next snapshot, and
-                // the render thread's `resize` forces full damage for the
-                // new viewport — so no UI-side damage marking here.
-                self.step.scale_factor = geometry.scale_factor;
-                self.step.pending_geometry = Some(PendingWindowGeometry::new(
-                    geometry,
-                    FullDamageReason::Resize,
-                ));
-                self.needs_render = true;
+                // Uncapped and link-driven (MR-15 step 1): resizes coalesce
+                // into the staged geometry, and the scheduler produces one
+                // frame per slot for it.
+                self.step.stage_geometry(geometry, FullDamageReason::Resize);
+                self.observe_geometry(now);
             }
-
             WindowEvent::ScaleFactorChanged { geometry } => {
-                self.step.scale_factor = geometry.scale_factor;
-                self.step.pending_geometry = Some(PendingWindowGeometry::new(
-                    geometry,
-                    FullDamageReason::ScaleFactor,
-                ));
-                self.needs_render = true;
+                self.step
+                    .stage_geometry(geometry, FullDamageReason::ScaleFactor);
+                self.observe_geometry(now);
             }
-
-            WindowEvent::RedrawRequested => {
-                self.needs_render = true;
-            }
-
+            WindowEvent::RedrawRequested => self.request(Lane::Paint, now),
             WindowEvent::Occluded { occluded } => {
-                if self.is_occluded == occluded {
+                if self.activity.occluded == occluded {
                     return;
                 }
-                self.is_occluded = occluded;
-                self.step.activity.occluded = occluded;
+                self.set_activity(ActivityState {
+                    occluded,
+                    ..self.activity
+                });
                 if occluded {
+                    self.step.clear_consumed_input();
+                    #[cfg(feature = "metrics")]
+                    self.timings.note_demand(now, false);
                 } else {
-                    // Force a render on the next loop iteration: the
-                    // tree may have changed while we were suspended, and
-                    // even if it didn't, the swap chain back buffer is
-                    // stale and the OS expects fresh content. Stage full
-                    // damage to ride the next snapshot — the render thread
-                    // marks the whole viewport before compositing.
-                    self.step.pending_full_damage = Some(FullDamageReason::InitialFrame);
-                    self.needs_render = true;
-                    self.step.host.request_redraw();
+                    // The swap chain's back buffer is stale: repaint fully.
+                    self.step.stage_full_damage(FullDamageReason::InitialFrame);
+                    self.observe_geometry(now);
+                    self.step.request_host_redraw();
                 }
             }
-
             WindowEvent::ThemeChanged { scheme } => {
                 if self.step.container.set_system_color_scheme(scheme) {
-                    self.needs_render = true;
+                    self.request(Lane::Rebuild, now);
                 }
             }
-
             WindowEvent::FrameIntervalChanged { interval } => {
-                // The window moved onto a monitor with a different refresh
-                // rate (or the scale factor implied a monitor change).
-                // Re-seed the scheduler's animation-frame interval so
-                // tickers and animation timing track the new display. This
-                // is a scheduling hint only — frame pacing still comes
-                // from the GPU vsync block in `surface.present()`. No
-                // render is needed for the hint update alone.
-                self.step.container.set_animation_frame_interval(interval);
-                // Also drive the produce-loop rate cap from the monitor's
-                // nominal refresh (see `frame_interval` field / `run` doc).
-                self.frame_interval = interval;
+                // One period, owned by the scheduler; the grid follows it.
+                self.scheduler.observe(SchedulerEvent::Period(interval));
+                self.link.set_period(interval);
             }
-
             WindowEvent::DisplayCapsChanged { safe_for_immediate } => {
-                // Window crossed to a monitor with different VRR/ProMotion caps.
-                // Re-derive the present mode using the original low_latency intent
-                // and the new caps from the present modes the surface advertised
-                // at creation, and stage the change to ride the next snapshot.
-                let new_mode = select_present_mode(
+                // No demand (audit J11c): the staged mode rides the next frame
+                // produced for any other reason.
+                self.step.pending_present_mode = Some(select_present_mode(
                     &self.available_present_modes,
                     self.low_latency,
                     safe_for_immediate,
-                );
-                self.step.pending_present_mode = Some(new_mode);
-                // No needs_render, deliberately (audit J11c — verified
-                // benign): present mode only affects how a frame is
-                // PRESENTED, so this event schedules no wake of its own.
-                // The staged mode waits in `pending_present_mode` until
-                // the next frame is produced for any other reason and is
-                // consumed by that frame (`FrameStep::run` moves it onto
-                // the snapshot; the render thread reconfigures the
-                // surface before compositing). `pending_present_mode.
-                // is_some()` is a clean-frame-gate input, so the frame
-                // that carries it cannot be skipped as idle. While the
-                // window stays idle no frames are presented at all, so
-                // the not-yet-applied mode is unobservable.
+                ));
             }
-
             WindowEvent::Input(ref input) => {
-                // Note fresh pointer movement so the produce-loop rate cap
-                // treats this frame as on-demand (bypass the cap → minimal
-                // crosshair / drag latency). Cleared when `run_step`
-                // publishes a frame.
-                if matches!(input, InputEvent::MouseMoved { .. }) {
-                    self.fresh_pointer_input = true;
+                match input {
+                    InputEvent::WindowFocusGained { .. } => self.set_activity(ActivityState {
+                        key: true,
+                        ..self.activity
+                    }),
+                    InputEvent::WindowFocusLost { .. } => self.set_activity(ActivityState {
+                        key: false,
+                        ..self.activity
+                    }),
+                    _ => {}
                 }
-                // A policy-held registration reports no wake (`next_wake`
-                // skips it), so a focus change produces one attempt: Ambient
-                // registrations resume, or repaint their rest state
-                // (demand-api decision 10).
-                if note_window_focus(&mut self.step.activity, input) {
-                    self.needs_render = true;
-                }
-
-                // Process the input event through the container.
-                // Redraws are triggered by:
-                // 1. DirtyRegistry when reactive state changes (push-based)
-                // 2. ViewContainer's request_redraw() when visual state changes (hover, focus)
+                let received = input.timestamp().instant;
+                let pointer = matches!(
+                    input,
+                    InputEvent::MouseMoved { .. }
+                        | InputEvent::MouseLeft { .. }
+                        | InputEvent::WindowPointerEntered { .. }
+                );
                 let outcome = self.step.container.handle_input_outcome(input.clone());
-                if outcome.needs_redraw()
-                    || outcome.needs_accessibility()
-                    || outcome.is_capture_request()
-                    || outcome.is_release_request()
-                {
-                    self.needs_render = true;
-                    self.step.note_input(
-                        input.timestamp().instant,
-                        Instant::now(),
-                        self.is_occluded,
-                    );
-                }
-                self.step.update_global_focus_snapshot();
-                self.step.sync_active_scene_state();
-
-                // Apply cursor changes if needed
-                self.step.apply_cursor_if_changed();
+                self.input(received, pointer, needs_frame(&outcome), now);
+                self.step.sync_after_input();
             }
-
             WindowEvent::PointerSignal(ref signal) => {
                 let outcome = self
                     .step
                     .container
                     .handle_pointer_signal_input(signal.clone());
-                if outcome.needs_redraw()
-                    || outcome.needs_accessibility()
-                    || outcome.is_capture_request()
-                    || outcome.is_release_request()
-                {
-                    self.needs_render = true;
-                    self.step.note_input(
-                        signal.timestamp().instant,
-                        Instant::now(),
-                        self.is_occluded,
-                    );
-                }
-                self.step.update_global_focus_snapshot();
-                self.step.sync_active_scene_state();
-                self.step.apply_cursor_if_changed();
+                self.input(signal.timestamp().instant, true, needs_frame(&outcome), now);
+                self.step.sync_after_input();
             }
-
             WindowEvent::PointerGesture(ref gesture) => {
                 let outcome = self
                     .step
                     .container
                     .handle_pointer_gesture_input(gesture.clone());
-                if outcome.needs_redraw()
-                    || outcome.needs_accessibility()
-                    || outcome.is_capture_request()
-                    || outcome.is_release_request()
-                {
-                    self.needs_render = true;
-                    self.step.note_input(
-                        gesture.timestamp().instant,
-                        Instant::now(),
-                        self.is_occluded,
-                    );
-                }
-                self.step.update_global_focus_snapshot();
-                self.step.sync_active_scene_state();
-                self.step.apply_cursor_if_changed();
+                self.input(
+                    gesture.timestamp().instant,
+                    true,
+                    needs_frame(&outcome),
+                    now,
+                );
+                self.step.sync_after_input();
             }
-
             WindowEvent::WheelSequence(ref sequence) => {
                 let outcome = self
                     .step
                     .container
                     .handle_wheel_sequence_input(sequence.clone());
-                if outcome.needs_redraw()
-                    || outcome.needs_accessibility()
-                    || outcome.is_capture_request()
-                    || outcome.is_release_request()
-                {
-                    self.needs_render = true;
-                    self.step.note_input(
-                        sequence.timestamp().instant,
-                        Instant::now(),
-                        self.is_occluded,
-                    );
-                }
-                self.step.update_global_focus_snapshot();
-                self.step.sync_active_scene_state();
-                self.step.apply_cursor_if_changed();
+                self.input(
+                    sequence.timestamp().instant,
+                    true,
+                    needs_frame(&outcome),
+                    now,
+                );
+                self.step.sync_after_input();
             }
-
-            // Accessibility requests remain a dedicated data-plane event so
-            // they do not masquerade as device input.
+            // Accessibility requests stay a data-plane event, not device input.
             WindowEvent::AccessibilityAction(request) => {
                 let result = self.step.container.handle_accessibility_action(&request);
                 if result.is_handled() {
-                    self.needs_render = true;
+                    self.request(Lane::Rebuild, now);
                 }
                 self.step.update_global_focus_snapshot();
                 self.step.sync_active_scene_state();
             }
         }
     }
-
-    /// [`frame_content_pending`] on this window's live state. Read-only.
-    #[cfg(feature = "metrics")]
-    fn frame_content_pending_now(&self) -> bool {
-        frame_content_pending(
-            self.step.container.scheduler(),
-            self.step.container.has_pending_dirty(),
-            self.step.retry_pending,
-            self.step.pending_geometry.is_some() || self.step.pending_full_damage.is_some(),
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// KUI v2 V0 link-slot demand at the producer wake (`metrics`), until the
-// link-driven loop replaces the V0 produce loop. Write-only: these helpers
-// only record, read no clock, and never feed `needs_render`,
-// `last_frame_at`, `may_render` or `produce_wake`.
-//
-// Demand is ADR-047's "pending content or unprocessed input". It is noted
-// where it arises, before the wake it causes:
-// - redraw-requesting input, at its dequeue instant (`FrameStep::note_input`);
-// - a registration that became due while the loop slept, at its due
-//   instant, and pending content, at the wake (`record_producer_wake`);
-// - a produced frame whose lanes fired, from the frame's start, under one
-//   lock with the produce (`WindowTimings::note_produced_in_slot`, called by
-//   `FrameStep::run`).
-// An occluded window presents nothing, so its wakes clear demand and the
-// input it consumed.
-//
-// `needs_render` is not demand: the wake arm sets it whether or not anything
-// will fire, and counting it read the STATE-13 frozen spinner as about 25%
-// missed slots. Demand comes only from lanes that fired (ADR-047 rule 2). A
-// registration that is merely registered (paused, parked on a deadline, or
-// held by the activity policy) is not demand.
-//
-// The V0 produce-loop model that measured this accounting's known errors
-// (onsets counted anywhere in a slot, lane ends held to the next clean skip,
-// one extra miss per late present) was deleted with the extraction of
-// `FrameStep`; its readings stay in git history.
-// ---------------------------------------------------------------------------
-
-/// Whether the next producer wake will carry content, probed read-only. It
-/// is true for any rider (pending marks, staged surface work, a present
-/// retry), a pending lane request, or a registration that fires next slot.
-/// Nothing is consumed.
-///
-/// A staged present mode is left out: `DisplayCapsChanged` stages it without
-/// a wake (audit J11c), so it would hold demand open with no frame coming.
-#[cfg(feature = "metrics")]
-fn frame_content_pending(
-    scheduler: &crate::scheduler::SchedulerBinding,
-    has_pending_dirty: bool,
-    present_retry: bool,
-    has_staged_surface_work: bool,
-) -> bool {
-    has_pending_dirty
-        || has_staged_surface_work
-        || scheduler.has_pending_requests()
-        || present_retry
-        || scheduler.registration_stats().firing() > 0
-}
-
-/// Demand known at a producer wake (see [`record_producer_wake`]).
-#[cfg(feature = "metrics")]
-#[derive(Clone, Copy)]
-struct WakeDemand {
-    /// When a registration became due while the loop slept, if `run`'s
-    /// became-due check fired on this wake.
-    became_due_at: Option<Instant>,
-    /// [`frame_content_pending`] at the wake.
-    content_pending: bool,
-    /// An occluded window presents nothing, so it demands nothing.
-    is_occluded: bool,
-}
-
-/// `run`: note the demand that caused a producer wake at `now`, then the
-/// wake. An occluded wake clears demand, so the occluded slots are not
-/// missed, and clears the consumed input, so input taken just before the
-/// window was covered does not ride the un-occlusion frame with the whole
-/// occlusion as its latency.
-#[cfg(feature = "metrics")]
-fn record_producer_wake(
-    timings: &crate::metrics::WindowTimings,
-    pending_input: &mut crate::metrics::InputSpan,
-    now: Instant,
-    demand: WakeDemand,
-) {
-    if demand.is_occluded {
-        timings.note_demand(now, false);
-        pending_input.clear();
-    } else {
-        if let Some(due) = demand.became_due_at {
-            timings.note_demand(due, true);
-        }
-        if demand.content_pending {
-            timings.note_demand(now, true);
-        }
-    }
-    timings.note_wake(now);
 }
 
 // Devtools request/receiver aliases used by the `select!` arm. Defined in both
@@ -1105,97 +1020,19 @@ async fn recv_devtools(_rx: &mut Option<DevtoolsRequestRx>) -> Option<DevtoolsRe
     std::future::pending().await
 }
 
-/// The V0 loop's stand-in for a scheduler decision (Task 10 only): slot k of
-/// a `frame_interval` grid anchored at the task's creation, like V0's grid.
-fn synthesized_produce(now: Instant, interval: Duration, epoch: Instant) -> kui_frame::Produce {
-    let k = u64::try_from(now.saturating_duration_since(epoch).as_nanos() / interval.as_nanos())
-        .unwrap_or(u64::MAX);
-    let begin = epoch + interval * u32::try_from(k).unwrap_or(u32::MAX);
-    kui_frame::Produce {
-        info: frame_info_at(k, begin, interval, kui_frame::FrameKind::Content),
-        budget: interval,
-    }
-}
-
-/// Resolve the produce-loop rate cap's starting value (audit C3).
-///
-/// `monitor_interval` is the creation monitor's refresh interval as
-/// derived by `animation_frame_interval_for_window`; windows created
-/// off-screen (no current monitor / no reported rate) fall back to the
-/// optimistic 120 Hz default until `FrameIntervalChanged` reports the
-/// real refresh. Mirrors the container's animation-hint seeding, which
-/// was already done at creation — the task-side seed was the omission.
-#[inline]
-fn initial_frame_interval(monitor_interval: Option<Duration>) -> Duration {
-    monitor_interval.unwrap_or(Duration::from_micros(8_333))
-}
-
-/// Whether `run_step` may run this loop iteration under the produce-loop
-/// rate cap (see [`WindowTask::frame_interval`]).
-///
-/// Fresh pointer input (`fresh_input`) bypasses the cap so crosshair / drag
-/// latency stays on-demand; otherwise a frame is produced at most once per
-/// `frame_interval` since `last_frame_at`. `frame_interval` is the monitor's
-/// nominal refresh — a fixed constant, never a measured frame duration — so
-/// this cap cannot reintroduce the historical self-reinforcing-`frame_interval`
-/// feedback loop.
-#[inline]
-fn may_render(
-    now: Instant,
-    last_frame_at: Instant,
-    frame_interval: Duration,
-    fresh_input: bool,
-) -> bool {
-    fresh_input || now.saturating_duration_since(last_frame_at) >= frame_interval
-}
-
-/// Feed window focus into the activity policy's input (V1-D17): Ambient
-/// registrations fire only in the key window. Returns whether the key state
-/// changed.
-fn note_window_focus(activity: &mut ActivityState, input: &InputEvent) -> bool {
-    let key = match input {
-        InputEvent::WindowFocusGained { .. } => true,
-        InputEvent::WindowFocusLost { .. } => false,
-        _ => return false,
-    };
-    std::mem::replace(&mut activity.key, key) != key
-}
-
-/// How long the produce loop should sleep before its next iteration, or `None`
-/// to fall through and render immediately.
-///
-/// - Render pending and (fresh input OR the cap has elapsed) → `None` (render
-///   now).
-/// - Render pending but rate-capped → sleep out the remainder of
-///   `frame_interval` rather than spinning.
-/// - Idle → sleep until the next scheduler deadline (`next_due_at`) but never
-///   sooner than the cap; `None` when nothing is scheduled (the loop then
-///   blocks on its event channel and wake slot — zero CPU when idle).
-#[inline]
-fn produce_wake(
-    now: Instant,
-    needs_render: bool,
-    fresh_input: bool,
-    last_frame_at: Instant,
-    frame_interval: Duration,
-    next_due_at: Option<Instant>,
-) -> Option<Duration> {
-    let next_allowed = last_frame_at + frame_interval;
-    if needs_render {
-        if fresh_input || now >= next_allowed {
-            None
-        } else {
-            Some(next_allowed.saturating_duration_since(now))
-        }
-    } else {
-        next_due_at.map(|due| due.max(next_allowed).saturating_duration_since(now))
-    }
+/// Whether an input outcome needs a produced frame.
+fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
+    outcome.needs_redraw()
+        || outcome.needs_accessibility()
+        || outcome.is_capture_request()
+        || outcome.is_release_request()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::WindowGeometry;
+    use crate::render::PendingWindowGeometry;
     use wgpu::PresentMode;
 
     #[cfg(feature = "devtools")]
@@ -1217,50 +1054,6 @@ mod tests {
             Some(DevtoolsCursorAction::Move(_)),
         ));
         assert!(devtools_cursor_action(&DevtoolsCommand::WindowFocus { focused: false }).is_none());
-    }
-
-    /// V1-D17: Ambient registrations fire only in the key window, and window
-    /// focus is the key signal.
-    #[test]
-    fn window_focus_events_drive_the_activity_key() {
-        use crate::component::EventTimestamp;
-        use crate::frame::FOREGROUND;
-        let mut activity = FOREGROUND;
-        assert!(
-            note_window_focus(
-                &mut activity,
-                &InputEvent::WindowFocusLost {
-                    timestamp: EventTimestamp::now(),
-                },
-            ),
-            "losing focus changes the activity"
-        );
-        assert!(!activity.key);
-        assert!(!note_window_focus(
-            &mut activity,
-            &InputEvent::MouseMoved {
-                x: 0.0,
-                y: 0.0,
-                timestamp: EventTimestamp::now(),
-            },
-        ));
-        assert!(!activity.key, "other input leaves the key state alone");
-        assert!(note_window_focus(
-            &mut activity,
-            &InputEvent::WindowFocusGained {
-                timestamp: EventTimestamp::now(),
-            },
-        ));
-        assert!(activity.key);
-        assert!(
-            !note_window_focus(
-                &mut activity,
-                &InputEvent::WindowFocusGained {
-                    timestamp: EventTimestamp::now(),
-                },
-            ),
-            "a repeated focus event is no change"
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -1300,31 +1093,6 @@ mod tests {
         assert_ne!(mode, PresentMode::Immediate);
     }
 
-    // -----------------------------------------------------------------------
-    // initial_frame_interval (produce-loop rate-cap seeding, audit C3)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn adopts_the_monitor_interval_when_creation_provides_one() {
-        // A 60 Hz monitor's interval must seed the cap at creation —
-        // previously the cap stayed at the 120 Hz default until the
-        // window MOVED (FrameIntervalChanged fires only from
-        // handle_moved / handle_scale_factor_changed), so a never-moved
-        // window on 60 Hz built ~2x frames, half dropped at the mailbox.
-        assert_eq!(
-            initial_frame_interval(Some(Duration::from_micros(16_667))),
-            Duration::from_micros(16_667)
-        );
-    }
-
-    #[test]
-    fn falls_back_to_the_120hz_default_without_monitor_info() {
-        // Off-screen creation (no current monitor / no reported rate):
-        // keep the optimistic 120 Hz default until FrameIntervalChanged
-        // reports the real refresh.
-        assert_eq!(initial_frame_interval(None), Duration::from_micros(8_333));
-    }
-
     #[test]
     fn scale_factor_geometry_preserves_logical_size_and_grows_surface_target() {
         let pending = PendingWindowGeometry::new(
@@ -1359,79 +1127,5 @@ mod tests {
         assert_eq!(pending.geometry.logical_size, Size::new(1024.0, 768.0));
         assert_eq!(pending.geometry.physical_size(), (1536, 1152));
         assert_eq!(pending.damage_reason, FullDamageReason::Resize);
-    }
-
-    // ── produce-loop rate cap (#4.2) ────────────────────────────────────────
-    // All offsets are fixed arithmetic on a single base instant, so these are
-    // deterministic (no wall-clock flakiness).
-    const HZ120: Duration = Duration::from_micros(8_333);
-
-    #[test]
-    fn may_render_lets_fresh_input_bypass_the_rate_cap() {
-        let last = Instant::now();
-        // Zero elapsed, but fresh pointer input → render immediately.
-        assert!(may_render(last, last, HZ120, true));
-    }
-
-    #[test]
-    fn may_render_caps_passive_frames_to_the_interval() {
-        let last = Instant::now();
-        // Half an interval in, no input → capped (don't render yet).
-        assert!(!may_render(last + HZ120 / 2, last, HZ120, false));
-        // A full interval in → allowed.
-        assert!(may_render(last + HZ120, last, HZ120, false));
-    }
-
-    #[test]
-    fn produce_wake_falls_through_for_input_or_elapsed_cap() {
-        let last = Instant::now();
-        // Render pending + fresh input → render now (None).
-        assert_eq!(produce_wake(last, true, true, last, HZ120, None), None);
-        // Render pending + cap elapsed → render now (None).
-        assert_eq!(
-            produce_wake(last + HZ120, true, false, last, HZ120, None),
-            None
-        );
-    }
-
-    #[test]
-    fn produce_wake_sleeps_out_the_cap_instead_of_spinning() {
-        let last = Instant::now();
-        // Render pending, no input, a quarter-interval in → must sleep, not spin.
-        let wake = produce_wake(last + HZ120 / 4, true, false, last, HZ120, None)
-            .expect("a rate-capped pending frame must sleep");
-        assert!(wake > Duration::ZERO && wake <= HZ120);
-    }
-
-    #[test]
-    fn produce_wake_idle_never_wakes_before_the_cap() {
-        let last = Instant::now();
-        let now = last + HZ120 / 4; // just rendered
-        // A ticker due before the cap elapses must still wait for the cap.
-        let due_soon = now + Duration::from_micros(500);
-        let wake = produce_wake(now, false, false, last, HZ120, Some(due_soon))
-            .expect("idle with a pending ticker yields a wake target");
-        let cap_remaining = (last + HZ120).saturating_duration_since(now);
-        assert!(wake >= cap_remaining, "must not wake before the rate cap");
-    }
-
-    #[test]
-    fn produce_wake_idle_honors_a_distant_ticker_after_the_cap() {
-        let last = Instant::now();
-        let now = last + HZ120; // cap already elapsed
-        let due_far = now + Duration::from_millis(50);
-        let wake = produce_wake(now, false, false, last, HZ120, Some(due_far))
-            .expect("a distant ticker yields a wake target");
-        assert!(wake >= Duration::from_millis(49) && wake <= Duration::from_millis(51));
-    }
-
-    #[test]
-    fn produce_wake_idle_with_no_deadline_blocks() {
-        let last = Instant::now();
-        // Idle, nothing scheduled → None: block on event/redraw, zero CPU.
-        assert_eq!(
-            produce_wake(last + HZ120, false, false, last, HZ120, None),
-            None
-        );
     }
 }

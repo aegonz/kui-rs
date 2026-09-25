@@ -68,6 +68,8 @@ pub(crate) mod frame_mailbox;
 mod frame_step;
 mod render_thread;
 mod runtime;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod wake;
 mod window_task;
 

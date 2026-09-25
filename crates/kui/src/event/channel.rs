@@ -675,16 +675,13 @@ pub enum WindowEvent {
     /// AccessKit requested an action for an accessibility node in this window.
     AccessibilityAction(ActionRequest),
 
-    /// The animation frame-interval hint derived from the window's
-    /// monitor has changed.
+    /// The refresh period derived from the window's monitor has changed.
     ///
     /// Sent when the window moves between monitors with different refresh
     /// rates, or when the scale factor change implies a new
-    /// `current_monitor`. The window task forwards the new interval to its
-    /// [`crate::view_host::container::ViewContainer::set_animation_frame_interval`].
-    ///
-    /// This is a scheduling hint only — real frame pacing comes from the
-    /// surface's present mode (see `kui::graphics::surface::WindowSurface`).
+    /// `current_monitor`. The window task hands the new period to its frame
+    /// scheduler (`kui_frame::SchedulerEvent::Period`) and its link, so the
+    /// slot grid follows the display (KUI v2 V1).
     FrameIntervalChanged {
         /// The new per-frame interval (e.g. `Duration::from_millis(16)`
         /// for 60 Hz, `Duration::from_micros(8_333)` for 120 Hz).

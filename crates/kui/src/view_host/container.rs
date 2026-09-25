@@ -1264,20 +1264,6 @@ impl ViewContainer {
         &self.scheduler
     }
 
-    /// Seed the frame cadence from a static display hint (typically the
-    /// monitor's reported refresh rate at window-create time).
-    ///
-    /// This is a one-shot seeding API, NOT a feedback channel. The
-    /// previous design measured present-to-present cadence and called
-    /// this every frame, which self-reinforced into a 30 FPS lock-in.
-    /// Real frame pacing is provided by `surface.present()` blocking on
-    /// vsync; this value is only a timing hint for animations and frame
-    /// registrations.
-    #[inline]
-    pub fn set_animation_frame_interval(&self, interval: std::time::Duration) {
-        self.scheduler.set_frame_interval(interval);
-    }
-
     /// Publish window-level safe-area insets seen by the root layout pass.
     ///
     /// Window/host code (custom titlebar bridge, notch metrics, on-screen

@@ -432,7 +432,9 @@ impl Harness {
         let now = self.fake_clock.now();
         self.container.set_animation_time(now);
         let scheduler = Arc::clone(self.container.scheduler());
-        let period = scheduler.frame_interval();
+        // The binding no longer holds a period (KUI v2 V1): the headless
+        // harness keeps the 60 Hz slot it has always used.
+        let period = HARNESS_FRAME_PERIOD;
         let info = FrameInfo {
             slot: SlotIndex(self.frame_slot),
             begin: now,
@@ -1322,6 +1324,9 @@ mod phase_a_tests {
 /// untracked tasks (bare `tokio::spawn` and `RuntimeContext::spawn`
 /// from `on_unmount`) deterministic poll opportunities before drop.
 const SHUTDOWN_BASELINE_YIELDS: usize = 64;
+
+/// The frame period `pump_timed` stamps on each `FrameInfo` (60 Hz).
+const HARNESS_FRAME_PERIOD: Duration = Duration::from_micros(16_667);
 
 /// Hard cap on the harness shutdown drain. If tracked cleanup
 /// futures registered via [`kui::lifecycle::RuntimeContext::spawn_detached_on_drop`]

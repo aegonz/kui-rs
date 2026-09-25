@@ -215,7 +215,7 @@ impl SurfaceFrameOutcome {
         self.stamps.present_called
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     #[inline]
     pub(crate) const fn for_test(status: SurfaceFrameStatus) -> Self {
         Self {

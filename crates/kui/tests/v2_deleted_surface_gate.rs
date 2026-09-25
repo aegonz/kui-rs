@@ -235,6 +235,17 @@ const DELETED: &[(&str, &str)] = &[
         "mark_generation",
         "demand-api: C-prime re-homed onto fired lanes (V1-D21)",
     ),
+    // loop-input plan (V1-D08): the V0 end-of-frame pacer and its re-arm.
+    ("may_render", "loop-input: V1-D08 end-of-frame rate cap"),
+    (
+        "produce_wake",
+        "loop-input: V1-D08 capped sleep arm (HOST-15)",
+    ),
+    (
+        "schedule_tick_frame",
+        "loop-input: V1-D08 post-frame re-arm ping",
+    ),
+    ("has_scheduled_frame", "loop-input: V1-D08 re-arm latch"),
 ];
 
 /// Directories scanned, relative to the workspace root.
@@ -247,6 +258,8 @@ const ROOT_FILES: &[&str] = &["Cargo.toml", "architecture.md"];
 /// plan/spec/measurement records, and the documents that list removals.
 const EXCLUDED: &[&str] = &[
     "crates/kui/tests/v2_deleted_surface_gate.rs",
+    // Names the V0 pacer symbols it forbids (loop-input's P8 gate).
+    "crates/kui/tests/render_cadence_gate.rs",
     "docs/superpowers/",
     "docs/perf/",
     "docs/MIGRATION-v2.md",

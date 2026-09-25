@@ -17,6 +17,7 @@ mod redraw_signal;
 mod registration;
 
 pub use binding::SchedulerBinding;
+#[cfg(test)]
 pub(crate) use frame_registry::frame_info_at;
 pub use frame_registry::{FiredDemand, RegistrationStats};
 pub use redraw_signal::RedrawSignal;

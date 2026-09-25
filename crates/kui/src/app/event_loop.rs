@@ -363,6 +363,7 @@ impl AppHandler {
         // The window's one wake transport (KUI v2 V1): the scheduler binding,
         // the render thread and the link thread all signal it.
         let wake = WakeSlot::new();
+        let (period, vsync) = window_vsync(&window, &wake);
         let (mut container, size) = self.build_view_container(
             ViewContainerInputs {
                 definition: &definition,
@@ -374,7 +375,6 @@ impl AppHandler {
             },
             &mut options,
             event_loop,
-            &window,
         );
         container.set_accessibility_activation(a11y_active);
 
@@ -402,18 +402,13 @@ impl AppHandler {
             container,
             event_rx,
             wake,
+            vsync,
+            clock: Arc::new(kui_frame::SystemClock),
+            period,
             command_tx: self.channels.command_tx.clone(),
             size,
             default_font_family: self.graphics.default_font_family.clone(),
             latency_profile: options.latency_profile,
-            // Seed the produce-loop rate cap from the creation monitor
-            // (audit C3) — the same source `handle_moved` /
-            // `handle_scale_factor_changed` use later. The container's
-            // animation hint is seeded the same way in
-            // `build_view_container`; only this task-side seed was
-            // missing, leaving never-moved windows producing at the
-            // 120 Hz default on 60 Hz displays.
-            frame_interval: animation_frame_interval_for_window(&window),
             // Share the live device/queue/text-system (cloned `Arc`s) and a
             // shallow shader-registry clone so the window task can build a
             // UI-thread offscreen renderer for devtools screenshots without
@@ -547,16 +542,14 @@ impl AppHandler {
     }
 
     /// Build the per-window [`ViewContainer`], seeding it with the
-    /// shared env entries, the requested theme controller, the
-    /// initial size, and the monitor's refresh-rate-derived
-    /// animation frame interval. Returns the container plus the
+    /// shared env entries, the requested theme controller and the
+    /// initial size. Returns the container plus the
     /// initial size for downstream [`WindowTaskConfig`] wiring.
     fn build_view_container(
         &mut self,
         inputs: ViewContainerInputs<'_>,
         options: &mut crate::window::WindowOptions,
         event_loop: &ActiveEventLoop,
-        window: &Arc<Window>,
     ) -> (ViewContainer, Size) {
         let session_context = crate::window::WindowSessionContext::new(
             inputs.session_id,
@@ -593,21 +586,6 @@ impl AppHandler {
 
         let size = Size::new(options.width as f32, options.height as f32);
         container.resize(size);
-
-        // Seed the animation frame_interval from the monitor's
-        // refresh rate. This is a static display hint, not a feedback
-        // signal — real frame pacing comes from `surface.present()`
-        // vsync-blocking in Fifo mode. See the comment on
-        // `ViewContainer::set_animation_frame_interval`.
-        //
-        // The seed value only stays accurate while the window remains on
-        // its initial monitor. When the user drags the window onto a
-        // monitor with a different refresh rate, `handle_moved` /
-        // `handle_scale_factor_changed` re-derive the interval and forward
-        // it to the window task via `WindowEvent::FrameIntervalChanged`.
-        if let Some(interval) = animation_frame_interval_for_window(window) {
-            container.set_animation_frame_interval(interval);
-        }
 
         (container, size)
     }
@@ -865,6 +843,20 @@ fn animation_frame_interval_for_window(window: &Window) -> Option<std::time::Dur
         .current_monitor()
         .and_then(|m| m.refresh_rate_millihertz())
         .and_then(frame_interval_from_millihertz)
+}
+
+/// One refresh period for a new window (its frame scheduler owns it from
+/// here) and its V1 vsync source: the deadline grid, polled by the process
+/// link thread and ticking into `wake`. display-link-host swaps in the
+/// NSView link.
+fn window_vsync(
+    window: &Window,
+    wake: &Arc<WakeSlot>,
+) -> (std::time::Duration, Box<dyn kui_frame::VsyncSource>) {
+    let period = animation_frame_interval_for_window(window)
+        .unwrap_or(super::window_task::DEFAULT_FRAME_PERIOD);
+    let sink: Arc<dyn kui_frame::LinkSink> = Arc::clone(wake) as Arc<dyn kui_frame::LinkSink>;
+    (period, Box::new(kui_frame::DeadlineGrid::new(period, sink)))
 }
 
 /// Log a `kui::display` event when the window's display capabilities have
