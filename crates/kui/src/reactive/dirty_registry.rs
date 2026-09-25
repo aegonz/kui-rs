@@ -438,7 +438,9 @@ impl DirtyRegistry {
         // Rebuild is serviced before the accessibility gate. It must wake even
         // when semantic dirt is already pending: the rebuild may have arrived
         // after this frame's rebuild phase and therefore belongs to the next
-        // frame. Scheduler-level idempotency coalesces redundant notifications.
+        // frame. Marks edge-gate their wake here, on clean→dirty; lane
+        // requests edge-gate theirs in the scheduler binding, on
+        // clear→pending.
         let was_clean = inner.is_empty();
         let inserted = inner.insert(id);
 

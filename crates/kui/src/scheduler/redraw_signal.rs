@@ -14,9 +14,10 @@
 //! `.send().await` method, only `.notify(lane)`. A notify is a lane
 //! request, demand for the next slot (ADR-047 rule 2).
 //! `notify(lane)` routes through `SchedulerBinding::request_frame`, which sets
-//! the lane's bit in the window's `WakeSlot` (KUI v2 V1); `wake()` sets the
-//! no-lane `STATE` bit. A flurry of dirty marks, animation ticks and external
-//! pings collapses to one wake. Dirty-registry marks only wake the host:
+//! the lane's bit in the window's `WakeSlot` when the request moves the lane
+//! from clear to pending (KUI v2 V1, L1); `wake()` sets the no-lane `STATE`
+//! bit. A flurry of dirty marks, animation ticks and external pings
+//! collapses to one wake. Dirty-registry marks only wake the host:
 //! pending marks are the host's demand, not a request.
 //!
 //! ## Where it comes from
@@ -58,8 +59,8 @@ impl RedrawSignal {
     /// next slot (ADR-047 rule 2). It is safe from any thread, including
     /// `tokio::spawn`ed tasks.
     ///
-    /// Bits coalesce in the window's `WakeSlot`, so repeated calls cost one
-    /// wake.
+    /// Only the first request of a lane after a frame fires wakes the host;
+    /// repeated calls before that frame ride the pending request.
     #[inline]
     pub fn notify(&self, lane: Lane) {
         self.scheduler.request_frame(lane);

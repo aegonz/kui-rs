@@ -735,14 +735,23 @@ impl WindowTask {
     /// parked one, `Break` when none is active. A due registration makes an
     /// `Animation` frame at the slot start (at L(k) while the pointer is hot);
     /// the frame step's `fire` runs it. Lane requests are not registrations:
-    /// they arrive as wake bits and wait for L(k) as content demand
-    /// (decision 7, V1-D09).
+    /// they wait for L(k) as content demand (decision 7, V1-D09).
+    ///
+    /// The registry is the source of truth for lane requests. A request
+    /// wakes the loop only on its clear-to-pending edge (L1), so its lanes
+    /// are read here on every iteration, one atomic load, and stay demand
+    /// until a `fire` drains them, whatever became of that one wake.
     fn observe_registrations(&mut self, now: Instant) {
-        let flow = match self.step.container.scheduler().next_registration_wake() {
+        let binding = self.step.container.scheduler();
+        let requested = binding.requested_lanes();
+        let flow = match binding.next_registration_wake() {
             None => ControlFlow::Break,
             Some(at) if at <= now => ControlFlow::Continue,
             Some(at) => ControlFlow::WaitUntil(at),
         };
+        if !requested.is_empty() {
+            self.demand(requested, now);
+        }
         if flow == ControlFlow::Continue {
             self.note_demand(now);
         }
@@ -760,6 +769,13 @@ impl WindowTask {
             // occluded, so this does not run. An occluded window presents
             // nothing; un-occlusion stages full damage and a Geometry demand,
             // which produces the next frame.
+            //
+            // Invariant (L1): this is the only produce path that does not
+            // call `fire`, because `FrameStep::run` fires first. The
+            // registry's lane-request bits therefore stay set here, and
+            // edge-gated requests send no further wakes while they do.
+            // Un-occlusion's Geometry demand produces, and its `fire` drains
+            // the bits; `observe_registrations` also keeps them demand.
             return;
         }
         let outcome = self.step.run(produce, now);

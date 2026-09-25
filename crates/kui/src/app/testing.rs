@@ -68,6 +68,8 @@ pub struct ProbeState {
     pub parks_with_pending_unarmed: u64,
     /// Window events processed (before coalescing).
     pub events_processed: u64,
+    /// Wake-slot takes that carried any reason: the wakes the loop handled.
+    pub wakes: u64,
     /// Wakes that carried a link tick.
     pub link_ticks: u64,
     /// Wakes that carried an armed deadline.
@@ -100,6 +102,7 @@ impl LoopProbe {
 
     pub(crate) fn wake(&self, link: bool, deadline: bool, retry: bool) {
         let mut state = self.state.lock();
+        state.wakes += 1;
         state.link_ticks += u64::from(link);
         state.deadlines += u64::from(deadline);
         state.retries += u64::from(retry);

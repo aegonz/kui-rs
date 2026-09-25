@@ -13,6 +13,9 @@
 //! - occlusion stops frames and the link, and exposure produces one frame;
 //! - `FrameIntervalChanged` reaches the link and the next frame's period;
 //! - a transient present skip re-produces (`RETRY`);
+//! - a lane request signals only on its clear-to-pending edge, so a notify
+//!   storm costs one demand wake per slot, none while occluded, and the
+//!   registry's pending request is demand on the next wake of any kind;
 //! - window focus reaches the frame step's activity;
 //! - an overrunning loop (every step longer than its slot) still sees
 //!   shutdown and a closed event channel.
@@ -140,17 +143,23 @@ struct Manual {
 
 impl Manual {
     fn start(view: ViewFactory) -> Self {
+        Self::start_with(view, WakeSlot::new(), Duration::ZERO)
+    }
+
+    /// [`Self::start`] on the caller's wake slot, with each park delayed by
+    /// `park_delay`.
+    fn start_with(view: ViewFactory, wake: Arc<WakeSlot>, park_delay: Duration) -> Self {
         let base = Instant::now();
         let clock = Arc::new(ManualClock::new(base));
         let link = ScriptedLink::default();
         let harness = LoopHarness::start(
             LoopHarnessConfig {
                 clock: clock.clone(),
-                wake: WakeSlot::new(),
+                wake,
                 link: Box::new(link.clone()),
                 period: PERIOD,
                 size: size(),
-                park_delay: Duration::ZERO,
+                park_delay,
             },
             view,
         );
@@ -560,6 +569,150 @@ fn occlusion_stops_frames_and_the_link_and_exposure_produces_one_frame() {
         Some(500.0),
         "the exposure frame carries the geometry staged while occluded"
     );
+    run.harness.shutdown();
+}
+
+/// L1 (B-1): a lane request signals only on its clear-to-pending edge. An
+/// occluded window fires nothing, so its first request stays pending and a
+/// notify storm from another thread cannot wake it again. The first frame
+/// after exposure fires the pending lane.
+#[test]
+fn an_occluded_window_is_not_rewoken_by_a_notify_storm() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8); // slot 1's tick: the link is running
+    run.send(WindowEvent::Occluded { occluded: true });
+    let scheduler = Arc::clone(run.harness.scheduler());
+    let before = run.harness.probe();
+    let signal = scheduler.redraw_signal();
+    std::thread::spawn(move || {
+        for _ in 0..1_000 {
+            signal.notify(Lane::Paint);
+            // Paced so the loop could handle each wake and wait again.
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    })
+    .join()
+    .expect("notifier thread");
+    // The first request wakes the loop. Give any later wake time to land.
+    run.parked_after(before.parks);
+    std::thread::sleep(Duration::from_millis(50));
+    let state = run.harness.settle(SETTLE);
+    let wakes = state.wakes - before.wakes;
+    eprintln!("1000 notifies while occluded: {wakes} wakes");
+    assert!(
+        wakes <= 2,
+        "1000 notifies woke an occluded window {wakes} times"
+    );
+    assert_eq!(
+        state.frames.len(),
+        before.frames.len(),
+        "an occluded window produces nothing"
+    );
+    assert!(
+        scheduler.next_wake().is_some(),
+        "the request stays pending while occluded"
+    );
+    let exposed = run.now();
+    run.send(WindowEvent::Occluded { occluded: false });
+    let state = run.harness.probe();
+    let frames = &state.frames[before.frames.len()..];
+    assert_eq!(frames.len(), 1, "exposure produces one frame: {frames:?}");
+    assert_eq!(frames[0].at, exposed, "at once");
+    assert!(frames[0].published);
+    assert_eq!(
+        scheduler.next_wake(),
+        None,
+        "the first frame after exposure fires the pending lane"
+    );
+    run.harness.shutdown();
+}
+
+/// L1 (B-1): in a visible window, a notify storm costs at most one demand
+/// wake per slot (the first request after each fire), plus the link and
+/// deadline wakes, and still produces one frame per slot.
+#[test]
+fn a_notify_storm_costs_one_demand_wake_per_slot() {
+    const SLOTS: u32 = 6;
+    const NOTIFIES_PER_MS: u32 = 8;
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(16); // slot 2's tick: the link runs and the slot is free
+    let scheduler = Arc::clone(run.harness.scheduler());
+    let signal = scheduler.redraw_signal();
+    let before = run.harness.probe();
+    for _ in 0..SLOTS * 8 {
+        for _ in 0..NOTIFIES_PER_MS {
+            signal.notify(Lane::Paint);
+            // Long enough for the loop to handle a wake and wait again.
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        run.step_ms();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let state = run.harness.settle(SETTLE);
+    let wakes = state.wakes - before.wakes;
+    let link_ticks = state.link_ticks - before.link_ticks;
+    let deadlines = state.deadlines - before.deadlines;
+    let frames = published(&ProbeState {
+        frames: state.frames[before.frames.len()..].to_vec(),
+        ..state.clone()
+    });
+    eprintln!(
+        "{} notifies over {SLOTS} slots: {wakes} wakes ({link_ticks} link, {deadlines} deadline), {} frames",
+        SLOTS * 8 * NOTIFIES_PER_MS,
+        frames.len()
+    );
+    // Only the first request after each fire signals. The `+ 1` is the
+    // request after the storm's last fire: demand for the slot after it.
+    assert!(
+        wakes <= u64::from(SLOTS) + 1 + link_ticks + deadlines,
+        "{wakes} wakes: more than one demand wake per slot plus {link_ticks} link and {deadlines} deadline wakes"
+    );
+    assert_one_per_slot(&frames);
+    assert!(
+        frames.len() >= SLOTS as usize - 1,
+        "the storm still produces one frame per slot: {}",
+        frames.len()
+    );
+    // The storm's last request is pending until its slot fires.
+    run.steps(16);
+    assert_eq!(
+        scheduler.next_wake(),
+        None,
+        "no request is left pending once its slot produced"
+    );
+    run.harness.shutdown();
+}
+
+/// The registry is the source of truth for lane requests: a pending request
+/// is demand on the loop's next wake of any kind, even when the wake its
+/// edge sent was taken without a produce. The test takes that wake itself
+/// while the loop is held between its decision and its wait.
+#[test]
+fn a_pending_request_whose_wake_was_taken_produces_on_the_next_wake() {
+    const HOLD: Duration = Duration::from_millis(50);
+    let wake = WakeSlot::new();
+    let mut run = Manual::start_with(Box::new(empty), Arc::clone(&wake), HOLD);
+    let scheduler = Arc::clone(run.harness.scheduler());
+    run.steps(16); // slot 2's tick: the slot is free and the window quiet
+    assert_eq!(run.link.lock().armed, None, "no demand before the request");
+    // An event with no demand: the loop decides, reports its park, and is
+    // then held for `HOLD` before it waits.
+    run.send(WindowEvent::FrameIntervalChanged { interval: PERIOD });
+    scheduler.request_frame(Lane::Paint);
+    assert_eq!(
+        wake.take(),
+        kui::app::wake::WakeReason::PAINT,
+        "the request's wake, taken before the loop saw it"
+    );
+    let before = run.harness.probe().frames.len();
+    // Any wake: the loop reads the pending request from the registry.
+    run.send(WindowEvent::FrameIntervalChanged { interval: PERIOD });
+    let fired = run.fire_armed();
+    let state = run.harness.probe();
+    assert_eq!(state.frames.len(), before + 1, "{state:?}");
+    assert_eq!(state.frames[before].at, fired);
+    assert!(state.frames[before].published);
+    assert_eq!(scheduler.next_wake(), None, "the frame fired the request");
     run.harness.shutdown();
 }
 
