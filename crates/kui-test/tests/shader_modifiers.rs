@@ -249,6 +249,10 @@ fn shader_effect_dynamic_animation_tick_repaints_without_rebuild() {
         !h.is_rebuild_dirty(effect),
         "an animation tick must not mark the effect for rebuild",
     );
+    assert!(
+        !h.is_layout_changed(effect),
+        "an animation tick must not attribute relayout work to the effect",
+    );
 
     let rebuilt = h.observe_dirty();
     h.pump();
