@@ -306,6 +306,11 @@ pub struct ViewContainer {
     /// Per-node layout cache, relayout-boundary topology, and incremental dirty
     /// queue for the current layout engine.
     layout_owner: LayoutOwner,
+    /// Retained buffer the owner's relayout-boundary queue is swapped into by
+    /// [`Self::drain_dirty_boundaries`]. Always empty between drains; its
+    /// capacity ping-pongs with the owner's queue so an incremental frame's
+    /// enqueue/drain cycle never allocates.
+    dirty_boundary_scratch: Vec<ElementId>,
     /// Mapping from declarative overlay request keys to active overlay instances.
     declarative_overlays: HashMap<OverlayRequestKey, DeclarativeOverlayState>,
     /// Centralized interaction state (hover, capture, focus).
@@ -734,6 +739,11 @@ impl ViewContainer {
             redraw_signal.clone(),
         )));
 
+        // Every production unmount walk tears state down through this
+        // storage, so its retirement log is the per-element removal feed for
+        // the layout owner (`forget_retired_layout_nodes`).
+        state_storage.write().log_retired_elements();
+
         // Create reconciler and set up state cleanup on unmount
         let mut reconciler = Reconciler::with_runtime(runtime_context.clone());
         reconciler.set_state_storage(state_storage.clone());
@@ -742,6 +752,7 @@ impl ViewContainer {
             root_blueprint,
             reconciler,
             layout_owner: LayoutOwner::new(),
+            dirty_boundary_scratch: Vec::new(),
             declarative_overlays: HashMap::new(),
             interaction_state: InteractionState::new(),
             session_request_sink: SessionRequestSink::new(),
@@ -896,6 +907,11 @@ impl ViewContainer {
             redraw_signal.clone(),
         )));
 
+        // Every production unmount walk tears state down through this
+        // storage, so its retirement log is the per-element removal feed for
+        // the layout owner (`forget_retired_layout_nodes`).
+        state_storage.write().log_retired_elements();
+
         // Create reconciler and set up state cleanup on unmount
         let mut reconciler = Reconciler::with_runtime(runtime_context.clone());
         reconciler.set_state_storage(state_storage.clone());
@@ -904,6 +920,7 @@ impl ViewContainer {
             root_blueprint,
             reconciler,
             layout_owner: LayoutOwner::new(),
+            dirty_boundary_scratch: Vec::new(),
             declarative_overlays: HashMap::new(),
             interaction_state: InteractionState::new(),
             session_request_sink: SessionRequestSink::new(),
@@ -1832,6 +1849,25 @@ impl ViewContainer {
         Self::find_element(root, focused_id).is_some_and(|element| element.accepts_text_input())
     }
 
+    /// Forget the layout-owner records of every element retired since the
+    /// last drain.
+    ///
+    /// The owner is otherwise pruned only by `clear()` on full relayouts and
+    /// by `retain_live` on overlay-structure changes. Layout-time recycling
+    /// (`VirtualGrid`, the table header recycler) retires cells without
+    /// advancing `structural_version`, so scrolling and autoscroll frames stay
+    /// incremental and would keep every recycled cell's record forever. The
+    /// unmount walk logs each torn-down id in the per-window state storage
+    /// (the teardown handle every production unmount path already carries);
+    /// this drains that log in place and forgets each id: O(retired) per
+    /// call, no scan, and no allocation in steady state.
+    fn forget_retired_layout_nodes(&mut self) {
+        let layout_owner = &mut self.layout_owner;
+        self.state_storage
+            .write()
+            .drain_retired_elements(|id| layout_owner.forget(id));
+    }
+
     fn full_relayout_for_live_boundary(
         &mut self,
         root_constraints: BoxConstraints,
@@ -1876,6 +1912,22 @@ impl ViewContainer {
         env: &Environment,
         transaction: &crate::animation::Transaction,
     ) -> (Size, bool) {
+        let mut dirty = std::mem::take(&mut self.dirty_boundary_scratch);
+        let drained = self.relay_dirty_boundaries(root_constraints, env, transaction, &mut dirty);
+        dirty.clear();
+        self.dirty_boundary_scratch = dirty;
+        drained
+    }
+
+    /// Body of [`Self::drain_dirty_boundaries`]; `dirty` is the retained
+    /// drain buffer, handed back (cleared) on every exit path by the caller.
+    fn relay_dirty_boundaries(
+        &mut self,
+        root_constraints: BoxConstraints,
+        env: &Environment,
+        transaction: &crate::animation::Transaction,
+        dirty: &mut Vec<ElementId>,
+    ) -> (Size, bool) {
         let mut relaid_any = false;
         let mut root_size = self.root_bounds.size;
         let main_root_id = self.reconciler.root().map(|root| root.element_id());
@@ -1884,7 +1936,8 @@ impl ViewContainer {
         // layout.
         let mut guard = 0u8;
         loop {
-            let dirty = self.layout_owner.take_dirty_boundaries();
+            dirty.clear();
+            self.layout_owner.drain_dirty_boundaries_into(dirty);
             if dirty.is_empty() {
                 break;
             }
@@ -1893,7 +1946,7 @@ impl ViewContainer {
             if guard > 8 {
                 break;
             }
-            for id in dirty {
+            for &id in dirty.iter() {
                 // Skipped if a shallower boundary's relayout already cleared it.
                 if !self.layout_owner.node_needs_layout(id) {
                     continue;
@@ -2053,6 +2106,12 @@ impl ViewContainer {
             // pruning also occurred above, its full-layout fallback still wins.
             self.prepare_overlay_structure_for_scoped_layout();
         }
+        // Forget elements retired since the last layout (rebuild, event, and
+        // the removals pruned just above) before this frame's dirty marks,
+        // so a mark on a dead id is a no-op instead of dirtying the live
+        // ancestors its stale record still links to. Runs ahead of the
+        // early-out so the retirement log never outlives a quiet frame.
+        self.forget_retired_layout_nodes();
 
         if self.dirty_registry.has_layout_changed() {
             self.needs_layout = true;
@@ -2215,6 +2274,11 @@ impl ViewContainer {
                     layer.layout_overlays(&mut ctx);
                 }
             }
+            // Layout-time recycling (VirtualGrid cells, table headers) and the
+            // anchored-overlay refresh above retire elements mid-frame without
+            // a structural change; forget them now so the owner leaves every
+            // layout pass holding exactly the live tree.
+            self.forget_retired_layout_nodes();
 
             // Capture overflow events for the debug overlay AFTER overlay
             // layout (popovers/menus) so their overflow is drawn on the same

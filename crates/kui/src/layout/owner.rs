@@ -99,6 +99,10 @@ pub struct LayoutOwner {
     /// Invariant: the set and the Vec hold exactly the same ids; both are
     /// drained/cleared together.
     pending_boundaries: FxHashSet<ElementId>,
+    /// Retained work stack for [`Self::clear_subtree_needs_layout`], so the
+    /// per-boundary subtree clear on every incremental relayout does not
+    /// allocate.
+    subtree_stack: Vec<ElementId>,
 }
 
 impl LayoutOwner {
@@ -114,6 +118,37 @@ impl LayoutOwner {
         self.nodes.clear();
         self.nodes_needing_layout.clear();
         self.pending_boundaries.clear();
+    }
+
+    /// Forget one element that left the tree: drop its record, dequeue it if
+    /// it awaits relayout (keeping the queue and its membership set in sync),
+    /// and unlink it from its parent's child list. Unknown ids are a no-op.
+    ///
+    /// This is the per-element removal path for incremental frames, driven
+    /// by the unmount walk's retirement log: layout-time recycling
+    /// (`VirtualGrid`, the table header recycler) retires elements without a
+    /// structural change, so neither [`Self::clear`] (full relayouts) nor
+    /// [`Self::retain_live`] (overlay structure changes) would ever see them.
+    /// It relies on the same contract as state teardown: `ElementId`s are
+    /// never recycled, so a retired id is never laid out again.
+    ///
+    /// O(1) apart from the rare cases that need a linear fix-up: a retired
+    /// id still queued for relayout, or a parent with a populated child list
+    /// (only [`Self::set_node`] builds those; the production layout walk
+    /// links parents only).
+    pub(crate) fn forget(&mut self, id: ElementId) {
+        if self.pending_boundaries.remove(&id) {
+            self.nodes_needing_layout.retain(|queued| *queued != id);
+        }
+        let Some(node) = self.nodes.remove(&id) else {
+            return;
+        };
+        if let Some(parent) = node.parent
+            && let Some(parent_node) = self.nodes.get_mut(&parent)
+            && !parent_node.children.is_empty()
+        {
+            parent_node.children.retain(|child| *child != id);
+        }
     }
 
     /// Atomically prune all retained owner state to the current live element
@@ -309,15 +344,20 @@ impl LayoutOwner {
     }
 
     /// Clear `needs_layout` across `id` and all descendants — models a boundary
-    /// relayout having re-measured its entire dirty subtree.
+    /// relayout having re-measured its entire dirty subtree. Runs once per
+    /// re-laid boundary on every incremental frame, so the walk reuses a
+    /// retained stack instead of allocating one.
     pub(crate) fn clear_subtree_needs_layout(&mut self, id: ElementId) {
-        let mut stack = vec![id];
+        let mut stack = std::mem::take(&mut self.subtree_stack);
+        debug_assert!(stack.is_empty());
+        stack.push(id);
         while let Some(current) = stack.pop() {
             if let Some(node) = self.nodes.get_mut(&current) {
                 node.needs_layout = false;
                 stack.extend(node.children.iter().copied());
             }
         }
+        self.subtree_stack = stack;
     }
 
     /// Cache lookup for [`LayoutCtx::layout_child`]: returns the stored size
@@ -397,21 +437,38 @@ impl LayoutOwner {
         node.depth = depth;
     }
 
-    /// Drain the relayout-boundary dirty-list, shallowest-first. The caller
-    /// re-lays each still-dirty boundary itself (it owns the tree + ctx), so
-    /// this returns the boundaries instead of invoking a relayout closure
-    /// (cf. the test-only [`Self::flush_layout`]). `needs_layout` flags are
-    /// left set; the caller clears each subtree as it relays it. Shallowest-
-    /// first so a shallow boundary's relayout subsumes a deeper enqueued
-    /// descendant (its `needs_layout` is cleared before the drain reaches it).
-    pub(crate) fn take_dirty_boundaries(&mut self) -> Vec<ElementId> {
+    /// Drain the relayout-boundary dirty-list into `drained` (which must be
+    /// empty), shallowest-first. The caller re-lays each still-dirty boundary
+    /// itself (it owns the tree + ctx), so this hands the boundaries out
+    /// instead of invoking a relayout closure (cf. the test-only
+    /// [`Self::flush_layout`]). `needs_layout` flags are left set; the caller
+    /// clears each subtree as it relays it. Shallowest-first so a shallow
+    /// boundary's relayout subsumes a deeper enqueued descendant (its
+    /// `needs_layout` is cleared before the drain reaches it).
+    ///
+    /// The queue is swapped with `drained` rather than taken, so the caller's
+    /// cleared buffer becomes the next frame's queue: with the caller
+    /// retaining `drained`, the enqueue/drain cycle never allocates in steady
+    /// state.
+    pub(crate) fn drain_dirty_boundaries_into(&mut self, drained: &mut Vec<ElementId>) {
+        debug_assert!(
+            drained.is_empty(),
+            "the boundary drain buffer must be cleared before it is swapped back in",
+        );
         if self.nodes_needing_layout.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut dirty = std::mem::take(&mut self.nodes_needing_layout);
+        std::mem::swap(&mut self.nodes_needing_layout, drained);
         self.pending_boundaries.clear();
-        dirty.sort_by_key(|id| self.nodes.get(id).map_or(0, |n| n.depth));
-        dirty
+        drained.sort_by_key(|id| self.nodes.get(id).map_or(0, |n| n.depth));
+    }
+
+    /// Owned-`Vec` form of [`Self::drain_dirty_boundaries_into`] for tests.
+    #[cfg(test)]
+    pub(crate) fn take_dirty_boundaries(&mut self) -> Vec<ElementId> {
+        let mut drained = Vec::new();
+        self.drain_dirty_boundaries_into(&mut drained);
+        drained
     }
 
     /// Whether `id`'s subtree still awaits relayout (set by
@@ -562,6 +619,131 @@ mod tests {
             FxHashSet::from_iter([live_child]),
         );
         assert_eq!(owner.nodes[&root].children, vec![live_child]);
+    }
+
+    #[test]
+    fn forget_removes_node_pending_ids_and_child_link() {
+        let mut owner = LayoutOwner::new();
+        let [root, live_child, dead_child] = [ElementId::new(), ElementId::new(), ElementId::new()];
+        owner.set_node(root, None, 0, true);
+        owner.set_node(live_child, Some(root), 1, true);
+        owner.set_node(dead_child, Some(root), 1, true);
+        owner.mark_needs_layout(dead_child);
+        owner.mark_needs_layout(live_child);
+
+        owner.forget(dead_child);
+
+        assert_eq!(
+            owner.node_ids_snapshot(),
+            FxHashSet::from_iter([root, live_child]),
+        );
+        assert_eq!(owner.pending_layout_ids_snapshot(), vec![live_child]);
+        assert_eq!(
+            owner.pending_layout_set_snapshot(),
+            FxHashSet::from_iter([live_child]),
+            "the queue and its membership set must stay in sync",
+        );
+        assert_eq!(owner.nodes[&root].children, vec![live_child]);
+
+        // Unknown (and already-forgotten) ids are a no-op.
+        owner.forget(ElementId::new());
+        owner.forget(dead_child);
+        assert_eq!(
+            owner.node_ids_snapshot(),
+            FxHashSet::from_iter([root, live_child]),
+        );
+        assert_eq!(owner.take_dirty_boundaries(), vec![live_child]);
+    }
+
+    #[test]
+    fn forgotten_id_marks_are_a_no_op() {
+        let (mut owner, [_root, _a, _b, c, d]) = chain_with_mid_boundary();
+        owner.forget(d);
+        owner.mark_needs_layout(d);
+        assert!(
+            owner.take_dirty_boundaries().is_empty(),
+            "a retired id must not dirty the live ancestors it used to link to",
+        );
+        assert!(!owner.node_needs_layout(c));
+    }
+
+    /// Every incremental frame marks, drains, and clears at least one
+    /// boundary. Once the swapped queue buffers and the subtree stack have
+    /// grown, that cycle must not allocate.
+    #[test]
+    fn incremental_drain_cycle_does_not_allocate_in_steady_state() {
+        use crate::alloc_counter::AllocSnapshot;
+
+        let (mut owner, [_root, _a, boundary, _c, leaf]) = chain_with_mid_boundary();
+        let mut drained = Vec::new();
+        let cycle = |owner: &mut LayoutOwner, drained: &mut Vec<ElementId>| {
+            owner.mark_needs_layout(leaf);
+            owner.drain_dirty_boundaries_into(drained);
+            assert_eq!(drained.as_slice(), [boundary]);
+            for &id in drained.iter() {
+                owner.clear_subtree_needs_layout(id);
+            }
+            drained.clear();
+        };
+        // Warm both ping-pong buffers and the subtree stack.
+        for _ in 0..3 {
+            cycle(&mut owner, &mut drained);
+        }
+
+        let before = AllocSnapshot::current_thread();
+        for _ in 0..64 {
+            cycle(&mut owner, &mut drained);
+        }
+        let delta = AllocSnapshot::current_thread().delta_since(before);
+        assert_eq!(
+            (delta.allocs, delta.deallocs),
+            (0, 0),
+            "steady-state mark/drain/clear must reuse retained buffers",
+        );
+    }
+
+    /// Layout-time recycling retires one record and inserts a fresh one per
+    /// recycled cell. With retirement forgetting the dead record, sustained
+    /// churn stays bounded: the table's removal tombstones are reclaimed by
+    /// in-place rehashes once load settles at or below half capacity, so at
+    /// most one growth occurs no matter how long the churn runs. Without
+    /// `forget`, every cycle would add a record and the table would keep
+    /// doubling.
+    #[test]
+    fn retirement_churn_keeps_the_owner_bounded() {
+        use crate::alloc_counter::AllocSnapshot;
+
+        const LIVE: usize = 48;
+        const CYCLES: usize = 4096;
+        let mut owner = LayoutOwner::new();
+        let root = ElementId::new();
+        owner.link_parent(root, None, 0);
+        // Sized for the peak so the fixture's own queue never reallocates
+        // inside the measured window.
+        let mut cells = std::collections::VecDeque::with_capacity(LIVE + 1);
+        for _ in 0..LIVE {
+            let id = ElementId::new();
+            owner.link_parent(id, Some(root), 1);
+            owner.record_layout(id, tight(), Size::new(10.0, 10.0), true);
+            cells.push_back(id);
+        }
+
+        let before = AllocSnapshot::current_thread();
+        for _ in 0..CYCLES {
+            let fresh = ElementId::new();
+            owner.link_parent(fresh, Some(root), 1);
+            owner.record_layout(fresh, tight(), Size::new(10.0, 10.0), true);
+            cells.push_back(fresh);
+            owner.forget(cells.pop_front().expect("live cells"));
+        }
+        let delta = AllocSnapshot::current_thread().delta_since(before);
+
+        assert_eq!(owner.nodes.len(), LIVE + 1);
+        assert!(
+            delta.allocs <= 1,
+            "{} allocations over {CYCLES} retire/insert cycles: the owner is growing",
+            delta.allocs,
+        );
     }
 
     #[test]
