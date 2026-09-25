@@ -465,7 +465,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use parking_lot::RwLock;
-    use tokio::sync::mpsc;
 
     use super::*;
     use crate::component::primitives::TextView;
@@ -497,12 +496,12 @@ mod tests {
         )
     }
 
-    fn test_mount_context() -> (MountContext, mpsc::Receiver<()>) {
+    fn test_mount_context() -> (MountContext, Arc<crate::app::wake::WakeSlot>) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let handle = runtime.handle().clone();
         std::mem::forget(runtime);
         let h = crate::test_redraw::test_redraw_harness();
-        (MountContext::new(handle, h.scheduler), h.rx)
+        (MountContext::new(handle, h.scheduler), h.wake)
     }
 
     #[test]
@@ -553,7 +552,7 @@ mod tests {
     fn on_mount_receives_mount_context() {
         let env = Environment::new();
         let (mut ctx, _registry, _storage, _tx) = test_context(&env);
-        let (mut mount_ctx, mut rx) = test_mount_context();
+        let (mut mount_ctx, rx) = test_mount_context();
 
         let scope = LifecycleScope::new(TextView::new("hello")).on_mount(|ctx| {
             ctx.request_redraw(crate::frame::Lane::Rebuild);
@@ -561,9 +560,11 @@ mod tests {
         let mut element = scope.build(&mut ctx);
 
         Lifecycle::on_mount(&mut element, &mut mount_ctx);
-        // request_redraw sends on the channel; assert it was received.
-        rx.try_recv()
-            .expect("on_mount should have requested redraw");
+        // request_redraw signals the wake slot; assert it was signalled.
+        assert!(
+            !rx.take().is_empty(),
+            "on_mount should have requested redraw"
+        );
     }
 
     #[test]

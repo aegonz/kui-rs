@@ -6,7 +6,7 @@
 //! demand: pending marks are the host's demand, not a lane request, so a
 //! mark made during a frame and serviced by that frame never forces another
 //! one. Going through `RedrawSignal::wake` (i.e. `SchedulerBinding::wake`)
-//! means the registry shares the `has_scheduled_frame` idempotency with
+//! means the registry's wake coalesces in the window's `WakeSlot` bits with
 //! every other waker — see [[adr-008-unify-request-a-frame]].
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -29,10 +29,9 @@ use crate::scheduler::RedrawSignal;
 /// When created with [`with_redraw_signal`](Self::with_redraw_signal), the
 /// registry wakes the host (`RedrawSignal::wake`, no demand) when the first
 /// dirty element is marked. The wake routes through
-/// `SchedulerBinding::wake`, which is idempotent within a frame
-/// (`has_scheduled_frame` swap) — so a flurry of dirty marks collapses to
-/// at most one `try_send` syscall regardless of how many writers fire in
-/// the same frame.
+/// `SchedulerBinding::wake`, whose request coalesces in the window's
+/// `WakeSlot` bits — so a flurry of dirty marks collapses to at most one
+/// wake regardless of how many writers fire in the same frame.
 ///
 /// # Thread Safety
 ///
@@ -105,7 +104,7 @@ impl DirtyRegistry {
     /// # Example
     ///
     /// ```ignore
-    /// let scheduler = SchedulerBinding::new(clock, redraw_tx);
+    /// let scheduler = SchedulerBinding::new(clock, wake);
     /// let registry = DirtyRegistry::with_redraw_signal(scheduler.redraw_signal());
     ///
     /// // When state changes, the render loop is automatically notified
@@ -444,11 +443,10 @@ impl DirtyRegistry {
         let inserted = inner.insert(id);
 
         // Wake the render loop when transitioning from clean to dirty. Going
-        // through the scheduler's `wake` (via `RedrawSignal`) shares the
-        // `has_scheduled_frame` idempotency with every other waker —
-        // repeated marks in the same frame coalesce to one `try_send`
-        // syscall. The wake is not a request: the pending mark is the
-        // host's demand.
+        // through the scheduler's `wake` (via `RedrawSignal`), the request
+        // coalesces in the window's `WakeSlot` bits with every other waker —
+        // repeated marks in the same frame cost one wake. The wake is not a
+        // request: the pending mark is the host's demand.
         if was_clean
             && inserted
             && let Some(signal) = &self.redraw_signal
@@ -1025,63 +1023,63 @@ mod tests {
         assert_eq!(from_reader + remaining, 1000);
     }
 
-    /// Build a `(RedrawSignal, mpsc::Receiver<()>)` pair for tests. The
-    /// receiver is the same one the scheduler pings via `wake`, so tests
-    /// can assert that a dirty mark surfaces as a host wake.
-    fn test_redraw_signal() -> (RedrawSignal, tokio::sync::mpsc::Receiver<()>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+    /// Build a `(RedrawSignal, Arc<WakeSlot>)` pair for tests. The slot is
+    /// the one the scheduler signals via `wake`, so tests can assert that a
+    /// dirty mark surfaces as a host wake.
+    fn test_redraw_signal() -> (RedrawSignal, Arc<crate::app::wake::WakeSlot>) {
+        let tx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(crate::animation::SystemAnimationClock)
             as Arc<dyn crate::animation::AnimationClock>;
-        let scheduler = crate::scheduler::SchedulerBinding::new(clock, tx);
-        (scheduler.redraw_signal(), rx)
+        let scheduler = crate::scheduler::SchedulerBinding::new(clock, Arc::clone(&tx));
+        (scheduler.redraw_signal(), tx)
     }
 
     #[tokio::test]
     async fn test_redraw_channel_signals_on_first_dirty() {
-        let (signal, mut rx) = test_redraw_signal();
+        let (signal, rx) = test_redraw_signal();
         let registry = DirtyRegistry::with_redraw_signal(signal);
 
         // Channel should be empty initially
-        assert!(rx.try_recv().is_err());
+        assert!(rx.take().is_empty());
 
         // First dirty mark should signal
         registry.mark_dirty(ElementId::new());
 
         // Should receive exactly one signal
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_err()); // No more signals
+        assert!(!rx.take().is_empty());
+        assert!(rx.take().is_empty()); // No more signals
     }
 
     #[test]
     fn accessibility_mark_signals_only_on_whole_registry_clean_to_pending_edge() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let rx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(crate::animation::SystemAnimationClock)
             as Arc<dyn crate::animation::AnimationClock>;
-        let scheduler = crate::scheduler::SchedulerBinding::new(clock, tx);
+        let scheduler = crate::scheduler::SchedulerBinding::new(clock, Arc::clone(&rx));
         let registry = DirtyRegistry::with_redraw_signal(scheduler.redraw_signal());
 
         registry.record_accessibility_changed(ElementId::new());
         assert!(
-            rx.try_recv().is_ok(),
+            !rx.take().is_empty(),
             "first semantic mark must wake the frame loop"
         );
 
         scheduler.fire_at(std::time::Instant::now());
         registry.record_accessibility_changed(ElementId::new());
         assert!(
-            rx.try_recv().is_err(),
+            rx.take().is_empty(),
             "another semantic id while the lane is pending must not re-signal",
         );
 
         registry.clear();
         scheduler.fire_at(std::time::Instant::now());
         registry.mark_dirty(ElementId::new());
-        assert!(rx.try_recv().is_ok());
+        assert!(!rx.take().is_empty());
         scheduler.fire_at(std::time::Instant::now());
         let semantic_behind_rebuild = ElementId::new();
         registry.record_accessibility_changed(semantic_behind_rebuild);
         assert!(
-            rx.try_recv().is_err(),
+            rx.take().is_empty(),
             "semantic dirt added behind another pending lane must not re-signal",
         );
         assert!(registry.is_accessibility_changed(semantic_behind_rebuild));
@@ -1095,22 +1093,22 @@ mod tests {
     #[test]
     fn rebuild_and_paint_arriving_behind_accessibility_each_wake_the_next_frame() {
         for kind in [DirtyKind::Rebuild, DirtyKind::Paint] {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let rx = crate::app::wake::WakeSlot::new();
             let clock = Arc::new(crate::animation::SystemAnimationClock)
                 as Arc<dyn crate::animation::AnimationClock>;
-            let scheduler = crate::scheduler::SchedulerBinding::new(clock, tx);
+            let scheduler = crate::scheduler::SchedulerBinding::new(clock, Arc::clone(&rx));
             let registry = DirtyRegistry::with_redraw_signal(scheduler.redraw_signal());
             let accessibility = ElementId::new();
             let later = ElementId::new();
             registry.record_accessibility_changed(accessibility);
-            assert!(rx.try_recv().is_ok());
+            assert!(!rx.take().is_empty());
 
             // The frame has started and its rebuild/paint phase may already
             // have passed, while the later accessibility gate has not drained.
             scheduler.fire_at(std::time::Instant::now());
             registry.mark_dirty_with_kind(later, kind);
             assert!(
-                rx.try_recv().is_ok(),
+                !rx.take().is_empty(),
                 "{kind:?} arriving behind semantic dirt must queue the next frame",
             );
 
@@ -1128,35 +1126,35 @@ mod tests {
 
     #[tokio::test]
     async fn test_redraw_channel_coalesces_multiple_marks() {
-        let (signal, mut rx) = test_redraw_signal();
+        let (signal, rx) = test_redraw_signal();
         let registry = DirtyRegistry::with_redraw_signal(signal);
 
-        // Multiple marks should only send one signal (coalesced via the
-        // scheduler's `has_scheduled_frame` idempotency).
+        // Multiple marks should only send one signal (the request coalesces
+        // in the window's `WakeSlot` bits).
         registry.mark_dirty(ElementId::new());
         registry.mark_dirty(ElementId::new());
         registry.mark_dirty(ElementId::new());
 
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_err());
+        assert!(!rx.take().is_empty());
+        assert!(rx.take().is_empty());
     }
 
     #[tokio::test]
     async fn test_redraw_channel_signals_after_drain() {
-        // The scheduler's `has_scheduled_frame` flag is cleared by a frame
-        // cycle (begin/end), not by `drain()`. Use a fresh signal per leg
-        // so each "first mark after empty" maps to a fresh send.
-        let (signal_a, mut rx_a) = test_redraw_signal();
+        // The window's `WakeSlot` bits are cleared by the host's take, not
+        // by `drain()`. Use a fresh signal per leg so each "first mark after
+        // empty" maps to a fresh wake.
+        let (signal_a, rx_a) = test_redraw_signal();
         let registry = DirtyRegistry::with_redraw_signal(signal_a);
         registry.mark_dirty(ElementId::new());
-        assert!(rx_a.try_recv().is_ok());
+        assert!(!rx_a.take().is_empty());
 
         registry.drain();
 
-        let (signal_b, mut rx_b) = test_redraw_signal();
+        let (signal_b, rx_b) = test_redraw_signal();
         let registry = DirtyRegistry::with_redraw_signal(signal_b);
         registry.mark_dirty(ElementId::new());
-        assert!(rx_b.try_recv().is_ok());
+        assert!(!rx_b.take().is_empty());
     }
 
     #[tokio::test]
@@ -1322,11 +1320,11 @@ mod tests {
 
     #[tokio::test]
     async fn paint_only_first_mark_pings_the_redraw_signal() {
-        let (signal, mut rx) = test_redraw_signal();
+        let (signal, rx) = test_redraw_signal();
         let registry = DirtyRegistry::with_redraw_signal(signal);
         registry.mark_dirty_with_kind(ElementId::new(), DirtyKind::Paint);
         assert!(
-            rx.try_recv().is_ok(),
+            !rx.take().is_empty(),
             "paint-only mark should still wake the render loop"
         );
     }
@@ -1336,13 +1334,13 @@ mod tests {
         // Rebuild mark fires the signal first; the follow-on paint-only
         // mark on a different id should not re-signal (the frame is
         // already scheduled).
-        let (signal, mut rx) = test_redraw_signal();
+        let (signal, rx) = test_redraw_signal();
         let registry = DirtyRegistry::with_redraw_signal(signal);
         registry.mark_dirty(ElementId::new());
-        assert!(rx.try_recv().is_ok());
+        assert!(!rx.take().is_empty());
         registry.mark_dirty_with_kind(ElementId::new(), DirtyKind::Paint);
         assert!(
-            rx.try_recv().is_err(),
+            rx.take().is_empty(),
             "paint-only mark should not re-ping when rebuild already did"
         );
     }

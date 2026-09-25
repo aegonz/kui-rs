@@ -140,11 +140,11 @@ impl ComponentServices {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use tokio::sync::mpsc;
 
     use crate::animation::{AnimationClock, FakeAnimationClock};
+    use crate::app::wake::WakeSlot;
 
-    fn make_scheduler(tx: mpsc::Sender<()>) -> Arc<SchedulerBinding> {
+    fn make_scheduler(tx: Arc<WakeSlot>) -> Arc<SchedulerBinding> {
         let clock = Arc::new(FakeAnimationClock::new(Instant::now())) as Arc<dyn AnimationClock>;
         SchedulerBinding::new(clock, tx)
     }
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn with_scheduler_installs_handle() {
-        let (tx, _rx) = mpsc::channel(4);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = make_scheduler(tx);
         let services = ComponentServices::new().with_scheduler(Arc::clone(&scheduler));
         let installed = services.scheduler().expect("scheduler installed");
@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn setters_replace_handles() {
         let mut services = ComponentServices::new();
-        let (tx, _rx) = mpsc::channel(4);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = make_scheduler(tx);
         services.set_scheduler(scheduler);
         services.set_clipboard(crate::app::MemoryClipboardService::shared());
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn clone_shares_inner_state() {
-        let (tx, _rx) = mpsc::channel(4);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = make_scheduler(tx);
         let services = ComponentServices::new().with_scheduler(Arc::clone(&scheduler));
         let cloned = services.clone();

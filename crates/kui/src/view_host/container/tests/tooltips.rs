@@ -1214,7 +1214,7 @@ fn tree_clean_tooltip_provider_sync_marks_needs_rebuild_until_drained_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn paint_only_frame_drains_due_tooltip_provider_sync() {
-    let (tx, _rx) = tokio_mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let factory_calls = Arc::new(AtomicUsize::new(0));
     let observed_calls = Arc::clone(&factory_calls);
     let view_factory: ViewFactory = Box::new(move || {

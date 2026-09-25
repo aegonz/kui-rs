@@ -308,7 +308,6 @@ fn test_subscriptions_established_on_initial_build() {
 
     let env = Environment::new();
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     let dirty_registry = h.registry.clone();
     let mut build_ctx = BuildContext::with_dirty_registry(&env, dirty_registry.clone());
     build_ctx.set_redraw_signal(Some(h.signal));

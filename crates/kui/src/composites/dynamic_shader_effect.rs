@@ -373,10 +373,9 @@ mod tests {
     use crate::animation::{AnimationClock, AnimationController, FakeAnimationClock};
     use crate::scheduler::SchedulerBinding;
     use std::time::Instant;
-    use tokio::sync::mpsc;
 
     fn test_scheduler() -> Arc<SchedulerBinding> {
-        let (tx, _rx) = mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(FakeAnimationClock::new(Instant::now()));
         SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx)
     }

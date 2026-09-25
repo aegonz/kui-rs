@@ -195,7 +195,7 @@ mod tests {
     use crate::state::storage::{OwnerInvalidation, get_or_init_state};
 
     fn test_setup() -> (Arc<RwLock<StateStorage>>, RedrawSignal, Arc<DirtyRegistry>) {
-        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let tx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(crate::animation::SystemAnimationClock)
             as Arc<dyn crate::animation::AnimationClock>;
         let scheduler = SchedulerBinding::new(clock, tx);

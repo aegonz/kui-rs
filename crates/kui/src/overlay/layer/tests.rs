@@ -58,7 +58,6 @@ fn test_mount_context() -> MountContext {
         .build()
         .unwrap();
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     MountContext::new(runtime.handle().clone(), h.scheduler)
 }
 
@@ -590,7 +589,7 @@ fn animated_completion_dismiss_unmounts_barrier_and_content_once() {
 
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let scheduler = SchedulerBinding::new(clock, tx);
     let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -914,7 +913,6 @@ fn update_overlay_preserves_measured_bounds_for_idempotent_re_emit() {
         .unwrap();
     let env = Environment::new();
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     let _harness = crate::test_redraw::test_redraw_harness();
     let mut build_ctx = _harness.build_context(&env);
     let mut mount_ctx = MountContext::new(runtime.handle().clone(), h.scheduler);
@@ -1218,7 +1216,6 @@ fn popup_exit_transition_is_retained_through_scroll_boundary() {
         .build()
         .unwrap();
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     let mut mount_ctx = MountContext::new(runtime.handle().clone(), h.scheduler);
 
     let env = Environment::new();
@@ -1282,7 +1279,6 @@ fn dismiss_transition_is_retained_for_modal_with_barrier_control() {
         .build()
         .unwrap();
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     let mut mount_ctx = MountContext::new(runtime.handle().clone(), h.scheduler);
 
     let env = Environment::new();
@@ -1586,7 +1582,6 @@ fn dismiss_all_cleans_overlay_content_state_storage() {
         .build()
         .unwrap();
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     let mut mount_ctx = MountContext::new(runtime.handle().clone(), h.scheduler);
 
     let env = Environment::new();
@@ -1774,10 +1769,10 @@ fn layer_unmount_detaches_origin_animation_and_remount_uses_new_scheduler_regist
 
     let make_scheduler = |now| {
         let clock = Arc::new(FakeAnimationClock::new(now)) as Arc<dyn AnimationClock>;
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let scheduler = SchedulerBinding::new(clock, tx);
+        let tx = crate::app::wake::WakeSlot::new();
+        let scheduler = SchedulerBinding::new(clock, Arc::clone(&tx));
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
-        (scheduler, registry, rx)
+        (scheduler, registry, tx)
     };
     let (scheduler1, registry1, _rx1) = make_scheduler(t0);
     let mut mount1 =

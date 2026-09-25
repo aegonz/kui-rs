@@ -7,18 +7,17 @@
 //! the window's dirty registry. Registering, resuming or requesting only
 //! wakes the host; a firing or a lane request is demand.
 //!
-//! [`SchedulerBinding::end_frame`] is the transitional post-frame re-arm. It
-//! is transport, not API, until loop-input's FrameScheduler drives
-//! production from the display link.
+//! Every frame request sets a bit in the window's `WakeSlot` (KUI v2 V1).
+//! The window task's `FrameScheduler` decides when a frame runs, so the
+//! binding never re-arms anything.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use crate::animation::AnimationClock;
+use crate::app::wake::{WakeReason, WakeSlot};
 use crate::frame::{Activity, ActivityState, ControlFlow, FrameInfo, Lane};
 #[cfg(test)]
 use crate::frame::{FOREGROUND, FrameKind};
@@ -48,13 +47,12 @@ struct SchedulerInner {
     /// Source of time. Production uses `SystemAnimationClock`; tests inject
     /// `FakeAnimationClock`.
     clock: Arc<dyn AnimationClock>,
-    /// Wakes the host (`WindowTask`'s redraw arm).
-    redraw_tx: mpsc::Sender<()>,
+    /// The window's wake slot. Every frame request sets a bit and wakes the
+    /// window task; bits coalesce, so a burst costs one wake.
+    wake: Arc<WakeSlot>,
     /// The `begin` of the last fired slot, which build, layout and render
     /// read.
     current_frame_time: Mutex<Instant>,
-    /// Coalesces host wakes between produce attempts.
-    has_scheduled_frame: AtomicBool,
     /// The monitor's nominal refresh interval: a hint, never measured.
     frame_interval: Mutex<Duration>,
     /// Typed frame registrations.
@@ -68,15 +66,14 @@ struct SchedulerInner {
 
 impl SchedulerBinding {
     /// Construct a binding that samples `clock` and wakes the host through
-    /// `redraw_tx`.
-    pub fn new(clock: Arc<dyn AnimationClock>, redraw_tx: mpsc::Sender<()>) -> Arc<Self> {
+    /// the window's `wake` slot.
+    pub fn new(clock: Arc<dyn AnimationClock>, wake: Arc<WakeSlot>) -> Arc<Self> {
         let now = clock.now();
         Arc::new(Self {
             inner: SchedulerInner {
                 clock,
-                redraw_tx,
+                wake,
                 current_frame_time: Mutex::new(now),
-                has_scheduled_frame: AtomicBool::new(false),
                 frame_interval: Mutex::new(DEFAULT_FRAME_INTERVAL),
                 registry: FrameRegistry::new(now),
                 spare: Mutex::new(None),
@@ -90,14 +87,6 @@ impl SchedulerBinding {
     #[inline]
     pub fn current_frame_time(&self) -> Instant {
         *self.inner.current_frame_time.lock()
-    }
-
-    /// Whether a host wake is pending. The V0 link-slot probe and tests read
-    /// it.
-    #[cfg(any(test, feature = "metrics"))]
-    #[inline]
-    pub(crate) fn has_scheduled_frame(&self) -> bool {
-        self.inner.has_scheduled_frame.load(Ordering::Acquire)
     }
 
     /// A [`RedrawSignal`](super::RedrawSignal) for this binding.
@@ -143,9 +132,6 @@ impl SchedulerBinding {
     /// it back with [`Self::recycle`].
     pub fn fire(&self, info: &FrameInfo, activity: &ActivityState) -> FiredDemand {
         *self.inner.current_frame_time.lock() = info.begin;
-        self.inner
-            .has_scheduled_frame
-            .store(false, Ordering::Release);
         let mut fired = self.inner.spare.lock().take().unwrap_or_default();
         fired.clear();
         let active = self.inner.registry.fire(info, activity, &mut fired);
@@ -176,7 +162,7 @@ impl SchedulerBinding {
     /// Repeated requests coalesce into one host wake.
     pub fn request_frame(&self, lane: Lane) {
         self.inner.registry.request(lane);
-        self.wake();
+        self.signal(WakeReason::from_lane(lane));
     }
 
     /// Ask for an attributed relayout of `id` next slot. The layout pass walks
@@ -184,7 +170,7 @@ impl SchedulerBinding {
     /// full-tree relayout.
     pub fn request_layout(&self, id: ElementId) {
         self.inner.registry.request_layout(id);
-        self.wake();
+        self.signal(WakeReason::LAYOUT);
     }
 
     /// Attach the window's dirty registry, which `fire` marks with every
@@ -214,26 +200,17 @@ impl SchedulerBinding {
         }
     }
 
-    /// Wake the host without demand, coalesced between produce attempts.
+    /// Wake the host without demand: a registration was added, resumed or
+    /// re-timed, or the dirty registry went dirty. The window task re-reads
+    /// `next_wake` and the pending marks when it takes the `STATE` bit.
     pub(crate) fn wake(&self) {
-        if !self.inner.has_scheduled_frame.swap(true, Ordering::AcqRel) {
-            // `try_send`: the redraw channel is bounded and the host needs one
-            // wake. A full channel already carries one.
-            let _ = self.inner.redraw_tx.try_send(());
-        }
+        self.signal(WakeReason::STATE);
     }
 
-    /// The transitional post-frame re-arm, which is transport until
-    /// loop-input deletes it. It wakes the host when a registration is due
-    /// within the next frame interval, so a registration that fires every
-    /// slot keeps the V0 pacer producing.
-    pub(crate) fn end_frame(&self) {
-        let frame_time = self.current_frame_time();
-        if let Some(due) = self.next_wake()
-            && due <= frame_time + self.frame_interval()
-        {
-            self.wake();
-        }
+    /// The binding's one wake site: set `reason` in the window's `WakeSlot`.
+    /// Bits coalesce, and nothing here re-arms a frame (KUI v2 V1).
+    fn signal(&self, reason: WakeReason) {
+        self.inner.wake.signal(reason);
     }
 
     /// Whether a lane request is pending: the V0 link-slot demand probe.

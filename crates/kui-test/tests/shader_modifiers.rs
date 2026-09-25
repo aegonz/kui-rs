@@ -194,8 +194,8 @@ fn shader_effect_dynamic_animation_tick_repaints_without_rebuild() {
     // The animation fires on its own binding so the test can read the node's
     // marks between the tick and the frame that consumes them.
     let t0 = Instant::now();
-    let (redraw_tx, _redraw_rx) = tokio::sync::mpsc::channel(1);
-    let binding = SchedulerBinding::new(Arc::new(FakeAnimationClock::new(t0)), redraw_tx);
+    let wake = kui::app::wake::WakeSlot::new();
+    let binding = SchedulerBinding::new(Arc::new(FakeAnimationClock::new(t0)), wake);
     let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
     let animation = controller.animation();
 

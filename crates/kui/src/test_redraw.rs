@@ -17,9 +17,9 @@
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use tokio::sync::mpsc;
 
 use crate::animation::SystemAnimationClock;
+use crate::app::wake::WakeSlot;
 use crate::component::BuildContext;
 use crate::environment::Environment;
 use crate::reactive::DirtyRegistry;
@@ -28,26 +28,26 @@ use crate::state::{Binding, OwnerInvalidation, StateRef, StateSlot, StateStorage
 
 /// Bundle of per-window redraw state used across kui's unit tests.
 ///
-/// The `_rx` end is held so consumers that want to observe redraw
-/// notifications can take it via `harness.rx`. Tests that don't observe
-/// redraws can ignore the field (it stays alive for the duration of the
-/// test, keeping the channel open and the `try_send` on `notify` from
-/// failing).
+/// The window's wake slot is held so tests that observe frame requests can
+/// read it via `harness.wake`. Tests that don't observe them can ignore the
+/// field.
 pub struct TestRedrawHarness {
     pub scheduler: Arc<SchedulerBinding>,
     pub signal: RedrawSignal,
-    pub rx: mpsc::Receiver<()>,
+    /// The wake slot the scheduler signals; `wake.take()` reads the frame
+    /// requests since the last take.
+    pub wake: Arc<WakeSlot>,
     pub registry: Arc<DirtyRegistry>,
     pub storage: Arc<RwLock<StateStorage>>,
     pub state_ref: StateRef,
 }
 
 /// Build a fresh redraw harness for a test. Cheap (one
-/// `Arc<SchedulerBinding>` + one channel) and self-contained.
+/// `Arc<SchedulerBinding>` + one wake slot) and self-contained.
 pub fn test_redraw_harness() -> TestRedrawHarness {
-    let (tx, rx) = mpsc::channel(16);
+    let wake = WakeSlot::new();
     let clock = Arc::new(SystemAnimationClock) as Arc<dyn crate::animation::AnimationClock>;
-    let scheduler = SchedulerBinding::new(clock, tx);
+    let scheduler = SchedulerBinding::new(clock, Arc::clone(&wake));
     let signal = scheduler.redraw_signal();
     let registry = Arc::new(DirtyRegistry::with_redraw_signal(signal.clone()));
     scheduler.attach_dirty_registry(&registry);
@@ -59,7 +59,7 @@ pub fn test_redraw_harness() -> TestRedrawHarness {
     TestRedrawHarness {
         scheduler,
         signal,
-        rx,
+        wake,
         registry,
         storage,
         state_ref,

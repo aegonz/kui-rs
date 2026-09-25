@@ -28,7 +28,6 @@ fn test_mount_context() -> MountContext {
         .build()
         .unwrap();
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     MountContext::new(runtime.handle().clone(), h.scheduler)
 }
 

@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
 use rustc_hash::FxHashMap;
-use tokio::sync::mpsc;
 
 /// One entry in [`App`](super::App)'s root-environment installer list.
 ///
@@ -48,6 +47,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
+use super::wake::WakeSlot;
 use super::window_task::{WindowTask, WindowTaskConfig};
 use crate::accessibility::AccessKitWinitAdapter;
 use crate::component::{
@@ -182,7 +182,7 @@ struct ViewContainerInputs<'a> {
     session_id: WindowSessionId,
     payload: Option<serde_json::Value>,
     restored: bool,
-    redraw_tx: mpsc::Sender<()>,
+    wake: Arc<WakeSlot>,
 }
 
 /// Fires when assistive technology connects to the window (audit G7).
@@ -360,11 +360,9 @@ impl AppHandler {
         self.windows
             .insert(id, window.clone(), event_tx, accessibility_adapter);
 
-        let (redraw_tx, redraw_rx) = mpsc::channel::<()>(16);
-        // Clone for the render thread before the sender moves into the
-        // container's scheduler: the render thread pings it to request a
-        // re-produce after a transiently skipped present.
-        let render_redraw_tx = redraw_tx.clone();
+        // The window's one wake transport (KUI v2 V1): the scheduler binding,
+        // the render thread and the link thread all signal it.
+        let wake = WakeSlot::new();
         let (mut container, size) = self.build_view_container(
             ViewContainerInputs {
                 definition: &definition,
@@ -372,7 +370,7 @@ impl AppHandler {
                 session_id,
                 payload,
                 restored,
-                redraw_tx,
+                wake: Arc::clone(&wake),
             },
             &mut options,
             event_loop,
@@ -403,8 +401,7 @@ impl AppHandler {
             surface,
             container,
             event_rx,
-            redraw_rx,
-            redraw_tx: render_redraw_tx,
+            wake,
             command_tx: self.channels.command_tx.clone(),
             size,
             default_font_family: self.graphics.default_font_family.clone(),
@@ -572,7 +569,7 @@ impl AppHandler {
         let mut container = ViewContainer::with_runtime_context(
             view_factory,
             self.runtime_context.clone(),
-            inputs.redraw_tx,
+            inputs.wake,
         );
 
         if let Some(clipboard) = self.clipboard_override.clone() {

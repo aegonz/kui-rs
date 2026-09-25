@@ -1092,7 +1092,7 @@ mod tests {
     }
 
     fn create_test_context(env: &Environment) -> BuildContext<'_> {
-        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let tx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(crate::animation::SystemAnimationClock)
             as Arc<dyn crate::animation::AnimationClock>;
         let scheduler = SchedulerBinding::new(clock, tx);

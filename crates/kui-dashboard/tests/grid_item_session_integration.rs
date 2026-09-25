@@ -16,12 +16,12 @@ use kui::layout::Size;
 use kui::{ViewContainer, ViewFactory};
 use kui_dashboard::{GridConfig, GridItem, GridLayout, GridRect};
 
-fn test_runtime_and_channel() -> (tokio::runtime::Handle, tokio::sync::mpsc::Sender<()>) {
+fn test_runtime_and_channel() -> (tokio::runtime::Handle, Arc<kui::app::wake::WakeSlot>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let tx = kui::app::wake::WakeSlot::new();
     let handle = runtime.handle().clone();
     // Keep the runtime alive for the duration of the test by leaking it
     // — `ViewContainer` only needs the handle, and the runtime would

@@ -4315,7 +4315,7 @@ mod tests {
     ) -> Arc<crate::scheduler::SchedulerBinding> {
         let clock = Arc::new(crate::animation::FakeAnimationClock::new(start))
             as Arc<dyn crate::animation::AnimationClock>;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let binding = crate::scheduler::SchedulerBinding::new(clock, tx);
         let registry = Arc::new(crate::reactive::DirtyRegistry::new());
         element

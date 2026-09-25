@@ -3,19 +3,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 use crate::animation::SystemAnimationClock;
+use crate::app::wake::WakeSlot;
 use crate::scheduler::SchedulerBinding;
 
-fn build_scheduler() -> (Arc<SchedulerBinding>, mpsc::Receiver<()>) {
-    let (tx, rx) = mpsc::channel(8);
+fn build_scheduler() -> (Arc<SchedulerBinding>, Arc<WakeSlot>) {
+    let tx = crate::app::wake::WakeSlot::new();
     let clock = Arc::new(SystemAnimationClock) as Arc<dyn crate::animation::AnimationClock>;
-    let scheduler = SchedulerBinding::new(clock, tx);
-    (scheduler, rx)
+    let scheduler = SchedulerBinding::new(clock, Arc::clone(&tx));
+    (scheduler, tx)
 }
 
-fn setup_test_context() -> (MountContext, mpsc::Receiver<()>) {
+fn setup_test_context() -> (MountContext, Arc<WakeSlot>) {
     let runtime = tokio::runtime::Handle::current();
     let (scheduler, rx) = build_scheduler();
     (MountContext::new(runtime, scheduler), rx)
@@ -24,12 +24,7 @@ fn setup_test_context() -> (MountContext, mpsc::Receiver<()>) {
 /// Build a `MountContext` wired with a `DirtyRegistry` + current
 /// element id so `observe` returns `Some(handle)`. Also
 /// returns the registry handle so the test can poll it.
-fn setup_observable_context() -> (
-    MountContext,
-    Arc<DirtyRegistry>,
-    mpsc::Receiver<()>,
-    ElementId,
-) {
+fn setup_observable_context() -> (MountContext, Arc<DirtyRegistry>, Arc<WakeSlot>, ElementId) {
     let runtime = tokio::runtime::Handle::current();
     let (scheduler, rx) = build_scheduler();
     let signal = scheduler.redraw_signal();
@@ -42,12 +37,12 @@ fn setup_observable_context() -> (
 
 #[tokio::test]
 async fn test_mount_context_request_redraw() {
-    let (ctx, mut rx) = setup_test_context();
+    let (ctx, rx) = setup_test_context();
 
     ctx.request_redraw(crate::frame::Lane::Rebuild);
 
     // Should receive the redraw request
-    let result = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+    let result = tokio::time::timeout(Duration::from_millis(100), rx.wait()).await;
     assert!(result.is_ok());
 }
 
@@ -487,7 +482,7 @@ async fn test_spawn_cancellable_via_context() {
 
 #[tokio::test]
 async fn test_redraw_signal_from_task() {
-    let (ctx, mut rx) = setup_test_context();
+    let (ctx, rx) = setup_test_context();
     let redraw = ctx.redraw().clone();
 
     // Spawn a task that requests a redraw
@@ -503,25 +498,23 @@ async fn test_redraw_signal_from_task() {
     handle.await.unwrap();
 
     // Should receive the redraw request
-    let result = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+    let result = tokio::time::timeout(Duration::from_millis(100), rx.wait()).await;
     assert!(result.is_ok());
 }
 
 #[tokio::test]
 async fn test_multiple_redraw_requests_coalesce() {
-    let (ctx, mut rx) = setup_test_context();
+    let (ctx, rx) = setup_test_context();
 
     // Send multiple redraw requests rapidly
     ctx.request_redraw(crate::frame::Lane::Rebuild);
     ctx.request_redraw(crate::frame::Lane::Rebuild);
     ctx.request_redraw(crate::frame::Lane::Rebuild);
 
-    // With channel capacity 1, extras are dropped (which is fine)
-    // We should get at least one
-    let result = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+    // The requests coalesce in the wake slot's bits; we should get a wake
+    let result = tokio::time::timeout(Duration::from_millis(100), rx.wait()).await;
     assert!(result.is_ok());
 
-    // Channel should be empty or have at most one more (depending on timing)
     // The key is that we don't block or panic
 }
 
@@ -573,7 +566,7 @@ async fn observe_animation_marks_current_element_dirty_when_controller_advances(
 
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0));
-    let (sched_tx, _sched_rx) = mpsc::channel(8);
+    let sched_tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
 
     let controller = AnimationController::new(
@@ -627,7 +620,7 @@ async fn observe_animation_returns_none_without_dirty_registry() {
     // No `with_dirty_registry` — helper returns None.
 
     let clock = Arc::new(FakeAnimationClock::new(Instant::now()));
-    let (sched_tx, _sched_rx) = mpsc::channel(8);
+    let sched_tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
     let controller = AnimationController::new(
         &binding,
@@ -653,7 +646,7 @@ async fn observe_animation_returns_none_without_current_element_id() {
     let ctx = MountContext::new(runtime, scheduler).with_dirty_registry(registry);
 
     let clock = Arc::new(FakeAnimationClock::new(Instant::now()));
-    let (sched_tx, _sched_rx) = mpsc::channel(8);
+    let sched_tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
     let controller = AnimationController::new(
         &binding,
@@ -717,7 +710,7 @@ async fn a_layout_lane_observation_attributes_a_relayout_without_a_rebuild() {
 
     let (ctx, registry, _rx, id) = setup_observable_context();
     let clock = Arc::new(FakeAnimationClock::new(Instant::now()));
-    let (sched_tx, _sched_rx) = mpsc::channel(8);
+    let sched_tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, sched_tx);
     let controller = AnimationController::new(&binding, Lane::Layout, Activity::Essential);
     let _subscription = ctx

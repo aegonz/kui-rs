@@ -311,7 +311,7 @@ async fn mounted_focused_field_requests_periodic_redraw_for_blinking() {
     let mut build_ctx = _harness.build_context(&env);
     let mut element = TextField::new(test_binding("abc")).build(&mut build_ctx);
     let h = crate::test_redraw::test_redraw_harness();
-    let mut rx = h.rx;
+    let rx = h.wake;
     let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), h.scheduler);
 
     // Focus must be set BEFORE on_mount so the blink state captures
@@ -323,10 +323,9 @@ async fn mounted_focused_field_requests_periodic_redraw_for_blinking() {
     element.on_mount(&mut mount_ctx);
     let wait = duration_until_next_caret_blink_transition(element.blink_epoch, Instant::now())
         + Duration::from_millis(100);
-    tokio::time::timeout(wait, rx.recv())
+    tokio::time::timeout(wait, rx.wait())
         .await
-        .expect("focused text field should request blink redraw")
-        .expect("redraw channel should stay open");
+        .expect("focused text field should request blink redraw");
     let lifecycle_ctx = crate::lifecycle::LifecycleContext::new(
         Instant::now(),
         mount_ctx.runtime_context().clone(),
@@ -341,7 +340,6 @@ async fn typing_resets_blink_epoch_so_caret_stays_solid() {
     let mut build_ctx = _harness.build_context(&env);
     let mut element = TextField::new(test_binding("")).build(&mut build_ctx);
     let h = crate::test_redraw::test_redraw_harness();
-    let _rx = h.rx;
     let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), h.scheduler);
 
     element.on_mount(&mut mount_ctx);

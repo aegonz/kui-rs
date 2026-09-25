@@ -385,8 +385,8 @@ fn radio_group_children_receive_host_routed_events() {
         .enable_all()
         .build()
         .expect("test runtime");
-    let (redraw_tx, _redraw_rx) = tokio::sync::mpsc::channel(1);
-    let mut container = ViewContainer::new(view_factory, runtime.handle().clone(), redraw_tx);
+    let wake = crate::app::wake::WakeSlot::new();
+    let mut container = ViewContainer::new(view_factory, runtime.handle().clone(), wake);
     container.resize(Size::new(200.0, 200.0));
     container.rebuild();
     container.layout();

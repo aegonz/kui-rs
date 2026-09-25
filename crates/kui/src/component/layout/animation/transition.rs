@@ -195,8 +195,8 @@ mod tests {
     async fn transition_spring_overshoots_scale() {
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (redraw_tx, _redraw_rx) = tokio::sync::mpsc::channel(8);
-        let scheduler = SchedulerBinding::new(clock, redraw_tx);
+        let wake = crate::app::wake::WakeSlot::new();
+        let scheduler = SchedulerBinding::new(clock, wake);
         let spring = Spring::new(1.0, 100.0, 5.0).expect("underdamped spring is valid");
         let environment = Environment::new();
         let mut build_ctx = BuildContext::new(&environment);

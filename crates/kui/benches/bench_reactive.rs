@@ -21,7 +21,6 @@ use kui::{
     StateStorage, ViewContainer, ViewFactory,
 };
 use parking_lot::RwLock;
-use tokio::sync::mpsc;
 
 mod common;
 use common::{build_view_container, iter_custom_tracked};
@@ -258,10 +257,10 @@ fn bench_interaction_bindings_builder(c: &mut Criterion) {
     let mut group = c.benchmark_group("interaction_bindings");
 
     group.bench_function("builder_4_slots_50_elements", |b| {
-        let (redraw_tx, _redraw_rx) = mpsc::channel(16);
+        let wake = kui::app::wake::WakeSlot::new();
         let clock = Arc::new(kui::animation::SystemAnimationClock)
             as Arc<dyn kui::animation::AnimationClock>;
-        let scheduler = kui::scheduler::SchedulerBinding::new(clock, redraw_tx);
+        let scheduler = kui::scheduler::SchedulerBinding::new(clock, wake);
         let signal = scheduler.redraw_signal();
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(signal.clone()));
         let storage = Arc::new(RwLock::new(StateStorage::new(

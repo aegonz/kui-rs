@@ -266,8 +266,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use tokio::sync::mpsc;
-
     use super::AnimatedField;
     use crate::animation::{
         AnimationChannel, AnimationClock, AnimationPolicy, AnimationSpec, FakeAnimationClock,
@@ -280,7 +278,7 @@ mod tests {
     fn make_scheduler() -> (Arc<SchedulerBinding>, Instant) {
         let now = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(now));
-        let (tx, _rx) = mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
         (scheduler, now)
     }

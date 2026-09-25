@@ -186,25 +186,24 @@ fn test_container_interaction_state() {
 
 #[test]
 fn capture_and_release_event_results_request_redraw() {
-    // Per ADR-008, the redraw signal coalesces within a frame: repeated
-    // `request_redraw` calls before the scheduler cycles produce at most
-    // one wake. The container requests a frame on both event outcomes,
-    // but the second request's wake is a no-op because
-    // `has_scheduled_frame` is already set.
+    // Per ADR-008, the redraw signal coalesces: repeated `request_redraw`
+    // calls before the host takes the window's `WakeSlot` produce at most
+    // one wake. The container requests a frame on both event outcomes, and
+    // the two requests' bits coalesce in the slot.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (tx, mut rx) = tokio_mpsc::channel(4);
+    let tx = crate::app::wake::WakeSlot::new();
     let view_factory: ViewFactory = Box::new(|| Box::new(Empty));
-    let mut container = ViewContainer::new(view_factory, runtime.handle().clone(), tx);
+    let mut container = ViewContainer::new(view_factory, runtime.handle().clone(), Arc::clone(&tx));
 
     container.apply_event_result(&EventOutcome::capture_current(&EventContext::test_default()));
     container.apply_event_result(&EventOutcome::release());
 
     // One wake total: the two event results coalesce.
-    assert!(rx.try_recv().is_ok());
-    assert!(rx.try_recv().is_err());
+    assert!(!tx.take().is_empty());
+    assert!(tx.take().is_empty());
 }
 
 #[test]
@@ -213,14 +212,14 @@ fn accessibility_only_event_result_requests_frame_without_layout() {
         .enable_all()
         .build()
         .unwrap();
-    let (tx, mut rx) = tokio_mpsc::channel(4);
+    let tx = crate::app::wake::WakeSlot::new();
     let view_factory: ViewFactory = Box::new(|| Box::new(Empty));
-    let mut container = ViewContainer::new(view_factory, runtime.handle().clone(), tx);
+    let mut container = ViewContainer::new(view_factory, runtime.handle().clone(), Arc::clone(&tx));
     let needs_layout_before = container.needs_layout();
 
     container.apply_event_result(&crate::component::EventOutcome::accessibility());
 
-    assert!(rx.try_recv().is_ok());
+    assert!(!tx.take().is_empty());
     assert_eq!(container.needs_layout(), needs_layout_before);
 }
 

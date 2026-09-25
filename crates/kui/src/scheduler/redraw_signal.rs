@@ -12,12 +12,12 @@
 //!
 //! `RedrawSignal` lifts the contract into the type system: there is no
 //! `.send().await` method, only `.notify(lane)`. A notify is a lane
-//! request: it routes through [`SchedulerBinding::request_frame`], which
-//! records `lane` as demand for the next slot (ADR-047 rule 2) and wakes
-//! the host once per frame (`has_scheduled_frame` swap) — so a flurry of
-//! requests and external task pings collapse to at most one `try_send`
-//! syscall per frame regardless of who calls it. Dirty-registry marks
-//! only wake the host: pending marks are the host's demand, not a request.
+//! request, demand for the next slot (ADR-047 rule 2).
+//! `notify(lane)` routes through `SchedulerBinding::request_frame`, which sets
+//! the lane's bit in the window's `WakeSlot` (KUI v2 V1); `wake()` sets the
+//! no-lane `STATE` bit. A flurry of dirty marks, animation ticks and external
+//! pings collapses to one wake. Dirty-registry marks only wake the host:
+//! pending marks are the host's demand, not a request.
 //!
 //! ## Where it comes from
 //!
@@ -55,9 +55,11 @@ impl RedrawSignal {
     }
 
     /// Ask for a frame that does `lane`'s work. A request is demand for the
-    /// next slot (ADR-047 rule 2), and repeated requests coalesce into one
-    /// host wake. It is safe from any thread, including `tokio::spawn`ed
-    /// tasks.
+    /// next slot (ADR-047 rule 2). It is safe from any thread, including
+    /// `tokio::spawn`ed tasks.
+    ///
+    /// Bits coalesce in the window's `WakeSlot`, so repeated calls cost one
+    /// wake.
     #[inline]
     pub fn notify(&self, lane: Lane) {
         self.scheduler.request_frame(lane);
@@ -65,6 +67,9 @@ impl RedrawSignal {
 
     /// Wake the host without demand. The produce attempt the wake causes
     /// reads the waker's own state; `DirtyRegistry` uses this for its marks.
+    ///
+    /// Bits coalesce in the window's `WakeSlot`, so repeated calls cost one
+    /// wake.
     #[inline]
     pub(crate) fn wake(&self) {
         self.scheduler.wake();
@@ -91,9 +96,9 @@ mod tests {
     #[test]
     fn notify_is_lane_demand_for_the_next_slot() {
         let h = crate::test_redraw::test_redraw_harness();
-        let mut rx = h.rx;
+        let rx = h.wake;
         h.signal.notify(Lane::Paint);
-        assert!(rx.try_recv().is_ok(), "a request wakes the host");
+        assert!(!rx.take().is_empty(), "a request wakes the host");
         let fired = h.scheduler.fire_at(h.scheduler.current_frame_time());
         assert!(fired.lanes.contains(Lane::Paint));
         assert!(!fired.lanes.contains(Lane::Rebuild));
@@ -105,9 +110,9 @@ mod tests {
     #[test]
     fn a_dirty_mark_wakes_the_host_without_request_demand() {
         let h = crate::test_redraw::test_redraw_harness();
-        let mut rx = h.rx;
+        let rx = h.wake;
         h.registry.mark_dirty(ElementId::new());
-        assert!(rx.try_recv().is_ok(), "a mark wakes the host");
+        assert!(!rx.take().is_empty(), "a mark wakes the host");
         let fired = h.scheduler.fire_at(h.scheduler.current_frame_time());
         assert!(fired.is_empty(), "{:?}", fired.lanes);
     }

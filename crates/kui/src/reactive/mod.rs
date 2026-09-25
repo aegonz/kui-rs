@@ -43,7 +43,7 @@
 //!      └─ If changed: mark subscribers dirty via DirtyRegistry
 //!              │
 //!              ▼
-//!         redraw_tx.send(())
+//!         RedrawSignal::wake() → WakeSlot
 //!              │
 //!              ▼
 //! UI Thread: Reconciler::reconcile()

@@ -11,9 +11,8 @@ use kui::component::EventTimestamp;
 use kui::interaction::ElementId;
 use kui::view_host::{DispatchChannel, DispatchObserver};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
 
-/// Owned tokio runtime + redraw channel pair backing one [`crate::Harness`].
+/// Owned tokio runtime + wake slot backing one [`crate::Harness`].
 ///
 /// The runtime is single-threaded (`new_current_thread`) so tests are
 /// reproducible across machines and don't pull in tokio's work-stealing
@@ -23,32 +22,26 @@ use tokio::sync::mpsc;
 /// harness explicitly calls [`tokio::time::advance`] via
 /// `Harness::advance_time`.
 ///
-/// The redraw receiver is retained so `try_send` calls from production
-/// code (state mutations, animation driver) never fail.
+/// The wake slot is retained so frame requests from production code have a
+/// live target.
 pub(crate) struct TestRuntime {
     pub(crate) runtime: Runtime,
-    /// Held to keep the redraw channel open. v1 doesn't drain it; v1.1 may
-    /// expose pending-redraw counts to tests.
-    #[allow(dead_code)]
-    redraw_rx: mpsc::Receiver<()>,
-    pub(crate) redraw_tx: mpsc::Sender<()>,
+    /// The window's wake slot, handed to the container's scheduler. The
+    /// harness pumps frames itself and does not read it.
+    pub(crate) wake: Arc<kui::app::wake::WakeSlot>,
 }
 
 impl TestRuntime {
-    /// Build a current-thread tokio runtime with paused time and a
-    /// bounded redraw channel.
+    /// Build a current-thread tokio runtime with paused time and a wake
+    /// slot.
     pub(crate) fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
             .build()
             .expect("tokio current-thread runtime should build");
-        let (redraw_tx, redraw_rx) = mpsc::channel(16);
-        Self {
-            runtime,
-            redraw_rx,
-            redraw_tx,
-        }
+        let wake = kui::app::wake::WakeSlot::new();
+        Self { runtime, wake }
     }
 }
 
