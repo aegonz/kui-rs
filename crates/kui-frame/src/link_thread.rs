@@ -8,13 +8,25 @@
 //! waits on a tokio timer: the link thread calls the window's [`LinkSink`],
 //! and the sink wakes the window.
 //!
-//! Precision: the thread parks on a condvar until [`SPIN_TAIL`] before the
-//! earliest due instant, then spins to it with the registry unlocked. That
-//! assumes the timed wait overshoots by less than [`SPIN_TAIL`]. macOS timer
-//! coalescing can stretch a timed wait by a fraction of its length (a quarter
-//! was measured for a command-line process, at default and at user-interactive
-//! QoS), and a deadline armed far enough ahead then fires late by the excess.
-//! A command a handle issues while the thread spins is applied when the spin
+//! Precision: the thread parks on a condvar, then spins the last
+//! [`SPIN_TAIL`] to the earliest due instant with the registry unlocked.
+//! macOS timer coalescing stretches a timed wait by a fraction of its length
+//! (up to half was measured, at default and at user-interactive QoS), so one
+//! wait for the whole lead of a deadline armed a frame ahead can fire it
+//! milliseconds late. The park therefore never waits the whole way. It
+//! waits the time left before the spin tail divided by `1 + stretch`, then
+//! services and parks again for what remains, about two or three wakes per
+//! due instant. `stretch` is the largest overshoot fraction recent timed
+//! waits showed: it starts at a half, rises at once to any larger overshoot,
+//! and decays slowly when the overshoot shrinks. In this module's tests a
+//! deadline armed 8 ms ahead fires under a microsecond late at the median,
+//! where one full-length wait fired it up to 1.75 ms late. A wait that
+//! overshoots by more than the estimate still fires its deadline late by the
+//! excess.
+//!
+//! The spin tail costs up to [`SPIN_TAIL`] of busy CPU per due instant:
+//! about 5% of a core at 120 Hz, with a grid tick and an L(k) per frame. A
+//! command a handle issues while the thread spins is applied when the spin
 //! ends, up to [`SPIN_TAIL`] late.
 //!
 //! Commands are asynchronous: a [`LinkHandle`] records one and returns, and
@@ -35,6 +47,22 @@ use crate::{LinkSink, VsyncSource};
 
 /// How long before a due instant the link thread stops parking and spins.
 pub const SPIN_TAIL: Duration = Duration::from_micros(200);
+
+/// The timer leeway a new thread allows for, as a fraction of a timed wait:
+/// the most that was measured on macOS.
+const INITIAL_STRETCH: f64 = 0.5;
+
+/// How much of its leeway estimate the thread keeps per measured wait, so
+/// the estimate falls back when the platform's leeway shrinks.
+const STRETCH_DECAY: f64 = 0.98;
+
+/// Ceiling on the leeway estimate: one wait delayed by a descheduled
+/// thread must not make every later park wake many times.
+const MAX_STRETCH: f64 = 4.0;
+
+/// Shorter timed waits do not update the leeway estimate: their overshoot
+/// is mostly fixed wake latency, not leeway in proportion to the wait.
+const MIN_MEASURED_WAIT: Duration = Duration::from_micros(500);
 
 /// What a window's frame loop drives on its link. [`LinkHandle`] is the
 /// production implementation; tests script their own.
@@ -80,7 +108,11 @@ struct Entry {
 }
 
 impl LinkThread {
-    /// The process-wide link thread, spawned on first use. It never exits.
+    /// The process-wide link thread, spawned on first use.
+    ///
+    /// It never exits: it is a process singleton, never joined. With no
+    /// registration left it waits on its condvar with no timeout, and takes
+    /// no wakes.
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<LinkThread> = OnceLock::new();
         GLOBAL.get_or_init(|| Self::spawn("kui-link"))
@@ -199,6 +231,8 @@ impl Drop for AbortOnPanic {
 
 fn run(shared: &Shared) {
     let mut state = lock(&shared.state);
+    // The timer leeway `park` allows for, as a fraction of a timed wait.
+    let mut stretch = INITIAL_STRETCH;
     loop {
         if state.shutdown {
             for entry in &mut state.entries {
@@ -224,7 +258,7 @@ fn run(shared: &Shared) {
             continue;
         }
         let earliest = service(&mut state, Instant::now());
-        state = park(shared, state, earliest);
+        state = park(shared, state, earliest, &mut stretch);
     }
 }
 
@@ -257,12 +291,19 @@ fn service(state: &mut State, now: Instant) -> Option<Instant> {
     earliest
 }
 
-/// Wait until `earliest` (or a registry change): park on the condvar until
-/// [`SPIN_TAIL`] before it, then spin to it with the registry unlocked.
+/// Wait toward `earliest` (or until a registry change).
+///
+/// Outside the last [`SPIN_TAIL`], one timed wait on the condvar covers the
+/// time left before the spin tail divided by `1 + stretch`, and returns: the
+/// caller services and parks again for what remains. A wait of at least
+/// [`MIN_MEASURED_WAIT`] that times out updates `stretch` from its
+/// overshoot. Inside the spin tail, spin to `earliest` with the registry
+/// unlocked.
 fn park<'a>(
     shared: &'a Shared,
     state: MutexGuard<'a, State>,
     earliest: Option<Instant>,
+    stretch: &mut f64,
 ) -> MutexGuard<'a, State> {
     let Some(due) = earliest else {
         return shared
@@ -272,11 +313,18 @@ fn park<'a>(
     };
     let now = Instant::now();
     if due > now + SPIN_TAIL {
-        return shared
+        let wait = (due - now - SPIN_TAIL).div_f64(1.0 + *stretch);
+        let (state, result) = shared
             .changed
-            .wait_timeout(state, due - now - SPIN_TAIL)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
+            .wait_timeout(state, wait)
+            .unwrap_or_else(PoisonError::into_inner);
+        if result.timed_out() && wait >= MIN_MEASURED_WAIT {
+            let overshoot = now.elapsed().saturating_sub(wait);
+            *stretch = (*stretch * STRETCH_DECAY)
+                .max(overshoot.as_secs_f64() / wait.as_secs_f64())
+                .min(MAX_STRETCH);
+        }
+        return state;
     }
     drop(state);
     while Instant::now() < due {
@@ -544,18 +592,15 @@ mod tests {
         assert_eq!(log.tick_count(), after_drop);
     }
 
-    /// The precision evidence. Only the median is asserted: timer coalescing
-    /// stretches each park by a fraction of its length (see the module doc),
-    /// so the lateness here depends on the machine's state as well as on
-    /// this code.
-    #[test]
-    fn median_deadline_lateness_is_sub_millisecond() {
-        let thread = LinkThread::spawn("kui-link-test-precision");
+    /// Arm `samples` deadlines `lead` ahead, one after another, on a fresh
+    /// thread, and return how late each one fired, sorted.
+    fn deadline_lateness(name: &str, lead: Duration, samples: usize) -> Vec<Duration> {
+        let thread = LinkThread::spawn(name);
         let log = Arc::new(Log::default());
         let handle = thread.register(idle_source(&log), log.clone());
-        let mut lateness = Vec::with_capacity(100);
-        for n in 1..=100 {
-            let at = Instant::now() + Duration::from_millis(2);
+        let mut lateness = Vec::with_capacity(samples);
+        for n in 1..=samples {
+            let at = Instant::now() + lead;
             handle.arm_deadline(at);
             let fired = log.wait_deadlines(n, Duration::from_secs(2));
             let (armed, woke) = fired[n - 1];
@@ -563,9 +608,29 @@ mod tests {
             lateness.push(woke - at);
         }
         lateness.sort();
+        lateness
+    }
+
+    /// The precision evidence. Only the median is asserted: the tail depends
+    /// on the machine's load as well as on this code.
+    #[test]
+    fn median_deadline_lateness_is_sub_millisecond() {
+        let lateness = deadline_lateness("kui-link-test-precision", Duration::from_millis(2), 100);
         let (p50, p99, max) = (lateness[50], lateness[98], lateness[99]);
         eprintln!("link-thread deadline lateness over 100: p50 {p50:?}, p99 {p99:?}, max {max:?}");
-        assert!(p50 < Duration::from_millis(1), "p50 lateness {p50:?}");
+        assert!(p50 <= Duration::from_micros(250), "p50 lateness {p50:?}");
+    }
+
+    /// A frame loop arms L(k) most of a frame ahead. Timer coalescing
+    /// stretches a timed wait by a fraction of its length (see the module
+    /// doc), so a park that took the whole lead in one wait fired this up to
+    /// 1.75 ms late, with a median of half a millisecond or more.
+    #[test]
+    fn a_frame_length_lead_fires_within_the_spin_tail() {
+        let lateness = deadline_lateness("kui-link-test-frame-lead", Duration::from_millis(8), 20);
+        let (p50, max) = (lateness[10], lateness[19]);
+        eprintln!("link-thread 8 ms lead lateness over 20: p50 {p50:?}, max {max:?}");
+        assert!(p50 <= Duration::from_micros(250), "p50 lateness {p50:?}");
     }
 
     #[test]
