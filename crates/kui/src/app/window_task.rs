@@ -733,9 +733,11 @@ impl WindowTask {
     /// Report the registrations' next wake, as kui-frame's host contract
     /// asks: `Continue` when one is due now, `WaitUntil(t)` for the earliest
     /// parked one, `Break` when none is active. A due registration makes an
-    /// `Animation` frame at the slot start (at L(k) while the pointer is hot);
-    /// the frame step's `fire` runs it. Lane requests are not registrations:
-    /// they wait for L(k) as content demand (decision 7, V1-D09).
+    /// `Animation` frame at the slot start, or at L(k) while the pointer is
+    /// active (an event in the previous slot), so a pointer event before
+    /// L(k) renders at once in a frame whose `fire` also runs it. Lane
+    /// requests are not registrations: they wait for L(k) as content demand
+    /// (decision 7, V1-D09).
     ///
     /// The registry is the source of truth for lane requests. A request
     /// wakes the loop only on its clear-to-pending edge (L1), so its lanes
