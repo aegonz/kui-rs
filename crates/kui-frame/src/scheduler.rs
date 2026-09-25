@@ -10,17 +10,23 @@
 //!   is `Produce` or `WaitUntil(t)` with `t > now`, never `Idle` (no park).
 //! - The link stops after `idle_slots_before_stop` idle slots. Input while
 //!   it is stopped produces at once from the extrapolated slot (MR-22).
-//! - Input: key input produces at once, and so does pointer input at or
-//!   below the refresh rate when its slot is free. While the pointer is
-//!   faster than the refresh rate (2 or more events in the previous slot),
-//!   the slot's frame waits for L(k) = V(k+1) − (p95(u+h+r+g) + m) and takes
-//!   the newest event. A pointer event whose slot another frame took rides
-//!   the next slot's frame: at its start, or at L(k) while the pointer is
-//!   fast, or at its successor when that lands before L(k). Content-only
-//!   demand also produces at L(k). Registration-driven frames produce at the
-//!   tick, and at L(k) while the pointer is active (an event in the previous
-//!   slot), under either input rule: a pointer event before L(k) then
-//!   produces at once, in a frame that also fires the due registrations.
+//! - Input: key input produces at once. A pointer event produces at once
+//!   when its slot is free (at the next slot's start when another frame
+//!   took it), unless its successor may land before
+//!   L(k) = V(k+1) − (p95(u+h+r+g) + m) in the slot its frame would take.
+//!   Then the frame waits: the successor produces at once and takes both,
+//!   and if it never comes the frame produces at L(k), which makes the same
+//!   vsync. The successor is predicted from the pointer's cadence: its
+//!   smoothed gap (no later than T), give or take its recent jitter. While
+//!   the pointer is faster than the refresh rate (2 or more events in the
+//!   previous slot), the slot's frame waits for L(k) and takes the newest
+//!   event. Under the Bypass rule only an event whose slot another frame
+//!   took waits for its successor. Content-only demand also produces at
+//!   L(k). Registration-driven frames produce at the tick, and at L(k) while
+//!   the pointer is active (an event in the previous two slots, or its next
+//!   event may land before L(k)), under either input rule: a pointer event
+//!   before L(k) then produces at once, in a frame that also fires the due
+//!   registrations.
 //! - Pipelining (target V(k+2)) only for frames whose sole demand is
 //!   registrations, only when p95 + m exceeds T, and only while at most one
 //!   published frame is unpresented.
@@ -46,23 +52,47 @@ const TICK_GRACE_DIVISOR: u32 = 4;
 const TICK_JITTER_TOLERANCE: Duration = Duration::from_micros(250);
 
 /// Pointer events in one slot from which the pointer counts as faster than
-/// the refresh rate, so the next slot's frame late-latches at L(k). With
-/// fewer (but at least one) it is active: the next slot's registration
-/// frames wait for L(k), so its next event rides them.
+/// the refresh rate, so the next slot's frame late-latches at L(k).
 const FAST_POINTER_EVENTS: u32 = 2;
+
+/// Slots after a pointer event in which the pointer is active: their
+/// registration frames wait for L(k), so its next event rides them. Two
+/// cover a pointer at half the refresh rate before its cadence is known;
+/// after that, the predicted successor paces them too.
+const ACTIVE_POINTER_SLOTS: u64 = 2;
+
+/// The newest gap's weight in the pointer's smoothed cadence: 1/4.
+const CADENCE_SMOOTHING: u32 = 4;
+
+/// Gaps enter the cadence capped at this many periods, which still
+/// measures a pointer at a quarter of the refresh rate, jitter included.
+const CADENCE_MAX_PERIODS: u32 = 4;
+
+/// The pointer's jitter envelope keeps 7/8 of itself per event.
+const JITTER_DECAY: (u32, u32) = (7, 8);
+
+/// Jitter envelopes on each side of the predicted successor. With fewer, a
+/// jittered pointer's successor can land before L(k) outside the window.
+const JITTER_MARGIN: u32 = 3;
+
+/// A gap longer than T and than this many smoothed gaps is a pause: the
+/// cadence starts over, so a stale envelope does not hold the next event.
+const PAUSE_GAPS: u32 = 2;
 
 /// How pointer input is scheduled (`FrameScheduler::set_input_rule`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputRule {
     /// ADR-047 rule 3: late-latch at L(k) only while the pointer is faster
     /// than the refresh rate (2 or more events in the previous slot). At or
-    /// below it a pointer event produces at once when its slot is free:
-    /// with one event per slot, waiting for L(k) would only age it.
+    /// below it a pointer event produces at once when its slot is free,
+    /// since waiting for L(k) would only age it, unless its successor may
+    /// land before L(k) in that slot.
     LateLatch,
     /// The K-latency fallback: every pointer event produces at once when
     /// its slot is free (still one frame per slot), however fast the
-    /// pointer. Registration frames still wait for L(k) while the pointer
-    /// is active, which keeps its slot free.
+    /// pointer. An event whose slot another frame took still waits for a
+    /// successor that may land before L(k), and registration frames still
+    /// wait for L(k) while the pointer is active, which keeps its slot free.
     Bypass,
 }
 
@@ -184,6 +214,75 @@ struct PointerSlot {
     events: u32,
 }
 
+/// The pointer's cadence, from which the scheduler predicts when its next
+/// event arrives: three scalars, no allocation.
+#[derive(Clone, Copy, Debug, Default)]
+struct PointerCadence {
+    /// Receipt of the newest pointer event.
+    last: Option<Instant>,
+    /// The smoothed gap between events (each capped at
+    /// `CADENCE_MAX_PERIODS` periods). `None` before two events, and again
+    /// after a pause.
+    gap: Option<Duration>,
+    /// A decaying peak of how far each gap strayed from the smoothed one:
+    /// receipt jitter, or a change of rate.
+    jitter: Duration,
+}
+
+impl PointerCadence {
+    /// Record a pointer event received at `received`. One no newer than the
+    /// newest changes nothing.
+    fn record(&mut self, received: Instant, period: Duration) {
+        let Some(last) = self.last.filter(|last| received > *last) else {
+            self.last = self.last.max(Some(received));
+            return;
+        };
+        self.last = Some(received);
+        let raw = received - last;
+        let gap = raw.min(period * CADENCE_MAX_PERIODS);
+        self.gap = match self.gap {
+            Some(smoothed) if raw <= period || raw <= smoothed * PAUSE_GAPS => {
+                let (keep, of) = JITTER_DECAY;
+                self.jitter = gap.abs_diff(smoothed).max(self.jitter * keep / of);
+                Some(if gap >= smoothed {
+                    smoothed + (gap - smoothed) / CADENCE_SMOOTHING
+                } else {
+                    smoothed - (smoothed - gap) / CADENCE_SMOOTHING
+                })
+            }
+            Some(_) => {
+                self.jitter = Duration::ZERO;
+                None
+            }
+            None => Some(gap),
+        };
+    }
+
+    /// Whether the successor of the pointer event received at `received`
+    /// may land in `slot` before L(k) = `latch`.
+    ///
+    /// It is due one smoothed gap later (T before the cadence is known, and
+    /// while the pointer is `fast`), give or take `JITTER_MARGIN` jitter
+    /// envelopes. It may come no later than T after the event, whatever
+    /// the cadence: the pointer may speed up to the refresh rate.
+    fn successor_may_land(
+        &self,
+        received: Instant,
+        slot: Slot,
+        latch: Instant,
+        fast: bool,
+    ) -> bool {
+        let gap = match self.gap {
+            Some(gap) if !fast => gap,
+            _ => slot.period,
+        };
+        let margin = self.jitter * JITTER_MARGIN;
+        let earliest = received + gap.saturating_sub(margin).min(slot.period);
+        let latest = received + gap + margin;
+        latest >= slot.begin && earliest <= latch
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProducedSlot {
     index: u64,
@@ -218,6 +317,7 @@ pub struct FrameScheduler {
     registrations: ControlFlow,
     /// The latest two slots that received pointer input, newest first.
     pointer_slots: [Option<PointerSlot>; 2],
+    pointer_cadence: PointerCadence,
     activity: ActivityState,
     published: [Option<u64>; 2],
     presented_through: Option<u64>,
@@ -254,6 +354,7 @@ impl FrameScheduler {
             content: FrameDemand::EMPTY,
             registrations: ControlFlow::Break,
             pointer_slots: [None; 2],
+            pointer_cadence: PointerCadence::default(),
             activity: ActivityState::ACTIVE,
             published: [None; 2],
             presented_through: None,
@@ -448,7 +549,7 @@ impl FrameScheduler {
 
     /// Pointer events received in the slot before slot `index`, which the
     /// rate test reads: at least `FAST_POINTER_EVENTS` make the pointer fast
-    /// there, and any make it active.
+    /// there.
     fn pointer_events_before(&self, index: u64) -> u32 {
         let Some(previous) = index.checked_sub(1) else {
             return 0;
@@ -458,6 +559,53 @@ impl FrameScheduler {
             .flatten()
             .find(|slot| slot.index == previous)
             .map_or(0, |slot| slot.events)
+    }
+
+    /// Whether the pointer is active in slot `index`: it had an event in
+    /// one of the `ACTIVE_POINTER_SLOTS` slots before it (or since).
+    fn pointer_active_in(&self, index: u64) -> bool {
+        self.pointer_slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.index.saturating_add(ACTIVE_POINTER_SLOTS) >= index)
+    }
+
+    /// Whether the pending pointer event received at `received` waits in
+    /// `slot` for its successor rather than produce at once (at the slot's
+    /// start if another frame took its own slot).
+    ///
+    /// It does when the successor may land in `slot` before L(k) = `latch`.
+    /// That successor then produces at once and takes both; if it never
+    /// comes, the frame produces at L(k), which makes the same vsync.
+    /// Produced first, the frame would take the slot from the successor,
+    /// which would land one vsync late, and at the refresh rate every event
+    /// after it too. A successor due after L(k) could not make this slot's
+    /// vsync anyway. Under `Bypass` an event in its own slot never waits.
+    fn waits_for_successor(
+        &self,
+        received: Instant,
+        slot: Slot,
+        latch: Instant,
+        fast: bool,
+    ) -> bool {
+        if received >= slot.begin && self.input_rule == InputRule::Bypass {
+            return false;
+        }
+        self.pointer_cadence
+            .successor_may_land(received, slot, latch, fast)
+    }
+
+    /// Whether registrations in `slot` wait for L(k) = `latch` for the
+    /// pointer: it had an event in the previous `ACTIVE_POINTER_SLOTS`
+    /// slots, or its next event may land in `slot` before L(k). That event
+    /// then produces at once and fires them in the same frame, instead of
+    /// riding the next slot's.
+    fn paces_registrations(&self, slot: Slot, latch: Instant, fast: bool) -> bool {
+        self.pointer_active_in(slot.index)
+            || self.pointer_cadence.last.is_some_and(|last| {
+                self.pointer_cadence
+                    .successor_may_land(last, slot, latch, fast)
+            })
     }
 
     fn due_in(&self, slot: Slot, current: bool) -> Option<Instant> {
@@ -473,8 +621,8 @@ impl FrameScheduler {
             self.config.latch_reserve,
         )
         .max(start);
-        let pointer_events = self.pointer_events_before(slot.index);
-        let fast = self.input_rule == InputRule::LateLatch && pointer_events >= FAST_POINTER_EVENTS;
+        let fast = self.pointer_events_before(slot.index) >= FAST_POINTER_EVENTS;
+        let late_latch = fast && self.input_rule == InputRule::LateLatch;
         let mut due: Option<Instant> = None;
         let mut consider = |at: Instant| due = Some(due.map_or(at, |d| d.min(at)));
         if self.initial || self.geometry {
@@ -482,19 +630,20 @@ impl FrameScheduler {
         }
         if let Some(input) = self.input {
             let waits = !input.key
-                && (fast
-                    || input
-                        .pointer
-                        .is_some_and(|received| waits_for_successor(received, slot, latch)));
+                && (late_latch
+                    || input.pointer.is_some_and(|received| {
+                        self.waits_for_successor(received, slot, latch, fast)
+                    }));
             consider(if waits { latch } else { start });
         }
         if !self.content.is_empty() {
             consider(latch);
         }
-        // While the pointer is active, registrations wait for L(k): its next
-        // event, if it lands before L(k), produces at once and fires them in
-        // the same frame instead of riding the next slot's.
-        let paced = if pointer_events > 0 { latch } else { start };
+        let paced = if self.paces_registrations(slot, latch, fast) {
+            latch
+        } else {
+            start
+        };
         match self.registrations {
             ControlFlow::Continue => consider(paced),
             ControlFlow::WaitUntil(at) => consider(at.max(paced)),
@@ -577,6 +726,7 @@ impl FrameScheduler {
         let pending = self.input.get_or_insert_default();
         if pointer {
             pending.pointer = pending.pointer.max(Some(received));
+            self.pointer_cadence.record(received, self.config.period);
             self.count_pointer_event(slot);
         } else {
             pending.key = true;
@@ -694,20 +844,6 @@ impl FrameScheduler {
             self.ticking = false;
         }
     }
-}
-
-/// Whether a pointer event received at `received`, still pending in `slot`,
-/// waits there for its successor rather than take the slot at its start.
-///
-/// It does when it missed its own slot (another frame took it first) and
-/// its successor at the refresh rate, one period later, lands in `slot`
-/// before L(k) = `latch`. That successor produces at once and takes both.
-/// A frame at the slot's start would leave the successor to miss this slot
-/// the same way, and every event after it: one slot late for as long as the
-/// pointer moves. A successor due after L(k) could not make this slot's
-/// vsync anyway, so the event takes the slot at its start.
-fn waits_for_successor(received: Instant, slot: Slot, latch: Instant) -> bool {
-    received < slot.begin && (slot.begin..=latch).contains(&(received + slot.period))
 }
 
 #[cfg(test)]

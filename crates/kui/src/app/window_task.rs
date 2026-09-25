@@ -734,10 +734,11 @@ impl WindowTask {
     /// asks: `Continue` when one is due now, `WaitUntil(t)` for the earliest
     /// parked one, `Break` when none is active. A due registration makes an
     /// `Animation` frame at the slot start, or at L(k) while the pointer is
-    /// active (an event in the previous slot), so a pointer event before
-    /// L(k) renders at once in a frame whose `fire` also runs it. Lane
-    /// requests are not registrations: they wait for L(k) as content demand
-    /// (decision 7, V1-D09).
+    /// active (an event in the previous two slots, or its next event may
+    /// land before L(k)), so a pointer event before L(k) renders at once in
+    /// a frame whose `fire` also runs it. Lane requests are not
+    /// registrations: they wait for L(k) as content demand (decision 7,
+    /// V1-D09).
     ///
     /// The registry is the source of truth for lane requests. A request
     /// wakes the loop only on its clear-to-pending edge (L1), so its lanes
