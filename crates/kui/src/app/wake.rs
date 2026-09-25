@@ -2,20 +2,22 @@
 //!
 //! Everything that needs the window task to run sets a [`WakeReason`] bit and
 //! notifies one tokio [`Notify`]:
-//! - the scheduler binding, on every frame request (a lane bit) and on
-//!   every registration change or dirty-registry edge (`STATE`);
+//! - the scheduler binding, on a lane request's clear-to-pending edge (a
+//!   lane bit) and on every registration change or dirty-registry edge
+//!   (`STATE`);
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
 //!   deadline ([`LinkSink::deadline`]);
 //! - the render thread, on a transient present skip (`RETRY`), and with
 //!   present-path on every presented frame (`PRESENTED`).
 //!
-//! Bits coalesce, so a burst of requests costs one wake. `wait` returns at
-//! once while any bit is pending; otherwise it awaits the notify, whose stored
-//! permit makes a signal between the check and the await impossible to lose.
-//! A signal raised while the task is not parked leaves such a permit behind;
-//! `wait` re-checks the bits after every notification, so it absorbs that
-//! permit and returns only when a reason is pending: no empty iterations.
-//! The window task drains the bits with `take` at the top of each iteration.
+//! Bits coalesce, so a burst of requests costs one wake, and only a signal
+//! that sets a new bit notifies. `wait` returns at once while any bit is
+//! pending; otherwise it awaits the notify, whose stored permit makes a
+//! signal between the check and the await impossible to lose. A signal
+//! raised while the task is not parked leaves such a permit behind; `wait`
+//! re-checks the bits after every notification, so it absorbs that permit
+//! and returns only when a reason is pending: no empty iterations. The
+//! window task drains the bits with `take` at the top of each iteration.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -102,6 +104,9 @@ pub struct WakeSlot {
     presented: Mutex<Option<Presented>>,
     render_cost_ns: AtomicU64,
     notify: Notify,
+    /// `notify_one` calls, for tests.
+    #[cfg(test)]
+    notifies: std::sync::atomic::AtomicUsize,
 }
 
 impl WakeSlot {
@@ -113,13 +118,26 @@ impl WakeSlot {
             presented: Mutex::new(None),
             render_cost_ns: AtomicU64::new(0),
             notify: Notify::new(),
+            #[cfg(test)]
+            notifies: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     /// Set `reason` and wake the window task. Safe from any thread; never
     /// awaits.
+    ///
+    /// A signal whose bits were all pending skips the notify. That is safe:
+    /// only `signal` sets bits, so the signal that set them notifies after
+    /// its own `fetch_or`, and they stay set until the window task takes
+    /// them. A waiter that saw no bit is therefore notified by that setter,
+    /// and one that sees a bit returns without waiting.
     pub fn signal(&self, reason: WakeReason) {
-        self.reasons.fetch_or(reason.0, Ordering::AcqRel);
+        let prev = self.reasons.fetch_or(reason.0, Ordering::AcqRel);
+        if prev & reason.0 == reason.0 {
+            return;
+        }
+        #[cfg(test)]
+        self.notifies.fetch_add(1, Ordering::Relaxed);
         self.notify.notify_one();
     }
 
@@ -208,6 +226,29 @@ mod tests {
             "the empty set is never contained"
         );
         assert!(wake.take().is_empty(), "take drains the slot");
+    }
+
+    /// A signal whose bits are all pending skips the notify: the signal
+    /// that set them notified after its own `fetch_or`, and the bits stay
+    /// set until the window task takes them.
+    #[test]
+    fn a_reason_already_pending_does_not_notify_again() {
+        let wake = WakeSlot::new();
+        let notifies = || wake.notifies.load(Ordering::Relaxed);
+        wake.signal(WakeReason::PAINT);
+        assert_eq!(notifies(), 1);
+        wake.signal(WakeReason::PAINT);
+        assert_eq!(notifies(), 1, "a pending bit does not notify again");
+        wake.signal(WakeReason::PAINT.union(WakeReason::LAYOUT));
+        assert_eq!(notifies(), 2, "a signal that sets a new bit notifies");
+        wake.signal(WakeReason::LAYOUT);
+        assert_eq!(notifies(), 2);
+        assert!(
+            wake.take()
+                .contains(WakeReason::PAINT.union(WakeReason::LAYOUT))
+        );
+        wake.signal(WakeReason::PAINT);
+        assert_eq!(notifies(), 3, "a bit taken since notifies again");
     }
 
     #[test]

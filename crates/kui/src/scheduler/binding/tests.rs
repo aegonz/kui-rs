@@ -53,6 +53,111 @@ fn fire_stamps_the_frame_time() {
     assert!(rx.take().is_empty(), "firing wakes nothing");
 }
 
+/// L1 (B-1): a lane request signals only on its clear-to-pending edge. A
+/// second request before the next `fire` rides the pending bit, and the
+/// first request after the fire signals again. Lanes gate independently.
+#[test]
+fn a_repeated_request_before_fire_does_not_signal_again() {
+    use crate::app::wake::WakeReason;
+
+    let (binding, wake) = make_binding();
+    binding.request_frame(Lane::Paint);
+    assert_eq!(wake.take(), WakeReason::PAINT, "the first request signals");
+    binding.request_frame(Lane::Paint);
+    assert!(
+        wake.take().is_empty(),
+        "a request that finds its lane pending does not signal"
+    );
+    binding.request_frame(Lane::Rebuild);
+    assert_eq!(
+        wake.take(),
+        WakeReason::REBUILD,
+        "another lane has its own edge"
+    );
+    let fired = binding.fire_at(binding.current_frame_time());
+    assert!(
+        fired.lanes.contains(Lane::Paint),
+        "the pending request fires"
+    );
+    assert!(fired.lanes.contains(Lane::Rebuild));
+    binding.recycle(fired);
+    binding.request_frame(Lane::Paint);
+    assert_eq!(
+        wake.take(),
+        WakeReason::PAINT,
+        "the first request after the fire signals again"
+    );
+}
+
+/// The `request_layout` twin: a second target requested before the fire
+/// does not signal, and the fire delivers both targets.
+#[test]
+fn a_repeated_layout_request_before_fire_does_not_signal_again() {
+    use crate::app::wake::WakeReason;
+
+    let (binding, wake) = make_binding();
+    let (first, second) = (ElementId::new(), ElementId::new());
+    binding.request_layout(first);
+    assert_eq!(wake.take(), WakeReason::LAYOUT, "the first request signals");
+    binding.request_layout(second);
+    assert!(
+        wake.take().is_empty(),
+        "a second target rides the pending Layout bit"
+    );
+    let fired = binding.fire_at(binding.current_frame_time());
+    assert!(fired.lanes.contains(Lane::Layout));
+    assert_eq!(
+        fired.layout_targets,
+        vec![first, second],
+        "both targets are delivered"
+    );
+    binding.recycle(fired);
+    binding.request_layout(second);
+    assert_eq!(
+        wake.take(),
+        WakeReason::LAYOUT,
+        "the first request after the fire signals again"
+    );
+}
+
+/// The edge gate never strands a request: a host that fires after every
+/// non-empty take drains every request, however requests race its fires.
+#[test]
+fn a_request_racing_fire_is_never_stranded() {
+    const REQUESTS: usize = 20_000;
+    let (binding, wake) = make_binding();
+    let requester = Arc::clone(&binding);
+    let worker = std::thread::spawn(move || {
+        for n in 0..REQUESTS {
+            if n % 3 == 0 {
+                requester.request_layout(ElementId::new());
+            } else {
+                requester.request_frame(Lane::Paint);
+            }
+        }
+    });
+    let t = binding.current_frame_time();
+    let mut targets = 0;
+    loop {
+        let finished = worker.is_finished();
+        if !wake.take().is_empty() {
+            let fired = binding.fire_at(t);
+            targets += fired.layout_targets.len();
+            binding.recycle(fired);
+        }
+        if finished {
+            break;
+        }
+    }
+    worker.join().expect("requester thread");
+    assert_eq!(
+        binding.next_wake(),
+        None,
+        "a pending request was left without a wake"
+    );
+    assert_eq!(targets, REQUESTS.div_ceil(3), "every target was delivered");
+}
+
 #[test]
 fn requests_are_demand_for_the_next_slot_only() {
     let (binding, _rx) = make_binding();

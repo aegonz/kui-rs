@@ -147,6 +147,17 @@ const fn lane_bit(lane: Lane) -> u8 {
     }
 }
 
+/// The lanes whose request bits are set in `bits`.
+fn lanes_of(bits: u8) -> FrameDemand {
+    let mut lanes = FrameDemand::EMPTY;
+    for lane in LANES {
+        if bits & lane_bit(lane) != 0 {
+            lanes.insert(lane);
+        }
+    }
+    lanes
+}
+
 /// The registration slab plus the per-slot lane requests.
 pub(crate) struct FrameRegistry {
     epoch: Instant,
@@ -191,24 +202,40 @@ impl FrameRegistry {
         cell
     }
 
-    /// A lane request: demand for the next slot.
-    pub(crate) fn request(&self, lane: Lane) {
-        self.requested.fetch_or(lane_bit(lane), Ordering::AcqRel);
+    /// A lane request: demand for the next slot. Returns whether it moved
+    /// the lane from clear to pending: between two `fire`s, that request is
+    /// the only one that must wake the host (L1).
+    ///
+    /// The edge is race-free because `fire` drains every bit with one swap
+    /// under the targets lock: a request that finds its bit set is drained
+    /// by a `fire` that has not swapped yet, and a request after the swap
+    /// finds the bit clear and reports the edge.
+    pub(crate) fn request(&self, lane: Lane) -> bool {
+        let bit = lane_bit(lane);
+        (self.requested.fetch_or(bit, Ordering::AcqRel) & bit) == 0
     }
 
     /// A targeted relayout request: Layout demand plus `id` as a layout target.
+    /// Returns the Layout bit's clear-to-pending edge; the target is recorded
+    /// either way.
     ///
     /// The target and the Layout bit are set under the targets lock, which
     /// `fire` holds while it drains both, so a slot never gets one without
     /// the other.
-    pub(crate) fn request_layout(&self, id: ElementId) {
+    pub(crate) fn request_layout(&self, id: ElementId) -> bool {
         let mut targets = self.requested_layout.lock();
-        self.request(Lane::Layout);
+        let edge = self.request(Lane::Layout);
         targets.push(id);
+        edge
     }
 
     pub(crate) fn has_requests(&self) -> bool {
         self.requested.load(Ordering::Acquire) != 0
+    }
+
+    /// The lanes requested and not yet drained by a `fire`: one atomic load.
+    pub(crate) fn requested_lanes(&self) -> FrameDemand {
+        lanes_of(self.requested.load(Ordering::Acquire))
     }
 
     /// Fire every due registration for `info` under `activity`, and add what
@@ -228,11 +255,7 @@ impl FrameRegistry {
             out.layout_targets.append(&mut targets);
             requested
         };
-        for lane in LANES {
-            if requested & lane_bit(lane) != 0 {
-                out.lanes.insert(lane);
-            }
-        }
+        out.lanes = out.lanes.union(lanes_of(requested));
 
         let mut scratch = mem::take(&mut *self.scratch.lock());
         scratch.extend(self.cells.lock().iter().cloned());

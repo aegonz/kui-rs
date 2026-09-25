@@ -7,9 +7,11 @@
 //! the window's dirty registry. Registering, resuming or requesting only
 //! wakes the host; a firing or a lane request is demand.
 //!
-//! Every frame request sets a bit in the window's `WakeSlot` (KUI v2 V1).
-//! The window task's `FrameScheduler` decides when a frame runs, so the
-//! binding never re-arms anything.
+//! A frame request sets its lane's bit in the window's `WakeSlot` when it
+//! moves that lane from clear to pending (KUI v2 V1, L1); later requests
+//! ride the pending bit until the next `fire` drains it. The window task's
+//! `FrameScheduler` decides when a frame runs, so the binding never re-arms
+//! anything.
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -18,7 +20,7 @@ use parking_lot::Mutex;
 
 use crate::animation::AnimationClock;
 use crate::app::wake::{WakeReason, WakeSlot};
-use crate::frame::{Activity, ActivityState, ControlFlow, FrameInfo, Lane};
+use crate::frame::{Activity, ActivityState, ControlFlow, FrameDemand, FrameInfo, Lane};
 #[cfg(test)]
 use crate::frame::{FOREGROUND, FrameKind};
 use crate::interaction::ElementId;
@@ -38,8 +40,9 @@ struct SchedulerInner {
     /// Source of time. Production uses `SystemAnimationClock`; tests inject
     /// `FakeAnimationClock`.
     clock: Arc<dyn AnimationClock>,
-    /// The window's wake slot. Every frame request sets a bit and wakes the
-    /// window task; bits coalesce, so a burst costs one wake.
+    /// The window's wake slot. The first request of a lane after a `fire`
+    /// sets a bit and wakes the window task; the lane's later requests send
+    /// nothing until the next `fire`, so a burst costs one wake.
     wake: Arc<WakeSlot>,
     /// The `begin` of the last fired slot, which build, layout and render
     /// read.
@@ -157,18 +160,29 @@ impl SchedulerBinding {
     }
 
     /// Ask for a frame that does `lane`'s work: demand for the next slot.
-    /// Repeated requests coalesce into one host wake.
+    /// Only the first request after a `fire` signals the host; later ones
+    /// ride the pending bit, which the next `fire` drains.
     pub fn request_frame(&self, lane: Lane) {
-        self.inner.registry.request(lane);
-        self.signal(WakeReason::from_lane(lane));
+        if self.inner.registry.request(lane) {
+            self.signal(WakeReason::from_lane(lane));
+        }
     }
 
     /// Ask for an attributed relayout of `id` next slot. The layout pass walks
     /// `id` up to its nearest relayout boundary (PERF-07); this is never a
-    /// full-tree relayout.
+    /// full-tree relayout. Every target is recorded, but only the first
+    /// Layout request after a `fire` signals the host.
     pub fn request_layout(&self, id: ElementId) {
-        self.inner.registry.request_layout(id);
-        self.signal(WakeReason::LAYOUT);
+        if self.inner.registry.request_layout(id) {
+            self.signal(WakeReason::LAYOUT);
+        }
+    }
+
+    /// The lanes requested and not yet fired: one atomic load. The window
+    /// task reads them every iteration, so a pending request is demand even
+    /// when the one wake its edge sent was consumed without a `fire`.
+    pub(crate) fn requested_lanes(&self) -> FrameDemand {
+        self.inner.registry.requested_lanes()
     }
 
     /// Attach the window's dirty registry, which `fire` marks with every
@@ -206,7 +220,8 @@ impl SchedulerBinding {
     }
 
     /// The binding's one wake site: set `reason` in the window's `WakeSlot`.
-    /// Bits coalesce, and nothing here re-arms a frame (KUI v2 V1).
+    /// Lane requests reach it only on their clear-to-pending edge, and
+    /// nothing here re-arms a frame (KUI v2 V1).
     fn signal(&self, reason: WakeReason) {
         self.inner.wake.signal(reason);
     }
