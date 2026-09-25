@@ -125,7 +125,7 @@ fn render_frame_derives_demand_from_fired_lanes() {
         "render_frame must derive its demand from the fired lanes"
     );
     assert!(
-        in_render_frame.contains("present_retry.swap(false"),
+        in_render_frame.contains("std::mem::take(&mut self.present_retry)"),
         "the render thread's retry ping must still force a frame (audit C4)"
     );
 }
@@ -180,9 +180,8 @@ fn frame_interval_is_stable_across_simulated_frames() {
 
     use kui::animation::{AnimationClock, FakeAnimationClock};
     use kui::scheduler::SchedulerBinding;
-    use tokio::sync::mpsc;
 
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = kui::app::wake::WakeSlot::new();
     let clock = Arc::new(FakeAnimationClock::new(Instant::now())) as Arc<dyn AnimationClock>;
     let binding = SchedulerBinding::new(clock, tx);
     let seeded = Duration::from_micros(16_667);

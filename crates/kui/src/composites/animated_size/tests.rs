@@ -8,8 +8,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-
 use super::{AnimatedSizeElement, SizeAxes};
 use crate::animation::{
     Animation, AnimationClock, AnimationController, AnimationPolicy, AnimationSpec,
@@ -58,7 +56,7 @@ fn make_fixture(initial: Size, animation: AnimationSpec, axes: SizeAxes) -> Fixt
     };
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0));
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
 
     let controller = AnimationController::with_bounds(

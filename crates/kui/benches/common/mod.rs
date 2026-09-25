@@ -20,7 +20,6 @@ use kui::layout::Size;
 use kui::lifecycle::MountContext;
 use kui::scheduler::SchedulerBinding;
 use kui::{AnyView, ViewContainer, ViewFactory};
-use tokio::sync::mpsc;
 
 const DEFAULT_ALLOCATION_SAMPLE_ITERS: u64 = 128;
 
@@ -50,7 +49,7 @@ pub fn test_mount_context() -> MountContext {
         .enable_all()
         .build()
         .unwrap();
-    let (tx, _rx) = mpsc::channel(1);
+    let tx = kui::app::wake::WakeSlot::new();
     let clock = Arc::new(SystemAnimationClock) as Arc<dyn kui::animation::AnimationClock>;
     let scheduler = SchedulerBinding::new(clock, tx);
     MountContext::new(runtime.handle().clone(), scheduler)
@@ -59,8 +58,8 @@ pub fn test_mount_context() -> MountContext {
 /// Construct a [`ViewContainer`] hosting `view_factory`, alongside the
 /// owning Tokio runtime so the bench scope keeps it alive.
 ///
-/// `ViewContainer::new` requires a `tokio::runtime::Handle` plus an
-/// mpsc redraw channel; we hand out the handle and pin the runtime in
+/// `ViewContainer::new` requires a `tokio::runtime::Handle` plus the
+/// window's wake slot; we hand out the handle and pin the runtime in
 /// the returned tuple so the caller can park it for the duration of the
 /// benchmark.
 #[allow(dead_code)]
@@ -72,7 +71,7 @@ pub fn build_view_container(
         .enable_all()
         .build()
         .unwrap();
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = kui::app::wake::WakeSlot::new();
     let mut container = ViewContainer::new(view_factory, runtime.handle().clone(), tx);
     container.resize(size);
     container.rebuild();

@@ -12,7 +12,7 @@ fn momentum_settling_returns_activity_to_idle() {
     // (the status listener clears the kind cell on Completed).
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0));
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
     let registry = Arc::new(DirtyRegistry::new());
     let mut momentum = crate::composites::scroll_physics::MomentumState::new(

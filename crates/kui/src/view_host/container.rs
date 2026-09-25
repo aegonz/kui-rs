@@ -45,10 +45,10 @@ use std::time::Instant;
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, TreeId, TreeUpdate};
 use parking_lot::RwLock;
 use smallvec::SmallVec;
-use tokio::sync::mpsc;
 
 use crate::accessibility::{self, AccessibilityNode};
 use crate::animation::{AnimationPolicy, SystemAnimationClock};
+use crate::app::wake::WakeSlot;
 use crate::app::{ClipboardService, MemoryClipboardService};
 use crate::command::CommandRegistry;
 use crate::component::AnyElement;
@@ -375,8 +375,8 @@ pub struct ViewContainer {
     /// Runtime context for spawning async tasks.
     runtime_context: RuntimeContext,
     /// Handle to request redraws (for async state updates). Derived from
-    /// the [`SchedulerBinding`]; the raw `mpsc::Sender<()>` it replaces
-    /// lives privately inside the binding (ADR-008).
+    /// the [`SchedulerBinding`]; the window's `WakeSlot` it signals lives
+    /// privately inside the binding (ADR-008).
     redraw_signal: RedrawSignal,
     /// Per-window service handles (scheduler, clipboard, command registry,
     /// announcer). Owned as a single
@@ -706,28 +706,26 @@ impl ViewContainer {
     ///
     /// * `view_factory` - Closure that produces the root view
     /// * `runtime_handle` - Tokio runtime handle for spawning async tasks
-    /// * `redraw_tx` - Channel to request UI redraws from async code
+    /// * `wake` - The window's wake slot; frame requests signal it
     pub fn new(
         view_factory: ViewFactory,
         runtime_handle: tokio::runtime::Handle,
-        redraw_tx: mpsc::Sender<()>,
+        wake: Arc<WakeSlot>,
     ) -> Self {
-        Self::with_runtime_context(view_factory, RuntimeContext::new(runtime_handle), redraw_tx)
+        Self::with_runtime_context(view_factory, RuntimeContext::new(runtime_handle), wake)
     }
 
     /// Create a container from KUI's shared runtime context.
     pub fn with_runtime_context(
         view_factory: ViewFactory,
         runtime_context: RuntimeContext,
-        redraw_tx: mpsc::Sender<()>,
+        wake: Arc<WakeSlot>,
     ) -> Self {
         let root_blueprint = OverlayHost::new(view_factory());
-        // The raw redraw sender enters here — the channel was created by
-        // `event_loop.rs` and paired with a receiver consumed by
-        // `WindowTask`. From this point on the container holds it only
-        // inside `SchedulerBinding`; everywhere else routes through
-        // `RedrawSignal::notify` (see ADR-008).
-        let scheduler = SchedulerBinding::new(Arc::new(SystemAnimationClock) as Arc<_>, redraw_tx);
+        // The window's wake slot enters here and is held only by the
+        // scheduler binding; everything else requests frames through
+        // RedrawSignal::notify (ADR-008).
+        let scheduler = SchedulerBinding::new(Arc::new(SystemAnimationClock) as Arc<_>, wake);
         let redraw_signal = scheduler.redraw_signal();
         let dirty_registry = Arc::new(DirtyRegistry::with_redraw_signal(redraw_signal.clone()));
         scheduler.attach_dirty_registry(&dirty_registry);
@@ -869,18 +867,18 @@ impl ViewContainer {
     /// * `view_factory` - Closure that produces the root view
     /// * `environment` - Custom environment with theme and settings
     /// * `runtime_handle` - Tokio runtime handle for spawning async tasks
-    /// * `redraw_tx` - Channel to request UI redraws from async code
+    /// * `wake` - The window's wake slot; frame requests signal it
     pub fn with_environment(
         view_factory: ViewFactory,
         environment: Environment,
         runtime_handle: tokio::runtime::Handle,
-        redraw_tx: mpsc::Sender<()>,
+        wake: Arc<WakeSlot>,
     ) -> Self {
         Self::with_environment_and_runtime_context(
             view_factory,
             environment,
             RuntimeContext::new(runtime_handle),
-            redraw_tx,
+            wake,
         )
     }
 
@@ -889,13 +887,14 @@ impl ViewContainer {
         view_factory: ViewFactory,
         environment: Environment,
         runtime_context: RuntimeContext,
-        redraw_tx: mpsc::Sender<()>,
+        wake: Arc<WakeSlot>,
     ) -> Self {
         let root_blueprint = OverlayHost::new(view_factory());
         let environment = root_environment(environment);
-        // See `with_runtime_context` — the raw `redraw_tx` is consumed
-        // by `SchedulerBinding::new` and not stored anywhere else.
-        let scheduler = SchedulerBinding::new(Arc::new(SystemAnimationClock) as Arc<_>, redraw_tx);
+        // The window's wake slot enters here and is held only by the
+        // scheduler binding; everything else requests frames through
+        // RedrawSignal::notify (ADR-008).
+        let scheduler = SchedulerBinding::new(Arc::new(SystemAnimationClock) as Arc<_>, wake);
         let redraw_signal = scheduler.redraw_signal();
         let dirty_registry = Arc::new(DirtyRegistry::with_redraw_signal(redraw_signal.clone()));
         scheduler.attach_dirty_registry(&dirty_registry);
@@ -1588,8 +1587,8 @@ impl ViewContainer {
     /// This is used for visual state changes that don't go through reactive state,
     /// such as hover state changes, focus changes, and press state changes.
     ///
-    /// Routes through `RedrawSignal::notify` so the scheduler's
-    /// `has_scheduled_frame` swap coalesces repeated calls within a frame.
+    /// Routes through `RedrawSignal::notify`, whose bit in the window's
+    /// `WakeSlot` coalesces repeated calls into one wake.
     #[inline]
     fn request_redraw(&self) {
         self.redraw_signal.notify(crate::frame::Lane::Rebuild);

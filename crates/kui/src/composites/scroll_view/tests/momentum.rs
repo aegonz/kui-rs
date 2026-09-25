@@ -198,7 +198,7 @@ fn momentum_decay_overshoot_is_clamped_and_cancelled() {
     let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 200.0);
     let start = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(start));
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
     let registry = Arc::new(DirtyRegistry::new());
     element

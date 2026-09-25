@@ -9,17 +9,15 @@
 //! exits cleanly when the mailbox is shut down.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
-
-use tokio::sync::mpsc;
 
 use crate::graphics::{Compositor, SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus};
 use crate::render::FrameSnapshot;
 
 use super::frame_mailbox::FrameMailbox;
+use super::wake::{WakeReason, WakeSlot};
 
 /// Where this window's render thread commits finished FrameTimings records
 /// (KUI v2 V0). It is zero-sized without the `metrics` feature. The default
@@ -61,19 +59,16 @@ impl RenderThread {
     ///
     /// Must be called after main-thread surface creation; the compositor
     /// crosses to the thread exactly once here. `window_id` only names the
-    /// thread for debuggers/crash reports. `redraw_tx` is the producer's
-    /// redraw channel: the render thread pings it to request a re-produce
-    /// after a transiently skipped present (see [`render_loop`]).
-    /// `present_retry` is the producer-shared flag set — before the ping —
-    /// to tag that wake as a present retry: the producer's clean-frame
-    /// gate must not skip the retry frame even though the tree is clean
-    /// (audits C4 + C6). `timings` receives one FrameTimings record per
-    /// published frame.
+    /// thread for debuggers/crash reports. The render thread signals `wake`
+    /// with `RETRY` after a transiently skipped present (see
+    /// [`render_loop`]); the bit both wakes the producer and tags the wake,
+    /// so the producer's clean check must not skip the retry frame (audits
+    /// C4 + C6). `timings` receives one FrameTimings record per published
+    /// frame.
     pub(crate) fn spawn(
         compositor: Compositor,
         window_id: impl std::fmt::Debug,
-        redraw_tx: mpsc::Sender<()>,
-        present_retry: Arc<AtomicBool>,
+        wake: Arc<WakeSlot>,
         timings: RenderTimings,
     ) -> Self {
         let mailbox = Arc::new(FrameMailbox::new());
@@ -85,13 +80,7 @@ impl RenderThread {
         let handle = std::thread::Builder::new()
             .name(format!("kui-render-{window_id:?}"))
             .spawn(move || {
-                render_loop(
-                    compositor,
-                    &consumer,
-                    &redraw_tx,
-                    &present_retry,
-                    &loop_timings,
-                );
+                render_loop(compositor, &consumer, &wake, &loop_timings);
             })
             .expect("spawn render thread");
         Self {
@@ -266,32 +255,30 @@ impl PresentFrame for Compositor {
 /// order, so the frame is presented against the surface state it was recorded
 /// for. A `Skipped` status retains damage (via
 /// [`Compositor::on_frame_submitted`]); a *transient* skip (lost/outdated
-/// swap chain, acquire timeout, validation failure) additionally pings the
-/// producer's redraw channel — the skipped frame was already consumed from
-/// the mailbox and the producer cleared `needs_render` at publish, so
-/// without the ping nothing would ever re-present the dropped content on an
-/// idle scene. The ping is latched: one retry per failure episode, re-armed
-/// by the next returned present submission, so persistent failures cannot ping-pong
-/// the producer. If the retried present also fails transiently, content stays
-/// stale until the next external event — a deliberate storm guard; persistent
-/// causes have event-driven recovery of their own. Occlusion skips never ping
-/// — the UI thread stops producing while occluded, and the un-occlude event
-/// re-renders with full damage — and they also end the current failure
-/// episode, so a transient skip after visibility returns retries as a new
-/// episode. Exits when the mailbox is shut down
-/// ([`FrameMailbox::wait_for_snapshot`] returns `None`).
+/// swap chain, acquire timeout, validation failure) additionally signals
+/// `WakeReason::RETRY` — the skipped frame was already consumed from the
+/// mailbox and the producer cleared `needs_render` at publish, so without
+/// the signal nothing would ever re-present the dropped content on an idle
+/// scene. The signal is latched: one retry per failure episode, re-armed by
+/// the next returned present submission, so persistent failures cannot
+/// ping-pong the producer. If the retried present also fails transiently,
+/// content stays stale until the next external event — a deliberate storm
+/// guard; persistent causes have event-driven recovery of their own.
+/// Occlusion skips never signal — the UI thread stops producing while
+/// occluded, and the un-occlude event re-renders with full damage — and they
+/// also end the current failure episode, so a transient skip after
+/// visibility returns retries as a new episode. Exits when the mailbox is
+/// shut down ([`FrameMailbox::wait_for_snapshot`] returns `None`).
 fn render_loop(
     presenter: impl PresentFrame,
     mailbox: &FrameMailbox,
-    redraw_tx: &mpsc::Sender<()>,
-    present_retry: &AtomicBool,
+    wake: &WakeSlot,
     timings: &RenderTimings,
 ) {
     render_loop_with_clock(
         presenter,
         mailbox,
-        redraw_tx,
-        present_retry,
+        wake,
         &SystemFrameClock,
         crate::metrics::metrics(),
         timings,
@@ -301,8 +288,7 @@ fn render_loop(
 fn render_loop_with_clock(
     mut presenter: impl PresentFrame,
     mailbox: &FrameMailbox,
-    redraw_tx: &mpsc::Sender<()>,
-    present_retry: &AtomicBool,
+    wake: &WakeSlot,
     clock: &impl FrameClock,
     metrics: &crate::metrics::MetricsCollector,
     timings: &RenderTimings,
@@ -318,7 +304,8 @@ fn render_loop_with_clock(
     #[cfg(feature = "gpu-timing")]
     let mut gpu_frames: Vec<kui_frame::timings::GpuFrameTiming> = Vec::with_capacity(8);
     // One re-produce request per failure episode: set when a transient
-    // skip pings the producer, cleared by the next returned present submission.
+    // skip signals the producer, cleared by the next returned present
+    // submission.
     let mut retry_requested = false;
     while let Some(mut snapshot) = mailbox.wait_for_snapshot() {
         // A frame was dequeued from the mailbox — the UI thread parked it
@@ -359,15 +346,10 @@ fn render_loop_with_clock(
                 metrics.record_present_submission_failure();
                 if !retry_requested {
                     retry_requested = true;
-                    // Tag the wake BEFORE the ping (audits C4 + C6): the
-                    // retry frame's tree is clean by construction, so the
-                    // producer's clean-frame gate needs this flag to know
-                    // it must still record + publish. Store-then-send
-                    // orders the flag ahead of the wake.
-                    present_retry.store(true, Ordering::Release);
-                    // `try_send` on the bounded channel: if it is full a
-                    // wake is already pending and the producer will run.
-                    let _ = redraw_tx.try_send(());
+                    // The RETRY bit both wakes the producer and tags the wake:
+                    // the retry frame's tree is clean by construction, so the
+                    // producer's clean check must not skip it (audits C4 + C6).
+                    wake.signal(WakeReason::RETRY);
                 }
             }
             SurfaceFrameStatus::Skipped(SkipReason::Occluded) => {
@@ -604,54 +586,42 @@ mod tests {
             .expect("test mailbox is live")
     }
 
-    /// Run `render_loop` against a scripted presenter, publishing one
-    /// frame per script entry (waiting for each to be consumed before the
-    /// next publish), then return how many re-produce pings the loop sent
-    /// on the redraw channel and the producer-shared present-retry flag
-    /// as the loop left it.
-    fn pings_and_flag_for_script(script: Vec<SurfaceFrameStatus>) -> (usize, bool) {
+    /// Run `render_loop` against a scripted presenter, publishing one frame
+    /// per script entry, and return how many frames asked the producer for a
+    /// re-produce (`WakeReason::RETRY`). Frame N's signal is read after frame
+    /// N+1 is consumed, because the loop finishes N before it dequeues N+1,
+    /// and the last one after the join. The storm-guard latch never lets two
+    /// consecutive frames signal, so no read merges two signals.
+    fn retries_for_script(script: Vec<SurfaceFrameStatus>) -> usize {
+        use super::super::wake::{WakeReason, WakeSlot};
+
         let mailbox = Arc::new(FrameMailbox::new());
-        let (redraw_tx, mut redraw_rx) = mpsc::channel::<()>(16);
+        let wake = WakeSlot::new();
         let (consumed_tx, consumed_rx) = std_mpsc::channel();
         let frame_count = script.len() as u64;
         let presenter = ScriptedPresenter {
             script: script.into_iter(),
             consumed_tx,
         };
-        let present_retry = Arc::new(AtomicBool::new(false));
-        let retry_for_loop = Arc::clone(&present_retry);
-
         let consumer = Arc::clone(&mailbox);
+        let loop_wake = Arc::clone(&wake);
         let handle = std::thread::spawn(move || {
-            render_loop(
-                presenter,
-                &consumer,
-                &redraw_tx,
-                &retry_for_loop,
-                &RenderTimings::default(),
-            );
+            render_loop(presenter, &consumer, &loop_wake, &RenderTimings::default());
         });
-
+        let mut retries = 0;
         for frame_id in 1..=frame_count {
             publish(&mailbox, snapshot(frame_id));
             let seen = consumed_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("render loop must consume the published frame");
             assert_eq!(seen, frame_id, "frames must be consumed in order");
+            if frame_id > 1 {
+                retries += usize::from(wake.take().contains(WakeReason::RETRY));
+            }
         }
         mailbox.shutdown();
         handle.join().expect("render loop thread");
-
-        // The loop has exited and dropped its sender; drain what it sent.
-        let mut pings = 0;
-        while redraw_rx.try_recv().is_ok() {
-            pings += 1;
-        }
-        (pings, present_retry.load(Ordering::Acquire))
-    }
-
-    fn pings_for_script(script: Vec<SurfaceFrameStatus>) -> usize {
-        pings_and_flag_for_script(script).0
+        retries + usize::from(wake.take().contains(WakeReason::RETRY))
     }
 
     #[test]
@@ -659,21 +629,18 @@ mod tests {
         // The skipped frame's content is otherwise lost: the mailbox is
         // empty, the producer cleared needs_render at publish, and no OS
         // event is coming. The loop must ask the producer for a frame.
-        let pings = pings_for_script(vec![
+        let pings = retries_for_script(vec![
             SurfaceFrameStatus::Skipped(SkipReason::Transient),
             SurfaceFrameStatus::Submitted,
         ]);
-        assert_eq!(
-            pings, 1,
-            "a transient skip must ping the redraw channel exactly once",
-        );
+        assert_eq!(pings, 1, "a transient skip must signal RETRY exactly once");
     }
 
     #[test]
     fn occluded_skip_does_not_request_a_reproduce() {
         // The OS will not present an invisible window; retrying is futile.
         // Recovery belongs to the un-occlude event (full-damage re-render).
-        let pings = pings_for_script(vec![
+        let pings = retries_for_script(vec![
             SurfaceFrameStatus::Skipped(SkipReason::Occluded),
             SurfaceFrameStatus::Submitted,
         ]);
@@ -685,7 +652,7 @@ mod tests {
         // Storm guard: one retry per failure episode. The second skip in a
         // row must NOT ping again (the latch is set); a returned present submission
         // clears the latch so the next episode retries again.
-        let pings = pings_for_script(vec![
+        let pings = retries_for_script(vec![
             SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 1
             SurfaceFrameStatus::Skipped(SkipReason::Transient), // latched
             SurfaceFrameStatus::Submitted,                      // clears latch
@@ -704,7 +671,7 @@ mod tests {
         // it must also end the current failure episode: a transient skip
         // after visibility returns is a NEW episode and must ping again,
         // not stay swallowed by a latch armed before the occlusion.
-        let pings = pings_for_script(vec![
+        let pings = retries_for_script(vec![
             SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 1
             SurfaceFrameStatus::Skipped(SkipReason::Occluded),  // ends the episode
             SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 2 (new episode)
@@ -718,7 +685,7 @@ mod tests {
 
     #[test]
     fn submitted_frames_never_ping() {
-        let pings = pings_for_script(vec![
+        let pings = retries_for_script(vec![
             SurfaceFrameStatus::Submitted,
             SurfaceFrameStatus::Submitted,
         ]);
@@ -728,34 +695,22 @@ mod tests {
         );
     }
 
-    /// Audits C4 + C6: the retry ping must be TAGGED via the shared
-    /// present-retry flag, set before the channel send. The producer's
-    /// clean-frame gate treats the flag as render-forcing — without it,
-    /// the retry frame (clean tree by construction) would be skipped,
-    /// the loop's `retry_requested` latch would never re-ping, and the
-    /// lost content would stay stale forever.
+    /// Audits C4 + C6: the retry request is itself the tag. `RETRY` tells
+    /// the producer that this clean-tree frame must still publish.
     #[test]
-    fn transient_skip_sets_the_present_retry_flag_with_its_ping() {
-        let (pings, flag) =
-            pings_and_flag_for_script(vec![SurfaceFrameStatus::Skipped(SkipReason::Transient)]);
-        assert_eq!(pings, 1, "transient skip pings once");
-        assert!(
-            flag,
-            "the ping must be tagged: the present-retry flag is the gate's \
-             only evidence that this clean-tree wake must still publish"
+    fn a_transient_skip_signals_retry_and_nothing_else_does() {
+        assert_eq!(
+            retries_for_script(vec![SurfaceFrameStatus::Skipped(SkipReason::Transient)]),
+            1
         );
-    }
-
-    /// Presents and occlusion skips never tag the flag — only the
-    /// producer consumes it, and a stale tag would force-render an
-    /// unnecessary frame.
-    #[test]
-    fn non_retry_outcomes_leave_the_flag_clear() {
-        let (_, flag) = pings_and_flag_for_script(vec![
-            SurfaceFrameStatus::Submitted,
-            SurfaceFrameStatus::Skipped(SkipReason::Occluded),
-        ]);
-        assert!(!flag, "present/occlusion must not tag a present retry");
+        assert_eq!(
+            retries_for_script(vec![
+                SurfaceFrameStatus::Submitted,
+                SurfaceFrameStatus::Skipped(SkipReason::Occluded),
+            ]),
+            0,
+            "present and occlusion must not tag a present retry"
+        );
     }
 
     #[cfg(feature = "metrics")]
@@ -772,8 +727,6 @@ mod tests {
         mailbox.publish(frame, &collector).expect("mailbox is live");
         mailbox.shutdown();
 
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
-        let present_retry = AtomicBool::new(false);
         let outcome = match status {
             SurfaceFrameStatus::Submitted => SurfaceFrameOutcome::submitted_at(present_finished_at),
             SurfaceFrameStatus::Skipped(reason) => SurfaceFrameOutcome::skipped(reason),
@@ -782,8 +735,7 @@ mod tests {
         render_loop_with_clock(
             FixedOutcomePresenter(outcome),
             &mailbox,
-            &redraw_tx,
-            &present_retry,
+            &WakeSlot::new(),
             &clock,
             &collector,
             &RenderTimings::default(),
@@ -841,12 +793,10 @@ mod tests {
             published_at + Duration::from_millis(10),
             published_at + Duration::from_millis(25),
         ]);
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         render_loop_with_clock(
             FinalizeAwarePresenter { clock: &clock },
             &mailbox,
-            &redraw_tx,
-            &AtomicBool::new(false),
+            &WakeSlot::new(),
             &clock,
             &collector,
             &RenderTimings::default(),
@@ -921,16 +871,13 @@ mod tests {
         assert!(displaced.published_at.is_none());
         mailbox.shutdown();
 
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
-        let present_retry = AtomicBool::new(false);
         let clock = ScriptedClock::new([base + Duration::from_millis(9)]);
         render_loop_with_clock(
             FixedOutcomePresenter(SurfaceFrameOutcome::submitted_at(
                 base + Duration::from_millis(12),
             )),
             &mailbox,
-            &redraw_tx,
-            &present_retry,
+            &WakeSlot::new(),
             &clock,
             &collector,
             &RenderTimings::default(),
@@ -966,17 +913,13 @@ mod tests {
     fn render_loop_lifetime_metric_reaches_zero_only_after_loop_exit() {
         let mailbox = Arc::new(FrameMailbox::new());
         let collector = Arc::new(crate::metrics::MetricsCollector::new());
-        let present_retry = Arc::new(AtomicBool::new(false));
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         let loop_mailbox = Arc::clone(&mailbox);
         let loop_collector = Arc::clone(&collector);
-        let loop_retry = Arc::clone(&present_retry);
         let handle = std::thread::spawn(move || {
             render_loop_with_clock(
                 FixedPresenter(SurfaceFrameStatus::Submitted),
                 &loop_mailbox,
-                &redraw_tx,
-                &loop_retry,
+                &WakeSlot::new(),
                 &SystemFrameClock,
                 &loop_collector,
                 &RenderTimings::default(),
@@ -1060,15 +1003,13 @@ mod tests {
             present_called: Some(present_called_at),
         };
         let timings = observed_timings();
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         render_loop_with_clock(
             FixedOutcomePresenter(SurfaceFrameOutcome::from_parts_for_test(
                 SurfaceFrameStatus::Submitted,
                 stamps,
             )),
             &mailbox,
-            &redraw_tx,
-            &AtomicBool::new(false),
+            &WakeSlot::new(),
             &ScriptedClock::new([dequeued_at]),
             &collector,
             &RenderTimings::observing(Arc::clone(&timings)),
@@ -1136,12 +1077,10 @@ mod tests {
             .expect("mailbox is live");
         mailbox.shutdown();
         let timings = observed_timings();
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         render_loop_with_clock(
             FixedOutcomePresenter(outcome),
             &mailbox,
-            &redraw_tx,
-            &AtomicBool::new(false),
+            &WakeSlot::new(),
             &ScriptedClock::new([dequeued_at]),
             &collector,
             &RenderTimings::observing(Arc::clone(&timings)),
@@ -1266,15 +1205,13 @@ mod tests {
 
         let mut stamps = RenderStageStamps::new();
         stamps.present_called = Some(present_called_at);
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         render_loop_with_clock(
             FixedOutcomePresenter(SurfaceFrameOutcome::from_parts_for_test(
                 SurfaceFrameStatus::Submitted,
                 stamps,
             )),
             &mailbox,
-            &redraw_tx,
-            &AtomicBool::new(false),
+            &WakeSlot::new(),
             &ScriptedClock::new([dequeued_at]),
             &collector,
             &render_timings,
@@ -1339,7 +1276,6 @@ mod tests {
         let timings = observed_timings();
         let (dequeued_tx, dequeued_rx) = std_mpsc::channel();
         let (release_tx, release_rx) = std_mpsc::channel();
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         let loop_mailbox = Arc::clone(&mailbox);
         let loop_collector = Arc::clone(&collector);
         let loop_timings = RenderTimings::observing(Arc::clone(&timings));
@@ -1350,8 +1286,7 @@ mod tests {
                     release_rx,
                 },
                 &loop_mailbox,
-                &redraw_tx,
-                &AtomicBool::new(false),
+                &WakeSlot::new(),
                 &SystemFrameClock,
                 &loop_collector,
                 &loop_timings,
@@ -1409,12 +1344,10 @@ mod tests {
             .set_stamp(FrameStage::ProduceStart, Instant::now());
         mailbox.publish(frame, &collector).expect("mailbox is live");
         mailbox.shutdown();
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         render_loop_with_clock(
             FixedPresenter(SurfaceFrameStatus::Submitted),
             &mailbox,
-            &redraw_tx,
-            &AtomicBool::new(false),
+            &WakeSlot::new(),
             &ScriptedClock::new([Instant::now()]),
             &collector,
             &RenderTimings::default(),
@@ -1460,14 +1393,12 @@ mod tests {
             .expect("mailbox is live");
         mailbox.shutdown();
         let timings = observed_timings();
-        let (redraw_tx, _redraw_rx) = mpsc::channel(1);
         render_loop_with_clock(
             GpuReportingPresenter {
                 pending: Vec::new(),
             },
             &mailbox,
-            &redraw_tx,
-            &AtomicBool::new(false),
+            &WakeSlot::new(),
             &ScriptedClock::new([Instant::now()]),
             &collector,
             &RenderTimings::observing(Arc::clone(&timings)),

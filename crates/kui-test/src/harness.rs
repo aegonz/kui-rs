@@ -65,7 +65,7 @@ pub struct RealizedGridCell {
 /// between.
 pub struct Harness {
     container: ViewContainer,
-    /// Tokio runtime plus redraw channel. The harness uses it to advance
+    /// Tokio runtime plus wake slot. The harness uses it to advance
     /// tokio's paused clock (`advance_time`) so production-spawned
     /// `tokio::time::sleep` futures (tooltip delay, scrollbar idle fade,
     /// caret-blink wake schedule) wake at the right virtual time.
@@ -242,7 +242,7 @@ impl HarnessBuilder {
         let runtime = TestRuntime::new();
         let factory: ViewFactory = Box::new(view_factory);
         let handle = runtime.runtime.handle().clone();
-        let tx = runtime.redraw_tx.clone();
+        let tx = Arc::clone(&runtime.wake);
 
         // Install the layout-overflow sink BEFORE constructing the container,
         // so the harness owns it. When the debug overlay is enabled (the

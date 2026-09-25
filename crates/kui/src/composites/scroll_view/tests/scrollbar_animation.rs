@@ -324,7 +324,7 @@ fn all_scrollbar_animators_are_paint_only() {
 fn animated_field_detach_stops_old_scheduler_and_remounts_cleanly() {
     let t0 = Instant::now();
     let old_clock = Arc::new(FakeAnimationClock::new(t0));
-    let (old_tx, _old_rx) = mpsc::channel(8);
+    let old_tx = crate::app::wake::WakeSlot::new();
     let old_binding = SchedulerBinding::new(old_clock as Arc<dyn AnimationClock>, old_tx);
     let old_registry = Arc::new(DirtyRegistry::new());
     let host_id = crate::interaction::ElementId::new();
@@ -360,7 +360,7 @@ fn animated_field_detach_stops_old_scheduler_and_remounts_cleanly() {
 
     let remount_time = t0 + Duration::from_millis(150);
     let new_clock = Arc::new(FakeAnimationClock::new(remount_time));
-    let (new_tx, _new_rx) = mpsc::channel(8);
+    let new_tx = crate::app::wake::WakeSlot::new();
     let new_binding = SchedulerBinding::new(new_clock as Arc<dyn AnimationClock>, new_tx);
     let new_registry = Arc::new(DirtyRegistry::new());
     animator.attach_explicit(
@@ -393,6 +393,7 @@ fn mounted_scroll_view() -> (
     Arc<DirtyRegistry>,
     tokio::runtime::Runtime,
     Instant,
+    Arc<crate::app::wake::WakeSlot>,
 ) {
     let env = Environment::new();
     let harness = crate::test_redraw::test_redraw_harness();
@@ -403,8 +404,8 @@ fn mounted_scroll_view() -> (
 
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0));
-    let (tx, _rx) = mpsc::channel(8);
-    let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
+    let tx = crate::app::wake::WakeSlot::new();
+    let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, Arc::clone(&tx));
     let registry = Arc::new(DirtyRegistry::new());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -423,7 +424,7 @@ fn mounted_scroll_view() -> (
         crate::layout::BoxConstraints::tight(Size::new(200.0, 200.0)),
         &mut layout_ctx,
     );
-    (element, binding, registry, runtime, t0)
+    (element, binding, registry, runtime, t0, tx)
 }
 
 /// Audit H9: all scrollbar animator values feed `render()` through the shared
@@ -432,7 +433,7 @@ fn mounted_scroll_view() -> (
 /// tick of every scrollbar animation.
 #[test]
 fn scrollbar_fade_tick_marks_paint_only_not_rebuild() {
-    let (mut element, binding, registry, _runtime, t0) = mounted_scroll_view();
+    let (mut element, binding, registry, _runtime, t0, _wake) = mounted_scroll_view();
     let host_id = element.id;
     let _ = registry.drain_all();
 
@@ -465,7 +466,7 @@ fn scrollbar_fade_tick_marks_paint_only_not_rebuild() {
 /// coordination ancestor on every hover-animation tick.
 #[test]
 fn strip_thickness_tick_marks_paint_only_without_layout() {
-    let (mut element, binding, registry, _runtime, t0) = mounted_scroll_view();
+    let (mut element, binding, registry, _runtime, t0, _wake) = mounted_scroll_view();
     let host_id = element.id;
     let _ = registry.drain_all();
 
@@ -495,7 +496,7 @@ fn strip_thickness_tick_marks_paint_only_without_layout() {
 /// re-aims the same registration.
 #[test]
 fn a_fired_idle_fade_registration_is_re_aimed_by_new_scroll_activity() {
-    let (mut element, binding, _registry, _runtime, t0) = mounted_scroll_view();
+    let (mut element, binding, _registry, _runtime, t0, _wake) = mounted_scroll_view();
     element.scrollbar_visibility = ScrollbarVisibility::Auto;
     element.shared.lock().visibility = ScrollbarVisibility::Auto;
     element.note_scroll_change(t0);
@@ -539,14 +540,14 @@ fn a_fired_idle_fade_registration_is_re_aimed_by_new_scroll_activity() {
 /// registration.
 #[test]
 fn momentum_registers_on_its_first_run_and_resumes_the_same_registration() {
-    let (mut element, binding, _registry, _runtime, t0) = mounted_scroll_view();
+    let (mut element, binding, _registry, _runtime, t0, wake) = mounted_scroll_view();
     let bounds = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
     assert!(
         element.momentum_ticker.is_none(),
         "a mount registers nothing"
     );
     assert_eq!(binding.registration_cell_count(), 0);
-    assert!(!binding.has_scheduled_frame(), "a mount wakes nothing");
+    assert!(wake.take().is_empty(), "a mount wakes nothing");
 
     flick_through(&mut element, bounds, t0, -60.0);
     assert!(element.is_momentum_active());
@@ -594,7 +595,7 @@ fn momentum_registers_on_its_first_run_and_resumes_the_same_registration() {
 /// the LAST layout pass for the whole fade (a visually frozen fade).
 #[test]
 fn render_refreshes_shared_scrollbar_visuals_without_a_layout_pass() {
-    let (mut element, binding, _registry, _runtime, t0) = mounted_scroll_view();
+    let (mut element, binding, _registry, _runtime, t0, _wake) = mounted_scroll_view();
 
     element.scrollbar_track_alpha.set_target(
         1.0,

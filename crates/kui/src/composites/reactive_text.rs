@@ -576,7 +576,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let price = Observable::new(100.0_f32);
         let price_for_factory = price.clone();
         let factory: ViewFactory = Box::new(move || {
@@ -637,7 +637,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let price = Observable::new(100.0_f32);
         let price_for_factory = price.clone();
         let factory_runs = Arc::new(AtomicUsize::new(0));

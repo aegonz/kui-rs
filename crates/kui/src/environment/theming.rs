@@ -656,12 +656,12 @@ mod tests {
     fn selection_changes_notify_redraw_subscribers() {
         let controller = controller();
         let h = crate::test_redraw::test_redraw_harness();
-        let mut rx = h.rx;
+        let rx = h.wake;
         let _theme_signal = controller.attach_redraw_signal(h.signal);
 
         controller.set_palette(Palette::B);
 
-        assert!(rx.try_recv().is_ok());
+        assert!(!rx.take().is_empty());
     }
 
     #[test]

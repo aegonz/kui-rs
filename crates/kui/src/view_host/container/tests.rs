@@ -22,7 +22,6 @@ use crate::text::TextMeasurer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc as tokio_mpsc;
 
 mod accessibility;
 mod accessibility_actions;
@@ -58,13 +57,13 @@ mod text_field;
 mod tooltips;
 mod wrapper_dispatch;
 
-/// Create test runtime handle and redraw channel.
-fn test_runtime_and_channel() -> (tokio::runtime::Handle, tokio_mpsc::Sender<()>) {
+/// Create test runtime handle and wake slot.
+fn test_runtime_and_channel() -> (tokio::runtime::Handle, Arc<crate::app::wake::WakeSlot>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (tx, _rx) = tokio_mpsc::channel(1);
+    let tx = crate::app::wake::WakeSlot::new();
     (runtime.handle().clone(), tx)
 }
 
@@ -392,7 +391,7 @@ fn test_container_new() {
 fn full_tree_reconcile_requests_name_their_environment_cause() {
     let factory: ViewFactory = Box::new(|| Box::new(Empty));
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let tx = crate::app::wake::WakeSlot::new();
     let mut container = ViewContainer::new(factory, runtime.handle().clone(), tx);
 
     assert!(container.needs_rebuild());
@@ -411,7 +410,7 @@ fn full_tree_reconcile_requests_name_their_environment_cause() {
 fn resize_only_forces_root_reconcile_when_size_class_changes() {
     let factory: ViewFactory = Box::new(|| Box::new(Empty));
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let tx = crate::app::wake::WakeSlot::new();
     let mut container = ViewContainer::new(factory, runtime.handle().clone(), tx);
     container.rebuild();
 

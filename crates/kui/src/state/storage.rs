@@ -667,7 +667,7 @@ mod tests {
     }
 
     fn test_registry_and_channel() -> (Arc<DirtyRegistry>, RedrawSignal) {
-        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let tx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(crate::animation::SystemAnimationClock)
             as Arc<dyn crate::animation::AnimationClock>;
         let scheduler = crate::scheduler::SchedulerBinding::new(clock, tx);

@@ -28,7 +28,6 @@ use kui::animation::{
 };
 use kui::frame::{Activity, ControlFlow, FOREGROUND, FrameInfo, FrameKind, Lane, SlotIndex};
 use kui::scheduler::SchedulerBinding;
-use tokio::sync::mpsc;
 
 mod common;
 use common::iter_custom_tracked;
@@ -41,9 +40,9 @@ static ALLOCATOR: SystemCountingAllocator = SystemCountingAllocator::system();
 /// `StateStorage` / `StateRef` plumbing — animation paths don't need
 /// state-storage scaffolding.
 fn fresh_scheduler() -> Arc<SchedulerBinding> {
-    let (redraw_tx, _redraw_rx) = mpsc::channel(16);
+    let wake = kui::app::wake::WakeSlot::new();
     let clock = Arc::new(SystemAnimationClock) as Arc<dyn AnimationClock>;
-    SchedulerBinding::new(clock, redraw_tx)
+    SchedulerBinding::new(clock, wake)
 }
 
 /// `Tween<f32>::lerp` — hot-path single-sample cost. Locks the begin

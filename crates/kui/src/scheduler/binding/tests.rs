@@ -3,29 +3,27 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-
 use crate::animation::{AnimationClock, FakeAnimationClock};
 use crate::frame::{Activity, ControlFlow, Lane};
 use crate::interaction::ElementId;
 
 use super::SchedulerBinding;
 
-fn make_binding() -> (Arc<SchedulerBinding>, mpsc::Receiver<()>) {
-    let (tx, rx) = mpsc::channel(8);
+fn make_binding() -> (Arc<SchedulerBinding>, Arc<crate::app::wake::WakeSlot>) {
+    let tx = crate::app::wake::WakeSlot::new();
     let clock = Arc::new(FakeAnimationClock::new(Instant::now())) as Arc<dyn AnimationClock>;
-    (SchedulerBinding::new(clock, tx), rx)
+    (SchedulerBinding::new(clock, Arc::clone(&tx)), tx)
 }
 
 /// ADR-047 rule 2: registering wakes the host so it can fire, but only a
 /// firing is demand.
 #[test]
 fn registering_wakes_the_host_but_is_not_demand() {
-    let (binding, mut rx) = make_binding();
+    let (binding, rx) = make_binding();
     let _paint = binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
         ControlFlow::Continue
     });
-    assert!(rx.try_recv().is_ok(), "registration wakes the host");
+    assert!(!rx.take().is_empty(), "registration wakes the host");
     let paused = binding.on_frame(Lane::Layout, Activity::Essential, None, |_| {
         ControlFlow::Continue
     });
@@ -37,19 +35,22 @@ fn registering_wakes_the_host_but_is_not_demand() {
         "a paused registration is registered, not fired"
     );
     binding.recycle(fired);
+    let _ = rx.take();
     paused.resume();
-    assert!(binding.has_scheduled_frame(), "resuming wakes the host");
+    assert!(!rx.take().is_empty(), "resuming wakes the host");
 }
 
+/// `fire` stamps the slot's frame time. It clears no wake latch: V1 deleted
+/// it, and the window task drains the `WakeSlot` itself.
 #[test]
-fn fire_stamps_the_frame_time_and_clears_the_scheduled_flag() {
-    let (binding, _rx) = make_binding();
+fn fire_stamps_the_frame_time() {
+    let (binding, rx) = make_binding();
     binding.request_frame(Lane::Paint);
-    assert!(binding.has_scheduled_frame());
+    assert!(rx.take().contains(crate::app::wake::WakeReason::PAINT));
     let t = binding.current_frame_time() + Duration::from_millis(16);
     let _ = binding.fire_at(t);
     assert_eq!(binding.current_frame_time(), t);
-    assert!(!binding.has_scheduled_frame());
+    assert!(rx.take().is_empty(), "firing wakes nothing");
 }
 
 #[test]
@@ -163,4 +164,37 @@ fn frame_interval_below_floor_is_lifted_to_the_floor() {
     }
     binding.set_frame_interval(Duration::from_micros(100));
     assert_eq!(binding.frame_interval(), super::MIN_FRAME_INTERVAL);
+}
+
+#[test]
+fn a_frame_request_signals_its_lane_on_the_wake_slot() {
+    use kui_frame::Lane;
+
+    use crate::app::wake::{WakeReason, WakeSlot};
+
+    let wake = WakeSlot::new();
+    let clock = std::sync::Arc::new(crate::animation::FakeAnimationClock::new(
+        std::time::Instant::now(),
+    )) as std::sync::Arc<dyn crate::animation::AnimationClock>;
+    let binding = SchedulerBinding::new(clock, std::sync::Arc::clone(&wake));
+    binding.redraw_signal().notify(Lane::Layout);
+    binding.redraw_signal().notify(Lane::Layout);
+    let taken = wake.take();
+    assert!(
+        taken.contains(WakeReason::LAYOUT),
+        "the request carries its lane"
+    );
+    assert!(!taken.contains(WakeReason::PAINT));
+    assert!(
+        wake.take().is_empty(),
+        "repeated requests coalesce into one wake"
+    );
+    // A dirty-registry edge or a registration change wakes with no lane.
+    binding.redraw_signal().wake();
+    let taken = wake.take();
+    assert!(taken.contains(WakeReason::STATE));
+    assert!(
+        taken.lanes().is_empty(),
+        "a no-lane wake is not a lane request"
+    );
 }

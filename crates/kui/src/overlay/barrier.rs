@@ -625,8 +625,8 @@ mod tests {
 
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (redraw_tx, _redraw_rx) = tokio::sync::mpsc::channel(8);
-        let scheduler = SchedulerBinding::new(clock, redraw_tx);
+        let wake = crate::app::wake::WakeSlot::new();
+        let scheduler = SchedulerBinding::new(clock, wake);
         let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
         let mut barrier = BarrierElement::new(Some(Color::rgba(0, 0, 0, 0x99)), true);
         barrier.on_mount(&mut mount_ctx);
@@ -668,7 +668,7 @@ mod tests {
 
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
         let runtime = tokio::runtime::Handle::current();

@@ -352,7 +352,7 @@ mod tests {
         t0: Instant,
     ) -> (Arc<SchedulerBinding>, PulseOpacityElement) {
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
         let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone())
@@ -547,7 +547,7 @@ mod tests {
         // A scheduler whose frames we pump by hand via `fire_at`.
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
         let runtime = tokio::runtime::Handle::current();
@@ -627,7 +627,7 @@ mod tests {
 
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
         let runtime = tokio::runtime::Handle::current();
@@ -711,7 +711,7 @@ mod tests {
 
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
         let runtime = tokio::runtime::Handle::current();

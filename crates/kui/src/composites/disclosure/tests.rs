@@ -477,8 +477,8 @@ async fn disclosure_caret_uses_resolved_motion_spec() {
 
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-    let (redraw_tx, _redraw_rx) = tokio::sync::mpsc::channel(8);
-    let scheduler = SchedulerBinding::new(clock, redraw_tx);
+    let wake = crate::app::wake::WakeSlot::new();
+    let scheduler = SchedulerBinding::new(clock, wake);
     let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
     AnyElement::on_mount(&mut element, &mut mount_ctx);
     expanded.set(true);

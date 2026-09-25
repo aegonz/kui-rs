@@ -6,8 +6,6 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
-#[cfg(test)]
-use tokio::sync::mpsc;
 
 #[cfg(any(test, feature = "test-introspection"))]
 use crate::interaction::ElementId;
@@ -886,7 +884,7 @@ mod tests {
     }
 
     fn test_registry_and_channel() -> (Arc<DirtyRegistry>, RedrawSignal) {
-        let (tx, _rx) = mpsc::channel(16);
+        let tx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(crate::animation::SystemAnimationClock)
             as Arc<dyn crate::animation::AnimationClock>;
         let scheduler = crate::scheduler::SchedulerBinding::new(clock, tx);
@@ -1083,10 +1081,10 @@ mod tests {
 
     #[test]
     fn dropping_exact_lease_stops_dirty_marks_and_redraws() {
-        let (tx, mut rx) = mpsc::channel(16);
+        let tx = crate::app::wake::WakeSlot::new();
         let clock = Arc::new(crate::animation::SystemAnimationClock)
             as Arc<dyn crate::animation::AnimationClock>;
-        let scheduler = crate::scheduler::SchedulerBinding::new(clock, tx);
+        let scheduler = crate::scheduler::SchedulerBinding::new(clock, Arc::clone(&tx));
         let signal = scheduler.redraw_signal();
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(signal.clone()));
         let id = ElementId::new();
@@ -1099,7 +1097,7 @@ mod tests {
 
         assert!(!registry.has_dirty());
         assert!(
-            rx.try_recv().is_err(),
+            tx.take().is_empty(),
             "a detached exact route must not wake the render loop"
         );
     }

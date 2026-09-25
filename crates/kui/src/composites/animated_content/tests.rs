@@ -9,8 +9,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-
 use super::{AnimatedContent, AnimatedContentElement};
 use crate::animation::{
     Animation, AnimationClock, AnimationController, AnimationExt, AnimationPolicy, AnimationSpec,
@@ -65,7 +63,7 @@ struct TestRig {
 fn make_rig() -> TestRig {
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0));
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
     TestRig { binding, t0 }
 }
@@ -690,8 +688,6 @@ struct TabRig {
     harness: crate::test_redraw::TestRedrawHarness,
     runtime: tokio::runtime::Runtime,
     binding: Arc<SchedulerBinding>,
-    /// Keeps the binding's redraw channel open for the rig's lifetime.
-    _rx: tokio::sync::mpsc::Receiver<()>,
     t0: Instant,
     data: Observable<u32>,
     element: AnimatedContentElement<&'static str>,
@@ -706,7 +702,7 @@ fn tab_rig() -> TabRig {
         .unwrap();
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0));
-    let (tx, rx) = mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
     let data = Observable::new(0_u32);
 
@@ -721,7 +717,6 @@ fn tab_rig() -> TabRig {
         harness,
         runtime,
         binding,
-        _rx: rx,
         t0,
         data,
         element,

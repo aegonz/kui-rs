@@ -41,10 +41,8 @@
 //! is owned and `Send`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use winit::window::Window;
 
@@ -85,11 +83,9 @@ pub struct WindowTaskConfig {
     pub container: ViewContainer,
     /// Receiver for events from main thread.
     pub event_rx: WindowEventRx,
-    /// Receiver for redraw requests from async tasks.
-    pub redraw_rx: mpsc::Receiver<()>,
-    /// Sender side of the redraw channel, cloned for the render thread so
-    /// it can request a re-produce after a transiently skipped present.
-    pub redraw_tx: mpsc::Sender<()>,
+    /// The window's wake slot: the scheduler binding and the render thread
+    /// signal it.
+    pub wake: Arc<super::wake::WakeSlot>,
     /// Sender for main-thread commands.
     pub command_tx: AppCommandTx,
     /// Initial window size.
@@ -171,8 +167,9 @@ pub struct WindowTask {
     /// Receiver for events from the main thread.
     event_rx: WindowEventRx,
 
-    /// Receiver for redraw requests from async tasks.
-    redraw_rx: mpsc::Receiver<()>,
+    /// The window's wake slot: the scheduler binding and the render thread
+    /// signal it.
+    wake: Arc<super::wake::WakeSlot>,
 
     /// Sender for main-thread commands.
     command_tx: AppCommandTx,
@@ -266,16 +263,15 @@ pub struct WindowTask {
     /// Transitional slot counter for `FrameInfo`, until loop-input's
     /// FrameScheduler assigns link slots.
     frame_slot: u64,
-    /// Shared with the render thread (audits C4 + C6): set there — BEFORE
-    /// the redraw ping — when a transiently skipped present needs a
-    /// re-produce, consumed here once per produce attempt as the
-    /// `present_retry` frame rider. The retry frame is clean by
-    /// construction (the produced snapshot was lost at present; the tree
-    /// didn't change), so without this rider the wake would have no demand
-    /// and the render thread's retry latch — cleared only by a
-    /// returned present submission — would never ping again: permanently stale
-    /// content.
-    present_retry: Arc<AtomicBool>,
+    /// Set from the render thread's `WakeReason::RETRY` bit (audits C4 +
+    /// C6) when a transiently skipped present needs a re-produce, consumed
+    /// here once per produce attempt as the `present_retry` frame rider. The
+    /// retry frame is clean by construction (the produced snapshot was lost
+    /// at present; the tree didn't change), so without this rider the wake
+    /// would have no demand and the render thread's retry latch — cleared
+    /// only by a returned present submission — would never signal again:
+    /// permanently stale content.
+    present_retry: bool,
     /// Keeps this window's FrameTimings discoverable through
     /// `kui::metrics::window_timings` for the window's lifetime. Dropping it
     /// unregisters the window. The render thread holds its own `Arc`.
@@ -362,8 +358,7 @@ impl WindowTask {
             surface,
             mut container,
             event_rx,
-            redraw_rx,
-            redraw_tx,
+            wake,
             command_tx,
             size,
             default_font_family,
@@ -394,12 +389,11 @@ impl WindowTask {
         let available_present_modes = compositor.available_present_modes().to_vec();
         // Move the compositor to its dedicated render thread. Surface
         // creation already happened on the main thread; this is the single
-        // hand-off across the thread boundary. The redraw sender lets the
+        // hand-off across the thread boundary. The wake slot lets the
         // render thread request a re-produce after a transiently skipped
         // present (the skipped frame's content would otherwise be lost
-        // until an unrelated event); the shared flag tags those pings so
-        // the retry frame always has demand (audit C4+C6).
-        let present_retry = Arc::new(AtomicBool::new(false));
+        // until an unrelated event); its `RETRY` bit tags that wake so the
+        // retry frame always has demand (audit C4+C6).
         #[cfg(feature = "metrics")]
         let timings = Arc::new(crate::metrics::WindowTimings::new(
             session_id,
@@ -410,13 +404,7 @@ impl WindowTask {
         let render_timings = RenderTimings::observing(Arc::clone(&timings));
         #[cfg(not(feature = "metrics"))]
         let render_timings = RenderTimings::default();
-        let render_thread = RenderThread::spawn(
-            compositor,
-            id,
-            redraw_tx,
-            Arc::clone(&present_retry),
-            render_timings,
-        );
+        let render_thread = RenderThread::spawn(compositor, id, Arc::clone(&wake), render_timings);
 
         Self {
             id,
@@ -426,7 +414,7 @@ impl WindowTask {
             available_present_modes,
             container,
             event_rx,
-            redraw_rx,
+            wake,
             command_tx,
             size,
             scale_factor: 1.0,
@@ -453,7 +441,7 @@ impl WindowTask {
             activity: FOREGROUND,
             frame_slot: 0,
             last_frame_at: Instant::now(),
-            present_retry,
+            present_retry: false,
             #[cfg(feature = "metrics")]
             _timings_registration: crate::metrics::register_window_timings(&timings),
             #[cfg(feature = "metrics")]
@@ -614,7 +602,7 @@ impl WindowTask {
     ///
     /// Each iteration:
     /// 1. Block on whichever fires first: shutdown, an input event, a
-    ///    `redraw_rx` request, or the next registration deadline.
+    ///    `WakeSlot` signal, or the next registration deadline.
     /// 2. Apply updates from the woken branch.
     /// 3. If `needs_render` (and not occluded, and not rate-capped), run
     ///    `render_frame()`, which records a
@@ -665,8 +653,8 @@ impl WindowTask {
             // registration is due at a known future instant, wake then.
             // If `needs_render` is set, fall through immediately (zero
             // sleep) so the loop iterates and renders. If nothing is
-            // pending, block on the event/redraw channels indefinitely —
-            // zero CPU when idle.
+            // pending, block on the event channel and the wake slot
+            // indefinitely — zero CPU when idle.
             // Compute the wake target through the produce-loop rate cap.
             // `next_due_at` is queried only when idle (preserving the original
             // fast path). `produce_wake` returns `None` to fall through and
@@ -707,17 +695,8 @@ impl WindowTask {
                         }
                     }
                 }
-                _ = self.redraw_rx.recv() => {
-                    // Redraw requested by async task, scheduler, or the
-                    // render thread's present-retry ping.
-                    self.needs_render = true;
-
-                    // Drain any additional redraw requests (coalesce).
-                    // Coalescing cannot drop render-forcing work: those
-                    // sources latch flags on the binding / shared state,
-                    // not on the channel payload.
-                    let coalesced = drain_pending_redraws(&mut self.redraw_rx);
-                    metrics().record_event_drain(1 + coalesced, 1, coalesced);
+                () = self.wake.wait() => {
+                    self.absorb_wake();
                 }
                 _ = tokio::time::sleep(ticker_wake.unwrap_or(Duration::ZERO)),
                     if ticker_wake.is_some() => {
@@ -825,8 +804,19 @@ impl WindowTask {
             self.process_event(event);
         }
 
-        if drain_pending_redraws(&mut self.redraw_rx) > 0 {
+        self.absorb_wake();
+    }
+
+    /// Fold pending wake reasons into the produce loop's flags. Any reason
+    /// requests a frame; `RETRY` also tags it as a present retry, which the
+    /// clean-frame check must not skip.
+    fn absorb_wake(&mut self) {
+        let reasons = self.wake.take();
+        if !reasons.is_empty() {
             self.needs_render = true;
+        }
+        if reasons.contains(super::wake::WakeReason::RETRY) {
+            self.present_retry = true;
         }
     }
 
@@ -1156,7 +1146,6 @@ impl WindowTask {
     ///    fired, plus the riders, is the frame's demand (ADR-047 rule 2).
     /// 2. With empty demand the wake is clean: nothing is recorded or
     ///    published. Otherwise rebuild → layout → a11y → record → publish.
-    /// 3. `end_frame`: the transitional re-arm, deleted by loop-input.
     ///
     /// Deadline work (tooltip hover dwell, scrollbar idle fade, caret
     /// blink, long-press) is parked frame registrations (`resume_at` or
@@ -1200,7 +1189,7 @@ impl WindowTask {
         // the decision, so a raised flag always renders (audit C4).
         let riders = FrameRiders {
             input: woke_for_input,
-            present_retry: self.present_retry.swap(false, Ordering::AcqRel),
+            present_retry: std::mem::take(&mut self.present_retry),
             pending_marks: self.container.has_pending_dirty()
                 || self.container.dirty_registry().has_layout_changed(),
             geometry: self.pending_geometry.is_some(),
@@ -1210,7 +1199,6 @@ impl WindowTask {
         let demand = frame_demand(fired.lanes, riders);
         scheduler.recycle(fired);
         if demand.is_empty() {
-            scheduler.end_frame();
             self.needs_render = false;
             self.last_frame_at = Instant::now();
             #[cfg(feature = "metrics")]
@@ -1317,23 +1305,16 @@ impl WindowTask {
             record_frame_phase_metrics(stamps, alloc_snapshot_start);
         }
 
-        // The transitional re-arm (transport until loop-input): wake the host
-        // when a registration is due within the next frame interval.
-        {
-            profiling::scope!("kui::end_frame");
-            scheduler.end_frame();
-        }
-        // KUI v2 V0 link slots (write-only): after the post-frame re-arm,
-        // keep demand alive for content already pending, or release a lane
-        // that no wake will follow. A continuing lane was noted in
-        // `stamp_ui_frame`.
+        // KUI v2 V0 link slots (write-only): keep demand alive for content
+        // already pending, or release a lane that no wake will follow. A
+        // continuing lane was noted in `stamp_ui_frame`.
         #[cfg(feature = "metrics")]
         record_post_frame_demand(
             &self.timings,
             after_publish,
             tick_fired,
             self.frame_content_pending_now(),
-            scheduler.has_scheduled_frame(),
+            false,
         );
         // Frame marker used by the optional Puffin CPU profiler.
         // Without a backend feature this macro expands to nothing.
@@ -1425,7 +1406,7 @@ impl WindowTask {
         frame_content_pending(
             self.container.scheduler(),
             self.container.has_pending_dirty(),
-            &self.present_retry,
+            self.present_retry,
             self.pending_geometry.is_some() || self.pending_full_damage.is_some(),
         )
     }
@@ -1541,12 +1522,13 @@ fn ui_frame_timings(
 // An occluded window presents nothing, so its wakes clear demand and the
 // input it consumed.
 //
-// `needs_render` is not demand. The produce loop wakes twice per frame: the
-// scheduler's post-frame re-arm (`end_frame`) pings the window's redraw
-// channel right after every produced or clean-skipped frame, the redraw arm
-// sets `needs_render` whether or not anything will fire, and the rate-cap
-// sleep wake then renders. Counting that `needs_render` as demand read the
-// STATE-13 frozen spinner as about 25% missed slots.
+// `needs_render` is not demand. The produce loop can wake twice per frame: a
+// tick's own mark wakes it through the window's `WakeSlot` right after the
+// produced frame, the wake arm sets `needs_render` whether or not anything
+// will fire, and the rate-cap sleep wake then renders. (V0 also pinged a
+// post-frame re-arm after every frame; V1 deleted it.) Counting that
+// `needs_render` as demand read the STATE-13 frozen spinner as about 25%
+// missed slots.
 //
 // Demand comes only from lanes that fired: ADR-047 rule 2. `render_frame`
 // reads it from `SchedulerBinding::fire`'s `FiredDemand` (`tick_fired`). A
@@ -1639,13 +1621,13 @@ fn ui_frame_timings(
 fn frame_content_pending(
     scheduler: &crate::scheduler::SchedulerBinding,
     has_pending_dirty: bool,
-    present_retry: &AtomicBool,
+    present_retry: bool,
     has_staged_surface_work: bool,
 ) -> bool {
     has_pending_dirty
         || has_staged_surface_work
         || scheduler.has_pending_requests()
-        || present_retry.load(Ordering::Acquire)
+        || present_retry
         || scheduler.registration_stats().firing() > 0
 }
 
@@ -1744,8 +1726,8 @@ fn record_produced_frame(
     ui_frame_timings(frame_id, slot_index, ui, std::mem::take(pending_input))
 }
 
-/// `render_frame`, after the post-frame re-arm (`SchedulerBinding::end_frame`):
-/// settle the demand past the published frame.
+/// `render_frame`, after the publish: settle the demand past the published
+/// frame.
 ///
 /// Content already pending for the next frame ([`frame_content_pending`])
 /// arrived during this frame, so it keeps demand alive from the publish.
@@ -1764,6 +1746,9 @@ fn record_produced_frame(
 /// renders or clean-skips, which bounds the hold. The same flag cannot guard
 /// the lane itself: the last tick's own mark sets it through the registry's
 /// wake.
+///
+/// V1 deleted the re-arm latch; the V0 lane release now reads
+/// `frame_scheduled = false` until Task 12 replaces this block.
 #[cfg(feature = "metrics")]
 fn record_post_frame_demand(
     timings: &crate::metrics::WindowTimings,
@@ -1814,14 +1799,6 @@ fn frame_demand(fired: FrameDemand, riders: FrameRiders) -> FrameDemand {
         demand.insert(Lane::Paint);
     }
     demand
-}
-
-fn drain_pending_redraws(redraw_rx: &mut mpsc::Receiver<()>) -> u64 {
-    let mut drained = 0;
-    while redraw_rx.try_recv().is_ok() {
-        drained += 1;
-    }
-    drained
 }
 
 // Devtools request/receiver aliases used by the `select!` arm. Defined in both
@@ -1949,7 +1926,7 @@ const fn produce_frame_kind(initial: bool, woke_for_input: bool, resized: bool) 
 ///   `frame_interval` rather than spinning.
 /// - Idle → sleep until the next scheduler deadline (`next_due_at`) but never
 ///   sooner than the cap; `None` when nothing is scheduled (the loop then
-///   blocks on its event/redraw channels — zero CPU when idle).
+///   blocks on its event channel and wake slot — zero CPU when idle).
 #[inline]
 fn produce_wake(
     now: Instant,
@@ -1974,6 +1951,7 @@ fn produce_wake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use wgpu::PresentMode;
 
     #[cfg(feature = "devtools")]
@@ -2213,16 +2191,16 @@ mod tests {
         /// Whether the last wake fired a lane (`!FiredDemand::is_empty()`).
         #[cfg(feature = "metrics")]
         tick_fired: bool,
-        /// The scheduler's redraw pings, for [`ProduceLoop`].
-        #[cfg(feature = "metrics")]
-        redraw_rx: mpsc::Receiver<()>,
+        /// The window's wake slot, which the scheduler signals. Each wake
+        /// takes it before firing, as `run` does before `render_frame`.
+        wake: Arc<crate::app::wake::WakeSlot>,
     }
 
     fn producer_sim() -> ProducerSim {
         let t0 = Instant::now();
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
-        let (tx, _redraw_rx) = mpsc::channel(16);
-        let binding = SchedulerBinding::new(clock, tx);
+        let tx = crate::app::wake::WakeSlot::new();
+        let binding = SchedulerBinding::new(clock, Arc::clone(&tx));
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(binding.redraw_signal()));
         ProducerSim {
             binding,
@@ -2231,8 +2209,7 @@ mod tests {
             now: t0,
             #[cfg(feature = "metrics")]
             tick_fired: false,
-            #[cfg(feature = "metrics")]
-            redraw_rx: _redraw_rx,
+            wake: tx,
         }
     }
 
@@ -2246,10 +2223,10 @@ mod tests {
                 .endless()
         }
 
-        /// One producer wake at `at`, mirroring `render_frame`: fire the
-        /// registry, consume the retry flag, derive the frame demand, and run
-        /// the transitional re-arm. Returns `true` when the frame would record
-        /// and publish.
+        /// One producer wake at `at`, mirroring `run` and `render_frame`: take
+        /// the wake slot, fire the registry, consume the retry flag and derive
+        /// the frame demand. Returns `true` when the frame would record and
+        /// publish.
         ///
         /// The neutrality golden built on this covers publish decisions only.
         /// Review covers where production places its instrumentation calls,
@@ -2257,6 +2234,7 @@ mod tests {
         /// are unchanged.
         fn wake_at(&mut self, at: Instant, woke_for_input: bool) -> bool {
             self.now = at;
+            let _ = self.wake.take();
             let fired = self.binding.fire(
                 &frame_info_at(0, at, Duration::from_millis(8), FrameKind::Animation),
                 &FOREGROUND,
@@ -2273,7 +2251,6 @@ mod tests {
             };
             let publish = !frame_demand(fired.lanes, riders).is_empty();
             self.binding.recycle(fired);
-            self.binding.end_frame();
             if publish {
                 // A published frame consumes the registry, as the container's
                 // rebuild, layout and paint passes do.
@@ -2550,7 +2527,7 @@ mod tests {
             frame_content_pending(
                 &self.binding,
                 self.registry.has_dirty(),
-                &self.present_retry,
+                self.present_retry.load(Ordering::Acquire),
                 false,
             )
         }
@@ -2607,8 +2584,8 @@ mod tests {
                 a11y_done: now,
                 recorded: after_publish,
             };
-            // `stamp_ui_frame`, then the pending-content keep-alive after the
-            // post-frame re-arm at the end of the publish path.
+            // `stamp_ui_frame`, then the pending-content keep-alive at the end
+            // of the publish path.
             let mut record = record_produced_frame(
                 &self.timings,
                 self.next_frame_id,
@@ -2621,7 +2598,7 @@ mod tests {
                 after_publish,
                 self.tick_fired,
                 self.content_pending(),
-                self.binding.has_scheduled_frame(),
+                false,
             );
             record.set_stamp(
                 FrameStage::PresentCalled,
@@ -2656,8 +2633,8 @@ mod tests {
         );
         assert_eq!(with, NEUTRALITY_GOLDEN);
         assert_eq!(
-            instrumented.binding.has_scheduled_frame(),
-            plain.binding.has_scheduled_frame()
+            instrumented.wake.take().is_empty(),
+            plain.wake.take().is_empty()
         );
         let publishes = with.iter().filter(|published| **published).count() as u64;
         assert_eq!(
@@ -2677,7 +2654,7 @@ mod tests {
             frame_content_pending(
                 &sim.binding,
                 sim.registry.has_dirty(),
-                &sim.present_retry,
+                sim.present_retry.load(Ordering::Acquire),
                 false,
             )
         };
@@ -2700,7 +2677,7 @@ mod tests {
         assert!(frame_content_pending(
             &sim.binding,
             false,
-            &sim.present_retry,
+            sim.present_retry.load(Ordering::Acquire),
             true
         ));
         let _spinner = sim.start_passive_spinner();
@@ -2890,21 +2867,22 @@ mod tests {
     // -----------------------------------------------------------------------
     // Link-slot acceptance on the real two-wake produce loop (KUI v2 V0).
     //
-    // Production wakes twice per frame: the scheduler's post-frame re-arm
-    // (`end_frame`) pings the window's redraw channel right after every
-    // produced or skipped frame (the redraw arm; rate-capped, so it renders
-    // nothing), and the rate-cap sleep wake then renders. Each attempt below
-    // replays both wakes through the production helpers.
+    // Production can wake twice per frame: a signal on the window's
+    // `WakeSlot` after a produced or skipped frame (a tick's own mark; the
+    // wake arm, rate-capped, so it renders nothing), and the rate-cap sleep
+    // wake that then renders. V1 deleted the post-frame re-arm that pinged
+    // after every frame. Each attempt below replays both wakes through the
+    // production helpers.
     // -----------------------------------------------------------------------
 
-    /// Render-frame end to the redraw-arm wake the re-arm ping causes.
+    /// Render-frame end to the wake-arm wake a post-frame signal causes.
     #[cfg(feature = "metrics")]
     const REDRAW_ARM_LAG: Duration = Duration::from_micros(350);
 
     #[cfg(feature = "metrics")]
     impl ProducerSim {
         /// One produce attempt at `start` (the rate-cap sleep wake and its
-        /// render), then the redraw-arm wake when a frame is scheduled.
+        /// render), then the wake-arm wake when the wake slot was signalled.
         fn two_wake_attempt(
             &mut self,
             observer: &mut TimingsObserver,
@@ -2912,7 +2890,7 @@ mod tests {
             woke_for_input: bool,
         ) -> bool {
             let published = self.observed_wake(start, woke_for_input, observer);
-            if self.binding.has_scheduled_frame() {
+            if !self.wake.take().is_empty() {
                 observer.on_wake(start + observer.ui_duration + REDRAW_ARM_LAG, false);
             }
             published
@@ -2992,12 +2970,9 @@ mod tests {
                 + Self::WAKE_LATENCY
         }
 
-        /// The redraw arm: drain the queued pings.
+        /// The wake arm: take the pending wake reasons.
         fn take_pings(&mut self) -> bool {
-            let mut pinged = false;
-            while self.sim.redraw_rx.try_recv().is_ok() {
-                pinged = true;
-            }
+            let pinged = !self.sim.wake.take().is_empty();
             if pinged {
                 self.now += Self::PING_LAG;
                 self.needs_render = true;
@@ -3137,16 +3112,14 @@ mod tests {
                 }
                 assert!(sim.two_wake_attempt(&mut observer, base + HZ120 * frame, false));
             }
-            let rearmed = sim.binding.has_scheduled_frame();
-            assert_eq!(
-                rearmed, !publish_before_last_tick,
-                "the last tick's own mark notifies only on a clean registry"
-            );
-            if rearmed {
-                // The queued ping's rate-cap wake clean-skips.
+            // V1 deleted the post-frame re-arm and its latch. The last tick's
+            // own mark still wakes the host on a clean registry
+            // (`two_wake_attempt`'s second wake), and that wake's rate-cap
+            // attempt clean-skips. After a publish before the last tick
+            // nothing is queued, and the loop parks.
+            if !publish_before_last_tick {
                 assert!(!sim.two_wake_attempt(&mut observer, base + HZ120 * frames, false));
             }
-            // Otherwise no ping is queued, and the loop parks.
             let end = base + HZ120 * frames + Duration::from_secs(1);
             observer.commit_presents_until(end);
             let counters = observer.timings.link_slot_counters(end);
@@ -3423,16 +3396,6 @@ mod tests {
         assert_eq!(counters.slots_demanded, 0);
         assert_eq!(counters.slots_missed, 0);
         assert_eq!(counters.frames_produced, 0);
-    }
-
-    #[test]
-    fn drain_pending_redraws_counts_and_clears_queued_requests() {
-        let (tx, mut rx) = mpsc::channel(4);
-        tx.try_send(()).expect("first redraw should queue");
-        tx.try_send(()).expect("second redraw should queue");
-
-        assert_eq!(drain_pending_redraws(&mut rx), 2);
-        assert_eq!(drain_pending_redraws(&mut rx), 0);
     }
 
     // The post-present damage lifecycle (clear on present / retain on skip)

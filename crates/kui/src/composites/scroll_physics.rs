@@ -1171,7 +1171,7 @@ mod tests {
     fn attach_state(state: &mut MomentumState, start: Instant) -> Arc<SchedulerBinding> {
         let clock = Arc::new(crate::animation::FakeAnimationClock::new(start))
             as Arc<dyn crate::animation::AnimationClock>;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let tx = crate::app::wake::WakeSlot::new();
         let binding = SchedulerBinding::new(clock, tx);
         state.attach(
             Arc::clone(&binding),

@@ -10,8 +10,6 @@ pub(super) use super::super::*;
 pub(super) use std::sync::Arc;
 pub(super) use std::time::Duration;
 
-pub(super) use tokio::sync::mpsc;
-
 pub(super) use crate::animation::{AnimationClock, FakeAnimationClock};
 pub(super) use crate::component::{Empty, EventTimestamp, PointerGestureEvent, RectView};
 pub(super) use crate::environment::Environment;
@@ -39,7 +37,7 @@ pub(super) fn attach_scrollbar_animators_with_registry(
 ) -> (Arc<SchedulerBinding>, Arc<DirtyRegistry>) {
     let t0 = Instant::now();
     let clock = Arc::new(FakeAnimationClock::new(t0));
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
     let registry = Arc::new(DirtyRegistry::new());
     let id = element.id;
@@ -188,7 +186,7 @@ pub(super) fn make_decay_ready_scroll_view_with_binding()
 -> (ScrollViewElement, Rect, Instant, Arc<SchedulerBinding>) {
     let (mut element, bounds, start) = make_decay_ready_scroll_view();
     let clock = Arc::new(FakeAnimationClock::new(start));
-    let (tx, _rx) = mpsc::channel(8);
+    let tx = crate::app::wake::WakeSlot::new();
     let binding = SchedulerBinding::new(clock as Arc<dyn AnimationClock>, tx);
     let registry = Arc::new(DirtyRegistry::new());
     let id = element.id;
