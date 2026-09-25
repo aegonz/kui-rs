@@ -17,12 +17,16 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use kui_frame::{ActivityPolicy, Admission};
 use parking_lot::Mutex;
 
-use crate::frame::{Activity, ActivityState, FrameDemand, FrameInfo, FrameKind, Lane, SlotIndex};
+use crate::frame::{Activity, ActivityState, FrameDemand, FrameInfo, Lane};
+#[cfg(test)]
+use crate::frame::{FrameKind, SlotIndex};
 use crate::interaction::ElementId;
 
 use super::registration::{FrameCallback, RegistrationCell};
@@ -114,8 +118,9 @@ impl RegistrationStats {
 }
 
 /// A [`FrameInfo`] for the slot that begins at `begin` on a `period` grid and
-/// is presented one period later. The transitional host (until loop-input's
-/// FrameScheduler) and tests build frames with it.
+/// is presented one period later. Tests build frames with it; the window
+/// task's frames come from its `kui_frame::FrameScheduler`.
+#[cfg(test)]
 pub(crate) fn frame_info_at(
     slot: u64,
     begin: Instant,

@@ -12,7 +12,7 @@
 //! binding never re-arms anything.
 
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
@@ -29,15 +29,6 @@ use super::frame_registry::frame_info_at;
 use super::frame_registry::{FiredDemand, FrameRegistry, RegistrationStats};
 use super::registration::FrameRegistration;
 
-/// Default frame interval, used until the host reports a real presentation
-/// cadence. About 60 Hz.
-pub(crate) const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-
-/// Floor on the frame interval. The interval is a display-property hint that
-/// the monitor's reported refresh rate seeds once, at window creation. A
-/// value below 1 ms is nonsensical and indicates a corrupt seed.
-pub(crate) const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(1);
-
 /// Per-window scheduler, shared as `Arc<SchedulerBinding>`.
 pub struct SchedulerBinding {
     inner: SchedulerInner,
@@ -53,8 +44,6 @@ struct SchedulerInner {
     /// The `begin` of the last fired slot, which build, layout and render
     /// read.
     current_frame_time: Mutex<Instant>,
-    /// The monitor's nominal refresh interval: a hint, never measured.
-    frame_interval: Mutex<Duration>,
     /// Typed frame registrations.
     registry: FrameRegistry,
     /// The last `FiredDemand` handed back through `recycle` (PERF-41).
@@ -74,7 +63,6 @@ impl SchedulerBinding {
                 clock,
                 wake,
                 current_frame_time: Mutex::new(now),
-                frame_interval: Mutex::new(DEFAULT_FRAME_INTERVAL),
                 registry: FrameRegistry::new(now),
                 spare: Mutex::new(None),
                 marks: Mutex::new(Weak::new()),
@@ -213,32 +201,6 @@ impl SchedulerBinding {
         self.inner.wake.signal(reason);
     }
 
-    /// Whether a lane request is pending: the V0 link-slot demand probe.
-    #[cfg(feature = "metrics")]
-    pub(crate) fn has_pending_requests(&self) -> bool {
-        self.inner.registry.has_requests()
-    }
-
-    /// The host's frame cadence hint (default about 60 Hz).
-    #[inline]
-    pub fn frame_interval(&self) -> Duration {
-        *self.inner.frame_interval.lock()
-    }
-
-    /// Seed the frame cadence hint from the monitor's reported refresh rate.
-    /// This is a one-shot display hint, never a measurement-feedback channel.
-    ///
-    /// A value below [`MIN_FRAME_INTERVAL`] fails a debug assertion (a corrupt
-    /// monitor seed), and release builds lift it to the floor. There is no
-    /// upper clamp.
-    pub fn set_frame_interval(&self, interval: Duration) {
-        debug_assert!(
-            interval >= MIN_FRAME_INTERVAL,
-            "frame_interval seed {interval:?} is below floor {MIN_FRAME_INTERVAL:?} — corrupt monitor refresh-rate report?",
-        );
-        *self.inner.frame_interval.lock() = interval.max(MIN_FRAME_INTERVAL);
-    }
-
     /// The binding's clock.
     #[inline]
     pub fn clock(&self) -> &Arc<dyn AnimationClock> {
@@ -256,7 +218,12 @@ impl SchedulerBinding {
     #[cfg(test)]
     pub(crate) fn fire_at(&self, begin: Instant) -> FiredDemand {
         self.fire(
-            &frame_info_at(0, begin, self.frame_interval(), FrameKind::Animation),
+            &frame_info_at(
+                0,
+                begin,
+                std::time::Duration::from_micros(8_333),
+                FrameKind::Animation,
+            ),
             &FOREGROUND,
         )
     }
