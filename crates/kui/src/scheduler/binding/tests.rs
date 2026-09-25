@@ -113,6 +113,24 @@ fn next_wake_tracks_due_and_parked_registrations() {
     assert_eq!(binding.registration_stats().finite, 1);
 }
 
+/// A lane request is due now for `next_wake` but not a registration: the
+/// window task sees it as a wake bit (content demand), never as a due
+/// registration.
+#[test]
+fn next_registration_wake_leaves_lane_requests_out() {
+    let (binding, _rx) = make_binding();
+    binding.request_frame(Lane::Paint);
+    assert_eq!(binding.next_wake(), Some(binding.current_frame_time()));
+    assert_eq!(binding.next_registration_wake(), None);
+    let at = binding.current_frame_time() + Duration::from_millis(100);
+    let parked = binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+        ControlFlow::Continue
+    });
+    parked.resume_at(at);
+    assert_eq!(binding.next_registration_wake(), Some(at));
+    assert_eq!(binding.next_wake(), Some(binding.current_frame_time()));
+}
+
 /// A firing marks its target on the attached dirty registry, on its lane.
 #[test]
 fn fire_marks_targets_on_the_attached_registry() {

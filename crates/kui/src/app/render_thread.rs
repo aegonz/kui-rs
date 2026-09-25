@@ -269,8 +269,8 @@ impl PresentFrame for Compositor {
 /// [`Compositor::on_frame_submitted`]); a *transient* skip (lost/outdated
 /// swap chain, acquire timeout, validation failure) additionally signals
 /// `WakeReason::RETRY` — the skipped frame was already consumed from the
-/// mailbox and the producer cleared `needs_render` at publish, so without
-/// the signal nothing would ever re-present the dropped content on an idle
+/// mailbox and its demand was spent when it was produced, so without the
+/// signal nothing would ever re-present the dropped content on an idle
 /// scene. The signal is latched: one retry per failure episode, re-armed by
 /// the next returned present submission, so persistent failures cannot
 /// ping-pong the producer. If the retried present also fails transiently,
@@ -641,8 +641,8 @@ mod tests {
     #[test]
     fn transient_skip_requests_one_reproduce_ping() {
         // The skipped frame's content is otherwise lost: the mailbox is
-        // empty, the producer cleared needs_render at publish, and no OS
-        // event is coming. The loop must ask the producer for a frame.
+        // empty, its demand was spent when it was produced, and no OS event
+        // is coming. The loop must ask the producer for a frame.
         let pings = retries_for_script(vec![
             SurfaceFrameStatus::Skipped(SkipReason::Transient),
             SurfaceFrameStatus::Submitted,

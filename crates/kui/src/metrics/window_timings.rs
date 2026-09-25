@@ -82,19 +82,20 @@ impl WindowTimings {
         GpuTimingStatus::from_u8(self.gpu_status.load(Ordering::Relaxed))
     }
 
-    /// Recorder: the producer loop woke (window task).
+    /// Recorder: the window's frame loop woke (window task).
     #[doc(hidden)]
     pub fn note_wake(&self, at: Instant) {
         self.slots.lock().note_wake(at);
     }
 
-    /// Recorder: whether a frame is pending (window task).
+    /// Recorder: whether demand is pending (window task).
     #[doc(hidden)]
     pub fn note_demand(&self, at: Instant, active: bool) {
         self.slots.lock().note_demand(at, active);
     }
 
-    /// Recorder: the clean-frame gate skipped the wake (window task).
+    /// Recorder: a produce attempt was clean and published nothing (window
+    /// task).
     #[doc(hidden)]
     pub fn note_clean_skip(&self, at: Instant) {
         self.slots.lock().note_clean_skip(at);

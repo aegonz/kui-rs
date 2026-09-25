@@ -122,7 +122,7 @@ impl Compositor {
     /// This is the damage half of the old window-task
     /// `apply_surface_frame_status`; it now lives on the compositor because
     /// the compositor owns the damage state and runs on the render thread.
-    /// The `needs_render` half stays on the UI thread.
+    /// The re-produce half is the render thread's `WakeReason::RETRY`.
     ///
     /// [`composite`]: Self::composite
     /// [`Skipped`]: SurfaceFrameStatus::Skipped

@@ -42,6 +42,7 @@ use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, LATCH_RESERVE, Lane,
     LinkSink, Produce, SchedulerConfig, SchedulerEvent, VsyncSource,
 };
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 use winit::window::Window;
 
@@ -60,9 +61,6 @@ use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 use super::frame_step::{FrameStep, FrameStepParts, StepOutcome, WindowHost};
 use super::render_thread::{RenderThread, RenderTimings};
 use super::wake::{WakeReason, WakeSlot};
-
-/// Refresh period when the creation monitor reports none (120 Hz).
-pub(crate) const DEFAULT_FRAME_PERIOD: Duration = Duration::from_micros(8_333);
 
 /// Configuration for creating a [`WindowTask`].
 ///
@@ -193,7 +191,10 @@ pub struct WindowTask {
     probe: Option<Arc<super::testing::LoopProbe>>,
     #[cfg(feature = "testing")]
     park_delay: Duration,
-    #[cfg(feature = "testing")]
+    /// Demand was noted since the last `Produce`. With `metrics`, a wait
+    /// without it releases link-slot demand; with `testing`, a wait with it
+    /// and no wake armed is the HOST-15 shape.
+    #[cfg(any(feature = "metrics", feature = "testing"))]
     demand_pending: bool,
 
     /// Latency/event-drain policy for this window.
@@ -398,7 +399,7 @@ impl WindowTask {
             probe: None,
             #[cfg(feature = "testing")]
             park_delay: Duration::ZERO,
-            #[cfg(feature = "testing")]
+            #[cfg(any(feature = "metrics", feature = "testing"))]
             demand_pending: false,
         }
     }
@@ -560,9 +561,19 @@ impl WindowTask {
     /// the link thread. The loop waits only when the scheduler has nothing due,
     /// so it never parks with a due frame (HOST-15), and nothing on the frame
     /// path waits on a millisecond-rounded tokio timer (MR-01).
+    ///
+    /// A `Produce` loops without reaching `select!`, so an overrunning window
+    /// (every step longer than its slot) could run `Produce` forever. Each
+    /// `Produce` therefore checks shutdown, a closed event channel ends the
+    /// loop from `try_recv` too, and a second `Produce` with no wait since
+    /// the first yields to the runtime and serves a pending devtools request
+    /// first. A steady window goes `Produce`, `WaitUntil`, wait, and never
+    /// yields.
     pub async fn run(mut self, shutdown: CancellationToken) {
         let mut stashed: Option<WindowEvent> = None;
         let mut woke = false;
+        // A `Produce` ran since the loop last waited.
+        let mut produced = false;
         loop {
             let now = self.clock.now();
             #[cfg(feature = "testing")]
@@ -572,21 +583,41 @@ impl WindowTask {
             if std::mem::take(&mut woke) {
                 self.note_loop_wake(now);
             }
-            if let Some(first) = stashed.take().or_else(|| self.event_rx.try_recv().ok()) {
+            let first = match stashed.take() {
+                Some(event) => Some(event),
+                None => match self.event_rx.try_recv() {
+                    Ok(event) => Some(event),
+                    Err(TryRecvError::Empty) => None,
+                    // Every sender dropped: the window closed.
+                    Err(TryRecvError::Disconnected) => break,
+                },
+            };
+            if let Some(first) = first {
                 self.process_event_batch(first, now);
             }
             self.observe_wake(now);
             self.observe_registrations(now);
             match self.scheduler.step(now) {
                 Decision::Produce(produce) => {
+                    if std::mem::replace(&mut produced, true) {
+                        // The last step overran its slot. Let this worker's
+                        // other tasks run before the next one; the step keeps
+                        // this iteration's sample, so the yield counts in u.
+                        tokio::task::yield_now().await;
+                        self.serve_pending_devtools();
+                    }
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
                     self.produce(&produce, now);
                     continue;
                 }
                 Decision::WaitUntil(at) => self.arm(at),
                 Decision::Idle => {}
             }
+            produced = false;
             self.sync_link();
-            self.before_park();
+            self.before_park(now);
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
@@ -598,16 +629,29 @@ impl WindowTask {
                 // The arm is always present so `select!` parses identically in
                 // both feature states; without `devtools` it never fires.
                 Some(request) = recv_devtools(&mut self.devtools_rx) => {
-                    self.handle_devtools_request(request);
-                    // Injected commands can change the view invisibly to the
-                    // registry: force a Rebuild-lane frame.
-                    self.wake.signal(WakeReason::REBUILD);
+                    self.serve_devtools(request);
                 }
             }
             woke = true;
         }
         self.link.stop();
         self.step.shutdown();
+    }
+
+    /// Execute a devtools request. Injected commands can change the view
+    /// invisibly to the registry, so it forces a Rebuild-lane frame.
+    fn serve_devtools(&mut self, request: DevtoolsRequest) {
+        self.handle_devtools_request(request);
+        self.wake.signal(WakeReason::REBUILD);
+    }
+
+    /// Serve one queued devtools request without waiting (an overrunning
+    /// loop does not reach `select!`).
+    fn serve_pending_devtools(&mut self) {
+        #[cfg(feature = "devtools")]
+        if let Some(request) = self.devtools_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+            self.serve_devtools(request);
+        }
     }
 
     /// Process one event and a bounded number of queued events.
@@ -651,6 +695,7 @@ impl WindowTask {
             probe.wake(
                 reasons.contains(WakeReason::LINK),
                 reasons.contains(WakeReason::DEADLINE),
+                reasons.contains(WakeReason::RETRY),
             );
         }
         if reasons.contains(WakeReason::DEADLINE) {
@@ -689,9 +734,11 @@ impl WindowTask {
     /// asks: `Continue` when one is due now, `WaitUntil(t)` for the earliest
     /// parked one, `Break` when none is active. A due registration makes an
     /// `Animation` frame at the slot start (at L(k) while the pointer is hot);
-    /// the frame step's `fire` runs it.
+    /// the frame step's `fire` runs it. Lane requests are not registrations:
+    /// they arrive as wake bits and wait for L(k) as content demand
+    /// (decision 7, V1-D09).
     fn observe_registrations(&mut self, now: Instant) {
-        let flow = match self.step.container.scheduler().next_wake() {
+        let flow = match self.step.container.scheduler().next_registration_wake() {
             None => ControlFlow::Break,
             Some(at) if at <= now => ControlFlow::Continue,
             Some(at) => ControlFlow::WaitUntil(at),
@@ -704,13 +751,15 @@ impl WindowTask {
 
     /// Run the frame step for a `Produce` decision and report its cost.
     fn produce(&mut self, produce: &Produce, now: Instant) {
-        #[cfg(feature = "testing")]
+        #[cfg(any(feature = "metrics", feature = "testing"))]
         {
             self.demand_pending = false;
         }
         if self.activity.occluded {
-            // An occluded window presents nothing. Un-occlusion stages full
-            // damage and a Geometry demand, which produces the next frame.
+            // Defensive: `FrameScheduler::step` answers `Idle` while
+            // occluded, so this does not run. An occluded window presents
+            // nothing; un-occlusion stages full damage and a Geometry demand,
+            // which produces the next frame.
             return;
         }
         let outcome = self.step.run(produce, now);
@@ -720,6 +769,7 @@ impl WindowTask {
                 slot: produce.info.slot.0,
                 kind: produce.info.kind,
                 at: now,
+                period: produce.info.period,
                 published: matches!(outcome, StepOutcome::Published { .. }),
             });
         }
@@ -763,13 +813,27 @@ impl WindowTask {
         }
     }
 
-    /// Bookkeeping just before the loop waits. With `testing`, report the
-    /// park (demand pending, no deadline armed and the link stopped is the
-    /// HOST-15 shape) and apply the injected delay.
-    fn before_park(&mut self) {
+    /// Bookkeeping just before the loop waits at `now`.
+    ///
+    /// With `metrics`, a wait with no demand noted since the last `Produce`
+    /// releases link-slot demand: a lane the last frame fired keeps demand
+    /// only while its registration stays due (`observe_registrations` notes
+    /// it again each iteration). With `testing`, report the park (demand
+    /// pending in a visible window, no deadline armed and the link stopped
+    /// is the HOST-15 shape) and apply the injected delay.
+    fn before_park(&mut self, now: Instant) {
+        #[cfg(feature = "metrics")]
+        if !self.demand_pending {
+            self.timings.note_demand(now, false);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = now;
         #[cfg(feature = "testing")]
         {
-            let pending_unarmed = self.demand_pending && self.armed.is_none() && !self.link_running;
+            let pending_unarmed = !self.activity.occluded
+                && self.demand_pending
+                && self.armed.is_none()
+                && !self.link_running;
             if let Some(probe) = &self.probe {
                 probe.park(pending_unarmed);
             }
@@ -793,7 +857,7 @@ impl WindowTask {
         }
         #[cfg(not(feature = "metrics"))]
         let _ = now;
-        #[cfg(feature = "testing")]
+        #[cfg(any(feature = "metrics", feature = "testing"))]
         {
             self.demand_pending = true;
         }
@@ -824,10 +888,10 @@ impl WindowTask {
     /// Update the activity state everywhere it is read.
     ///
     /// A change also asks for one produce attempt (demand-api decision 10):
-    /// `next_wake` skips policy-held registrations, so only a `fire` under
-    /// the new state resumes them or repaints their rest state. No lane is
-    /// requested from the step, so the attempt is clean unless something
-    /// fires or marks.
+    /// `next_registration_wake` skips policy-held registrations, so only a
+    /// `fire` under the new state resumes them or repaints their rest state.
+    /// No lane is requested from the step, so the attempt is clean unless
+    /// something fires or marks.
     fn set_activity(&mut self, activity: ActivityState) {
         let changed = activity != self.activity;
         self.activity = activity;
@@ -883,9 +947,10 @@ impl WindowTask {
                     self.timings.note_demand(now, false);
                 } else {
                     // The swap chain's back buffer is stale: repaint fully.
+                    // The Geometry demand produces that frame; no winit
+                    // redraw request (a synchronous main-thread dispatch).
                     self.step.stage_full_damage(FullDamageReason::InitialFrame);
                     self.observe_geometry(now);
-                    self.step.request_host_redraw();
                 }
             }
             WindowEvent::ThemeChanged { scheme } => {

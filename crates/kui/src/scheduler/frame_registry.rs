@@ -321,19 +321,25 @@ impl FrameRegistry {
     /// `due_now` for registrations due every slot and for pending requests.
     /// Paused and policy-paused registrations never wake the host.
     pub(crate) fn next_wake(&self, due_now: Instant) -> Option<Instant> {
-        let earliest = {
-            let cells = self.cells.lock();
-            cells
-                .iter()
-                .filter(|cell| cell.is_active() && !cell.is_policy_paused())
-                .map(|cell| cell.next_at().unwrap_or(due_now))
-                .min()
-        };
+        let earliest = self.next_registration_wake(due_now);
         if self.has_requests() {
             Some(earliest.map_or(due_now, |at| at.min(due_now)))
         } else {
             earliest
         }
+    }
+
+    /// The earliest instant an active registration needs a frame: `due_now`
+    /// for one due every slot, its deadline for a parked one. Lane requests
+    /// are left out. Paused and policy-paused registrations never wake the
+    /// host.
+    pub(crate) fn next_registration_wake(&self, due_now: Instant) -> Option<Instant> {
+        let cells = self.cells.lock();
+        cells
+            .iter()
+            .filter(|cell| cell.is_active() && !cell.is_policy_paused())
+            .map(|cell| cell.next_at().unwrap_or(due_now))
+            .min()
     }
 
     /// Cells in the slab, dropped ones not yet swept included.
@@ -766,6 +772,11 @@ mod tests {
         registry.request_layout(id);
         assert!(registry.has_requests());
         assert_eq!(registry.next_wake(t0), Some(t0));
+        assert_eq!(
+            registry.next_registration_wake(t0),
+            None,
+            "requests are not registrations"
+        );
         let mut out = FiredDemand::default();
         registry.fire(&info(t0), &FOREGROUND, &mut out);
         assert!(out.lanes.contains(Lane::Rebuild));
