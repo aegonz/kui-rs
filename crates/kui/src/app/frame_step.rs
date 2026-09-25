@@ -1,0 +1,691 @@
+//! One production step of a window's frame loop (KUI v2 V1, Q06 cut 1).
+//!
+//! `FrameStep` owns everything a produced frame touches: the view container,
+//! the render-thread handle, staged geometry, damage and present-mode riders,
+//! and the per-frame instrumentation. The window task's loop decides WHEN a
+//! frame runs (a `kui_frame::FrameScheduler` `Produce`); [`FrameStep::run`]
+//! does the WHAT, in order: fire lanes → clean check → apply geometry →
+//! rebuild → layout → host sync → accessibility → record → publish.
+//!
+//! kui-test, the perf harness and the grep gate adopt `FrameStep` in V2;
+//! until then kui-test hand-mirrors this order (`Harness::pump_timed`).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kui_frame::{ActivityState, Clock, FrameDemand, Produce};
+use wgpu::PresentMode;
+use winit::window::{CursorGrabMode, CursorIcon, Window};
+
+use crate::damage::FullDamageReason;
+use crate::event::{AppCommand, AppCommandTx, WindowGeometry};
+use crate::layout::Size;
+use crate::render::PendingWindowGeometry;
+use crate::scene::SceneId;
+use crate::view_host::ViewContainer;
+use crate::window::{WindowId, WindowSessionId, set_focused_element};
+
+use super::render_thread::RenderThread;
+
+/// The winit calls a frame step makes.
+///
+/// winit 0.30 runs each off-main call synchronously on the main thread
+/// (`MainThreadBound::get_on_main`), and that wait counts in the frame's UI
+/// time, so every call site is deduplicated and profiled
+/// (`kui::host_dispatch`).
+pub trait WindowHost: Send + Sync {
+    /// `Window::set_cursor`.
+    fn set_cursor(&self, icon: CursorIcon);
+    /// `Window::set_cursor_visible`.
+    fn set_cursor_visible(&self, visible: bool);
+    /// `Window::set_ime_allowed`.
+    fn set_ime_allowed(&self, allowed: bool);
+    /// `Window::set_cursor_grab`.
+    fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError>;
+    /// `Window::request_redraw`.
+    fn request_redraw(&self);
+}
+
+impl WindowHost for Window {
+    fn set_cursor(&self, icon: CursorIcon) {
+        Self::set_cursor(self, icon);
+    }
+
+    fn set_cursor_visible(&self, visible: bool) {
+        Self::set_cursor_visible(self, visible);
+    }
+
+    fn set_ime_allowed(&self, allowed: bool) {
+        Self::set_ime_allowed(self, allowed);
+    }
+
+    fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
+        Self::set_cursor_grab(self, mode)
+    }
+
+    fn request_redraw(&self) {
+        Self::request_redraw(self);
+    }
+}
+
+/// What one [`FrameStep::run`] did.
+#[derive(Clone, Copy, Debug)]
+pub enum StepOutcome {
+    /// A frame was recorded and published to the render thread.
+    Published {
+        /// Stage cost `u`: the step's own time on the loop's clock.
+        ui: Duration,
+    },
+    /// Nothing fired and nothing was pending: no record, no publish.
+    Clean,
+}
+
+/// What a [`FrameStep`] is built from.
+///
+/// Only kui builds one (the window task, and the `testing` loop harness): the
+/// render-thread handle and the command sender are crate-internal, so the
+/// fields are `pub(crate)`.
+pub struct FrameStepParts {
+    /// The window's id.
+    pub(crate) id: WindowId,
+    /// The app-facing session id.
+    pub(crate) session_id: WindowSessionId,
+    /// The winit calls (production: the window itself).
+    pub(crate) host: Arc<dyn WindowHost>,
+    /// The render thread's producer handle.
+    pub(crate) render_thread: RenderThread,
+    /// The window's view container.
+    pub(crate) container: ViewContainer,
+    /// Main-thread commands (accessibility updates, session state).
+    pub(crate) command_tx: AppCommandTx,
+    /// The window's initial logical size.
+    pub(crate) size: Size,
+    /// The loop's clock; the step reads it once, after publish, for `u`.
+    pub(crate) clock: Arc<dyn Clock>,
+    /// The window's FrameTimings hub.
+    #[cfg(feature = "metrics")]
+    pub(crate) timings: Arc<crate::metrics::WindowTimings>,
+}
+
+/// One production step of a window. See the module docs.
+pub struct FrameStep {
+    id: WindowId,
+    pub(super) session_id: WindowSessionId,
+    /// The winit calls; each one is a synchronous main-thread dispatch.
+    pub(super) host: Arc<dyn WindowHost>,
+    /// The producer handle to the render thread, which owns the GPU surface,
+    /// swap chain, renderer and damage state. The UI thread never touches the
+    /// surface.
+    pub(super) render_thread: RenderThread,
+    /// Component tree, reconciler and overlay manager.
+    pub(super) container: ViewContainer,
+    command_tx: AppCommandTx,
+    /// Current logical size.
+    pub(super) size: Size,
+    /// Current scale factor (HiDPI).
+    pub(super) scale_factor: f64,
+    /// Staged geometry: multiple geometry events coalesce into one, which
+    /// rides the next snapshot; the render thread resizes the surface from it.
+    pub(super) pending_geometry: Option<PendingWindowGeometry>,
+    /// Forced full damage for a repaint that is not a resize (un-occlusion:
+    /// the stale back buffer must be fully repainted). A resize already
+    /// forces full damage, so this stays `None` for resizes.
+    pub(super) pending_full_damage: Option<FullDamageReason>,
+    /// A present-mode change (`DisplayCapsChanged`) for the next snapshot; the
+    /// render thread reconfigures the surface before compositing.
+    pub(super) pending_present_mode: Option<PresentMode>,
+    /// Lanes requested since the last produced frame (`RedrawSignal`, winit
+    /// `RedrawRequested`, theme, accessibility, devtools). They force the next
+    /// step to render even when no registration fires.
+    requested: FrameDemand,
+    /// Redraw-requesting input consumed since the last produced frame.
+    input_consumed: bool,
+    /// The render thread asked for a re-produce after a transient skip.
+    pub(super) retry_pending: bool,
+    /// The window's activity, which `SchedulerBinding::fire` admits ambient
+    /// registrations by.
+    pub(super) activity: ActivityState,
+    /// The active scene last reported to the session store.
+    last_reported_active_scene_id: Option<SceneId>,
+    /// The IME state last applied, so redundant `set_ime_allowed` calls are
+    /// skipped. `None` until the first poll.
+    ime_allowed_applied: Option<bool>,
+    /// Monotonic per-window frame counter, stamped onto each snapshot.
+    pub(super) frame_id: u64,
+    clock: Arc<dyn Clock>,
+    /// This window's FrameTimings hub, shared with the render thread.
+    #[cfg(feature = "metrics")]
+    timings: Arc<crate::metrics::WindowTimings>,
+    /// Redraw-requesting input consumed since the last produced frame.
+    #[cfg(feature = "metrics")]
+    pub(super) pending_input: crate::metrics::InputSpan,
+    /// Visible marker for synthetic devtools pointer input, appended to each
+    /// published frame. Inert until the first pointer command.
+    #[cfg(feature = "devtools")]
+    pub(super) devtools_cursor: crate::devtools::DevtoolsCursor,
+}
+
+impl FrameStep {
+    /// A step for a new window. The first frame carries the initial geometry
+    /// with `FullDamageReason::InitialFrame`.
+    pub fn new(parts: FrameStepParts) -> Self {
+        let initial_geometry = WindowGeometry::new(parts.size, 1.0);
+        Self {
+            id: parts.id,
+            session_id: parts.session_id,
+            host: parts.host,
+            render_thread: parts.render_thread,
+            container: parts.container,
+            command_tx: parts.command_tx,
+            size: parts.size,
+            scale_factor: 1.0,
+            pending_geometry: Some(PendingWindowGeometry::new(
+                initial_geometry,
+                FullDamageReason::InitialFrame,
+            )),
+            pending_full_damage: None,
+            pending_present_mode: None,
+            requested: FrameDemand::EMPTY,
+            input_consumed: false,
+            retry_pending: false,
+            activity: ActivityState::ACTIVE,
+            last_reported_active_scene_id: None,
+            ime_allowed_applied: None,
+            frame_id: 0,
+            clock: parts.clock,
+            #[cfg(feature = "metrics")]
+            timings: parts.timings,
+            #[cfg(feature = "metrics")]
+            pending_input: crate::metrics::InputSpan::default(),
+            #[cfg(feature = "devtools")]
+            devtools_cursor: crate::devtools::DevtoolsCursor::default(),
+        }
+    }
+
+    /// Produce one frame for `produce` at `now`, the loop's clock sample.
+    #[allow(clippy::too_many_lines)]
+    pub fn run(&mut self, produce: &Produce, now: Instant) -> StepOutcome {
+        profiling::scope!("kui::frame_step");
+        let info = &produce.info;
+        // Allocation accounting baseline (`metrics` only).
+        #[cfg(feature = "metrics")]
+        let alloc_snapshot_start = crate::alloc_counter::snapshot();
+        self.container.set_animation_time(now);
+        let scheduler = self.container.scheduler().clone();
+        // ADR-047 rule 2: fire this slot's registrations. What fired is
+        // demand, and the binding has already marked every fired target.
+        let fired = scheduler.fire(info, &self.activity);
+        let lanes = fired.lanes;
+        scheduler.recycle(fired);
+        if self.is_clean(lanes) {
+            #[cfg(feature = "metrics")]
+            {
+                self.timings.note_clean_skip(now);
+                self.pending_input.clear();
+            }
+            return StepOutcome::Clean;
+        }
+
+        // The container resizes here (a UI concern that must precede
+        // recording); the GPU-surface resize rides the snapshot.
+        let pending_geometry = self.apply_pending_geometry();
+        #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+        let (after_rebuild, after_layout) = self.rebuild_layout_and_accessibility();
+        #[cfg(feature = "metrics")]
+        let after_a11y = Instant::now();
+        let mut snapshot = {
+            profiling::scope!("kui::collect_primitives");
+            // Recycle a spent snapshot shell when one is pooled (audits C7
+            // and C-017): no full-stream allocation or copy per frame.
+            let shell = self.render_thread.take_shell();
+            self.container.render_owned_snapshot_reusing(shell)
+        };
+        #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+        let after_render = Instant::now();
+        self.frame_id = self.frame_id.wrapping_add(1);
+        snapshot.frame_id = self.frame_id;
+        snapshot.viewport = self.size;
+        snapshot.scale_factor = self.scale_factor;
+        // Render-thread surface and damage mutations ride the frame they
+        // apply to, ordered against it with no separate channel.
+        snapshot.pending_geometry = pending_geometry;
+        snapshot.present_mode = self.pending_present_mode.take();
+        snapshot.force_full_damage =
+            full_damage_to_ride(pending_geometry.is_some(), self.pending_full_damage.take());
+        self.requested = FrameDemand::EMPTY;
+        self.input_consumed = false;
+        self.retry_pending = false;
+        #[cfg(feature = "metrics")]
+        self.stamp_ui_frame(
+            &mut snapshot,
+            info,
+            UiStageInstants {
+                produce_start: now,
+                rebuilt: after_rebuild,
+                laid_out: after_layout,
+                a11y_done: after_a11y,
+                recorded: after_render,
+            },
+            !lanes.is_empty(),
+        );
+
+        // Append the visible devtools cursor marker over the recorded frame.
+        // Kept 1:1 with `primitive_ids`; it forces a full redraw so the damage
+        // differ needs no stable diff ids for the overlay primitives.
+        #[cfg(feature = "devtools")]
+        {
+            let overlay = self.devtools_cursor.primitives(snapshot.frame_id);
+            if !overlay.is_empty() {
+                for (prim, id) in overlay {
+                    snapshot.primitives.push(prim);
+                    snapshot.primitive_ids.push(id);
+                }
+                snapshot.force_full_damage =
+                    snapshot.force_full_damage.or(Some(FullDamageReason::Input));
+            }
+        }
+
+        {
+            profiling::scope!("kui::publish_frame");
+            // Non-blocking hand-off to the render thread's latest-wins
+            // mailbox: the UI thread never waits on the GPU or vsync.
+            self.render_thread.publish(snapshot);
+        }
+        let after_publish = self.clock.now();
+
+        #[cfg(feature = "metrics")]
+        record_frame_phase_metrics(
+            FramePhaseStamps {
+                start: now,
+                after_rebuild,
+                after_layout,
+                after_render,
+                after_publish: Instant::now(),
+            },
+            alloc_snapshot_start,
+        );
+        // Frame marker for the optional Puffin CPU profiler.
+        profiling::finish_frame!();
+        StepOutcome::Published {
+            ui: after_publish.saturating_duration_since(now),
+        }
+    }
+
+    /// Whether this step can skip record and publish: nothing fired, nothing
+    /// was requested or consumed, no marks are pending, and no render-thread
+    /// state is staged. demand-api's `frame_demand(fired, riders)`, inlined:
+    /// each term is one of its riders.
+    fn is_clean(&self, fired: FrameDemand) -> bool {
+        fired.is_empty()
+            && self.requested.is_empty()
+            && !self.input_consumed
+            && !self.retry_pending
+            && !self.has_pending_marks()
+            && self.pending_geometry.is_none()
+            && self.pending_full_damage.is_none()
+            && self.pending_present_mode.is_none()
+    }
+
+    /// Marks already pending in the window's dirty registry (demand-api's
+    /// `pending_marks` rider): an input handler, an async write or a fired
+    /// target marked, and its wake coalesced.
+    pub(crate) fn has_pending_marks(&self) -> bool {
+        self.container.has_pending_dirty() || self.container.dirty_registry().has_layout_changed()
+    }
+
+    /// The V0 produce loop classified this wake as input (Task 10 only; the
+    /// V1 loop reports input through [`Self::note_input`]).
+    pub(crate) fn note_input_wake(&mut self) {
+        self.input_consumed = true;
+    }
+
+    /// Redraw-requesting input received on the main thread at `received` was
+    /// dequeued at `now`. The next frame must render, and with `metrics` it
+    /// rides that frame's input-latency record. Input taken while the window
+    /// is occluded is not recorded: nothing presents it.
+    pub(crate) fn note_input(&mut self, received: Instant, now: Instant, occluded: bool) {
+        self.input_consumed = true;
+        #[cfg(feature = "metrics")]
+        if !occluded {
+            self.pending_input.note(received, now);
+            self.timings.note_demand(now, true);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = (received, now, occluded);
+    }
+
+    /// Update the scale factor for the window.
+    pub(crate) fn set_scale_factor(&mut self, scale_factor: f64) {
+        let geometry = WindowGeometry::new(self.size, scale_factor);
+        self.scale_factor = geometry.scale_factor;
+        self.container
+            .update_viewport_geometry(self.size, self.scale_factor as f32);
+        if let Some(pending) = &mut self.pending_geometry {
+            pending.geometry = pending.geometry.with_scale_factor(self.scale_factor);
+        }
+    }
+
+    /// Shut the mailbox down and join the render thread.
+    pub(crate) fn shutdown(&mut self) {
+        self.render_thread.shutdown_and_join();
+    }
+
+    pub(crate) fn update_global_focus_snapshot(&self) {
+        set_focused_element(self.session_id, self.container.focused_element());
+    }
+
+    pub(crate) fn sync_active_scene_state(&mut self) {
+        let active_scene_id = self.container.active_scene_id().cloned();
+        if active_scene_id == self.last_reported_active_scene_id {
+            return;
+        }
+        self.last_reported_active_scene_id = active_scene_id.clone();
+        let _ = self.command_tx.send(AppCommand::UpdateSessionState {
+            session_id: self.session_id,
+            active_scene_id,
+        });
+    }
+
+    /// Apply cursor style, visibility, pointer grab and IME state when they
+    /// changed. Deduplicated: each winit call is a synchronous main-thread
+    /// dispatch.
+    pub(crate) fn apply_cursor_if_changed(&mut self) {
+        let interaction_state = self.container.interaction_state_mut();
+        if interaction_state.cursor_changed() {
+            let cursor_style = interaction_state.current_cursor();
+            {
+                profiling::scope!("kui::host_dispatch");
+                self.host.set_cursor(cursor_style.to_winit());
+            }
+            interaction_state.acknowledge_cursor_change();
+        }
+        if interaction_state.cursor_visibility_changed() {
+            let visible = interaction_state.is_cursor_visible();
+            {
+                profiling::scope!("kui::host_dispatch");
+                self.host.set_cursor_visible(visible);
+            }
+            interaction_state.acknowledge_cursor_visibility_change();
+        }
+        self.apply_pointer_grab_if_changed();
+        self.apply_ime_if_changed();
+    }
+
+    /// Mirror the focused element's text-input interest into the OS IME
+    /// state (audit C-004). Enabled exactly while a text input is focused:
+    /// without it the platform never delivers `Ime::*` events, and leaving
+    /// it on globally swallows plain keystrokes into composition on some
+    /// layouts.
+    fn apply_ime_if_changed(&mut self) {
+        let desired = self.container.focused_element_accepts_text_input();
+        if self.ime_allowed_applied != Some(desired) {
+            profiling::scope!("kui::host_dispatch");
+            self.host.set_ime_allowed(desired);
+            self.ime_allowed_applied = Some(desired);
+        }
+    }
+
+    /// Apply the OS-level pointer grab when it changed: `Confined` on
+    /// Windows and X11, skipped on macOS (AppKit tracks drags past the edge,
+    /// and its only mode, `Locked`, freezes the cursor mid-drag) and Wayland
+    /// (only the wrong-semantics `Locked` exists). Failures are logged and
+    /// never block dispatch.
+    fn apply_pointer_grab_if_changed(&mut self) {
+        let interaction_state = self.container.interaction_state_mut();
+        if !interaction_state.pointer_grab_changed() {
+            return;
+        }
+        let grab = interaction_state.is_pointer_grab_active();
+        interaction_state.acknowledge_pointer_grab_change();
+        if !Self::platform_supports_confined_grab() {
+            return;
+        }
+        let mode = if grab {
+            CursorGrabMode::Confined
+        } else {
+            CursorGrabMode::None
+        };
+        profiling::scope!("kui::host_dispatch");
+        if let Err(err) = self.host.set_cursor_grab(mode) {
+            tracing::warn!(
+                ?err,
+                grab,
+                window_id = ?self.id,
+                "set_cursor_grab failed; drag continues inside window only"
+            );
+        }
+    }
+
+    /// Whether the platform supports `CursorGrabMode::Confined` with drag
+    /// semantics. macOS and Wayland are excluded.
+    #[inline]
+    const fn platform_supports_confined_grab() -> bool {
+        !cfg!(target_os = "macos")
+    }
+
+    /// Take the coalesced pending geometry and apply its UI half; the GPU
+    /// surface resize rides the snapshot to the render thread.
+    fn apply_pending_geometry(&mut self) -> Option<PendingWindowGeometry> {
+        let pending = self.pending_geometry.take()?;
+        let geometry = pending.geometry;
+        self.size = geometry.logical_size;
+        self.scale_factor = geometry.scale_factor;
+        self.container
+            .update_viewport_geometry(self.size, self.scale_factor as f32);
+        Some(pending)
+    }
+
+    /// Rebuild → layout → cursor, focus and scene sync → accessibility send.
+    /// Returns `(after_rebuild, after_layout)`.
+    fn rebuild_layout_and_accessibility(&mut self) -> (Instant, Instant) {
+        let tree_or_overlay_changed = {
+            profiling::scope!("kui::rebuild");
+            self.container.rebuild()
+        };
+        let after_rebuild = Instant::now();
+        {
+            profiling::scope!("kui::layout");
+            self.container.layout();
+        }
+        // `rebuild()` refreshes cursor-only state and `layout()` refreshes
+        // after path or layout changes: apply the pending OS update here,
+        // without resolving the cursor a second time.
+        self.apply_cursor_if_changed();
+        self.update_global_focus_snapshot();
+        self.sync_active_scene_state();
+        let after_layout = Instant::now();
+        // Accessibility change gate: rebuild and send the AccessKit tree only
+        // when something it depends on changed. A paint-only frame (the
+        // mouse-move hot path) skips the full-tree walk and the send.
+        if let Some(update) = {
+            profiling::scope!("kui::accessibility_update");
+            self.container
+                .accessibility_tree_update_if_changed(tree_or_overlay_changed)
+        } {
+            profiling::scope!("kui::accessibility_send");
+            let _ = self.command_tx.send(AppCommand::AccessibilityUpdate {
+                session_id: self.session_id,
+                update,
+            });
+        }
+        (after_rebuild, after_layout)
+    }
+
+    /// Stamp the UI stages, the frame's slot and link boundaries and its
+    /// consumed input onto the outgoing snapshot, and account the produce to
+    /// the scheduler slot. Write-only: nothing here feeds back into pacing.
+    #[cfg(feature = "metrics")]
+    fn stamp_ui_frame(
+        &mut self,
+        snapshot: &mut crate::render::FrameSnapshot,
+        info: &kui_frame::FrameInfo,
+        ui: UiStageInstants,
+        lane_continues: bool,
+    ) {
+        self.timings
+            .note_produced_in_slot(info, ui.produce_start, lane_continues);
+        snapshot.timings = ui_frame_timings(
+            snapshot.frame_id,
+            info,
+            ui,
+            std::mem::take(&mut self.pending_input),
+        );
+    }
+}
+
+/// Pick the standalone full-damage cause to ride a snapshot. A resize
+/// already forces full damage on the render thread, so a standalone cause is
+/// suppressed when geometry rides the same frame.
+#[inline]
+pub(super) const fn full_damage_to_ride(
+    has_pending_geometry: bool,
+    staged: Option<FullDamageReason>,
+) -> Option<FullDamageReason> {
+    if has_pending_geometry { None } else { staged }
+}
+
+/// Instants a frame step captures for the UI stages of one produced frame.
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy)]
+struct UiStageInstants {
+    produce_start: Instant,
+    rebuilt: Instant,
+    laid_out: Instant,
+    a11y_done: Instant,
+    recorded: Instant,
+}
+
+/// The UI half of a frame's FrameTimings record. `RenderThread::publish`
+/// stamps `Published`; the render thread stamps the render stages.
+#[cfg(feature = "metrics")]
+fn ui_frame_timings(
+    frame_id: u64,
+    info: &kui_frame::FrameInfo,
+    ui: UiStageInstants,
+    input: crate::metrics::InputSpan,
+) -> kui_frame::timings::FrameTimings {
+    use kui_frame::timings::{FrameStage, FrameTimings};
+
+    let mut record = FrameTimings::new(frame_id);
+    record.slot_index = info.slot.0;
+    record.set_link(info.begin, info.target);
+    record.set_stamp(FrameStage::ProduceStart, ui.produce_start);
+    record.set_stamp(FrameStage::Rebuilt, ui.rebuilt);
+    record.set_stamp(FrameStage::LaidOut, ui.laid_out);
+    record.set_stamp(FrameStage::A11yDone, ui.a11y_done);
+    record.set_stamp(FrameStage::Recorded, ui.recorded);
+    input.apply_to(&mut record);
+    record
+}
+
+/// Per-phase instants for the global metrics collector. They cover the UI
+/// pipeline only, ending at the publish: present is async on the render
+/// thread, which measures it.
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy)]
+struct FramePhaseStamps {
+    start: Instant,
+    after_rebuild: Instant,
+    after_layout: Instant,
+    after_render: Instant,
+    after_publish: Instant,
+}
+
+/// Record per-phase durations and the frame's allocation delta into the
+/// global metrics collector. The render phase is primitive collection plus
+/// the publish, one bucket, as tracing reports slow frames.
+#[cfg(feature = "metrics")]
+fn record_frame_phase_metrics(
+    s: FramePhaseStamps,
+    alloc_snapshot_start: crate::alloc_counter::AllocSnapshot,
+) {
+    let rebuild_dur = s.after_rebuild.duration_since(s.start);
+    let layout_dur = s.after_layout.duration_since(s.after_rebuild);
+    let render_dur = s.after_render.duration_since(s.after_layout);
+    let render_phase_dur = render_dur + s.after_publish.duration_since(s.after_render);
+    let total = s.after_publish.duration_since(s.start);
+    crate::metrics::metrics().record_frame_phase_times(
+        rebuild_dur,
+        layout_dur,
+        render_phase_dur,
+        total,
+    );
+    let alloc_delta = crate::alloc_counter::snapshot().delta_since(alloc_snapshot_start);
+    crate::metrics::metrics().record_frame_allocs(alloc_delta);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_suppresses_standalone_full_damage() {
+        assert_eq!(
+            full_damage_to_ride(true, Some(FullDamageReason::InitialFrame)),
+            None
+        );
+    }
+
+    #[test]
+    fn unocclude_full_damage_rides_without_a_resize() {
+        assert_eq!(
+            full_damage_to_ride(false, Some(FullDamageReason::InitialFrame)),
+            Some(FullDamageReason::InitialFrame)
+        );
+    }
+
+    #[test]
+    fn confined_grab_is_skipped_on_macos() {
+        assert_eq!(
+            FrameStep::platform_supports_confined_grab(),
+            !cfg!(target_os = "macos")
+        );
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn ui_frame_timings_carry_the_scheduler_slot_and_link_boundaries() {
+        use kui_frame::timings::{FrameStage, stamp_ns, timing_epoch};
+        use kui_frame::{FrameInfo, FrameKind, SlotIndex};
+
+        let base = timing_epoch() + Duration::from_secs(2);
+        let at = |micros: u64| base + Duration::from_micros(micros);
+        let info = FrameInfo {
+            slot: SlotIndex(42),
+            begin: at(0),
+            target: at(8_333),
+            deadline: at(6_833),
+            period: Duration::from_micros(8_333),
+            kind: FrameKind::Content,
+        };
+        let mut input = crate::metrics::InputSpan::default();
+        input.note(at(100), at(150));
+        let ui = UiStageInstants {
+            produce_start: at(200),
+            rebuilt: at(260),
+            laid_out: at(300),
+            a11y_done: at(320),
+            recorded: at(400),
+        };
+        let record = ui_frame_timings(7, &info, ui, input);
+        assert_eq!(record.frame_id, 7);
+        assert_eq!(record.slot_index, 42);
+        assert_eq!(record.link_timestamp, stamp_ns(at(0)));
+        assert_eq!(record.link_target, stamp_ns(at(8_333)));
+        assert_eq!(
+            record.stamp(FrameStage::ProduceStart),
+            Some(stamp_ns(at(200)))
+        );
+        assert_eq!(record.stamp(FrameStage::Rebuilt), Some(stamp_ns(at(260))));
+        assert_eq!(record.stamp(FrameStage::LaidOut), Some(stamp_ns(at(300))));
+        assert_eq!(record.stamp(FrameStage::A11yDone), Some(stamp_ns(at(320))));
+        assert_eq!(record.stamp(FrameStage::Recorded), Some(stamp_ns(at(400))));
+        assert_eq!(record.input_count, 1);
+        assert_eq!(record.input_pickup_ns(), Some(50_000));
+        assert_eq!(
+            record.stamp(FrameStage::Published),
+            None,
+            "RenderThread::publish stamps Published"
+        );
+    }
+}

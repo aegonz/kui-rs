@@ -1245,7 +1245,7 @@ impl ViewContainer {
     /// Set the per-frame animation timestamp. Pure setter — callers that
     /// also want to fire frame registrations must route through
     /// [`SchedulerBinding::fire`] (production code does this from
-    /// `window_task::render_frame`; the test harness wraps the same
+    /// `FrameStep::run`; the test harness wraps the same
     /// pairing in `Harness::advance_time` + `pump`).
     ///
     /// `needs_layout` is no longer toggled here. The container's
