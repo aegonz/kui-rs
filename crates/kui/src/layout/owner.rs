@@ -129,8 +129,20 @@ impl LayoutOwner {
     /// (`VirtualGrid`, the table header recycler) retires elements without a
     /// structural change, so neither [`Self::clear`] (full relayouts) nor
     /// [`Self::retain_live`] (overlay structure changes) would ever see them.
-    /// It relies on the same contract as state teardown: `ElementId`s are
-    /// never recycled, so a retired id is never laid out again.
+    ///
+    /// A retired id is usually gone for good, but it can come back:
+    /// `VirtualGrid` and `ScrollView` mint each scrollbar's id once and
+    /// re-add the bar under it when overflow returns. Forgetting is still
+    /// correct, and needed: the record describes the removed instance, so
+    /// dropping it makes the re-added element's next layout a cache miss that
+    /// runs the new instance's `layout` (a hit would skip it) and records it
+    /// afresh. The host drains the log at the end of every rebuild and before
+    /// and after each layout pass, so the forget lands before the re-add
+    /// writes its fresh record. The one overlap is a bar removed and re-added
+    /// within a single layout pass: for that pass the re-add may hit the
+    /// removed bar's record (harmless, a bar's size is its tight track) or
+    /// lose its fresh record to the post-layout drain; either way its next
+    /// layout is a miss that re-measures it.
     ///
     /// O(1) apart from the rare cases that need a linear fix-up: a retired
     /// id still queued for relayout, or a parent with a populated child list
