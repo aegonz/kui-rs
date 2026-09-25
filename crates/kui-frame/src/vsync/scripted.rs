@@ -339,6 +339,14 @@ mod tests {
         clock.set(v0 + T * 10 + Duration::from_millis(1));
         assert_eq!(link.deliver_due(), 0);
         link.start();
+        // The provided `next_deadline`/`poll` stay inert for a source that
+        // ticks on its own, so the link thread never polls (or spins on) it.
+        assert_eq!(link.next_deadline(), None, "a started link has no deadline");
+        link.poll(v0 + T * 50);
+        assert!(
+            sink.seen.0.lock().unwrap().is_empty(),
+            "the default poll delivers nothing"
+        );
         assert_eq!(link.next_delivery(), Some(v0 + T * 11));
         clock.set(v0 + T * 11);
         assert_eq!(link.deliver_due(), 1);

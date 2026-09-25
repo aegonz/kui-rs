@@ -25,11 +25,15 @@ pub struct LinkTick {
     pub period: Duration,
 }
 
-/// Receives ticks, on the thread that runs the source.
+/// Receives ticks and armed deadlines, on the thread that drives the source.
 ///
-/// That is an OS callback thread, or the driver that polls a grid.
-/// Implementations must be cheap and must not call back into the source
-/// (`stop` from a tick would deadlock a source that joins its thread).
+/// That is an OS callback thread for a display link, or the process link
+/// thread (`link_thread`), which polls grids and fires armed deadlines.
+/// Implementations must be cheap, must only record and notify, and must not
+/// call back into the source or its driver: `stop` from a tick would
+/// deadlock a source that joins its thread, and the link thread calls sinks
+/// with its registry locked, so a sink that calls its `LinkHandle` deadlocks
+/// (see the `link_thread` module doc).
 pub trait LinkSink: Send + Sync {
     /// A vsync happened.
     fn tick(&self, tick: LinkTick);
@@ -71,11 +75,20 @@ pub trait VsyncSource: Send {
         None
     }
 
-    /// Deliver the tick due at `now`, if any. Called by the link thread only.
+    /// Deliver the tick due at `now`, if any.
+    ///
+    /// A stopped source, or one polled before its deadline, delivers
+    /// nothing. Called by the source's driver (the link thread in the app).
+    /// The default does nothing: a source that ticks from an OS callback is
+    /// never polled.
     fn poll(&mut self, _now: Instant) {}
 
-    /// The display's refresh period changed. Only the grid uses it; a
-    /// display link follows the display by itself.
+    /// The display's refresh period changed.
+    ///
+    /// Only the grid uses it: it sanitizes the period (see
+    /// [`sanitize_period`]), its pending deadline keeps its place, and the
+    /// new period applies from the next tick. A display link follows the
+    /// display by itself, so the default does nothing.
     fn set_period(&mut self, _period: Duration) {}
 }
 
@@ -176,8 +189,11 @@ impl VsyncSource for DeadlineGrid {
         });
     }
 
+    /// Same as the inherent [`DeadlineGrid::set_period`]. The link thread
+    /// only reaches a grid through this override.
     fn set_period(&mut self, period: Duration) {
-        self.period = sanitize_period(period);
+        // Inherent methods win path resolution, so this is not recursion.
+        Self::set_period(self, period);
     }
 }
 
@@ -317,7 +333,10 @@ mod polled_grid_tests {
             grid.next_deadline(),
             Some(first + Duration::from_millis(16))
         );
-        grid.set_period(Duration::from_millis(5));
+        // Through the trait, as the link thread reaches the grid. The
+        // inherent `set_period` is covered by `vsync::tests`.
+        let source: &mut dyn VsyncSource = &mut grid;
+        source.set_period(Duration::from_millis(5));
         grid.poll(first + Duration::from_millis(16));
         let last = *log.0.lock().expect("log").last().expect("tick");
         assert_eq!(
