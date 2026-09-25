@@ -2,18 +2,22 @@
 //! produces at once when its slot is free; while it arrives faster than the
 //! refresh rate (2 or more events in the previous slot) the slot's one frame
 //! waits for L(k) = V(k+1) − (p95(u+h+r+g) + m) and takes the newest event.
-//! An event waits for its successor instead when that may land before L(k)
-//! in the slot its frame would take (predicted from the pointer's smoothed
-//! cadence, no later than T, give or take its jitter), so a pointer never
-//! locks one slot behind. Registration (animation) frames wait for L(k)
-//! while the pointer is active (an event in the previous two slots, or its
-//! next event may land before L(k)), so a pointer event before L(k)
-//! produces at once in the animation's frame; an idle pointer leaves them at
-//! the tick. Key input is immediate; content-only demand produces at L(k);
-//! input frames never pipeline. Over phase sweeps beside nothing, a content
-//! feed or an animation, under both rules: at 60, 100 and 120 Hz injection
-//! the K-latency gate holds, and at those rates and 125 Hz, jittered by up
-//! to ±1 ms, no event lags a full slot.
+//! An event whose slot another frame took waits for its successor instead
+//! when that may land before L(k) in the slot its frame would take
+//! (predicted from the pointer's smoothed cadence, give or take its jitter,
+//! in a window that opens no later than T after the event), so a pointer
+//! never locks one slot behind. Under LateLatch an event in its own slot
+//! waits the same way, but only while the pointer's cadence is faster than
+//! the refresh rate. Registration (animation) frames wait for L(k) while
+//! the pointer is active (an event in the previous two slots, or its next
+//! event may land before L(k)), so a pointer event before L(k) produces at
+//! once in the animation's frame; an idle pointer leaves them at the tick.
+//! Key input is immediate; content-only demand produces at L(k); input
+//! frames never pipeline. Over phase sweeps beside nothing, a content feed
+//! or an animation, under both rules: at 60, 100 and 120 Hz injection the
+//! K-latency gate holds, at those rates and 125 Hz, jittered by up to
+//! ±1 ms, no event lags a full slot; beside nothing, a 125 Hz mouse that
+//! drops reports produces at once.
 
 mod common;
 
@@ -29,6 +33,11 @@ const WORK: Duration = Duration::from_millis(1);
 /// UI produce cost, with h = r = g = 0.
 const GATE_P50: Duration = Duration::from_millis(2);
 const GATE_P99: Duration = Duration::from_millis(4);
+
+/// Input→produce p90 for a pointer slower than the refresh rate, which
+/// produces at once in its own slot: `WORK`, and a successor wait only
+/// where another frame took its slot.
+const SKIPPING_P90: Duration = Duration::from_millis(2);
 
 /// The phase sweep's step through one refresh period.
 const PHASE_STEP: Duration = Duration::from_micros(250);
@@ -91,20 +100,27 @@ enum Beside {
     Animation,
 }
 
-/// A pointer sweep's injection: one event every `every` from V(20) + φ
-/// until V(220), each moved by up to ±`jitter` (a fixed pseudo-random
-/// sequence), for φ from 0 to T in `PHASE_STEP`s.
+/// A pointer sweep's injection: one report every `every` from V(20) + φ
+/// until V(220), `missing` percent of them dropped and each other moved by
+/// up to ±`jitter` (a fixed pseudo-random sequence), for φ from 0 to T in
+/// `PHASE_STEP`s.
 #[derive(Clone, Copy, Debug)]
 struct Injection {
     every: Duration,
     jitter: Duration,
+    missing: u64,
 }
 
 impl Injection {
     const fn periodic(every: Duration) -> Self {
+        Self::jittered(every, Duration::ZERO)
+    }
+
+    const fn jittered(every: Duration, jitter: Duration) -> Self {
         Self {
             every,
-            jitter: Duration::ZERO,
+            jitter,
+            missing: 0,
         }
     }
 
@@ -112,17 +128,23 @@ impl Injection {
         let (from, to) = (sim.vsync(20) + phase, sim.vsync(220));
         let jitter_ns = u64::try_from(self.jitter.as_nanos()).unwrap();
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut draw = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
         std::iter::successors(Some(from), |at| Some(*at + self.every))
             .take_while(|at| *at < to)
-            .map(|at| {
-                if jitter_ns == 0 {
-                    return at;
+            .filter_map(|at| {
+                if self.missing > 0 && draw() % 100 < self.missing {
+                    return None;
                 }
-                seed = seed
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let offset = Duration::from_nanos((seed >> 33) % (2 * jitter_ns + 1));
-                at + offset - self.jitter
+                if jitter_ns == 0 {
+                    return Some(at);
+                }
+                let offset = Duration::from_nanos(draw() % (2 * jitter_ns + 1));
+                Some(at + offset - self.jitter)
             })
             .collect()
     }
@@ -292,7 +314,7 @@ fn assert_a_jittered_pointer_never_lags_a_full_slot(jitter: Duration) {
     for every in RATES {
         for rule in [InputRule::LateLatch, InputRule::Bypass] {
             for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
-                assert_no_event_lags_a_full_slot(rule, beside, Injection { every, jitter });
+                assert_no_event_lags_a_full_slot(rule, beside, Injection::jittered(every, jitter));
             }
         }
     }
@@ -379,10 +401,7 @@ fn a_jittered_pointer_faster_than_the_refresh_rate_never_lags_a_full_slot_over_a
     // the newest event (`a_fast_pointer_meets_the_latency_gate_from_its_newest_event`).
     for jitter in [Duration::from_micros(300), Duration::from_millis(1)] {
         for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
-            let injection = Injection {
-                every: HZ_240,
-                jitter,
-            };
+            let injection = Injection::jittered(HZ_240, jitter);
             let sweep = Sweep::run(InputRule::LateLatch, beside, injection);
             assert_eq!(
                 sweep.lagged,
@@ -390,6 +409,51 @@ fn a_jittered_pointer_faster_than_the_refresh_rate_never_lags_a_full_slot_over_a
                 "beside {beside:?}, {injection:?}: events lag a full slot; per phase:\n{}",
                 sweep.report.join("\n")
             );
+        }
+    }
+}
+
+#[test]
+fn a_pointer_that_skips_reports_produces_at_once_in_its_own_slot() {
+    // A 125 Hz mouse moved slowly drops reports: here 40% of them, and each
+    // other is jittered by ±0.3 ms. Its cadence is slower than the refresh
+    // rate, so an event in its own free slot produces at once. Each dropped
+    // report widens the pointer's jitter envelope, and with it the window
+    // in which a successor may land before L(k), but holding the event for
+    // one would only age it: the frame reaches the same vsync either way.
+    // The p90 leaves room for events whose slot another frame took, which
+    // still wait for a successor.
+    let injection = Injection {
+        missing: 40,
+        ..Injection::jittered(HZ_125, Duration::from_micros(300))
+    };
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        let sweep = Sweep::run(rule, Beside::Nothing, injection);
+        let p90 = percentile(&sweep.pooled, 0.90);
+        assert!(
+            sweep.lagged == 0 && p90 <= SKIPPING_P90,
+            "{rule:?}, {injection:?}: over the sweep p90 {p90:?} (at most {SKIPPING_P90:?}), \
+             {} events lag a full slot; per phase:\n{}",
+            sweep.lagged,
+            sweep.report.join("\n")
+        );
+    }
+}
+
+#[test]
+fn a_pointer_slower_than_half_the_refresh_rate_never_lags_a_full_slot_over_a_phase_sweep() {
+    // 50 and 40 Hz, jittered by ±0.3 ms: 2 to 3 slots between events, more
+    // than the two slots an event keeps the pointer active. Beside an
+    // animation, only the cadence then paces the slot of the next event at
+    // L(k); unpaced, the animation takes it at its tick and every event
+    // lands one vsync late. So the first gap seeds the cadence whatever its
+    // length, although it is longer than two periods.
+    for every in [Duration::from_millis(20), Duration::from_millis(25)] {
+        for rule in [InputRule::LateLatch, InputRule::Bypass] {
+            for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
+                let injection = Injection::jittered(every, Duration::from_micros(300));
+                assert_no_event_lags_a_full_slot(rule, beside, injection);
+            }
         }
     }
 }
