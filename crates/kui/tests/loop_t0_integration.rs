@@ -15,8 +15,9 @@
 //!   its next event may land before L(k)) an animation waits for L(k), so a
 //!   pointer event at the tick renders at once in a frame that fires the
 //!   animation; an idle pointer leaves the animation at its tick;
-//! - an idle window disarms the deadline it armed, so after its last frame
-//!   only the link's idle-stop ticks wake it;
+//! - an idle window disarms the deadline it armed, also one it re-armed
+//!   while an earlier deadline came due, so after its last frame only the
+//!   link's idle-stop ticks wake it;
 //! - occlusion stops frames and the link, and exposure produces one frame;
 //! - `FrameIntervalChanged` reaches the link and the next frame's period;
 //! - a transient present skip re-produces (`RETRY`);
@@ -108,6 +109,16 @@ struct ScriptState {
     running: bool,
     armed: Option<Instant>,
     period: Option<Duration>,
+    /// Holds the loop inside its next `arm_deadline`, before the new
+    /// deadline replaces the armed one.
+    gate: Option<Gate>,
+}
+
+/// A held `arm_deadline`: it reports the deadline being armed, then waits
+/// for the test's release.
+struct Gate {
+    entered: mpsc::Sender<Instant>,
+    release: mpsc::Receiver<()>,
 }
 
 /// The test's link: it records what the loop drives and fires nothing by
@@ -131,6 +142,13 @@ impl LinkControl for ScriptedLink {
     }
 
     fn arm_deadline(&self, at: Instant) {
+        let gate = self.lock().gate.take();
+        if let Some(gate) = gate {
+            gate.entered
+                .send(at)
+                .expect("the test waits for the re-arm");
+            gate.release.recv().expect("the test releases the re-arm");
+        }
         self.lock().armed = Some(at);
     }
 
@@ -744,6 +762,76 @@ fn an_idle_window_takes_no_wake_after_its_last_frame() {
         "the link stops after the frame's slot and 2 idle slots: {ticks} ticks"
     );
     assert!(!run.link.lock().running, "the link stopped");
+    run.harness.shutdown();
+}
+
+/// A deadline armed earlier can come due after the loop took its wake bits
+/// and before `arm` replaced it, so its wake arrives with the new deadline
+/// armed on the link. That wake must not count as the new deadline's:
+/// the idle loop that follows must still disarm it, or it wakes the window
+/// once more.
+#[test]
+fn a_deadline_that_comes_due_during_a_re_arm_leaves_the_new_one_to_disarm() {
+    let resize = |width| WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(width, 300, 1.0),
+    };
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8); // slot 1's tick
+    run.send(resize(401)); // renders at once in slot 1
+    run.steps(1);
+    // A lane request in the taken slot 1 waits for slot 2: the loop arms
+    // slot 2's backup deadline (its start plus the tick grace).
+    let before = run.harness.probe();
+    run.harness.scheduler().request_frame(Lane::Paint);
+    run.parked_after(before.parks);
+    let backup = run
+        .link
+        .lock()
+        .armed
+        .expect("the loop armed slot 2's backup deadline");
+    // Slot 2's tick: the request now waits for L(2), so the loop re-arms.
+    // Hold the loop inside that re-arm and fire the backup there, as the
+    // link thread does when it comes due between the loop's take of its
+    // wake bits and the re-arm. A resize joins the wake that follows.
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    run.link.lock().gate = Some(Gate {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let tick_at = run.base + PERIOD * run.next_tick;
+    run.next_tick += 1;
+    run.clock.set(tick_at);
+    run.harness.tick(LinkTick {
+        timestamp: tick_at,
+        target: tick_at + PERIOD,
+        period: PERIOD,
+    });
+    let latch = entered
+        .recv_timeout(SETTLE)
+        .expect("the loop re-arms at slot 2's tick");
+    assert_ne!(latch, backup, "L(2) replaces the backup");
+    run.harness.fire_deadline(backup);
+    run.harness.send(resize(403));
+    release.send(()).expect("the loop waits in its re-arm");
+    let state = run.harness.settle(SETTLE);
+    let frame = *state.frames.last().expect("a frame");
+    assert_eq!(
+        (frame.at, frame.kind),
+        (tick_at, FrameKind::Resize),
+        "the resize renders at once in slot 2, and takes the request"
+    );
+    assert_eq!(
+        run.link.lock().armed,
+        None,
+        "the idle loop disarmed L(2), which the backup's wake left armed"
+    );
+    run.steps(8 * 3);
+    let after = run.harness.settle(SETTLE);
+    assert_eq!(
+        after.deadlines, state.deadlines,
+        "no deadline wakes the idle window"
+    );
     run.harness.shutdown();
 }
 

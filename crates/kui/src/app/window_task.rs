@@ -182,7 +182,8 @@ pub struct WindowTask {
     link: Box<dyn LinkControl>,
     /// Whether the loop last started the link.
     link_running: bool,
-    /// The deadline armed on the link, if any.
+    /// The deadline armed on the link, if any, until its own `DEADLINE`
+    /// wake (matched by instant) or `disarm`.
     armed: Option<Instant>,
     /// When to produce: one frame per slot, the input rule, idle stop.
     scheduler: FrameScheduler,
@@ -704,7 +705,16 @@ impl WindowTask {
                 reasons.contains(WakeReason::RETRY),
             );
         }
-        if reasons.contains(WakeReason::DEADLINE) {
+        // Only the armed deadline's own wake clears it. A deadline armed
+        // earlier can come due after an iteration's take and before its
+        // `arm` replaced it: that wake then arrives with the new deadline
+        // still armed on the link, which `Idle` must still disarm.
+        if reasons.contains(WakeReason::DEADLINE)
+            && self
+                .wake
+                .take_deadline()
+                .is_some_and(|fired| self.armed == Some(fired))
+        {
             self.armed = None;
         }
         if reasons.contains(WakeReason::LINK)
