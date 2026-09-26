@@ -38,7 +38,11 @@ pub trait LinkSink: Send + Sync {
     /// A vsync happened.
     fn tick(&self, tick: LinkTick);
 
-    /// A deadline armed through `LinkHandle::arm_deadline` came due at `at`.
+    /// A deadline armed through `LinkHandle::arm_deadline` came due. `at` is
+    /// exactly the instant passed to `arm_deadline`, not the time it fired:
+    /// a host that tracks the deadline it armed clears it only when `at`
+    /// equals it (kui's window task does), so a deadline that came due
+    /// before a re-arm replaced it leaves the new one armed.
     fn deadline(&self, _at: Instant) {}
 }
 

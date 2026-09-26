@@ -20,8 +20,11 @@
 //! slot, periodic or jittered by up to ±1 ms. The jittered sweeps draw one
 //! fixed pseudo-random sequence of offsets, so they show it for that
 //! sequence, not for every pattern of jitter. Beside nothing, a 125 Hz mouse
-//! that drops reports, and a pointer whose smoothed gap sits between 7/8 T
-//! and T, produce at once in their own free slot.
+//! that drops reports produces at once in its own free slot, and so do a
+//! 125 Hz and a 120 Hz pointer jittered by ±1 ms. Over the fixed sequence,
+//! the 125 Hz pointer's smoothed gap stays between 7/8 T and T; the 120 Hz
+//! one's straddles T (at or over it about half the time) and stays above
+//! 7/8 T.
 
 mod common;
 
@@ -470,12 +473,14 @@ fn a_pointer_that_skips_reports_produces_at_once_in_its_own_slot() {
 
 #[test]
 fn a_pointer_near_the_refresh_rate_produces_at_once_in_its_own_slot() {
-    // 125 Hz, and 120 Hz whose ±1 ms jitter pulls its smoothed gap under T
-    // about half the time: the gap sits between 7/8 T and T. An event's
-    // successor then lands in the event's own slot before L(k) only through
-    // the jitter margin, so an event that found its slot free and waited for
-    // it would reach the same vsync, only older. Each produces at once,
-    // under either rule.
+    // 125 Hz and 120 Hz, both jittered by ±1 ms. Over the fixed sequence the
+    // 125 Hz pointer's smoothed gap stays between 7/8 T and T (7.5 to 8.3
+    // ms), and the 120 Hz one's straddles T (7.8 to 8.6 ms, at or over T
+    // about half the time): neither falls under 7/8 T. An event's successor
+    // then lands in the event's own slot before L(k) only through the
+    // jitter margin, so an event that found its slot free and waited for it
+    // would reach the same vsync, only older. Each produces at once, under
+    // either rule.
     for every in [HZ_125, T120] {
         for rule in [InputRule::LateLatch, InputRule::Bypass] {
             let injection = Injection::jittered(every, Duration::from_millis(1));
