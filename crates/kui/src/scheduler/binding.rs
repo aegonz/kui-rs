@@ -173,10 +173,11 @@ impl SchedulerBinding {
         }
     }
 
-    /// Ask for an attributed relayout of `id` next slot. The layout pass walks
-    /// `id` up to its nearest relayout boundary (PERF-07); this is never a
-    /// full-tree relayout. Every target is recorded, but only the first
-    /// Layout request after a `fire` signals the host.
+    /// Ask for an attributed relayout of `id`: content demand, which waits
+    /// for L(k) of the next free slot. The layout pass walks `id` up to its
+    /// nearest relayout boundary (PERF-07); this is never a full-tree
+    /// relayout. Every target is recorded, but only the first Layout request
+    /// after a `fire` signals the host.
     pub fn request_layout(&self, id: ElementId) {
         if self.inner.registry.request_layout(id) {
             self.signal(WakeReason::LAYOUT);

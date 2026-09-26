@@ -202,9 +202,10 @@ impl FrameRegistry {
         cell
     }
 
-    /// A lane request: demand for the next slot. Returns whether it moved
-    /// the lane from clear to pending: between two `fire`s, that request is
-    /// the only one that must wake the host (L1).
+    /// A lane request: content demand, which waits for L(k) of the next free
+    /// slot. Returns whether it moved the lane from clear to pending: between
+    /// two `fire`s, that request is the only one that must wake the host
+    /// (L1).
     ///
     /// The edge is race-free because this `fetch_or` and `fire`'s drain are
     /// read-modify-writes of the one `requested` atomic, ordered one after

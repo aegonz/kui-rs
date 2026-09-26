@@ -52,7 +52,9 @@ impl WakeReason {
     pub const REBUILD: Self = Self(1 << 6);
     /// A wake with no lane (`SchedulerBinding::wake`): a registration was
     /// added, resumed or re-timed, or the dirty registry went dirty. The
-    /// loop re-reads `next_wake` and the pending marks.
+    /// loop reads the registrations' next wake (`next_registration_wake`)
+    /// and the pending lane requests on every iteration anyway; only on
+    /// `STATE` does it read the pending marks.
     pub const STATE: Self = Self(1 << 7);
 
     /// The reason bit of `lane`.
