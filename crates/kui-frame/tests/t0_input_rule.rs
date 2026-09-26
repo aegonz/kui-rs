@@ -1,23 +1,27 @@
 //! T0: the V1-D09 input rule. Pointer input at or below the refresh rate
-//! produces at once when its slot is free; while it arrives faster than the
-//! refresh rate (2 or more events in the previous slot) the slot's one frame
-//! waits for L(k) = V(k+1) − (p95(u+h+r+g) + m) and takes the newest event.
-//! An event whose slot another frame took waits for its successor instead
-//! when that may land before L(k) in the slot its frame would take
-//! (predicted from the pointer's smoothed cadence, give or take its jitter,
-//! in a window that opens no later than T after the event), so a pointer
-//! never locks one slot behind. Under LateLatch an event in its own slot
-//! waits the same way, but only while the pointer's cadence is faster than
-//! the refresh rate. Registration (animation) frames wait for L(k) while
+//! produces at once when its slot is free; under LateLatch, while it
+//! arrives faster than the refresh rate (2 or more events in the previous
+//! slot), the slot's one frame waits for L(k) = V(k+1) − (p95(u+h+r+g) + m)
+//! and takes the newest event. An event whose slot another frame took
+//! waits for its successor instead when that may land before L(k) in the
+//! slot its frame would take (predicted from the pointer's smoothed
+//! cadence, give or take its jitter, in a window that opens no later than
+//! T after the event), so a pointer never locks one slot behind. Under
+//! LateLatch an event in its own slot waits the same way, but only while
+//! the pointer's cadence is well faster than the refresh rate (a smoothed
+//! gap under 7/8 T). Registration (animation) frames wait for L(k) while
 //! the pointer is active (an event in the previous two slots, or its next
 //! event may land before L(k)), so a pointer event before L(k) produces at
 //! once in the animation's frame; an idle pointer leaves them at the tick.
 //! Key input is immediate; content-only demand produces at L(k); input
 //! frames never pipeline. Over phase sweeps beside nothing, a content feed
 //! or an animation, under both rules: at 60, 100 and 120 Hz injection the
-//! K-latency gate holds, at those rates and 125 Hz, jittered by up to
-//! ±1 ms, no event lags a full slot; beside nothing, a 125 Hz mouse that
-//! drops reports produces at once.
+//! K-latency gate holds, and at those rates and 125 Hz no event lags a full
+//! slot, periodic or jittered by up to ±1 ms. The jittered sweeps draw one
+//! fixed pseudo-random sequence of offsets, so they show it for that
+//! sequence, not for every pattern of jitter. Beside nothing, a 125 Hz mouse
+//! that drops reports, and a pointer whose smoothed gap sits between 7/8 T
+//! and T, produce at once in their own free slot.
 
 mod common;
 
@@ -38,6 +42,11 @@ const GATE_P99: Duration = Duration::from_millis(4);
 /// produces at once in its own slot: `WORK`, and a successor wait only
 /// where another frame took its slot.
 const SKIPPING_P90: Duration = Duration::from_millis(2);
+
+/// Input→produce p99 (`WORK` included) for the events of a pointer whose
+/// smoothed gap is at least 7/8 T that find their slot free: each produces
+/// at once, after the rest of a frame in progress when it arrives.
+const OWN_SLOT_P99: Duration = Duration::from_millis(2);
 
 /// The phase sweep's step through one refresh period.
 const PHASE_STEP: Duration = Duration::from_micros(250);
@@ -86,6 +95,17 @@ fn taking_frame(sim: &Sim, at: Instant) -> common::Frame {
         .iter()
         .find(|f| f.published && f.at >= at)
         .unwrap_or_else(|| panic!("no frame took the event at {at:?}"))
+}
+
+/// Whether the pointer event at `at` found its slot free: no published
+/// frame was produced in its physical slot before it.
+fn found_its_slot_free(sim: &Sim, at: Instant) -> bool {
+    let before = sim.frames.partition_point(|f| f.at < at);
+    sim.frames[..before]
+        .iter()
+        .rev()
+        .find(|f| f.published)
+        .is_none_or(|f| sim.physical_slot(f.at) != sim.physical_slot(at))
 }
 
 /// What runs beside the pointer in a phase sweep.
@@ -158,6 +178,9 @@ struct Sweep {
     report: Vec<String>,
     /// Every phase's input→produce latencies, sorted.
     pooled: Vec<Duration>,
+    /// The latencies of the events that found their slot free (no
+    /// published frame produced in it before them), sorted.
+    own_slot: Vec<Duration>,
     /// Whether some phase's p99 is over the gate.
     over: bool,
     /// Events, over the sweep, that lag a full slot: one before L(k) must
@@ -168,7 +191,7 @@ struct Sweep {
 impl Sweep {
     fn run(rule: InputRule, beside: Beside, injection: Injection) -> Self {
         let mut report = Vec::new();
-        let mut pooled = Vec::new();
+        let (mut pooled, mut own_slot) = (Vec::new(), Vec::new());
         let (mut over, mut lagged_total) = (false, 0);
         let mut phase = Duration::ZERO;
         while phase < T120 {
@@ -201,6 +224,9 @@ impl Sweep {
                 }
                 let frame = taking_frame(&sim, at);
                 latencies.push(frame.at - at + WORK);
+                if found_its_slot_free(&sim, at) {
+                    own_slot.push(frame.at - at + WORK);
+                }
                 let latest = if at < warm_latch(&sim, k) {
                     sim.vsync(k + 1)
                 } else {
@@ -233,6 +259,7 @@ impl Sweep {
         }
         assert_eq!(report.len(), 34, "φ = 0, 0.25 ms, …, 8.25 ms");
         pooled.sort_unstable();
+        own_slot.sort_unstable();
         eprintln!(
             "{rule:?} beside {beside:?}, {injection:?}: over the sweep p50 {:?}, p99 {:?}, \
              max {:?}; {lagged_total} of {} events lag a full slot",
@@ -244,6 +271,7 @@ impl Sweep {
         Self {
             report,
             pooled,
+            own_slot,
             over,
             lagged: lagged_total,
         }
@@ -437,6 +465,30 @@ fn a_pointer_that_skips_reports_produces_at_once_in_its_own_slot() {
             sweep.lagged,
             sweep.report.join("\n")
         );
+    }
+}
+
+#[test]
+fn a_pointer_near_the_refresh_rate_produces_at_once_in_its_own_slot() {
+    // 125 Hz, and 120 Hz whose ±1 ms jitter pulls its smoothed gap under T
+    // about half the time: the gap sits between 7/8 T and T. An event's
+    // successor then lands in the event's own slot before L(k) only through
+    // the jitter margin, so an event that found its slot free and waited for
+    // it would reach the same vsync, only older. Each produces at once,
+    // under either rule.
+    for every in [HZ_125, T120] {
+        for rule in [InputRule::LateLatch, InputRule::Bypass] {
+            let injection = Injection::jittered(every, Duration::from_millis(1));
+            let sweep = Sweep::run(rule, Beside::Nothing, injection);
+            let p99 = percentile(&sweep.own_slot, 0.99);
+            assert!(
+                sweep.lagged == 0 && p99 <= OWN_SLOT_P99,
+                "{rule:?}, {injection:?}: events that found their slot free: p99 {p99:?} \
+                 (at most {OWN_SLOT_P99:?}), {} events lag a full slot; per phase:\n{}",
+                sweep.lagged,
+                sweep.report.join("\n")
+            );
+        }
     }
 }
 
