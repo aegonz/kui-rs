@@ -564,8 +564,10 @@ impl ViewContainer {
             let Some(root) = self.reconciler.root() else {
                 return false;
             };
-            let mut path = Vec::new();
-            Self::find_pending_auto_focus(root, &mut path)
+            self.spatial_path.clear();
+            let request = Self::find_pending_auto_focus(root, &mut self.spatial_path);
+            self.spatial_path.clear();
+            request
         };
 
         let Some((auto_focus_path, target)) = request else {
@@ -626,9 +628,10 @@ impl ViewContainer {
             let Some(root) = self.reconciler.root() else {
                 return;
             };
-            let mut path = Vec::new();
+            self.spatial_path.clear();
             let mut collected = Vec::new();
-            Self::collect_pending_focus_requests(root, &mut path, &mut collected);
+            Self::collect_pending_focus_requests(root, &mut self.spatial_path, &mut collected);
+            self.spatial_path.clear();
             collected
         };
 
@@ -717,13 +720,14 @@ impl ViewContainer {
     /// traversal (same semantic-boundary pruning) so anything
     /// unreachable by the real scan cannot false-positive here.
     #[cfg(debug_assertions)]
-    pub(in crate::view_host::container) fn debug_assert_no_uncensused_focus_requests(&self) {
+    pub(in crate::view_host::container) fn debug_assert_no_uncensused_focus_requests(&mut self) {
         let Some(root) = self.reconciler.root() else {
             return;
         };
-        let mut path = Vec::new();
+        self.spatial_path.clear();
         let mut collected = Vec::new();
-        Self::collect_pending_focus_requests(root, &mut path, &mut collected);
+        Self::collect_pending_focus_requests(root, &mut self.spatial_path, &mut collected);
+        self.spatial_path.clear();
         assert!(
             collected.is_empty(),
             "element at path {:?} holds a pending focus request the \
@@ -743,12 +747,13 @@ impl ViewContainer {
     /// `Focusable::auto_focus_pending` implementation that never called
     /// `kui::state::notify_auto_focus_armed()`.
     #[cfg(debug_assertions)]
-    pub(in crate::view_host::container) fn debug_assert_no_uncensused_auto_focus(&self) {
+    pub(in crate::view_host::container) fn debug_assert_no_uncensused_auto_focus(&mut self) {
         let Some(root) = self.reconciler.root() else {
             return;
         };
-        let mut path = Vec::new();
-        let pending = Self::find_pending_auto_focus(root, &mut path);
+        self.spatial_path.clear();
+        let pending = Self::find_pending_auto_focus(root, &mut self.spatial_path);
+        self.spatial_path.clear();
         assert!(
             pending.is_none(),
             "element at path {:?} has auto-focus pending that the arm \

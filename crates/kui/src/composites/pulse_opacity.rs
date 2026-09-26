@@ -25,17 +25,15 @@
 //! infinite autoreversing timeline. `PulseOpacity` packages that pattern
 //! as a single view so per-tile or per-row pulses don't reinvent it.
 //!
-//! The element owns one [`AnimationController`] + one [`ListenerHandle`]
-//! across its mount lifetime; the controller's value-change listener
-//! marks the host element dirty so the render pass re-multiplies the
-//! current opacity each frame the controller advances.
+//! The element owns one [`AnimationController`] across its mount lifetime.
+//! Its targeted Paint registration marks the host element dirty on each
+//! firing and once when Ambient activity pauses it. A paused pulse draws at
+//! its authored `max_opacity`, then requests no frames until activity resumes.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::animation::{
-    Animation, AnimationChannel, AnimationController, AnimationSpec, Curve, ListenerHandle,
-    ResolvedAnimationSpec,
+    AnimationChannel, AnimationController, AnimationSpec, Curve, ResolvedAnimationSpec,
 };
 use crate::component::{AnyView, BuildContext, DirtyFlags, Element, ElementNode, Lifecycle, View};
 use crate::interaction::ElementId;
@@ -119,7 +117,6 @@ impl<Content: View> View for PulseOpacity<Content> {
                 .animation
                 .resolve(ctx.animation_policy(), AnimationChannel::Opacity),
             controller: None,
-            _subscription: None,
             children: vec![child],
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::needs_rebuild(),
@@ -191,15 +188,14 @@ pub struct PulseOpacityElement {
     authored_animation: AnimationSpec,
     resolved_animation: Option<ResolvedAnimationSpec>,
     controller: Option<AnimationController>,
-    /// Keeps the paint-only value listener registered while mounted.
-    _subscription: Option<ListenerHandle>,
     children: Vec<ElementNode>,
     child_bounds: Vec<Rect>,
     dirty: DirtyFlags,
 }
 
 impl PulseOpacityElement {
-    /// Current animation value in `[min, max]`. Returns `max_opacity`
+    /// Current animation value in `[min, max]`, or `max_opacity` while
+    /// activity policy pauses the pulse. Returns `max_opacity`
     /// when the controller isn't attached yet (e.g. between view build
     /// and `on_mount`) so the first render isn't a black frame.
     fn current_opacity(&self) -> f32 {
@@ -207,6 +203,9 @@ impl PulseOpacityElement {
         let Some(controller) = &self.controller else {
             return params.max_opacity;
         };
+        if controller.is_resting() {
+            return params.max_opacity;
+        }
         #[allow(clippy::cast_possible_truncation)]
         let progress = controller.value() as f32;
         let opacity = params.min_opacity + (params.max_opacity - params.min_opacity) * progress;
@@ -219,25 +218,24 @@ impl PulseOpacityElement {
     fn attach_controller(&mut self, ctx: &mut MountContext) {
         // ADR-047 O1: a decorative loop, so Ambient: about 30 fps, and paused
         // outside the key window.
-        let controller = AnimationController::new(
+        let controller = AnimationController::new_targeted(
             ctx.scheduler(),
             crate::frame::Lane::Paint,
             crate::frame::Activity::Ambient,
+            self.id,
         );
         controller.set_value(1.0);
 
-        // Wire the controller's per-frame value listener into the dirty
-        // registry on the Paint lane. The pulse only multiplies the child's
-        // rendered alpha in `render()` — layout is a transparent passthrough
+        // The targeted registration marks this element on the Paint lane.
+        // It also marks the transition to rest, when no value listener runs.
+        // The pulse only multiplies the child's rendered alpha in `render()`
+        // — layout is a transparent passthrough
         // and the controller fires on `Lane::Paint` — so a tick must repaint
         // the dot from the retained primitive cache, never re-run the view
         // factory / reconcile / layout. `Lane::Rebuild` would force a full
         // recompose on every frame this *continuous* pulse advances, pinning
         // ~50% of a core at the display refresh.
-        let animation: Arc<dyn Animation<f64>> = controller.animation();
-        let value_listener = ctx.observe(&animation, crate::frame::Lane::Paint);
         self.controller = Some(controller);
-        self._subscription = value_listener;
         self.restart_animation();
     }
 
@@ -273,12 +271,10 @@ impl Lifecycle for PulseOpacityElement {
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
-        // Drop the controller so its frame registration releases. The
-        // listener handle drops alongside it, unsubscribing the paint mark.
+        // Drop the controller so its targeted frame registration releases.
         if let Some(controller) = self.controller.take() {
             controller.stop();
         }
-        self._subscription = None;
     }
 }
 
@@ -335,6 +331,7 @@ impl Element for PulseOpacityElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::Instant;
 
     use crate::animation::{AnimationClock, AnimationPolicy, FakeAnimationClock};
@@ -350,13 +347,18 @@ mod tests {
         view: PulseOpacity<RectView>,
         policy: AnimationPolicy,
         t0: Instant,
-    ) -> (Arc<SchedulerBinding>, PulseOpacityElement) {
+    ) -> (
+        Arc<SchedulerBinding>,
+        Arc<DirtyRegistry>,
+        PulseOpacityElement,
+    ) {
         let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
         let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
+        scheduler.attach_dirty_registry(&registry);
         let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone())
-            .with_dirty_registry(registry);
+            .with_dirty_registry(registry.clone());
         let mut env = Environment::new();
         env.insert(policy);
         let harness = crate::test_redraw::test_redraw_harness();
@@ -364,7 +366,7 @@ mod tests {
         let mut element = view.build(&mut build_ctx);
         mount_ctx.set_current_element_id(Some(element.id));
         element.on_mount(&mut mount_ctx);
-        (scheduler, element)
+        (scheduler, registry, element)
     }
 
     fn pump(scheduler: &SchedulerBinding, instant: Instant) {
@@ -444,7 +446,7 @@ mod tests {
     async fn reduced_motion_infinite_courtesy_finishes_full_and_unregisters() {
         let t0 = Instant::now();
         let view = PulseOpacity::new(RectView::new().fill(Color::WHITE));
-        let (scheduler, element) = mount_pulse(view, AnimationPolicy::ReducedMotion, t0);
+        let (scheduler, _registry, element) = mount_pulse(view, AnimationPolicy::ReducedMotion, t0);
 
         assert_eq!(
             element.current_opacity(),
@@ -469,7 +471,7 @@ mod tests {
     async fn disabled_motion_stays_full_without_registering_a_ticker() {
         let t0 = Instant::now();
         let view = PulseOpacity::new(RectView::new().fill(Color::WHITE));
-        let (scheduler, element) = mount_pulse(view, AnimationPolicy::Disabled, t0);
+        let (scheduler, _registry, element) = mount_pulse(view, AnimationPolicy::Disabled, t0);
 
         assert_eq!(element.current_opacity(), 1.0);
         assert!(
@@ -490,7 +492,7 @@ mod tests {
             .expect("finite tween can repeat forever")
             .essential();
         let view = PulseOpacity::new(RectView::new().fill(Color::WHITE)).animation(animation);
-        let (scheduler, element) = mount_pulse(view, AnimationPolicy::ReducedMotion, t0);
+        let (scheduler, _registry, element) = mount_pulse(view, AnimationPolicy::ReducedMotion, t0);
 
         pump(&scheduler, t0);
         pump(&scheduler, t0 + Duration::from_millis(200));
@@ -516,7 +518,7 @@ mod tests {
         let t0 = Instant::now();
         let view = PulseOpacity::new(RectView::new().fill(Color::WHITE))
             .animation(AnimationSpec::linear(Duration::from_millis(250)));
-        let (scheduler, element) = mount_pulse(view, AnimationPolicy::ReducedMotion, t0);
+        let (scheduler, _registry, element) = mount_pulse(view, AnimationPolicy::ReducedMotion, t0);
 
         assert_eq!(element.current_opacity(), 1.0);
         pump(&scheduler, t0);
@@ -550,6 +552,7 @@ mod tests {
         let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
+        scheduler.attach_dirty_registry(&registry);
         let runtime = tokio::runtime::Handle::current();
         let mut mount_ctx =
             MountContext::new(runtime, scheduler.clone()).with_dirty_registry(registry);
@@ -605,11 +608,20 @@ mod tests {
             rising > bottom + 0.05,
             "return leg must ping-pong back up; bottom={bottom} rising={rising}"
         );
-        assert_eq!(
-            scheduler.registration_stats().firing(),
-            1,
-            "one repeat-forever timeline must own one ticker across iterations"
+        assert!(
+            element
+                .controller
+                .as_ref()
+                .expect("mounted controller")
+                .is_animating()
         );
+        assert_eq!(scheduler.registration_cell_count(), 1);
+        let stats = scheduler.registration_stats();
+        assert_eq!(
+            stats.waiting, 1,
+            "the endless pulse parks until its next Ambient slot"
+        );
+        assert_eq!(stats.finite, 0, "the pulse remains unbounded work");
     }
 
     /// Config changes rebuild one repeat-forever timeline in place without
@@ -630,6 +642,7 @@ mod tests {
         let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
+        scheduler.attach_dirty_registry(&registry);
         let runtime = tokio::runtime::Handle::current();
         let mut mount_ctx =
             MountContext::new(runtime, scheduler.clone()).with_dirty_registry(registry);
@@ -714,6 +727,7 @@ mod tests {
         let tx = crate::app::wake::WakeSlot::new();
         let scheduler = SchedulerBinding::new(clock, tx);
         let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
+        scheduler.attach_dirty_registry(&registry);
         let runtime = tokio::runtime::Handle::current();
         let mut mount_ctx =
             MountContext::new(runtime, scheduler.clone()).with_dirty_registry(registry.clone());
@@ -728,8 +742,8 @@ mod tests {
         element.on_mount(&mut mount_ctx);
 
         // Anchor frame (lazy epoch: the pulse ticker reports elapsed 0 on
-        // its first fire), then advance the pulse so its value-change
-        // listener fires this frame.
+        // its first fire), then advance the pulse so its targeted
+        // registration marks this frame.
         scheduler.fire_at(t0);
         scheduler.fire_at(t0 + Duration::from_millis(400));
 
@@ -753,6 +767,76 @@ mod tests {
         );
     }
 
+    /// An Ambient pause paints the authored peak rest state once, then stays
+    /// asleep until activity changes, including a peak below full opacity.
+    #[tokio::test]
+    async fn a_background_pulse_repaints_its_peak_once_and_stays_asleep() {
+        use crate::frame::{ActivityState, FOREGROUND, FrameKind, Lane};
+        use crate::scheduler::frame_info_at;
+
+        let t0 = Instant::now();
+        let view = PulseOpacity::new(RectView::new().fill(Color::WHITE)).max_opacity(0.8);
+        let (scheduler, registry, element) = mount_pulse(view, AnimationPolicy::Normal, t0);
+        let period = Duration::from_micros(8_333);
+        pump(&scheduler, t0);
+        pump(&scheduler, t0 + Duration::from_millis(400));
+        assert!(element.current_opacity() < 0.8);
+        let _ = registry.drain_paint_only();
+
+        let background = ActivityState {
+            key: false,
+            ..FOREGROUND
+        };
+        let rest_at = t0 + Duration::from_millis(416);
+        let fired = scheduler.fire(
+            &frame_info_at(50, rest_at, period, FrameKind::Animation),
+            &background,
+        );
+        assert_eq!(
+            element.current_opacity(),
+            0.8,
+            "a paused pulse rests at its authored peak"
+        );
+        assert!(fired.lanes.contains(Lane::Paint));
+        assert!(registry.drain_paint_only().contains(&element.id));
+        assert_eq!(scheduler.registration_stats().paused, 1);
+        assert_eq!(
+            scheduler.next_wake(),
+            None,
+            "the rest repaint schedules no wake"
+        );
+        scheduler.recycle(fired);
+
+        for slot in 1_u32..=12 {
+            let fired = scheduler.fire(
+                &frame_info_at(
+                    50 + u64::from(slot),
+                    rest_at + period * slot,
+                    period,
+                    FrameKind::Animation,
+                ),
+                &background,
+            );
+            assert!(fired.is_empty(), "a resting pulse produces no more frames");
+            assert_eq!(element.current_opacity(), 0.8);
+            assert_eq!(scheduler.next_wake(), None);
+            scheduler.recycle(fired);
+        }
+        assert!(registry.drain_paint_only().is_empty());
+
+        let fired = scheduler.fire(
+            &frame_info_at(63, rest_at + period * 13, period, FrameKind::Animation),
+            &FOREGROUND,
+        );
+        assert!(fired.lanes.contains(Lane::Paint));
+        assert!(
+            element.current_opacity() <= 0.8,
+            "foreground restores the authored opacity range"
+        );
+        assert!(scheduler.next_wake().is_some());
+        scheduler.recycle(fired);
+    }
+
     /// ADR-047 O1: the pulse is Ambient. It pauses outside the key window and
     /// fires again once the window is key.
     #[tokio::test]
@@ -762,7 +846,7 @@ mod tests {
 
         let t0 = Instant::now();
         let view = PulseOpacity::new(RectView::new().fill(Color::WHITE));
-        let (scheduler, _element) = mount_pulse(view, AnimationPolicy::Normal, t0);
+        let (scheduler, _registry, _element) = mount_pulse(view, AnimationPolicy::Normal, t0);
         let period = Duration::from_micros(8_333);
         let background = ActivityState {
             key: false,
@@ -773,8 +857,8 @@ mod tests {
             &background,
         );
         assert!(
-            fired.is_empty(),
-            "an ambient pulse is paused in a background window"
+            fired.lanes.contains(Lane::Paint),
+            "an ambient pulse paints its rest state once"
         );
         assert_eq!(scheduler.registration_stats().paused, 1);
         let fired = scheduler.fire(

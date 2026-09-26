@@ -246,6 +246,15 @@ const DELETED: &[(&str, &str)] = &[
         "loop-input: V1-D08 post-frame re-arm ping",
     ),
     ("has_scheduled_frame", "loop-input: V1-D08 re-arm latch"),
+    // v1-sweep K1: layout drains retain their allocation instead of moving it out.
+    (
+        "pub fn drain_layout_changed(",
+        "K1-6: retained layout-changed scratch",
+    ),
+    (
+        "take_layout_dirty_ids",
+        "K1-6: retained reconciler layout scratch",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

@@ -254,8 +254,12 @@ impl MountContext {
     /// closure. Outside `on_mount`, where there is no current element, the
     /// registration has no target.
     ///
-    /// `f` must not own the window's binding, directly or through a
-    /// [`RedrawSignal`] or a dirty registry: see [`SchedulerBinding::on_frame`].
+    /// With a `WindowTask` host, `f` may own the window's binding, directly
+    /// or through a [`RedrawSignal`] or a dirty registry: teardown unmounts
+    /// first, then clears the registry. The `kui-test` `Harness` and headless
+    /// `ViewContainer`s do not call scheduler shutdown, so their callbacks
+    /// must avoid such strong-reference cycles. See
+    /// [`SchedulerBinding::on_frame`].
     pub fn on_frame(
         &self,
         lane: Lane,

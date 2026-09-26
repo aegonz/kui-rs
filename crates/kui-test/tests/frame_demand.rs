@@ -25,6 +25,28 @@ fn a_paint_registration_fires_on_every_pump() {
 }
 
 #[test]
+fn last_fired_lanes_resets_on_a_pump_without_firings() {
+    let mut h = Harness::new(|| Box::new(Empty));
+    h.pump_until_idle();
+    let frames = h
+        .scheduler()
+        .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+    h.advance_time(Duration::from_millis(8));
+    h.pump();
+    assert!(h.last_fired_lanes().contains(Lane::Paint));
+
+    frames.pause();
+    h.advance_time(Duration::from_millis(8));
+    h.pump();
+    assert!(
+        h.last_fired_lanes().is_empty(),
+        "a clean pump replaces the previous pump's fired lanes"
+    );
+}
+
+#[test]
 fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
     let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();

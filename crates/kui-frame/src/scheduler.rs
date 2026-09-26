@@ -10,6 +10,10 @@
 //!   is `Produce` or `WaitUntil(t)` with `t > now`, never `Idle` (no park).
 //! - The link stops after `idle_slots_before_stop` idle slots. Input while
 //!   it is stopped produces at once from the extrapolated slot (MR-22).
+//!   Capped Ambient and caret registrations can produce with the link
+//!   stopped, on slots extrapolated from its last tick. Phase drift is
+//!   harmless at these rates (at most 30 fps); input restarts the link,
+//!   whose next tick re-anchors the slots.
 //! - Input: key input produces at once. A pointer event produces at once
 //!   when its slot is free, and at the next slot's start when another
 //!   frame took it, unless its successor may land before
@@ -319,6 +323,9 @@ impl PointerCadence {
 struct ProducedSlot {
     index: u64,
     at: Instant,
+    /// Deadline-only registrations run on a stopped link and must not
+    /// prolong a link already running for earlier input or content demand.
+    keeps_link_alive: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -734,12 +741,16 @@ impl FrameScheduler {
             previous: self.produced,
             previous_since_tick: self.produced_since_tick,
         });
+        let keeps_link_alive = self.needs_link();
         self.produced = Some(ProducedSlot {
             index: slot.index,
             at: now,
+            keeps_link_alive,
         });
-        self.produced_since_tick = true;
-        self.idle_slots = 0;
+        if keeps_link_alive {
+            self.produced_since_tick = true;
+            self.idle_slots = 0;
+        }
         self.initial = false;
         self.geometry = false;
         self.input = None;
@@ -863,13 +874,13 @@ impl FrameScheduler {
         if self.last_tick.is_some_and(|last| index <= last) {
             return;
         }
-        let claimed = if let Some(p) = &mut self.produced
+        let claimed_for_link = if let Some(p) = &mut self.produced
             && p.at + TICK_JITTER_TOLERANCE >= tick.timestamp
         {
             // The frame was produced at or after this vsync (from an
             // extrapolated slot): it is this slot's frame.
             p.index = p.index.max(index);
-            true
+            p.keeps_link_alive
         } else {
             false
         };
@@ -888,9 +899,10 @@ impl FrameScheduler {
             let advanced = u32::try_from(advanced).unwrap_or(u32::MAX);
             self.idle_slots = self.idle_slots.saturating_add(advanced);
         }
-        // A claimed frame belongs to the slot this tick opens, which is
-        // therefore not idle at the next tick.
-        self.produced_since_tick = claimed;
+        // A claimed frame belongs to the slot this tick opens. Only a frame
+        // that needed the link makes that slot busy at the next tick;
+        // parked deadlines must let the existing idle-stop count advance.
+        self.produced_since_tick = claimed_for_link;
         if self.idle_slots >= self.config.idle_slots_before_stop {
             self.link_active = false;
             self.ticking = false;
@@ -1075,6 +1087,42 @@ mod tests {
         }
         s.observe(tick(v + T * 5));
         assert!(!s.wants_link());
+    }
+
+    #[test]
+    fn parked_deadline_frames_do_not_extend_the_links_idle_lifetime() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(
+            v + T * 2,
+        )));
+        s.observe(tick(v + T));
+        assert!(s.wants_link());
+
+        // A 30 fps pulse at 60 Hz fires every two slots. Its deadline can
+        // beat the tick and be claimed by it without keeping the link busy.
+        let frame = produce(s.step(v + T * 2));
+        assert_eq!(frame.info.slot.0, 2);
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        s.observe(SchedulerEvent::Registrations(ControlFlow::WaitUntil(
+            v + T * 4,
+        )));
+        s.observe(tick(v + T * 2));
+        s.observe(tick(v + T * 3));
+        assert!(
+            !s.wants_link(),
+            "parked deadlines must not prolong the link"
+        );
+
+        produce(s.step(v + T * 4));
+        s.observe(SchedulerEvent::Completed { published: Some(3) });
+        assert!(
+            !s.wants_link(),
+            "the next parked deadline also leaves it stopped"
+        );
     }
 
     #[test]

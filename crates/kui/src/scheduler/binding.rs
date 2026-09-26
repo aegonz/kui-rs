@@ -42,13 +42,14 @@ struct SchedulerInner {
     /// Source of time. Production uses `SystemAnimationClock`; tests inject
     /// `FakeAnimationClock`.
     clock: Arc<dyn AnimationClock>,
+    #[cfg(test)]
+    test_epoch: Instant,
     /// The window's wake slot. The first request of a lane after a `fire`
     /// sets a bit and wakes the window task; the lane's later requests send
     /// nothing until the next `fire`, so a burst costs one wake.
     wake: Arc<WakeSlot>,
-    /// The `begin` of the last fired slot, which build, layout and render
-    /// read.
-    current_frame_time: Mutex<Instant>,
+    /// Last slot begin (animation sampling) and frame start (deadline admission).
+    current_frame: Mutex<FrameTimes>,
     /// Typed frame registrations.
     registry: FrameRegistry,
     /// The last `FiredDemand` handed back through `recycle` (PERF-41).
@@ -56,6 +57,13 @@ struct SchedulerInner {
     /// The window's dirty registry, marked with each firing's targets. Weak,
     /// because the registry holds this binding through its redraw signal.
     marks: Mutex<Weak<DirtyRegistry>>,
+}
+
+struct FrameTimes {
+    begin: Instant,
+    now: Instant,
+    #[cfg(test)]
+    slot: u64,
 }
 
 impl SchedulerBinding {
@@ -66,8 +74,15 @@ impl SchedulerBinding {
         Arc::new(Self {
             inner: SchedulerInner {
                 clock,
+                #[cfg(test)]
+                test_epoch: now,
                 wake,
-                current_frame_time: Mutex::new(now),
+                current_frame: Mutex::new(FrameTimes {
+                    begin: now,
+                    now,
+                    #[cfg(test)]
+                    slot: 0,
+                }),
                 registry: FrameRegistry::new(now),
                 spare: Mutex::new(None),
                 marks: Mutex::new(Weak::new()),
@@ -79,7 +94,7 @@ impl SchedulerBinding {
     /// the first one.
     #[inline]
     pub fn current_frame_time(&self) -> Instant {
-        *self.inner.current_frame_time.lock()
+        self.inner.current_frame.lock().begin
     }
 
     /// A [`RedrawSignal`](super::RedrawSignal) for this binding.
@@ -99,11 +114,18 @@ impl SchedulerBinding {
     /// [`ControlFlow::WaitUntil`] to park until an instant, or
     /// [`ControlFlow::Break`] to pause while keeping the closure for `resume`.
     ///
-    /// A dropped registration's closure is freed by the next `fire`, and no
-    /// `fire` follows the window's teardown. `f` must therefore not own this
-    /// binding, directly or through a [`RedrawSignal`](super::RedrawSignal)
-    /// or a dirty registry: the binding would own itself and leak. Capture a
-    /// `Weak` or shared state instead.
+    /// The registry frees a dropped registration's closure at the end of
+    /// the next `fire`, or when the binding drops. Window-task teardown
+    /// explicitly clears the registry, breaking captures of this binding
+    /// through the closure, a redraw signal, or a dirty registry.
+    /// Firing order within a frame is unspecified (deterministic for a given
+    /// sequence of register/drop calls). A window that never fires can retain
+    /// an unbounded graveyard of closures until fire or teardown. After
+    /// shutdown, registrations are already dropped and their closures are
+    /// deferred until the binding drops. A late closure must therefore not
+    /// strongly capture this closed binding: no window task remains to
+    /// drain that new cycle. Teardown bounds destructor re-registration to
+    /// 16 passes and warns if more closures remain.
     pub fn on_frame(
         self: &Arc<Self>,
         lane: Lane,
@@ -124,8 +146,16 @@ impl SchedulerBinding {
     /// drain the slot's lane requests, then mark every fired target on the
     /// attached dirty registry. The returned [`FiredDemand`] is the slot's
     /// demand; empty means a clean slot. Hand it back with [`Self::recycle`].
+    ///
+    /// One host task must drive this method at a time. Concurrent `fire`
+    /// calls are memory-safe, but can drop a registration owner's deadline.
     pub fn fire(&self, info: &FrameInfo, activity: &ActivityState) -> FiredDemand {
-        *self.inner.current_frame_time.lock() = info.begin;
+        *self.inner.current_frame.lock() = FrameTimes {
+            begin: info.begin,
+            now: info.now,
+            #[cfg(test)]
+            slot: info.slot.0,
+        };
         let mut fired = self.inner.spare.lock().take().unwrap_or_default();
         fired.clear();
         let active = self.inner.registry.fire(info, activity, &mut fired);
@@ -134,17 +164,25 @@ impl SchedulerBinding {
         fired
     }
 
+    /// Clear callbacks on window-task teardown, after the final fire and
+    /// outside caller-held locks. This breaks existing callback/binding
+    /// cycles; late registrations retain the deferred-drop rules of `on_frame`.
+    pub(crate) fn shutdown(&self) {
+        self.inner.registry.clear();
+    }
+
     /// Return a [`FiredDemand`] so the next [`Self::fire`] reuses its buffers.
     pub fn recycle(&self, fired: FiredDemand) {
         *self.inner.spare.lock() = Some(fired);
     }
 
     /// The earliest instant a registration or lane request needs the host.
-    /// It is the current frame time for registrations due every slot, and the
-    /// deadline for parked ones. `None` when nothing is active: the window is
-    /// idle.
+    /// It is the last frame's start (`FrameInfo::now`) for registrations
+    /// due every slot, and the deadline for parked ones. `None` when nothing
+    /// is active: the window is idle.
     pub fn next_wake(&self) -> Option<Instant> {
-        self.inner.registry.next_wake(self.current_frame_time())
+        let now = self.inner.current_frame.lock().now;
+        self.inner.registry.next_wake(now)
     }
 
     /// [`Self::next_wake`] without the lane requests: the registrations'
@@ -153,15 +191,16 @@ impl SchedulerBinding {
     /// apart, through [`Self::requested_lanes`] on every iteration, as
     /// content demand that waits for L(k) (KUI v2 V1, decision 7). The wake
     /// bit a request sets on its clear-to-pending edge only wakes the task.
-    pub(crate) fn next_registration_wake(&self) -> Option<Instant> {
-        self.inner
-            .registry
-            .next_registration_wake(self.current_frame_time())
+    pub(crate) fn next_registration_wake(&self) -> Option<(Instant, bool)> {
+        let now = self.inner.current_frame.lock().now;
+        self.inner.registry.next_registration_wake(now)
     }
 
-    /// This window's registrations by what they do next.
+    /// This window's registrations by what they do next, with deadlines
+    /// compared to the last frame's start (`FrameInfo::now`), as in `fire`.
     pub fn registration_stats(&self) -> RegistrationStats {
-        self.inner.registry.stats(self.current_frame_time())
+        let now = self.inner.current_frame.lock().now;
+        self.inner.registry.stats(now)
     }
 
     /// Ask for a frame that does `lane`'s work: content demand, which waits
@@ -258,15 +297,20 @@ impl SchedulerBinding {
     /// registration deadline produced it).
     #[cfg(test)]
     pub(crate) fn fire_mid_slot(&self, begin: Instant, now: Instant) -> FiredDemand {
+        let period = std::time::Duration::from_micros(8_333);
+        let slot = self.inner.current_frame.lock().slot.max(
+            u64::try_from(
+                begin
+                    .saturating_duration_since(self.inner.test_epoch)
+                    .as_nanos()
+                    / period.as_nanos(),
+            )
+            .unwrap(),
+        );
         self.fire(
             &FrameInfo {
                 now,
-                ..frame_info_at(
-                    0,
-                    begin,
-                    std::time::Duration::from_micros(8_333),
-                    FrameKind::Animation,
-                )
+                ..frame_info_at(slot, begin, period, FrameKind::Animation)
             },
             &FOREGROUND,
         )

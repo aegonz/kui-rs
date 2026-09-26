@@ -219,6 +219,8 @@ impl ViewContainer {
     pub(super) fn apply_paint_only_marks(&mut self) -> bool {
         self.dirty_registry
             .drain_paint_only_into(&mut self.paint_dirty_scratch);
+        self.paint_dirty_scratch_peak
+            .record(self.paint_dirty_scratch.len());
         if self.paint_dirty_scratch.is_empty() {
             return false;
         }

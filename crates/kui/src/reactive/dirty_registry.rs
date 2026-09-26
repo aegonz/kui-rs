@@ -11,6 +11,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::animation::{Transaction, current_transaction};
 use crate::component::DirtyKind;
@@ -18,6 +19,81 @@ use crate::frame::Lane;
 use crate::interaction::ElementId;
 use crate::metrics::metrics;
 use crate::scheduler::RedrawSignal;
+
+const SHRINK_WINDOW: Duration = Duration::from_secs(2);
+
+/// Allocation-free drain peaks for the current and previous check-driven windows.
+/// Checks use the loop's clock sample; drains only update the current maximum.
+/// A window lasts at least two seconds. Rotation always preserves its peak,
+/// including demand accumulated while a busy link prevented shrink checks.
+pub(crate) struct RetainedSetPeak {
+    cur_peak: usize,
+    prev_peak: usize,
+    window_start: Instant,
+}
+
+impl RetainedSetPeak {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            cur_peak: 0,
+            prev_peak: 0,
+            window_start: now,
+        }
+    }
+
+    pub(crate) fn record(&mut self, len: usize) {
+        self.cur_peak = self.cur_peak.max(len);
+    }
+
+    fn effective_peak(&mut self, now: Instant) -> usize {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed >= SHRINK_WINDOW {
+            self.prev_peak = self.cur_peak;
+            self.cur_peak = 0;
+            self.window_start = now;
+        }
+        self.cur_peak.max(self.prev_peak)
+    }
+}
+
+impl Default for RetainedSetPeak {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+/// A producer table and its time-windowed drain peak.
+/// Both are protected by the lane's existing lock; marks need no extra work.
+#[derive(Default)]
+struct DirtySet {
+    ids: FxHashSet<ElementId>,
+    peak: RetainedSetPeak,
+}
+
+impl DirtySet {
+    fn drain_into(&mut self, drained: &mut FxHashSet<ElementId>) {
+        self.peak.record(self.ids.len());
+        std::mem::swap(&mut self.ids, drained);
+    }
+
+    fn shrink_idle_capacity(&mut self, now: Instant) {
+        DirtyRegistry::shrink_idle_set(&mut self.ids, &mut self.peak, now);
+    }
+}
+
+impl std::ops::Deref for DirtySet {
+    type Target = FxHashSet<ElementId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ids
+    }
+}
+
+impl std::ops::DerefMut for DirtySet {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ids
+    }
+}
 
 /// Thread-safe registry of dirty element IDs.
 ///
@@ -35,7 +111,7 @@ use crate::scheduler::RedrawSignal;
 ///
 /// # Thread Safety
 ///
-/// Uses `RwLock<FxHashSet<ElementId>>` for thread-safe access:
+/// Uses one `RwLock` per dirty set and its drain peak for thread-safe access:
 /// - `mark_dirty()` is O(1) average, acquires write lock briefly
 /// - `drain()` is O(n), acquires write lock, called once per frame
 /// - `has_dirty()` is O(1), acquires read lock
@@ -44,7 +120,7 @@ use crate::scheduler::RedrawSignal;
 ///
 /// Uses `FxHashSet` (rustc's fast hash) for better performance than std HashMap.
 pub struct DirtyRegistry {
-    inner: Arc<RwLock<FxHashSet<ElementId>>>,
+    inner: Arc<RwLock<DirtySet>>,
     /// Paint-only dirty ids published by subscriber-local exact routes.
     ///
     /// Drained alongside `inner` each frame. The reconciler marks these
@@ -54,12 +130,12 @@ pub struct DirtyRegistry {
     /// If the same element id ends up in both sets in the same frame, the
     /// rebuild set's mark dominates because `mark_rebuild` conservatively
     /// implies paint.
-    paint_only: Arc<RwLock<FxHashSet<ElementId>>>,
+    paint_only: Arc<RwLock<DirtySet>>,
     /// Element ids whose semantic projection changed without requiring a
     /// declarative rebuild, layout, or repaint. This lane is consumed only by
     /// the actual accessibility-tree gate so inactive assistive technology can
     /// defer the O(tree) projection without losing the change.
-    accessibility_only: Arc<RwLock<FxHashSet<ElementId>>>,
+    accessibility_only: Arc<RwLock<DirtySet>>,
     /// Element ids whose reconcile this frame reported a real change
     /// (`RebuildOutcome::any_change`) — the *precise* set the layout-engine-v2
     /// incremental driver marks into the `LayoutOwner`. Recorded by the
@@ -67,7 +143,7 @@ pub struct DirtyRegistry {
     /// and drained by `ViewContainer::layout`. Distinct from `inner` (which
     /// holds elements *requested* to rebuild, before the diff decides whether
     /// they actually changed) and from `paint_only`.
-    layout_changed: Arc<RwLock<FxHashSet<ElementId>>>,
+    layout_changed: Arc<RwLock<DirtySet>>,
     /// Explicit animation transactions attached to individual dirty elements.
     ///
     /// Multiple writes to the same element before the UI frame drains are
@@ -89,10 +165,10 @@ impl DirtyRegistry {
     #[inline]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(RwLock::new(FxHashSet::default())),
-            paint_only: Arc::new(RwLock::new(FxHashSet::default())),
-            accessibility_only: Arc::new(RwLock::new(FxHashSet::default())),
-            layout_changed: Arc::new(RwLock::new(FxHashSet::default())),
+            inner: Arc::new(RwLock::new(DirtySet::default())),
+            paint_only: Arc::new(RwLock::new(DirtySet::default())),
+            accessibility_only: Arc::new(RwLock::new(DirtySet::default())),
+            layout_changed: Arc::new(RwLock::new(DirtySet::default())),
             pending_transactions: Arc::new(RwLock::new(FxHashMap::default())),
             redraw_signal: None,
         }
@@ -113,10 +189,10 @@ impl DirtyRegistry {
     #[inline]
     pub fn with_redraw_signal(signal: RedrawSignal) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(FxHashSet::default())),
-            paint_only: Arc::new(RwLock::new(FxHashSet::default())),
-            accessibility_only: Arc::new(RwLock::new(FxHashSet::default())),
-            layout_changed: Arc::new(RwLock::new(FxHashSet::default())),
+            inner: Arc::new(RwLock::new(DirtySet::default())),
+            paint_only: Arc::new(RwLock::new(DirtySet::default())),
+            accessibility_only: Arc::new(RwLock::new(DirtySet::default())),
+            layout_changed: Arc::new(RwLock::new(DirtySet::default())),
             pending_transactions: Arc::new(RwLock::new(FxHashMap::default())),
             redraw_signal: Some(signal),
         }
@@ -271,8 +347,8 @@ impl DirtyRegistry {
         let mut inner = self.inner.write().unwrap();
         let mut paint = self.paint_only.write().unwrap();
         let _accessibility = self.accessibility_only.read().unwrap();
-        std::mem::swap(&mut *inner, rebuild);
-        std::mem::swap(&mut *paint, paint_only);
+        inner.drain_into(rebuild);
+        paint.drain_into(paint_only);
         // Mirror the metrics the separate drains recorded.
         metrics().record_dirty_drain(rebuild.len() as u64);
         if !paint_only.is_empty() {
@@ -300,10 +376,10 @@ impl DirtyRegistry {
 
     /// Swap the paint-only lane into reusable caller-owned frame storage.
     #[inline]
-    pub(crate) fn drain_paint_only_into(&self, drained: &mut FxHashSet<ElementId>) {
+    pub fn drain_paint_only_into(&self, drained: &mut FxHashSet<ElementId>) {
         drained.clear();
         let mut paint = self.paint_only.write().unwrap();
-        std::mem::swap(&mut *paint, drained);
+        paint.drain_into(drained);
         if !drained.is_empty() {
             metrics().record_dirty_drain(drained.len() as u64);
         }
@@ -353,7 +429,7 @@ impl DirtyRegistry {
     pub(crate) fn drain_accessibility_changed_into(&self, drained: &mut FxHashSet<ElementId>) {
         drained.clear();
         let mut accessibility = self.accessibility_only.write().unwrap();
-        std::mem::swap(&mut *accessibility, drained);
+        accessibility.drain_into(drained);
         if !drained.is_empty() {
             metrics().record_dirty_drain(drained.len() as u64);
         }
@@ -385,11 +461,60 @@ impl DirtyRegistry {
     }
 
     /// Drain the precise per-frame layout-changed id set. Idempotent — a
-    /// second drain returns empty.
+    /// second drain returns empty. Unit fixtures may discard the allocation;
+    /// frame consumers retain it through `drain_layout_changed_into`.
+    #[cfg(test)]
     #[inline]
-    pub fn drain_layout_changed(&self) -> FxHashSet<ElementId> {
+    pub(crate) fn drain_layout_changed(&self) -> FxHashSet<ElementId> {
+        let mut drained = FxHashSet::default();
+        self.drain_layout_changed_into(&mut drained);
+        drained
+    }
+
+    /// Swap layout-changed ids into reusable caller-owned frame storage.
+    /// Both producer and consumer retain their capacity across frames.
+    #[inline]
+    pub(crate) fn drain_layout_changed_into(&self, drained: &mut FxHashSet<ElementId>) {
+        drained.clear();
         let mut changed = self.layout_changed.write().unwrap();
-        std::mem::take(&mut *changed)
+        changed.drain_into(drained);
+    }
+
+    /// Release oversized retained dirty tables when parking with the link stopped.
+    ///
+    /// This maintenance never runs in a frame drain. Each lane is locked and
+    /// checked independently, so marks published while the window parks remain
+    /// pending and a small warm table survives repeated idle transitions.
+    pub(crate) fn shrink_idle_capacity(&self, now: Instant) {
+        for lane in [
+            &self.inner,
+            &self.paint_only,
+            &self.accessibility_only,
+            &self.layout_changed,
+        ] {
+            lane.write().unwrap().shrink_idle_capacity(now);
+        }
+    }
+
+    /// Shared hysteresis for producer and retained consumer dirty-id tables.
+    ///
+    /// Shrink above 16 times the recent peak (or pending length), with a
+    /// 64-id floor. Checks rotate windows after at least two seconds, always
+    /// preserving the current peak. Expiry requires a full checked window
+    /// without a large drain; a check gap alone never discards that demand.
+    pub(crate) fn shrink_idle_set(
+        set: &mut FxHashSet<ElementId>,
+        peak: &mut RetainedSetPeak,
+        now: Instant,
+    ) {
+        // Drains leave len near zero even under steady load. Remember the
+        // recent demand, including any still-pending marks.
+        let retained = peak.effective_peak(now).max(set.len()).max(64);
+        if set.capacity() > retained.saturating_mul(16) {
+            // Release a past spike while retaining capacity for the windowed
+            // recent workload.
+            set.shrink_to(retained);
+        }
     }
 
     /// Mark an element dirty from an animation-driven path.
@@ -464,7 +589,9 @@ impl DirtyRegistry {
     #[inline]
     pub fn drain(&self) -> FxHashSet<ElementId> {
         let mut inner = self.inner.write().unwrap();
-        let dirty = std::mem::take(&mut *inner);
+        let len = inner.ids.len();
+        inner.peak.record(len);
+        let dirty = std::mem::take(&mut inner.ids);
         metrics().record_dirty_drain(dirty.len() as u64);
         dirty
     }
@@ -475,7 +602,7 @@ impl DirtyRegistry {
     /// itself is O(1) and shares live state.
     #[inline]
     pub fn snapshot(&self) -> FxHashSet<ElementId> {
-        self.inner.read().unwrap().clone()
+        self.inner.read().unwrap().ids.clone()
     }
 
     /// Check if any elements are dirty (rebuild or paint-only).
@@ -1287,6 +1414,447 @@ mod tests {
         assert!(registry.is_dirty(rebuild));
         assert!(registry.is_accessibility_changed(paint));
         assert!(registry.is_accessibility_changed(rebuild));
+    }
+
+    #[test]
+    fn idle_shrink_releases_spike_tables_and_preserves_pending_marks() {
+        let registry = DirtyRegistry::new();
+        let pending = ElementId::new();
+        let sets = [
+            &registry.inner,
+            &registry.paint_only,
+            &registry.accessibility_only,
+            &registry.layout_changed,
+        ];
+        for set in sets {
+            let mut set = set.write().unwrap();
+            set.extend((0..100_000).map(|_| ElementId::new()));
+            set.clear();
+            assert!(set.capacity() >= 100_000);
+        }
+        registry.record_layout_changed(pending);
+        registry.record_accessibility_changed(pending);
+
+        registry.shrink_idle_capacity(Instant::now());
+
+        assert!(registry.inner.read().unwrap().capacity() <= 128);
+        assert!(registry.paint_only.read().unwrap().capacity() <= 128);
+        for set in [&registry.accessibility_only, &registry.layout_changed] {
+            let set = set.read().unwrap();
+            assert_eq!(set.len(), 1);
+            assert!(
+                set.contains(&pending),
+                "idle maintenance preserves raced marks"
+            );
+            assert!(
+                set.capacity() <= 128,
+                "a singleton must regain small-set scan cost"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_shrink_keeps_small_tables_warm_and_applies_hysteresis() {
+        let registry = DirtyRegistry::new();
+        let id = ElementId::new();
+        let mut small = registry.paint_only.write().unwrap();
+        small.insert(id);
+        small.clear();
+        let small_capacity = small.capacity();
+        drop(small);
+        let mut busy = registry.layout_changed.write().unwrap();
+        busy.extend((0..100).map(|_| ElementId::new()));
+        busy.reserve(500);
+        let busy_capacity = busy.capacity();
+        assert!(busy_capacity <= 16 * busy.len().max(64));
+        drop(busy);
+
+        registry.shrink_idle_capacity(Instant::now());
+
+        assert_eq!(
+            registry.paint_only.read().unwrap().capacity(),
+            small_capacity
+        );
+        assert_eq!(
+            registry.layout_changed.read().unwrap().capacity(),
+            busy_capacity
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[derive(Clone, Default)]
+    struct CaretLink {
+        running: Arc<std::sync::atomic::AtomicBool>,
+        armed: Arc<parking_lot::Mutex<Option<Instant>>>,
+    }
+
+    #[cfg(feature = "testing")]
+    impl kui_frame::link_thread::LinkControl for CaretLink {
+        fn start(&self) {
+            self.running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn stop(&self) {
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn arm_deadline(&self, at: Instant) {
+            *self.armed.lock() = Some(at);
+        }
+
+        fn disarm_deadline(&self) {
+            *self.armed.lock() = None;
+        }
+
+        fn set_period(&self, _period: Duration) {}
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_caret_wait_until_releases_a_dirty_spike_on_the_first_park_after_four_seconds() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        use kui_frame::{Activity, ControlFlow, LinkTick, ManualClock};
+
+        use crate::app::testing::{LoopHarness, LoopHarnessConfig};
+        use crate::app::wake::WakeSlot;
+        use crate::component::{Empty, InteractionModifiers};
+        use crate::layout::Size;
+
+        let timeout = Duration::from_secs(5);
+        let period = Duration::from_millis(8);
+        let base = Instant::now();
+        let clock = Arc::new(ManualClock::new(base));
+        let link = CaretLink::default();
+        let (mounted, registry_rx) = mpsc::channel();
+        let mut harness = LoopHarness::start(
+            LoopHarnessConfig {
+                clock: clock.clone(),
+                wake: WakeSlot::new(),
+                link: Box::new(link.clone()),
+                period,
+                size: Size::new(100.0, 100.0),
+                park_delay: Duration::ZERO,
+            },
+            Box::new(move || {
+                let mounted = mounted.clone();
+                Box::new(Empty.on_mount(move |ctx| {
+                    mounted
+                        .send(Arc::clone(ctx.dirty_registry().expect("window registry")))
+                        .expect("test receives mounted registry");
+                }))
+            }),
+        );
+        harness.settle(timeout);
+        let registry = registry_rx.recv_timeout(timeout).expect("mounted view");
+        let spike_next = Arc::new(AtomicBool::new(false));
+        let spike_capacity = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (marks, spike, capacity, firings) = (
+            Arc::clone(&registry),
+            Arc::clone(&spike_next),
+            Arc::clone(&spike_capacity),
+            Arc::clone(&calls),
+        );
+        let before = harness.probe();
+        let registration =
+            harness
+                .scheduler()
+                .on_frame(Lane::Layout, Activity::Essential, None, move |info| {
+                    let is_spike = spike.swap(false, Ordering::SeqCst);
+                    let count = if is_spike { 100_000 } else { 1 };
+                    // This lane does not wake: the active frame consumes these
+                    // marks, so each deadline has exactly one stopped-link park.
+                    for id in 1..=count {
+                        marks.record_layout_changed(ElementId::from_raw(id));
+                    }
+                    if is_spike {
+                        capacity.store(
+                            marks.layout_changed.read().unwrap().capacity(),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    firings.fetch_add(1, Ordering::SeqCst);
+                    ControlFlow::WaitUntil(info.now + Duration::from_millis(500))
+                });
+        registration.resume_at(base + Duration::from_millis(500));
+        harness.wait_until(timeout, |state| state.parked && state.parks > before.parks);
+
+        // Drain startup's link lifetime before exercising the caret. A
+        // parked registration stays active throughout, so Idle cannot run.
+        for n in 1..=8 {
+            let at = base + period * n;
+            clock.set(at);
+            if link.running.load(Ordering::SeqCst) {
+                harness.tick(LinkTick {
+                    timestamp: at,
+                    target: at + period,
+                    period,
+                });
+                harness.settle(timeout);
+            }
+        }
+        assert!(!link.running.load(Ordering::SeqCst));
+        assert!(registration.is_active());
+
+        let before_spike = harness.probe();
+        let calls_before = calls.load(Ordering::SeqCst);
+        // Anchor retention to the same fake clock as the caret, independently
+        // of how long the worker took to construct the registry in real time.
+        registry.layout_changed.write().unwrap().peak =
+            RetainedSetPeak::new(base + Duration::from_millis(500));
+        spike_next.store(true, Ordering::SeqCst);
+        for frame in 0..8 {
+            let deadline = link.armed.lock().take().expect("caret deadline armed");
+            // Delay the final wake by one caret interval. The first park at
+            // four quiet seconds then holds the old spike in the producer,
+            // so only the real loop's WaitUntil maintenance can release it.
+            let at = if frame == 7 {
+                deadline + Duration::from_millis(500)
+            } else {
+                deadline
+            };
+            clock.set(at);
+            harness.fire_deadline(at);
+            let after = harness.settle(timeout);
+            assert!(!link.running.load(Ordering::SeqCst));
+            assert!(registration.is_active());
+            assert_eq!(calls.load(Ordering::SeqCst) - calls_before, frame + 1);
+            assert_eq!(after.frames.len() - before_spike.frames.len(), frame + 1);
+            assert_eq!(after.parks - before_spike.parks, (frame + 1) as u64);
+            if frame % 2 == 1 && frame < 7 {
+                assert!(
+                    registry.layout_changed.read().unwrap().capacity() >= 100_000,
+                    "spike expired before four quiet seconds at frame {frame}"
+                );
+            }
+        }
+        assert!(spike_capacity.load(Ordering::SeqCst) >= 100_000);
+        // The final drain swaps the former 100k consumer table back into
+        // the producer at four seconds of quiet. Removing the real loop's
+        // stopped-link WaitUntil check leaves capacity >100k here.
+        let retained = registry.layout_changed.read().unwrap().capacity();
+        assert!(retained <= 128, "caret retained spike capacity {retained}");
+        assert_eq!(harness.probe().parks_with_pending_unarmed, 0);
+        harness.shutdown();
+    }
+
+    #[test]
+    fn idle_window_releases_a_100k_spike_after_two_checked_windows() {
+        use crate::alloc_counter::AllocSnapshot;
+
+        // Frequent checks expire at four seconds. After a gap without checks,
+        // the first check preserves demand until another full quiet window.
+        for frequent_checks in [true, false] {
+            let base = Instant::now();
+            let mut set: FxHashSet<_> = (0..100_000).map(|_| ElementId::new()).collect();
+            let mut peak = RetainedSetPeak::new(base);
+            peak.record(set.len());
+            let spike_capacity = set.capacity();
+            set.clear();
+            let pending = ElementId::new();
+            set.insert(pending);
+
+            let before = AllocSnapshot::current_thread();
+            if frequent_checks {
+                for check in 0..120 {
+                    let now = base + Duration::from_secs(check) / 30;
+                    DirtyRegistry::shrink_idle_set(&mut set, &mut peak, now);
+                    assert_eq!(
+                        set.capacity(),
+                        spike_capacity,
+                        "spike released before four quiet seconds at check {check}"
+                    );
+                }
+            }
+            DirtyRegistry::shrink_idle_set(&mut set, &mut peak, base + Duration::from_secs(4));
+            if !frequent_checks {
+                assert_eq!(
+                    set.capacity(),
+                    spike_capacity,
+                    "the first check after a gap must preserve the current peak"
+                );
+                DirtyRegistry::shrink_idle_set(&mut set, &mut peak, base + Duration::from_secs(6));
+            }
+            let delta = AllocSnapshot::current_thread().delta_since(before);
+
+            assert_eq!(set.len(), 1);
+            assert!(set.contains(&pending), "pending marks must survive expiry");
+            assert!(
+                set.capacity() <= 128,
+                "spike retained {} slots",
+                set.capacity()
+            );
+            assert!(
+                delta.dealloc_bytes >= 100_000 * std::mem::size_of::<ElementId>(),
+                "the original spike allocation must be released: {delta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn busy_64_frames_keep_3000_id_tables_on_first_idle_check_after_ten_seconds() {
+        use crate::alloc_counter::AllocSnapshot;
+
+        let registry = DirtyRegistry::new();
+        let base = Instant::now();
+        registry.layout_changed.write().unwrap().peak = RetainedSetPeak::new(base);
+        let ids: Vec<_> = (0..3000).map(|_| ElementId::new()).collect();
+        let mut consumer = FxHashSet::default();
+        let mut consumer_peak = RetainedSetPeak::new(base);
+        let frame = |consumer: &mut FxHashSet<ElementId>, peak: &mut RetainedSetPeak| {
+            for &id in &ids {
+                registry.record_layout_changed(id);
+            }
+            registry.drain_layout_changed_into(consumer);
+            peak.record(consumer.len());
+            consumer.clear();
+        };
+        for _ in 0..2 {
+            frame(&mut consumer, &mut consumer_peak);
+        }
+        let capacities = |consumer: &FxHashSet<ElementId>| {
+            [
+                registry.layout_changed.read().unwrap().capacity(),
+                consumer.capacity(),
+            ]
+        };
+        let warm = capacities(&consumer);
+        assert!(warm.iter().all(|&capacity| capacity >= ids.len()));
+
+        let before = AllocSnapshot::current_thread();
+        let mut now = base;
+        // A running link takes no shrink checks, even across many windows.
+        for _ in 0..64 {
+            now += Duration::from_secs(10) / 64;
+            frame(&mut consumer, &mut consumer_peak);
+        }
+        assert_eq!(now.duration_since(base), Duration::from_secs(10));
+        registry.shrink_idle_capacity(now);
+        DirtyRegistry::shrink_idle_set(&mut consumer, &mut consumer_peak, now);
+        assert_eq!(
+            capacities(&consumer),
+            warm,
+            "first idle check must retain both busy-period tables"
+        );
+        now += SHRINK_WINDOW - Duration::from_nanos(1);
+        registry.shrink_idle_capacity(now);
+        DirtyRegistry::shrink_idle_set(&mut consumer, &mut consumer_peak, now);
+        assert_eq!(capacities(&consumer), warm, "keep a full quiet window");
+        // Returning to the busy workload reuses both halves without regrowth.
+        for _ in 0..2 {
+            frame(&mut consumer, &mut consumer_peak);
+        }
+        let delta = AllocSnapshot::current_thread().delta_since(before);
+        assert_eq!(delta.allocs, 0, "busy/idle/busy must not regrow: {delta:?}");
+        assert_eq!(
+            delta.deallocs, 0,
+            "first idle check must not shrink: {delta:?}"
+        );
+    }
+
+    #[test]
+    fn sparse_2000_id_frames_keep_capacity_and_allocate_nothing_over_twenty_seconds() {
+        use crate::alloc_counter::AllocSnapshot;
+
+        // Check both the requested 1 Hz workload and the 0.5 Hz policy edge.
+        for frame_interval in [1, 2] {
+            let registry = DirtyRegistry::new();
+            let base = Instant::now();
+            registry.layout_changed.write().unwrap().peak = RetainedSetPeak::new(base);
+            let ids: Vec<_> = (0..2000).map(|_| ElementId::new()).collect();
+            let mut consumer = FxHashSet::default();
+            let mut consumer_peak = RetainedSetPeak::new(base);
+            let frame = |consumer: &mut FxHashSet<ElementId>, peak: &mut RetainedSetPeak| {
+                for &id in &ids {
+                    registry.record_layout_changed(id);
+                }
+                registry.drain_layout_changed_into(consumer);
+                peak.record(consumer.len());
+                consumer.clear();
+            };
+            // Warm both halves of the actual producer/consumer swap before
+            // measuring sparse content frames on an otherwise quiet link.
+            for _ in 0..2 {
+                frame(&mut consumer, &mut consumer_peak);
+            }
+            let capacities = |consumer: &FxHashSet<ElementId>| {
+                [
+                    registry.layout_changed.read().unwrap().capacity(),
+                    consumer.capacity(),
+                ]
+            };
+            let warm = capacities(&consumer);
+            assert!(warm.iter().all(|&capacity| capacity >= ids.len()));
+            let mut capacity_changed = false;
+            let before = AllocSnapshot::current_thread();
+            for check in 1..=20 * 30 {
+                let now = base + Duration::from_secs(check) / 30;
+                registry.shrink_idle_capacity(now);
+                DirtyRegistry::shrink_idle_set(&mut consumer, &mut consumer_peak, now);
+                if check % (frame_interval * 30) == 0 {
+                    frame(&mut consumer, &mut consumer_peak);
+                }
+                capacity_changed |= capacities(&consumer) != warm;
+            }
+            let delta = AllocSnapshot::current_thread().delta_since(before);
+            assert!(
+                !capacity_changed && delta.allocs == 0,
+                "{frame_interval}s frames lost warm capacity {warm:?}: capacity_changed={capacity_changed}, {delta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_checks_preserve_all_producer_lanes_under_steady_drains() {
+        let registry = DirtyRegistry::new();
+        let rebuild_ids: Vec<_> = (0..1500).map(|_| ElementId::new()).collect();
+        let other_ids: Vec<_> = (0..1500).map(|_| ElementId::new()).collect();
+        let mut rebuild = FxHashSet::default();
+        let mut paint = FxHashSet::default();
+        let mut accessibility = FxHashSet::default();
+        let mut layout = FxHashSet::default();
+        let mut now = Instant::now();
+        let mut frame = || {
+            for &id in &rebuild_ids {
+                registry.mark_dirty_animation(id);
+            }
+            for &id in &other_ids {
+                registry.mark_lane(id, Lane::Paint);
+                registry.record_accessibility_changed(id);
+                registry.record_layout_changed(id);
+            }
+            registry.drain_all_into(&mut rebuild, &mut paint);
+            registry.drain_accessibility_changed_into(&mut accessibility);
+            registry.drain_layout_changed_into(&mut layout);
+            registry.shrink_idle_capacity(now);
+            now += Duration::from_millis(100);
+        };
+        for _ in 0..4 {
+            frame();
+        }
+        let capacities = || {
+            [
+                &registry.inner,
+                &registry.paint_only,
+                &registry.accessibility_only,
+                &registry.layout_changed,
+            ]
+            .map(|lane| lane.read().unwrap().capacity())
+        };
+        let warm = capacities();
+        assert!(warm.iter().all(|&capacity| capacity >= 1500));
+        let before = crate::alloc_counter::AllocSnapshot::current_thread();
+        for _ in 0..64 {
+            frame();
+            assert_eq!(capacities(), warm);
+        }
+        let delta = crate::alloc_counter::AllocSnapshot::current_thread().delta_since(before);
+        assert_eq!(delta.allocs, 0, "steady producer drain/idle: {delta:?}");
     }
 
     #[test]

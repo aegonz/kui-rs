@@ -237,7 +237,7 @@ fn next_registration_wake_leaves_lane_requests_out() {
         ControlFlow::Continue
     });
     parked.resume_at(at);
-    assert_eq!(binding.next_registration_wake(), Some(at));
+    assert_eq!(binding.next_registration_wake(), Some((at, false)));
     assert_eq!(binding.next_wake(), Some(binding.current_frame_time()));
 }
 
@@ -303,4 +303,97 @@ fn a_frame_request_signals_its_lane_on_the_wake_slot() {
         taken.lanes().is_empty(),
         "a no-lane wake is not a lane request"
     );
+}
+
+#[test]
+fn k1_1_a_handle_outliving_its_binding_does_not_own_the_closure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let (binding, _) = make_binding();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = Flag(Arc::clone(&dropped));
+    let handle = binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+        let _keep = &flag;
+        ControlFlow::Continue
+    });
+    drop(binding);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the registry owns the closure's last reference"
+    );
+    dropped.store(false, Ordering::SeqCst);
+    drop(handle);
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "dropping the handle cannot run user Drop"
+    );
+}
+
+#[test]
+fn k1_5_stats_and_wake_use_the_frames_start_for_due_now() {
+    let (binding, _) = make_binding();
+    let begin = binding.current_frame_time();
+    let now = begin + Duration::from_millis(4);
+    let at = begin + Duration::from_millis(2);
+    let parked = binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+        ControlFlow::WaitUntil(at)
+    });
+    binding.recycle(binding.fire_mid_slot(begin, now));
+    assert_eq!(
+        binding.current_frame_time(),
+        begin,
+        "animation samples stay on the grid"
+    );
+    assert_eq!(
+        binding.registration_stats().waiting,
+        0,
+        "a deadline already reached is due"
+    );
+    assert_eq!(binding.registration_stats().finite, 1);
+    parked.resume();
+    assert_eq!(binding.next_registration_wake(), Some((now, true)));
+    assert_eq!(binding.next_wake(), Some(now));
+}
+
+#[test]
+fn k1_2_shutdown_drains_registrations_created_by_capture_destructors() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    struct RegisterOnDrop(Arc<SchedulerBinding>, Arc<AtomicBool>);
+    impl Drop for RegisterOnDrop {
+        fn drop(&mut self) {
+            let own_binding = Arc::clone(&self.0);
+            let flag = Flag(Arc::clone(&self.1));
+            drop(
+                self.0
+                    .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                        let _keep = (&own_binding, &flag);
+                        ControlFlow::Continue
+                    }),
+            );
+        }
+    }
+    let (binding, _) = make_binding();
+    let freed = Arc::new(AtomicBool::new(false));
+    let capture = RegisterOnDrop(Arc::clone(&binding), Arc::clone(&freed));
+    let _handle = binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+        let _keep = &capture;
+        ControlFlow::Continue
+    });
+    binding.shutdown();
+    assert!(
+        freed.load(Ordering::SeqCst),
+        "teardown must also free reentrant captures"
+    );
+    assert_eq!(binding.registration_cell_count(), 0);
 }

@@ -57,6 +57,7 @@ use super::{
     Animatable, CompiledTimeline, Curve, ResolvedAnimationSpec, Simulation, SimulationSample,
 };
 use crate::frame::{Activity, ControlFlow, FrameInfo, Lane};
+use crate::interaction::ElementId;
 use crate::scheduler::{FrameRegistration, SchedulerBinding};
 
 /// How an animation triggered by [`AnimationController::animate_to`] or
@@ -321,11 +322,11 @@ struct ControllerShared {
     /// this struct.
     ///
     /// Owners resume and pause it with the state lock held, right after the
-    /// run change they make. These are lock-free atomic stores, and holding
+    /// run change they make. These are lock-free atomic updates, and holding
     /// the lock orders them with every other thread's run changes, so a stale
     /// pause can never strand a newer run. The closure's own `Break` races
     /// only with owner resumes, and the registry lets a resume made during
-    /// the call win (`RegistrationCell::finish_call`).
+    /// the call win (`RegistrationControl::finish_call`).
     registration: OnceLock<FrameRegistration>,
     scheduler: Arc<SchedulerBinding>,
     /// The lane and activity every run of this controller fires with. The
@@ -333,6 +334,9 @@ struct ControllerShared {
     /// (ADR-047 rule 2).
     lane: Lane,
     activity: Activity,
+    /// Optional element marked by the registration, including its one demand
+    /// when an Ambient registration enters its policy rest state.
+    target: Option<ElementId>,
 }
 
 impl ControllerShared {
@@ -342,12 +346,16 @@ impl ControllerShared {
     fn registration(self: &Arc<Self>) -> &FrameRegistration {
         self.registration.get_or_init(|| {
             let weak = Arc::downgrade(self);
-            self.scheduler
-                .on_frame(self.lane, self.activity, None, move |info: &FrameInfo| {
+            self.scheduler.on_frame(
+                self.lane,
+                self.activity,
+                self.target,
+                move |info: &FrameInfo| {
                     weak.upgrade().map_or(ControlFlow::Break, |inner| {
                         tick_controller(&inner, info.target)
                     })
-                })
+                },
+            )
         })
     }
 
@@ -386,6 +394,18 @@ impl AnimationController {
         Self::with_bounds(scheduler, 0.0, 1.0, lane, activity)
     }
 
+    /// Build a normalized controller whose registration marks `target` on
+    /// each firing and on entry to an Ambient policy rest state. The element
+    /// can then paint its rest state without a value-change listener.
+    pub(crate) fn new_targeted(
+        scheduler: &Arc<SchedulerBinding>,
+        lane: Lane,
+        activity: Activity,
+        target: ElementId,
+    ) -> Self {
+        Self::with_bounds_and_target(scheduler, 0.0, 1.0, lane, activity, Some(target))
+    }
+
     /// Build a controller unbounded in both directions (`(-∞, +∞)`), for a
     /// physical quantity such as a scroll offset. This matches Flutter's
     /// `AnimationController.unbounded`. Drive it through
@@ -403,6 +423,17 @@ impl AnimationController {
         upper: f64,
         lane: Lane,
         activity: Activity,
+    ) -> Self {
+        Self::with_bounds_and_target(scheduler, lower, upper, lane, activity, None)
+    }
+
+    fn with_bounds_and_target(
+        scheduler: &Arc<SchedulerBinding>,
+        lower: f64,
+        upper: f64,
+        lane: Lane,
+        activity: Activity,
+        target: Option<ElementId>,
     ) -> Self {
         assert!(
             lower <= upper,
@@ -425,6 +456,7 @@ impl AnimationController {
             scheduler: Arc::clone(scheduler),
             lane,
             activity,
+            target,
         });
         Self { inner: shared }
     }
@@ -554,6 +586,15 @@ impl AnimationController {
         self.inner.state.lock().active.is_some()
     }
 
+    /// Whether activity policy holds the registration. This reads its
+    /// atomic rest flag without locking the animation state.
+    pub(crate) fn is_resting(&self) -> bool {
+        self.inner
+            .registration
+            .get()
+            .is_some_and(FrameRegistration::is_resting)
+    }
+
     /// Whether the controller's registration fires; `false` before its
     /// first run creates one.
     #[cfg(test)]
@@ -651,7 +692,7 @@ impl AnimationController {
 ///
 /// Returns `Break` when no run is active, or when the sample is terminal and
 /// no listener started another run; otherwise `Continue`. An owner's resume
-/// during this call wins over the `Break` (`RegistrationCell::finish_call`).
+/// during this call wins over the `Break` (`RegistrationControl::finish_call`).
 fn tick_controller(inner: &ControllerShared, target: Instant) -> ControlFlow {
     let (terminal, value_listeners, status_notification) = {
         let mut state = inner.state.lock();
