@@ -6,7 +6,7 @@
 //!   lane bit) and on every registration change or dirty-registry edge
 //!   (`STATE`);
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
-//!   deadline ([`LinkSink::deadline`]);
+//!   deadline ([`LinkSink::deadline`], which keeps the deadline's instant);
 //! - the render thread, on a transient present skip (`RETRY`), and with
 //!   present-path on every presented frame (`PRESENTED`).
 //!
@@ -36,7 +36,8 @@ impl WakeReason {
     pub const NONE: Self = Self(0);
     /// A link tick is waiting in [`WakeSlot::take_link`].
     pub const LINK: Self = Self(1 << 0);
-    /// A deadline armed on the link thread came due.
+    /// A deadline armed on the link thread came due. The last one to come
+    /// due is waiting in [`WakeSlot::take_deadline`].
     pub const DEADLINE: Self = Self(1 << 1);
     /// Presented feedback is waiting in [`WakeSlot::take_presented`].
     pub const PRESENTED: Self = Self(1 << 2);
@@ -95,12 +96,14 @@ impl WakeReason {
     }
 }
 
-/// A window's wake slot: reason bits, the newest link tick, the newest
-/// presented feedback and the render thread's last render cost.
+/// A window's wake slot: reason bits, the newest link tick, the last
+/// deadline to come due, the newest presented feedback and the render
+/// thread's last render cost.
 #[derive(Debug)]
 pub struct WakeSlot {
     reasons: AtomicU32,
     link: Mutex<Option<LinkTick>>,
+    deadline: Mutex<Option<Instant>>,
     presented: Mutex<Option<Presented>>,
     render_cost_ns: AtomicU64,
     notify: Notify,
@@ -115,6 +118,7 @@ impl WakeSlot {
         Arc::new(Self {
             reasons: AtomicU32::new(0),
             link: Mutex::new(None),
+            deadline: Mutex::new(None),
             presented: Mutex::new(None),
             render_cost_ns: AtomicU64::new(0),
             notify: Notify::new(),
@@ -160,6 +164,14 @@ impl WakeSlot {
         self.link.lock().take()
     }
 
+    /// The instant of the last deadline to come due since the last call, if
+    /// any. The window task clears the deadline it armed only when this
+    /// matches it: an earlier deadline that came due before a re-arm
+    /// replaced it leaves the new one armed.
+    pub fn take_deadline(&self) -> Option<Instant> {
+        self.deadline.lock().take()
+    }
+
     /// Presented feedback from the render thread (present-path).
     pub fn presented(&self, presented: Presented) {
         *self.presented.lock() = Some(presented);
@@ -191,7 +203,8 @@ impl LinkSink for WakeSlot {
         self.signal(WakeReason::LINK);
     }
 
-    fn deadline(&self, _at: Instant) {
+    fn deadline(&self, at: Instant) {
+        *self.deadline.lock() = Some(at);
         self.signal(WakeReason::DEADLINE);
     }
 }
@@ -309,6 +322,22 @@ mod tests {
             Some(7)
         );
         assert!(wake.take_presented().is_none(), "take_presented drains");
+    }
+
+    #[test]
+    fn a_deadline_keeps_the_instant_that_came_due_last() {
+        let wake = WakeSlot::new();
+        let now = Instant::now();
+        assert_eq!(wake.take_deadline(), None);
+        wake.deadline(now);
+        wake.deadline(now + Duration::from_millis(2));
+        assert!(wake.take().contains(WakeReason::DEADLINE));
+        assert_eq!(
+            wake.take_deadline(),
+            Some(now + Duration::from_millis(2)),
+            "the deadline that came due last"
+        );
+        assert_eq!(wake.take_deadline(), None, "take_deadline drains");
     }
 
     #[test]
