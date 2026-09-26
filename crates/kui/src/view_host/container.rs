@@ -452,12 +452,26 @@ pub struct ViewContainer {
     /// [`crate::component::layout::SafeAreaInset`] modifier inside the tree
     /// adds its own reservation on top.
     root_safe_area_insets: EdgeInsets,
-    /// Frame timestamp shared by build/layout/render animation sampling.
+    /// The frame's work-start instant, [`FrameInfo::now`]: build, layout and
+    /// render sample it, and so does the rebuild's long-press pump.
+    /// `FrameStep::run` sets it before [`SchedulerBinding::fire`], which
+    /// admits parked registrations by the same instant, so a consumer that
+    /// compares a stored deadline sees every registration that fired this
+    /// frame as due.
     ///
-    /// Mirrors [`SchedulerBinding::current_frame_time`] for hot-path reads
-    /// inside `build_ctx.set_animation_time` etc.; the binding remains the
-    /// source of truth and is written through `set_animation_time` /
-    /// `binding.fire` together.
+    /// It is one of three clocks a frame carries:
+    /// - `FrameInfo::now` (this): the loop's clock sample, or V(k) for a
+    ///   frame labelled into a slot that begins just after the sample.
+    ///   Deadlines compare against it.
+    /// - `FrameInfo::begin`, which [`SchedulerBinding::current_frame_time`]
+    ///   holds: V(k), the start of the frame's slot, at or before `now`.
+    ///   The registry's wake and stats read it.
+    /// - The loop's raw clock sample, which only stamps the frame's metrics
+    ///   (`ProduceStart`) and measures its cost `u`. It is `now` except in
+    ///   the labelled case, where it lies up to the scheduler's jitter
+    ///   tolerance (250 us) before V(k).
+    ///
+    /// [`FrameInfo::now`]: crate::frame::FrameInfo::now
     animation_time: Instant,
     /// Per-window frame scheduler. Owns the frame registrations whose
     /// `registration_stats()` the test harness reads to decide when

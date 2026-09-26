@@ -203,15 +203,21 @@ impl FrameStep {
     /// The scheduler stepped with the same sample, so `produce.info.now` is
     /// `now` (or V(k), for a frame labelled into a slot that begins just
     /// after it). Registrations due by then fire in this frame, also when
-    /// their deadline lies after V(k).
+    /// their deadline lies after V(k), and the rebuild, layout and record
+    /// run on that same instant, so a consumer that compares a stored
+    /// deadline (the long-press pump) sees what fired as due. The raw
+    /// sample only stamps the frame's metrics and measures its cost `u`.
     #[allow(clippy::too_many_lines)]
     pub fn run(&mut self, produce: &Produce, now: Instant) -> StepOutcome {
         profiling::scope!("kui::frame_step");
         let info = &produce.info;
+        // One writer: `FrameScheduler::produce` sets `info.now` from the
+        // sample it stepped with, which is this `now`.
+        debug_assert_eq!(info.now, now.max(info.begin));
         // Allocation accounting baseline (`metrics` only).
         #[cfg(feature = "metrics")]
         let alloc_snapshot_start = crate::alloc_counter::snapshot();
-        self.container.set_animation_time(now);
+        self.container.set_animation_time(info.now);
         let scheduler = self.container.scheduler().clone();
         // ADR-047 rule 2: fire this slot's registrations. What fired is
         // demand, and the binding has already marked every fired target.

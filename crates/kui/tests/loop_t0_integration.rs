@@ -8,8 +8,10 @@
 //!
 //! They also pin the loop's own mechanisms (V1-D09 and decisions 3, 7, 8):
 //! - a registration deadline inside a free slot fires at the deadline, in
-//!   that slot (`FrameInfo::now` is the deadline, `begin` stays V(k)), and a
-//!   pointer frame early in a slot fires one due earlier in it (F-1);
+//!   that slot (`FrameInfo::now` is the deadline, `begin` stays V(k)), a
+//!   pointer frame early in a slot fires one due earlier in it, and a frame
+//!   labelled into the next slot rebuilds on its start, V(k+1), so a long
+//!   press due before V(k+1) fires in it (F-1);
 //! - a pointer at the refresh rate renders at once, while a pointer faster
 //!   than it (2 or more events in the previous slot) and content demand (a
 //!   lane request, a state write through the `STATE` wake) produce at the
@@ -39,15 +41,18 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use kui::app::testing::{LoopHarness, LoopHarnessConfig, ProbeState, ProducedFrame};
 use kui::app::wake::WakeSlot;
-use kui::component::{AnyView, Empty, EventTimestamp, InputEvent};
+use kui::component::{
+    AnyView, Empty, EventTimestamp, InputEvent, InteractionModifiers, LayoutModifiers, RectView,
+};
 use kui::composites::{PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
+use kui::input::{Modifiers, MouseButton};
 use kui::layout::Size;
 use kui::scheduler::FrameRegistration;
 use kui::state::Observable;
@@ -866,6 +871,107 @@ fn an_early_pointer_frame_fires_a_registration_due_earlier_in_its_slot() {
         "{firing:?}"
     );
     assert_eq!(firing.kind, FrameKind::Input, "the pointer's frame runs it");
+    run.harness.shutdown();
+}
+
+/// F-1, the rebuild's half: a frame whose sample lies within the jitter
+/// tolerance before V(k+1) is labelled into slot k+1 and starts at V(k+1)
+/// (`FrameInfo::now`), so it fires a registration due between its sample and
+/// V(k+1). Its rebuild reads the same clock. A stationary hold's long-press
+/// deadline in that window fires the Rebuild-lane deadline registration,
+/// which pauses itself; a rebuild on the earlier sample would find the long
+/// press not yet due and lose it until the next input.
+#[test]
+fn a_frame_labelled_into_the_next_slot_fires_a_long_press_due_before_its_slot() {
+    // 50 us short of 100 ms, so a press on the millisecond grid comes due
+    // 50 us before a slot boundary.
+    const HOLD: Duration = Duration::from_micros(99_950);
+    let long_presses = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&long_presses);
+    let mut run = Manual::start(Box::new(move || {
+        let counter = Arc::clone(&counter);
+        Box::new(
+            RectView::new()
+                .frame_size(100.0, 100.0)
+                .on_long_press(HOLD, move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }),
+        ) as Box<dyn AnyView>
+    }));
+    let (registration, log) = logging_registration(&mut run);
+    let k = 20_u32;
+    let begin = run.base + PERIOD * k;
+    let press_at = run.base + Duration::from_millis(60);
+    let due = press_at + HOLD;
+    let sample = begin - Duration::from_micros(100);
+    assert!(
+        sample < due && due < begin,
+        "the long press comes due between the sample and V(k)"
+    );
+
+    run.steps(52);
+    assert_eq!(run.now(), press_at);
+    run.send(WindowEvent::Input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 50.0,
+        y: 50.0,
+        modifiers: Modifiers::default(),
+        timestamp: EventTimestamp {
+            instant: press_at,
+            tick: 1,
+        },
+    }));
+    run.steps(92); // V(19)
+    assert_eq!(run.now(), begin - PERIOD);
+    assert!(
+        !run.link.lock().running,
+        "an idle window stops its link after 2 idle slots"
+    );
+    assert_eq!(
+        run.link.lock().armed,
+        Some(due),
+        "the loop arms the long press's deadline on its link"
+    );
+    assert_eq!(long_presses.load(Ordering::SeqCst), 0);
+
+    // Another registration comes due 100 us before V(20), inside the jitter
+    // tolerance: the step at its deadline is labelled into slot 20.
+    let before = run.harness.probe();
+    registration.resume_at(sample);
+    run.parked_after(before.parks);
+    assert_eq!(run.fire_armed(), sample);
+
+    let state = run.harness.probe();
+    let frames = &state.frames[before.frames.len()..];
+    assert_eq!(frames.len(), 1, "one step, at the sample: {frames:?}");
+    assert_eq!(
+        (frames[0].at, frames[0].slot, frames[0].published),
+        (sample, u64::from(k), true),
+        "the step is labelled into slot {k} and publishes: {frames:?}"
+    );
+    let fired = firings(&log);
+    assert_eq!(fired.len(), 2, "{fired:?}");
+    assert_eq!(
+        (fired[1].at, fired[1].begin, fired[1].now),
+        (sample, begin, begin),
+        "the frame starts at V({k}), after its sample: {:?}",
+        fired[1]
+    );
+    assert_eq!(
+        long_presses.load(Ordering::SeqCst),
+        1,
+        "the frame that fired the long press's deadline registration fires \
+         the long press: its rebuild reads the frame's start, V({k}), not \
+         the earlier sample"
+    );
+    assert_eq!(run.link.lock().armed, None, "the consumed deadline disarms");
+    run.steps(8 * 3);
+    assert_eq!(
+        long_presses.load(Ordering::SeqCst),
+        1,
+        "it fires once per press"
+    );
     run.harness.shutdown();
 }
 
