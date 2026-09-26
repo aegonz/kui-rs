@@ -534,6 +534,33 @@ fn a_fired_idle_fade_registration_is_re_aimed_by_new_scroll_activity() {
     assert!(!element.shared.lock().idle_fade_pending);
 }
 
+/// F-1: the idle fade starts in the frame that starts at its deadline, also
+/// when that frame's slot began before it. Compared against V(k), the
+/// deadline would read as ahead, and the registration would park on it and
+/// fire again in the next slot.
+#[test]
+fn the_idle_fade_starts_in_a_frame_that_starts_at_its_deadline_mid_slot() {
+    let (mut element, binding, _registry, _runtime, t0, _wake) = mounted_scroll_view();
+    element.scrollbar_visibility = ScrollbarVisibility::Auto;
+    element.shared.lock().visibility = ScrollbarVisibility::Auto;
+    element.note_scroll_change(t0);
+    let deadline = t0 + crate::composites::scroll_view::SCROLLBAR_IDLE_DELAY;
+    let fired = binding.fire_mid_slot(deadline - Duration::from_millis(3), deadline);
+    assert_eq!(fired.layout_targets, vec![element.id]);
+    assert!(
+        element.shared.lock().idle_fade_pending,
+        "the deadline passed at the frame's start"
+    );
+    assert!(
+        !element
+            .scrollbar_idle_handle
+            .as_ref()
+            .expect("the fired registration is kept")
+            .is_active(),
+        "the fade's registration stops once it fired"
+    );
+}
+
 /// PERF-06 and STATE-04: momentum is a Layout-lane registration on the
 /// ScrollView. Registering wakes the host, so a mount registers nothing; the
 /// first momentum run registers, and a later run resumes the same

@@ -569,9 +569,10 @@ impl TooltipElement {
                 let delay = self.delay;
                 let mut deadline: Option<Instant> = None;
                 // A Rebuild-lane dwell registration. The first firing anchors
-                // the deadline in the frame clock's domain, then the
-                // registration parks until the deadline. The firing at the
-                // deadline shows the tooltip, and it is the frame's demand.
+                // the deadline at its frame's start (`FrameInfo::now`), then
+                // the registration parks until the deadline. The firing in
+                // the frame that starts at the deadline, which may be
+                // mid-slot, shows the tooltip, and it is the frame's demand.
                 // A delay the clock cannot represent (`Duration::MAX`) never
                 // elapses: the anchoring firing stops the dwell instead of
                 // overflowing `Instant + Duration`.
@@ -579,12 +580,12 @@ impl TooltipElement {
                     scheduler.on_frame(Lane::Rebuild, Activity::Essential, None, move |info| {
                         let due = match deadline {
                             Some(due) => due,
-                            None => match info.begin.checked_add(delay) {
+                            None => match info.now.checked_add(delay) {
                                 Some(due) => *deadline.insert(due),
                                 None => return ControlFlow::Break,
                             },
                         };
-                        if info.begin < due {
+                        if info.now < due {
                             return ControlFlow::WaitUntil(due);
                         }
                         flag.store(true, Ordering::Relaxed);

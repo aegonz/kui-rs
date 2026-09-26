@@ -36,7 +36,9 @@ impl CaretBlinkState {
         let closure_epoch = Arc::clone(&shared_epoch);
         let registration = scheduler
             .on_frame(Lane::Paint, Activity::Ambient, Some(field), move |info| {
-                ControlFlow::WaitUntil(next_caret_toggle(*closure_epoch.lock(), info.begin))
+                // The toggle after the frame's start: one inside the slot has
+                // already fired this frame.
+                ControlFlow::WaitUntil(next_caret_toggle(*closure_epoch.lock(), info.now))
             })
             .endless();
         registration.pause();
@@ -127,6 +129,33 @@ mod caret_tests {
         assert_eq!(next_caret_toggle(epoch, at(499)), at(500));
         assert_eq!(next_caret_toggle(epoch, at(500)), at(1000));
         assert_eq!(next_caret_toggle(epoch, at(2530)), at(3000));
+    }
+
+    /// F-1: a toggle inside a slot fires in the frame that starts at it, and
+    /// the caret then parks on the toggle after that frame's start. Parked
+    /// on the first toggle after V(k), which is the one that just fired, it
+    /// would fire again in the next slot and repaint for nothing.
+    #[test]
+    fn a_toggle_inside_a_slot_fires_once_and_parks_on_the_next() {
+        let h = crate::test_redraw::test_redraw_harness();
+        let field = ElementId::new();
+        let t0 = h.scheduler.current_frame_time();
+        let caret = CaretBlinkState::new(&h.scheduler, field, t0);
+        caret.set_focused(true, t0);
+        let toggle = t0 + Duration::from_millis(500);
+        let fired = h
+            .scheduler
+            .fire_mid_slot(toggle - Duration::from_millis(3), toggle);
+        assert_eq!(
+            fired.paint_targets,
+            vec![field],
+            "the frame that starts at the toggle repaints the caret"
+        );
+        assert_eq!(
+            h.scheduler.next_wake(),
+            Some(toggle + Duration::from_millis(500)),
+            "the caret parks on the next toggle"
+        );
     }
 
     /// ADR-047 O1 and V1-D17: the caret repaints its field once per 500 ms

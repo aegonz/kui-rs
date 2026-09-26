@@ -279,6 +279,7 @@ fn slot(index: u64, at: Instant) -> FrameInfo {
     FrameInfo {
         slot: SlotIndex(index),
         begin: at,
+        now: at,
         target: at,
         deadline: at,
         period,

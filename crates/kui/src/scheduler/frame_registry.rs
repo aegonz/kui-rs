@@ -117,9 +117,11 @@ impl RegistrationStats {
     }
 }
 
-/// A [`FrameInfo`] for the slot that begins at `begin` on a `period` grid and
-/// is presented one period later. Tests build frames with it; the window
-/// task's frames come from its `kui_frame::FrameScheduler`.
+/// A [`FrameInfo`] for the slot that begins at `begin` on a `period` grid, in
+/// a frame that starts at `begin` and is presented one period later. Tests
+/// build frames with it (`FrameInfo { now, ..frame_info_at(..) }` for one
+/// that starts mid-slot); the window task's frames come from its
+/// `kui_frame::FrameScheduler`.
 #[cfg(test)]
 pub(crate) fn frame_info_at(
     slot: u64,
@@ -130,6 +132,7 @@ pub(crate) fn frame_info_at(
     FrameInfo {
         slot: SlotIndex(slot),
         begin,
+        now: begin,
         target: begin + period,
         deadline: begin + period,
         period,
@@ -241,8 +244,8 @@ impl FrameRegistry {
         lanes_of(self.requested.load(Ordering::Acquire))
     }
 
-    /// Fire every due registration for `info` under `activity`, and add what
-    /// fired, plus the drained requests, to `out`. Returns how many
+    /// Fire every registration due by `info.now` under `activity`, and add
+    /// what fired, plus the drained requests, to `out`. Returns how many
     /// registrations were active.
     pub(crate) fn fire(
         &self,
@@ -300,13 +303,18 @@ impl FrameRegistry {
             return;
         }
         cell.set_policy_paused(false);
-        if cell.next_at().is_some_and(|at| at > info.begin) {
+        // A parked registration is due once the frame has started: a
+        // deadline inside the slot, after V(k), fires in the frame that
+        // starts at or after it (the deadline's own wake, a pointer event,
+        // L(k)), not in the next slot's.
+        if cell.next_at().is_some_and(|at| at > info.now) {
             return;
         }
         let mut body = cell.body.lock();
         #[cfg(test)]
         self.body_locks.fetch_add(1, Ordering::Relaxed);
-        // The ambient rate cap needs the last firing.
+        // The ambient rate cap needs the last firing. It counts slot starts,
+        // not frame starts, so a capped pulse keeps its whole-slot cadence.
         if let Admission::At(at) =
             self.policy
                 .admit(cell.activity, activity, body.last_fire, info.begin)
@@ -519,6 +527,94 @@ mod tests {
         );
         assert_eq!(seen.load(Ordering::Relaxed), 2);
         assert!(out.lanes.contains(Lane::Paint));
+    }
+
+    /// F-1: a parked registration is due once the frame has started
+    /// (`FrameInfo::now`), not only once its slot has (`begin`). A frame 3 ms
+    /// into its slot fires the registration due 3 ms in, and leaves the one
+    /// due 4 ms in parked for a later frame.
+    #[test]
+    fn a_deadline_inside_the_slot_fires_once_the_frame_has_started() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let begin = t0 + Duration::from_secs(1);
+        let at = |ms: u64| begin + Duration::from_millis(ms);
+        let (due_count, due_seen) = counter();
+        let due = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                due_count.fetch_add(1, Ordering::Relaxed);
+                ControlFlow::Break
+            },
+        );
+        due.resume_at(at(3));
+        let (later_count, later_seen) = counter();
+        let later = register(
+            &registry,
+            Lane::Layout,
+            Activity::Essential,
+            None,
+            move |_| {
+                later_count.fetch_add(1, Ordering::Relaxed);
+                ControlFlow::Break
+            },
+        );
+        later.resume_at(at(4));
+        let mut out = FiredDemand::default();
+        let frame = FrameInfo {
+            now: at(3),
+            ..info(begin)
+        };
+        registry.fire(&frame, &FOREGROUND, &mut out);
+        assert_eq!(
+            due_seen.load(Ordering::Relaxed),
+            1,
+            "due at the frame start"
+        );
+        assert_eq!(later_seen.load(Ordering::Relaxed), 0, "due after it");
+        assert!(out.lanes.contains(Lane::Paint));
+        assert!(!out.lanes.contains(Lane::Layout));
+        assert_eq!(registry.next_registration_wake(begin), Some(at(4)));
+        // The same slot's later frame (the pointer, L(k)) fires it.
+        out.clear();
+        let frame = FrameInfo {
+            now: at(4),
+            ..info(begin)
+        };
+        registry.fire(&frame, &FOREGROUND, &mut out);
+        assert_eq!(later_seen.load(Ordering::Relaxed), 1);
+        assert!(out.lanes.contains(Lane::Layout));
+    }
+
+    /// The ambient rate cap stays on slot times (`begin`), not on the frame
+    /// start, so a capped pulse keeps its 4-slot cadence at 120 Hz: a frame
+    /// late in a slot that begins before the cap has run out does not fire
+    /// it, and it records `begin` as its last firing.
+    #[test]
+    fn the_ambient_rate_cap_counts_slot_starts() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let (count, seen) = counter();
+        let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            ControlFlow::Continue
+        });
+        let mut out = FiredDemand::default();
+        registry.fire(&info(t0), &FOREGROUND, &mut out);
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+        // Slot 3 begins 25 ms in; its frame starts 8 ms later, past the cap
+        // (33.3 ms less the 1 ms admission slack), but its slot does not.
+        let frame = FrameInfo {
+            now: t0 + PERIOD * 3 + Duration::from_millis(8),
+            ..info(t0 + PERIOD * 3)
+        };
+        registry.fire(&frame, &FOREGROUND, &mut out);
+        assert_eq!(seen.load(Ordering::Relaxed), 1, "capped by slot 3's start");
+        registry.fire(&info(t0 + PERIOD * 4), &FOREGROUND, &mut out);
+        assert_eq!(seen.load(Ordering::Relaxed), 2, "slot 4 fires it");
     }
 
     /// STATE-04: a registration stopped by its own `Break` restarts with the

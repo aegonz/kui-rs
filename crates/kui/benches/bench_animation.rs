@@ -211,6 +211,7 @@ fn bench_animation_controller(c: &mut Criterion) {
                 &FrameInfo {
                     slot: SlotIndex(0),
                     begin,
+                    now: begin,
                     target: begin + period,
                     deadline: begin + period,
                     period,
@@ -263,6 +264,7 @@ fn bench_frame_registry_fire(c: &mut Criterion) {
                     &FrameInfo {
                         slot: SlotIndex(0),
                         begin,
+                        now: begin,
                         target: begin + period,
                         deadline: begin + period,
                         period,

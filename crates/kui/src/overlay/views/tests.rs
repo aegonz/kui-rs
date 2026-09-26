@@ -351,6 +351,62 @@ async fn delayed_dwell_requests_sync_before_scheduling_frame() {
     assert!(element.should_show());
 }
 
+/// F-1: the dwell runs from the start of the frame that anchors it, and it
+/// elapses in the frame that starts at its deadline, also when that frame's
+/// slot began before it. Read against V(k), the deadline would read as ahead
+/// there and the tooltip would wait for the next slot.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dwell_elapses_in_a_frame_that_starts_at_its_deadline_mid_slot() {
+    let env = Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let delay = Duration::from_millis(100);
+    let view = Tooltip::new(Empty, "Help").delay(delay);
+    let mut element = view.build(&mut ctx);
+    let id = element.id;
+    let registry = crate::component::OverlayProviderRegistry::new();
+    let mut mount = MountContext::new(tokio::runtime::Handle::current(), harness.scheduler.clone())
+        .with_overlay_providers(registry.clone());
+    crate::component::AnyElement::on_mount(&mut element, &mut mount);
+    crate::component::AnyElement::on_event(
+        &mut element,
+        &InputEvent::PointerEntered {
+            x: 10.0,
+            y: 10.0,
+            timestamp: EventTimestamp::now(),
+        },
+        &target_ctx(id),
+        Rect::from_xywh(0.0, 0.0, 40.0, 40.0),
+    );
+
+    // The anchoring frame starts 2 ms into its slot.
+    let slot = std::time::Instant::now();
+    let hovered = slot + Duration::from_millis(2);
+    let anchor = harness.scheduler.fire_mid_slot(slot, hovered);
+    harness.scheduler.recycle(anchor);
+    let due = hovered + delay;
+    let early = harness.scheduler.fire_mid_slot(
+        due - Duration::from_millis(3),
+        due - Duration::from_millis(1),
+    );
+    assert!(
+        !early.lanes.contains(crate::frame::Lane::Rebuild),
+        "the dwell has not elapsed 1 ms before its deadline"
+    );
+    harness.scheduler.recycle(early);
+    assert!(!element.should_show());
+
+    let fired = harness
+        .scheduler
+        .fire_mid_slot(due - Duration::from_millis(3), due);
+    assert!(fired.lanes.contains(crate::frame::Lane::Rebuild));
+    assert!(registry.take_sync_requested());
+    assert!(
+        element.should_show(),
+        "the dwell elapsed at the frame's start"
+    );
+}
+
 /// A dwell the frame clock cannot represent never elapses. `delay` is a
 /// public builder with no clamp, and `Instant + Duration::MAX` panics, so
 /// the anchoring firing must not overflow inside `SchedulerBinding::fire`.

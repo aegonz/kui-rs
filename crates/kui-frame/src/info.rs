@@ -39,6 +39,17 @@ pub struct FrameInfo {
     pub slot: SlotIndex,
     /// V(k): the start of the slot.
     pub begin: Instant,
+    /// The instant this frame's work started: the host's clock sample for
+    /// the step that produced it, never before `begin`. A frame can start
+    /// mid-slot (a pointer event, a registration deadline, L(k)), so `now`
+    /// can lie up to a period after `begin`.
+    ///
+    /// Deadlines compare against `now`: a registration parked with
+    /// `ControlFlow::WaitUntil` or `resume_at` fires in the first frame whose
+    /// `now` reaches its deadline, and a callback that checks a stored
+    /// deadline must check it against `now`. Animation curves and rate caps
+    /// stay on `begin` and `target`, so they keep the vsync grid.
+    pub now: Instant,
     /// The vsync the frame is meant to be visible at: V(k+1), or V(k+2)
     /// when pipelined. Animations sample at this instant, not wall time.
     pub target: Instant,
@@ -71,6 +82,7 @@ mod tests {
         FrameInfo {
             slot: SlotIndex(7),
             begin,
+            now: begin,
             target,
             deadline: target - Duration::from_micros(1_500),
             period,

@@ -748,7 +748,9 @@ impl WindowTask {
 
     /// Report the registrations' next wake, as kui-frame's host contract
     /// asks: `Continue` when one is due now, `WaitUntil(t)` for the earliest
-    /// parked one, `Break` when none is active. A due registration makes an
+    /// parked one, `Break` when none is active. The frame that starts at a
+    /// parked registration's deadline fires it, also mid-slot: the registry
+    /// reads deadlines against `FrameInfo::now`. A due registration makes an
     /// `Animation` frame at the slot start, or at L(k) while the pointer is
     /// active (an event in the previous two slots, or its next event may
     /// land before L(k)), so a pointer event before L(k) renders at once in
