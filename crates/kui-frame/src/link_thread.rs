@@ -509,25 +509,30 @@ mod tests {
     /// The disarm does not notify the thread, which drops the deadline on
     /// its next pass, before the spin tail, whether the disarm arrived
     /// before its park or during it.
+    ///
+    /// Each deadline lies `LEAD` ahead, so a test thread descheduled under
+    /// load for a while still disarms it before it comes due, and each
+    /// check waits until `PAST` after it.
     #[test]
     fn a_disarmed_deadline_never_fires() {
+        const LEAD: Duration = Duration::from_millis(50);
+        const PAST: Duration = Duration::from_millis(25);
         let thread = LinkThread::spawn("kui-link-test-disarm");
         let log = Arc::new(Log::default());
         let handle = thread.register(idle_source(&log), log.clone());
 
-        handle.arm_deadline(Instant::now() + Duration::from_millis(5));
+        let at = Instant::now() + LEAD;
+        handle.arm_deadline(at);
         handle.disarm_deadline();
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep((at + PAST).saturating_duration_since(Instant::now()));
         assert_eq!(log.deadline_count(), 0, "disarmed before the park");
 
-        let at = Instant::now() + Duration::from_millis(30);
+        let at = Instant::now() + LEAD;
         handle.arm_deadline(at);
         // The thread is parked toward `at` now.
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(LEAD / 5);
         handle.disarm_deadline();
-        std::thread::sleep(
-            (at + Duration::from_millis(15)).saturating_duration_since(Instant::now()),
-        );
+        std::thread::sleep((at + PAST).saturating_duration_since(Instant::now()));
         assert_eq!(log.deadline_count(), 0, "disarmed during the park");
 
         let at = Instant::now() + Duration::from_millis(2);
