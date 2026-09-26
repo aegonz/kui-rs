@@ -14,19 +14,22 @@
 //!   when its slot is free, and at the next slot's start when another
 //!   frame took it, unless its successor may land before
 //!   L(k) = V(k+1) − (p95(u+h+r+g) + m) in the slot its frame would take.
-//!   Then the frame waits: the successor produces at once and takes both,
-//!   and if it never comes the frame produces at L(k), which makes the same
-//!   vsync. An event whose slot another frame took may wait under either
-//!   input rule; one in its own free slot only under LateLatch, and only
-//!   while the pointer's cadence is faster than the refresh rate (a
-//!   smoothed gap under T). The successor is predicted from that cadence:
-//!   one smoothed gap after the event, give or take three envelopes of its
-//!   recent jitter, and the window opens no later than T after the event,
-//!   since the pointer may speed up. While the pointer is faster than the
-//!   refresh rate (2 or more events in the previous slot), the slot's frame
-//!   waits for L(k) and takes the newest event. Content-only demand also
-//!   produces at L(k). Registration-driven frames produce at the tick, and
-//!   at L(k) while the pointer is active (an event in the previous two
+//!   Then the frame waits for the successor, which takes both, and
+//!   produces at L(k) if none comes, which makes the same vsync. The
+//!   successor produces at once, unless under LateLatch it waits in turn
+//!   (for its own successor, or for L(k) while the pointer is fast), as an
+//!   event in its own slot may. An event whose slot another frame took may
+//!   wait under either input rule; one in its own free slot only under
+//!   LateLatch, and only while the pointer's cadence is well faster than
+//!   the refresh rate (a smoothed gap under 7/8 T). The successor is
+//!   predicted from that cadence: one smoothed gap after the event, give or
+//!   take three envelopes of its recent jitter, and the window opens no
+//!   later than T after the event, since the pointer may speed up. Under
+//!   LateLatch, while the pointer is faster than the refresh rate (2 or
+//!   more events in the previous slot), the slot's frame waits for L(k) and
+//!   takes the newest event; Bypass never late-latches. Content-only demand
+//!   also produces at L(k). Registration-driven frames produce at the tick,
+//!   and at L(k) while the pointer is active (an event in the previous two
 //!   slots, or its next event may land before L(k)), under either input
 //!   rule: a pointer event before L(k) then produces at once, in a frame
 //!   that also fires the due registrations.
@@ -78,6 +81,16 @@ const JITTER_DECAY: (u32, u32) = (7, 8);
 /// jittered pointer's successor can land before L(k) outside the window.
 const JITTER_MARGIN: u32 = 3;
 
+/// Under `LateLatch`, an event in its own free slot waits for its successor
+/// only while the pointer's smoothed gap is under this fraction of T: 7/8.
+/// From there the successor lands in that slot before
+/// L(k) = V(k+1) − (p95 + m) only when jitter pulls it early, so a 125 Hz
+/// mouse, or a 120 Hz one whose jitter pulls its smoothed gap just under T,
+/// would hold its events for nothing: they reach the same vsync, only
+/// older. A pointer well faster than the refresh rate (240 Hz: T/2) still
+/// waits, since its events share slots.
+const OWN_SLOT_GAP: (u32, u32) = (7, 8);
+
 /// A gap longer than T and than this many smoothed gaps is a pause: the
 /// cadence starts over, so a stale envelope does not hold the next event.
 /// The first gap after a start-over has no smoothed gap to test: it seeds
@@ -94,9 +107,9 @@ pub enum InputRule {
     /// than the refresh rate (2 or more events in the previous slot).
     /// Otherwise a pointer event produces at once when its slot is free,
     /// since waiting for L(k) would only age it. It waits there only while
-    /// the pointer's cadence is faster than the refresh rate too (a
-    /// smoothed gap under T) and its successor may land in that slot before
-    /// L(k), which the successor would otherwise find taken. As under
+    /// the pointer's cadence is well faster than the refresh rate too (a
+    /// smoothed gap under 7/8 T) and its successor may land in that slot
+    /// before L(k), which the successor would otherwise find taken. As under
     /// `Bypass`, an event whose slot another frame took waits for such a
     /// successor.
     LateLatch,
@@ -588,19 +601,21 @@ impl FrameScheduler {
     /// start if another frame took its own slot).
     ///
     /// It does when the successor may land in `slot` before L(k) = `latch`.
-    /// That successor then produces at once and takes both; if it never
-    /// comes, the frame produces at L(k), which makes the same vsync.
+    /// That successor then takes both, and produces at once unless it waits
+    /// in turn (under `LateLatch`, by this same test in its own slot, or for
+    /// L(k) while the pointer is fast); if it never comes, the frame
+    /// produces at L(k), which makes the same vsync.
     /// Produced first, the frame would take the slot from the successor,
     /// which would land one vsync late, and at the refresh rate every event
     /// after it too. A successor due after L(k) could not make this slot's
     /// vsync anyway.
     ///
     /// An event in its own slot waits only under `LateLatch` and while the
-    /// pointer's cadence is faster than the refresh rate (a smoothed gap
-    /// under T), when its events share slots. At or below the refresh rate
-    /// they share one before L(k) only by chance, and the jitter envelope,
-    /// which dropped reports and changes of speed widen, would hold most
-    /// events for nothing: they reach the same vsync, only older.
+    /// pointer's smoothed gap is under `OWN_SLOT_GAP` (7/8 T), when its
+    /// events share slots. From 7/8 T on, a successor lands in the event's
+    /// slot before L(k) only when jitter pulls it early, and the jitter
+    /// envelope, which dropped reports and changes of speed widen, would
+    /// hold most events for nothing: they reach the same vsync, only older.
     fn waits_for_successor(
         &self,
         received: Instant,
@@ -608,12 +623,13 @@ impl FrameScheduler {
         latch: Instant,
         fast: bool,
     ) -> bool {
+        let (under, of) = OWN_SLOT_GAP;
         if received >= slot.begin
             && (self.input_rule == InputRule::Bypass
                 || self
                     .pointer_cadence
                     .gap
-                    .is_none_or(|gap| gap >= slot.period))
+                    .is_none_or(|gap| gap >= slot.period * under / of))
         {
             return false;
         }
@@ -876,7 +892,10 @@ impl FrameScheduler {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Decision, FrameScheduler, SchedulerConfig, SchedulerEvent, TICK_JITTER_TOLERANCE};
+    use super::{
+        Decision, FrameScheduler, InputRule, PointerCadence, SchedulerConfig, SchedulerEvent,
+        TICK_JITTER_TOLERANCE,
+    };
     use crate::activity::ActivityState;
     use crate::demand::{ControlFlow, FrameDemand, Lane};
     use crate::info::FrameKind;
@@ -1100,6 +1119,55 @@ mod tests {
         // An event older than both tracked slots changes nothing.
         s.observe(pointer(v + T + Duration::from_millis(1)));
         assert_eq!(s.step(now), Decision::WaitUntil(latch));
+    }
+
+    #[test]
+    fn an_event_in_its_own_slot_waits_only_under_seven_eighths_of_the_period() {
+        // A pointer event early in its own free slot, before L(1), with a
+        // jitter envelope wide enough that its successor may land there
+        // before L(1) at any smoothed gap under T. Under LateLatch it waits
+        // for that successor only while the smoothed gap is under 7/8 T; at
+        // 7/8 T and over, and under Bypass, it produces at once.
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(tick(v + T));
+        let received = v + T + Duration::from_micros(100);
+        s.observe(SchedulerEvent::Input {
+            received,
+            pointer: true,
+        });
+        let latch = v + T * 2 - (s.serial_estimate() + crate::latch::LATCH_RESERVE);
+        assert!(latch > received);
+        let step = |gap: Duration, rule: InputRule| {
+            let mut s = s.clone();
+            s.set_input_rule(rule);
+            s.pointer_cadence = PointerCadence {
+                last: Some(received),
+                gap: Some(gap),
+                jitter: Duration::from_millis(3),
+            };
+            s.step(received)
+        };
+        let threshold = T * 7 / 8;
+        let under = threshold - Duration::from_micros(10);
+        assert_eq!(
+            step(under, InputRule::LateLatch),
+            Decision::WaitUntil(latch)
+        );
+        assert!(matches!(
+            step(under, InputRule::Bypass),
+            Decision::Produce(_)
+        ));
+        for gap in [threshold, T - Duration::from_micros(10)] {
+            let decision = step(gap, InputRule::LateLatch);
+            assert!(
+                matches!(decision, Decision::Produce(_)),
+                "gap {gap:?}: {decision:?}"
+            );
+        }
     }
 
     #[test]
