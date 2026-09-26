@@ -37,7 +37,8 @@ impl WakeReason {
     /// A link tick is waiting in [`WakeSlot::take_link`].
     pub const LINK: Self = Self(1 << 0);
     /// A deadline armed on the link thread came due. The last one to come
-    /// due is waiting in [`WakeSlot::take_deadline`].
+    /// due is waiting in the slot for the window task, which clears the
+    /// deadline it armed only when that instant matches it.
     pub const DEADLINE: Self = Self(1 << 1);
     /// Presented feedback is waiting in [`WakeSlot::take_presented`].
     pub const PRESENTED: Self = Self(1 << 2);
@@ -169,8 +170,8 @@ impl WakeSlot {
     /// The instant of the last deadline to come due since the last call, if
     /// any. The window task clears the deadline it armed only when this
     /// matches it: an earlier deadline that came due before a re-arm
-    /// replaced it leaves the new one armed.
-    pub fn take_deadline(&self) -> Option<Instant> {
+    /// replaced it leaves the new one armed. Only the window task reads it.
+    pub(crate) fn take_deadline(&self) -> Option<Instant> {
         self.deadline.lock().take()
     }
 

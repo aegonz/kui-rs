@@ -85,10 +85,16 @@ const JITTER_MARGIN: u32 = 3;
 /// only while the pointer's smoothed gap is under this fraction of T: 7/8.
 /// From there the successor lands in that slot before
 /// L(k) = V(k+1) − (p95 + m) only when jitter pulls it early, so a 125 Hz
-/// mouse, or a 120 Hz one whose jitter pulls its smoothed gap just under T,
+/// mouse, or a 120 Hz one whose jitter moves its smoothed gap around T,
 /// would hold its events for nothing: they reach the same vsync, only
 /// older. A pointer well faster than the refresh rate (240 Hz: T/2) still
 /// waits, since its events share slots.
+///
+/// The cost of not waiting: a successor that jitter does pull into the slot
+/// before L(k) finds it already taken by the event's frame, and lands one
+/// vsync late. That is rare at up to ±1 ms of jitter: the T0 sweeps of 120
+/// and 125 Hz pointers see no such event over their fixed sequence of
+/// offsets.
 const OWN_SLOT_GAP: (u32, u32) = (7, 8);
 
 /// A gap longer than T and than this many smoothed gaps is a pause: the
