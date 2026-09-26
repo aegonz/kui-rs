@@ -738,14 +738,33 @@ fn an_idle_window_takes_no_wake_after_its_last_frame() {
         None,
         "the idle loop disarmed the stale backup"
     );
-    // Ten periods, well past the link's idle stop.
+    // Period by period until the link stops.
+    let mut periods = 0;
+    while run.link.lock().running {
+        assert!(
+            periods < 4,
+            "the link still runs {periods} periods after the last frame"
+        );
+        run.steps(8);
+        periods += 1;
+    }
+    let stopped = run.harness.settle(SETTLE);
+    // Ten more periods: nothing wakes the window once the link stopped.
     run.steps(8 * 10);
     let state = run.harness.settle(SETTLE);
+    assert!(!run.link.lock().running, "the link stays stopped");
+    assert_eq!(
+        state.wakes - stopped.wakes,
+        0,
+        "nothing wakes the window once its link stopped"
+    );
     let wakes = state.wakes - last.wakes;
     let ticks = state.link_ticks - last.link_ticks;
     let deadlines = state.deadlines - last.deadlines;
     eprintln!(
-        "10 periods after the last frame: {wakes} wakes ({ticks} link, {deadlines} deadline)"
+        "{} periods after the last frame (the link stopped after {periods}): {wakes} wakes \
+         ({ticks} link, {deadlines} deadline)",
+        periods + 10
     );
     assert_eq!(
         state.frames.len(),
@@ -761,7 +780,6 @@ fn an_idle_window_takes_no_wake_after_its_last_frame() {
         ticks <= 3,
         "the link stops after the frame's slot and 2 idle slots: {ticks} ticks"
     );
-    assert!(!run.link.lock().running, "the link stopped");
     run.harness.shutdown();
 }
 
