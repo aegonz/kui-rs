@@ -30,7 +30,10 @@
 //! ends, up to [`SPIN_TAIL`] late.
 //!
 //! Commands are asynchronous: a [`LinkHandle`] records one and returns, and
-//! the thread applies it on its next pass.
+//! the thread applies it on its next pass. A disarm does not wake the thread
+//! (see [`LinkControl::disarm_deadline`]): a window that goes idle drops its
+//! stale deadline without a fire, and without the spin tail unless the
+//! disarm lands inside it.
 //!
 //! Sources and sinks run on this thread with the registry locked. A sink must
 //! only record and notify (the window's `WakeSlot` does); calling a
@@ -76,6 +79,9 @@ pub trait LinkControl: Send {
     fn stop(&self);
     /// Wake the sink at `at`, replacing any deadline armed earlier.
     fn arm_deadline(&self, at: Instant);
+    /// Drop the armed deadline, if any, so it never fires. A deadline
+    /// that already came due may have reached the sink.
+    fn disarm_deadline(&self);
     /// The display's refresh period changed.
     fn set_period(&self, period: Duration);
 }
@@ -178,13 +184,18 @@ pub struct LinkHandle {
 }
 
 impl LinkHandle {
+    /// Apply `change` to this registration and wake the thread to act on it.
     fn update(&self, change: impl FnOnce(&mut Entry)) {
+        self.apply(change);
+        self.shared.changed.notify_one();
+    }
+
+    /// Apply `change` to this registration without waking the thread.
+    fn apply(&self, change: impl FnOnce(&mut Entry)) {
         let mut state = lock(&self.shared.state);
         if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == self.id) {
             change(entry);
         }
-        drop(state);
-        self.shared.changed.notify_one();
     }
 }
 
@@ -199,6 +210,15 @@ impl LinkControl for LinkHandle {
 
     fn arm_deadline(&self, at: Instant) {
         self.update(|entry| entry.deadline = Some(at));
+    }
+
+    /// Takes the registry lock without waking the thread. The thread fires
+    /// a deadline only from a pass under that lock, so a disarm that takes
+    /// the lock first always prevents the fire. A disarm makes nothing due
+    /// sooner: a thread parked toward the deadline wakes once, when its
+    /// timed wait ends, and finds nothing to fire.
+    fn disarm_deadline(&self) {
+        self.apply(|entry| entry.deadline = None);
     }
 
     fn set_period(&self, period: Duration) {
@@ -483,6 +503,38 @@ mod tests {
         let fired = log.wait_deadlines(1, Duration::ZERO);
         assert_eq!(fired.len(), 1, "one deadline per handle");
         assert_eq!(fired[0].0, early);
+    }
+
+    /// A window that goes idle disarms the deadline it no longer waits for.
+    /// The disarm does not notify the thread, which drops the deadline on
+    /// its next pass, before the spin tail, whether the disarm arrived
+    /// before its park or during it.
+    #[test]
+    fn a_disarmed_deadline_never_fires() {
+        let thread = LinkThread::spawn("kui-link-test-disarm");
+        let log = Arc::new(Log::default());
+        let handle = thread.register(idle_source(&log), log.clone());
+
+        handle.arm_deadline(Instant::now() + Duration::from_millis(5));
+        handle.disarm_deadline();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(log.deadline_count(), 0, "disarmed before the park");
+
+        let at = Instant::now() + Duration::from_millis(30);
+        handle.arm_deadline(at);
+        // The thread is parked toward `at` now.
+        std::thread::sleep(Duration::from_millis(5));
+        handle.disarm_deadline();
+        std::thread::sleep(
+            (at + Duration::from_millis(15)).saturating_duration_since(Instant::now()),
+        );
+        assert_eq!(log.deadline_count(), 0, "disarmed during the park");
+
+        let at = Instant::now() + Duration::from_millis(2);
+        handle.arm_deadline(at);
+        let fired = log.wait_deadlines(1, Duration::from_secs(2));
+        assert_eq!(fired.len(), 1, "the registration takes a new deadline");
+        assert_eq!(fired[0].0, at);
     }
 
     /// Every window registers on the one global thread, so registrations

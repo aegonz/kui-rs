@@ -17,14 +17,15 @@
 //!   events + wake bits → FrameScheduler::observe(..)
 //!   step(now): Produce → FrameStep::run → loop
 //!              WaitUntil(t) → link.arm_deadline(t) → wait
-//!              Idle → wait
+//!              Idle → link.disarm_deadline() if armed → wait
 //! ```
 //!
 //! - Rendering happens at the top of the loop when a slot is due, so the loop
 //!   never parks with a due frame (HOST-15).
 //! - No tokio timer on the frame path: deadlines fire from the link thread.
 //! - One frame per link slot; clean steps publish nothing; the link stops
-//!   after 2 idle slots, and idle windows render nothing.
+//!   after 2 idle slots, and idle windows render nothing. An idle loop
+//!   disarms the deadline it armed, so no stale deadline wakes it.
 //!
 //! # Thread Safety
 //!
@@ -558,9 +559,10 @@ impl WindowTask {
     /// events, then wake bits: link ticks, deadlines, lane requests, render
     /// retries, presented feedback), and asks the frame scheduler. `Produce`
     /// runs the frame step at once and loops. `WaitUntil` arms the deadline on
-    /// the link thread. The loop waits only when the scheduler has nothing due,
-    /// so it never parks with a due frame (HOST-15), and nothing on the frame
-    /// path waits on a millisecond-rounded tokio timer (MR-01).
+    /// the link thread, and `Idle` disarms one the loop no longer waits for.
+    /// The loop waits only when the scheduler has nothing due, so it never
+    /// parks with a due frame (HOST-15), and nothing on the frame path waits
+    /// on a millisecond-rounded tokio timer (MR-01).
     ///
     /// A `Produce` loops without reaching `select!`, so an overrunning window
     /// (every step longer than its slot) could run `Produce` forever. Each
@@ -613,7 +615,7 @@ impl WindowTask {
                     continue;
                 }
                 Decision::WaitUntil(at) => self.arm(at),
-                Decision::Idle => {}
+                Decision::Idle => self.disarm(),
             }
             produced = false;
             self.sync_link();
@@ -816,6 +818,17 @@ impl WindowTask {
         if self.armed != Some(at) {
             self.link.arm_deadline(at);
             self.armed = Some(at);
+        }
+    }
+
+    /// Drop the deadline armed on the link: with nothing pending, the loop
+    /// no longer waits for it. A frame the link tick produced leaves its
+    /// backup deadline (the slot start plus the tick grace) armed, and so
+    /// does occlusion; unless disarmed, it would wake the idle loop once
+    /// more. Only an armed deadline costs the link's lock.
+    fn disarm(&mut self) {
+        if self.armed.take().is_some() {
+            self.link.disarm_deadline();
         }
     }
 

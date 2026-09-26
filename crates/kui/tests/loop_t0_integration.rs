@@ -15,6 +15,8 @@
 //!   its next event may land before L(k)) an animation waits for L(k), so a
 //!   pointer event at the tick renders at once in a frame that fires the
 //!   animation; an idle pointer leaves the animation at its tick;
+//! - an idle window disarms the deadline it armed, so after its last frame
+//!   only the link's idle-stop ticks wake it;
 //! - occlusion stops frames and the link, and exposure produces one frame;
 //! - `FrameIntervalChanged` reaches the link and the next frame's period;
 //! - a transient present skip re-produces (`RETRY`);
@@ -130,6 +132,10 @@ impl LinkControl for ScriptedLink {
 
     fn arm_deadline(&self, at: Instant) {
         self.lock().armed = Some(at);
+    }
+
+    fn disarm_deadline(&self) {
+        self.lock().armed = None;
     }
 
     fn set_period(&self, period: Duration) {
@@ -675,6 +681,72 @@ fn a_state_write_produces_through_the_state_wake() {
     run.harness.shutdown();
 }
 
+/// A frame the link tick produces leaves behind the deadline the loop armed
+/// as that tick's backup (the slot start plus the tick grace). Once nothing
+/// is pending the loop disarms it: after the last frame only the link's
+/// idle-stop ticks wake the window, never that stale deadline, and nothing
+/// wakes it once the link stops.
+#[test]
+fn an_idle_window_takes_no_wake_after_its_last_frame() {
+    let resize = |width| WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(width, 300, 1.0),
+    };
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8); // slot 1's tick
+    run.send(resize(401)); // renders at once in slot 1
+    run.steps(1);
+    run.send(resize(402)); // slot 1 is taken: this frame waits for slot 2
+    let backup = run
+        .link
+        .lock()
+        .armed
+        .expect("the loop armed slot 2's backup deadline");
+    run.steps(7); // slot 2's tick
+    let last = run.harness.probe();
+    let frame = *last.frames.last().expect("a frame");
+    assert_eq!(
+        (frame.at, frame.kind),
+        (run.now(), FrameKind::Resize),
+        "the tick produces slot 2's frame"
+    );
+    assert!(frame.published);
+    assert!(
+        backup > frame.at,
+        "the backup lies after the tick: {:?}",
+        backup.saturating_duration_since(frame.at)
+    );
+    assert_eq!(
+        run.link.lock().armed,
+        None,
+        "the idle loop disarmed the stale backup"
+    );
+    // Ten periods, well past the link's idle stop.
+    run.steps(8 * 10);
+    let state = run.harness.settle(SETTLE);
+    let wakes = state.wakes - last.wakes;
+    let ticks = state.link_ticks - last.link_ticks;
+    let deadlines = state.deadlines - last.deadlines;
+    eprintln!(
+        "10 periods after the last frame: {wakes} wakes ({ticks} link, {deadlines} deadline)"
+    );
+    assert_eq!(
+        state.frames.len(),
+        last.frames.len(),
+        "an idle window produces nothing"
+    );
+    assert_eq!(deadlines, 0, "a deadline woke the idle window");
+    assert_eq!(
+        wakes, ticks,
+        "0 wakes after the last frame besides the link's idle-stop ticks"
+    );
+    assert!(
+        ticks <= 3,
+        "the link stops after the frame's slot and 2 idle slots: {ticks} ticks"
+    );
+    assert!(!run.link.lock().running, "the link stopped");
+    run.harness.shutdown();
+}
+
 #[test]
 fn occlusion_stops_frames_and_the_link_and_exposure_produces_one_frame() {
     let mut run = Manual::start(Box::new(empty));
@@ -1004,6 +1076,8 @@ impl LinkControl for NullLink {
     fn stop(&self) {}
 
     fn arm_deadline(&self, _at: Instant) {}
+
+    fn disarm_deadline(&self) {}
 
     fn set_period(&self, _period: Duration) {}
 }
