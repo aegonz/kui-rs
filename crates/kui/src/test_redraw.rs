@@ -34,8 +34,10 @@ use crate::state::{Binding, OwnerInvalidation, StateRef, StateSlot, StateStorage
 pub struct TestRedrawHarness {
     pub scheduler: Arc<SchedulerBinding>,
     pub signal: RedrawSignal,
-    /// The wake slot the scheduler signals; `wake.take()` reads the frame
-    /// requests since the last take.
+    /// The wake slot the scheduler signals; `wake.take()` drains its bits.
+    /// A lane request sets its bit only when it moves the lane from clear to
+    /// pending, so a second request of the lane before the next `fire` sets
+    /// none. `scheduler.next_wake()` shows whether a request is pending.
     pub wake: Arc<WakeSlot>,
     pub registry: Arc<DirtyRegistry>,
     pub storage: Arc<RwLock<StateStorage>>,

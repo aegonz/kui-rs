@@ -4,12 +4,14 @@
 //! registrations and the host wake. The host fires it once per produce
 //! attempt with [`SchedulerBinding::fire`]. The returned [`FiredDemand`] is the
 //! slot's demand, and by then the binding has marked every fired target on
-//! the window's dirty registry. Registering, resuming or requesting only
-//! wakes the host; a firing or a lane request is demand.
+//! the window's dirty registry. Registering or resuming only wakes the
+//! host; a firing or a lane request is demand.
 //!
-//! A frame request sets its lane's bit in the window's `WakeSlot` when it
-//! moves that lane from clear to pending (KUI v2 V1, L1); later requests
-//! ride the pending bit until the next `fire` drains it. The window task's
+//! A frame request marks its lane pending in the registry, and sets the
+//! lane's bit in the window's `WakeSlot` only when it moves that lane from
+//! clear to pending (KUI v2 V1, L1); later requests ride the pending lane
+//! until the next `fire` drains it. The window task reads the pending lanes
+//! on every iteration as content demand, which waits for L(k), and its
 //! `FrameScheduler` decides when a frame runs, so the binding never re-arms
 //! anything.
 
@@ -146,8 +148,10 @@ impl SchedulerBinding {
 
     /// [`Self::next_wake`] without the lane requests: the registrations'
     /// wake alone, which the window task reports to its frame scheduler as
-    /// `SchedulerEvent::Registrations`. A lane request reaches the window
-    /// task as a wake bit, which is content demand (KUI v2 V1, decision 7).
+    /// `SchedulerEvent::Registrations`. The window task reads lane requests
+    /// apart, through [`Self::requested_lanes`] on every iteration, as
+    /// content demand that waits for L(k) (KUI v2 V1, decision 7). The wake
+    /// bit a request sets on its clear-to-pending edge only wakes the task.
     pub(crate) fn next_registration_wake(&self) -> Option<Instant> {
         self.inner
             .registry
@@ -159,9 +163,10 @@ impl SchedulerBinding {
         self.inner.registry.stats(self.current_frame_time())
     }
 
-    /// Ask for a frame that does `lane`'s work: demand for the next slot.
-    /// Only the first request after a `fire` signals the host; later ones
-    /// ride the pending bit, which the next `fire` drains.
+    /// Ask for a frame that does `lane`'s work: content demand, which waits
+    /// for L(k) of the next free slot. Only the first request after a `fire`
+    /// signals the host; later ones ride the pending lane, which the next
+    /// `fire` drains.
     pub fn request_frame(&self, lane: Lane) {
         if self.inner.registry.request(lane) {
             self.signal(WakeReason::from_lane(lane));
