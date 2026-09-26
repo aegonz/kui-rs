@@ -3474,7 +3474,7 @@ impl VirtualGridElement {
                 let mut state = shared.lock();
                 match state.idle_fade_deadline {
                     None => ControlFlow::Break,
-                    Some(deadline) if deadline > info.begin => ControlFlow::WaitUntil(deadline),
+                    Some(deadline) if deadline > info.now => ControlFlow::WaitUntil(deadline),
                     Some(_) => {
                         state.idle_fade_deadline = None;
                         state.idle_fade_pending = true;
@@ -7617,6 +7617,68 @@ mod tests {
         assert!(
             element.scrollbar_shared.lock().idle_fade_deadline.is_some(),
             "scroll activity must establish the fade deadline immediately; a paint-only scroll cannot rely on a later layout to arm it",
+        );
+    }
+
+    /// F-1: the grid's idle fade starts in the frame that starts at its
+    /// deadline, also when that frame's slot began before it. Compared
+    /// against V(k), the deadline would read as ahead, and the registration
+    /// would park on it and fire again in the next slot.
+    #[test]
+    fn the_idle_fade_starts_in_a_frame_that_starts_at_its_deadline_mid_slot() {
+        let env = crate::environment::Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let mut build_ctx = harness.build_context(&env);
+        let view = deterministic_grid(
+            AxisExtents::uniform(TableIndex::new(100), 20.0).expect("valid uniform test axis"),
+            AxisExtents::uniform(TableIndex::new(1), 50.0).expect("valid uniform test axis"),
+            |_cell| None,
+        )
+        .scrollbar_visibility(ScrollbarVisibility::Auto);
+        let mut element = View::build(&view, &mut build_ctx);
+        let mut owner = crate::layout::LayoutOwner::new();
+        let transaction = crate::animation::Transaction::default();
+        let mut layout_ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+        Element::layout(
+            &mut element,
+            BoxConstraints::tight(Size::new(50.0, 60.0)),
+            &mut layout_ctx,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let mut mount = MountContext::with_runtime_context(
+            RuntimeContext::new(runtime.handle().clone()),
+            Arc::clone(&harness.scheduler),
+        )
+        .with_dirty_registry(Arc::clone(&harness.registry));
+        Lifecycle::on_mount(&mut element, &mut mount);
+        let start = harness.scheduler.current_frame_time();
+        element.last_frame_time = start;
+        element.note_scroll_change();
+        let deadline = start + SCROLLBAR_IDLE_DELAY;
+        assert_eq!(
+            element.scrollbar_shared.lock().idle_fade_deadline,
+            Some(deadline)
+        );
+
+        let fired = harness
+            .scheduler
+            .fire_mid_slot(deadline - std::time::Duration::from_millis(3), deadline);
+
+        assert!(fired.layout_targets.contains(&element.id), "{fired:?}");
+        assert!(
+            element.scrollbar_shared.lock().idle_fade_pending,
+            "the deadline passed at the frame's start"
+        );
+        assert!(
+            !element
+                .scrollbar_idle_handle
+                .as_ref()
+                .expect("the fired registration is kept")
+                .is_active(),
+            "the fade's registration stops once it fired"
         );
     }
 

@@ -214,7 +214,7 @@ impl Lifecycle for ReplayTrackElement {
             Lane::Paint,
             Activity::Essential,
             move |info: &FrameInfo| {
-                if info.begin < until {
+                if info.now < until {
                     ControlFlow::Break
                 } else {
                     ControlFlow::Continue
@@ -417,6 +417,53 @@ mod tests {
             .downcast_ref::<ReplayTrackElement>()
             .expect("downcast");
         assert_eq!(track.registration_count(), 3);
+    }
+
+    /// F-1: the readout's auto-stop predicate (client-app's `now < until`)
+    /// reads the frame's start, not its slot's. A frame whose slot began
+    /// before `until` but whose work starts after it sees the window over,
+    /// so the predicate is false; with the author's polarity kept (true =
+    /// stop, STATE-14), the registration keeps firing.
+    #[test]
+    fn the_readout_reads_its_window_at_the_frame_start() {
+        use kui::frame::{FOREGROUND, FrameKind, SlotIndex};
+
+        let weights = ReplicaWeights::default();
+        let feed = ChartFeed::new(&weights, FeedConfig::STILL);
+        let track = ReplayTrack::new(ReplayClock::new(1), feed);
+        let mut harness = Harness::builder()
+            .size(800.0, 100.0)
+            .build(move || Box::new(track.clone()));
+        // The pump mounts the track, which sets `until` from the wall clock;
+        // its registrations first fire in the next frame.
+        let mounting = Instant::now();
+        harness.pump();
+        let mounted = Instant::now();
+        let period = Duration::from_millis(8);
+        let begin = mounting + READOUT_WINDOW - Duration::from_millis(3);
+        let fired = harness.scheduler().fire(
+            &FrameInfo {
+                slot: SlotIndex(1),
+                begin,
+                now: mounted + READOUT_WINDOW,
+                target: begin + period,
+                deadline: begin + period,
+                period,
+                kind: FrameKind::Animation,
+            },
+            &FOREGROUND,
+        );
+        harness.scheduler().recycle(fired);
+        let root = harness.container_mut().reconciler().root().expect("root");
+        let node = find_first::<ReplayTrackElement>(root).expect("track element");
+        let track = node
+            .as_any()
+            .downcast_ref::<ReplayTrackElement>()
+            .expect("downcast");
+        assert!(
+            track.registrations[2].is_active(),
+            "the frame started after `until`: the predicate `now < until` is false"
+        );
     }
 
     #[test]

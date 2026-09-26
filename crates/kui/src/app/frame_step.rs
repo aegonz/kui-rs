@@ -199,6 +199,11 @@ impl FrameStep {
     }
 
     /// Produce one frame for `produce` at `now`, the loop's clock sample.
+    ///
+    /// The scheduler stepped with the same sample, so `produce.info.now` is
+    /// `now` (or V(k), for a frame labelled into a slot that begins just
+    /// after it). Registrations due by then fire in this frame, also when
+    /// their deadline lies after V(k).
     #[allow(clippy::too_many_lines)]
     pub fn run(&mut self, produce: &Produce, now: Instant) -> StepOutcome {
         profiling::scope!("kui::frame_step");
@@ -686,6 +691,7 @@ mod tests {
         let info = FrameInfo {
             slot: SlotIndex(42),
             begin: at(0),
+            now: at(200),
             target: at(8_333),
             deadline: at(6_833),
             period: Duration::from_micros(8_333),

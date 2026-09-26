@@ -119,10 +119,11 @@ impl SchedulerBinding {
         FrameRegistration::new(cell, Arc::downgrade(self))
     }
 
-    /// Fire this slot's due registrations and drain its lane requests, then
-    /// mark every fired target on the attached dirty registry. The returned
-    /// [`FiredDemand`] is the slot's demand; empty means a clean slot. Hand
-    /// it back with [`Self::recycle`].
+    /// Fire the registrations due by the frame's start (`info.now`, which a
+    /// parked registration's deadline is read against, also mid-slot) and
+    /// drain the slot's lane requests, then mark every fired target on the
+    /// attached dirty registry. The returned [`FiredDemand`] is the slot's
+    /// demand; empty means a clean slot. Hand it back with [`Self::recycle`].
     pub fn fire(&self, info: &FrameInfo, activity: &ActivityState) -> FiredDemand {
         *self.inner.current_frame_time.lock() = info.begin;
         let mut fired = self.inner.spare.lock().take().unwrap_or_default();
@@ -245,16 +246,28 @@ impl SchedulerBinding {
         self.inner.registry.cell_count()
     }
 
-    /// Test pump: fire the slot that begins at `begin` for a key window.
+    /// Test pump: fire the slot that begins at `begin` for a key window, in
+    /// a frame that starts at `begin`.
     #[cfg(test)]
     pub(crate) fn fire_at(&self, begin: Instant) -> FiredDemand {
+        self.fire_mid_slot(begin, begin)
+    }
+
+    /// Test pump: fire the slot that begins at `begin` for a key window, in
+    /// a frame that starts at `now`, later in the slot (a pointer event or a
+    /// registration deadline produced it).
+    #[cfg(test)]
+    pub(crate) fn fire_mid_slot(&self, begin: Instant, now: Instant) -> FiredDemand {
         self.fire(
-            &frame_info_at(
-                0,
-                begin,
-                std::time::Duration::from_micros(8_333),
-                FrameKind::Animation,
-            ),
+            &FrameInfo {
+                now,
+                ..frame_info_at(
+                    0,
+                    begin,
+                    std::time::Duration::from_micros(8_333),
+                    FrameKind::Animation,
+                )
+            },
             &FOREGROUND,
         )
     }

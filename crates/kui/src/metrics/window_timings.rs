@@ -280,6 +280,7 @@ mod tests {
         kui_frame::FrameInfo {
             slot: kui_frame::SlotIndex(slot),
             begin,
+            now: begin,
             target: begin + period,
             deadline: begin + period,
             period,

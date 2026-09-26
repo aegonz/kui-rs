@@ -83,7 +83,10 @@ impl From<Lane> for FrameDemand {
 pub enum ControlFlow {
     /// Fire again in the next slot.
     Continue,
-    /// Fire again in the first slot at or after this instant.
+    /// Fire again in the first frame that starts at or after this instant
+    /// (`FrameInfo::now`). That can be mid-slot: the frame the deadline
+    /// itself produces when its slot is free, or a pointer frame that starts
+    /// after it in the same slot.
     WaitUntil(Instant),
     /// Stop firing; the registration stays registered but demands nothing.
     Break,

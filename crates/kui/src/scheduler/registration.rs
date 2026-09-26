@@ -217,7 +217,8 @@ impl FrameRegistration {
         self.wake();
     }
 
-    /// Fire again once the frame clock reaches `at`.
+    /// Fire again in the first frame that starts at or after `at`
+    /// ([`FrameInfo::now`]), which can be mid-slot.
     pub fn resume_at(&self, at: Instant) {
         self.cell.request_resume(Some(at));
         self.wake();

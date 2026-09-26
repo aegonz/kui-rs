@@ -224,7 +224,7 @@ impl ScrollViewElement {
                 let mut state = shared.lock();
                 match state.idle_fade_deadline {
                     None => ControlFlow::Break,
-                    Some(deadline) if deadline > info.begin => ControlFlow::WaitUntil(deadline),
+                    Some(deadline) if deadline > info.now => ControlFlow::WaitUntil(deadline),
                     Some(_) => {
                         state.idle_fade_deadline = None;
                         state.idle_fade_pending = true;

@@ -7,6 +7,9 @@
 //! - 0 parked iterations with pending demand under an injected 1 ms delay.
 //!
 //! They also pin the loop's own mechanisms (V1-D09 and decisions 3, 7, 8):
+//! - a registration deadline inside a free slot fires at the deadline, in
+//!   that slot (`FrameInfo::now` is the deadline, `begin` stays V(k)), and a
+//!   pointer frame early in a slot fires one due earlier in it (F-1);
 //! - a pointer at the refresh rate renders at once, while a pointer faster
 //!   than it (2 or more events in the previous slot) and content demand (a
 //!   lane request, a state write through the `STATE` wake) produce at the
@@ -46,6 +49,7 @@ use kui::component::{AnyView, Empty, EventTimestamp, InputEvent};
 use kui::composites::{PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
 use kui::layout::Size;
+use kui::scheduler::FrameRegistration;
 use kui::state::Observable;
 use kui::view_host::ViewFactory;
 use kui::{Reactive, ReactiveContext};
@@ -670,6 +674,198 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
         Some(&FrameKind::Animation),
         "an idle pointer leaves the animation at its tick"
     );
+    run.harness.shutdown();
+}
+
+/// One firing of a test registration: the frame's slot, kind, V(k) and
+/// start (`FrameInfo::now`), and the loop's clock when the closure ran.
+#[derive(Clone, Copy, Debug)]
+struct Firing {
+    slot: u64,
+    kind: FrameKind,
+    begin: Instant,
+    now: Instant,
+    at: Instant,
+}
+
+/// A Paint registration that logs each firing and pauses itself (`Break`).
+/// Its first firing takes the slot after `run`'s startup frame: it runs at
+/// slot 1's tick, after which it rests until a `resume_at`.
+fn logging_registration(run: &mut Manual) -> (FrameRegistration, Arc<Mutex<Vec<Firing>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (sink, clock) = (Arc::clone(&log), Arc::clone(&run.clock));
+    let parks = run.harness.probe().parks;
+    let registration =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |info| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Firing {
+                        slot: info.slot.0,
+                        kind: info.kind,
+                        begin: info.begin,
+                        now: info.now,
+                        at: clock.now(),
+                    });
+                ControlFlow::Break
+            });
+    run.parked_after(parks);
+    run.steps(8); // slot 1's tick
+    let firings = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(firings.len(), 1, "the first firing, at slot 1: {firings:?}");
+    assert!(!registration.is_active(), "its Break pauses it");
+    (registration, log)
+}
+
+fn firings(log: &Mutex<Vec<Firing>>) -> Vec<Firing> {
+    log.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// F-1: a registration deadline inside a free slot (`resume_at`, or
+/// `ControlFlow::WaitUntil`) fires at that deadline, in that slot, and its
+/// frame publishes there. The frame's `begin` is V(k), before the deadline:
+/// the registry admits the registration by the loop's clock sample, not by
+/// V(k), so the step is not clean and the registration does not wait for
+/// the next slot.
+#[test]
+fn a_registration_deadline_inside_a_free_slot_fires_in_that_slot() {
+    let mut run = Manual::start(Box::new(empty));
+    let (registration, log) = logging_registration(&mut run);
+    run.steps(32);
+    assert!(
+        !run.link.lock().running,
+        "an idle window stops its link after 2 idle slots"
+    );
+    let presented = run.harness.presented_until(SETTLE, |_| true).len();
+    let before = run.harness.probe();
+    let slot = 7_u32;
+    let begin = run.base + PERIOD * slot;
+    let deadline = begin + Duration::from_millis(3);
+    assert!(run.now() < begin, "slot {slot} lies ahead");
+    registration.resume_at(deadline);
+    run.parked_after(before.parks);
+    assert_eq!(
+        run.link.lock().armed,
+        Some(deadline),
+        "the loop arms the registration's deadline on its link"
+    );
+    assert_eq!(run.fire_armed(), deadline);
+
+    let fired = firings(&log);
+    assert_eq!(fired.len(), 2, "it fired at its deadline: {fired:?}");
+    let firing = fired[1];
+    assert_eq!(firing.at, deadline, "{firing:?}");
+    assert_eq!(firing.now, deadline, "the frame starts at it: {firing:?}");
+    assert_eq!(firing.slot, u64::from(slot), "{firing:?}");
+    assert_eq!(firing.begin, begin, "the frame keeps V(k): {firing:?}");
+    assert_eq!(firing.kind, FrameKind::Animation);
+    let state = run.harness.probe();
+    let frames = &state.frames[before.frames.len()..];
+    assert_eq!(frames.len(), 1, "one step, at the deadline: {frames:?}");
+    assert_eq!(
+        (frames[0].at, frames[0].slot, frames[0].published),
+        (deadline, u64::from(slot), true),
+        "the deadline's frame publishes in its free slot: {frames:?}"
+    );
+    let after = run
+        .harness
+        .presented_until(SETTLE, |frames| frames.len() > presented);
+    assert_eq!(
+        after.len(),
+        presented + 1,
+        "the frame reaches the presenter"
+    );
+    assert_eq!(run.link.lock().armed, None, "the idle loop arms nothing");
+    run.steps(8 * 3);
+    let after = run.harness.settle(SETTLE);
+    assert_eq!(
+        after.frames.len(),
+        state.frames.len(),
+        "nothing waits for the next slot"
+    );
+    assert_eq!(
+        after.deadlines,
+        before.deadlines + 1,
+        "one deadline wake: the registration's own"
+    );
+    run.harness.shutdown();
+}
+
+/// F-1, the pointer's half: a pointer event early in a slot produces at
+/// once, and its frame fires a registration whose deadline passed earlier
+/// in that slot. The pointer is active, so the registration waits for L(k)
+/// instead of producing at its deadline; the pointer frame, not the next
+/// slot, then runs it.
+#[test]
+fn an_early_pointer_frame_fires_a_registration_due_earlier_in_its_slot() {
+    let mut run = Manual::start(Box::new(empty));
+    let (registration, log) = logging_registration(&mut run);
+    // A pointer at the refresh rate, one redraw-requesting event at each
+    // tick from slot 2 to 11: it publishes a frame per slot, which warms the
+    // stage-cost estimate, and keeps the pointer active.
+    for n in 0..10_u64 {
+        run.steps(8);
+        let at = run.now();
+        run.send(pointer(at, 2 * n + 1));
+    }
+    let k = 12_u32;
+    let begin = run.base + PERIOD * k;
+    assert_eq!(
+        run.now(),
+        begin - PERIOD,
+        "the last event was at slot 11's tick"
+    );
+    let due = begin + Duration::from_micros(500);
+    let before = run.harness.probe();
+    registration.resume_at(due);
+    run.parked_after(before.parks);
+    let latch = run
+        .link
+        .lock()
+        .armed
+        .expect("the registration waits for L(k) while the pointer is active");
+    assert!(
+        latch > begin + Duration::from_millis(1),
+        "L(12) lies after the pointer event: {:?}",
+        latch.saturating_duration_since(begin)
+    );
+    run.steps(8); // slot 12's tick
+    run.step_ms();
+    let pointer_at = run.now();
+    assert_eq!(pointer_at, begin + Duration::from_millis(1));
+    let before = run.harness.probe();
+    assert_eq!(firings(&log).len(), 1, "nothing ran it before the pointer");
+    run.send(pointer(pointer_at, 21));
+
+    let state = run.harness.probe();
+    let frames = &state.frames[before.frames.len()..];
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let frame = frames[0];
+    assert_eq!(
+        (frame.at, frame.slot),
+        (pointer_at, u64::from(k)),
+        "{frame:?}"
+    );
+    assert_eq!(frame.kind, FrameKind::Input);
+    assert!(
+        frame.published,
+        "the pointer renders at once in its free slot"
+    );
+    let fired = firings(&log);
+    assert_eq!(fired.len(), 2, "the pointer frame runs it: {fired:?}");
+    let firing = fired[1];
+    assert_eq!(
+        (firing.at, firing.now),
+        (pointer_at, pointer_at),
+        "{firing:?}"
+    );
+    assert_eq!(
+        (firing.slot, firing.begin),
+        (u64::from(k), begin),
+        "{firing:?}"
+    );
+    assert_eq!(firing.kind, FrameKind::Input, "the pointer's frame runs it");
     run.harness.shutdown();
 }
 

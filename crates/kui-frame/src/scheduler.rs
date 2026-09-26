@@ -432,7 +432,8 @@ impl FrameScheduler {
 
     /// Decide what to do at `now`, the host's one clock sample for this
     /// loop iteration. A `Produce` not followed by `Completed` before the
-    /// next step counts as published.
+    /// next step counts as published. Its `info.now` is `now`, or `begin`
+    /// for a frame labelled into a slot that begins just after `now`.
     pub fn step(&mut self, now: Instant) -> Decision {
         self.outstanding = None;
         if self.activity.occluded || !self.has_pending() {
@@ -741,6 +742,9 @@ impl FrameScheduler {
             info: FrameInfo {
                 slot: SlotIndex(slot.index),
                 begin: slot.begin,
+                // The step's sample is the frame's start. A frame labelled
+                // into a slot that begins just after it starts at V(k).
+                now: now.max(slot.begin),
                 target,
                 deadline,
                 period,
@@ -935,6 +939,36 @@ mod tests {
         s.observe(SchedulerEvent::Completed { published: Some(1) });
         assert_eq!(s.step(t0 + Duration::from_millis(1)), Decision::Idle);
         assert!(!s.has_pending());
+    }
+
+    /// `FrameInfo::now` is the step's sample, never before `begin`: a frame
+    /// that starts mid-slot keeps V(k) as its `begin`, and one labelled into
+    /// the slot that begins just after the sample starts at that V(k).
+    #[test]
+    fn a_produced_frame_starts_at_the_step_sample_never_before_its_slot() {
+        let mut s = scheduler();
+        let t0 = Instant::now();
+        let first = produce(s.step(t0));
+        assert_eq!(first.info.now, t0);
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(tick(t0 + T));
+        let mid = t0 + T + Duration::from_millis(3);
+        s.observe(SchedulerEvent::Input {
+            received: mid,
+            pointer: false,
+        });
+        let frame = produce(s.step(mid));
+        assert_eq!((frame.info.begin, frame.info.now), (t0 + T, mid));
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        s.observe(tick(t0 + T * 2));
+        let edge = t0 + T * 3 - Duration::from_micros(100);
+        s.observe(SchedulerEvent::Input {
+            received: edge,
+            pointer: false,
+        });
+        let frame = produce(s.step(edge));
+        assert_eq!(frame.info.begin, t0 + T * 3, "labelled by its vsync");
+        assert_eq!(frame.info.now, frame.info.begin);
     }
 
     #[test]

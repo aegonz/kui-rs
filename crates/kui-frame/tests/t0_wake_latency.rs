@@ -57,6 +57,10 @@ fn content_after_the_latch_point_renders_at_once() {
     assert_renders_within(&sim, late, FrameKind::Content);
 }
 
+/// The scheduler's half of a deadline: the frame starts at it, and says so
+/// in `FrameInfo::now` (its `begin` stays V(k)). The registry's half, that
+/// the frame then fires the registration, is kui's
+/// `loop_t0_integration::a_registration_deadline_inside_a_free_slot_fires_in_that_slot`.
 #[test]
 fn a_registration_deadline_renders_on_time() {
     let mut sim = Sim::steady(200);
@@ -74,7 +78,10 @@ fn a_registration_deadline_renders_on_time() {
     sim.run_until(end);
     assert!(fired.get());
     assert_renders_within(&sim, deadline, FrameKind::Animation);
-    assert_eq!(first_frame_after(&sim, deadline).at, deadline);
+    let frame = first_frame_after(&sim, deadline);
+    assert_eq!(frame.at, deadline);
+    assert_eq!(frame.info.now, deadline, "the frame starts at the deadline");
+    assert_eq!(frame.info.begin, sim.vsync(50), "in the deadline's slot");
 }
 
 #[test]

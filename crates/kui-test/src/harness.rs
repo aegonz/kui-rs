@@ -438,6 +438,7 @@ impl Harness {
         let info = FrameInfo {
             slot: SlotIndex(self.frame_slot),
             begin: now,
+            now,
             target: now + period,
             deadline: now + period,
             period,
