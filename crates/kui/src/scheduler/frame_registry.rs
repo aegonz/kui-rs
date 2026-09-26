@@ -10,7 +10,11 @@
 //! buffers have grown (PERF-41). Closures run with no scheduler lock held
 //! except their own body's, so a closure may register, pause, resume or drop
 //! any registration, itself included. Dropped registrations are freed after
-//! the pass, outside every lock (STATE-09).
+//! the pass, when the binding drops, or at window teardown, outside every
+//! scheduler lock (STATE-09). Handles never own the closures. Firing order
+//! within a frame is unspecified, deterministic for a given sequence of
+//! register/drop calls. Churn bounds the slab, but a window that never fires
+//! can retain an unbounded graveyard until its next fire or teardown.
 
 use std::mem;
 use std::sync::Arc;
@@ -24,12 +28,12 @@ use std::time::Instant;
 use kui_frame::{ActivityPolicy, Admission};
 use parking_lot::Mutex;
 
-use crate::frame::{Activity, ActivityState, FrameDemand, FrameInfo, Lane};
+use crate::frame::{Activity, ActivityState, ControlFlow, FrameDemand, FrameInfo, Lane};
 #[cfg(test)]
 use crate::frame::{FrameKind, SlotIndex};
 use crate::interaction::ElementId;
 
-use super::registration::{FrameCallback, RegistrationCell};
+use super::registration::{Entry, FrameCallback, RegistrationControl};
 
 /// What fired in one slot: the frame's demand (ADR-047 rule 2).
 ///
@@ -161,15 +165,31 @@ fn lanes_of(bits: u8) -> FrameDemand {
     lanes
 }
 
+/// A dense slab with a rotating cursor for bounded registration-time reclaim.
+#[derive(Default)]
+struct CellSlab {
+    entries: Vec<Arc<Entry>>,
+    reclaim_cursor: usize,
+    closed: bool,
+}
+
+/// Two retained buffers: register fills pending while fire destroys the
+/// detached entries; the emptied allocation becomes the next spare.
+#[derive(Default)]
+struct Graveyard {
+    pending: Vec<Arc<Entry>>,
+    spare: Vec<Arc<Entry>>,
+}
+
 /// The registration slab plus the per-slot lane requests.
 pub(crate) struct FrameRegistry {
     epoch: Instant,
     policy: ActivityPolicy,
-    cells: Mutex<Vec<Arc<RegistrationCell>>>,
+    cells: Mutex<CellSlab>,
     /// Reused snapshot buffer for `fire`.
-    scratch: Mutex<Vec<Arc<RegistrationCell>>>,
+    scratch: Mutex<Vec<Arc<Entry>>>,
     /// Reused buffer that carries dropped cells out of the slab lock.
-    graveyard: Mutex<Vec<Arc<RegistrationCell>>>,
+    graveyard: Mutex<Graveyard>,
     requested: AtomicU8,
     requested_layout: Mutex<Vec<ElementId>>,
     #[cfg(test)]
@@ -181,9 +201,9 @@ impl FrameRegistry {
         Self {
             epoch,
             policy: ActivityPolicy::o1(),
-            cells: Mutex::new(Vec::new()),
+            cells: Mutex::new(CellSlab::default()),
             scratch: Mutex::new(Vec::new()),
-            graveyard: Mutex::new(Vec::new()),
+            graveyard: Mutex::new(Graveyard::default()),
             requested: AtomicU8::new(0),
             requested_layout: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -197,12 +217,65 @@ impl FrameRegistry {
         activity: Activity,
         target: Option<ElementId>,
         callback: FrameCallback,
-    ) -> Arc<RegistrationCell> {
-        let cell = Arc::new(RegistrationCell::new(
-            lane, activity, target, self.epoch, callback,
-        ));
-        self.cells.lock().push(Arc::clone(&cell));
-        cell
+    ) -> Arc<RegistrationControl> {
+        let control = Arc::new(RegistrationControl::new(lane, activity, target, self.epoch));
+        let entry = Arc::new(Entry::new(Arc::clone(&control), callback));
+        let mut cells = self.cells.lock();
+        if cells.closed {
+            control.mark_dropped();
+            self.graveyard.lock().pending.push(entry);
+            return control;
+        }
+        // Inspect a fixed number per insertion, so churn cannot leave an
+        // ever-growing dead slab even when no frames run. User closures move
+        // to the graveyard; register's caller may hold arbitrary locks.
+        for _ in 0..4 {
+            if cells.entries.is_empty() {
+                break;
+            }
+            cells.reclaim_cursor %= cells.entries.len();
+            let index = cells.reclaim_cursor;
+            if cells.entries[index].control.is_dropped() {
+                self.graveyard
+                    .lock()
+                    .pending
+                    .push(cells.entries.swap_remove(index));
+            } else {
+                cells.reclaim_cursor += 1;
+            }
+        }
+        cells.entries.push(entry);
+        control
+    }
+
+    /// Window-task teardown, serialized with `fire`. Detach every closure
+    /// under the slab lock, then destroy them with no scheduler lock held.
+    /// This breaks a callback's strong reference back to its own binding.
+    pub(crate) fn clear(&self) {
+        self.cells.lock().closed = true;
+        // A user destructor can re-register indefinitely. Bound teardown
+        // work; any residual captures stay deferred until registry drop.
+        for _ in 0..16 {
+            let entries = {
+                let mut cells = self.cells.lock();
+                cells.reclaim_cursor = 0;
+                mem::take(&mut cells.entries)
+            };
+            let graveyard = mem::take(&mut self.graveyard.lock().pending);
+            if entries.is_empty() && graveyard.is_empty() {
+                return;
+            }
+            for entry in entries.iter().chain(&graveyard) {
+                entry.control.mark_dropped();
+            }
+            drop(entries);
+            drop(graveyard);
+            // User Drop may register another closure (including one owning
+            // this binding). Drain that work too, with no caller lock held.
+        }
+        if !self.graveyard.lock().pending.is_empty() {
+            tracing::warn!("frame registry teardown reached 16 destructor drain passes");
+        }
     }
 
     /// A lane request: content demand, which waits for L(k) of the next free
@@ -263,14 +336,22 @@ impl FrameRegistry {
         };
         out.lanes = out.lanes.union(lanes_of(requested));
 
+        let interval = if activity.low_power {
+            self.policy.low_power_ambient_interval
+        } else {
+            self.policy.ambient_interval
+        };
+        // Keep O1's quantisation slack (including rounded 120 Hz periods),
+        // but admit by slot index, immune to link re-anchors. All Ambient
+        // cells share this stride for the current fire.
+        let cap = nanos(interval.saturating_sub(self.policy.admission_slack));
+        let ambient_cap_slots = cap.div_ceil(nanos(info.period).max(1)).max(1);
+
         let mut scratch = mem::take(&mut *self.scratch.lock());
-        scratch.extend(self.cells.lock().iter().cloned());
+        scratch.extend(self.cells.lock().entries.iter().cloned());
         let mut active = 0;
-        for cell in &scratch {
-            if cell.is_active() {
-                active += 1;
-                self.fire_cell(cell, info, activity, out);
-            }
+        for entry in &scratch {
+            active += usize::from(self.fire_cell(entry, info, activity, ambient_cap_slots, out));
         }
         scratch.clear();
         *self.scratch.lock() = scratch;
@@ -280,16 +361,20 @@ impl FrameRegistry {
 
     fn fire_cell(
         &self,
-        cell: &RegistrationCell,
+        entry: &Entry,
         info: &FrameInfo,
         activity: &ActivityState,
+        ambient_cap_slots: u64,
         out: &mut FiredDemand,
-    ) {
-        // The policy's pause reads only the activity state, so it is decided
-        // before the due check, with no lock. Entering the pause repaints an
-        // Ambient target once so it draws its rest state (kui-frame
-        // `Admission::Paused`); the closure does not run. Leaving the pause
-        // resumes the registration at its own `next_at`.
+    ) -> bool {
+        let cell = &entry.control;
+        // One Acquire loads both state and generation. Adopt owner commands
+        // before testing the deadline; parked cells need no body lock.
+        let Some((generation, due)) = cell.begin_call(info.now) else {
+            return false;
+        };
+        // Policy transitions must also reach parked Ambient registrations:
+        // their targets repaint once to show the resting state.
         if self.policy.admit(cell.activity, activity, None, info.begin) == Admission::Paused {
             if !cell.is_policy_paused() {
                 cell.set_policy_paused(true);
@@ -300,62 +385,84 @@ impl FrameRegistry {
                     out.push_target(cell.lane, id);
                 }
             }
-            return;
+            return true;
         }
         cell.set_policy_paused(false);
-        // A parked registration is due once the frame has started: a
-        // deadline inside the slot, after V(k), fires in the frame that
-        // starts at or after it (the deadline's own wake, a pointer event,
-        // L(k)), not in the next slot's.
-        if cell.next_at().is_some_and(|at| at > info.now) {
-            return;
+        if !due {
+            return true;
         }
-        let mut body = cell.body.lock();
+        let mut body = entry.body.lock();
         #[cfg(test)]
         self.body_locks.fetch_add(1, Ordering::Relaxed);
-        // The ambient rate cap needs the last firing. It counts slot starts,
-        // not frame starts, so a capped pulse keeps its whole-slot cadence.
-        if let Admission::At(at) =
-            self.policy
-                .admit(cell.activity, activity, body.last_fire, info.begin)
-            && at > info.begin
+        let cap_slots = if matches!(cell.activity, Activity::Ambient) {
+            ambient_cap_slots
+        } else {
+            0
+        };
+        if cap_slots != 0
+            && let Some(last) = body.last_fire_slot
         {
-            cell.set_next_at(Some(at));
-            return;
+            let elapsed = info.slot.0.saturating_sub(last.0);
+            if elapsed < cap_slots {
+                cell.finish_call(
+                    ControlFlow::WaitUntil(slot_begin_after(info, cap_slots - elapsed)),
+                    generation,
+                );
+                return true;
+            }
         }
-        cell.begin_call();
         let flow = (body.callback)(info);
-        body.last_fire = Some(info.begin);
+        body.last_fire_slot = Some(info.slot);
         drop(body);
-        cell.finish_call(flow);
+        // The same cap computed above supplies the next wake hint: no
+        // second policy admission, and no mid-slot cap-only wake.
+        let flow = if cap_slots != 0 {
+            let admitted = slot_begin_after(info, cap_slots);
+            match flow {
+                ControlFlow::Continue => ControlFlow::WaitUntil(admitted),
+                ControlFlow::WaitUntil(deadline) => ControlFlow::WaitUntil(deadline.max(admitted)),
+                ControlFlow::Break => ControlFlow::Break,
+            }
+        } else {
+            flow
+        };
+        cell.finish_call(flow, generation);
         crate::metrics::metrics().inc_animator_tick();
         out.lanes.insert(cell.lane);
         if let Some(id) = cell.target {
             out.push_target(cell.lane, id);
         }
+        true
     }
 
     /// Free dropped registrations. Their closures drop here, after every
     /// scheduler lock is released (STATE-09).
     fn sweep(&self) {
-        let mut graveyard = mem::take(&mut *self.graveyard.lock());
-        self.cells.lock().retain(|cell| {
-            if cell.is_dropped() {
-                graveyard.push(Arc::clone(cell));
+        let mut graveyard = {
+            let mut buffers = self.graveyard.lock();
+            let Graveyard { pending, spare } = &mut *buffers;
+            // Leave a warmed empty buffer for concurrent register calls.
+            mem::swap(pending, spare);
+            mem::take(spare)
+        };
+        self.cells.lock().entries.retain(|entry| {
+            if entry.control.is_dropped() {
+                graveyard.push(Arc::clone(entry));
                 false
             } else {
                 true
             }
         });
         graveyard.clear();
-        *self.graveyard.lock() = graveyard;
+        self.graveyard.lock().spare = graveyard;
     }
 
-    /// The earliest instant a registration or request needs a frame. It is
-    /// `due_now` for registrations due every slot and for pending requests.
-    /// Paused and policy-paused registrations never wake the host.
+    /// When registrations or requests next need a frame. Every-slot
+    /// registrations need `due_now`; otherwise use the earliest parked
+    /// deadline. Pending requests also need `due_now`. Paused and
+    /// policy-paused registrations never wake the host.
     pub(crate) fn next_wake(&self, due_now: Instant) -> Option<Instant> {
-        let earliest = self.next_registration_wake(due_now);
+        let earliest = self.next_registration_wake(due_now).map(|(at, _)| at);
         if self.has_requests() {
             Some(earliest.map_or(due_now, |at| at.min(due_now)))
         } else {
@@ -363,38 +470,53 @@ impl FrameRegistry {
         }
     }
 
-    /// The earliest instant an active registration needs a frame: `due_now`
-    /// for one due every slot, its deadline for a parked one. Lane requests
-    /// are left out. Paused and policy-paused registrations never wake the
-    /// host.
-    pub(crate) fn next_registration_wake(&self, due_now: Instant) -> Option<Instant> {
+    /// When any active registration is due every slot, returns `due_now`
+    /// with `true` to keep the display link running, even if a parked
+    /// deadline is overdue. Otherwise returns the earliest parked deadline
+    /// with `false`. Lane requests are left out. Paused and policy-paused
+    /// registrations never wake the host.
+    pub(crate) fn next_registration_wake(&self, due_now: Instant) -> Option<(Instant, bool)> {
         let cells = self.cells.lock();
-        cells
-            .iter()
-            .filter(|cell| cell.is_active() && !cell.is_policy_paused())
-            .map(|cell| cell.next_at().unwrap_or(due_now))
-            .min()
+        let mut earliest = None;
+        for entry in &cells.entries {
+            let cell = &entry.control;
+            if cell.is_policy_paused() {
+                continue;
+            }
+            match cell.active_deadline() {
+                Some(None) => return Some((due_now, true)),
+                Some(Some(at)) => {
+                    earliest = Some(earliest.map_or(at, |earlier: Instant| earlier.min(at)));
+                }
+                None => {}
+            }
+        }
+        earliest.map(|at| (at, false))
     }
 
     /// Cells in the slab, dropped ones not yet swept included.
     #[cfg(test)]
     pub(crate) fn cell_count(&self) -> usize {
-        self.cells.lock().len()
+        self.cells.lock().entries.len()
     }
 
     /// The registrations by what they do next, as seen from `due_now`.
     pub(crate) fn stats(&self, due_now: Instant) -> RegistrationStats {
         let mut stats = RegistrationStats::default();
         let cells = self.cells.lock();
-        for cell in cells.iter() {
-            if cell.is_dropped() {
+        for entry in &cells.entries {
+            let cell = &entry.control;
+            let Some(deadline) = cell.active_deadline() else {
+                if !cell.is_dropped() {
+                    stats.paused += 1;
+                }
                 continue;
-            }
-            if !cell.is_active() || cell.is_policy_paused() {
+            };
+            if cell.is_policy_paused() {
                 stats.paused += 1;
                 continue;
             }
-            if cell.next_at().is_some_and(|at| at > due_now) {
+            if deadline.is_some_and(|at| at > due_now) {
                 stats.waiting += 1;
                 continue;
             }
@@ -413,6 +535,19 @@ impl FrameRegistry {
     }
 }
 
+/// Saturating nanoseconds without software u128 division on the fire path.
+fn nanos(duration: std::time::Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(duration.subsec_nanos()))
+}
+
+/// Wake hint for the admitted slot; admission itself uses `FrameInfo::slot`.
+fn slot_begin_after(info: &FrameInfo, slots: u64) -> Instant {
+    info.begin + std::time::Duration::from_nanos(nanos(info.period).saturating_mul(slots))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -420,7 +555,7 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::frame::{ControlFlow, FOREGROUND};
+    use crate::frame::FOREGROUND;
     use crate::scheduler::FrameRegistration;
 
     const PERIOD: Duration = Duration::from_micros(8_333);
@@ -529,6 +664,37 @@ mod tests {
         assert!(out.lanes.contains(Lane::Paint));
     }
 
+    #[test]
+    fn every_slot_registration_keeps_the_link_despite_an_overdue_deadline() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let parked = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| ControlFlow::WaitUntil(t0),
+        );
+        parked.resume_at(t0);
+        let every_slot = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        let due_now = t0 + PERIOD;
+        assert_eq!(
+            registry.next_registration_wake(due_now),
+            Some((due_now, true)),
+            "an overdue owner deadline cannot hide an every-slot registration"
+        );
+        registry.fire(&info(due_now), &FOREGROUND, &mut FiredDemand::default());
+        assert_eq!(
+            registry.next_registration_wake(due_now),
+            Some((due_now, true)),
+            "an overdue closure deadline cannot hide an every-slot registration"
+        );
+        every_slot.pause();
+        assert_eq!(registry.next_registration_wake(due_now), Some((t0, false)));
+    }
+
     /// F-1: a parked registration is due once the frame has started
     /// (`FrameInfo::now`), not only once its slot has (`begin`). A frame 3 ms
     /// into its slot fires the registration due 3 ms in, and leaves the one
@@ -577,7 +743,7 @@ mod tests {
         assert_eq!(later_seen.load(Ordering::Relaxed), 0, "due after it");
         assert!(out.lanes.contains(Lane::Paint));
         assert!(!out.lanes.contains(Lane::Layout));
-        assert_eq!(registry.next_registration_wake(begin), Some(at(4)));
+        assert_eq!(registry.next_registration_wake(begin), Some((at(4), false)));
         // The same slot's later frame (the pointer, L(k)) fires it.
         out.clear();
         let frame = FrameInfo {
@@ -609,11 +775,15 @@ mod tests {
         // (33.3 ms less the 1 ms admission slack), but its slot does not.
         let frame = FrameInfo {
             now: t0 + PERIOD * 3 + Duration::from_millis(8),
-            ..info(t0 + PERIOD * 3)
+            ..frame_info_at(3, t0 + PERIOD * 3, PERIOD, FrameKind::Animation)
         };
         registry.fire(&frame, &FOREGROUND, &mut out);
         assert_eq!(seen.load(Ordering::Relaxed), 1, "capped by slot 3's start");
-        registry.fire(&info(t0 + PERIOD * 4), &FOREGROUND, &mut out);
+        registry.fire(
+            &frame_info_at(4, t0 + PERIOD * 4, PERIOD, FrameKind::Animation),
+            &FOREGROUND,
+            &mut out,
+        );
         assert_eq!(seen.load(Ordering::Relaxed), 2, "slot 4 fires it");
     }
 
@@ -975,5 +1145,325 @@ mod tests {
         );
         assert_eq!(registry.stats(t0).firing(), 3);
         assert_eq!(registry.next_wake(t0), Some(t0));
+    }
+
+    #[test]
+    fn k1_3_churn_reclaims_slab_entries_but_drops_only_on_fire() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for _ in 0..4096 {
+            let flag = CountDrop(Arc::clone(&dropped));
+            drop(register(
+                &registry,
+                Lane::Paint,
+                Activity::Essential,
+                None,
+                move |_| {
+                    let _keep = &flag;
+                    ControlFlow::Continue
+                },
+            ));
+            assert!(
+                registry.cell_count() <= 2,
+                "dead slab entries accumulate without fires"
+            );
+            assert_eq!(
+                dropped.load(Ordering::SeqCst),
+                0,
+                "register must never drop closures"
+            );
+        }
+        registry.fire(&info(t0), &FOREGROUND, &mut FiredDemand::default());
+        assert_eq!(dropped.load(Ordering::SeqCst), 4096);
+        assert_eq!(registry.cell_count(), 0);
+    }
+
+    #[test]
+    fn k1_4_ambient_deadlines_cost_one_wake_per_capped_firing() {
+        for (period, stride) in [
+            (Duration::from_nanos(8_333_333), 4),
+            (Duration::from_nanos(16_666_667), 2),
+        ] {
+            let t0 = Instant::now();
+            let registry = FrameRegistry::new(t0);
+            let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, |_| {
+                ControlFlow::Continue
+            });
+            let mut out = FiredDemand::default();
+            let mut wakes = 0;
+            let mut clean = 0;
+            let end = t0 + period * 120;
+            let mut at = t0;
+            while at < end {
+                let slot = (at.duration_since(t0).as_nanos() / period.as_nanos()) as u32;
+                out.clear();
+                let frame = FrameInfo {
+                    now: at,
+                    ..frame_info_at(
+                        u64::from(slot),
+                        t0 + period * slot,
+                        period,
+                        FrameKind::Animation,
+                    )
+                };
+                registry.fire(&frame, &FOREGROUND, &mut out);
+                wakes += 1;
+                clean += usize::from(out.is_empty());
+                // A due-every-slot registration wakes at the next free slot.
+                at = registry
+                    .next_registration_wake(t0 + period * (slot + 1))
+                    .unwrap()
+                    .0
+                    .max(t0 + period * (slot + 1));
+                assert!(wakes <= 120, "a deadline failed to advance");
+            }
+            assert_eq!(
+                clean, 0,
+                "a capped pulse must never wake for a clean produce"
+            );
+            assert_eq!(wakes, 120 / stride);
+        }
+    }
+
+    #[test]
+    fn k1_1_drop_racing_sweep_destroys_captures_on_the_fire_thread() {
+        use std::sync::Barrier;
+        const ROUNDS: usize = 2048;
+        struct ThreadDrop(mpsc::Sender<thread::ThreadId>);
+        impl Drop for ThreadDrop {
+            fn drop(&mut self) {
+                self.0.send(thread::current().id()).unwrap();
+            }
+        }
+        let t0 = Instant::now();
+        let registry = Arc::new(FrameRegistry::new(t0));
+        let (send, receive) = mpsc::channel();
+        let handles: Vec<_> = (0..ROUNDS)
+            .map(|_| {
+                let flag = ThreadDrop(send.clone());
+                let handle = register(
+                    &registry,
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    move |_| {
+                        let _keep = &flag;
+                        ControlFlow::Continue
+                    },
+                );
+                handle.pause();
+                handle
+            })
+            .collect();
+        let barrier = Arc::new(Barrier::new(2));
+        let firing = Arc::clone(&registry);
+        let fire_barrier = Arc::clone(&barrier);
+        let worker = thread::spawn(move || {
+            let mut out = FiredDemand::default();
+            for _ in 0..ROUNDS {
+                fire_barrier.wait();
+                firing.fire(&info(t0), &FOREGROUND, &mut out);
+                fire_barrier.wait();
+            }
+            firing.fire(&info(t0), &FOREGROUND, &mut out);
+            thread::current().id()
+        });
+        for handle in handles {
+            barrier.wait();
+            drop(handle);
+            barrier.wait();
+        }
+        let fire_thread = worker.join().unwrap();
+        for _ in 0..ROUNDS {
+            assert_eq!(
+                receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+                fire_thread
+            );
+        }
+        assert_eq!(registry.cell_count(), 0);
+    }
+
+    #[test]
+    fn k1_3_churn_reclaims_past_a_live_prefix() {
+        let t0 = Instant::now();
+        let registry = FrameRegistry::new(t0);
+        let live: Vec<_> = (0..128)
+            .map(|_| {
+                register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+                    ControlFlow::Continue
+                })
+            })
+            .collect();
+        for _ in 0..8192 {
+            drop(register(
+                &registry,
+                Lane::Paint,
+                Activity::Essential,
+                None,
+                |_| ControlFlow::Continue,
+            ));
+            assert!(registry.cell_count() <= live.len() * 2 + 4);
+        }
+    }
+    #[test]
+    fn fix_m2_register_after_shutdown_is_dropped_and_deferred() {
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let t0 = Instant::now();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let registry = FrameRegistry::new(t0);
+        registry.clear();
+        let flag = Flag(Arc::clone(&dropped));
+        let control = registry.register(
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            Box::new(move |_| {
+                let _keep = &flag;
+                panic!("closed registry must never fire");
+            }),
+        );
+        assert!(control.is_dropped());
+        assert_eq!(registry.cell_count(), 0);
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(registry);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fix_m3_clear_caps_reentrant_destructor_passes() {
+        struct Reenter {
+            registry: std::sync::Weak<FrameRegistry>,
+            count: Arc<AtomicUsize>,
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                if self.count.fetch_add(1, Ordering::Relaxed) < 32
+                    && let Some(registry) = self.registry.upgrade()
+                {
+                    let again = Self {
+                        registry: self.registry.clone(),
+                        count: Arc::clone(&self.count),
+                    };
+                    drop(register(
+                        &registry,
+                        Lane::Paint,
+                        Activity::Essential,
+                        None,
+                        move |_| {
+                            let _keep = &again;
+                            ControlFlow::Break
+                        },
+                    ));
+                }
+            }
+        }
+        let registry = Arc::new(FrameRegistry::new(Instant::now()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let first = Reenter {
+            registry: Arc::downgrade(&registry),
+            count: Arc::clone(&count),
+        };
+        drop(register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                let _keep = &first;
+                ControlFlow::Break
+            },
+        ));
+        registry.clear();
+        assert_eq!(count.load(Ordering::Relaxed), 16);
+        drop(registry);
+        assert_eq!(count.load(Ordering::Relaxed), 17);
+    }
+
+    #[test]
+    fn fix_m4_sweep_retains_warmed_buffer_when_drop_stages_more_entries() {
+        struct Reenter(std::sync::Weak<FrameRegistry>);
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                if let Some(registry) = self.0.upgrade() {
+                    for _ in 0..3 {
+                        drop(register(
+                            &registry,
+                            Lane::Paint,
+                            Activity::Essential,
+                            None,
+                            |_| ControlFlow::Break,
+                        ));
+                    }
+                }
+            }
+        }
+        let registry = Arc::new(FrameRegistry::new(Instant::now()));
+        registry.graveyard.lock().pending.reserve(128);
+        let capacity = registry.graveyard.lock().pending.capacity();
+        let capture = Reenter(Arc::downgrade(&registry));
+        drop(register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                let _keep = &capture;
+                ControlFlow::Break
+            },
+        ));
+        registry.sweep();
+        let buffers = registry.graveyard.lock();
+        assert!(buffers.pending.capacity() + buffers.spare.capacity() >= capacity);
+    }
+
+    #[test]
+    fn fix_b2_cap_admits_slot_index_after_link_reanchors() {
+        for (period, stride) in [
+            (Duration::from_nanos(8_333_333), 4_u32),
+            (Duration::from_nanos(16_666_667), 2),
+            (Duration::from_nanos(6_944_444), 5),
+        ] {
+            let t0 = Instant::now();
+            let registry = FrameRegistry::new(t0);
+            let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, |_| {
+                ControlFlow::Continue
+            });
+            let mut out = FiredDemand::default();
+            registry.fire(
+                &frame_info_at(0, t0, period, FrameKind::Animation),
+                &FOREGROUND,
+                &mut out,
+            );
+            out.clear();
+            // Re-anchoring moves this slot's start without changing its
+            // identity. The wake still arrives at the old hint, after the
+            // real begin. An instant-based cap would reject this slot.
+            let now = t0 + period * stride;
+            let begin = now - Duration::from_millis(4);
+            registry.fire(
+                &FrameInfo {
+                    now,
+                    ..frame_info_at(u64::from(stride), begin, period, FrameKind::Animation)
+                },
+                &FOREGROUND,
+                &mut out,
+            );
+            assert!(
+                !out.is_empty(),
+                "admitted slot must not cost a clean produce"
+            );
+        }
     }
 }

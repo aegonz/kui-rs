@@ -363,6 +363,22 @@ impl LoopHarness {
         }
     }
 
+    /// Abort the window task, as supervised task shutdown does after a timeout,
+    /// and wait for its captured values to finish dropping.
+    pub fn abort(mut self) {
+        let join = self.join.take().expect("window task");
+        join.abort();
+        let error = self.runtime.block_on(join).expect_err("task was aborted");
+        assert!(error.is_cancelled(), "window task did not abort: {error}");
+    }
+
+    /// Join a task intentionally made to panic by a test, including teardown.
+    pub fn join_panicked(mut self) {
+        let join = self.join.take().expect("window task");
+        let error = self.runtime.block_on(join).expect_err("task panicked");
+        assert!(error.is_panic(), "window task did not panic: {error}");
+    }
+
     /// Close the window's event channel, as the main thread does when the
     /// window closes, and join the loop without cancelling it.
     pub fn close(mut self) {

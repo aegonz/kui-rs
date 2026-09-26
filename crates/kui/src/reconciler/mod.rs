@@ -33,6 +33,7 @@
 mod dirty_path;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::RwLock;
 
@@ -42,6 +43,7 @@ use crate::component::{
 use crate::interaction::ElementId;
 use crate::lifecycle::{LifecycleContext, MountContext, RuntimeContext};
 use crate::metrics;
+use crate::reactive::RetainedSetPeak;
 use crate::state::StateStorage;
 use dirty_path::DirtyPathIndex;
 use rustc_hash::FxHashSet;
@@ -87,15 +89,18 @@ pub struct Reconciler {
     content_version: u64,
     /// Rebuild-dirty element ids drained from the dirty registry this frame,
     /// accumulated for the `LayoutOwner` to mark incrementally. Drained by
-    /// [`Self::take_layout_dirty_ids`] in the container's layout pass
+    /// [`Self::drain_layout_dirty_ids_into`] in the container's layout pass
     /// (layout-engine-v2 Phase 6 incremental relayout). Paint-only ids are
     /// deliberately excluded — they do not affect layout.
     layout_dirty_ids: FxHashSet<ElementId>,
+    layout_dirty_ids_peak: RetainedSetPeak,
     /// Consumer halves of the registry's rebuild/paint ping-pong buffers.
     /// They return emptied hash-table capacity to the producer on the next
     /// reconcile instead of reallocating dirty buckets every frame.
     rebuild_dirty_scratch: FxHashSet<ElementId>,
+    rebuild_dirty_scratch_peak: RetainedSetPeak,
     paint_dirty_scratch: FxHashSet<ElementId>,
+    paint_dirty_scratch_peak: RetainedSetPeak,
     /// Latched by [`Self::force_full_tree_reconcile`] until the next reconcile
     /// pass so descendants can distinguish explicit whole-tree description
     /// invalidation from conservative dirty propagation.
@@ -146,8 +151,11 @@ impl Reconciler {
             structural_version: 0,
             content_version: 0,
             layout_dirty_ids: FxHashSet::default(),
+            layout_dirty_ids_peak: RetainedSetPeak::default(),
             rebuild_dirty_scratch: FxHashSet::default(),
+            rebuild_dirty_scratch_peak: RetainedSetPeak::default(),
             paint_dirty_scratch: FxHashSet::default(),
+            paint_dirty_scratch_peak: RetainedSetPeak::default(),
             full_tree_description_forced: false,
             #[cfg(any(test, feature = "test-introspection"))]
             mount_walk_visits: 0,
@@ -269,11 +277,13 @@ impl Reconciler {
             let mut dirty_ids = std::mem::take(&mut self.rebuild_dirty_scratch);
             let mut paint_only = std::mem::take(&mut self.paint_dirty_scratch);
             registry.drain_all_into(&mut dirty_ids, &mut paint_only);
+            self.rebuild_dirty_scratch_peak.record(dirty_ids.len());
+            self.paint_dirty_scratch_peak.record(paint_only.len());
             build_ctx.set_directly_dirty_ids(dirty_ids.clone());
             if !dirty_ids.is_empty() {
                 // Surface the content-change ids for the LayoutOwner's
                 // incremental relayout: the container drains these via
-                // `take_layout_dirty_ids` and marks each into the owner so a
+                // `drain_layout_dirty_ids_into` and marks each into the owner so a
                 // content-only frame re-lays only the changed boundary subtree.
                 self.layout_dirty_ids.extend(dirty_ids.iter().copied());
                 self.mark_dirty_from_set_with_roots(&dirty_ids, reactive_roots);
@@ -1329,15 +1339,37 @@ impl Reconciler {
         self.structural_version
     }
 
-    /// Take (drain) the rebuild-dirty element ids accumulated since the last
-    /// call — the content-change set the container marks into the
+    /// Swap the rebuild-dirty element ids accumulated since the last call
+    /// into reusable caller-owned storage — the content-change set marked into the
     /// [`LayoutOwner`](crate::layout::owner::LayoutOwner) for incremental
     /// relayout (layout-engine-v2 Phase 6). Paint-only ids are excluded. The
     /// container drains this every layout pass; on a structural / coarse frame
-    /// it discards the set and does a full relayout instead.
-    #[must_use]
-    pub fn take_layout_dirty_ids(&mut self) -> FxHashSet<ElementId> {
-        std::mem::take(&mut self.layout_dirty_ids)
+    /// it clears the ids and does a full relayout instead. Both paths retain
+    /// the set's capacity for the next frame.
+    pub(crate) fn drain_layout_dirty_ids_into(&mut self, drained: &mut FxHashSet<ElementId>) {
+        drained.clear();
+        self.layout_dirty_ids_peak
+            .record(self.layout_dirty_ids.len());
+        std::mem::swap(&mut self.layout_dirty_ids, drained);
+    }
+
+    /// Release oversized dirty buffers when the owning window becomes idle.
+    /// Pending layout ids survive; the reconcile scratch buffers have already
+    /// been consumed and cleared before the window can reach its idle decision.
+    pub(crate) fn shrink_idle_capacity(&mut self, now: Instant) {
+        for (set, peak) in [
+            (&mut self.layout_dirty_ids, &mut self.layout_dirty_ids_peak),
+            (
+                &mut self.rebuild_dirty_scratch,
+                &mut self.rebuild_dirty_scratch_peak,
+            ),
+            (
+                &mut self.paint_dirty_scratch,
+                &mut self.paint_dirty_scratch_peak,
+            ),
+        ] {
+            crate::reactive::DirtyRegistry::shrink_idle_set(set, peak, now);
+        }
     }
 
     /// Read the current *content* version of the element tree.

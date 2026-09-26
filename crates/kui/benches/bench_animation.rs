@@ -13,8 +13,10 @@
 //! - `spring_sample/settle` — `SpringSimulation::x(elapsed)` walked
 //!   until the spring's settling estimate.
 //! - `frame_registry_fire/active/N` (N ∈ {1, 10, 50}):
-//!   `SchedulerBinding::fire` with N due registrations. It takes one lock
-//!   per registration and allocates nothing in steady state (PERF-41).
+//!   `SchedulerBinding::fire` with N due, targeted registrations and an
+//!   attached dirty registry. It takes one body lock per registration and
+//!   allocates nothing in steady state, including clean-to-dirty insertions,
+//!   the redraw wake edge and draining into a retained paint buffer (PERF-41).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +29,7 @@ use kui::animation::{
     SpringSimulation, SystemAnimationClock, Tween, TweenSimulation,
 };
 use kui::frame::{Activity, ControlFlow, FOREGROUND, FrameInfo, FrameKind, Lane, SlotIndex};
+use kui::interaction::ElementId;
 use kui::scheduler::SchedulerBinding;
 
 mod common;
@@ -248,12 +251,35 @@ fn bench_frame_registry_fire(c: &mut Criterion) {
     let mut group = c.benchmark_group("frame_registry_fire");
     for n in [1_usize, 10, 50] {
         group.bench_with_input(BenchmarkId::new("active", n), &n, |b, &n| {
-            let scheduler = fresh_scheduler();
+            // The public host constructor attaches and retains the registry.
+            // All fixture construction and mounting stays outside the sample.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let wake = kui::app::wake::WakeSlot::new();
+            let mut container = kui::ViewContainer::new(
+                Box::new(|| Box::new(kui::component::Empty)),
+                runtime.handle().clone(),
+                Arc::clone(&wake),
+            );
+            container.resize(kui::layout::Size::new(200.0, 200.0));
+            container.rebuild();
+            container.layout();
+            let scheduler = Arc::clone(container.scheduler());
+            let dirty = container.dirty_registry();
+            // Both halves of the retained drain must be warm before the
+            // allocation sample; its helper performs just one warm-up fire.
+            let mut paint_ids = rustc_hash::FxHashSet::default();
+            paint_ids.reserve(n);
             let registrations: Vec<_> = (0..n)
                 .map(|_| {
-                    scheduler.on_frame(Lane::Paint, Activity::Essential, None, |_: &FrameInfo| {
-                        ControlFlow::Continue
-                    })
+                    scheduler.on_frame(
+                        Lane::Paint,
+                        Activity::Essential,
+                        Some(ElementId::new()),
+                        |_: &FrameInfo| ControlFlow::Continue,
+                    )
                 })
                 .collect();
             let period = Duration::from_micros(8_333);
@@ -273,6 +299,8 @@ fn bench_frame_registry_fire(c: &mut Criterion) {
                     &FOREGROUND,
                 );
                 scheduler.recycle(fired);
+                dirty.drain_paint_only_into(&mut paint_ids);
+                let _ = wake.take();
             });
             drop(registrations);
         });

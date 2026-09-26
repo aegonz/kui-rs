@@ -82,7 +82,7 @@ use crate::overlay::{
     FocusScopeBehavior, OverlayDismissCallback, OverlayId, OverlayKind, OverlayRequest,
     OverlayRequestKey, OverlayShowOptions,
 };
-use crate::reactive::DirtyRegistry;
+use crate::reactive::{DirtyRegistry, RetainedSetPeak};
 use crate::reconciler::Reconciler;
 use crate::render::{FrameSnapshot, Primitive, RecordedPrimitives, RenderContext};
 use crate::responsive::{ViewportMetrics, install_root_metrics};
@@ -565,14 +565,22 @@ pub struct ViewContainer {
     // --- Reusable buffers to avoid per-frame allocations ---
     /// Reusable render context (cleared and reused each frame).
     render_ctx: RenderContext,
-    /// Reusable buffer for spatial tree traversal path.
+    /// Reusable path storage for spatial and focus tree traversals.
     spatial_path: Vec<usize>,
     /// Ping-pong consumer storage for paint-only dirty ids. The registry
     /// swaps its producer set with this retained frame set so both hash-table
     /// capacities remain warm across frames.
     paint_dirty_scratch: rustc_hash::FxHashSet<ElementId>,
+    paint_dirty_scratch_peak: RetainedSetPeak,
     /// Retained consumer half of the accessibility-only dirty lane.
     accessibility_dirty_scratch: rustc_hash::FxHashSet<ElementId>,
+    accessibility_dirty_scratch_peak: RetainedSetPeak,
+    /// Retained consumer halves of the reconciler and registry layout lanes.
+    /// Both full and incremental layout return these capacities for reuse.
+    scratch_layout_dirty: rustc_hash::FxHashSet<ElementId>,
+    scratch_layout_dirty_peak: RetainedSetPeak,
+    scratch_layout_changed: rustc_hash::FxHashSet<ElementId>,
+    scratch_layout_changed_peak: RetainedSetPeak,
     /// Overlay-bookkeeping changed outside the rebuild flow (audit G8):
     /// the event-path dismissal drain (`process_overlay_dismiss_requests`)
     /// removed declarative entries / started exits, so the next `rebuild()`
@@ -730,6 +738,7 @@ impl ViewContainer {
     }
 
     /// Create a container from KUI's shared runtime context.
+    #[allow(clippy::too_many_lines)] // Per-window field initialization, including dirty tables and peaks.
     pub fn with_runtime_context(
         view_factory: ViewFactory,
         runtime_context: RuntimeContext,
@@ -838,7 +847,13 @@ impl ViewContainer {
             render_ctx: RenderContext::with_capacity(256),
             spatial_path: Vec::with_capacity(16),
             paint_dirty_scratch: rustc_hash::FxHashSet::default(),
+            paint_dirty_scratch_peak: RetainedSetPeak::default(),
             accessibility_dirty_scratch: rustc_hash::FxHashSet::default(),
+            accessibility_dirty_scratch_peak: RetainedSetPeak::default(),
+            scratch_layout_dirty: rustc_hash::FxHashSet::default(),
+            scratch_layout_dirty_peak: RetainedSetPeak::default(),
+            scratch_layout_changed: rustc_hash::FxHashSet::default(),
+            scratch_layout_changed_peak: RetainedSetPeak::default(),
             overlay_sync_pending: false,
             overlay_providers: crate::component::OverlayProviderRegistry::new(),
             overlay_provider_scratch: Vec::new(),
@@ -866,11 +881,8 @@ impl ViewContainer {
             full_relayout_passes: 0,
             spatial_scratch: hit_test::SpatialScratch::default(),
             last_overflow_events: Vec::new(),
-            _overlay_sink_guard: if crate::view_host::debug_overlay::overlay_enabled() {
-                Some(crate::layout::install_overflow_sink())
-            } else {
-                None
-            },
+            _overlay_sink_guard: crate::view_host::debug_overlay::overlay_enabled()
+                .then(crate::layout::install_overflow_sink),
         }
     }
 
@@ -897,6 +909,7 @@ impl ViewContainer {
     }
 
     /// Create a container with a custom environment and runtime context.
+    #[allow(clippy::too_many_lines)] // Per-window field initialization, including dirty tables and peaks.
     pub fn with_environment_and_runtime_context(
         view_factory: ViewFactory,
         environment: Environment,
@@ -1007,7 +1020,13 @@ impl ViewContainer {
             render_ctx: RenderContext::with_capacity(256),
             spatial_path: Vec::with_capacity(16),
             paint_dirty_scratch: rustc_hash::FxHashSet::default(),
+            paint_dirty_scratch_peak: RetainedSetPeak::default(),
             accessibility_dirty_scratch: rustc_hash::FxHashSet::default(),
+            accessibility_dirty_scratch_peak: RetainedSetPeak::default(),
+            scratch_layout_dirty: rustc_hash::FxHashSet::default(),
+            scratch_layout_dirty_peak: RetainedSetPeak::default(),
+            scratch_layout_changed: rustc_hash::FxHashSet::default(),
+            scratch_layout_changed_peak: RetainedSetPeak::default(),
             overlay_sync_pending: false,
             overlay_providers: crate::component::OverlayProviderRegistry::new(),
             overlay_provider_scratch: Vec::new(),
@@ -1035,11 +1054,8 @@ impl ViewContainer {
             full_relayout_passes: 0,
             spatial_scratch: hit_test::SpatialScratch::default(),
             last_overflow_events: Vec::new(),
-            _overlay_sink_guard: if crate::view_host::debug_overlay::overlay_enabled() {
-                Some(crate::layout::install_overflow_sink())
-            } else {
-                None
-            },
+            _overlay_sink_guard: crate::view_host::debug_overlay::overlay_enabled()
+                .then(crate::layout::install_overflow_sink),
         }
     }
 
@@ -1523,6 +1539,42 @@ impl ViewContainer {
     #[inline]
     pub fn dirty_registry(&self) -> Arc<DirtyRegistry> {
         self.dirty_registry.clone()
+    }
+
+    /// Release oversized dirty buffers when parking with the link stopped.
+    ///
+    /// The window task calls this after Idle or a stopped-link WaitUntil,
+    /// outside frame production, using the loop's existing clock sample.
+    /// Two 2-second windows retain recent drain peaks regardless of check
+    /// frequency. Tables shrink above 16 times that peak, with a 64-id floor;
+    /// a one-off spike expires after 2 to 4 seconds of quiet.
+    /// Consumer ids have already been applied; producer and reconciler pending
+    /// ids are preserved if new work races with parking.
+    pub(crate) fn shrink_idle_capacity(&mut self, now: Instant) {
+        self.dirty_registry.shrink_idle_capacity(now);
+        self.reconciler.shrink_idle_capacity(now);
+        for (set, peak) in [
+            (
+                &mut self.paint_dirty_scratch,
+                &mut self.paint_dirty_scratch_peak,
+            ),
+            (
+                &mut self.accessibility_dirty_scratch,
+                &mut self.accessibility_dirty_scratch_peak,
+            ),
+            (
+                &mut self.scratch_layout_dirty,
+                &mut self.scratch_layout_dirty_peak,
+            ),
+            (
+                &mut self.scratch_layout_changed,
+                &mut self.scratch_layout_changed_peak,
+            ),
+        ] {
+            peak.record(set.len());
+            set.clear();
+            DirtyRegistry::shrink_idle_set(set, peak, now);
+        }
     }
 
     /// `true` if the dirty registry holds any pending mark (paint, layout,
@@ -2167,13 +2219,19 @@ impl ViewContainer {
             let root_constraints = BoxConstraints::loose(self.size);
 
             // Always drain both per-frame change sources so their accumulators
-            // can't grow unbounded; the full path discards them. The two are
+            // can't grow unbounded; the full path clears them. The two are
             // unioned: `root_changed` is the root rebuild's own change (the root
             // never passes through `reconcile_any_with_outcome`), and
             // `diff_changed` is the precise set of every other element whose
             // reconcile reported a change this frame.
-            let root_changed = self.reconciler.take_layout_dirty_ids();
-            let diff_changed = self.dirty_registry.drain_layout_changed();
+            let mut root_changed = std::mem::take(&mut self.scratch_layout_dirty);
+            let mut diff_changed = std::mem::take(&mut self.scratch_layout_changed);
+            self.reconciler
+                .drain_layout_dirty_ids_into(&mut root_changed);
+            self.dirty_registry
+                .drain_layout_changed_into(&mut diff_changed);
+            self.scratch_layout_dirty_peak.record(root_changed.len());
+            self.scratch_layout_changed_peak.record(diff_changed.len());
 
             // ── layout-engine-v2 Phase 6: incremental vs full relayout ──
             // A FULL pass drops the owner cache and re-measures the whole tree;
@@ -2190,8 +2248,6 @@ impl ViewContainer {
                 {
                     self.full_relayout_passes += 1;
                 }
-                drop(root_changed);
-                drop(diff_changed);
                 self.layout_owner.clear();
                 let mut ctx = LayoutCtx::new(
                     &mut self.layout_owner,
@@ -2217,6 +2273,12 @@ impl ViewContainer {
                 // Re-lay only the enqueued relayout boundaries.
                 self.drain_dirty_boundaries(root_constraints, &frame_environment, &transaction)
             };
+            // Return both consumer halves on either layout path. Dropping a
+            // drained set here would make the next publication allocate.
+            root_changed.clear();
+            diff_changed.clear();
+            self.scratch_layout_dirty = root_changed;
+            self.scratch_layout_changed = diff_changed;
             // Node bounds carried by the a11y tree moved (full pass, or an
             // incremental drain that re-laid ≥1 boundary) → the
             // accessibility change-gate must emit this frame (audit G7).
@@ -2234,28 +2296,34 @@ impl ViewContainer {
 
             self.reconciler.clear_needs_layout();
 
-            let mut overlay_build_ctx = BuildContext::with_state_support(
-                &frame_environment,
-                self.dirty_registry.clone(),
-                self.state_storage.clone(),
-                self.redraw_signal.clone(),
-            );
-            overlay_build_ctx.set_animation_time(self.animation_time);
-            overlay_build_ctx.set_services(self.services.clone());
-            overlay_build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
-            let mut overlay_mount_ctx = MountContext::with_runtime_context_and_services(
-                self.runtime_context.clone(),
-                self.services.clone(),
-            )
-            .with_dirty_registry(self.dirty_registry.clone())
-            .with_overlay_providers(self.overlay_providers.clone());
-            // An anchored-overlay refresh that changed an overlay moves
-            // overlay bounds/content the a11y tree carries (audit G7).
-            let anchored_overlays_changed = self.refresh_declarative_anchor_overlays(
-                &mut overlay_build_ctx,
-                &mut overlay_mount_ctx,
-            );
-            self.a11y_dirty |= anchored_overlays_changed;
+            // Anchor refresh only updates already-installed declarative
+            // overlays; the rebuild sync owns creation. With none installed,
+            // every collected request would be skipped, so avoid collecting
+            // providers and allocating an unused BuildContext.
+            if !self.declarative_overlays.is_empty() {
+                let mut overlay_build_ctx = BuildContext::with_state_support(
+                    &frame_environment,
+                    self.dirty_registry.clone(),
+                    self.state_storage.clone(),
+                    self.redraw_signal.clone(),
+                );
+                overlay_build_ctx.set_animation_time(self.animation_time);
+                overlay_build_ctx.set_services(self.services.clone());
+                overlay_build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
+                let mut overlay_mount_ctx = MountContext::with_runtime_context_and_services(
+                    self.runtime_context.clone(),
+                    self.services.clone(),
+                )
+                .with_dirty_registry(self.dirty_registry.clone())
+                .with_overlay_providers(self.overlay_providers.clone());
+                // An anchored-overlay refresh that changed an overlay moves
+                // overlay bounds/content the a11y tree carries (audit G7).
+                let anchored_overlays_changed = self.refresh_declarative_anchor_overlays(
+                    &mut overlay_build_ctx,
+                    &mut overlay_mount_ctx,
+                );
+                self.a11y_dirty |= anchored_overlays_changed;
+            }
 
             // Lay out overlays through a fresh LayoutCtx (the root-layout ctx
             // was dropped at the size block; `refresh_declarative_anchor_overlays`
@@ -2311,6 +2379,15 @@ impl ViewContainer {
                 self.refresh_id_to_path();
             } else {
                 self.rebuild_spatial_index();
+            }
+            if self.declarative_overlays.is_empty() {
+                // Empty-overlay frames skipped anchor collection above, but
+                // its stale-provider cleanup is still needed after layout-time
+                // recycling. Use the same freshly indexed live-tree membership
+                // as the collector's fallback, without allocating requests.
+                let id_to_path = &self.id_to_path;
+                self.overlay_providers
+                    .retain_live(|id| id_to_path.contains_key(&id));
             }
 
             // Refresh hover paths from current geometry after layout. This

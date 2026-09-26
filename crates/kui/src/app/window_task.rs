@@ -158,8 +158,10 @@ pub(crate) struct WindowTaskParts {
 ///    registered with the process link thread; the task is then moved to
 ///    tokio via `runtime.spawn_supervised(...)`.
 /// 4. Task runs until the event channel closes or shutdown is cancelled.
-/// 5. On exit the link stops, and the render thread is shut down and joined;
-///    all resources drop.
+/// 5. On every exit, including panic or task abortion, the container drops
+///    and unmounts its elements before a final drop guard drains every
+///    callback, including those registered by unmount hooks. The render
+///    thread shuts down and joins when the task's frame step drops.
 pub struct WindowTask {
     /// One production step: container, render thread and staged frame state.
     step: FrameStep,
@@ -245,6 +247,21 @@ pub struct WindowTask {
     /// nothing for pipeline compilation). `None` until then.
     #[cfg(feature = "devtools")]
     screenshotter: Option<crate::devtools::Screenshotter>,
+
+    /// Must remain the last field: Rust drops fields in declaration order,
+    /// so every container unmount runs before the final registry drain.
+    /// This also covers panic, cancellation and a never-polled run future.
+    _registry_shutdown: RegistryShutdownGuard,
+}
+
+/// Owns the binding until every other window-task field has dropped.
+struct RegistryShutdownGuard(Arc<crate::scheduler::SchedulerBinding>);
+
+impl Drop for RegistryShutdownGuard {
+    fn drop(&mut self) {
+        // No caller locks are held, and the container has already unmounted.
+        self.0.shutdown();
+    }
 }
 
 #[cfg(feature = "devtools")]
@@ -365,6 +382,7 @@ impl WindowTask {
         let activity = ActivityState::ACTIVE;
         scheduler.observe(SchedulerEvent::Activity(activity));
         scheduler.observe(SchedulerEvent::Geometry);
+        let registry_shutdown = RegistryShutdownGuard(Arc::clone(parts.container.scheduler()));
         let step = FrameStep::new(FrameStepParts {
             id: parts.id,
             session_id: parts.session_id,
@@ -405,6 +423,7 @@ impl WindowTask {
             park_delay: Duration::ZERO,
             #[cfg(any(feature = "metrics", feature = "testing"))]
             demand_pending: false,
+            _registry_shutdown: registry_shutdown,
         }
     }
 
@@ -619,8 +638,16 @@ impl WindowTask {
                     self.produce(&produce, now);
                     continue;
                 }
-                Decision::WaitUntil(at) => self.arm(at),
-                Decision::Idle => self.disarm(),
+                Decision::WaitUntil(at) => {
+                    self.arm(at);
+                    if !self.scheduler.wants_link() {
+                        self.step.container.shrink_idle_capacity(now);
+                    }
+                }
+                Decision::Idle => {
+                    self.disarm();
+                    self.step.container.shrink_idle_capacity(now);
+                }
             }
             produced = false;
             self.sync_link();
@@ -643,6 +670,8 @@ impl WindowTask {
         }
         self.link.stop();
         self.step.shutdown();
+        // Field-drop order unmounts the container before the registry guard
+        // drains it, on this path and on panic or task cancellation.
     }
 
     /// Execute a devtools request. Injected commands can change the view
@@ -747,9 +776,12 @@ impl WindowTask {
     }
 
     /// Report the registrations' next wake, as kui-frame's host contract
-    /// asks: `Continue` when one is due now, `WaitUntil(t)` for the earliest
-    /// parked one, `Break` when none is active. The frame that starts at a
-    /// parked registration's deadline fires it, also mid-slot: the registry
+    /// asks: `Continue` for a registration due every slot, `WaitUntil(t)`
+    /// for the earliest parked one even when its deadline is already due,
+    /// and `Break` when none is active. Only the every-slot case starts the
+    /// display link: a caret or capped Ambient deadline needs one wake.
+    /// The frame that starts at a parked registration's deadline fires it,
+    /// also mid-slot: the registry
     /// reads deadlines against `FrameInfo::now`. A due registration makes an
     /// `Animation` frame at the slot start, or at L(k) while the pointer is
     /// active (an event in the previous two slots, or its next event may
@@ -767,8 +799,8 @@ impl WindowTask {
         let requested = binding.requested_lanes();
         let flow = match binding.next_registration_wake() {
             None => ControlFlow::Break,
-            Some(at) if at <= now => ControlFlow::Continue,
-            Some(at) => ControlFlow::WaitUntil(at),
+            Some((_, true)) => ControlFlow::Continue,
+            Some((at, false)) => ControlFlow::WaitUntil(at),
         };
         if !requested.is_empty() {
             self.demand(requested, now);

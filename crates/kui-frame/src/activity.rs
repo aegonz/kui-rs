@@ -43,7 +43,7 @@ pub enum Admission {
     At(Instant),
     /// Paused: fire nothing and demand nothing until the activity changes.
     /// A paused ambient registration must show its rest state (the caret
-    /// drawn, the pulse at full opacity).
+    /// drawn, the pulse at its authored peak opacity).
     Paused,
 }
 

@@ -190,6 +190,8 @@ impl ViewContainer {
         // emission consumes the semantic change.
         self.dirty_registry
             .drain_accessibility_changed_into(&mut self.accessibility_dirty_scratch);
+        self.accessibility_dirty_scratch_peak
+            .record(self.accessibility_dirty_scratch.len());
         if !self.accessibility_dirty_scratch.is_empty() {
             self.a11y_dirty = true;
         }

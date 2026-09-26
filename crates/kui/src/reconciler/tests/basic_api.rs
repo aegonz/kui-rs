@@ -18,6 +18,73 @@ fn test_reconciler_default() {
 }
 
 #[test]
+fn reconciler_layout_drains_reuse_dirty_storage_without_allocating() {
+    use crate::alloc_counter::AllocSnapshot;
+
+    let mut reconciler = Reconciler::for_test_only();
+    let id = ElementId::new();
+    let mut drained = FxHashSet::default();
+    for _ in 0..4 {
+        reconciler.layout_dirty_ids.insert(id);
+        reconciler.drain_layout_dirty_ids_into(&mut drained);
+        assert!(drained.contains(&id));
+    }
+
+    let before = AllocSnapshot::current_thread();
+    for _ in 0..64 {
+        reconciler.layout_dirty_ids.insert(id);
+        reconciler.drain_layout_dirty_ids_into(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert!(drained.contains(&id));
+        assert!(reconciler.layout_dirty_ids.is_empty());
+    }
+    let delta = AllocSnapshot::current_thread().delta_since(before);
+
+    assert_eq!(
+        delta.allocs, 0,
+        "64 warm reconciler layout drains: {delta:?}"
+    );
+}
+
+#[test]
+fn idle_shrink_releases_reconciler_spike_buffers() {
+    let mut reconciler = Reconciler::for_test_only();
+    let start = std::time::Instant::now();
+    for peak in [
+        &mut reconciler.layout_dirty_ids_peak,
+        &mut reconciler.rebuild_dirty_scratch_peak,
+        &mut reconciler.paint_dirty_scratch_peak,
+    ] {
+        *peak = crate::reactive::RetainedSetPeak::new(start);
+        peak.record(100_000);
+    }
+    for set in [
+        &mut reconciler.layout_dirty_ids,
+        &mut reconciler.rebuild_dirty_scratch,
+        &mut reconciler.paint_dirty_scratch,
+    ] {
+        set.extend((0..100_000).map(|_| ElementId::new()));
+        set.clear();
+        assert!(set.capacity() >= 100_000);
+    }
+    let pending = ElementId::new();
+    reconciler.layout_dirty_ids.insert(pending);
+
+    for elapsed in [1, 2, 3] {
+        reconciler.shrink_idle_capacity(start + std::time::Duration::from_secs(elapsed));
+        assert!(reconciler.rebuild_dirty_scratch.capacity() >= 100_000);
+        assert!(reconciler.paint_dirty_scratch.capacity() >= 100_000);
+        assert!(reconciler.layout_dirty_ids.capacity() >= 100_000);
+    }
+    reconciler.shrink_idle_capacity(start + std::time::Duration::from_secs(4));
+
+    assert!(reconciler.rebuild_dirty_scratch.capacity() <= 128);
+    assert!(reconciler.paint_dirty_scratch.capacity() <= 128);
+    assert!(reconciler.layout_dirty_ids.contains(&pending));
+    assert!(reconciler.layout_dirty_ids.capacity() <= 128);
+}
+
+#[test]
 fn test_initial_build() {
     let env = Environment::new();
     let _harness = crate::test_redraw::test_redraw_harness();

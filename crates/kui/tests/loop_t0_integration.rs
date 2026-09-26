@@ -41,7 +41,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -178,6 +178,7 @@ struct Manual {
     harness: LoopHarness,
     base: Instant,
     next_tick: u32,
+    period: Duration,
 }
 
 impl Manual {
@@ -188,6 +189,15 @@ impl Manual {
     /// [`Self::start`] on the caller's wake slot, with each park delayed by
     /// `park_delay`.
     fn start_with(view: ViewFactory, wake: Arc<WakeSlot>, park_delay: Duration) -> Self {
+        Self::start_with_period(view, wake, park_delay, PERIOD)
+    }
+
+    fn start_with_period(
+        view: ViewFactory,
+        wake: Arc<WakeSlot>,
+        park_delay: Duration,
+        period: Duration,
+    ) -> Self {
         let base = Instant::now();
         let clock = Arc::new(ManualClock::new(base));
         let link = ScriptedLink::default();
@@ -196,7 +206,7 @@ impl Manual {
                 clock: clock.clone(),
                 wake,
                 link: Box::new(link.clone()),
-                period: PERIOD,
+                period,
                 size: size(),
                 park_delay,
             },
@@ -209,6 +219,7 @@ impl Manual {
             harness,
             base,
             next_tick: 1,
+            period,
         }
     }
 
@@ -233,14 +244,14 @@ impl Manual {
             self.harness.fire_deadline(at);
             self.harness.settle(SETTLE);
         }
-        let tick_at = self.base + PERIOD * self.next_tick;
+        let tick_at = self.base + self.period * self.next_tick;
         if tick_at <= now {
             self.next_tick += 1;
             if self.link.lock().running {
                 self.harness.tick(LinkTick {
                     timestamp: tick_at,
-                    target: tick_at + PERIOD,
-                    period: PERIOD,
+                    target: tick_at + self.period,
+                    period: self.period,
                 });
                 self.harness.settle(SETTLE);
             }
@@ -257,7 +268,7 @@ impl Manual {
     /// millisecond grid (after `fire_armed`). No deadline may be armed
     /// before it: the jump would skip it.
     fn step_to_next_tick(&mut self) {
-        let tick_at = self.base + PERIOD * self.next_tick;
+        let tick_at = self.base + self.period * self.next_tick;
         let armed = self.link.lock().armed;
         assert!(armed.is_none_or(|at| at >= tick_at), "{armed:?}");
         self.clock.set(tick_at - Duration::from_millis(1));
@@ -1531,4 +1542,270 @@ fn an_overrunning_loop_still_sees_shutdown() {
 fn an_overrunning_loop_still_sees_its_window_close() {
     let harness = overrunning();
     joins_within(Duration::from_secs(5), move || harness.close());
+}
+
+#[derive(Clone, Copy)]
+enum Teardown {
+    Shutdown,
+    Close,
+    Abort,
+    Panic,
+}
+
+impl Teardown {
+    fn finish(self, run: Manual) {
+        match self {
+            Self::Shutdown => run.harness.shutdown(),
+            Self::Close => run.harness.close(),
+            Self::Abort => run.harness.abort(),
+            Self::Panic => {
+                // A fresh unused slot lets the registration's wake produce
+                // immediately, without a deadline supplied by this test.
+                run.clock.advance(Duration::from_secs(1));
+                let _panic = run.harness.scheduler().on_frame(
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    |_| panic!("intentional window-task panic for teardown coverage"),
+                );
+                run.harness.join_panicked();
+            }
+        }
+    }
+}
+
+/// The callback owns its binding, so dropping the container alone cannot
+/// destroy it. Every window exit path must explicitly clear registrations.
+fn self_binding_capture_drops_on_teardown(teardown: Teardown) {
+    struct Capture {
+        _binding: Arc<kui::scheduler::SchedulerBinding>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let run = Manual::start(Box::new(empty));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let capture = Capture {
+        _binding: Arc::clone(run.harness.scheduler()),
+        dropped: Arc::clone(&dropped),
+    };
+    let registration =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Continue
+            });
+    registration.pause();
+    assert!(!dropped.load(Ordering::SeqCst));
+    teardown.finish(run);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "window teardown destroys a callback owning its binding, even while its handle lives"
+    );
+    drop(registration);
+}
+
+#[test]
+fn shutdown_drops_a_registration_that_owns_its_binding() {
+    self_binding_capture_drops_on_teardown(Teardown::Shutdown);
+}
+
+#[test]
+fn window_close_drops_a_registration_that_owns_its_binding() {
+    self_binding_capture_drops_on_teardown(Teardown::Close);
+}
+
+/// Element unmount callbacks run while the container drops. Their captures
+/// must also be gone before the window task finishes its registry drain.
+fn unmount_registration_drops_on_teardown(teardown: Teardown) {
+    struct Capture {
+        _binding: Arc<kui::scheduler::SchedulerBinding>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let binding_slot = Arc::new(Mutex::new(None::<Arc<kui::scheduler::SchedulerBinding>>));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let unmounted = Arc::new(AtomicBool::new(false));
+    let (slot, flag, unmount_flag) = (
+        Arc::clone(&binding_slot),
+        Arc::clone(&dropped),
+        Arc::clone(&unmounted),
+    );
+    let run = Manual::start(Box::new(move || {
+        let (slot, flag, unmount_flag) = (
+            Arc::clone(&slot),
+            Arc::clone(&flag),
+            Arc::clone(&unmount_flag),
+        );
+        Box::new(Empty.on_unmount(move |_| {
+            unmount_flag.store(true, Ordering::SeqCst);
+            let binding = slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("binding installed before teardown");
+            let capture = Capture {
+                _binding: Arc::clone(&binding),
+                dropped: Arc::clone(&flag),
+            };
+            let registration =
+                binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&capture);
+                    ControlFlow::Continue
+                });
+            drop(registration);
+        }))
+    }));
+    *binding_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some(Arc::clone(run.harness.scheduler()));
+    teardown.finish(run);
+    assert!(unmounted.load(Ordering::SeqCst));
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "teardown drains self-owning callbacks registered during element unmount"
+    );
+}
+
+#[test]
+fn shutdown_drops_a_registration_created_during_unmount() {
+    unmount_registration_drops_on_teardown(Teardown::Shutdown);
+}
+
+#[test]
+fn window_close_drops_a_registration_created_during_unmount() {
+    unmount_registration_drops_on_teardown(Teardown::Close);
+}
+
+#[test]
+fn aborted_window_task_drops_a_registration_that_owns_its_binding() {
+    self_binding_capture_drops_on_teardown(Teardown::Abort);
+}
+
+#[test]
+fn panicked_window_task_drops_a_registration_that_owns_its_binding() {
+    self_binding_capture_drops_on_teardown(Teardown::Panic);
+}
+
+#[test]
+fn aborted_window_task_drops_a_registration_created_during_unmount() {
+    unmount_registration_drops_on_teardown(Teardown::Abort);
+}
+
+#[test]
+fn panicked_window_task_drops_a_registration_created_during_unmount() {
+    unmount_registration_drops_on_teardown(Teardown::Panic);
+}
+
+/// Tick the link whenever the real loop starts it, as the production link
+/// would. This catches accidental link activation at a parked deadline.
+fn ambient_deadlines_follow_admitted_slots(hz: u32, slots_per_fire: u32) {
+    let mut run = Manual::start_with_period(
+        Box::new(empty),
+        WakeSlot::new(),
+        Duration::ZERO,
+        Duration::from_secs(1) / hz,
+    );
+    let parks = run.harness.probe().parks;
+    let calls = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&calls);
+    let _registration = run
+        .harness
+        .scheduler()
+        .on_frame(Lane::Paint, Activity::Ambient, None, move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ControlFlow::Continue
+        })
+        .endless();
+    run.parked_after(parks);
+    // Startup geometry and first-registration demand can already be running
+    // the link. Measure only the steady capped pulse after startup settles.
+    run.steps(200);
+    let before = run.harness.probe();
+    let calls_before = calls.load(Ordering::SeqCst);
+    run.steps(1_000);
+    let after = run.harness.probe();
+    let firings = calls.load(Ordering::SeqCst) - calls_before;
+    let frames = &after.frames[before.frames.len()..];
+    assert!(firings >= 20, "{hz} Hz: the Ambient pulse is running");
+    assert_eq!(
+        after.parks - before.parks,
+        u64::from(firings),
+        "{hz} Hz: exactly one park/wake per Ambient firing"
+    );
+    assert_eq!(after.link_ticks - before.link_ticks, 0, "{hz} Hz");
+    assert_eq!(after.deadlines - before.deadlines, u64::from(firings));
+    assert_eq!(frames.len(), firings as usize);
+    assert!(
+        frames.iter().all(|frame| frame.published),
+        "every Ambient deadline fires and publishes; no clean produces: {frames:?}"
+    );
+    assert!(
+        frames
+            .windows(2)
+            .all(|pair| pair[1].slot - pair[0].slot == u64::from(slots_per_fire)),
+        "Ambient firings stay on the display slots: {frames:?}"
+    );
+    assert!(!run.link.lock().running);
+    run.harness.shutdown();
+}
+
+#[test]
+fn ambient_30fps_has_one_deadline_and_fire_per_four_120hz_slots() {
+    ambient_deadlines_follow_admitted_slots(120, 4);
+}
+
+#[test]
+fn ambient_30fps_has_one_deadline_and_fire_per_two_60hz_slots() {
+    ambient_deadlines_follow_admitted_slots(60, 2);
+}
+
+#[test]
+fn ambient_30fps_has_one_deadline_and_fire_per_five_144hz_slots() {
+    ambient_deadlines_follow_admitted_slots(144, 5);
+}
+
+#[test]
+fn an_essential_parked_deadline_publishes_once_without_starting_the_link() {
+    let mut run = Manual::start(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let calls = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&calls);
+    let registration =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |info| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ControlFlow::WaitUntil(info.now + Duration::from_millis(500))
+            });
+    registration.resume_at(run.now() + Duration::from_millis(500));
+    run.parked_after(parks);
+    run.steps(100);
+    let before = run.harness.probe();
+    let calls_before = calls.load(Ordering::SeqCst);
+    run.steps(600);
+    let after = run.harness.probe();
+    let frames = &after.frames[before.frames.len()..];
+    assert_eq!(calls.load(Ordering::SeqCst) - calls_before, 1);
+    assert_eq!(
+        frames.len(),
+        1,
+        "the caret deadline produces just one frame"
+    );
+    assert!(frames[0].published);
+    assert_eq!(after.parks - before.parks, 1);
+    assert_eq!(after.link_ticks - before.link_ticks, 0);
+    assert!(!run.link.lock().running);
+    run.harness.shutdown();
 }

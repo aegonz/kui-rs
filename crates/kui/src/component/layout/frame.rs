@@ -417,7 +417,9 @@ pub struct FrameElement {
     scheduler: Option<Arc<SchedulerBinding>>,
     dirty_registry: Option<Arc<DirtyRegistry>>,
     /// Version of layout-affecting state. Bumped on every constraint,
-    /// alignment, flexibility, or child-swap change. The Frame layout cache
+    /// alignment, flexibility, or child-swap change, and when rebuilding a
+    /// dimension field retargets or snaps its laid-out value even if its
+    /// authored constraint is unchanged. The Frame layout cache
     /// is not active yet (see the comment in `Element::layout`); this version
     /// and `invalidate_layout` are in place so a future cache can land without
     /// a separate refactor, and so the invariant stays under test.
@@ -513,8 +515,11 @@ impl FrameElement {
     /// Bump the cache key version and mark layout dirty.
     ///
     /// Called when constraints, alignment, flexibility, or the child subtree
-    /// change. Mirrors `StackElement::invalidate_layout`. The cache itself is
-    /// not active yet; see `Element::layout`.
+    /// change, and when rebuilding an animated dimension retargets or snaps
+    /// its laid-out value. An unchanged authored width or height can still
+    /// snap an in-flight animation and must invalidate layout. Mirrors
+    /// `StackElement::invalidate_layout`. The cache itself is not active yet;
+    /// see `Element::layout`.
     #[inline]
     pub fn invalidate_layout(&mut self) {
         self.cache_key_version = self.cache_key_version.wrapping_add(1);
@@ -789,8 +794,12 @@ fn bc_from_constraints(wc: SizeConstraint, hc: SizeConstraint) -> BoxConstraints
     BoxConstraints::new(Size::new(lo(wc), lo(hc)), Size::new(hi(wc), hi(hc)))
 }
 
-/// Retarget, create or drop a Layout-lane dimension field. Returns whether the
-/// laid-out value moved: a retarget, a snap, a new field or a removed one.
+/// Retarget, create or drop a Layout-lane dimension field. Returns whether
+/// the caller must invalidate layout: a changed target, a snap of the
+/// in-flight value, a new field or a removed one. A snap can move the
+/// laid-out value while `old == new`, so this result is independent of the
+/// authored constraint comparison. Advancing animation ticks are marked by
+/// the field's Layout-lane registration.
 fn update_dimension_field(
     field: &mut Option<AnimatedField<f32>>,
     old: FrameSize,
@@ -1165,11 +1174,68 @@ mod tests {
         let _ = h.scheduler.fire_at(t0 + Duration::from_millis(48));
         let mut ctx = h.build_context(&env);
         ctx.set_transaction(Transaction::default());
+        element.dirty.clear_layout();
+        let version_before_snap = element.cache_key_version;
         let outcome = Frame::new(RectView::new())
             .width(200.0)
             .rebuild_outcome(&mut element, &mut ctx);
         assert!(outcome.any_change(), "a snap moves the laid-out width");
+        assert!(element.dirty.needs_layout, "the snap invalidates layout");
+        assert_eq!(
+            element.cache_key_version,
+            version_before_snap.wrapping_add(1)
+        );
         assert_eq!(laid_out_width(&mut element, &env), 200.0);
+    }
+
+    /// A height snap has the same cache invalidation contract as width,
+    /// including when the authored target remains unchanged.
+    #[tokio::test]
+    async fn an_in_flight_height_snap_reports_a_layout_change() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut ctx = h.build_context(&env);
+        let mut element = Frame::new(RectView::new()).height(100.0).build(&mut ctx);
+        let mut mount_ctx =
+            MountContext::new(tokio::runtime::Handle::current(), h.scheduler.clone())
+                .with_dirty_registry(h.registry.clone());
+        mount_ctx.set_current_element_id(Some(element.id));
+        crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        let _ = Frame::new(RectView::new())
+            .height(200.0)
+            .rebuild(&mut element, &mut ctx);
+        let t0 = h.scheduler.current_frame_time();
+        let _ = h.scheduler.fire_at(t0);
+        let _ = h.scheduler.fire_at(t0 + Duration::from_millis(48));
+        assert!(
+            matches!(element.effective_height(), FrameSize::Fixed(height) if height > 100.0 && height < 200.0)
+        );
+
+        ctx.set_transaction(Transaction::default());
+        element.dirty.clear_layout();
+        let version_before_snap = element.cache_key_version;
+        let outcome = Frame::new(RectView::new())
+            .height(200.0)
+            .rebuild_outcome(&mut element, &mut ctx);
+        assert!(outcome.any_change(), "a snap moves the laid-out height");
+        assert!(element.dirty.needs_layout, "the snap invalidates layout");
+        assert_eq!(
+            element.cache_key_version,
+            version_before_snap.wrapping_add(1)
+        );
+
+        let mut owner = crate::layout::LayoutOwner::new();
+        let transaction = Transaction::default();
+        let mut layout_ctx = crate::component::LayoutCtx::for_test(&mut owner, &env, &transaction);
+        let size = Element::layout(
+            &mut element,
+            bc_from_constraints(SizeConstraint::AtMost(400.0), SizeConstraint::AtMost(400.0)),
+            &mut layout_ctx,
+        );
+        assert_eq!(size.height, 200.0);
     }
 
     #[test]

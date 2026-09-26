@@ -63,3 +63,4 @@ mod dirty_registry;
 
 pub use context::{ReactiveContext, ReactiveValue};
 pub use dirty_registry::DirtyRegistry;
+pub(crate) use dirty_registry::RetainedSetPeak;
