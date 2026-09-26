@@ -137,19 +137,24 @@ fn a_request_racing_fire_is_never_stranded() {
         }
     });
     let t = binding.current_frame_time();
+    // The host: a `fire` after every non-empty take.
+    let serve = || {
+        if wake.take().is_empty() {
+            return 0;
+        }
+        let fired = binding.fire_at(t);
+        let targets = fired.layout_targets.len();
+        binding.recycle(fired);
+        targets
+    };
     let mut targets = 0;
-    loop {
-        let finished = worker.is_finished();
-        if !wake.take().is_empty() {
-            let fired = binding.fire_at(t);
-            targets += fired.layout_targets.len();
-            binding.recycle(fired);
-        }
-        if finished {
-            break;
-        }
+    while !worker.is_finished() {
+        targets += serve();
     }
+    // `is_finished` orders nothing. The join makes every request happen
+    // before this last take, which serves any the loop missed.
     worker.join().expect("requester thread");
+    targets += serve();
     assert_eq!(
         binding.next_wake(),
         None,
@@ -219,8 +224,8 @@ fn next_wake_tracks_due_and_parked_registrations() {
 }
 
 /// A lane request is due now for `next_wake` but not a registration: the
-/// window task sees it as a wake bit (content demand), never as a due
-/// registration.
+/// window task reads it through `requested_lanes` as content demand, never
+/// as a due registration.
 #[test]
 fn next_registration_wake_leaves_lane_requests_out() {
     let (binding, _rx) = make_binding();

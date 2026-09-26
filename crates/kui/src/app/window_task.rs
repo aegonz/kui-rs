@@ -10,11 +10,13 @@
 //!
 //! ```text
 //! link thread ──tick/deadline──┐        render thread ──RETRY/cost──┐
-//! scheduler binding ──lanes────┼──▶ WakeSlot (bits + Notify) ◀──────┘
+//! scheduler binding ──edges────┼──▶ WakeSlot (bits + Notify) ◀──────┘
 //!                              │
 //! WindowTask::run, per iteration:
 //!   now = clock.now()                       (the one clock sample)
 //!   events + wake bits → FrameScheduler::observe(..)
+//!   registry: pending lanes (content demand) and next_registration_wake
+//!             → FrameScheduler::observe(..)
 //!   step(now): Produce → FrameStep::run → loop
 //!              WaitUntil(t) → link.arm_deadline(t) → wait
 //!              Idle → link.disarm_deadline() if armed → wait
@@ -556,8 +558,10 @@ impl WindowTask {
     /// shuts down, then join the render thread.
     ///
     /// Each iteration takes one clock sample, handles what woke it (window
-    /// events, then wake bits: link ticks, deadlines, lane requests, render
-    /// retries, presented feedback), and asks the frame scheduler. `Produce`
+    /// events, then wake bits: link ticks, deadlines, lane-request edges,
+    /// `STATE`, render retries, presented feedback), reads the registry's
+    /// pending lane requests (content demand, which waits for L(k)) and the
+    /// registrations' next wake, and asks the frame scheduler. `Produce`
     /// runs the frame step at once and loops. `WaitUntil` arms the deadline on
     /// the link thread, and `Idle` disarms one the loop no longer waits for.
     /// The loop waits only when the scheduler has nothing due, so it never

@@ -206,10 +206,12 @@ impl FrameRegistry {
     /// the lane from clear to pending: between two `fire`s, that request is
     /// the only one that must wake the host (L1).
     ///
-    /// The edge is race-free because `fire` drains every bit with one swap
-    /// under the targets lock: a request that finds its bit set is drained
-    /// by a `fire` that has not swapped yet, and a request after the swap
-    /// finds the bit clear and reports the edge.
+    /// The edge is race-free because this `fetch_or` and `fire`'s drain are
+    /// read-modify-writes of the one `requested` atomic, ordered one after
+    /// the other: a request that finds its bit set comes before the next
+    /// drain, which takes it, and a request after that drain finds the bit
+    /// clear and reports the edge. No lock is involved; the targets lock
+    /// only pairs a layout target with its bit.
     pub(crate) fn request(&self, lane: Lane) -> bool {
         let bit = lane_bit(lane);
         (self.requested.fetch_or(bit, Ordering::AcqRel) & bit) == 0
