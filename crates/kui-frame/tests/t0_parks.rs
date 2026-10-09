@@ -8,8 +8,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use common::{Sim, T120};
-use kui_frame::{ActivityState, ControlFlow, SchedulerEvent};
+use common::{Sim, T60, T120};
+use kui_frame::{
+    ActivityState, ControlFlow, LATCH_RESERVE, LinkScript, SchedulerConfig, SchedulerEvent,
+    StageBudgets, latch_reserve,
+};
 
 /// SplitMix64 for the soak's event mix.
 struct Rng(u64);
@@ -125,12 +128,19 @@ fn a_sparse_feed_is_served_every_time_across_link_stops() {
 
 #[test]
 fn demand_landing_on_a_wait_deadline_is_still_produced() {
-    let mut sim = Sim::steady(200);
-    // Content at slot 30 waits for L(30) = V(30) + 0.333 ms (seed estimate);
-    // a key press lands exactly on that deadline. The content arrives past
-    // the 250 µs jitter tolerance (the link is stopped), so slot 30 is current.
+    // At 60 Hz content waits for L(30) = V(31) − (S + m + h + a),
+    // V(30) + 1,866,667 ns; a key lands exactly on that deadline. Content
+    // arrives past the 250 µs jitter tolerance while the link is stopped.
+    let v0 = Instant::now() + Duration::from_millis(100);
+    let mut sim = Sim::new(
+        LinkScript::steady(v0, T60, 200),
+        SchedulerConfig::for_period(T60),
+    );
+    let seed = StageBudgets::for_period(T60).serial();
+    assert_eq!(sim.sched.budgets().serial(), seed);
+    let latch = sim.vsync(31) - (seed + latch_reserve(LATCH_RESERVE));
     let content_at = sim.vsync(30) + Duration::from_micros(280);
-    let latch = sim.vsync(30) + Duration::from_nanos(333_333);
+    assert!(content_at < latch, "the content waits for L(30)");
     sim.content(content_at);
     sim.key(latch);
     let end = sim.vsync(40);

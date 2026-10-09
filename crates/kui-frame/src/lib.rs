@@ -44,8 +44,8 @@ pub use clock::{Clock, SystemClock};
 pub use demand::{Activity, ControlFlow, FrameDemand, Lane};
 pub use info::{FrameInfo, FrameKind, SlotIndex};
 pub use latch::{
-    LATCH_RESERVE, MIN_STAGE_COST_SAMPLES, REFERENCE_PERIOD, STAGE_COST_WINDOW, StageBudgets,
-    StageCostEstimator, latch_point,
+    HANDOFF_AND_ACQUIRE, LATCH_RESERVE, MIN_STAGE_COST_SAMPLES, REFERENCE_PERIOD,
+    STAGE_COST_WINDOW, StageBudgets, StageCostEstimator, latch_point, latch_reserve,
 };
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, Presented, Produce, SchedulerConfig, SchedulerEvent,

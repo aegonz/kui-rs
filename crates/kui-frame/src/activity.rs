@@ -58,8 +58,8 @@ pub struct ActivityPolicy {
     /// Minimum ambient interval under Low Power Mode.
     pub low_power_ambient_interval: Duration,
     /// How early a firing may be admitted, so slot quantisation does not
-    /// push a 4-slot interval to 5 slots. [`Admission::At`] reports the
-    /// instant with the slack already taken off.
+    /// push an N-slot interval to N + 1 (4 slots at 120 Hz, 8 at 240 Hz).
+    /// [`Admission::At`] reports the instant with the slack already taken off.
     pub admission_slack: Duration,
 }
 

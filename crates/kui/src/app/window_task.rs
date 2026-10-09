@@ -845,12 +845,12 @@ impl WindowTask {
         // A clean step reports no `Completed`: kui-frame counts it as
         // published, so it keeps its slot and cannot spin (decision 6).
         if let StepOutcome::Published { frame_id, ui } = outcome {
-            // Decision 1: g is its budget; r is measured once a frame was
-            // submitted; h is inside the latch reserve.
+            // Decision 1: g is its budget; r is measured from the take once a
+            // frame was submitted; h and a are in kui-frame's latch reserve
+            // (latch_reserve, rule R1).
             let budgets = self.scheduler.budgets();
             self.scheduler.observe(SchedulerEvent::StageCosts {
                 u: ui,
-                h: Duration::ZERO,
                 r: self.wake.render_cost().unwrap_or(budgets.render),
                 g: budgets.gpu,
             });
