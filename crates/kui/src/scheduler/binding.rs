@@ -76,14 +76,14 @@ impl SchedulerBinding {
                 clock,
                 #[cfg(test)]
                 test_epoch: now,
-                wake,
+                wake: Arc::clone(&wake),
                 current_frame: Mutex::new(FrameTimes {
                     begin: now,
                     now,
                     #[cfg(test)]
                     slot: 0,
                 }),
-                registry: FrameRegistry::new(now),
+                registry: FrameRegistry::new(now, wake),
                 spare: Mutex::new(None),
                 marks: Mutex::new(Weak::new()),
             },
@@ -108,19 +108,20 @@ impl SchedulerBinding {
     /// `lane` names the work a firing needs, and `activity` says how the
     /// window's activity policy treats it (ADR-047 rule 2). Neither has a
     /// default. When `target` is `Some`, every firing marks that node on
-    /// `lane`. Registering only wakes the host; a firing is demand.
+    /// `lane`. Registering wakes the host unless its current frame already
+    /// guarantees another registry observation; only a firing is demand.
     ///
     /// `f` returns [`ControlFlow::Continue`] to fire next slot,
     /// [`ControlFlow::WaitUntil`] to park until an instant, or
     /// [`ControlFlow::Break`] to pause while keeping the closure for `resume`.
     ///
-    /// The registry frees a dropped registration's closure at the end of
-    /// the next `fire`, or when the binding drops. Window-task teardown
-    /// explicitly clears the registry, breaking captures of this binding
+    /// The window task frees cancelled closures through event-driven host
+    /// maintenance, including while idle or occluded, or at the end of its
+    /// current frame. Handle operations never destroy captured user values.
+    /// Teardown also clears the registry, breaking captures of this binding
     /// through the closure, a redraw signal, or a dirty registry.
-    /// Firing order within a frame is unspecified (deterministic for a given
-    /// sequence of register/drop calls). A window that never fires can retain
-    /// an unbounded graveyard of closures until fire or teardown. After
+    /// Firing order is unspecified, deterministic for a given sequence of
+    /// register/drop calls. After
     /// shutdown, registrations are already dropped and their closures are
     /// deferred until the binding drops. A late closure must therefore not
     /// strongly capture this closed binding: no window task remains to
@@ -137,7 +138,11 @@ impl SchedulerBinding {
             .inner
             .registry
             .register(lane, activity, target, Box::new(f));
-        self.wake();
+        // The full-frame guard guarantees a registry observation on the
+        // immediate post-produce iteration, including rebuild-time churn.
+        if !self.inner.registry.frame_covers_registration() {
+            self.wake();
+        }
         FrameRegistration::new(cell, Arc::downgrade(self))
     }
 
@@ -147,8 +152,9 @@ impl SchedulerBinding {
     /// attached dirty registry. The returned [`FiredDemand`] is the slot's
     /// demand; empty means a clean slot. Hand it back with [`Self::recycle`].
     ///
-    /// One host task must drive this method at a time. Concurrent `fire`
-    /// calls are memory-safe, but can drop a registration owner's deadline.
+    /// One host task serializes this method, reclamation and teardown.
+    /// Concurrent `fire` calls are memory-safe, but can drop a registration
+    /// owner's deadline.
     pub fn fire(&self, info: &FrameInfo, activity: &ActivityState) -> FiredDemand {
         *self.inner.current_frame.lock() = FrameTimes {
             begin: info.begin,
@@ -162,6 +168,31 @@ impl SchedulerBinding {
         self.mark_targets(&fired);
         crate::metrics::metrics().set_active_controllers(active as u64);
         fired
+    }
+
+    /// Destroy cancelled callbacks on the window task without producing a
+    /// frame. At most 256 closures drop, outside scheduler locks; another
+    /// coalesced wake carries any remainder. Self-replicating destructor
+    /// chains pause after 16 creating passes until other activity or teardown.
+    pub(crate) fn reclaim(&self) {
+        self.inner.registry.reclaim();
+    }
+
+    /// Release oversized empty maintenance buffers while the loop is idle,
+    /// using its existing clock sample.
+    pub(crate) fn shrink_idle_capacity(&self, now: Instant) {
+        self.inner.registry.shrink_idle_capacity(now);
+    }
+
+    /// Let external loop activity resume a suspended destructor chain.
+    pub(crate) fn resume_reclaim(&self) {
+        self.inner.registry.resume_reclaim();
+    }
+
+    /// Cover the complete frame, including unmounts after `fire`, so their
+    /// cancellations are reclaimed before returning without an extra wake.
+    pub(crate) fn defer_reclaim(&self) -> impl Drop + '_ {
+        self.inner.registry.defer_reclaim()
     }
 
     /// Clear callbacks on window-task teardown, after the final fire and
@@ -269,6 +300,7 @@ impl SchedulerBinding {
     /// Lane requests reach it only on their clear-to-pending edge, and
     /// nothing here re-arms a frame (KUI v2 V1).
     fn signal(&self, reason: WakeReason) {
+        self.inner.registry.resume_reclaim();
         self.inner.wake.signal(reason);
     }
 
@@ -279,7 +311,7 @@ impl SchedulerBinding {
     }
 
     /// Registrations the registry holds, including dropped ones that no
-    /// `fire` has swept yet.
+    /// host pass has swept yet.
     #[cfg(test)]
     pub(crate) fn registration_cell_count(&self) -> usize {
         self.inner.registry.cell_count()

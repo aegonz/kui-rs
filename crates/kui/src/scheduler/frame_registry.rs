@@ -2,25 +2,60 @@
 //! rule 2).
 //!
 //! `fire` runs every due registration once per produce attempt and reports
-//! what fired, which is the slot's demand. Each pass takes a fixed number of
-//! registry locks, however many registrations there are: the slab (to
-//! snapshot the cells, then to sweep the dropped ones), the reused snapshot
-//! and graveyard buffers, and the requested layout targets. It then takes one
-//! lock per due registration (its body). It allocates nothing once the
-//! buffers have grown (PERF-41). Closures run with no scheduler lock held
-//! except their own body's, so a closure may register, pause, resume or drop
-//! any registration, itself included. Dropped registrations are freed after
-//! the pass, when the binding drops, or at window teardown, outside every
-//! scheduler lock (STATE-09). Handles never own the closures. Firing order
-//! within a frame is unspecified, deterministic for a given sequence of
-//! register/drop calls. Churn bounds the slab, but a window that never fires
-//! can retain an unbounded graveyard until its next fire or teardown.
+//! what fired, which is the slot's demand. It uses retained snapshot and
+//! graveyard buffers and takes one body lock per due registration, allocating
+//! nothing once the buffers have grown (PERF-41). Closures may register,
+//! pause, resume or drop registrations, themselves included. Their captures
+//! are owned by the registry, never by handles, and are destroyed without a
+//! scheduler lock held (STATE-09).
+//!
+//! Cancellation requests host maintenance on its first clear-to-pending
+//! edge (N = 1), through the window's coalesced `RECLAIM` wake. Idle and
+//! occluded windows reclaim without rendering, starting the link, or adding
+//! demand. A new cancellation pass scans the slab once to move every dead
+//! entry into the graveyard; backlog-only passes need no scan. Each pass
+//! destroys at most 256 captures outside every lock. Only
+//! a remaining capture backlog or new cancellations request a continuation.
+//! The 256-retained-capture bound is cooperative: it holds when producers
+//! cancel at most 256 registrations between host passes. When a producer
+//! outruns the host, retention is the unserviced cancellation backlog;
+//! after that producer stops, continuation passes free it all. The K3
+//! reclaim audit (round 0, reclaim lens minor 2) measured 624 to 776,036
+//! retained captures under free-running producers and full drainage 10 to
+//! 70 ms after they stopped. Empty oversized graveyard buffers use K1's
+//! two checked two-second peak windows and 16x shrink hysteresis, with a
+//! 256-entry floor; idle checks add no timer or periodic wake.
+//!
+//! The full frame defers these edges through callbacks, rebuild and unmount,
+//! then performs one snapshot sweep. Thus even a frame's 4,096-registration
+//! churn (the K1 stress batch) sends no maintenance wake; the idle threshold
+//! need not be inflated to cover a frame's unmounts. A destructor may register
+//! again, but newly created captures wait for another host pass rather than
+//! recursively extending this one. A registration made in this registry's
+//! non-frame host region sets CREATED. Finishing a non-frame maintenance pass
+//! consumes CREATED and BUSY together, counting one generation only if CREATED
+//! was set, even when the current snapshot needs more batches. A full frame
+//! never observes CREATED set. Non-creating
+//! passes preserve the count, never park, and wake for any pending work;
+//! finite pre-existing ownership graphs therefore drain at any depth.
+//! A creating pass reaching 16 generations parks only if work remains,
+//! warning once per registry. A frame, external wake or cancellation resets
+//! the count and suspension, preserving creation already observed in the
+//! current pass; its finish then counts that pass as generation one.
+//! The cap is a heuristic against single-threaded self-replication. A finite
+//! chain whose destructors each create a paused or far-deadline registration
+//! counts as creating and parks like a replicating chain after 16 creating
+//! passes with work pending, until activity, a frame or teardown. A destructor
+//! that registers from a thread it spawns, or through another window's binding,
+//! is not counted: that is outside activity, which resets the count.
+//! Binding drop and teardown also release captures. Firing order is
+//! unspecified, deterministic for a given sequence of register/drop calls.
 
 use std::mem;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 #[cfg(test)]
 use std::time::Duration;
 use std::time::Instant;
@@ -28,12 +63,18 @@ use std::time::Instant;
 use kui_frame::{ActivityPolicy, Admission};
 use parking_lot::Mutex;
 
+use crate::app::wake::{WakeReason, WakeSlot};
 use crate::frame::{Activity, ActivityState, ControlFlow, FrameDemand, FrameInfo, Lane};
 #[cfg(test)]
 use crate::frame::{FrameKind, SlotIndex};
 use crate::interaction::ElementId;
 
 use super::registration::{Entry, FrameCallback, RegistrationControl};
+
+#[cfg(test)]
+mod k3f2_generation_tests;
+#[cfg(test)]
+mod k3f2_tests;
 
 /// What fired in one slot: the frame's demand (ADR-047 rule 2).
 ///
@@ -144,6 +185,189 @@ pub(crate) fn frame_info_at(
     }
 }
 
+/// Maximum closures destroyed by one non-rendering maintenance pass. It
+/// covers five 50-controller frame-benchmark populations in one idle pass.
+/// Full frames sweep their complete snapshot independently of this budget.
+pub(crate) const RECLAIM_BATCH: usize = 256;
+const RECLAIM_DIRTY: u32 = 1;
+const RECLAIM_BUSY: u32 = 2;
+const RECLAIM_CLOSED: u32 = 4;
+const RECLAIM_MORE: u32 = 8;
+const RECLAIM_NEXT: u32 = 32;
+const RECLAIM_CREATED: u32 = 64;
+const RECLAIM_WARNED: u32 = 128;
+const RECLAIM_PENDING: u32 = RECLAIM_DIRTY | RECLAIM_MORE | RECLAIM_NEXT;
+const RECLAIM_SUSPENDED: u32 = 16;
+const RECLAIM_GENERATION: u32 = 1 << 8;
+const RECLAIM_GENERATIONS: u32 = 0xff << 8;
+const RECLAIM_GENERATION_LIMIT: u32 = 16;
+
+#[derive(Clone, Copy)]
+struct HostRegion {
+    signal: *const ReclaimSignal,
+    full_frame: bool,
+}
+
+thread_local! {
+    // Identity only: this pointer is never dereferenced. Each owner guard
+    // restores the preceding region, including when a user destructor panics.
+    static HOST_REGION: std::cell::Cell<HostRegion> = const { std::cell::Cell::new(HostRegion {
+        signal: std::ptr::null(), full_frame: false,
+    }) };
+}
+
+/// Handles share only this wake/control state, never registry ownership.
+/// Combining pending and host ownership in one atomic closes the handoff
+/// race: a cancellation either precedes release and is seen by the host,
+/// or follows release and signals the clear-to-pending edge itself.
+pub(crate) struct ReclaimSignal {
+    state: AtomicU32,
+    wake: Arc<WakeSlot>,
+    #[cfg(test)]
+    resume_writes: AtomicUsize,
+}
+
+impl ReclaimSignal {
+    pub(crate) fn new(wake: Arc<WakeSlot>) -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            wake,
+            #[cfg(test)]
+            resume_writes: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn request(&self) {
+        let from_host = self.is_host_thread();
+        let previous = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let next = state | RECLAIM_DIRTY;
+                Some(if !from_host {
+                    next & !(RECLAIM_SUSPENDED | RECLAIM_GENERATIONS)
+                } else {
+                    next
+                })
+            })
+            .unwrap();
+        let edge = previous & (RECLAIM_PENDING | RECLAIM_BUSY | RECLAIM_CLOSED) == 0;
+        let restart =
+            previous & (RECLAIM_BUSY | RECLAIM_CLOSED | RECLAIM_SUSPENDED) == RECLAIM_SUSPENDED;
+        if edge || restart {
+            self.wake.signal(WakeReason::RECLAIM);
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.state.load(Ordering::Acquire) & RECLAIM_PENDING != 0
+    }
+
+    fn is_host_thread(&self) -> bool {
+        HOST_REGION.with(|region| std::ptr::eq(region.get().signal, self))
+    }
+
+    fn resume(&self) {
+        if self.is_host_thread() {
+            return;
+        }
+        // A stale clear read is harmless: the next external request or resume resets the count.
+        if self.state.load(Ordering::Acquire) & (RECLAIM_SUSPENDED | RECLAIM_GENERATIONS) == 0 {
+            return;
+        }
+        #[cfg(test)]
+        self.resume_writes.fetch_add(1, Ordering::Relaxed);
+        if let Ok(previous) =
+            self.state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    Some(state & !(RECLAIM_SUSPENDED | RECLAIM_GENERATIONS))
+                })
+            && previous & (RECLAIM_SUSPENDED | RECLAIM_CLOSED | RECLAIM_BUSY) == RECLAIM_SUSPENDED
+            && previous & RECLAIM_PENDING != 0
+        {
+            self.wake.signal(WakeReason::RECLAIM);
+        }
+    }
+
+    fn finish(&self, full_frame: bool) {
+        let previous = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                let mut next = state & !(RECLAIM_BUSY | RECLAIM_CREATED);
+                // Count creating passes, not cancellations of pre-existing
+                // registrations or the batches needed to drain a snapshot.
+                if !full_frame && state & RECLAIM_CREATED != 0 {
+                    let generations = (state & RECLAIM_GENERATIONS) / RECLAIM_GENERATION + 1;
+                    next = (next & !RECLAIM_GENERATIONS)
+                        | (generations.min(RECLAIM_GENERATION_LIMIT) * RECLAIM_GENERATION);
+                    if generations >= RECLAIM_GENERATION_LIMIT && state & RECLAIM_PENDING != 0 {
+                        next |= RECLAIM_SUSPENDED;
+                    }
+                }
+                Some(next)
+            })
+            .unwrap();
+        let capped = !full_frame
+            && previous & RECLAIM_CREATED != 0
+            && previous & RECLAIM_PENDING != 0
+            && (previous & RECLAIM_GENERATIONS) / RECLAIM_GENERATION + 1
+                >= RECLAIM_GENERATION_LIMIT;
+        if capped {
+            if self.claim_warning() {
+                tracing::warn!("frame registry parked after 16 creating passes; awaiting activity");
+            }
+        } else if previous & RECLAIM_PENDING != 0
+            && previous & (RECLAIM_CLOSED | RECLAIM_SUSPENDED) == 0
+        {
+            self.wake.signal(WakeReason::RECLAIM);
+        }
+    }
+
+    fn claim_warning(&self) -> bool {
+        self.state.fetch_or(RECLAIM_WARNED, Ordering::Relaxed) & RECLAIM_WARNED == 0
+    }
+}
+
+/// One host-owned region, nestable by `fire` inside a full window frame.
+/// Cancellation never wakes a region that will reclaim before it returns.
+pub(crate) struct ReclaimGuard<'a> {
+    registry: &'a FrameRegistry,
+    owner: bool,
+    full_frame: bool,
+    previous_region: Option<HostRegion>,
+    // The thread-local owner region must end on the thread where it began.
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for ReclaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.owner {
+            struct Finish<'a> {
+                signal: &'a ReclaimSignal,
+                full_frame: bool,
+                previous_region: HostRegion,
+            }
+            impl Drop for Finish<'_> {
+                fn drop(&mut self) {
+                    HOST_REGION.with(|region| region.set(self.previous_region));
+                    self.signal.finish(self.full_frame);
+                }
+            }
+            let _finish = Finish {
+                signal: &self.registry.reclaim_signal,
+                full_frame: self.full_frame,
+                previous_region: self.previous_region.expect("owner has a host region"),
+            };
+            if self.full_frame {
+                if self.registry.reclaim_signal.pending() {
+                    self.registry.sweep();
+                }
+            } else {
+                self.registry.reclaim_batch();
+            }
+        }
+    }
+}
+
 const LANES: [Lane; 3] = [Lane::Paint, Lane::Layout, Lane::Rebuild];
 
 const fn lane_bit(lane: Lane) -> u8 {
@@ -165,7 +389,8 @@ fn lanes_of(bits: u8) -> FrameDemand {
     lanes
 }
 
-/// A dense slab with a rotating cursor for bounded registration-time reclaim.
+/// A dense slab whose insertion cursor moves at most four dead entries to
+/// the graveyard per registration; host maintenance scans the whole slab.
 #[derive(Default)]
 struct CellSlab {
     entries: Vec<Arc<Entry>>,
@@ -173,17 +398,54 @@ struct CellSlab {
     closed: bool,
 }
 
-/// Two retained buffers: register fills pending while fire destroys the
-/// detached entries; the emptied allocation becomes the next spare.
-#[derive(Default)]
+/// Two retained buffers separate new cancellations from the snapshot being
+/// destroyed. An idle pass drains `ready` in bounded batches; newly dead
+/// captures accumulate in `pending` for the following generation. Full
+/// frames detach both buffers, leaving warmed capacity for registration.
 struct Graveyard {
     pending: Vec<Arc<Entry>>,
-    spare: Vec<Arc<Entry>>,
+    ready: Vec<Arc<Entry>>,
+    current_peak: usize,
+    previous_peak: usize,
+    window_start: Instant,
+}
+
+impl Graveyard {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending: Vec::new(),
+            ready: Vec::new(),
+            current_peak: 0,
+            previous_peak: 0,
+            window_start: now,
+        }
+    }
+
+    fn record(&mut self, size: usize) {
+        self.current_peak = self.current_peak.max(size);
+    }
+
+    fn shrink_idle_capacity(&mut self, now: Instant) {
+        // Match K1 retained tables: two checked two-second windows and
+        // 16x hysteresis retain a steady workload without shrink/regrow.
+        if now.saturating_duration_since(self.window_start) >= std::time::Duration::from_secs(2) {
+            self.previous_peak = self.current_peak;
+            self.current_peak = 0;
+            self.window_start = now;
+        }
+        let retained = self.current_peak.max(self.previous_peak).max(RECLAIM_BATCH);
+        for buffer in [&mut self.pending, &mut self.ready] {
+            if buffer.is_empty() && buffer.capacity() > retained.saturating_mul(16) {
+                buffer.shrink_to(retained);
+            }
+        }
+    }
 }
 
 /// The registration slab plus the per-slot lane requests.
 pub(crate) struct FrameRegistry {
     epoch: Instant,
+    reclaim_signal: Arc<ReclaimSignal>,
     policy: ActivityPolicy,
     cells: Mutex<CellSlab>,
     /// Reused snapshot buffer for `fire`.
@@ -194,20 +456,37 @@ pub(crate) struct FrameRegistry {
     requested_layout: Mutex<Vec<ElementId>>,
     #[cfg(test)]
     body_locks: AtomicUsize,
+    #[cfg(test)]
+    reclaim_visits: AtomicUsize,
+    #[cfg(test)]
+    sweep_detached: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    reclaim_scanned: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    sweep_locking: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FrameRegistry {
-    pub(crate) fn new(epoch: Instant) -> Self {
+    pub(crate) fn new(epoch: Instant, wake: Arc<WakeSlot>) -> Self {
         Self {
             epoch,
+            reclaim_signal: Arc::new(ReclaimSignal::new(wake)),
             policy: ActivityPolicy::o1(),
             cells: Mutex::new(CellSlab::default()),
             scratch: Mutex::new(Vec::new()),
-            graveyard: Mutex::new(Graveyard::default()),
+            graveyard: Mutex::new(Graveyard::new(epoch)),
             requested: AtomicU8::new(0),
             requested_layout: Mutex::new(Vec::new()),
             #[cfg(test)]
             body_locks: AtomicUsize::new(0),
+            #[cfg(test)]
+            reclaim_visits: AtomicUsize::new(0),
+            #[cfg(test)]
+            sweep_detached: Mutex::new(None),
+            #[cfg(test)]
+            reclaim_scanned: Mutex::new(None),
+            #[cfg(test)]
+            sweep_locking: Mutex::new(None),
         }
     }
 
@@ -218,7 +497,22 @@ impl FrameRegistry {
         target: Option<ElementId>,
         callback: FrameCallback,
     ) -> Arc<RegistrationControl> {
-        let control = Arc::new(RegistrationControl::new(lane, activity, target, self.epoch));
+        HOST_REGION.with(|region| {
+            let region = region.get();
+            if !region.full_frame && std::ptr::eq(region.signal, Arc::as_ptr(&self.reclaim_signal))
+            {
+                self.reclaim_signal
+                    .state
+                    .fetch_or(RECLAIM_CREATED, Ordering::AcqRel);
+            }
+        });
+        let control = Arc::new(RegistrationControl::new(
+            lane,
+            activity,
+            target,
+            self.epoch,
+            Arc::clone(&self.reclaim_signal),
+        ));
         let entry = Arc::new(Entry::new(Arc::clone(&control), callback));
         let mut cells = self.cells.lock();
         if cells.closed {
@@ -252,6 +546,9 @@ impl FrameRegistry {
     /// under the slab lock, then destroy them with no scheduler lock held.
     /// This breaks a callback's strong reference back to its own binding.
     pub(crate) fn clear(&self) {
+        self.reclaim_signal
+            .state
+            .fetch_or(RECLAIM_CLOSED, Ordering::AcqRel);
         self.cells.lock().closed = true;
         // A user destructor can re-register indefinitely. Bound teardown
         // work; any residual captures stay deferred until registry drop.
@@ -261,21 +558,160 @@ impl FrameRegistry {
                 cells.reclaim_cursor = 0;
                 mem::take(&mut cells.entries)
             };
-            let graveyard = mem::take(&mut self.graveyard.lock().pending);
-            if entries.is_empty() && graveyard.is_empty() {
+            let (graveyard, ready) = {
+                let mut buffers = self.graveyard.lock();
+                (
+                    mem::take(&mut buffers.pending),
+                    mem::take(&mut buffers.ready),
+                )
+            };
+            if entries.is_empty() && graveyard.is_empty() && ready.is_empty() {
                 return;
             }
-            for entry in entries.iter().chain(&graveyard) {
+            for entry in entries.iter().chain(&graveyard).chain(&ready) {
                 entry.control.mark_dropped();
             }
             drop(entries);
             drop(graveyard);
+            drop(ready);
             // User Drop may register another closure (including one owning
             // this binding). Drain that work too, with no caller lock held.
         }
         if !self.graveyard.lock().pending.is_empty() {
             tracing::warn!("frame registry teardown reached 16 destructor drain passes");
         }
+    }
+
+    /// Host maintenance, serialized with `fire` and teardown. It is neither
+    /// a firing nor demand. New cancellations need one slab scan; each pass
+    /// destroys at most 256 captures.
+    pub(crate) fn reclaim(&self) {
+        let state = self.reclaim_signal.state.load(Ordering::Acquire);
+        if state & RECLAIM_PENDING != 0 && state & RECLAIM_SUSPENDED == 0 {
+            drop(self.begin_reclaim(false));
+        }
+    }
+
+    /// Resume a capped destructor chain on external activity. A destructor
+    /// registering or requesting on the host thread cannot reset its own
+    /// limit. Other threads restart it even when a pass is in progress.
+    pub(crate) fn resume_reclaim(&self) {
+        self.reclaim_signal.resume();
+    }
+
+    /// The current full frame will observe newly added registrations before
+    /// parking; its same-thread insertions need no separate STATE wake.
+    pub(crate) fn frame_covers_registration(&self) -> bool {
+        HOST_REGION.with(|region| {
+            let region = region.get();
+            region.full_frame && std::ptr::eq(region.signal, Arc::as_ptr(&self.reclaim_signal))
+        })
+    }
+
+    /// Idle checks borrow the host clock; this never schedules a timer.
+    pub(crate) fn shrink_idle_capacity(&self, now: Instant) {
+        self.graveyard.lock().shrink_idle_capacity(now);
+    }
+
+    /// Suppress cancellation wakes until the whole host frame (callbacks,
+    /// rebuilds and unmounts) has returned. `fire` nests this for direct users.
+    pub(crate) fn defer_reclaim(&self) -> ReclaimGuard<'_> {
+        self.resume_reclaim();
+        self.begin_reclaim(true)
+    }
+
+    fn begin_reclaim(&self, full_frame: bool) -> ReclaimGuard<'_> {
+        let previous = self
+            .reclaim_signal
+            .state
+            .fetch_or(RECLAIM_BUSY, Ordering::AcqRel);
+        let owner = previous & RECLAIM_BUSY == 0;
+        let previous_region = owner.then(|| {
+            HOST_REGION.with(|region| {
+                region.replace(HostRegion {
+                    signal: Arc::as_ptr(&self.reclaim_signal),
+                    full_frame,
+                })
+            })
+        });
+        ReclaimGuard {
+            registry: self,
+            owner,
+            full_frame,
+            previous_region,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    fn reclaim_batch(&self) {
+        if !self.reclaim_signal.pending() {
+            return;
+        }
+        // Clear before detaching, so cancellations during this pass retain
+        // an edge for its successor. No destructor runs until both locks
+        // have gone; destructor-created entries wait for another host pass.
+        let pending = self
+            .reclaim_signal
+            .state
+            .fetch_and(!RECLAIM_PENDING, Ordering::AcqRel);
+        let mut detached: [Option<Arc<Entry>>; RECLAIM_BATCH] = std::array::from_fn(|_| None);
+        let mut count = 0;
+        let continuation;
+        {
+            let mut cells = self.cells.lock();
+            let mut graveyard = self.graveyard.lock();
+            if pending & RECLAIM_DIRTY != 0 {
+                // Every dead cell leaves the slab in one scan. Cloning the
+                // Arc before retain removes it ensures no user Drop runs
+                // under either lock. Only capture destruction is bounded.
+                cells.entries.retain(|entry| {
+                    #[cfg(test)]
+                    self.reclaim_visits.fetch_add(1, Ordering::Relaxed);
+                    if entry.control.is_dropped() {
+                        graveyard.pending.push(Arc::clone(entry));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            #[cfg(test)]
+            {
+                let hook = self.reclaim_scanned.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            if pending & RECLAIM_MORE == 0 {
+                debug_assert!(graveyard.ready.is_empty());
+                let Graveyard { pending, ready, .. } = &mut *graveyard;
+                mem::swap(pending, ready);
+            }
+            let size = graveyard.pending.len() + graveyard.ready.len();
+            graveyard.record(size);
+            while count < RECLAIM_BATCH {
+                let Some(entry) = graveyard.ready.pop() else {
+                    break;
+                };
+                detached[count] = Some(entry);
+                count += 1;
+            }
+            continuation = if graveyard.ready.is_empty() {
+                0
+            } else {
+                RECLAIM_MORE
+            } | if graveyard.pending.is_empty() {
+                0
+            } else {
+                RECLAIM_NEXT
+            };
+        }
+        if continuation != 0 {
+            self.reclaim_signal
+                .state
+                .fetch_or(continuation, Ordering::AcqRel);
+        }
+        drop(detached);
     }
 
     /// A lane request: content demand, which waits for L(k) of the next free
@@ -326,6 +762,7 @@ impl FrameRegistry {
         activity: &ActivityState,
         out: &mut FiredDemand,
     ) -> usize {
+        let _reclaim = self.defer_reclaim();
         // Drain the bits and the layout targets under the targets lock, so a
         // concurrent `request_layout` lands wholly in this slot or the next.
         let requested = {
@@ -355,7 +792,6 @@ impl FrameRegistry {
         }
         scratch.clear();
         *self.scratch.lock() = scratch;
-        self.sweep();
         active
     }
 
@@ -438,23 +874,49 @@ impl FrameRegistry {
     /// Free dropped registrations. Their closures drop here, after every
     /// scheduler lock is released (STATE-09).
     fn sweep(&self) {
+        self.reclaim_signal
+            .state
+            .fetch_and(!RECLAIM_PENDING, Ordering::AcqRel);
         let mut graveyard = {
-            let mut buffers = self.graveyard.lock();
-            let Graveyard { pending, spare } = &mut *buffers;
-            // Leave a warmed empty buffer for concurrent register calls.
-            mem::swap(pending, spare);
-            mem::take(spare)
-        };
-        self.cells.lock().entries.retain(|entry| {
-            if entry.control.is_dropped() {
-                graveyard.push(Arc::clone(entry));
-                false
-            } else {
-                true
+            // Pair slab removal with graveyard detachment. Otherwise a
+            // concurrent insertion could move an already-cancelled entry
+            // behind the detached buffer without creating a new dirty edge.
+            #[cfg(test)]
+            {
+                let hook = self.sweep_locking.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
-        });
+            let mut cells = self.cells.lock();
+            let mut buffers = self.graveyard.lock();
+            let Graveyard { pending, ready, .. } = &mut *buffers;
+            // Leave a warmed empty buffer for concurrent register calls.
+            mem::swap(pending, ready);
+            let mut detached = mem::take(ready);
+            // A maintenance snapshot may still be partly drained. Move its
+            // remainder too; no capture is destroyed under these locks.
+            detached.append(pending);
+            cells.entries.retain(|entry| {
+                if entry.control.is_dropped() {
+                    detached.push(Arc::clone(entry));
+                    false
+                } else {
+                    true
+                }
+            });
+            buffers.record(detached.len());
+            detached
+        };
+        #[cfg(test)]
+        {
+            let hook = self.sweep_detached.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         graveyard.clear();
-        self.graveyard.lock().spare = graveyard;
+        self.graveyard.lock().ready = graveyard;
     }
 
     /// When registrations or requests next need a frame. Every-slot
@@ -550,8 +1012,9 @@ fn slot_begin_after(info: &FrameInfo, slots: u64) -> Instant {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Weak, mpsc};
+    use std::task::{Context, Wake, Waker};
     use std::thread;
 
     use super::*;
@@ -585,7 +1048,7 @@ mod tests {
     #[test]
     fn fired_lanes_and_targets_come_from_due_registrations() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let (paint_id, layout_id) = (ElementId::new(), ElementId::new());
         let _paint = register(
             &registry,
@@ -621,7 +1084,7 @@ mod tests {
     #[test]
     fn a_registration_that_does_not_fire_is_not_demand() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let paused = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
             ControlFlow::Continue
         });
@@ -638,7 +1101,7 @@ mod tests {
     #[test]
     fn wait_until_parks_the_registration_until_its_deadline() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let (count, seen) = counter();
         let _parked = register(
             &registry,
@@ -667,7 +1130,7 @@ mod tests {
     #[test]
     fn every_slot_registration_keeps_the_link_despite_an_overdue_deadline() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let parked = register(
             &registry,
             Lane::Paint,
@@ -702,7 +1165,7 @@ mod tests {
     #[test]
     fn a_deadline_inside_the_slot_fires_once_the_frame_has_started() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let begin = t0 + Duration::from_secs(1);
         let at = |ms: u64| begin + Duration::from_millis(ms);
         let (due_count, due_seen) = counter();
@@ -762,7 +1225,7 @@ mod tests {
     #[test]
     fn the_ambient_rate_cap_counts_slot_starts() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let (count, seen) = counter();
         let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, move |_| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -792,7 +1255,7 @@ mod tests {
     #[test]
     fn break_pauses_and_resume_restarts_the_same_closure() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let (count, seen) = counter();
         let registration = register(
             &registry,
@@ -835,7 +1298,7 @@ mod tests {
     #[test]
     fn drops_inside_a_firing_complete_and_free_after_the_pass() {
         let t0 = Instant::now();
-        let registry = Arc::new(FrameRegistry::new(t0));
+        let registry = Arc::new(FrameRegistry::new(t0, WakeSlot::new()));
         let freed = Arc::new(AtomicBool::new(false));
         let flag = Flag(Arc::clone(&freed));
         let victim = register(
@@ -897,7 +1360,7 @@ mod tests {
     #[test]
     fn each_due_registration_takes_one_body_lock_per_pass() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let _registrations: Vec<_> = (0..10)
             .map(|_| {
                 register(&registry, Lane::Paint, Activity::Essential, None, |_| {
@@ -915,7 +1378,7 @@ mod tests {
     #[test]
     fn steady_state_fire_allocates_nothing() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let lanes = [Lane::Paint, Lane::Layout, Lane::Rebuild];
         let _registrations: Vec<_> = (0..9)
             .map(|index| {
@@ -944,7 +1407,7 @@ mod tests {
     #[test]
     fn ambient_registrations_pause_outside_the_key_window() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let (ambient_count, ambient_seen) = counter();
         let (essential_count, essential_seen) = counter();
         let _ambient = register(&registry, Lane::Paint, Activity::Ambient, None, move |_| {
@@ -986,7 +1449,7 @@ mod tests {
     #[test]
     fn a_pausing_ambient_target_repaints_once_for_its_rest_state() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let id = ElementId::new();
         let (count, seen) = counter();
         let caret = register(
@@ -1031,7 +1494,7 @@ mod tests {
     #[test]
     fn a_continuing_ambient_registration_is_capped_near_30_fps() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let (count, seen) = counter();
         let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, move |_| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -1058,7 +1521,7 @@ mod tests {
     #[test]
     fn requests_fold_into_lanes_and_layout_targets() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let id = ElementId::new();
         registry.request(Lane::Rebuild);
         registry.request_layout(id);
@@ -1083,7 +1546,7 @@ mod tests {
     fn a_racing_request_layout_lands_wholly_in_one_slot() {
         const REQUESTS: usize = 2_000;
         let t0 = Instant::now();
-        let registry = Arc::new(FrameRegistry::new(t0));
+        let registry = Arc::new(FrameRegistry::new(t0, WakeSlot::new()));
         let requester = Arc::clone(&registry);
         let worker = thread::spawn(move || {
             for _ in 0..REQUESTS {
@@ -1113,7 +1576,7 @@ mod tests {
     #[test]
     fn stats_classify_every_registration_once() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let _finite = register(&registry, Lane::Layout, Activity::Essential, None, |_| {
             ControlFlow::Continue
         });
@@ -1148,9 +1611,9 @@ mod tests {
     }
 
     #[test]
-    fn k1_3_churn_reclaims_slab_entries_but_drops_only_on_fire() {
+    fn k1_3_registration_churn_defers_capture_drops_to_the_host() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let dropped = Arc::new(AtomicUsize::new(0));
         struct CountDrop(Arc<AtomicUsize>);
         impl Drop for CountDrop {
@@ -1180,7 +1643,9 @@ mod tests {
                 "register must never drop closures"
             );
         }
-        registry.fire(&info(t0), &FOREGROUND, &mut FiredDemand::default());
+        for _ in 0..4096 / RECLAIM_BATCH {
+            registry.reclaim();
+        }
         assert_eq!(dropped.load(Ordering::SeqCst), 4096);
         assert_eq!(registry.cell_count(), 0);
     }
@@ -1192,7 +1657,7 @@ mod tests {
             (Duration::from_nanos(16_666_667), 2),
         ] {
             let t0 = Instant::now();
-            let registry = FrameRegistry::new(t0);
+            let registry = FrameRegistry::new(t0, WakeSlot::new());
             let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, |_| {
                 ControlFlow::Continue
             });
@@ -1243,7 +1708,7 @@ mod tests {
             }
         }
         let t0 = Instant::now();
-        let registry = Arc::new(FrameRegistry::new(t0));
+        let registry = Arc::new(FrameRegistry::new(t0, WakeSlot::new()));
         let (send, receive) = mpsc::channel();
         let handles: Vec<_> = (0..ROUNDS)
             .map(|_| {
@@ -1293,7 +1758,7 @@ mod tests {
     #[test]
     fn k1_3_churn_reclaims_past_a_live_prefix() {
         let t0 = Instant::now();
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         let live: Vec<_> = (0..128)
             .map(|_| {
                 register(&registry, Lane::Paint, Activity::Essential, None, |_| {
@@ -1322,7 +1787,7 @@ mod tests {
         }
         let t0 = Instant::now();
         let dropped = Arc::new(AtomicBool::new(false));
-        let registry = FrameRegistry::new(t0);
+        let registry = FrameRegistry::new(t0, WakeSlot::new());
         registry.clear();
         let flag = Flag(Arc::clone(&dropped));
         let control = registry.register(
@@ -1369,7 +1834,7 @@ mod tests {
                 }
             }
         }
-        let registry = Arc::new(FrameRegistry::new(Instant::now()));
+        let registry = Arc::new(FrameRegistry::new(Instant::now(), WakeSlot::new()));
         let count = Arc::new(AtomicUsize::new(0));
         let first = Reenter {
             registry: Arc::downgrade(&registry),
@@ -1409,7 +1874,7 @@ mod tests {
                 }
             }
         }
-        let registry = Arc::new(FrameRegistry::new(Instant::now()));
+        let registry = Arc::new(FrameRegistry::new(Instant::now(), WakeSlot::new()));
         registry.graveyard.lock().pending.reserve(128);
         let capacity = registry.graveyard.lock().pending.capacity();
         let capture = Reenter(Arc::downgrade(&registry));
@@ -1425,7 +1890,7 @@ mod tests {
         ));
         registry.sweep();
         let buffers = registry.graveyard.lock();
-        assert!(buffers.pending.capacity() + buffers.spare.capacity() >= capacity);
+        assert!(buffers.pending.capacity() + buffers.ready.capacity() >= capacity);
     }
 
     #[test]
@@ -1436,7 +1901,7 @@ mod tests {
             (Duration::from_nanos(6_944_444), 5),
         ] {
             let t0 = Instant::now();
-            let registry = FrameRegistry::new(t0);
+            let registry = FrameRegistry::new(t0, WakeSlot::new());
             let _pulse = register(&registry, Lane::Paint, Activity::Ambient, None, |_| {
                 ControlFlow::Continue
             });
@@ -1465,5 +1930,831 @@ mod tests {
                 "admitted slot must not cost a clean produce"
             );
         }
+    }
+    #[test]
+    fn k3_reclaim_is_bounded_even_when_destructors_register_again() {
+        struct Reenter {
+            registry: Weak<FrameRegistry>,
+            count: Arc<AtomicUsize>,
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                if self.count.fetch_add(1, Ordering::SeqCst) < 511 {
+                    let Some(registry) = self.registry.upgrade() else {
+                        return;
+                    };
+                    let capture = Self {
+                        registry: self.registry.clone(),
+                        count: Arc::clone(&self.count),
+                    };
+                    drop(register(
+                        &registry,
+                        Lane::Paint,
+                        Activity::Essential,
+                        None,
+                        move |_| {
+                            std::hint::black_box(&capture);
+                            ControlFlow::Continue
+                        },
+                    ));
+                }
+            }
+        }
+        let wake = WakeSlot::new();
+        let registry = Arc::new(FrameRegistry::new(Instant::now(), Arc::clone(&wake)));
+        let count = Arc::new(AtomicUsize::new(0));
+        let capture = Reenter {
+            registry: Arc::downgrade(&registry),
+            count: Arc::clone(&count),
+        };
+        drop(register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Continue
+            },
+        ));
+        for pass in 1..=16 {
+            assert_eq!(wake.take(), WakeReason::RECLAIM);
+            registry.reclaim();
+            assert_eq!(count.load(Ordering::SeqCst), pass);
+        }
+        assert!(wake.take().is_empty(), "destructor generations must park");
+        registry.reclaim();
+        assert_eq!(count.load(Ordering::SeqCst), 16);
+        registry.resume_reclaim();
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        registry.reclaim();
+        assert_eq!(count.load(Ordering::SeqCst), 17);
+        drop(registry.defer_reclaim());
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            18,
+            "frame restarts reclamation"
+        );
+        registry.clear();
+    }
+
+    #[test]
+    fn k3_reclaim_bounds_capture_destruction_and_visits_the_slab_once() {
+        let wake = WakeSlot::new();
+        let registry = FrameRegistry::new(Instant::now(), Arc::clone(&wake));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let first = counted(&registry, &dropped);
+        let handles: Vec<_> = (0..100_000)
+            .map(|_| {
+                let handle = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+                    ControlFlow::Continue
+                });
+                handle.pause();
+                handle
+            })
+            .collect();
+        drop(first);
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.cell_count(), 100_000);
+        assert_eq!(registry.reclaim_visits.load(Ordering::Relaxed), 100_001);
+        assert!(
+            wake.take().is_empty(),
+            "one host pass frees the cancellation"
+        );
+        drop(handles);
+    }
+
+    #[test]
+    fn k3f1_a_panicking_destructor_releases_host_ownership() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        struct PanicDrop;
+        impl Drop for PanicDrop {
+            fn drop(&mut self) {
+                panic!("user destructor");
+            }
+        }
+        for full_frame in [false, true] {
+            let wake = WakeSlot::new();
+            let registry = FrameRegistry::new(Instant::now(), Arc::clone(&wake));
+            let capture = PanicDrop;
+            drop(register(
+                &registry,
+                Lane::Paint,
+                Activity::Essential,
+                None,
+                move |_| {
+                    std::hint::black_box(&capture);
+                    ControlFlow::Continue
+                },
+            ));
+            wake.take();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if full_frame {
+                    drop(registry.defer_reclaim());
+                } else {
+                    registry.reclaim();
+                }
+            }));
+            assert!(result.is_err());
+            let dropped = Arc::new(AtomicUsize::new(0));
+            drop(counted(&registry, &dropped));
+            assert_eq!(wake.take(), WakeReason::RECLAIM, "full_frame={full_frame}");
+            registry.reclaim();
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn k3_reclaim_drops_on_host_thread_outside_every_registry_lock() {
+        struct Probe {
+            registry: Weak<FrameRegistry>,
+            send: mpsc::Sender<thread::ThreadId>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let Some(registry) = self.registry.upgrade() else {
+                    return;
+                };
+                assert!(registry.cells.try_lock().is_some());
+                assert!(registry.scratch.try_lock().is_some());
+                assert!(registry.graveyard.try_lock().is_some());
+                assert!(registry.requested_layout.try_lock().is_some());
+                self.send.send(thread::current().id()).unwrap();
+            }
+        }
+        let wake = WakeSlot::new();
+        let registry = Arc::new(FrameRegistry::new(Instant::now(), Arc::clone(&wake)));
+        let (send, receive) = mpsc::channel();
+        let capture = Probe {
+            registry: Arc::downgrade(&registry),
+            send,
+        };
+        let handle = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Continue
+            },
+        );
+        {
+            let _cells = registry.cells.lock();
+            let _scratch = registry.scratch.lock();
+            let _graveyard = registry.graveyard.lock();
+            let _targets = registry.requested_layout.lock();
+            drop(handle); // Lock-free even with every scheduler lock held.
+            assert!(receive.try_recv().is_err());
+        }
+        let host_registry = Arc::clone(&registry);
+        let host = thread::spawn(move || {
+            assert_eq!(wake.take(), WakeReason::RECLAIM);
+            host_registry.reclaim();
+            thread::current().id()
+        });
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+            host.join().unwrap()
+        );
+    }
+
+    #[test]
+    fn k3_cancellation_racing_host_passes_never_strands_captures() {
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let wake = WakeSlot::new();
+        let registry = Arc::new(FrameRegistry::new(Instant::now(), Arc::clone(&wake)));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..10_000)
+            .map(|_| {
+                let capture = CountDrop(Arc::clone(&dropped));
+                register(
+                    &registry,
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    move |_| {
+                        std::hint::black_box(&capture);
+                        ControlFlow::Continue
+                    },
+                )
+            })
+            .collect();
+        let worker = thread::spawn(move || {
+            for handle in handles {
+                drop(handle);
+            }
+        });
+        while !worker.is_finished() {
+            if !wake.take().is_empty() {
+                registry.reclaim();
+            }
+            thread::yield_now();
+        }
+        worker.join().unwrap();
+        for _ in 0..10_001 {
+            if wake.take().is_empty() {
+                break;
+            }
+            registry.reclaim();
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 10_000);
+        assert_eq!(registry.cell_count(), 0);
+    }
+    #[test]
+    fn k3_new_cancellations_after_a_pass_are_reclaimed_by_the_next_pass() {
+        let wake = WakeSlot::new();
+        let registry = FrameRegistry::new(Instant::now(), Arc::clone(&wake));
+        let mut handles: Vec<_> = (0..RECLAIM_BATCH * 3)
+            .map(|_| {
+                Some(register(
+                    &registry,
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    |_| ControlFlow::Continue,
+                ))
+            })
+            .collect();
+        drop(handles[RECLAIM_BATCH * 3 - 1].take());
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        registry.reclaim();
+        // New cancellations remain eligible after the previous snapshot.
+        drop(handles[0].take());
+        drop(handles[RECLAIM_BATCH - 1].take());
+        for _ in 0..8 {
+            if wake.take().is_empty() {
+                break;
+            }
+            registry.reclaim();
+        }
+        assert_eq!(registry.cell_count(), RECLAIM_BATCH * 3 - 3);
+        assert!(wake.take().is_empty());
+    }
+    #[test]
+    fn k3_sweep_cannot_detach_the_graveyard_ahead_of_a_racing_insertion() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        drop(counted(&registry, &dropped));
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        let mut cells = registry.cells.lock();
+        let (locking_tx, locking_rx) = mpsc::channel();
+        *registry.sweep_locking.lock() = Some(Box::new(move || {
+            locking_tx.send(()).unwrap();
+        }));
+        let host_registry = Arc::clone(&registry);
+        let host = thread::spawn(move || drop(host_registry.defer_reclaim()));
+        locking_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // register holds the slab and moves dead captures to the graveyard.
+        // The host is about to acquire the slab lock. This orders the valid
+        // path, but a mutant detaching the graveyard first is race-dependent.
+        registry
+            .graveyard
+            .lock()
+            .pending
+            .push(cells.entries.swap_remove(0));
+        drop(cells);
+        host.join().unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(wake.take().is_empty());
+    }
+
+    #[test]
+    fn k3f1_cancellation_after_the_reclaim_snapshot_keeps_its_edge() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let early = counted(&registry, &dropped);
+        let late = counted(&registry, &dropped);
+        drop(early);
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        *registry.reclaim_scanned.lock() = Some(Box::new(move || {
+            drop(late);
+        }));
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        assert!(wake.take().is_empty());
+    }
+
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn registry() -> (Arc<WakeSlot>, Arc<FrameRegistry>) {
+        let wake = WakeSlot::new();
+        let registry = Arc::new(FrameRegistry::new(Instant::now(), Arc::clone(&wake)));
+        (wake, registry)
+    }
+
+    fn counted(registry: &FrameRegistry, dropped: &Arc<AtomicUsize>) -> FrameRegistration {
+        let capture = CountDrop(Arc::clone(dropped));
+        register(
+            registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Continue
+            },
+        )
+    }
+
+    /// Pump the host's wake handling until no reclaim wake is pending.
+    fn pump(wake: &WakeSlot, registry: &FrameRegistry) -> usize {
+        let mut passes = 0;
+        while !wake.take().is_empty() {
+            registry.reclaim();
+            passes += 1;
+            assert!(passes < 10_000, "the reclaim wake never settles");
+        }
+        passes
+    }
+
+    #[test]
+    fn k3_kill_a_cancellation_behind_a_pending_pass_sends_no_second_wake() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let first = counted(&registry, &dropped);
+        let second = counted(&registry, &dropped);
+        drop(first);
+        assert_eq!(
+            wake.take(),
+            WakeReason::RECLAIM,
+            "the clear-to-pending edge"
+        );
+        // The host has taken its wake bits but not reclaimed yet.
+        drop(second);
+        assert!(
+            wake.take().is_empty(),
+            "the pending pass already covers this cancellation"
+        );
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        assert!(wake.take().is_empty());
+    }
+
+    #[test]
+    fn k3_kill_a_pass_destroys_at_most_one_batch_of_a_graveyard_backlog() {
+        const CHURN: usize = 1_000;
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        for _ in 0..CHURN {
+            drop(counted(&registry, &dropped));
+        }
+        assert!(registry.graveyard.lock().pending.len() > RECLAIM_BATCH * 3);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        let mut passes = 0;
+        let mut destroyed_per_pass = Vec::new();
+        while !wake.take().is_empty() {
+            let before = dropped.load(Ordering::SeqCst);
+            registry.reclaim();
+            passes += 1;
+            let destroyed = dropped.load(Ordering::SeqCst) - before;
+            destroyed_per_pass.push(destroyed);
+            assert!(
+                destroyed == (CHURN - before).min(RECLAIM_BATCH),
+                "pass {passes} destroyed {destroyed} captures"
+            );
+            assert!(passes <= CHURN);
+        }
+        assert_eq!(destroyed_per_pass, [256, 256, 256, 232]);
+        assert_eq!(dropped.load(Ordering::SeqCst), CHURN);
+        assert_eq!(passes, CHURN.div_ceil(RECLAIM_BATCH));
+        assert_eq!(registry.cell_count(), 0);
+    }
+
+    #[test]
+    fn k3_kill_graveyard_captures_drop_on_the_host_thread_outside_every_registry_lock() {
+        struct Probe {
+            registry: Weak<FrameRegistry>,
+            send: mpsc::Sender<(thread::ThreadId, [bool; 4])>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let Some(registry) = self.registry.upgrade() else {
+                    return;
+                };
+                let free = [
+                    registry.cells.try_lock().is_some(),
+                    registry.scratch.try_lock().is_some(),
+                    registry.graveyard.try_lock().is_some(),
+                    registry.requested_layout.try_lock().is_some(),
+                ];
+                self.send.send((thread::current().id(), free)).unwrap();
+            }
+        }
+        let (wake, registry) = registry();
+        let (send, receive) = mpsc::channel();
+        let capture = Probe {
+            registry: Arc::downgrade(&registry),
+            send,
+        };
+        drop(register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Continue
+            },
+        ));
+        // The next insertion moves the dead cell from the slab to the graveyard.
+        let live = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        live.pause();
+        assert_eq!(registry.graveyard.lock().pending.len(), 1);
+        assert_eq!(registry.cell_count(), 1);
+        assert!(
+            receive.try_recv().is_err(),
+            "register must not drop captures"
+        );
+        let host_registry = Arc::clone(&registry);
+        let host = thread::spawn(move || {
+            assert_eq!(wake.take(), WakeReason::RECLAIM);
+            host_registry.reclaim();
+            thread::current().id()
+        });
+        let host = host.join().unwrap();
+        let (thread, free) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(thread, host);
+        assert_eq!(
+            free, [true; 4],
+            "locks free in the destructor: [slab, scratch, graveyard, layout targets]"
+        );
+        drop(live);
+    }
+
+    #[test]
+    fn k3_kill_a_handle_marks_its_cell_dead_before_it_requests_the_pass() {
+        struct Host {
+            wake: Arc<WakeSlot>,
+            registry: Weak<FrameRegistry>,
+        }
+        impl Wake for Host {
+            fn wake(self: Arc<Self>) {
+                if let Some(registry) = self.registry.upgrade()
+                    && !self.wake.take().is_empty()
+                {
+                    registry.reclaim();
+                }
+            }
+        }
+        let (wake, registry) = registry();
+        let freed = Arc::new(AtomicBool::new(false));
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let capture = Flag(Arc::clone(&freed));
+        let handle = register(
+            &registry,
+            Lane::Paint,
+            Activity::Essential,
+            None,
+            move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Continue
+            },
+        );
+        let waker = Waker::from(Arc::new(Host {
+            wake: Arc::clone(&wake),
+            registry: Arc::downgrade(&registry),
+        }));
+        let mut cx = Context::from_waker(&waker);
+        let mut parked = std::pin::pin!(wake.wait());
+        assert!(parked.as_mut().poll(&mut cx).is_pending(), "the host parks");
+        drop(handle);
+        // Whatever the interleaving, the capture is freed once the host has
+        // handled its last wake.
+        pump(&wake, &registry);
+        assert!(
+            freed.load(Ordering::SeqCst),
+            "a pass between request and mark_dropped stranded the capture"
+        );
+        assert_eq!(registry.cell_count(), 0);
+    }
+
+    #[test]
+    fn k3_kill_a_cancellation_after_the_sweeps_snapshot_keeps_its_edge() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let early = counted(&registry, &dropped);
+        let late = counted(&registry, &dropped);
+        drop(early);
+        wake.take();
+        let late = Mutex::new(Some(late));
+        let late = Arc::new(late);
+        let hooked = Arc::clone(&late);
+        // The hook runs after the snapshot was detached, before it is destroyed.
+        *registry.sweep_detached.lock() = Some(Box::new(move || {
+            drop(hooked.lock().take());
+        }));
+        drop(registry.defer_reclaim());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "the snapshot held one");
+        assert_eq!(
+            wake.take(),
+            WakeReason::RECLAIM,
+            "the late cancellation lost its edge"
+        );
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        assert_eq!(registry.cell_count(), 0);
+        assert!(wake.take().is_empty());
+    }
+
+    #[test]
+    fn k3_kill_a_closed_registry_sends_no_reclaim_wake() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let outlives = counted(&registry, &dropped);
+        registry.clear();
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "teardown frees the capture"
+        );
+        assert!(wake.take().is_empty());
+        drop(outlives);
+        assert!(wake.take().is_empty(), "no host remains to reclaim");
+        drop(counted(&registry, &dropped));
+        assert!(wake.take().is_empty(), "a late registration is deferred");
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn k3_kill_a_reclaim_pass_requests_no_lane() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        drop(counted(&registry, &dropped));
+        let reasons = wake.take();
+        assert_eq!(reasons, WakeReason::RECLAIM);
+        assert!(reasons.lanes().is_empty());
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(
+            registry.requested_lanes().is_empty(),
+            "reclaim is not demand"
+        );
+        assert_eq!(registry.next_wake(Instant::now()), None);
+        assert!(wake.take().is_empty());
+    }
+
+    #[test]
+    fn k3f1_oversized_graveyards_expire_after_a_checked_quiet_window() {
+        for full_frame in [false, true] {
+            let wake = WakeSlot::new();
+            let epoch = Instant::now();
+            let registry = FrameRegistry::new(epoch, Arc::clone(&wake));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            for _ in 0..10_000 {
+                drop(counted(&registry, &dropped));
+            }
+            if full_frame {
+                drop(registry.defer_reclaim());
+            } else {
+                pump(&wake, &registry);
+            }
+            assert_eq!(dropped.load(Ordering::SeqCst), 10_000);
+            let capacity = {
+                let buffers = registry.graveyard.lock();
+                buffers.pending.capacity() + buffers.ready.capacity()
+            };
+            assert!(capacity >= 10_000);
+            registry.shrink_idle_capacity(epoch + Duration::from_secs(10));
+            {
+                let buffers = registry.graveyard.lock();
+                assert_eq!(
+                    buffers.pending.capacity() + buffers.ready.capacity(),
+                    capacity,
+                    "a gap alone must not forget the burst"
+                );
+            }
+            registry.shrink_idle_capacity(epoch + Duration::from_secs(12));
+            assert!(registry.graveyard.lock().pending.capacity() <= RECLAIM_BATCH);
+            assert!(registry.graveyard.lock().ready.capacity() <= RECLAIM_BATCH);
+        }
+    }
+
+    #[test]
+    fn k3f1_steady_graveyard_load_keeps_its_warmed_capacity() {
+        let wake = WakeSlot::new();
+        let epoch = Instant::now();
+        let registry = FrameRegistry::new(epoch, Arc::clone(&wake));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut capacity = 0;
+        for second in 0..10 {
+            for _ in 0..5_000 {
+                drop(counted(&registry, &dropped));
+            }
+            pump(&wake, &registry);
+            registry.shrink_idle_capacity(epoch + Duration::from_secs(second));
+            let actual = {
+                let buffers = registry.graveyard.lock();
+                buffers.pending.capacity() + buffers.ready.capacity()
+            };
+            if second <= 1 {
+                capacity = actual;
+            }
+            assert_eq!(actual, capacity, "both warmed buffers keep steady capacity");
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 50_000);
+    }
+    #[test]
+    fn k3f1_external_cancellations_during_passes_never_hit_the_generation_cap() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut handles: Vec<_> = (0..33).map(|_| counted(&registry, &dropped)).collect();
+        drop(handles.pop());
+        for pass in 1..=32 {
+            assert_eq!(wake.take(), WakeReason::RECLAIM, "pass {pass}");
+            let handle = handles.pop().unwrap();
+            *registry.reclaim_scanned.lock() = Some(Box::new(move || {
+                thread::spawn(move || drop(handle)).join().unwrap();
+            }));
+            registry.reclaim();
+            assert_eq!(dropped.load(Ordering::SeqCst), pass);
+        }
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 33);
+        assert!(wake.take().is_empty());
+    }
+    #[test]
+    fn k3f1_a_backlog_survives_an_insertion_between_batches() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..600).map(|_| counted(&registry, &dropped)).collect();
+        drop(handles);
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), RECLAIM_BATCH);
+        assert_eq!(
+            registry.cell_count(),
+            0,
+            "the entire slab snapshot was moved"
+        );
+        let live = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        });
+        live.pause();
+        assert_eq!(pump(&wake, &registry), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 600);
+        assert_eq!(
+            registry.reclaim_visits.load(Ordering::Relaxed),
+            600,
+            "backlog-only continuations do not revisit the slab"
+        );
+        assert_eq!(registry.cell_count(), 1);
+    }
+    #[test]
+    fn k3f1_parallel_destructor_chains_park_after_sixteen_generations() {
+        const CHAINS: usize = 600;
+        struct Reenter {
+            registry: Weak<FrameRegistry>,
+            dropped: Arc<AtomicUsize>,
+            active: Arc<AtomicBool>,
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                if !self.active.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(registry) = self.registry.upgrade() else {
+                    return;
+                };
+                let capture = Self {
+                    registry: self.registry.clone(),
+                    dropped: Arc::clone(&self.dropped),
+                    active: Arc::clone(&self.active),
+                };
+                drop(register(
+                    &registry,
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    move |_| {
+                        std::hint::black_box(&capture);
+                        ControlFlow::Continue
+                    },
+                ));
+            }
+        }
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(true));
+        let handles: Vec<_> = (0..CHAINS)
+            .map(|_| {
+                let capture = Reenter {
+                    registry: Arc::downgrade(&registry),
+                    dropped: Arc::clone(&dropped),
+                    active: Arc::clone(&active),
+                };
+                register(
+                    &registry,
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    move |_| {
+                        std::hint::black_box(&capture);
+                        ControlFlow::Continue
+                    },
+                )
+            })
+            .collect();
+        drop(handles);
+        // Each creating pass counts, including a partial snapshot batch.
+        let expected_passes = 16;
+        let mut passes = 0;
+        for _ in 0..=expected_passes {
+            if wake.take().is_empty() {
+                break;
+            }
+            registry.reclaim();
+            passes += 1;
+        }
+        active.store(false, Ordering::Release);
+        let generations_dropped = dropped.load(Ordering::SeqCst);
+        registry.clear();
+        assert_eq!(
+            passes, expected_passes,
+            "each creating maintenance pass spends one generation"
+        );
+        assert_eq!(generations_dropped, 5 * CHAINS + RECLAIM_BATCH);
+        assert!(wake.take().is_empty(), "the host parks after the cap");
+    }
+
+    #[test]
+    fn k3f1_frame_and_teardown_drain_both_graveyard_generations() {
+        for full_frame in [false, true] {
+            let (wake, registry) = registry();
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let handles: Vec<_> = (0..600).map(|_| counted(&registry, &dropped)).collect();
+            drop(handles);
+            wake.take();
+            registry.reclaim();
+            assert_eq!(dropped.load(Ordering::SeqCst), RECLAIM_BATCH);
+            drop(counted(&registry, &dropped));
+            let live = register(&registry, Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+            live.pause();
+            {
+                let buffers = registry.graveyard.lock();
+                assert_eq!(buffers.pending.len(), 1);
+                assert_eq!(buffers.ready.len(), 600 - RECLAIM_BATCH);
+            }
+            if full_frame {
+                drop(registry.defer_reclaim());
+            } else {
+                registry.clear();
+            }
+            assert_eq!(dropped.load(Ordering::SeqCst), 601);
+            let buffers = registry.graveyard.lock();
+            assert!(buffers.pending.is_empty());
+            assert!(buffers.ready.is_empty());
+        }
+    }
+    #[test]
+    fn k3f1_a_finite_pending_queue_survives_ready_only_batches() {
+        let (wake, registry) = registry();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..600).map(|_| counted(&registry, &dropped)).collect();
+        drop(handles);
+        assert_eq!(wake.take(), WakeReason::RECLAIM);
+        registry.reclaim();
+        assert_eq!(dropped.load(Ordering::SeqCst), 256);
+        for _ in 0..700 {
+            drop(counted(&registry, &dropped));
+        }
+        for total in [512, 600, 856, 1112, 1300] {
+            assert_eq!(wake.take(), WakeReason::RECLAIM, "before {total}");
+            registry.reclaim();
+            assert_eq!(dropped.load(Ordering::SeqCst), total);
+        }
+        assert!(wake.take().is_empty());
+        assert_eq!(registry.cell_count(), 0);
+        assert_eq!(
+            registry.reclaim_visits.load(Ordering::Relaxed),
+            601,
+            "only fresh cancellation edges scan the slab"
+        );
     }
 }

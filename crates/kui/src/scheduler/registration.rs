@@ -2,13 +2,18 @@
 //!
 //! [`SchedulerBinding::on_frame`] and
 //! [`MountContext::on_frame`](crate::lifecycle::MountContext::on_frame)
-//! return a [`FrameRegistration`]. Every handle operation is a few atomic
-//! operations and never takes a lock. A handle can therefore be paused, resumed,
-//! formatted or dropped from inside any `on_frame` closure, its own included,
+//! return a [`FrameRegistration`]. Handle operations take no scheduler lock;
+//! resume and the first out-of-frame cancellation may also signal the
+//! `WakeSlot`, whose task notification can take its own internal waiter lock.
+//! A handle can be paused, resumed, formatted or dropped from inside any
+//! `on_frame` closure, its own included,
 //! and from inside any guard the caller holds (STATE-09). Dropping a handle
 //! marks its control dead. The closure is owned only by the registry and is
-//! freed at the end of the next `fire`, when the binding drops, or when the
-//! window task clears the registry at teardown, outside scheduler locks.
+//! freed on the window task by event-driven maintenance (even while idle or
+//! occluded), at the end of its current frame, or at binding drop/teardown.
+//! The first cancellation outside a frame requests one coalesced maintenance
+//! wake; frame-time cancellations ride that frame's final sweep. Captured
+//! values always drop outside scheduler locks.
 //!
 //! A closure that returns [`ControlFlow::Break`] pauses its registration and
 //! keeps the closure, so [`FrameRegistration::resume`] restarts the same
@@ -31,6 +36,7 @@ use crate::frame::{Activity, ControlFlow, FrameInfo, Lane, SlotIndex};
 use crate::interaction::ElementId;
 
 use super::SchedulerBinding;
+use super::frame_registry::ReclaimSignal;
 
 /// Boxed `on_frame` closure.
 pub(crate) type FrameCallback = Box<dyn FnMut(&FrameInfo) -> ControlFlow + Send>;
@@ -52,6 +58,7 @@ pub(crate) struct RegistrationControl {
     pub(crate) activity: Activity,
     pub(crate) target: Option<ElementId>,
     epoch: Instant,
+    reclaim: Arc<ReclaimSignal>,
     /// Low two bits: state; upper 62 bits: owner-command generation.
     control: AtomicU64,
     endless: AtomicBool,
@@ -96,12 +103,14 @@ impl RegistrationControl {
         activity: Activity,
         target: Option<ElementId>,
         epoch: Instant,
+        reclaim: Arc<ReclaimSignal>,
     ) -> Self {
         Self {
             lane,
             activity,
             target,
             epoch,
+            reclaim,
             control: AtomicU64::new(ACTIVE),
             endless: AtomicBool::new(false),
             policy_paused: AtomicBool::new(false),
@@ -339,6 +348,7 @@ impl FrameRegistration {
 impl Drop for FrameRegistration {
     fn drop(&mut self) {
         self.cell.mark_dropped();
+        self.cell.reclaim.request();
     }
 }
 
@@ -367,6 +377,7 @@ mod tests {
             Activity::Essential,
             None,
             epoch,
+            Arc::new(ReclaimSignal::new(crate::app::wake::WakeSlot::new())),
         ))
     }
 

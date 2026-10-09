@@ -1547,7 +1547,8 @@ impl ViewContainer {
     /// outside frame production, using the loop's existing clock sample.
     /// Two 2-second windows retain recent drain peaks regardless of check
     /// frequency. Tables shrink above 16 times that peak, with a 64-id floor;
-    /// a one-off spike expires after 2 to 4 seconds of quiet.
+    /// a one-off spike expires after 2 to 4 seconds of quiet. After a long
+    /// gap without checks, expiry takes one full checked window.
     /// Consumer ids have already been applied; producer and reconciler pending
     /// ids are preserved if new work races with parking.
     pub(crate) fn shrink_idle_capacity(&mut self, now: Instant) {

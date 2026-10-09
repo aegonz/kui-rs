@@ -371,11 +371,11 @@ fn layout_without_open_overlays_prunes_retired_provider_ids() {
     }
 }
 
-// Reproduce the re-audit's real layout + paint-drain allocation/timing probe.
+// Measure steady layout + paint-drain allocations and timing with idle shrinking.
 // Run optimized and alone so compile load does not distort timings.
 #[test]
 #[ignore = "release-mode timing probe; run explicitly with --release --ignored --nocapture"]
-fn reaudit_idle_shrink_under_steady_medium_frames() {
+fn idle_shrink_steady_workload_timing_probe() {
     use crate::alloc_counter::AllocSnapshot;
     let mut configs = Vec::new();
     for _round in 0..3 {
@@ -436,7 +436,7 @@ fn reaudit_idle_shrink_under_steady_medium_frames() {
         let elapsed = start.elapsed();
         let delta = AllocSnapshot::current_thread().delta_since(before);
         eprintln!(
-            "REAUDIT M8 ids/frame={ids_per_frame} idle_shrink={shrink}: 256 frames allocs={} alloc_bytes={} per_frame={:?}",
+            "idle shrink ids/frame={ids_per_frame} idle_shrink={shrink}: 256 frames allocs={} alloc_bytes={} per_frame={:?}",
             delta.allocs,
             delta.alloc_bytes,
             elapsed / 256,

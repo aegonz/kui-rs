@@ -9,7 +9,8 @@
 //! [`SchedulerBinding::fire`] runs once per produce attempt, and the returned
 //! [`FiredDemand`] is the slot's demand. Registering, resuming or requesting
 //! wakes the host but is not demand; only a firing or an explicit lane
-//! request is.
+//! request is. Cancelled captures are reclaimed by event-driven host
+//! maintenance even while idle or occluded, without creating demand.
 
 mod binding;
 mod frame_registry;

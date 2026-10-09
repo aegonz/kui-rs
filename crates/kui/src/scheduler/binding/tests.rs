@@ -1,11 +1,16 @@
 //! `SchedulerBinding`'s typed-registration API (KUI v2 V1, demand-api).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+
 use crate::animation::{AnimationClock, FakeAnimationClock};
+use crate::app::wake::{WakeReason, WakeSlot};
 use crate::frame::{Activity, ControlFlow, Lane};
 use crate::interaction::ElementId;
+use crate::scheduler::FrameRegistration;
 
 use super::SchedulerBinding;
 
@@ -396,4 +401,305 @@ fn k1_2_shutdown_drains_registrations_created_by_capture_destructors() {
         "teardown must also free reentrant captures"
     );
     assert_eq!(binding.registration_cell_count(), 0);
+}
+
+#[test]
+fn k3_register_drop_churn_reclaims_without_demand() {
+    use crate::app::wake::WakeReason;
+    use kui_frame::{Decision, FrameScheduler, SchedulerConfig, SchedulerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for occluded in [false, true] {
+        let (binding, wake) = make_binding();
+        let now = binding.current_frame_time();
+        let mut scheduler =
+            FrameScheduler::new(SchedulerConfig::for_period(Duration::from_micros(8_333)));
+        assert!(matches!(scheduler.step(now), Decision::Produce(_)));
+        let period = Duration::from_micros(8_333);
+        for slot in 1..=3 {
+            scheduler.observe(SchedulerEvent::Link(kui_frame::LinkTick {
+                timestamp: now + period * slot,
+                target: now + period * (slot + 1),
+                period,
+            }));
+        }
+        assert!(!scheduler.wants_link(), "initial frame has settled");
+        scheduler.observe(SchedulerEvent::Activity(crate::frame::ActivityState {
+            occluded,
+            ..crate::frame::FOREGROUND
+        }));
+        let freed = Arc::new(AtomicUsize::new(0));
+        let mut high_water = 0;
+        let mut wakes = 0;
+        for n in 1..=100_000 {
+            let capture = CountDrop(Arc::clone(&freed));
+            let before = freed.load(Ordering::SeqCst);
+            drop(
+                binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&capture);
+                    panic!("maintenance must not fire callbacks");
+                }),
+            );
+            assert_eq!(
+                freed.load(Ordering::SeqCst),
+                before,
+                "register/drop cannot destroy captures"
+            );
+            high_water = high_water.max(n - before);
+            if n % 256 == 0 || n == 100_000 {
+                let reasons = wake.take();
+                assert!(reasons.contains(WakeReason::RECLAIM));
+                assert!(reasons.lanes().is_empty());
+                wakes += 1;
+                binding.reclaim();
+                assert_eq!(freed.load(Ordering::SeqCst), n);
+                assert_eq!(binding.next_registration_wake(), None);
+                scheduler.observe(SchedulerEvent::Registrations(ControlFlow::Break));
+                assert_eq!(scheduler.step(now), Decision::Idle);
+                assert!(!scheduler.wants_link());
+                assert!(
+                    wake.take().is_empty(),
+                    "one batch needs exactly one reclaim wake"
+                );
+            }
+        }
+        assert_eq!(high_water, 256);
+        assert_eq!(wakes, 100_000_usize.div_ceil(256));
+        assert_eq!(binding.registration_cell_count(), 0);
+    }
+}
+
+#[test]
+fn k3_full_frame_churn_uses_no_reclaim_wake() {
+    use crate::app::wake::WakeReason;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (binding, wake) = make_binding();
+    let freed = Arc::new(AtomicUsize::new(0));
+    let mut reclaim_wakes = 0;
+    for frame in 0..16 {
+        let frame_scope = binding.defer_reclaim();
+        // Callback fire is followed by rebuild/unmount work. More than the
+        // maintenance batch still rides this frame's final snapshot sweep.
+        binding.recycle(binding.fire_at(binding.current_frame_time()));
+        for _ in 0..4096 {
+            let capture = CountDrop(Arc::clone(&freed));
+            drop(
+                binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&capture);
+                    ControlFlow::Continue
+                }),
+            );
+        }
+        assert_eq!(freed.load(Ordering::SeqCst), frame * 4096);
+        reclaim_wakes += usize::from(wake.take().contains(WakeReason::RECLAIM));
+        drop(frame_scope);
+        reclaim_wakes += usize::from(wake.take().contains(WakeReason::RECLAIM));
+        assert_eq!(freed.load(Ordering::SeqCst), (frame + 1) * 4096);
+    }
+    assert_eq!(reclaim_wakes, 0);
+}
+
+/// Mutants M43 and M45: the same-frame STATE suppression must cover only
+/// a full frame on this thread. A registration created by a destructor
+/// during a reclaim pass (same thread, or another thread) arrives after
+/// `observe_registrations` and right before the loop parks, so it needs
+/// its STATE wake; suppressing it loses the registration until an
+/// unrelated wake.
+#[test]
+fn k3r1_kill_a_registration_made_during_a_reclaim_pass_wakes_the_host() {
+    use crate::animation::{AnimationClock, FakeAnimationClock};
+    use crate::scheduler::SchedulerBinding;
+    struct RegisterOnDrop {
+        binding: Weak<SchedulerBinding>,
+        other_thread: bool,
+        keep: Arc<Mutex<Option<FrameRegistration>>>,
+    }
+    impl Drop for RegisterOnDrop {
+        fn drop(&mut self) {
+            let Some(binding) = self.binding.upgrade() else {
+                return;
+            };
+            let register = move || {
+                binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                    ControlFlow::Continue
+                })
+            };
+            let handle = if self.other_thread {
+                thread::spawn(register).join().expect("registering thread")
+            } else {
+                register()
+            };
+            *self.keep.lock() = Some(handle);
+        }
+    }
+    for other_thread in [false, true] {
+        let wake = WakeSlot::new();
+        let clock = Arc::new(FakeAnimationClock::new(Instant::now())) as Arc<dyn AnimationClock>;
+        let binding = SchedulerBinding::new(clock, Arc::clone(&wake));
+        let keep = Arc::new(Mutex::new(None));
+        let capture = RegisterOnDrop {
+            binding: Arc::downgrade(&binding),
+            other_thread,
+            keep: Arc::clone(&keep),
+        };
+        drop(
+            binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Continue
+            }),
+        );
+        assert!(wake.take().contains(WakeReason::RECLAIM));
+        // The window task reclaims after `observe_registrations`, right
+        // before it parks.
+        binding.reclaim();
+        assert!(keep.lock().is_some(), "the destructor registered");
+        let reasons = wake.take();
+        assert!(
+            reasons.contains(WakeReason::STATE),
+            "other_thread={other_thread}: a registration made during a reclaim pass \
+             must wake the host, got {reasons:?}"
+        );
+        assert!(binding.next_registration_wake().is_some());
+        drop(keep.lock().take());
+        binding.shutdown();
+    }
+}
+
+/// Mutant M44: the suppression must check the registry's identity, not
+/// only that some full frame is running on this thread. A registration
+/// on window B's binding made from inside window A's frame must wake B's
+/// (parked) host; A's frame observes only A's registrations.
+#[test]
+fn k3r1_kill_a_registration_on_another_window_inside_a_full_frame_wakes_that_host() {
+    use crate::animation::{AnimationClock, FakeAnimationClock};
+    use crate::scheduler::SchedulerBinding;
+    let make = || {
+        let wake = WakeSlot::new();
+        let clock = Arc::new(FakeAnimationClock::new(Instant::now())) as Arc<dyn AnimationClock>;
+        (SchedulerBinding::new(clock, Arc::clone(&wake)), wake)
+    };
+    let (a, wake_a) = make();
+    let (b, wake_b) = make();
+    let frame = a.defer_reclaim();
+    let own = a.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+        ControlFlow::Continue
+    });
+    assert!(
+        !wake_a.take().contains(WakeReason::STATE),
+        "A's own frame observes its registrations before parking"
+    );
+    let other = b.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+        ControlFlow::Continue
+    });
+    assert!(
+        wake_b.take().contains(WakeReason::STATE),
+        "window B's host is parked; A's frame cannot observe B's registration"
+    );
+    drop(frame);
+    drop(own);
+    drop(other);
+    a.shutdown();
+    b.shutdown();
+}
+
+/// M43's BUSY-only suppression incorrectly covers registration from a
+/// different thread while the host owns this registry's full-frame region.
+#[test]
+fn k3f2_registration_from_another_thread_during_a_full_frame_wakes_the_host() {
+    let (binding, wake) = make_binding();
+    let frame = binding.defer_reclaim();
+    assert!(wake.take().is_empty());
+    let other = Arc::clone(&binding);
+    let handle = thread::spawn(move || {
+        other.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Continue
+        })
+    })
+    .join()
+    .expect("registering thread");
+    assert!(
+        wake.take().contains(WakeReason::STATE),
+        "another thread cannot rely on the host's post-frame observation"
+    );
+    assert!(binding.next_registration_wake().is_some());
+    drop(frame);
+    drop(handle);
+    binding.shutdown();
+}
+
+/// M36: a destructor's own wake must not reset the creating-generation count.
+#[test]
+fn k3f2_a_destructors_own_binding_wake_cannot_reset_its_generation_budget() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Reenter {
+        binding: Weak<SchedulerBinding>,
+        generations: Arc<AtomicUsize>,
+        enabled: Arc<AtomicBool>,
+    }
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            self.generations.fetch_add(1, Ordering::SeqCst);
+            if !self.enabled.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(binding) = self.binding.upgrade() else {
+                return;
+            };
+            binding.wake();
+            let capture = Self {
+                binding: self.binding.clone(),
+                generations: Arc::clone(&self.generations),
+                enabled: Arc::clone(&self.enabled),
+            };
+            drop(
+                binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&capture);
+                    ControlFlow::Continue
+                }),
+            );
+        }
+    }
+
+    let (binding, wake) = make_binding();
+    let generations = Arc::new(AtomicUsize::new(0));
+    let enabled = Arc::new(AtomicBool::new(true));
+    let capture = Reenter {
+        binding: Arc::downgrade(&binding),
+        generations: Arc::clone(&generations),
+        enabled: Arc::clone(&enabled),
+    };
+    drop(
+        binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+            std::hint::black_box(&capture);
+            ControlFlow::Continue
+        }),
+    );
+    let mut passes = 0;
+    while wake.take().contains(WakeReason::RECLAIM) {
+        binding.reclaim();
+        passes += 1;
+        if passes == 17 {
+            break;
+        }
+    }
+    // Disable recursion before assertions so a mutant failure tears down cleanly.
+    enabled.store(false, Ordering::SeqCst);
+    assert_eq!(
+        passes, 16,
+        "host-thread wake must preserve the generation budget"
+    );
+    assert_eq!(generations.load(Ordering::SeqCst), 16);
+    binding.shutdown();
 }
