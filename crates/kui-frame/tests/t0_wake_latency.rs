@@ -49,7 +49,7 @@ fn quiet_pointer_key_and_geometry_render_at_once() {
 #[test]
 fn content_after_the_latch_point_renders_at_once() {
     let mut sim = Sim::steady(200);
-    // Seed estimate 6.5 ms + m 1.5 ms: L(k) is V(k) + 0.333 ms.
+    // Seed estimate 6.5 ms + m + h + a 1.8 ms: L(k) is V(k) + 0.033 ms.
     let late = sim.vsync(30) + Duration::from_millis(4);
     sim.content(late);
     let end = sim.vsync(50);

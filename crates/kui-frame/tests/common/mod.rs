@@ -46,6 +46,8 @@ pub struct Frame {
     pub at: Instant,
     pub info: FrameInfo,
     pub budget: Duration,
+    /// UI work actually charged for this frame, including scripted spikes.
+    pub work: Duration,
     /// Whether the frame published (false: a clean frame).
     pub published: bool,
 }
@@ -53,6 +55,50 @@ pub struct Frame {
 /// What a frame reports back: whether it published, and the combined
 /// registration `ControlFlow` after firing.
 pub type OnFrame = Box<dyn FnMut(&FrameInfo) -> (bool, ControlFlow)>;
+
+/// A seeded permutation of each 100-frame block: 10 frames cost 2 ms,
+/// three cost 3.5 ms, and the other 87 retain the simulator's ordinary
+/// work. Shuffling each block avoids coupling the spikes to pointer phase
+/// while keeping the requested proportions exact over complete blocks.
+struct VariableFrameCost {
+    order: [u8; 100],
+    next: usize,
+    seed: u64,
+}
+
+impl VariableFrameCost {
+    fn new(seed: u64) -> Self {
+        Self {
+            order: [0; 100],
+            next: 100,
+            seed,
+        }
+    }
+
+    fn next(&mut self, ordinary: Duration) -> Duration {
+        if self.next == self.order.len() {
+            for (index, value) in self.order.iter_mut().enumerate() {
+                *value = u8::try_from(index).unwrap();
+            }
+            for index in (1..self.order.len()).rev() {
+                self.seed = self
+                    .seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let other = usize::try_from(self.seed >> 33).unwrap() % (index + 1);
+                self.order.swap(index, other);
+            }
+            self.next = 0;
+        }
+        let cost = match self.order[self.next] {
+            0..=2 => Duration::from_micros(3_500),
+            3..=12 => Duration::from_millis(2),
+            _ => ordinary,
+        };
+        self.next += 1;
+        cost
+    }
+}
 
 pub struct Sim {
     pub clock: Arc<ManualClock>,
@@ -64,9 +110,10 @@ pub struct Sim {
     presents: VecDeque<(Instant, u64)>,
     /// UI time each produced frame costs (c).
     pub work: Duration,
-    /// Stage costs reported for each published frame: (u, h, r, g). `None`
-    /// reports `(work, 0, 0, 0)`.
-    pub costs: Option<(Duration, Duration, Duration, Duration)>,
+    variable_work: Option<VariableFrameCost>,
+    /// Stage costs reported for each published frame: (u, r, g). `None`
+    /// reports `(work, 0, 0)`. Handoff and acquire use the fixed reserve.
+    pub costs: Option<(Duration, Duration, Duration)>,
     /// Time from the end of the work to `Presented`; `None` never presents.
     pub present_delay: Option<Duration>,
     pub on_frame: OnFrame,
@@ -93,6 +140,7 @@ impl Sim {
             events: VecDeque::new(),
             presents: VecDeque::new(),
             work: Duration::from_millis(1),
+            variable_work: None,
             costs: None,
             present_delay: Some(Duration::from_millis(2)),
             on_frame: Box::new(|_| (true, ControlFlow::Break)),
@@ -205,6 +253,12 @@ impl Sim {
         self.on_frame = Box::new(|_| (true, ControlFlow::Continue));
     }
 
+    /// Charge deterministic frame-cost spikes and report them to the
+    /// scheduler's stage estimator unless `costs` explicitly overrides it.
+    pub fn vary_work(&mut self, seed: u64) {
+        self.variable_work = Some(VariableFrameCost::new(seed));
+    }
+
     fn feed(&mut self, now: Instant) {
         self.link.deliver_due();
         for tick in self.ticks.drain() {
@@ -238,12 +292,17 @@ impl Sim {
     }
 
     fn run_frame(&mut self, now: Instant, produce: kui_frame::Produce) {
-        self.clock.advance(self.work);
+        let work = self
+            .variable_work
+            .as_mut()
+            .map_or(self.work, |costs| costs.next(self.work));
+        self.clock.advance(work);
         let (published, next) = (self.on_frame)(&produce.info);
         self.frames.push(Frame {
             at: now,
             info: produce.info,
             budget: produce.budget,
+            work,
             published,
         });
         let frame_id = published.then(|| {
@@ -251,11 +310,8 @@ impl Sim {
             self.next_frame_id
         });
         if let Some(id) = frame_id {
-            let (u, h, r, g) =
-                self.costs
-                    .unwrap_or((self.work, Duration::ZERO, Duration::ZERO, Duration::ZERO));
-            self.sched
-                .observe(SchedulerEvent::StageCosts { u, h, r, g });
+            let (u, r, g) = self.costs.unwrap_or((work, Duration::ZERO, Duration::ZERO));
+            self.sched.observe(SchedulerEvent::StageCosts { u, r, g });
             if let Some(delay) = self.present_delay {
                 self.presents.push_back((self.clock.now() + delay, id));
             }

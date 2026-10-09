@@ -1,7 +1,7 @@
 //! T0: the V1-D09 input rule. Pointer input at or below the refresh rate
 //! produces at once when its slot is free; under LateLatch, while it
 //! arrives faster than the refresh rate (2 or more events in the previous
-//! slot), the slot's one frame waits for L(k) = V(k+1) − (p95(u+h+r+g) + m)
+//! slot), the slot's one frame waits for L(k) = V(k+1) − (p95(u+r+g) + m + h + a)
 //! and takes the newest event. An event whose slot another frame took
 //! waits for its successor instead when that may land before L(k) in the
 //! slot its frame would take (predicted from the pointer's smoothed
@@ -31,13 +31,16 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Sim, T60, T120};
-use kui_frame::{FrameKind, InputRule, LATCH_RESERVE, LinkScript, SchedulerConfig};
+use kui_frame::{
+    FrameKind, HANDOFF_AND_ACQUIRE, InputRule, LATCH_RESERVE, LinkScript, SchedulerConfig,
+    latch_reserve,
+};
 
 const WORK: Duration = Duration::from_millis(1);
 
 /// The K-latency gate on input→present-call (ADR-046, ADR-047 rule 3),
 /// which the model reads as (produce_at − event_at) + `WORK`: the frame's
-/// UI produce cost, with h = r = g = 0.
+/// UI produce cost, with r = g = 0 (h and a are reserved, not reported).
 const GATE_P50: Duration = Duration::from_millis(2);
 const GATE_P99: Duration = Duration::from_millis(4);
 
@@ -62,9 +65,9 @@ const HZ_240: Duration = Duration::from_nanos(4_166_667);
 const HZ_125: Duration = Duration::from_millis(8);
 const HZ_100: Duration = Duration::from_millis(10);
 
-/// L(k) once the estimator holds `WORK` (reported as u; h = r = g = 0).
+/// L(k) once the estimator holds `WORK` (reported as u; r = g = 0; h and a are reserved).
 fn warm_latch(sim: &Sim, k: u64) -> Instant {
-    sim.vsync(k + 1) - (WORK + LATCH_RESERVE)
+    sim.vsync(k + 1) - (WORK + latch_reserve(LATCH_RESERVE))
 }
 
 fn frame_in(sim: &Sim, slot: u64) -> common::Frame {
@@ -173,13 +176,13 @@ impl Injection {
     }
 }
 
-/// One phase sweep's outcome, from slot 40 on (the estimate is warm there:
-/// L(k) = V(k) + 5.833 ms).
+/// One phase sweep's outcome, from slot 40 on. With fixed 1 ms work the
+/// estimate is warm there: L(k) = V(k) + 5.533 ms. Variable work is sampled.
 struct Sweep {
     /// One line per phase: its p50 and p99, flagged when the p99 is over
     /// the gate or an event lags a full slot.
     report: Vec<String>,
-    /// Every phase's input→produce latencies, sorted.
+    /// Every phase's input→UI-completion latencies, sorted.
     pooled: Vec<Duration>,
     /// The latencies of the events that found their slot free (no
     /// published frame produced in it before them), sorted.
@@ -189,18 +192,109 @@ struct Sweep {
     /// Events, over the sweep, that lag a full slot: one before L(k) must
     /// land on V(k+1), one after it on V(k+2) at the latest.
     lagged: usize,
+    /// Input receipt to the start of its taking frame (no work included).
+    produce_delays: Vec<Duration>,
+    /// First reports after a quiet physical slot, with the slot free and
+    /// the UI thread idle at receipt, and how many of those waited.
+    quiet_first: usize,
+    quiet_first_waits: usize,
+    quiet_first_max_delay: Duration,
+    /// Frames whose UI work itself completed after the physical target
+    /// vsync; this model has no render/GPU or compositor delay.
+    missed_vsyncs: usize,
+    /// UI work plus handoff/acquire past the compositor's latch deadline
+    /// on the physical grid (render/GPU cost is zero in this model).
+    modeled_compositor_misses: usize,
+    measured_frames: usize,
+}
+
+#[derive(Default)]
+struct QuietFirst {
+    events: usize,
+    waits: usize,
+    max_delay: Duration,
+}
+
+impl QuietFirst {
+    fn record(&mut self, sim: &Sim, events: &[Instant], event_index: usize, frame: common::Frame) {
+        let at = events[event_index];
+        let slot = sim.physical_slot(at);
+        let previous_slot = event_index
+            .checked_sub(1)
+            .map(|index| sim.physical_slot(events[index]));
+        let before = sim.frames.partition_point(|frame| frame.at < at);
+        let ui_busy = sim.frames[..before]
+            .last()
+            .is_some_and(|frame| frame.at + frame.work > at);
+        if previous_slot.is_none_or(|previous| previous <= slot - 2)
+            && found_its_slot_free(sim, at)
+            && !ui_busy
+        {
+            self.events += 1;
+            let delay = frame.at - at;
+            if delay > Duration::ZERO {
+                self.waits += 1;
+                self.max_delay = self.max_delay.max(delay);
+            }
+        }
+    }
+}
+
+fn phase_report(phase: Duration, p50: Duration, p99: Duration, lagged: usize) -> String {
+    format!(
+        "φ {phase:?}: p50 {p50:?}, p99 {p99:?}{}{}",
+        if p99 > GATE_P99 {
+            "  <- p99 over the gate"
+        } else {
+            ""
+        },
+        if lagged == 0 {
+            String::new()
+        } else {
+            format!("  <- {lagged} events lag a full slot")
+        }
+    )
 }
 
 impl Sweep {
     fn run(rule: InputRule, beside: Beside, injection: Injection) -> Self {
+        Self::with_cost_seed(rule, beside, injection, None)
+    }
+
+    fn variable(rule: InputRule, beside: Beside, injection: Injection, seed: u64) -> Self {
+        Self::with_cost_seed(rule, beside, injection, Some(seed))
+    }
+
+    fn with_cost_seed(
+        rule: InputRule,
+        beside: Beside,
+        injection: Injection,
+        cost_seed: Option<u64>,
+    ) -> Self {
         let mut report = Vec::new();
         let (mut pooled, mut own_slot) = (Vec::new(), Vec::new());
         let (mut over, mut lagged_total) = (false, 0);
+        let (mut produce_delays, mut missed_vsyncs, mut measured_frames) = (Vec::new(), 0, 0);
+        let mut modeled_compositor_misses = 0;
+        let mut quiet_first = QuietFirst::default();
         let mut phase = Duration::ZERO;
         while phase < T120 {
             let mut sim = Sim::steady(300);
+            if cost_seed.is_some() {
+                // The host disables pipelining. Keep this variable-cost
+                // experiment on its one-refresh path so spikes expose
+                // slack loss instead of adding an intentional target slot.
+                // Fixed-cost L2 sweeps retain their existing default config.
+                sim.sched = kui_frame::FrameScheduler::new(SchedulerConfig {
+                    pipelining: false,
+                    ..sim.sched.config()
+                });
+            }
             sim.sched.set_input_rule(rule);
             sim.work = WORK;
+            if let Some(seed) = cost_seed {
+                sim.vary_work(seed);
+            }
             if beside == Beside::Animation {
                 sim.animate_forever();
             }
@@ -218,18 +312,41 @@ impl Sweep {
             let end = sim.vsync(240);
             sim.run_until(end);
             assert!(sim.published_per_slot().values().all(|n| *n == 1));
+            assert_eq!(sim.parks, 0);
+            let measured = sim.published_between(sim.vsync(40), sim.vsync(220));
+            measured_frames += measured.len();
+            missed_vsyncs += measured
+                .iter()
+                .filter(|frame| {
+                    let next = u64::try_from(sim.physical_slot(frame.at) + 1).unwrap();
+                    frame.at + frame.work > sim.vsync(next)
+                })
+                .count();
+            modeled_compositor_misses += measured
+                .iter()
+                .filter(|frame| {
+                    let next = u64::try_from(sim.physical_slot(frame.at) + 1).unwrap();
+                    frame.at + frame.work + HANDOFF_AND_ACQUIRE
+                        > sim.vsync(next) - sim.sched.config().latch_reserve
+                })
+                .count();
             let mut latencies = Vec::new();
             let mut lagged = 0;
-            for &at in &events {
+            for (event_index, &at) in events.iter().enumerate() {
                 let k = u64::try_from(sim.physical_slot(at)).unwrap();
                 if k < 40 {
                     continue;
                 }
                 let frame = taking_frame(&sim, at);
-                latencies.push(frame.at - at + WORK);
+                produce_delays.push(frame.at - at);
+                quiet_first.record(&sim, &events, event_index, frame);
+                latencies.push(frame.at - at + frame.work);
                 if found_its_slot_free(&sim, at) {
-                    own_slot.push(frame.at - at + WORK);
+                    own_slot.push(frame.at - at + frame.work);
                 }
+                // Keep the fixed-work opportunity as the reference even
+                // for variable costs: moving the latch earlier must not
+                // hide the input latency cost of those spikes.
                 let latest = if at < warm_latch(&sim, k) {
                     sim.vsync(k + 1)
                 } else {
@@ -241,28 +358,16 @@ impl Sweep {
             }
             latencies.sort_unstable();
             let (p50, p99) = (percentile(&latencies, 0.50), percentile(&latencies, 0.99));
-            let phase_over = p99 > GATE_P99;
-            over |= phase_over;
+            over |= p99 > GATE_P99;
             lagged_total += lagged;
-            report.push(format!(
-                "φ {phase:?}: p50 {p50:?}, p99 {p99:?}{}{}",
-                if phase_over {
-                    "  <- p99 over the gate"
-                } else {
-                    ""
-                },
-                if lagged == 0 {
-                    String::new()
-                } else {
-                    format!("  <- {lagged} events lag a full slot")
-                }
-            ));
+            report.push(phase_report(phase, p50, p99, lagged));
             pooled.extend(latencies);
             phase += PHASE_STEP;
         }
         assert_eq!(report.len(), 34, "φ = 0, 0.25 ms, …, 8.25 ms");
         pooled.sort_unstable();
         own_slot.sort_unstable();
+        produce_delays.sort_unstable();
         eprintln!(
             "{rule:?} beside {beside:?}, {injection:?}: over the sweep p50 {:?}, p99 {:?}, \
              max {:?}; {lagged_total} of {} events lag a full slot",
@@ -277,6 +382,13 @@ impl Sweep {
             own_slot,
             over,
             lagged: lagged_total,
+            produce_delays,
+            quiet_first: quiet_first.events,
+            quiet_first_waits: quiet_first.waits,
+            quiet_first_max_delay: quiet_first.max_delay,
+            missed_vsyncs,
+            modeled_compositor_misses,
+            measured_frames,
         }
     }
 
@@ -295,7 +407,7 @@ impl Sweep {
 /// - p50 and p99 hold over the whole sweep, the drifting injector AT-02
 ///   runs. p50 cannot hold at every phase beside content or an animation:
 ///   when that takes slot k at L(k), an event after L(k) can only ride slot
-///   k+1's frame at its start, T − φ later (2 to 3.5 ms at φ from L(k) to
+///   k+1's frame at its start, T − φ later (2 to 3.8 ms at φ from L(k) to
 ///   T − 1 ms), and each later event then does the same. Produced at once
 ///   after L(k), it would reach the same vsync, V(k+2).
 fn assert_the_sweep_meets_the_gate(rule: InputRule, beside: Beside, injection: Injection) {
@@ -663,6 +775,166 @@ fn the_first_pointer_event_after_a_quiet_slot_produces_at_once() {
     assert_eq!(frame.info.kind, FrameKind::Input);
 }
 
+/// H-4's original history: a 6 ms cadence survives one quiet slot and
+/// widens its jitter envelope enough to predict a successor in the new slot.
+/// Before the full handoff/acquire reserve, all three reports were consumed
+/// by L(k); with that reserve the last may ride the quiet report slot k+1.
+/// Either way k+2 is free, so its first report must produce immediately.
+#[test]
+fn surviving_six_millisecond_cadence_does_not_delay_the_first_event_after_a_quiet_slot() {
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        let mut sim = Sim::steady(100);
+        sim.sched.set_input_rule(rule);
+        sim.work = WORK;
+        for k in 1..=16 {
+            sim.key(sim.vsync(k) + Duration::from_millis(1));
+        }
+        let k = 20;
+        for at in [
+            sim.vsync(k) - Duration::from_micros(6_300),
+            sim.vsync(k) - Duration::from_micros(300),
+            sim.vsync(k) + Duration::from_micros(5_700),
+        ] {
+            sim.pointer(at);
+        }
+        let resumed = sim.vsync(k + 2) + Duration::from_micros(100);
+        sim.pointer(resumed);
+        sim.run_until(sim.vsync(k + 4));
+        assert_eq!(sim.sched.serial_estimate(), WORK);
+        assert!(found_its_slot_free(&sim, resumed), "{rule:?}");
+        let frame = taking_frame(&sim, resumed);
+        assert_eq!(
+            frame.at, resumed,
+            "{rule:?}: the quiet slot must bypass stale cadence"
+        );
+        assert_eq!(frame.info.target, sim.vsync(k + 3), "{rule:?}");
+        assert_eq!(frame.info.kind, FrameKind::Input);
+        assert_eq!(sim.parks, 0, "{rule:?}");
+        assert!(sim.published_per_slot().values().all(|n| *n == 1));
+    }
+}
+
+#[test]
+fn an_out_of_order_report_in_the_previous_slot_preserves_the_successor_wait() {
+    for previous_phase in [Duration::ZERO, Duration::from_millis(7)] {
+        for rule in [InputRule::LateLatch, InputRule::Bypass] {
+            let mut sim = Sim::steady(100);
+            sim.sched.set_input_rule(rule);
+            sim.work = WORK;
+            for k in 1..=16 {
+                sim.key(sim.vsync(k) + Duration::from_millis(1));
+            }
+            let k = 20;
+            for at in [
+                sim.vsync(k) - Duration::from_micros(6_300),
+                sim.vsync(k) - Duration::from_micros(300),
+                sim.vsync(k) + Duration::from_micros(5_700),
+            ] {
+                sim.pointer(at);
+            }
+            let resumed = sim.vsync(k + 2) + Duration::from_micros(100);
+            sim.pointer(resumed);
+            // Delivered after the newest receipt, this report still makes
+            // k+1 active. Its slot-start boundary counts as active too.
+            sim.at(
+                resumed,
+                kui_frame::SchedulerEvent::Input {
+                    received: sim.vsync(k + 1) + previous_phase,
+                    pointer: true,
+                },
+            );
+            sim.run_until(sim.vsync(k + 4));
+            assert!(found_its_slot_free(&sim, resumed));
+            let expected = match rule {
+                InputRule::LateLatch => warm_latch(&sim, k + 2),
+                InputRule::Bypass => resumed,
+            };
+            let frame = taking_frame(&sim, resumed);
+            assert_eq!(
+                frame.at, expected,
+                "{rule:?}, previous phase {previous_phase:?}"
+            );
+            assert_eq!(frame.info.target, sim.vsync(k + 3));
+            assert_eq!(sim.parks, 0);
+            assert!(sim.published_per_slot().values().all(|n| *n == 1));
+        }
+    }
+}
+
+#[test]
+fn moderate_pointer_bursts_resume_immediately_after_one_to_three_quiet_slots() {
+    let mut failures = Vec::new();
+    let mut delayed_by_rule_and_gap = [[0; 4]; 2];
+    for (gap_index, gap_ms) in [5, 6, 7, 10].into_iter().enumerate() {
+        for last_phase in [5_700, 7_500].map(Duration::from_micros) {
+            for quiet_slots in 1..=3 {
+                for (rule_index, rule) in [InputRule::LateLatch, InputRule::Bypass]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut sim = Sim::steady(100);
+                    sim.sched.set_input_rule(rule);
+                    sim.work = WORK;
+                    for k in 1..=16 {
+                        sim.key(sim.vsync(k) + Duration::from_millis(1));
+                    }
+                    // The following slots have no pointer reports. A final
+                    // report may still ride the first quiet slot's frame;
+                    // it must be consumed before the resumed event's slot.
+                    let last_slot = 40;
+                    // The later tail preserves the 5 ms cadence after one
+                    // quiet slot: raw gap 9.267 ms, smoothed gap 6.067 ms.
+                    // A constant 7 ms row cannot wait in its own slot after
+                    // a full quiet slot: even the shortest possible raw gap
+                    // raises its smoothed gap above 7/8 T. The 10 ms row is
+                    // already above that threshold. Keep both as contracts.
+                    let last = sim.vsync(last_slot) + last_phase;
+                    let gap = Duration::from_millis(gap_ms);
+                    for n in (0..24).rev() {
+                        sim.pointer(last - gap * n);
+                    }
+                    let resumed_slot = last_slot + quiet_slots + 1;
+                    let resumed = sim.vsync(resumed_slot) + Duration::from_micros(100);
+                    sim.pointer(resumed);
+                    sim.run_until(sim.vsync(resumed_slot + 2));
+                    let context = format!(
+                        "{rule:?}, {gap_ms} ms gaps, tail {last_phase:?}, {quiet_slots} quiet slots"
+                    );
+                    assert!(
+                        taking_frame(&sim, last).at < sim.vsync(resumed_slot),
+                        "{context}"
+                    );
+                    assert!(found_its_slot_free(&sim, resumed), "{context}");
+                    let frame = taking_frame(&sim, resumed);
+                    let delay = frame.at - resumed;
+                    eprintln!("burst/pause {context}: resumed delay {delay:?}");
+                    if frame.at != resumed {
+                        delayed_by_rule_and_gap[rule_index][gap_index] += 1;
+                        failures.push(format!("{context}: waited {delay:?}"));
+                    }
+                    assert_eq!(frame.info.target, sim.vsync(resumed_slot + 1), "{context}");
+                    assert_eq!(frame.info.kind, FrameKind::Input, "{context}");
+                    assert_eq!(sim.parks, 0, "{context}");
+                    assert!(
+                        sim.published_per_slot().values().all(|n| *n == 1),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+    for (rule, counts) in [InputRule::LateLatch, InputRule::Bypass]
+        .into_iter()
+        .zip(delayed_by_rule_and_gap)
+    {
+        eprintln!(
+            "burst/pause {rule:?}: delayed {} / 24 cells; 5/6/7/10 ms rows {counts:?}",
+            counts.iter().sum::<usize>()
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn a_fast_pointer_produces_once_per_slot_at_the_latch_point() {
     let mut sim = Sim::steady(300);
@@ -714,7 +986,7 @@ fn a_pointer_at_the_refresh_rate_does_not_lock_one_slot_behind() {
 fn a_pointer_event_after_the_latch_point_produces_at_once() {
     let mut sim = Sim::steady(300);
     sim.work = WORK;
-    // One event per slot at V(k) + 7 ms: past L(k) = V(k) + 5.833 ms.
+    // One event per slot at V(k) + 7 ms: past L(k) = V(k) + 5.533 ms.
     for k in 20..220 {
         let at = sim.vsync(k) + Duration::from_millis(7);
         sim.pointer(at);
@@ -758,7 +1030,7 @@ fn a_fast_pointer_meets_the_latency_gate_from_its_newest_event() {
 
 #[test]
 fn a_pointer_at_the_refresh_rate_produces_at_once() {
-    // One event per slot at V(k) + 2 ms, before L(k) = V(k) + 5.833 ms.
+    // One event per slot at V(k) + 2 ms, before L(k) = V(k) + 5.533 ms.
     // Waiting for L(k) would only age it: no newer event arrives, and the
     // frame makes V(k+1) either way.
     let mut sim = Sim::steady(300);
@@ -845,20 +1117,19 @@ fn content_only_demand_produces_at_the_latch_point() {
 
 #[test]
 fn before_any_sample_the_latch_point_is_seeded_from_the_period_budget() {
-    // 120 Hz: seed 6.5 ms + m 1.5 ms leaves V(k) + 0.333 ms. The link is
-    // stopped here, so the content arrives past the 250 µs jitter tolerance
-    // to be sure slot 20 is the current slot.
+    // 120 Hz: seed 6.5 ms + m 1.5 ms + h + a 0.3 ms leaves V(k) + 0.033 ms,
+    // before the content (which arrives past the 250 µs jitter tolerance,
+    // because the link is stopped): the frame produces at once.
     let mut sim = Sim::steady(100);
     let at = sim.vsync(20) + Duration::from_micros(300);
+    let latch = sim.vsync(21) - (sim.sched.budgets().serial() + latch_reserve(LATCH_RESERVE));
+    assert_eq!(latch, sim.vsync(20) + Duration::from_nanos(33_333));
     sim.content(at);
     let end = sim.vsync(30);
     sim.run_until(end);
-    assert_eq!(
-        frame_in(&sim, 20).at,
-        sim.vsync(20) + Duration::from_nanos(333_333)
-    );
+    assert_eq!(frame_in(&sim, 20).at, at);
 
-    // 60 Hz: every budget doubles (seed 13 ms) but m does not: L = V(k) + 2.167 ms.
+    // 60 Hz: every budget doubles (seed 13 ms) but m + h + a does not: L = V(k) + 1.867 ms.
     let v0 = Instant::now() + Duration::from_millis(100);
     let mut sim = Sim::new(
         LinkScript::steady(v0, T60, 100),
@@ -871,7 +1142,395 @@ fn before_any_sample_the_latch_point_is_seeded_from_the_period_budget() {
     let seed = sim.sched.budgets().serial();
     assert_eq!(
         frame_in(&sim, 20).at,
-        sim.vsync(21) - (seed + LATCH_RESERVE)
+        sim.vsync(21) - (seed + latch_reserve(LATCH_RESERVE))
     );
     assert!(sim.sched.serial_estimate() > Duration::from_millis(12));
+}
+
+#[test]
+fn variable_frame_cost_exposes_the_slack_cost_of_pacing_a_slow_hover() {
+    const COST_SEED: u64 = 0x4c32_5f63_6f73_7473;
+
+    // Validate the workload as well as its results: replay is exact, and
+    // every shuffled 100-frame block has 10 double-cost and three 3.5 ms
+    // frames. Cost spikes are independent of the pointer event sequence.
+    let sample = || {
+        let mut sim = Sim::steady(220);
+        sim.animate_forever();
+        sim.vary_work(COST_SEED);
+        let end = sim.vsync(210);
+        sim.run_until(end);
+        sim.frames
+            .iter()
+            .take(200)
+            .map(|frame| frame.work)
+            .collect::<Vec<_>>()
+    };
+    let costs = sample();
+    assert_eq!(
+        costs,
+        sample(),
+        "the seed must replay identical frame costs"
+    );
+    assert_eq!(costs.len(), 200);
+    for block in costs.chunks_exact(100) {
+        for (cost, count) in [
+            (WORK, 87),
+            (Duration::from_millis(2), 10),
+            (Duration::from_micros(3_500), 3),
+        ] {
+            assert_eq!(block.iter().filter(|&&work| work == cost).count(), count);
+        }
+    }
+
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        for gap in [20, 25, 33].map(Duration::from_millis) {
+            let injection = Injection::jittered(gap, Duration::from_micros(300));
+            let fixed = Sweep::run(rule, Beside::Animation, injection);
+            let variable = Sweep::variable(rule, Beside::Animation, injection, COST_SEED);
+            for (label, sweep) in [("fixed", &fixed), ("variable", &variable)] {
+                eprintln!(
+                    "slow hover {rule:?}, gap {gap:?}, {label}: {} UI completions after vsync / \
+                     {} frames, {} modeled compositor misses; \
+                     input-to-produce p50 {:?}, p99 {:?}; {} lagged / {} events; \
+                     input-to-completion p50 {:?}, p99 {:?}",
+                    sweep.missed_vsyncs,
+                    sweep.measured_frames,
+                    sweep.modeled_compositor_misses,
+                    percentile(&sweep.produce_delays, 0.50),
+                    percentile(&sweep.produce_delays, 0.99),
+                    sweep.lagged,
+                    sweep.pooled.len(),
+                    sweep.p50(),
+                    sweep.p99(),
+                );
+            }
+            assert_eq!(fixed.modeled_compositor_misses, 0);
+            // These are regression fences, not the input latency SLA:
+            // paced frames may exhaust their slack when work spikes above
+            // the prior p95. The 5% compositor-miss fence is sensitive:
+            // reverting K2-1's handoff/acquire reserve trips it. Physical
+            // vsync misses are exactly zero in this deterministic model.
+            assert!(variable.modeled_compositor_misses * 20 <= variable.measured_frames);
+            assert_eq!(fixed.missed_vsyncs, 0);
+            assert_eq!(variable.missed_vsyncs, 0);
+            // Measured lag is 11.8–12.2% and p99 is 3.67–3.72 ms. Bound
+            // each at roughly 1.25 times its measured maximum; the median
+            // is exactly zero in this deterministic model.
+            assert!(variable.lagged * 100 <= variable.pooled.len() * 15);
+            assert_eq!(percentile(&variable.produce_delays, 0.50), Duration::ZERO);
+            assert!(percentile(&variable.produce_delays, 0.99) <= Duration::from_micros(4_650));
+        }
+    }
+}
+
+#[test]
+fn dropped_moderate_reports_trade_successor_lag_for_no_first_after_quiet_waits() {
+    // ADR-047 chooses immediate production after a quiet slot. A dropped
+    // report can create that quiet slot while leaving a successor due
+    // before L(k); producing the first report takes that successor's slot.
+    // Pin both the resulting lag cost and the immediate quiet-slot benefit.
+    let mut failures = Vec::new();
+    // (events, lagged events, worst input-to-produce ns, first after quiet).
+    for (rule, expected) in [
+        (
+            InputRule::LateLatch,
+            [
+                (10_510, 96, 13_727_508, 54),
+                (9_411, 70, 9_815_304, 156),
+                (8_505, 18, 8_836_003, 234),
+            ],
+        ),
+        (
+            InputRule::Bypass,
+            [
+                (10_510, 2_138, 9_496_870, 54),
+                (9_411, 1_218, 10_375_864, 156),
+                (8_505, 658, 11_149_231, 234),
+            ],
+        ),
+    ] {
+        for (gap_us, (events, lagged, worst_ns, first_after_quiet)) in
+            [4_500, 5_000, 5_500].into_iter().zip(expected)
+        {
+            let sweep = Sweep::run(
+                rule,
+                Beside::Nothing,
+                Injection {
+                    every: Duration::from_micros(gap_us),
+                    jitter: Duration::from_micros(300),
+                    missing: 10,
+                },
+            );
+            let worst_delay = *sweep.produce_delays.last().unwrap();
+            eprintln!(
+                "dropped-report trade {rule:?}, gap {gap_us} us: {} lagged / {} events, \
+                 worst input-to-produce {worst_delay:?}; {} first-after-quiet events, \
+                 {} waited, worst quiet wait {:?}",
+                sweep.lagged,
+                sweep.produce_delays.len(),
+                sweep.quiet_first,
+                sweep.quiet_first_waits,
+                sweep.quiet_first_max_delay,
+            );
+            let measured = (
+                sweep.produce_delays.len(),
+                sweep.lagged,
+                worst_delay,
+                sweep.quiet_first,
+                sweep.quiet_first_waits,
+                sweep.quiet_first_max_delay,
+            );
+            let expected = (
+                events,
+                lagged,
+                Duration::from_nanos(worst_ns),
+                first_after_quiet,
+                0,
+                Duration::ZERO,
+            );
+            if measured != expected {
+                failures.push(format!(
+                    "{rule:?}, gap {gap_us} us: measured {measured:?}, expected {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// H-4's history at 120 Hz (as in
+/// `surviving_six_millisecond_cadence_does_not_delay_the_first_event_after_a_quiet_slot`).
+fn h4_history(rule: InputRule) -> (Sim, u64, Instant) {
+    let mut sim = Sim::steady(100);
+    sim.sched.set_input_rule(rule);
+    sim.work = WORK;
+    for k in 1..=16 {
+        sim.key(sim.vsync(k) + Duration::from_millis(1));
+    }
+    let k = 20;
+    for at in [
+        sim.vsync(k) - Duration::from_micros(6_300),
+        sim.vsync(k) - Duration::from_micros(300),
+        sim.vsync(k) + Duration::from_micros(5_700),
+    ] {
+        sim.pointer(at);
+    }
+    let resumed = sim.vsync(k + 2) + Duration::from_micros(100);
+    sim.pointer(resumed);
+    (sim, k, resumed)
+}
+
+/// A trackpad scroll starts with two reports that carry one receipt
+/// (`PanZoomStart` and `PanZoomUpdate` from one wheel event,
+/// `event_loop.rs` `mouse_wheel_outputs`). The second must not become the
+/// first one's predecessor, or the slot before them stops being quiet.
+#[test]
+fn a_first_report_delivered_twice_after_a_quiet_slot_produces_at_once() {
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        let (mut sim, k, resumed) = h4_history(rule);
+        sim.pointer(resumed);
+        sim.run_until(sim.vsync(k + 4));
+        assert_eq!(sim.sched.serial_estimate(), WORK);
+        assert!(found_its_slot_free(&sim, resumed), "{rule:?}");
+        let frame = taking_frame(&sim, resumed);
+        assert_eq!(
+            frame.at, resumed,
+            "{rule:?}: a duplicate receipt must not hide the quiet slot"
+        );
+        assert_eq!(frame.info.target, sim.vsync(k + 3), "{rule:?}");
+        assert_eq!(frame.info.kind, FrameKind::Input);
+        assert_eq!(sim.parks, 0, "{rule:?}");
+        assert!(sim.published_per_slot().values().all(|n| *n == 1));
+    }
+}
+
+/// After a long pause the cadence has started over. Recording an equal
+/// receipt as newer would seed a zero gap and delay this scroll start.
+#[test]
+fn a_scroll_that_starts_with_two_reports_on_one_receipt_produces_at_once_after_a_pause() {
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        let mut sim = Sim::steady(100);
+        sim.sched.set_input_rule(rule);
+        sim.work = WORK;
+        let (from, to) = (sim.vsync(2), sim.vsync(19));
+        sim.pointer_stream(from, to, Duration::from_millis(1));
+        let at = sim.vsync(40) + Duration::from_micros(2_345);
+        assert!(at < warm_latch(&sim, 40));
+        sim.pointer(at);
+        sim.pointer(at);
+        sim.run_until(sim.vsync(50));
+        let frame = taking_frame(&sim, at);
+        assert_eq!(frame.at, at);
+        assert_eq!(frame.info.kind, FrameKind::Input);
+        assert_eq!(frame.info.target, sim.vsync(41));
+        assert!(found_its_slot_free(&sim, at), "{rule:?}");
+        assert_eq!(sim.parks, 0, "{rule:?}");
+        assert!(sim.published_per_slot().values().all(|n| *n == 1));
+    }
+}
+
+/// A stale report older than the predecessor must not replace it.
+#[test]
+fn a_stale_report_older_than_the_previous_one_keeps_the_previous_slot_active() {
+    for previous_phase in [Duration::ZERO, Duration::from_millis(7)] {
+        for rule in [InputRule::LateLatch, InputRule::Bypass] {
+            let (mut sim, k, resumed) = h4_history(rule);
+            // Out of order: a report of slot k+1, then one of slot k−2.
+            for received in [sim.vsync(k + 1) + previous_phase, sim.vsync(k - 2)] {
+                sim.at(
+                    resumed,
+                    kui_frame::SchedulerEvent::Input {
+                        received,
+                        pointer: true,
+                    },
+                );
+            }
+            sim.run_until(sim.vsync(k + 4));
+            assert!(found_its_slot_free(&sim, resumed));
+            let expected = match rule {
+                InputRule::LateLatch => warm_latch(&sim, k + 2),
+                InputRule::Bypass => resumed,
+            };
+            let frame = taking_frame(&sim, resumed);
+            assert_eq!(
+                frame.at, expected,
+                "{rule:?}, previous phase {previous_phase:?}"
+            );
+            assert_eq!(frame.info.target, sim.vsync(k + 3));
+            assert_eq!(sim.parks, 0);
+            assert!(sim.published_per_slot().values().all(|n| *n == 1));
+        }
+    }
+}
+
+/// A duration in the 120 Hz history, scaled by the exact T / 8.333333 ms ratio.
+fn scaled(period: Duration, micros_at_120: u32) -> Duration {
+    let nanos = period.as_nanos() * u128::from(micros_at_120) * 1_000 / T120.as_nanos();
+    Duration::from_nanos(u64::try_from(nanos).unwrap())
+}
+
+/// H-4's history with every time scaled by T / T120.
+fn scaled_h4_history(period: Duration, rule: InputRule) -> (Sim, u64, Instant, Duration) {
+    let v0 = Instant::now() + Duration::from_millis(100);
+    let mut sim = Sim::new(
+        LinkScript::steady(v0, period, 100),
+        SchedulerConfig::for_period(period),
+    );
+    sim.sched.set_input_rule(rule);
+    let work = scaled(period, 1_000);
+    sim.work = work;
+    for k in 1..=16 {
+        sim.key(sim.vsync(k) + scaled(period, 1_000));
+    }
+    let k = 20;
+    for at in [
+        sim.vsync(k) - scaled(period, 6_300),
+        sim.vsync(k) - scaled(period, 300),
+        sim.vsync(k) + scaled(period, 5_700),
+    ] {
+        sim.pointer(at);
+    }
+    let resumed = sim.vsync(k + 2) + scaled(period, 100);
+    sim.pointer(resumed);
+    (sim, k, resumed, work)
+}
+
+const NATIVE_HZ: [u64; 5] = [60, 120, 144, 165, 240];
+
+/// At 165 and 240 Hz, one quiet slot is shorter than the 120 Hz period.
+#[test]
+fn the_first_pointer_event_after_a_quiet_slot_produces_at_once_at_every_native_rate() {
+    for hz in NATIVE_HZ {
+        let period = Duration::from_nanos(1_000_000_000 / hz);
+        for rule in [InputRule::LateLatch, InputRule::Bypass] {
+            let (mut sim, k, resumed, work) = scaled_h4_history(period, rule);
+            sim.run_until(sim.vsync(k + 4));
+            let context = format!("{hz} Hz, {rule:?}");
+            assert_eq!(sim.sched.serial_estimate(), work, "{context}");
+            assert!(found_its_slot_free(&sim, resumed), "{context}");
+            let latch = sim.vsync(k + 3) - (work + latch_reserve(LATCH_RESERVE));
+            assert!(resumed < latch, "{context}: the event could wait for L");
+            let frame = taking_frame(&sim, resumed);
+            assert_eq!(frame.at, resumed, "{context}");
+            assert_eq!(frame.info.target, sim.vsync(k + 3), "{context}");
+            assert_eq!(frame.info.kind, FrameKind::Input, "{context}");
+            assert_eq!(sim.parks, 0, "{context}");
+            assert!(
+                sim.published_per_slot().values().all(|n| *n == 1),
+                "{context}"
+            );
+        }
+    }
+}
+
+/// At 60 Hz, a report in the first half of the previous slot is more than
+/// 8.333 ms before V(k), and that slot is still not quiet.
+#[test]
+fn a_report_in_the_previous_slot_keeps_the_successor_wait_at_every_native_rate() {
+    for hz in NATIVE_HZ {
+        let period = Duration::from_nanos(1_000_000_000 / hz);
+        for previous_phase in [Duration::ZERO, period / 10] {
+            for rule in [InputRule::LateLatch, InputRule::Bypass] {
+                let (mut sim, k, resumed, work) = scaled_h4_history(period, rule);
+                sim.at(
+                    resumed,
+                    kui_frame::SchedulerEvent::Input {
+                        received: sim.vsync(k + 1) + previous_phase,
+                        pointer: true,
+                    },
+                );
+                sim.run_until(sim.vsync(k + 4));
+                let context = format!("{hz} Hz, {rule:?}, previous phase {previous_phase:?}");
+                assert!(found_its_slot_free(&sim, resumed), "{context}");
+                let latch = sim.vsync(k + 3) - (work + latch_reserve(LATCH_RESERVE));
+                assert!(resumed < latch, "{context}");
+                let expected = match rule {
+                    InputRule::LateLatch => latch,
+                    InputRule::Bypass => resumed,
+                };
+                let frame = taking_frame(&sim, resumed);
+                assert_eq!(frame.at, expected, "{context}");
+                assert_eq!(frame.info.target, sim.vsync(k + 3), "{context}");
+                assert_eq!(sim.parks, 0, "{context}");
+                assert!(
+                    sim.published_per_slot().values().all(|n| *n == 1),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// PanZoomStart and PanZoomUpdate can share a wheel event's receipt. That
+/// pair is one report for the rate test, so it cannot make the next slot fast.
+#[test]
+fn two_reports_on_one_receipt_do_not_delay_the_next_slots_pointer() {
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        for duplicates in [1, 2] {
+            let mut sim = Sim::steady(100);
+            sim.sched.set_input_rule(rule);
+            sim.work = WORK;
+            for k in 1..=16 {
+                sim.key(sim.vsync(k) + Duration::from_millis(1));
+            }
+            let first = sim.vsync(40) + Duration::from_millis(2);
+            for _ in 0..duplicates {
+                sim.pointer(first);
+            }
+            let next = sim.vsync(41) + Duration::from_millis(2);
+            sim.pointer(next);
+            sim.run_until(sim.vsync(45));
+            let context = format!("{rule:?}, {duplicates} reports on the first receipt");
+            for (at, target) in [(first, sim.vsync(41)), (next, sim.vsync(42))] {
+                assert!(found_its_slot_free(&sim, at), "{context}");
+                let frame = taking_frame(&sim, at);
+                assert_eq!(frame.at, at, "{context}");
+                assert_eq!(frame.info.target, target, "{context}");
+                assert_eq!(frame.info.kind, FrameKind::Input, "{context}");
+            }
+            assert_eq!(sim.parks, 0, "{context}");
+            assert!(sim.published_per_slot().values().all(|n| *n == 1));
+        }
+    }
 }

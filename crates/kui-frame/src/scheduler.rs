@@ -17,14 +17,14 @@
 //! - Input: key input produces at once. A pointer event produces at once
 //!   when its slot is free, and at the next slot's start when another
 //!   frame took it, unless its successor may land before
-//!   L(k) = V(k+1) − (p95(u+h+r+g) + m) in the slot its frame would take.
+//!   L(k) = V(k+1) − (p95(u+r+g) + m + h + a) in the slot its frame would take.
 //!   Then the frame waits for the successor, which takes both, and
 //!   produces at L(k) if none comes, which makes the same vsync. The
 //!   successor produces at once, unless under LateLatch it waits in turn
 //!   (for its own successor, or for L(k) while the pointer is fast), as an
 //!   event in its own slot may. An event whose slot another frame took may
 //!   wait under either input rule; one in its own free slot only under
-//!   LateLatch, and only while the pointer's cadence is well faster than
+//!   LateLatch, after a non-quiet slot, and only while the cadence is faster than
 //!   the refresh rate (a smoothed gap under 7/8 T). The successor is
 //!   predicted from that cadence: one smoothed gap after the event, give or
 //!   take three envelopes of its recent jitter, and the window opens no
@@ -38,15 +38,15 @@
 //!   rule: a pointer event before L(k) then produces at once, in a frame
 //!   that also fires the due registrations.
 //! - Pipelining (target V(k+2)) only for frames whose sole demand is
-//!   registrations, only when p95 + m exceeds T, and only while at most one
-//!   published frame is unpresented.
+//!   registrations, only when p95 + m + h + a exceeds T, and only while at
+//!   most one published frame is unpresented.
 
 use std::time::{Duration, Instant};
 
 use crate::activity::ActivityState;
 use crate::demand::{ControlFlow, FrameDemand, Lane};
 use crate::info::{FrameInfo, FrameKind, SlotIndex};
-use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point};
+use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point, latch_reserve};
 use crate::slot::{Anchor, Slot};
 use crate::vsync::{LinkTick, sanitize_period};
 
@@ -61,8 +61,9 @@ const TICK_GRACE_DIVISOR: u32 = 4;
 /// after its extrapolated V(k).
 const TICK_JITTER_TOLERANCE: Duration = Duration::from_micros(250);
 
-/// Pointer events in one slot from which the pointer counts as faster than
-/// the refresh rate, so the next slot's frame late-latches at L(k).
+/// Pointer receipts in one slot from which the pointer counts as faster than
+/// the refresh rate, so the next slot's frame late-latches at L(k). Reports
+/// that share the newest receipt (a pan's start and first update) count once.
 const FAST_POINTER_EVENTS: u32 = 2;
 
 /// Slots after a pointer event in which the pointer is active: their
@@ -88,7 +89,7 @@ const JITTER_MARGIN: u32 = 3;
 /// Under `LateLatch`, an event in its own free slot waits for its successor
 /// only while the pointer's smoothed gap is under this fraction of T: 7/8.
 /// From there the successor lands in that slot before
-/// L(k) = V(k+1) − (p95 + m) only when jitter pulls it early, so a 125 Hz
+/// L(k) = V(k+1) − (p95 + m + h + a) only when jitter pulls it early, so a 125 Hz
 /// mouse, or a 120 Hz one whose jitter moves its smoothed gap around T,
 /// would hold its events for nothing: they reach the same vsync, only
 /// older. A pointer well faster than the refresh rate (240 Hz: T/2) still
@@ -142,6 +143,7 @@ pub struct SchedulerConfig {
     pub idle_slots_before_stop: u32,
     /// The WindowServer latch reserve m. [`FrameScheduler::new`] raises a
     /// smaller value to [`LATCH_RESERVE`] (ADR-047: m ≥ 1.5 ms).
+    /// L(k) and the pipelining test add h + a to it ([`latch_reserve`], rule R1).
     pub latch_reserve: Duration,
     /// Whether registration-only frames may pipeline.
     pub pipelining: bool,
@@ -194,12 +196,14 @@ pub enum SchedulerEvent {
     Period(Duration),
     /// Stage costs of the last published frame. Pass a stage's budget for
     /// a stage you cannot measure (for example g without `gpu-timing`).
+    /// Handoff (h) and drawable acquire (a) are not reported: L(k)
+    /// reserves their budgets ([`latch_reserve`]), so a measured value
+    /// here would count them twice.
     StageCosts {
         /// UI produce.
         u: Duration,
-        /// Handoff: publish to render-thread wake.
-        h: Duration,
-        /// Render-thread CPU.
+        /// Render-thread CPU, from the take of the publication (after the
+        /// acquire).
         r: Duration,
         /// GPU execution.
         g: Duration,
@@ -242,7 +246,7 @@ struct PendingInput {
     pointer: Option<Instant>,
 }
 
-/// Pointer events received in one slot (V1-D09's rate test).
+/// Distinct pointer receipts in one slot (V1-D09's rate test).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PointerSlot {
     index: u64,
@@ -250,11 +254,14 @@ struct PointerSlot {
 }
 
 /// The pointer's cadence, from which the scheduler predicts when its next
-/// event arrives: three scalars, no allocation.
+/// event arrives, plus the preceding receipt for the quiet-slot rule; no allocation.
 #[derive(Clone, Copy, Debug, Default)]
 struct PointerCadence {
     /// Receipt of the newest pointer event.
     last: Option<Instant>,
+    /// Receipt immediately before `last`, kept independently of smoothing
+    /// so a quiet slot cannot be hidden by a surviving cadence estimate.
+    previous: Option<Instant>,
     /// The smoothed gap between events (each capped at
     /// `CADENCE_MAX_PERIODS` periods). `None` before two events, and again
     /// after a pause.
@@ -265,13 +272,21 @@ struct PointerCadence {
 }
 
 impl PointerCadence {
-    /// Record a pointer event received at `received`. One no newer than the
-    /// newest changes nothing.
+    /// Record a receipt without moving the newest event or cadence back
+    /// for out-of-order delivery. An older event can still fill the quiet
+    /// slot before the newest one.
     fn record(&mut self, received: Instant, period: Duration) {
-        let Some(last) = self.last.filter(|last| received > *last) else {
-            self.last = self.last.max(Some(received));
+        let Some(last) = self.last else {
+            self.last = Some(received);
             return;
         };
+        if received <= last {
+            if received < last {
+                self.previous = self.previous.max(Some(received));
+            }
+            return;
+        }
+        self.previous = Some(last);
         self.last = Some(received);
         let raw = received - last;
         let gap = raw.min(period * CADENCE_MAX_PERIODS);
@@ -291,6 +306,13 @@ impl PointerCadence {
             }
             None => Some(gap),
         };
+    }
+
+    /// The newest event is the first after a quiet predecessor slot,
+    /// regardless of the cadence the earlier burst left behind.
+    fn follows_quiet_slot(&self, slot: Slot) -> bool {
+        self.previous
+            .is_none_or(|previous| slot.begin.saturating_duration_since(previous) > slot.period)
     }
 
     /// Whether the successor of the pointer event received at `received`
@@ -429,10 +451,9 @@ impl FrameScheduler {
             }
             SchedulerEvent::StageCosts {
                 u: ui,
-                h: handoff,
                 r: render,
                 g: gpu,
-            } => self.costs.record(ui + handoff + render + gpu),
+            } => self.costs.record(ui + render + gpu),
             SchedulerEvent::Completed { published } => self.on_completed(published),
             SchedulerEvent::Registrations(flow) => {
                 self.registrations = flow;
@@ -513,7 +534,7 @@ impl FrameScheduler {
         self.budgets
     }
 
-    /// The p95 serial cost estimate used for L(k).
+    /// p95(u + r + g), which L(k) adds m + h + a to.
     pub const fn serial_estimate(&self) -> Duration {
         self.costs.p95()
     }
@@ -587,7 +608,7 @@ impl FrameScheduler {
             || self.registrations == ControlFlow::Continue
     }
 
-    /// Pointer events received in the slot before slot `index`, which the
+    /// Distinct pointer receipts in the slot before slot `index`, which the
     /// rate test reads: at least `FAST_POINTER_EVENTS` make the pointer fast
     /// there.
     fn pointer_events_before(&self, index: u64) -> u32 {
@@ -624,8 +645,10 @@ impl FrameScheduler {
     /// after it too. A successor due after L(k) could not make this slot's
     /// vsync anyway.
     ///
-    /// An event in its own slot waits only under `LateLatch` and while the
-    /// pointer's smoothed gap is under `OWN_SLOT_GAP` (7/8 T), when its
+    /// The first event after a quiet slot produces at once in its own free
+    /// slot, even when the cadence estimate survives the pause. Other own-slot
+    /// events wait only under `LateLatch` and while the pointer's smoothed
+    /// gap is under `OWN_SLOT_GAP` (7/8 T), when its
     /// events share slots. From 7/8 T on, a successor lands in the event's
     /// slot before L(k) only when jitter pulls it early, and the jitter
     /// envelope, which dropped reports and changes of speed widen, would
@@ -640,6 +663,7 @@ impl FrameScheduler {
         let (under, of) = OWN_SLOT_GAP;
         if received >= slot.begin
             && (self.input_rule == InputRule::Bypass
+                || self.pointer_cadence.follows_quiet_slot(slot)
                 || self
                     .pointer_cadence
                     .gap
@@ -674,7 +698,7 @@ impl FrameScheduler {
             slot.begin,
             slot.target(),
             self.costs.p95(),
-            self.config.latch_reserve,
+            latch_reserve(self.config.latch_reserve),
         )
         .max(start);
         let fast = self.pointer_events_before(slot.index) >= FAST_POINTER_EVENTS;
@@ -727,7 +751,7 @@ impl FrameScheduler {
         let period = slot.period;
         let pipelined = self.config.pipelining
             && kind.may_pipeline()
-            && self.costs.p95() + self.config.latch_reserve > period
+            && self.costs.p95() + latch_reserve(self.config.latch_reserve) > period
             && self.frames_in_flight() <= 1;
         let target = if pipelined {
             slot.target() + period
@@ -789,8 +813,12 @@ impl FrameScheduler {
         let pending = self.input.get_or_insert_default();
         if pointer {
             pending.pointer = pending.pointer.max(Some(received));
+            // A pan start and update can share one receipt. Count that
+            // receipt once so the pair cannot make the next slot fast.
+            if self.pointer_cadence.last != Some(received) {
+                self.count_pointer_event(slot);
+            }
             self.pointer_cadence.record(received, self.config.period);
-            self.count_pointer_event(slot);
         } else {
             pending.key = true;
         }
@@ -1180,6 +1208,15 @@ mod tests {
         // with a jittered timestamp can map an event to an earlier slot
         // than the one before it: it still counts there.
         let mut s = scheduler();
+        // Keep L(k) at V(k) + 0.333 ms: 6.2 ms of u plus m + h + a is 8 ms.
+        for _ in 0..crate::latch::MIN_STAGE_COST_SAMPLES {
+            s.observe(SchedulerEvent::StageCosts {
+                u: Duration::from_micros(6_200),
+                r: Duration::ZERO,
+                g: Duration::ZERO,
+            });
+        }
+
         let v = Instant::now();
         s.observe(tick(v));
         produce(s.step(v));
@@ -1201,7 +1238,8 @@ mod tests {
         // A second slot-3 event, observed after the slot-4 one: the pointer
         // is faster than the refresh rate, so slot 4 waits for L(4).
         s.observe(pointer(v + T * 3 + Duration::from_millis(2)));
-        let latch = v + T * 5 - (s.serial_estimate() + crate::latch::LATCH_RESERVE);
+        let latch = v + T * 5
+            - (s.serial_estimate() + crate::latch::latch_reserve(crate::latch::LATCH_RESERVE));
         assert!(latch > now);
         assert_eq!(s.step(now), Decision::WaitUntil(latch));
         // An event older than both tracked slots changes nothing.
@@ -1217,6 +1255,15 @@ mod tests {
         // for that successor only while the smoothed gap is under 7/8 T; at
         // 7/8 T and over, and under Bypass, it produces at once.
         let mut s = scheduler();
+        // Keep L(k) at V(k) + 0.333 ms: 6.2 ms of u plus m + h + a is 8 ms.
+        for _ in 0..crate::latch::MIN_STAGE_COST_SAMPLES {
+            s.observe(SchedulerEvent::StageCosts {
+                u: Duration::from_micros(6_200),
+                r: Duration::ZERO,
+                g: Duration::ZERO,
+            });
+        }
+
         let v = Instant::now();
         s.observe(tick(v));
         produce(s.step(v));
@@ -1227,13 +1274,15 @@ mod tests {
             received,
             pointer: true,
         });
-        let latch = v + T * 2 - (s.serial_estimate() + crate::latch::LATCH_RESERVE);
+        let latch = v + T * 2
+            - (s.serial_estimate() + crate::latch::latch_reserve(crate::latch::LATCH_RESERVE));
         assert!(latch > received);
         let step = |gap: Duration, rule: InputRule| {
             let mut s = s.clone();
             s.set_input_rule(rule);
             s.pointer_cadence = PointerCadence {
                 last: Some(received),
+                previous: Some(received - gap),
                 gap: Some(gap),
                 jitter: Duration::from_millis(3),
             };
@@ -1298,5 +1347,86 @@ mod tests {
         let next = produce(s.step(first + Duration::from_micros(10)));
         assert_eq!(next.info.slot.0, 2);
         assert_eq!(next.info.begin, first);
+    }
+
+    fn tick_at(at: Instant, period: Duration) -> SchedulerEvent {
+        SchedulerEvent::Link(LinkTick {
+            timestamp: at,
+            target: at + period,
+            period,
+        })
+    }
+
+    #[test]
+    fn the_late_latch_reserves_handoff_and_acquire_at_native_rates() {
+        use crate::latch::{HANDOFF_AND_ACQUIRE, LATCH_RESERVE, MIN_STAGE_COST_SAMPLES};
+        for (nanos, seed_after_vk) in [
+            (8_333_333, 33_333),
+            (6_944_444, 0),
+            (6_060_606, 0),
+            (4_166_666, 0),
+        ] {
+            let period = Duration::from_nanos(nanos);
+            let mut s = FrameScheduler::new(SchedulerConfig::for_period(period));
+            let budgets = s.budgets();
+            assert!(budgets.serial() + HANDOFF_AND_ACQUIRE + LATCH_RESERVE <= period);
+            let v = Instant::now();
+            s.observe(tick_at(v, period));
+            produce(s.step(v));
+            s.observe(SchedulerEvent::Completed { published: Some(1) });
+            let v1 = v + period;
+            s.observe(tick_at(v1, period));
+            s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+            let seeded = v1 + Duration::from_nanos(seed_after_vk);
+            // At 144, 165 and 240 Hz the seed fills the period exactly:
+            // step(V(k)) produces now, with no nanosecond timer hop.
+            let decision = s.step(v1);
+            let frame = if seed_after_vk == 0 {
+                let frame = produce(decision);
+                assert_eq!(frame.info.now, v1);
+                frame
+            } else {
+                assert_eq!(decision, Decision::WaitUntil(seeded), "{period:?}");
+                produce(s.step(seeded))
+            };
+            let chain = budgets.serial() + HANDOFF_AND_ACQUIRE;
+            assert!(seeded + chain + LATCH_RESERVE <= v1 + period, "{period:?}");
+            assert_eq!(frame.info.target, v1 + period);
+            assert_eq!(frame.info.target - frame.info.deadline, LATCH_RESERVE);
+            s.observe(SchedulerEvent::Completed { published: Some(2) });
+            for _ in 0..MIN_STAGE_COST_SAMPLES {
+                s.observe(SchedulerEvent::StageCosts {
+                    u: Duration::from_micros(500),
+                    r: Duration::from_micros(400),
+                    g: Duration::from_micros(600),
+                });
+            }
+            let v2 = v1 + period;
+            s.observe(tick_at(v2, period));
+            s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+            let warm = v2 + period - Duration::from_micros(3_300);
+            assert_eq!(s.step(v2), Decision::WaitUntil(warm), "{period:?}");
+        }
+    }
+
+    #[test]
+    fn pipelining_counts_handoff_and_acquire_in_the_serial_chain() {
+        use crate::latch::MIN_STAGE_COST_SAMPLES;
+        let mut s = scheduler();
+        // 6.6 + 1.5 fits T; 6.6 + 1.5 + 0.3 does not.
+        for _ in 0..MIN_STAGE_COST_SAMPLES {
+            s.observe(SchedulerEvent::StageCosts {
+                u: Duration::from_micros(6_600),
+                r: Duration::ZERO,
+                g: Duration::ZERO,
+            });
+        }
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(tick(v + T));
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        assert!(produce(s.step(v + T)).info.is_pipelined());
     }
 }

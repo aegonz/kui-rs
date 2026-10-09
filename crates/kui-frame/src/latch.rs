@@ -1,14 +1,17 @@
-//! Stage budgets derived from the period, the windowed p95 of the serial
-//! stage cost u+h+r+g, and the late-latch point
-//! L(k) = V(k+1) − (p95(u+h+r+g) + m).
+//! Stage budgets derived from the period (rule R1), the windowed p95 of
+//! the serial stage cost u+r+g, and the late-latch point
+//! L(k) = V(k+1) − (p95(u+r+g) + m + h + a).
 
 use std::time::{Duration, Instant};
 
-/// The period the ADR-047 budgets are written for (120 Hz).
+/// The period the reference budgets were written at (120 Hz); see [`StageBudgets::for_period`].
 pub const REFERENCE_PERIOD: Duration = Duration::from_nanos(8_333_333);
 
-/// The WindowServer latch reserve m (ADR-047: ≥ 1.5 ms, an estimate). It is
-/// a compositor property, so it does not scale with the period.
+/// The WindowServer latch reserve m (ADR-047: ≥ 1.5 ms).
+///
+/// An absolute estimate at every rate until presentedTime measures it per
+/// display, so it does not scale with the period. [`StageBudgets::for_period`] keeps a
+/// frame's whole serial chain inside T when T ≥ m + h + a = 1.8 ms.
 pub const LATCH_RESERVE: Duration = Duration::from_micros(1_500);
 
 /// Samples kept by [`StageCostEstimator`].
@@ -17,16 +20,43 @@ pub const STAGE_COST_WINDOW: usize = 64;
 /// Samples needed before the estimator trusts its p95 over the seed.
 pub const MIN_STAGE_COST_SAMPLES: usize = 8;
 
-const UI_BUDGET_120: Duration = Duration::from_millis(2);
-const RENDER_BUDGET_120: Duration = Duration::from_millis(2);
-const GPU_BUDGET_120: Duration = Duration::from_micros(2_500);
-
-/// Steady-p99 stage budgets for one period (ADR-047 "Budgets").
+/// The handoff and drawable-acquire budgets, h ≤ 0.1 ms and a ≤ 0.2 ms
+/// (frame-budget model §2.2). They are absolute, like m.
 ///
-/// At 120 Hz they are u 2.0, r 2.0 and g 2.5 ms. Every budget scales with
-/// T/8.333 ms, so they double at 60 Hz. The input guards (input→present-call
-/// p50 ≤ 2.0 and p99 ≤ 4.0 ms) and the latch reserve do not scale and are
-/// not here.
+/// No host measures them into `SchedulerEvent::StageCosts`. h is the
+/// publish → render-thread wake, and a is the render thread's drawable
+/// acquire between that wake and its take of the newest publication,
+/// which r (measured from the take) excludes. The late latch reserves
+/// them instead ([`latch_reserve`]).
+pub const HANDOFF_AND_ACQUIRE: Duration = Duration::from_micros(300);
+
+/// u + r + g at the reference period (ADR-047: 6.5 ms).
+const SERIAL_120: Duration = Duration::from_micros(6_500);
+
+/// The reserve L(k) keeps between the estimated u + r + g and the target
+/// vsync: m + h + a (rule R1).
+///
+/// `m` is the WindowServer latch reserve (`SchedulerConfig::latch_reserve`,
+/// at least [`LATCH_RESERVE`]).
+///
+/// So L(k) = V(k+1) − (p95(u + r + g) + m + h + a), and a frame that
+/// starts at L(k) and spends its whole chain u + h + a + r + g still
+/// leaves m before V(k+1).
+pub const fn latch_reserve(m: Duration) -> Duration {
+    m.saturating_add(HANDOFF_AND_ACQUIRE)
+}
+
+/// Steady-p99 stage budgets for one period (ADR-047 "Budgets", rule R1).
+///
+/// The serial budget is S(T) = min(0.78·T, T − m − h − a), split
+/// u : r : g = 4 : 4 : 5. At 120 Hz that is u 2.0, r 2.0 and g 2.5 ms, and
+/// at 60 Hz exactly double. Above about 122 Hz the absolute terms govern,
+/// so u + h + r + a + g + m fits in T when T ≥ m + h + a = 1.8 ms
+/// (0.73 / 0.73 / 0.91 ms at 240 Hz). These budgets are designed for the
+/// 60–240 Hz rates certified by ADR-046 decision 31. Above about 360 Hz
+/// the absolute reserves leave little or nothing for the stages; at
+/// T ≤ 1.8 ms the stage budgets are zero. The input guards
+/// (input→present-call p50 ≤ 2.0 and p99 ≤ 4.0 ms) do not scale and are not here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageBudgets {
     /// UI produce (u).
@@ -38,17 +68,28 @@ pub struct StageBudgets {
 }
 
 impl StageBudgets {
-    /// The budgets for refresh period `period`.
+    /// The budgets for refresh period `period` (rule R1).
+    ///
+    /// The whole chain fits for T ≥ m + h + a = 1.8 ms. The design range
+    /// is 60–240 Hz; above about 360 Hz the absolute reserves leave little
+    /// or nothing, and periods at or below 1.8 ms yield zero stage budgets.
     pub fn for_period(period: Duration) -> Self {
+        let linear = scale(SERIAL_120, period);
+        let feasible = period
+            .saturating_sub(LATCH_RESERVE)
+            .saturating_sub(HANDOFF_AND_ACQUIRE);
+        let serial = linear.min(feasible);
+        let ui = serial * 4 / 13;
+        let render = serial * 4 / 13;
         Self {
-            ui: scale(UI_BUDGET_120, period),
-            render: scale(RENDER_BUDGET_120, period),
-            gpu: scale(GPU_BUDGET_120, period),
+            ui,
+            render,
+            gpu: serial - ui - render,
         }
     }
 
-    /// u + r + g: 6.5 ms at 120 Hz. This seeds the latch estimate before
-    /// any cost sample exists.
+    /// u + r + g, S(T): 6.5 ms at 120 Hz. This seeds the latch estimate
+    /// before any cost sample exists; L(k) adds [`latch_reserve`] to it.
     pub fn serial(&self) -> Duration {
         self.ui + self.render + self.gpu
     }
@@ -59,8 +100,8 @@ fn scale(budget: Duration, period: Duration) -> Duration {
     Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX))
 }
 
-/// Windowed p95 of the serial stage cost u+h+r+g, seeded until
-/// [`MIN_STAGE_COST_SAMPLES`] samples exist. Allocation-free.
+/// Windowed p95 of the serial stage cost u+r+g (h and a are reserved, not
+/// sampled), seeded until [`MIN_STAGE_COST_SAMPLES`] samples exist. Allocation-free.
 #[derive(Clone, Debug)]
 pub struct StageCostEstimator {
     samples_ns: [u64; STAGE_COST_WINDOW],
@@ -121,16 +162,16 @@ impl StageCostEstimator {
     }
 }
 
-/// L(k) = `target` − (`serial_estimate` + `latch_reserve`), never before
-/// `begin`.
+/// L(k) = `target` − (`serial_estimate` + `reserve`), never before
+/// `begin`. The scheduler passes the result of [`latch_reserve`] as `reserve`.
 pub fn latch_point(
     begin: Instant,
     target: Instant,
     serial_estimate: Duration,
-    latch_reserve: Duration,
+    reserve: Duration,
 ) -> Instant {
     target
-        .checked_sub(serial_estimate + latch_reserve)
+        .checked_sub(serial_estimate + reserve)
         .map_or(begin, |latch| latch.max(begin))
 }
 
@@ -139,8 +180,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        LATCH_RESERVE, MIN_STAGE_COST_SAMPLES, REFERENCE_PERIOD, STAGE_COST_WINDOW, StageBudgets,
-        StageCostEstimator, latch_point,
+        HANDOFF_AND_ACQUIRE, LATCH_RESERVE, MIN_STAGE_COST_SAMPLES, REFERENCE_PERIOD,
+        STAGE_COST_WINDOW, StageBudgets, StageCostEstimator, latch_point, latch_reserve,
     };
 
     const SIXTY: Duration = Duration::from_nanos(16_666_666);
@@ -213,5 +254,84 @@ mod tests {
             latch_point(begin, target, Duration::from_millis(9), LATCH_RESERVE),
             begin
         );
+    }
+
+    #[test]
+    fn the_serial_chain_fits_every_native_period() {
+        // Rule R1: the whole serial chain, including the absolute reserves,
+        // fits even at fractional native rates. Fractional modes use the
+        // nominal integer-Hz period × 1001/1000, rounded down only at the end.
+        let periods = [
+            ("60", 16_666_666),
+            ("120", 8_333_333),
+            ("144", 6_944_444),
+            ("165", 6_060_606),
+            ("240", 4_166_666),
+            ("360", 2_777_777),
+            ("59.94", 16_683_333),
+            ("119.88", 8_341_666),
+            ("143.86", 6_951_388),
+            ("164.84", 6_066_666),
+        ];
+        for (hz, nanos) in periods {
+            let period = Duration::from_nanos(nanos);
+            let budgets = StageBudgets::for_period(period);
+            assert!(
+                budgets.serial() + latch_reserve(LATCH_RESERVE) <= period,
+                "{hz} Hz: {budgets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_serial_budget_is_exact_across_the_feasible_period_range() {
+        let fractional_modes = [16_683_333, 8_341_666, 6_951_388, 6_066_666];
+        for nanos in (1_800_000..=100_000_000_u64)
+            .step_by(997)
+            .chain([100_000_000])
+            .chain(fractional_modes)
+        {
+            let period = Duration::from_nanos(nanos);
+            let budgets = StageBudgets::for_period(period);
+            let linear = Duration::from_nanos(nanos * 6_500_000 / 8_333_333);
+            let feasible = period - latch_reserve(LATCH_RESERVE);
+            assert!(
+                budgets.serial() + latch_reserve(LATCH_RESERVE) <= period,
+                "{period:?}: {budgets:?}"
+            );
+            assert_eq!(budgets.ui, budgets.render, "{period:?}");
+            assert_eq!(
+                budgets.ui + budgets.render + budgets.gpu,
+                budgets.serial(),
+                "{period:?}"
+            );
+            assert_eq!(budgets.serial(), linear.min(feasible), "{period:?}");
+        }
+    }
+
+    #[test]
+    fn above_120_hz_the_absolute_reserves_govern() {
+        let budgets = StageBudgets::for_period(Duration::from_nanos(4_166_666));
+        assert_eq!(budgets.ui, Duration::from_nanos(728_204));
+        assert_eq!(budgets.render, Duration::from_nanos(728_204));
+        assert_eq!(budgets.gpu, Duration::from_nanos(910_258));
+    }
+
+    #[test]
+    fn the_latch_reserve_is_m_plus_handoff_and_acquire() {
+        assert_eq!(HANDOFF_AND_ACQUIRE, Duration::from_micros(300));
+        assert_eq!(latch_reserve(LATCH_RESERVE), Duration::from_micros(1_800));
+        assert_eq!(
+            latch_reserve(Duration::from_millis(2)),
+            Duration::from_micros(2_300)
+        );
+        let begin = Instant::now();
+        let seeded = latch_point(
+            begin,
+            begin + REFERENCE_PERIOD,
+            Duration::from_micros(6_500),
+            latch_reserve(LATCH_RESERVE),
+        );
+        assert_eq!(seeded - begin, Duration::from_nanos(33_333));
     }
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use kui_frame::{Activity, ActivityPolicy, ActivityState, Admission};
 
 const T: Duration = Duration::from_nanos(8_333_333);
+const RATES_HZ: [u32; 2] = [120, 240];
 
 const INACTIVE: ActivityState = ActivityState {
     key: false,
@@ -30,14 +31,15 @@ const RESTRICTED: ActivityState = ActivityState {
     ..ActivityState::ACTIVE
 };
 
-/// Firings per second of one registration checked at every 120 Hz slot.
-fn rate(activity: Activity, state: &ActivityState) -> u32 {
+/// Firings per second of one registration checked at every native slot.
+fn rate(hz: u32, activity: Activity, state: &ActivityState) -> u32 {
     let policy = ActivityPolicy::o1();
+    let period = Duration::from_nanos(1_000_000_000 / u64::from(hz));
     let start = Instant::now();
     let mut last = None;
     let mut fired = 0;
-    for k in 0..120 {
-        let now = start + T * k;
+    for k in 0..hz {
+        let now = start + period * k;
         if policy.admit(activity, state, last, now) == Admission::Now {
             fired += 1;
             last = Some(now);
@@ -50,14 +52,15 @@ fn rate(activity: Activity, state: &ActivityState) -> u32 {
 /// as demand-api's `fire_cell` does: after `At(t)` it skips every slot
 /// before `t` without asking again. Checks that each `At(t)` is the earliest
 /// instant `admit` returns `Now`.
-fn honoured_rate(state: &ActivityState) -> u32 {
+fn honoured_rate(hz: u32, state: &ActivityState) -> u32 {
     let policy = ActivityPolicy::o1();
+    let period = Duration::from_nanos(1_000_000_000 / u64::from(hz));
     let start = Instant::now();
     let mut last = None;
     let mut next_at = None;
     let mut fired = 0;
-    for k in 0..120 {
-        let now = start + T * k;
+    for k in 0..hz {
+        let now = start + period * k;
         if next_at.is_some_and(|at| at > now) {
             continue;
         }
@@ -89,8 +92,10 @@ fn honoured_rate(state: &ActivityState) -> u32 {
 
 #[test]
 fn essential_work_runs_every_slot_unless_occluded() {
-    for s in [ActivityState::ACTIVE, INACTIVE, RESTRICTED] {
-        assert_eq!(rate(Activity::Essential, &s), 120, "{s:?}");
+    for hz in RATES_HZ {
+        for s in [ActivityState::ACTIVE, INACTIVE, RESTRICTED] {
+            assert_eq!(rate(hz, Activity::Essential, &s), hz, "{hz} Hz: {s:?}");
+        }
     }
     let policy = ActivityPolicy::o1();
     assert_eq!(
@@ -101,18 +106,24 @@ fn essential_work_runs_every_slot_unless_occluded() {
 
 #[test]
 fn ambient_work_is_capped_at_30_fps() {
-    assert_eq!(rate(Activity::Ambient, &ActivityState::ACTIVE), 30);
+    for hz in RATES_HZ {
+        assert_eq!(rate(hz, Activity::Ambient, &ActivityState::ACTIVE), 30);
+    }
 }
 
 #[test]
 fn ambient_work_halves_under_low_power() {
-    assert_eq!(rate(Activity::Ambient, &LOW_POWER), 15);
+    for hz in RATES_HZ {
+        assert_eq!(rate(hz, Activity::Ambient, &LOW_POWER), 15);
+    }
 }
 
 #[test]
 fn a_host_that_honours_at_keeps_the_same_rates() {
-    assert_eq!(honoured_rate(&ActivityState::ACTIVE), 30);
-    assert_eq!(honoured_rate(&LOW_POWER), 15);
+    for hz in RATES_HZ {
+        assert_eq!(honoured_rate(hz, &ActivityState::ACTIVE), 30);
+        assert_eq!(honoured_rate(hz, &LOW_POWER), 15);
+    }
 }
 
 #[test]
@@ -130,7 +141,9 @@ fn ambient_work_pauses_when_inactive_occluded_or_reducing_motion() {
             Admission::Paused,
             "{s:?}"
         );
-        assert_eq!(rate(Activity::Ambient, &s), 0, "{s:?}");
+        for hz in RATES_HZ {
+            assert_eq!(rate(hz, Activity::Ambient, &s), 0, "{hz} Hz: {s:?}");
+        }
     }
 }
 

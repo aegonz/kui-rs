@@ -60,8 +60,8 @@ use kui::view_host::ViewFactory;
 use kui::{Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
-    Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick, ManualClock,
-    SystemClock,
+    Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick,
+    MIN_STAGE_COST_SAMPLES, ManualClock, SystemClock,
 };
 
 const PERIOD: Duration = Duration::from_millis(8);
@@ -302,6 +302,37 @@ impl Manual {
         self.harness.settle(SETTLE);
         at
     }
+
+    /// Warm the stage-cost estimator with one published resize per slot,
+    /// starting at slot 2 after mount work. The seed at PERIOD puts the
+    /// latch at the tick; warm, it is 1.9 to 3.8 ms after it.
+    /// Call immediately after `Manual::start`; returns at slot 9's tick.
+    fn warm_stage_costs(&mut self) {
+        self.steps(16);
+        let before = published(&self.harness.probe()).len();
+        let mut width = 400_u32;
+        for n in 0..MIN_STAGE_COST_SAMPLES {
+            if n > 0 {
+                self.steps(8);
+            }
+            width += 1;
+            self.send(WindowEvent::Resized {
+                geometry: WindowGeometry::from_logical_pixels(width, 300, 1.0),
+            });
+            let frame = *self.harness.probe().frames.last().expect("a frame");
+            assert_eq!(
+                (frame.at, frame.kind, frame.published),
+                (self.now(), FrameKind::Resize, true),
+                "a resize in a free slot renders at once"
+            );
+        }
+        let state = self.harness.probe();
+        assert_eq!(
+            published(&state).len(),
+            before + MIN_STAGE_COST_SAMPLES,
+            "{state:?}"
+        );
+    }
 }
 
 fn write_sequence(state: &ProbeState) {
@@ -486,9 +517,10 @@ fn a_wake_with_a_free_slot_renders_within_1ms() {
 /// on its link: nothing produces before it, the deadline lies inside the
 /// slot after its start, and the frame starts exactly there.
 fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce()) {
-    // Slot 2's tick: the link runs, the slot is free, the pointer is quiet,
-    // and the view's mount work (a Reactive scope's first rebuild) is done.
-    run.steps(16);
+    // Warm the estimator, then slot 10's tick: the link runs, the slot is
+    // free, the pointer is quiet, and the view's mount work is done.
+    run.warm_stage_costs();
+    run.steps(8);
     assert!(run.link.lock().running);
     assert_eq!(run.link.lock().armed, None, "no demand before the raise");
     let before = run.harness.probe();
@@ -521,8 +553,13 @@ fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce
 
 #[test]
 fn a_pointer_at_the_refresh_rate_renders_at_once() {
-    let mut run = Manual::start(Box::new(empty));
-    run.steps(8); // slot 1's tick
+    // At 60 Hz the cold latch is 1.867 ms after the tick, so "at once" and
+    // "at L(k)" are different instants. At PERIOD (125 Hz) the exact cold
+    // seed puts L(k) on the tick, and this test could not tell them apart.
+    let period = Duration::from_nanos(16_666_667);
+    let mut run =
+        Manual::start_with_period(Box::new(empty), WakeSlot::new(), Duration::ZERO, period);
+    run.step_to_next_tick(); // slot 1's tick
     let at = run.now();
     run.send(pointer(at, 1));
     let first = *run.harness.probe().frames.last().expect("a frame");
@@ -530,7 +567,7 @@ fn a_pointer_at_the_refresh_rate_renders_at_once() {
         first.at, at,
         "the first pointer after a quiet slot renders at once"
     );
-    run.steps(8); // slot 2's tick: one event in slot 1, the refresh rate
+    run.step_to_next_tick(); // slot 2's tick: one event in slot 1, the refresh rate
     let before = run.harness.probe().frames.len();
     let received = run.now();
     run.send(pointer(received, 3));
@@ -550,7 +587,8 @@ fn a_pointer_at_the_refresh_rate_renders_at_once() {
 #[test]
 fn a_fast_pointer_frame_produces_at_the_armed_latch() {
     let mut run = Manual::start(Box::new(empty));
-    run.steps(8); // slot 1's tick
+    run.warm_stage_costs();
+    run.steps(8); // slot 10's tick
     let at = run.now();
     run.send(pointer(at, 1));
     let state = run.harness.probe();
@@ -559,7 +597,7 @@ fn a_fast_pointer_frame_produces_at_the_armed_latch() {
         first.at, at,
         "the first pointer after a quiet slot renders at once"
     );
-    // A second event in slot 1 rides slot 2's frame, and makes the pointer
+    // A second event in slot 10 rides slot 11's frame, and makes the pointer
     // faster than the refresh rate there.
     let rendered = state.frames.len();
     run.steps(1);
@@ -568,9 +606,9 @@ fn a_fast_pointer_frame_produces_at_the_armed_latch() {
     assert_eq!(
         run.harness.probe().frames.len(),
         rendered,
-        "slot 1 already rendered"
+        "slot 10 already rendered"
     );
-    run.steps(7); // slot 2's tick
+    run.steps(7); // slot 11's tick
     let before = run.harness.probe().frames.len();
     let received = run.now();
     run.send(pointer(received, 5));
@@ -621,16 +659,21 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
     let fired_kinds = || fired.lock().unwrap_or_else(PoisonError::into_inner).clone();
 
     // An idle pointer: the animation takes each slot at its tick (slot 1's
-    // frame also carries the window's startup demand).
-    run.steps(16);
+    // frame also carries the window's startup demand). Nine slots publish
+    // enough frames to warm the estimator: L(k) is 1.9 to 3.8 ms after the tick.
+    run.steps(8 * 9); // slot 9's tick
     let tick = run.now();
     let state = run.harness.probe();
+    assert!(
+        published(&state).len() >= MIN_STAGE_COST_SAMPLES,
+        "{state:?}"
+    );
     let frame = *state.frames.last().expect("a frame");
     assert_eq!((frame.at, frame.kind), (tick, FrameKind::Animation));
-    // The pointer starts after that frame: its event rides slot 3's frame.
+    // The pointer starts after that frame: its event rides slot 10's frame.
     run.send(pointer(tick, 2));
     let mut frames = run.harness.probe().frames.len();
-    assert_eq!(frames, state.frames.len(), "slot 2 already rendered");
+    assert_eq!(frames, state.frames.len(), "slot 9 already rendered");
 
     // While the pointer is active each tick leaves the animation waiting
     // for L(k), and the pointer event at the tick produces at once, in a
@@ -1106,8 +1149,12 @@ fn a_deadline_that_comes_due_during_a_re_arm_leaves_the_new_one_to_disarm() {
     let resize = |width| WindowEvent::Resized {
         geometry: WindowGeometry::from_logical_pixels(width, 300, 1.0),
     };
-    let mut run = Manual::start(Box::new(empty));
-    run.steps(8); // slot 1's tick
+    // A 60 Hz cold seed has a latch strictly after the tick. At PERIOD
+    // (125 Hz), the exact seed produces at the tick and never re-arms.
+    let period = Duration::from_nanos(16_666_667);
+    let mut run =
+        Manual::start_with_period(Box::new(empty), WakeSlot::new(), Duration::ZERO, period);
+    run.step_to_next_tick(); // slot 1's tick
     run.send(resize(401)); // renders at once in slot 1
     run.steps(1);
     // A lane request in the taken slot 1 waits for slot 2: the loop arms
@@ -1130,13 +1177,13 @@ fn a_deadline_that_comes_due_during_a_re_arm_leaves_the_new_one_to_disarm() {
         entered: entered_tx,
         release: release_rx,
     });
-    let tick_at = run.base + PERIOD * run.next_tick;
+    let tick_at = run.base + period * run.next_tick;
     run.next_tick += 1;
     run.clock.set(tick_at);
     run.harness.tick(LinkTick {
         timestamp: tick_at,
-        target: tick_at + PERIOD,
-        period: PERIOD,
+        target: tick_at + period,
+        period,
     });
     let latch = entered
         .recv_timeout(SETTLE)
@@ -1221,7 +1268,9 @@ fn occlusion_stops_frames_and_the_link_and_exposure_produces_one_frame() {
 #[test]
 fn an_occluded_window_is_not_rewoken_by_a_notify_storm() {
     let mut run = Manual::start(Box::new(empty));
-    run.steps(8); // slot 1's tick: the link is running
+    // Slot 1's exact seed consumes mount content. Slot 2 is free for the
+    // exposure frame, and the link is still running.
+    run.steps(16);
     run.send(WindowEvent::Occluded { occluded: true });
     let scheduler = Arc::clone(run.harness.scheduler());
     let before = run.harness.probe();
@@ -1349,7 +1398,9 @@ fn a_pending_request_whose_wake_was_taken_produces_on_the_next_wake() {
     let before = run.harness.probe().frames.len();
     // Any wake: the loop reads the pending request from the registry.
     run.send(WindowEvent::FrameIntervalChanged { interval: PERIOD });
-    let fired = run.fire_armed();
+    // The exact seed at PERIOD puts L(k) at the tick, so this cold
+    // request produces on the wake itself instead of arming a 1 ns timer.
+    let fired = run.now();
     let state = run.harness.probe();
     assert_eq!(state.frames.len(), before + 1, "{state:?}");
     assert_eq!(state.frames[before].at, fired);
