@@ -118,6 +118,7 @@ required-features = ["bench-internals"]
 [[bench]]
 name = "bench_animation"
 harness = false
+required-features = ["bench-internals"]
 
 [[bench]]
 name = "bench_boundary_cache"

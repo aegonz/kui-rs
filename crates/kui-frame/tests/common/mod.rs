@@ -48,6 +48,8 @@ pub struct Frame {
     pub budget: Duration,
     /// UI work actually charged for this frame, including scripted spikes.
     pub work: Duration,
+    /// Serial estimate in force when this frame was scheduled.
+    pub serial_estimate: Duration,
     /// Whether the frame published (false: a clean frame).
     pub published: bool,
 }
@@ -303,6 +305,7 @@ impl Sim {
             info: produce.info,
             budget: produce.budget,
             work,
+            serial_estimate: self.sched.serial_estimate(),
             published,
         });
         let frame_id = published.then(|| {

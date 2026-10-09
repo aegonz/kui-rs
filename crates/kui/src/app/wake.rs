@@ -3,8 +3,10 @@
 //! Everything that needs the window task to run sets a [`WakeReason`] bit and
 //! notifies one tokio [`Notify`]:
 //! - the scheduler binding, on a lane request's clear-to-pending edge (a
-//!   lane bit) and on every registration change or dirty-registry edge
-//!   (`STATE`);
+//!   lane bit), on registration changes (except additions covered by the
+//!   current frame), or on a dirty-registry edge
+//!   (`STATE`), and on a cancelled callback's coalesced maintenance edge
+//!   (`RECLAIM`, which carries no render demand);
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
 //!   deadline ([`LinkSink::deadline`], which keeps the deadline's instant);
 //! - the render thread, on a transient present skip (`RETRY`), and with
@@ -57,6 +59,9 @@ impl WakeReason {
     /// and the pending lane requests on every iteration anyway; only on
     /// `STATE` does it read the pending marks.
     pub const STATE: Self = Self(1 << 7);
+
+    /// Cancelled frame callbacks need host-owned reclamation, without demand.
+    pub const RECLAIM: Self = Self(1 << 8);
 
     /// The reason bit of `lane`.
     pub const fn from_lane(lane: Lane) -> Self {

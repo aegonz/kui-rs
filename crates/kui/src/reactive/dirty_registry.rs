@@ -119,6 +119,20 @@ impl std::ops::DerefMut for DirtySet {
 /// # Performance
 ///
 /// Uses `FxHashSet` (rustc's fast hash) for better performance than std HashMap.
+#[cfg_attr(
+    not(feature = "bench-internals"),
+    doc = r"
+The reusable paint drain is a host internal, exposed only with `bench-internals`:
+
+```compile_fail,E0624
+use kui::reactive::DirtyRegistry;
+use rustc_hash::FxHashSet;
+
+let registry = DirtyRegistry::new();
+registry.drain_paint_only_into(&mut FxHashSet::default());
+```
+"
+)]
 pub struct DirtyRegistry {
     inner: Arc<RwLock<DirtySet>>,
     /// Paint-only dirty ids published by subscriber-local exact routes.
@@ -375,8 +389,20 @@ impl DirtyRegistry {
     }
 
     /// Swap the paint-only lane into reusable caller-owned frame storage.
+    #[cfg(feature = "bench-internals")]
     #[inline]
     pub fn drain_paint_only_into(&self, drained: &mut FxHashSet<ElementId>) {
+        self.drain_paint_into(drained);
+    }
+
+    #[cfg(not(feature = "bench-internals"))]
+    #[inline]
+    pub(crate) fn drain_paint_only_into(&self, drained: &mut FxHashSet<ElementId>) {
+        self.drain_paint_into(drained);
+    }
+
+    #[inline]
+    fn drain_paint_into(&self, drained: &mut FxHashSet<ElementId>) {
         drained.clear();
         let mut paint = self.paint_only.write().unwrap();
         paint.drain_into(drained);

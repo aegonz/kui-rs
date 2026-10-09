@@ -1,6 +1,6 @@
 //! T0: the V1-D09 input rule. Pointer input at or below the refresh rate
 //! produces at once when its slot is free; under LateLatch, while it
-//! arrives faster than the refresh rate (2 or more events in the previous
+//! arrives faster than the refresh rate (2 or more distinct receipts in the previous
 //! slot), the slot's one frame waits for L(k) = V(k+1) − (p95(u+r+g) + m + h + a)
 //! and takes the newest event. An event whose slot another frame took
 //! waits for its successor instead when that may land before L(k) in the
@@ -206,6 +206,8 @@ struct Sweep {
     /// on the physical grid (render/GPU cost is zero in this model).
     modeled_compositor_misses: usize,
     measured_frames: usize,
+    /// Registration-only frames produced exactly at the estimate's L(k).
+    paced_registration_frames: usize,
 }
 
 #[derive(Default)]
@@ -256,13 +258,43 @@ fn phase_report(phase: Duration, p50: Duration, p99: Duration, lagged: usize) ->
     )
 }
 
+/// (registration-only frames at L(k), physical vsync misses, compositor misses).
+fn frame_cost_counts(sim: &Sim, frames: &[common::Frame]) -> (usize, usize, usize) {
+    let mut counts = (0, 0, 0);
+    for frame in frames {
+        let next = u64::try_from(sim.physical_slot(frame.at) + 1).unwrap();
+        let physical_target = sim.vsync(next);
+        let completion = frame.at + frame.work;
+        let latch = kui_frame::latch_point(
+            frame.info.begin,
+            frame.info.begin + frame.info.period,
+            frame.serial_estimate,
+            latch_reserve(sim.sched.config().latch_reserve),
+        );
+        counts.0 += usize::from(frame.info.kind == FrameKind::Animation && frame.at == latch);
+        counts.1 += usize::from(completion > physical_target);
+        counts.2 += usize::from(
+            completion + HANDOFF_AND_ACQUIRE > physical_target - sim.sched.config().latch_reserve,
+        );
+    }
+    counts
+}
+
+fn steady_at(period: Duration) -> Sim {
+    let v0 = Instant::now() + Duration::from_millis(100);
+    Sim::new(
+        LinkScript::steady(v0, period, 300),
+        SchedulerConfig::for_period(period),
+    )
+}
+
 impl Sweep {
     fn run(rule: InputRule, beside: Beside, injection: Injection) -> Self {
-        Self::with_cost_seed(rule, beside, injection, None)
+        Self::with_cost_seed(rule, beside, injection, None, T120)
     }
 
     fn variable(rule: InputRule, beside: Beside, injection: Injection, seed: u64) -> Self {
-        Self::with_cost_seed(rule, beside, injection, Some(seed))
+        Self::with_cost_seed(rule, beside, injection, Some(seed), T120)
     }
 
     fn with_cost_seed(
@@ -270,16 +302,18 @@ impl Sweep {
         beside: Beside,
         injection: Injection,
         cost_seed: Option<u64>,
+        period: Duration,
     ) -> Self {
         let mut report = Vec::new();
         let (mut pooled, mut own_slot) = (Vec::new(), Vec::new());
         let (mut over, mut lagged_total) = (false, 0);
         let (mut produce_delays, mut missed_vsyncs, mut measured_frames) = (Vec::new(), 0, 0);
         let mut modeled_compositor_misses = 0;
+        let mut paced_registration_frames = 0;
         let mut quiet_first = QuietFirst::default();
         let mut phase = Duration::ZERO;
-        while phase < T120 {
-            let mut sim = Sim::steady(300);
+        while phase < period {
+            let mut sim = steady_at(period);
             if cost_seed.is_some() {
                 // The host disables pipelining. Keep this variable-cost
                 // experiment on its one-refresh path so spikes expose
@@ -315,21 +349,10 @@ impl Sweep {
             assert_eq!(sim.parks, 0);
             let measured = sim.published_between(sim.vsync(40), sim.vsync(220));
             measured_frames += measured.len();
-            missed_vsyncs += measured
-                .iter()
-                .filter(|frame| {
-                    let next = u64::try_from(sim.physical_slot(frame.at) + 1).unwrap();
-                    frame.at + frame.work > sim.vsync(next)
-                })
-                .count();
-            modeled_compositor_misses += measured
-                .iter()
-                .filter(|frame| {
-                    let next = u64::try_from(sim.physical_slot(frame.at) + 1).unwrap();
-                    frame.at + frame.work + HANDOFF_AND_ACQUIRE
-                        > sim.vsync(next) - sim.sched.config().latch_reserve
-                })
-                .count();
+            let (paced, vsync_misses, compositor_misses) = frame_cost_counts(&sim, &measured);
+            paced_registration_frames += paced;
+            missed_vsyncs += vsync_misses;
+            modeled_compositor_misses += compositor_misses;
             let mut latencies = Vec::new();
             let mut lagged = 0;
             for (event_index, &at) in events.iter().enumerate() {
@@ -364,18 +387,32 @@ impl Sweep {
             pooled.extend(latencies);
             phase += PHASE_STEP;
         }
-        assert_eq!(report.len(), 34, "φ = 0, 0.25 ms, …, 8.25 ms");
+        assert_eq!(
+            report.len() as u128,
+            period.as_nanos().div_ceil(PHASE_STEP.as_nanos())
+        );
         pooled.sort_unstable();
         own_slot.sort_unstable();
         produce_delays.sort_unstable();
-        eprintln!(
-            "{rule:?} beside {beside:?}, {injection:?}: over the sweep p50 {:?}, p99 {:?}, \
+        if period == T120 {
+            eprintln!(
+                "{rule:?} beside {beside:?}, {injection:?}: over the sweep p50 {:?}, p99 {:?}, \
              max {:?}; {lagged_total} of {} events lag a full slot",
-            percentile(&pooled, 0.50),
-            percentile(&pooled, 0.99),
-            pooled[pooled.len() - 1],
-            pooled.len()
-        );
+                percentile(&pooled, 0.50),
+                percentile(&pooled, 0.99),
+                pooled[pooled.len() - 1],
+                pooled.len()
+            );
+            eprintln!(
+                "K3_SWEEP period_ns={} rule={rule:?} beside={beside:?} gap_ns={} jitter_ns={} missing={} variable={} events={} lagged={lagged_total}",
+                period.as_nanos(),
+                injection.every.as_nanos(),
+                injection.jitter.as_nanos(),
+                injection.missing,
+                cost_seed.is_some(),
+                pooled.len(),
+            );
+        }
         Self {
             report,
             pooled,
@@ -389,6 +426,7 @@ impl Sweep {
             missed_vsyncs,
             modeled_compositor_misses,
             measured_frames,
+            paced_registration_frames,
         }
     }
 
@@ -1184,7 +1222,12 @@ fn variable_frame_cost_exposes_the_slack_cost_of_pacing_a_slow_hover() {
     }
 
     for rule in [InputRule::LateLatch, InputRule::Bypass] {
-        for gap in [20, 25, 33].map(Duration::from_millis) {
+        for (gap_ms, misses, paced, lagged, produce_p99_ns) in [
+            (20, 93, 3570, 312, 3_721_057),
+            (25, 140, 4080, 240, 3_666_949),
+            (33, 136, 4556, 187, 3_688_795),
+        ] {
+            let gap = Duration::from_millis(gap_ms);
             let injection = Injection::jittered(gap, Duration::from_micros(300));
             let fixed = Sweep::run(rule, Beside::Animation, injection);
             let variable = Sweep::variable(rule, Beside::Animation, injection, COST_SEED);
@@ -1206,20 +1249,21 @@ fn variable_frame_cost_exposes_the_slack_cost_of_pacing_a_slow_hover() {
                 );
             }
             assert_eq!(fixed.modeled_compositor_misses, 0);
-            // These are regression fences, not the input latency SLA:
-            // paced frames may exhaust their slack when work spikes above
-            // the prior p95. The 5% compositor-miss fence is sensitive:
-            // reverting K2-1's handoff/acquire reserve trips it. Physical
-            // vsync misses are exactly zero in this deterministic model.
-            assert!(variable.modeled_compositor_misses * 20 <= variable.measured_frames);
+            // Exact deterministic fences, not a hardware latency SLA.
+            // Retain HEAD's 93/140/136 compositor misses: the narrowed pacing
+            // window was rejected for input-lag regressions on irregular
+            // cadences. Work over p95 consumes the compositor reserve.
+            assert_eq!(variable.modeled_compositor_misses, misses);
+            assert_eq!(variable.paced_registration_frames, paced);
+            assert_eq!(variable.measured_frames, 6_120);
             assert_eq!(fixed.missed_vsyncs, 0);
             assert_eq!(variable.missed_vsyncs, 0);
-            // Measured lag is 11.8–12.2% and p99 is 3.67–3.72 ms. Bound
-            // each at roughly 1.25 times its measured maximum; the median
-            // is exactly zero in this deterministic model.
-            assert!(variable.lagged * 100 <= variable.pooled.len() * 15);
+            assert_eq!(variable.lagged, lagged);
             assert_eq!(percentile(&variable.produce_delays, 0.50), Duration::ZERO);
-            assert!(percentile(&variable.produce_delays, 0.99) <= Duration::from_micros(4_650));
+            assert_eq!(
+                percentile(&variable.produce_delays, 0.99),
+                Duration::from_nanos(produce_p99_ns),
+            );
         }
     }
 }
@@ -1532,5 +1576,128 @@ fn two_reports_on_one_receipt_do_not_delay_the_next_slots_pointer() {
             assert_eq!(sim.parks, 0, "{context}");
             assert!(sim.published_per_slot().values().all(|n| *n == 1));
         }
+    }
+}
+
+/// Pacing measurement: identical pointer phases and cost permutations at hover
+/// and near-refresh cadences, under both input rules. This prints the table
+/// quantities without weakening the fixed-cost gates above.
+#[test]
+fn registration_pacing_variable_cost_comparison() {
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        for gap_us in [20_000, 25_000, 33_000, 6_000, 8_500, 12_000] {
+            let sweep = Sweep::variable(
+                rule,
+                Beside::Animation,
+                Injection::jittered(Duration::from_micros(gap_us), Duration::from_micros(300)),
+                0x4c32_5f63_6f73_7473,
+            );
+            eprintln!(
+                "K3_VARIABLE rule={rule:?} gap_us={gap_us} frames={} compositor_misses={} produce_p50_ns={} produce_p99_ns={} completion_p50_ns={} completion_p99_ns={} lagged={} events={} paced={}",
+                sweep.measured_frames,
+                sweep.modeled_compositor_misses,
+                percentile(&sweep.produce_delays, 0.50).as_nanos(),
+                percentile(&sweep.produce_delays, 0.99).as_nanos(),
+                sweep.p50().as_nanos(),
+                sweep.p99().as_nanos(),
+                sweep.lagged,
+                sweep.pooled.len(),
+                sweep.paced_registration_frames,
+            );
+        }
+    }
+}
+
+/// Carry the lag property, rather than the absolute K-latency SLA, across
+/// display grids. These are the existing four near/native-rate pointer
+/// families scaled with T: 1/2, 5/6, 1 and 25/24 of the display rate.
+#[test]
+fn pointer_lag_property_at_native_display_periods_with_head_exceptions() {
+    let mut failures = Vec::new();
+    for period in [T60, HZ_240, Duration::from_nanos(13_338_208)] {
+        for every in [period * 2, period * 6 / 5, period, period * 24 / 25] {
+            for jitter in [
+                Duration::ZERO,
+                Duration::from_micros(300),
+                Duration::from_millis(1),
+            ] {
+                for rule in [InputRule::LateLatch, InputRule::Bypass] {
+                    for beside in [Beside::Nothing, Beside::ContentFeed, Beside::Animation] {
+                        let injection = Injection::jittered(every, jitter);
+                        let sweep = Sweep::with_cost_seed(rule, beside, injection, None, period);
+                        let expected = native_lag_exception(period, rule, beside, injection);
+                        if sweep.lagged != expected {
+                            failures.push(format!("period {period:?}, {rule:?}, {beside:?}, {injection:?}: {} lagged != {expected}", sweep.lagged));
+                        }
+                        if expected > 0 {
+                            eprintln!(
+                                "HEAD_NATIVE_EXCEPTION {period:?} {rule:?} {beside:?} {injection:?}: {expected}/{}",
+                                sweep.pooled.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "native lag failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The zero-lag property failed on unmodified HEAD in these 13 of 216
+/// cases. Keep those measured exceptions exact and report the finding;
+/// changing K2's input rule is outside this package's scope.
+fn native_lag_exception(
+    period: Duration,
+    rule: InputRule,
+    beside: Beside,
+    injection: Injection,
+) -> usize {
+    if period == T60
+        && rule == InputRule::Bypass
+        && injection.every == period * 24 / 25
+        && injection.jitter == WORK
+    {
+        return 1;
+    }
+    if period == Duration::from_nanos(13_338_208) && beside == Beside::ContentFeed {
+        if injection.every == period * 2 {
+            return match injection.jitter.as_micros() {
+                0 => 130,
+                300 => 123,
+                1000 => 112,
+                _ => unreachable!(),
+            };
+        }
+        if injection.every == period * 6 / 5 {
+            return match injection.jitter.as_micros() {
+                0 => 0,
+                300 => 2,
+                1000 => 14,
+                _ => unreachable!(),
+            };
+        }
+    }
+    0
+}
+
+#[test]
+fn an_active_500_hz_pointer_survives_a_120_to_240_hz_period_change() {
+    for rule in [InputRule::LateLatch, InputRule::Bypass] {
+        let v0 = Instant::now() + Duration::from_millis(100);
+        let script = LinkScript::steady(v0, T120, 300).with_period_change(120, HZ_240);
+        let mut sim = Sim::new(script, SchedulerConfig::for_period(T120));
+        sim.sched.set_input_rule(rule);
+        sim.pointer_stream(sim.vsync(20), sim.vsync(260), Duration::from_millis(2));
+        sim.run_until(sim.vsync(280));
+        let slots = sim.published_per_slot();
+        assert!(slots.values().all(|count| *count == 1), "{rule:?}");
+        for slot in 22..260 {
+            assert_eq!(slots.get(&slot), Some(&1), "{rule:?}, slot {slot}");
+        }
+        assert_eq!(sim.parks, 0, "{rule:?}");
     }
 }

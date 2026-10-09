@@ -619,6 +619,7 @@ impl WindowTask {
                 },
             };
             if let Some(first) = first {
+                self.step.container.scheduler().resume_reclaim();
                 self.process_event_batch(first, now);
             }
             self.observe_wake(now);
@@ -640,12 +641,16 @@ impl WindowTask {
                 }
                 Decision::WaitUntil(at) => {
                     self.arm(at);
+                    self.step.container.scheduler().reclaim();
                     if !self.scheduler.wants_link() {
+                        self.step.container.scheduler().shrink_idle_capacity(now);
                         self.step.container.shrink_idle_capacity(now);
                     }
                 }
                 Decision::Idle => {
+                    self.step.container.scheduler().reclaim();
                     self.disarm();
+                    self.step.container.scheduler().shrink_idle_capacity(now);
                     self.step.container.shrink_idle_capacity(now);
                 }
             }
@@ -720,7 +725,8 @@ impl WindowTask {
         }
     }
 
-    /// Drain the wake bits into scheduler events.
+    /// Drain wake bits into scheduler events. RECLAIM carries no demand;
+    /// cancelled captures drop before waiting or after a producing frame.
     fn observe_wake(&mut self, now: Instant) {
         let reasons = self.wake.take();
         if reasons.is_empty() {
@@ -733,6 +739,14 @@ impl WindowTask {
                 reasons.contains(WakeReason::DEADLINE),
                 reasons.contains(WakeReason::RETRY),
             );
+        }
+        if reasons.contains(WakeReason::LINK)
+            || reasons.contains(WakeReason::DEADLINE)
+            || reasons.contains(WakeReason::PRESENTED)
+            || reasons.contains(WakeReason::RETRY)
+            || !reasons.lanes().is_empty()
+        {
+            self.step.container.scheduler().resume_reclaim();
         }
         // Only the armed deadline's own wake clears it. A deadline armed
         // earlier can come due after an iteration's take and before its
@@ -831,6 +845,7 @@ impl WindowTask {
             // the bits; `observe_registrations` also keeps them demand.
             return;
         }
+        let _reclaim = self._registry_shutdown.0.defer_reclaim();
         let outcome = self.step.run(produce, now);
         #[cfg(feature = "testing")]
         if let Some(probe) = &self.probe {

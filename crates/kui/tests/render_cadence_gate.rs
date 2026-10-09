@@ -51,6 +51,34 @@ fn run_samples_the_clock_once_per_iteration() {
         !run.contains("Instant::now()"),
         "WindowTask::run must read time only through its injected Clock"
     );
+    let binding = production(&src_root().join("scheduler/binding.rs"));
+    let reclaim = extract_function_body(&binding, "pub(crate) fn reclaim")
+        .expect("could not locate SchedulerBinding::reclaim");
+    assert!(
+        !reclaim.contains("clock.now()") && !reclaim.contains("shrink_idle_capacity"),
+        "maintenance must neither sample the clock nor lock the graveyard for shrink per slot"
+    );
+    let wait = extract_function_body(run, "Decision::WaitUntil(at) =>")
+        .expect("could not locate the WaitUntil arm");
+    let idle = extract_function_body(wait, "if !self.scheduler.wants_link()")
+        .expect("the WaitUntil arm must gate idle shrink on the stopped link");
+    assert!(idle.contains("scheduler().shrink_idle_capacity(now)"));
+    assert_eq!(
+        wait.matches("scheduler().shrink_idle_capacity(now)")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_frame_reclaim_guard_borrows_the_existing_shutdown_owner() {
+    let src = production(&src_root().join("app/window_task.rs"));
+    let produce = extract_function_body(&src, "fn produce(").expect("WindowTask::produce");
+    assert!(
+        !produce.contains("Arc::clone"),
+        "frame reclamation must borrow its existing owner"
+    );
+    assert!(produce.contains("self._registry_shutdown.0.defer_reclaim()"));
 }
 
 #[test]

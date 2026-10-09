@@ -13,7 +13,7 @@
 //!   labelled into the next slot rebuilds on its start, V(k+1), so a long
 //!   press due before V(k+1) fires in it (F-1);
 //! - a pointer at the refresh rate renders at once, while a pointer faster
-//!   than it (2 or more events in the previous slot) and content demand (a
+//!   than it (2 or more distinct receipts in the previous slot) and content demand (a
 //!   lane request, a state write through the `STATE` wake) produce at the
 //!   L(k) deadline the loop arms on its link;
 //! - while the pointer is active (an event in the previous two slots, or
@@ -39,14 +39,15 @@
 //! `metrics` on and off.
 #![cfg(feature = "testing")]
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use kui::app::testing::{LoopHarness, LoopHarnessConfig, ProbeState, ProducedFrame};
-use kui::app::wake::WakeSlot;
+use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{
     AnyView, Empty, EventTimestamp, InputEvent, InteractionModifiers, LayoutModifiers, RectView,
 };
@@ -54,7 +55,7 @@ use kui::composites::{PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
 use kui::input::{Modifiers, MouseButton};
 use kui::layout::Size;
-use kui::scheduler::FrameRegistration;
+use kui::scheduler::{FrameRegistration, SchedulerBinding};
 use kui::state::Observable;
 use kui::view_host::ViewFactory;
 use kui::{Reactive, ReactiveContext};
@@ -74,6 +75,17 @@ fn size() -> Size {
 
 fn empty() -> Box<dyn AnyView> {
     Box::new(Empty)
+}
+
+/// Polling and dropping a waiter observes pending reasons without taking
+/// them or sending a wake; pair it with the probe's locked parked snapshot.
+/// Polling may consume a stale notify permit; `wait` rechecks the reason bits.
+fn wake_slot_is_empty(wake: &WakeSlot) -> bool {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    std::pin::pin!(wake.wait())
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending()
 }
 
 /// Even `n`: a pointer move. Odd `n`: the pointer leaves the window, which
@@ -116,6 +128,8 @@ fn published(state: &ProbeState) -> Vec<ProducedFrame> {
 #[derive(Default)]
 struct ScriptState {
     running: bool,
+    starts: u64,
+    deadline_arms: u64,
     armed: Option<Instant>,
     period: Option<Duration>,
     /// Holds the loop inside its next `arm_deadline`, before the new
@@ -143,7 +157,9 @@ impl ScriptedLink {
 
 impl LinkControl for ScriptedLink {
     fn start(&self) {
-        self.lock().running = true;
+        let mut state = self.lock();
+        state.running = true;
+        state.starts += 1;
     }
 
     fn stop(&self) {
@@ -158,7 +174,9 @@ impl LinkControl for ScriptedLink {
                 .expect("the test waits for the re-arm");
             gate.release.recv().expect("the test releases the re-arm");
         }
-        self.lock().armed = Some(at);
+        let mut state = self.lock();
+        state.deadline_arms += 1;
+        state.armed = Some(at);
     }
 
     fn disarm_deadline(&self) {
@@ -174,6 +192,7 @@ impl LinkControl for ScriptedLink {
 /// `PERIOD` while the loop runs its link, armed deadlines fired when due.
 struct Manual {
     clock: Arc<ManualClock>,
+    wake: Arc<WakeSlot>,
     link: ScriptedLink,
     harness: LoopHarness,
     base: Instant,
@@ -204,7 +223,7 @@ impl Manual {
         let harness = LoopHarness::start(
             LoopHarnessConfig {
                 clock: clock.clone(),
-                wake,
+                wake: Arc::clone(&wake),
                 link: Box::new(link.clone()),
                 period,
                 size: size(),
@@ -212,15 +231,26 @@ impl Manual {
             },
             view,
         );
-        harness.settle(SETTLE);
-        Self {
+        let run = Self {
             clock,
+            wake,
             link,
             harness,
             base,
             next_tick: 1,
             period,
-        }
+        };
+        run.settle();
+        run
+    }
+
+    /// Wait for sent inputs and pending wake reasons to drain. The locked
+    /// predicate pairs the parked probe with the wake-slot observation.
+    fn settle(&self) -> ProbeState {
+        self.harness.settle(SETTLE);
+        self.harness.wait_until(SETTLE, |state| {
+            state.parked && wake_slot_is_empty(&self.wake)
+        })
     }
 
     fn now(&self) -> Instant {
@@ -242,7 +272,7 @@ impl Manual {
         };
         if let Some(at) = due {
             self.harness.fire_deadline(at);
-            self.harness.settle(SETTLE);
+            self.settle();
         }
         let tick_at = self.base + self.period * self.next_tick;
         if tick_at <= now {
@@ -253,7 +283,7 @@ impl Manual {
                     target: tick_at + self.period,
                     period: self.period,
                 });
-                self.harness.settle(SETTLE);
+                self.settle();
             }
         }
     }
@@ -278,7 +308,7 @@ impl Manual {
 
     fn send(&mut self, event: WindowEvent) {
         self.harness.send(event);
-        self.harness.settle(SETTLE);
+        self.settle();
     }
 
     /// Wait for the loop to handle a wake the test raised outside `send`,
@@ -299,7 +329,7 @@ impl Manual {
             .expect("the loop armed a deadline on its link");
         self.clock.set(at);
         self.harness.fire_deadline(at);
-        self.harness.settle(SETTLE);
+        self.settle();
         at
     }
 
@@ -1857,6 +1887,832 @@ fn an_essential_parked_deadline_publishes_once_without_starting_the_link() {
     assert!(frames[0].published);
     assert_eq!(after.parks - before.parks, 1);
     assert_eq!(after.link_ticks - before.link_ticks, 0);
+    assert!(!run.link.lock().running);
+    run.harness.shutdown();
+}
+
+/// Cancelled callbacks are host maintenance, including after the last frame
+/// and while hidden. The clock and link never advance during cancellation.
+fn k3_reclaim_without_frames(occluded: bool) {
+    const REGISTRATIONS: usize = 100_000;
+    const BATCH: usize = 256;
+    type Release = Arc<(Mutex<bool>, std::sync::Condvar)>;
+    struct ReleaseOnExit(Release);
+    impl Drop for ReleaseOnExit {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.0.1.notify_all();
+        }
+    }
+    struct CountDrop {
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        first_batch: Option<Release>,
+    }
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            if let Some(release) = &self.first_batch {
+                let (ready, changed) = &**release;
+                let guard = ready.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(
+                    changed
+                        .wait_while(guard, |ready| !*ready)
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
+            }
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let mut run = Manual::start(Box::new(empty));
+    run.send(WindowEvent::Occluded { occluded: true });
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let binding = Arc::clone(run.harness.scheduler());
+    // Hold the first host destruction until the whole first burst is dead.
+    // This establishes the measured 256 high-water mark independently of
+    // thread scheduling, without changing subsequent host service.
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _release_on_exit = ReleaseOnExit(Arc::clone(&release));
+    // Prepare live paused callbacks with the task free to process registration
+    // wakes. Cancelling an old paused handle must itself request maintenance.
+    let handles: Vec<_> = (0..REGISTRATIONS)
+        .map(|index| {
+            let capture = CountDrop {
+                dropped: Arc::clone(&dropped),
+                first_batch: (index < BATCH).then(|| Arc::clone(&release)),
+            };
+            let handle = binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&capture);
+                panic!("a paused callback must never fire");
+            });
+            handle.pause();
+            handle
+        })
+        .collect();
+    if !occluded {
+        run.send(WindowEvent::Occluded { occluded: false });
+        run.steps(40);
+    }
+    let before = run.harness.settle(SETTLE);
+    assert!(!run.link.lock().running);
+    let link_starts = run.link.lock().starts;
+    let deadline_arms = run.link.lock().deadline_arms;
+    let mut cancelled = 0;
+    let mut high_water = 0;
+    let mut batch = Vec::with_capacity(BATCH);
+    for handle in handles {
+        batch.push(handle);
+        if batch.len() == BATCH || cancelled + batch.len() == REGISTRATIONS {
+            cancelled += batch.len();
+            batch.clear();
+            high_water = high_water.max(cancelled - dropped.load(Ordering::SeqCst));
+            if cancelled == BATCH {
+                *release.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                release.1.notify_all();
+            }
+            run.harness.wait_until(SETTLE, |state| {
+                state.parked && dropped.load(Ordering::SeqCst) == cancelled
+            });
+            assert_eq!(dropped.load(Ordering::SeqCst), cancelled);
+            assert!(!run.link.lock().running, "reclaim started the display link");
+            assert_eq!(
+                run.link.lock().armed,
+                None,
+                "reclaim armed a deadline during the run"
+            );
+        }
+    }
+    let after = run.harness.settle(SETTLE);
+    assert_eq!(
+        after.frames.len(),
+        before.frames.len(),
+        "reclaim produced a frame"
+    );
+    assert_eq!(dropped.load(Ordering::SeqCst), REGISTRATIONS);
+    assert_eq!(
+        high_water, BATCH,
+        "measured peak of cancelled, still-retained captures"
+    );
+    assert_eq!(
+        run.link.lock().starts,
+        link_starts,
+        "reclaim must never start the link"
+    );
+    assert_eq!(run.link.lock().armed, None, "reclaim armed a deadline");
+    assert_eq!(
+        run.link.lock().deadline_arms,
+        deadline_arms,
+        "reclaim transiently armed a deadline"
+    );
+    run.harness.shutdown();
+}
+
+#[test]
+fn k3_idle_window_reclaims_cancelled_callbacks_without_frames() {
+    k3_reclaim_without_frames(false);
+}
+
+#[test]
+fn k3_occluded_window_reclaims_cancelled_callbacks_without_frames() {
+    k3_reclaim_without_frames(true);
+}
+
+/// An input handler's cancellation must be destroyed after the input frame.
+#[test]
+fn k3_input_frame_precedes_cancelled_capture_destruction() {
+    struct AtDrop {
+        builds: Arc<AtomicU32>,
+        seen: Arc<AtomicU32>,
+    }
+    impl Drop for AtDrop {
+        fn drop(&mut self) {
+            self.seen
+                .store(self.builds.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+    let value = Observable::new(0_u32);
+    let read = value.clone();
+    let builds = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&builds);
+    let held = Arc::new(Mutex::new(None::<FrameRegistration>));
+    let handler_held = Arc::clone(&held);
+    let mut run = Manual::start(Box::new(move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            let _ = ctx.read(&read);
+            counter.fetch_add(1, Ordering::SeqCst);
+            let held = Arc::clone(&handler_held);
+            let value = value.clone();
+            RectView::new()
+                .frame_size(100.0, 100.0)
+                .on_hover(move |inside| {
+                    if inside {
+                        drop(held.lock().unwrap_or_else(PoisonError::into_inner).take());
+                        value.set(1);
+                    }
+                })
+        })) as Box<dyn AnyView>
+    }));
+    // Registration is initially active: hide the window until the handle is
+    // paused and installed, so a setup frame cannot consume the input's slot.
+    run.send(WindowEvent::Occluded { occluded: true });
+    let seen = Arc::new(AtomicU32::new(0));
+    let capture = AtDrop {
+        builds: Arc::clone(&builds),
+        seen: Arc::clone(&seen),
+    };
+    let handle =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Break
+            });
+    handle.pause();
+    *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(40);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "the paused capture survives until the input handler cancels it"
+    );
+    let before = builds.load(Ordering::SeqCst);
+    run.send(pointer(run.now(), 0));
+    run.harness.wait_until(SETTLE, |state| {
+        state.parked && seen.load(Ordering::SeqCst) > 0
+    });
+    assert_eq!(builds.load(Ordering::SeqCst), before + 1);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        before + 1,
+        "reclaim delayed the due input frame"
+    );
+    run.harness.shutdown();
+}
+
+/// This uses the actual WindowTask::produce guard, not a hand-built scope.
+fn k3_rebuild_churn_counts(churn: bool, stale_reclaim: bool) -> (u64, u64, usize) {
+    const FRAMES: u32 = 16;
+    let value = Observable::new(0_u32);
+    let read = value.clone();
+    let binding = Arc::new(Mutex::new(std::sync::Weak::<SchedulerBinding>::new()));
+    let in_view = Arc::clone(&binding);
+    let dropped = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&dropped);
+    struct Count(Arc<AtomicU32>);
+    impl Drop for Count {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let wake = WakeSlot::new();
+    let view_wake = Arc::clone(&wake);
+    let mut run = Manual::start_with(
+        Box::new(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                let _ = ctx.read(&read);
+                if stale_reclaim {
+                    view_wake.signal(WakeReason::RECLAIM);
+                }
+                if churn
+                    && let Some(binding) = in_view
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .upgrade()
+                {
+                    let capture = Count(Arc::clone(&counter));
+                    drop(
+                        binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                            std::hint::black_box(&capture);
+                            ControlFlow::Break
+                        }),
+                    );
+                }
+                Empty
+            })) as Box<dyn AnyView>
+        }),
+        wake,
+        Duration::ZERO,
+    );
+    *binding.lock().unwrap_or_else(PoisonError::into_inner) =
+        Arc::downgrade(run.harness.scheduler());
+    run.steps(40);
+    let before = run.harness.probe();
+    for frame in 1..=FRAMES {
+        let parks = run.harness.probe().parks;
+        value.set(frame);
+        run.parked_after(parks);
+        run.steps(16);
+        if churn {
+            assert_eq!(dropped.load(Ordering::SeqCst), frame);
+        }
+    }
+    let after = run.harness.probe();
+    let counts = (
+        after.wakes - before.wakes,
+        after.iterations - before.iterations,
+        after.frames.len() - before.frames.len(),
+    );
+    assert_eq!(counts.2, FRAMES as usize);
+    run.harness.shutdown();
+    counts
+}
+
+#[test]
+fn k3_rebuild_churn_has_baseline_wakes_and_iterations() {
+    assert_eq!(
+        k3_rebuild_churn_counts(true, false),
+        k3_rebuild_churn_counts(false, false)
+    );
+}
+
+#[test]
+fn k3_destructor_registration_chain_parks_after_bounded_generations() {
+    struct Chain {
+        binding: std::sync::Weak<SchedulerBinding>,
+        dropped: Arc<AtomicU32>,
+        enabled: Arc<AtomicBool>,
+    }
+    impl Drop for Chain {
+        fn drop(&mut self) {
+            let count = self.dropped.fetch_add(1, Ordering::SeqCst) + 1;
+            if !self.enabled.load(Ordering::SeqCst) || count >= 100 {
+                return;
+            }
+            let Some(binding) = self.binding.upgrade() else {
+                return;
+            };
+            let next = Self {
+                binding: self.binding.clone(),
+                dropped: Arc::clone(&self.dropped),
+                enabled: Arc::clone(&self.enabled),
+            };
+            drop(
+                binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&next);
+                    ControlFlow::Break
+                }),
+            );
+        }
+    }
+    let wake = WakeSlot::new();
+    let mut run = Manual::start_with(Box::new(empty), Arc::clone(&wake), Duration::ZERO);
+    run.steps(40);
+    let before = run.settle();
+    let dropped = Arc::new(AtomicU32::new(0));
+    let enabled = Arc::new(AtomicBool::new(true));
+    let capture = Chain {
+        binding: Arc::downgrade(run.harness.scheduler()),
+        dropped: Arc::clone(&dropped),
+        enabled: Arc::clone(&enabled),
+    };
+    drop(
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Break
+            }),
+    );
+    let observed = Cell::new(0);
+    let after = run.harness.wait_until(SETTLE, |state| {
+        let count = dropped.load(Ordering::SeqCst);
+        if state.parked && count >= 16 && wake_slot_is_empty(&wake) {
+            // The probe lock prevents the next loop iteration from starting
+            // between the measured count and disabling further replication.
+            observed.set(count);
+            enabled.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    });
+    assert_eq!(
+        observed.get(),
+        16,
+        "destructor generations kept the idle task hot"
+    );
+    assert!(after.parked);
+    assert_eq!(after.frames.len(), before.frames.len());
+    assert!(after.iterations - before.iterations <= 18);
+    assert!(!run.link.lock().running);
+    assert_eq!(run.link.lock().armed, None);
+    run.harness.shutdown();
+}
+
+#[test]
+fn k3f2_a_preexisting_40_chain_drains_in_an_idle_window() {
+    struct Capture {
+        next: Option<FrameRegistration>,
+        dropped: Arc<AtomicU32>,
+    }
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+            drop(self.next.take());
+        }
+    }
+    let wake = WakeSlot::new();
+    let mut run = Manual::start_with(Box::new(empty), Arc::clone(&wake), Duration::ZERO);
+    run.send(WindowEvent::Occluded { occluded: true });
+    let dropped = Arc::new(AtomicU32::new(0));
+    let mut head = None;
+    for _ in 0..40 {
+        let capture = Capture {
+            next: head.take(),
+            dropped: Arc::clone(&dropped),
+        };
+        let handle =
+            run.harness
+                .scheduler()
+                .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&capture);
+                    panic!("paused registration fired")
+                });
+        handle.pause();
+        head = Some(handle);
+    }
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(40);
+    let before = run.settle();
+    let starts = run.link.lock().starts;
+    let arms = run.link.lock().deadline_arms;
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    assert_eq!(run.link.lock().armed, None);
+    drop(head);
+    let observed = Cell::new(0);
+    let after = run.harness.wait_until(SETTLE, |state| {
+        let count = dropped.load(Ordering::SeqCst);
+        if state.parked
+            && wake_slot_is_empty(&wake)
+            && (count == 40 || state.iterations > before.iterations)
+        {
+            observed.set(count);
+            true
+        } else {
+            false
+        }
+    });
+    assert_eq!(
+        observed.get(),
+        40,
+        "an idle ownership chain must drain completely"
+    );
+    assert!(after.iterations - before.iterations <= 41);
+    assert_eq!(after.events_processed, before.events_processed);
+    assert_eq!(after.frames.len(), before.frames.len());
+    assert_eq!(run.link.lock().starts, starts);
+    assert_eq!(run.link.lock().deadline_arms, arms);
+    assert_eq!(run.link.lock().armed, None);
+    assert!(!run.link.lock().running);
+    eprintln!(
+        "K3F2 pre-existing real-loop chain: {} passes",
+        after.iterations - before.iterations
+    );
+    run.harness.shutdown();
+}
+
+#[test]
+fn k3f2_wait_until_arms_before_reclaim_and_reobserves_destructor_registrations() {
+    struct Block {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Drop for Block {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(SETTLE);
+        }
+    }
+    struct Register {
+        binding: std::sync::Weak<SchedulerBinding>,
+        link: ScriptedLink,
+        armed_when_dropped: Arc<Mutex<Option<Instant>>>,
+        handle: Arc<Mutex<Option<FrameRegistration>>>,
+        fired: Arc<Mutex<Vec<Instant>>>,
+    }
+    impl Drop for Register {
+        fn drop(&mut self) {
+            *self.armed_when_dropped.lock().unwrap() = self.link.lock().armed;
+            let Some(binding) = self.binding.upgrade() else {
+                return;
+            };
+            let fired = Arc::clone(&self.fired);
+            *self.handle.lock().unwrap() =
+                Some(
+                    binding.on_frame(Lane::Paint, Activity::Essential, None, move |info| {
+                        fired.lock().unwrap().push(info.now);
+                        ControlFlow::Continue
+                    }),
+                );
+        }
+    }
+    let wake = WakeSlot::new();
+    let mut run = Manual::start_with(Box::new(empty), Arc::clone(&wake), Duration::ZERO);
+    run.send(WindowEvent::Occluded { occluded: true });
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let block = Block {
+        entered: entered_tx,
+        release: release_rx,
+    };
+    let blocker =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&block);
+                ControlFlow::Break
+            });
+    blocker.pause();
+    let armed_when_dropped = Arc::new(Mutex::new(None));
+    let handle = Arc::new(Mutex::new(None));
+    let fired = Arc::new(Mutex::new(Vec::new()));
+    let register = Register {
+        binding: Arc::downgrade(run.harness.scheduler()),
+        link: run.link.clone(),
+        armed_when_dropped: Arc::clone(&armed_when_dropped),
+        handle: Arc::clone(&handle),
+        fired: Arc::clone(&fired),
+    };
+    let doomed =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&register);
+                ControlFlow::Break
+            });
+    doomed.pause();
+    let deadline_registration =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Break
+            });
+    deadline_registration.pause();
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(40);
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(401, 300, 1.0),
+    });
+    let before = run.harness.probe();
+    let deadline = run.now() + Duration::from_millis(100);
+    // Hold the idle pass after its snapshot, so both the new deadline and
+    // the second cancellation are visible together on its next iteration.
+    drop(blocker);
+    entered_rx
+        .recv_timeout(SETTLE)
+        .expect("idle reclaim entered");
+    deadline_registration.resume_at(deadline);
+    drop(doomed);
+    release_tx.send(()).unwrap();
+    run.harness.wait_until(SETTLE, |state| {
+        state.parked && handle.lock().unwrap().is_some() && wake_slot_is_empty(&wake)
+    });
+    assert_eq!(
+        *armed_when_dropped.lock().unwrap(),
+        Some(deadline),
+        "the WaitUntil deadline must be armed before any user destructor runs"
+    );
+    assert_eq!(run.harness.probe().frames.len(), before.frames.len());
+    assert!(
+        fired.lock().unwrap().is_empty(),
+        "the current slot is already taken"
+    );
+    // Restarting the stopped link first waits out this extrapolated slot's
+    // 250 us entry tolerance, then observes that the resize consumed it.
+    assert_eq!(
+        run.fire_armed(),
+        run.base + PERIOD * 5 + Duration::from_micros(250)
+    );
+    assert!(fired.lock().unwrap().is_empty());
+    assert_eq!(
+        run.link.lock().armed,
+        Some(run.base + PERIOD * 6 + Duration::from_micros(250))
+    );
+    run.step_to_next_tick();
+    assert_eq!(*fired.lock().unwrap(), vec![run.now()]);
+    assert_eq!(run.harness.probe().frames.len(), before.frames.len() + 1);
+    assert_eq!(
+        run.link.lock().armed,
+        Some(run.now() + PERIOD + PERIOD / 4),
+        "STATE replaced the distant deadline with the continuing registration's next-slot backup"
+    );
+    run.harness.shutdown();
+}
+
+#[test]
+fn k3_one_cancellation_under_100000_live_paused_registrations_takes_one_iteration() {
+    let mut run = Manual::start(Box::new(empty));
+    run.send(WindowEvent::Occluded { occluded: true });
+    let dropped = Arc::new(AtomicBool::new(false));
+    struct Flag(Arc<AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let capture = Flag(Arc::clone(&dropped));
+    let cancelled =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&capture);
+                panic!("paused registration fired");
+            });
+    cancelled.pause();
+    let live: Vec<_> = (0..100_000)
+        .map(|_| {
+            let handle =
+                run.harness
+                    .scheduler()
+                    .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                        panic!("paused registration fired");
+                    });
+            handle.pause();
+            handle
+        })
+        .collect();
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(40);
+    let before = run.harness.probe();
+    drop(cancelled);
+    let after = run.harness.wait_until(SETTLE, |state| {
+        state.parked && dropped.load(Ordering::SeqCst)
+    });
+    assert_eq!(after.iterations - before.iterations, 1);
+    assert_eq!(after.wakes - before.wakes, 1);
+    assert_eq!(after.parks - before.parks, 1);
+    assert_eq!(after.frames.len(), before.frames.len());
+    assert_eq!(run.link.lock().armed, None);
+    assert!(!run.link.lock().running);
+    // Teardown owns these still-live registrations; cancellation is not part
+    // of the counted maintenance interval.
+    run.harness.shutdown();
+    drop(live);
+}
+
+#[test]
+fn k3_reclaim_bit_left_by_a_frame_is_consumed_in_its_postproduce_iteration() {
+    let baseline = k3_rebuild_churn_counts(false, false);
+    let leftover = k3_rebuild_churn_counts(false, true);
+    assert_eq!(leftover.2, baseline.2);
+    assert_eq!(
+        leftover.1, baseline.1,
+        "one ordinary post-produce iteration drains the bit"
+    );
+    assert_eq!(leftover.0, baseline.0 + baseline.2 as u64);
+}
+
+/// A burst of B cancellations beneath L live paused registrations on the real loop.
+/// Each of the ceil(B/256) continuation iterations also walks the slab in
+/// `next_registration_wake`, so the host
+/// cost is O(B*L/256) even though the DIRTY scan runs once. Reports
+/// iterations, wakes and wall time for (B, L) in {(100k, 0), (100k, 16k),
+/// (100k, 100k)}.
+///
+/// Run: `cargo test --offline --locked -p kui --features testing
+/// --test loop_t0_integration large_cancellation_backlog_beneath_live_registrations
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore = "explicit real-loop cancellation backlog timing study"]
+fn large_cancellation_backlog_beneath_live_registrations() {
+    struct BacklogDropCount(Arc<AtomicUsize>);
+    impl Drop for BacklogDropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    for (burst, live) in [
+        (100_000usize, 0usize),
+        (100_000, 16_384),
+        (100_000, 100_000),
+    ] {
+        let mut run = Manual::start(Box::new(empty));
+        run.send(WindowEvent::Occluded { occluded: true });
+        let binding = Arc::clone(run.harness.scheduler());
+        let live_handles: Vec<_> = (0..live)
+            .map(|_| {
+                let h = binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                    panic!("paused fired")
+                });
+                h.pause();
+                h
+            })
+            .collect();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let doomed: Vec<_> = (0..burst)
+            .map(|_| {
+                let flag = BacklogDropCount(Arc::clone(&dropped));
+                let h = binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&flag);
+                    panic!("paused fired")
+                });
+                h.pause();
+                h
+            })
+            .collect();
+        let before = run.settle();
+        let t = Instant::now();
+        drop(doomed);
+        let after = run.harness.wait_until(SETTLE, |s: &ProbeState| {
+            s.parked && dropped.load(Ordering::SeqCst) == burst && wake_slot_is_empty(&run.wake)
+        });
+        let wall = t.elapsed();
+        let (starts, arms) = {
+            let state = run.link.lock();
+            (state.starts, state.deadline_arms)
+        };
+        eprintln!(
+            concat!(
+                "cancellation backlog burst={} live={}: iterations={} wakes={} parks={} ",
+                "wall={:?} frames={} link_starts={} arms={}"
+            ),
+            burst,
+            live,
+            after.iterations - before.iterations,
+            after.wakes - before.wakes,
+            after.parks - before.parks,
+            wall,
+            after.frames.len() - before.frames.len(),
+            starts,
+            arms,
+        );
+        assert_eq!(after.frames.len(), before.frames.len());
+        run.harness.shutdown();
+        drop(live_handles);
+    }
+}
+
+/// Outside activity grants a parked self-replicating chain a fresh budget:
+/// an input event, a frame request and cancellation from another thread.
+#[test]
+fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation() {
+    struct Chain {
+        binding: std::sync::Weak<SchedulerBinding>,
+        generations: Arc<AtomicU32>,
+        enabled: Arc<AtomicBool>,
+    }
+    impl Drop for Chain {
+        fn drop(&mut self) {
+            self.generations.fetch_add(1, Ordering::SeqCst);
+            if !self.enabled.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(binding) = self.binding.upgrade() else {
+                return;
+            };
+            let next = Self {
+                binding: self.binding.clone(),
+                generations: Arc::clone(&self.generations),
+                enabled: Arc::clone(&self.enabled),
+            };
+            drop(
+                binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    std::hint::black_box(&next);
+                    ControlFlow::Break
+                }),
+            );
+        }
+    }
+
+    // Read the count while holding the same probe lock as the parked state,
+    // before a later wake can begin the next iteration. On the last snapshot,
+    // disable replication under that lock too.
+    fn snapshot(
+        run: &Manual,
+        generations: &AtomicU32,
+        minimum: u32,
+        disable: Option<&AtomicBool>,
+    ) -> (ProbeState, u32) {
+        let observed = Cell::new(0);
+        let state = run.harness.wait_until(SETTLE, |state| {
+            let count = generations.load(Ordering::SeqCst);
+            if state.parked && count >= minimum && wake_slot_is_empty(&run.wake) {
+                observed.set(count);
+                if let Some(enabled) = disable {
+                    enabled.store(false, Ordering::SeqCst);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        (state, observed.get())
+    }
+
+    let mut run = Manual::start(Box::new(empty));
+    let victim = run
+        .harness
+        .scheduler()
+        .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+            ControlFlow::Break
+        });
+    victim.pause();
+    run.steps(40);
+    let generations = Arc::new(AtomicU32::new(0));
+    let enabled = Arc::new(AtomicBool::new(true));
+    let capture = Chain {
+        binding: Arc::downgrade(run.harness.scheduler()),
+        generations: Arc::clone(&generations),
+        enabled: Arc::clone(&enabled),
+    };
+    drop(
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&capture);
+                ControlFlow::Break
+            }),
+    );
+    let (before, initial) = snapshot(&run, &generations, 16, None);
+    assert_eq!(initial, 16, "parked at the cap");
+
+    run.send(pointer(run.now(), 0));
+    let (after_input, input_generations) = snapshot(&run, &generations, initial + 16, None);
+    assert_eq!(
+        input_generations,
+        initial + 1 + 16,
+        "the input frame sweeps once, then grants 16 creating passes"
+    );
+
+    let binding = Arc::clone(run.harness.scheduler());
+    std::thread::spawn(move || binding.request_frame(Lane::Paint))
+        .join()
+        .unwrap();
+    let (request, request_generations) = snapshot(&run, &generations, input_generations + 16, None);
+    assert_eq!(request_generations, input_generations + 16);
+    // The request is content demand: fire its latch, then stop the idle link.
+    // Every delivered tick/deadline grants 16 passes; a full-frame sweep adds one.
+    run.steps(40);
+    let (after_frame, frame_generations) = snapshot(&run, &generations, request_generations, None);
+    let subsequent_activity =
+        after_frame.link_ticks - request.link_ticks + after_frame.deadlines - request.deadlines;
+    assert_eq!(
+        u64::from(frame_generations - request_generations),
+        subsequent_activity * 16
+            + u64::try_from(after_frame.frames.len() - request.frames.len()).unwrap()
+    );
+
+    // A pre-existing paused registration avoids a registration STATE wake
+    // granting another budget before the cancellation being measured.
+    std::thread::spawn(move || drop(victim)).join().unwrap();
+    let (after_cancel, cancel_generations) =
+        snapshot(&run, &generations, frame_generations + 16, Some(&enabled));
+    assert_eq!(cancel_generations, frame_generations + 16);
+    eprintln!(
+        concat!(
+            "parked chain rearm: input -> {} (iters {}), request -> {} ",
+            "(iters {}, frames {}), external cancel -> {} (iters {})"
+        ),
+        input_generations,
+        after_input.iterations - before.iterations,
+        frame_generations,
+        after_frame.iterations - after_input.iterations,
+        after_frame.frames.len() - after_input.frames.len(),
+        cancel_generations,
+        after_cancel.iterations - after_frame.iterations,
+    );
+    assert!(after_cancel.parked);
+    assert_eq!(run.link.lock().armed, None);
     assert!(!run.link.lock().running);
     run.harness.shutdown();
 }

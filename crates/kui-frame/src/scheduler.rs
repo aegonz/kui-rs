@@ -30,9 +30,9 @@
 //!   take three envelopes of its recent jitter, and the window opens no
 //!   later than T after the event, since the pointer may speed up. Under
 //!   LateLatch, while the pointer is faster than the refresh rate (2 or
-//!   more events in the previous slot), the slot's frame waits for L(k) and
-//!   takes the newest event; Bypass never late-latches. Content-only demand
-//!   also produces at L(k). Registration-driven frames produce at the tick,
+//!   more distinct receipts in the previous slot), the slot's frame waits for
+//!   L(k) and takes the newest event; Bypass never late-latches. Content-only
+//!   demand also produces at L(k). Registration-driven frames produce at the tick,
 //!   and at L(k) while the pointer is active (an event in the previous two
 //!   slots, or its next event may land before L(k)), under either input
 //!   rule: a pointer event before L(k) then produces at once, in a frame
@@ -115,11 +115,12 @@ const PAUSE_GAPS: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputRule {
     /// ADR-047 rule 3: late-latch at L(k) only while the pointer is faster
-    /// than the refresh rate (2 or more events in the previous slot).
+    /// than the refresh rate (2 or more distinct receipts in the previous slot).
     /// Otherwise a pointer event produces at once when its slot is free,
-    /// since waiting for L(k) would only age it. It waits there only while
-    /// the pointer's cadence is well faster than the refresh rate too (a
-    /// smoothed gap under 7/8 T) and its successor may land in that slot
+    /// since waiting for L(k) would only age it. It waits there only after a
+    /// non-quiet slot and while the pointer's cadence is well faster than the
+    /// refresh rate too (a smoothed gap under 7/8 T) and its successor may
+    /// land in that slot
     /// before L(k), which the successor would otherwise find taken. As under
     /// `Bypass`, an event whose slot another frame took waits for such a
     /// successor.
@@ -144,6 +145,8 @@ pub struct SchedulerConfig {
     /// The WindowServer latch reserve m. [`FrameScheduler::new`] raises a
     /// smaller value to [`LATCH_RESERVE`] (ADR-047: m ≥ 1.5 ms).
     /// L(k) and the pipelining test add h + a to it ([`latch_reserve`], rule R1).
+    /// Stage budgets remain based on the fixed [`LATCH_RESERVE`]; they do not
+    /// shrink when this configured reserve increases.
     pub latch_reserve: Duration,
     /// Whether registration-only frames may pipeline.
     pub pipelining: bool,

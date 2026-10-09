@@ -23,11 +23,13 @@ pub const MIN_STAGE_COST_SAMPLES: usize = 8;
 /// The handoff and drawable-acquire budgets, h ≤ 0.1 ms and a ≤ 0.2 ms
 /// (frame-budget model §2.2). They are absolute, like m.
 ///
-/// No host measures them into `SchedulerEvent::StageCosts`. h is the
+/// No host reports them as separate `SchedulerEvent::StageCosts` components.
+/// h is the
 /// publish → render-thread wake, and a is the render thread's drawable
-/// acquire between that wake and its take of the newest publication,
-/// which r (measured from the take) excludes. The late latch reserves
-/// them instead ([`latch_reserve`]).
+/// acquire. Once the present path acquires before taking the newest
+/// publication, r (measured from the take) excludes a. On the current path
+/// acquire is still inside r, so reserving a as well is conservative.
+/// The late latch reserves h and a ([`latch_reserve`]).
 pub const HANDOFF_AND_ACQUIRE: Duration = Duration::from_micros(300);
 
 /// u + r + g at the reference period (ADR-047: 6.5 ms).
