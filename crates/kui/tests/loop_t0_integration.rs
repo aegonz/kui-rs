@@ -2195,8 +2195,9 @@ fn k3_destructor_registration_chain_parks_after_bounded_generations() {
     }
     let wake = WakeSlot::new();
     let mut run = Manual::start_with(Box::new(empty), Arc::clone(&wake), Duration::ZERO);
-    run.steps(40);
-    let before = run.settle();
+    // Hide the initially active head until it is paused, so registration's
+    // STATE wake cannot produce a setup frame and reset the generation count.
+    run.send(WindowEvent::Occluded { occluded: true });
     let dropped = Arc::new(AtomicU32::new(0));
     let enabled = Arc::new(AtomicBool::new(true));
     let capture = Chain {
@@ -2204,14 +2205,19 @@ fn k3_destructor_registration_chain_parks_after_bounded_generations() {
         dropped: Arc::clone(&dropped),
         enabled: Arc::clone(&enabled),
     };
-    drop(
+    let head =
         run.harness
             .scheduler()
             .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
                 std::hint::black_box(&capture);
                 ControlFlow::Break
-            }),
-    );
+            });
+    head.pause();
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(40);
+    let before = run.settle();
+    // Dropping the paused head sends only RECLAIM after setup has settled.
+    drop(head);
     let observed = Cell::new(0);
     let after = run.harness.wait_until(SETTLE, |state| {
         let count = dropped.load(Ordering::SeqCst);
@@ -2640,31 +2646,34 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
     }
 
     let mut run = Manual::start(Box::new(empty));
-    let victim = run
-        .harness
-        .scheduler()
-        .on_frame(Lane::Paint, Activity::Essential, None, |_| {
-            ControlFlow::Break
-        });
+    // Pause both handles while hidden: an initially active head must not
+    // produce a setup frame before its cancellation reaches the host.
+    run.send(WindowEvent::Occluded { occluded: true });
+    let binding = Arc::clone(run.harness.scheduler());
+    let victim = binding.on_frame(Lane::Paint, Activity::Essential, None, |_| {
+        ControlFlow::Break
+    });
     victim.pause();
-    run.steps(40);
     let generations = Arc::new(AtomicU32::new(0));
     let enabled = Arc::new(AtomicBool::new(true));
     let capture = Chain {
-        binding: Arc::downgrade(run.harness.scheduler()),
+        binding: Arc::downgrade(&binding),
         generations: Arc::clone(&generations),
         enabled: Arc::clone(&enabled),
     };
-    drop(
-        run.harness
-            .scheduler()
-            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
-                std::hint::black_box(&capture);
-                ControlFlow::Break
-            }),
-    );
-    let (before, initial) = snapshot(&run, &generations, 16, None);
+    let head = binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+        std::hint::black_box(&capture);
+        ControlFlow::Break
+    });
+    head.pause();
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(40);
+    let before = run.settle();
+    // Dropping the paused head sends only RECLAIM, preserving the free slot.
+    drop(head);
+    let (parked, initial) = snapshot(&run, &generations, 16, None);
     assert_eq!(initial, 16, "parked at the cap");
+    assert_eq!(parked.frames.len(), before.frames.len());
 
     run.send(pointer(run.now(), 0));
     let (after_input, input_generations) = snapshot(&run, &generations, initial + 16, None);
@@ -2674,7 +2683,6 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
         "the input frame sweeps once, then grants 16 creating passes"
     );
 
-    let binding = Arc::clone(run.harness.scheduler());
     std::thread::spawn(move || binding.request_frame(Lane::Paint))
         .join()
         .unwrap();
@@ -2704,7 +2712,7 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
             "(iters {}, frames {}), external cancel -> {} (iters {})"
         ),
         input_generations,
-        after_input.iterations - before.iterations,
+        after_input.iterations - parked.iterations,
         frame_generations,
         after_frame.iterations - after_input.iterations,
         after_frame.frames.len() - after_input.frames.len(),
