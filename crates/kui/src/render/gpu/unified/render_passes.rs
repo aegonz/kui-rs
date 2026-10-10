@@ -785,7 +785,11 @@ impl UnifiedRenderer {
             );
             let Some(entry) = entry else { continue };
             entry.copies_pending = false;
-            let record_started = self.population_gate.now();
+            // The recording is timed for a population the gate learns
+            // from, and the clock is read for no other.
+            let sample = copy
+                .sample
+                .map(|sample| (sample, self.population_gate.now()));
             self.boundary_buffers.copy_into_blocks(
                 encoder,
                 copy,
@@ -795,7 +799,7 @@ impl UnifiedRenderer {
             #[cfg(test)]
             self.population_gate
                 .worked(super::population_gate::Work::Copies);
-            if let Some((upload, prepared)) = copy.sample {
+            if let Some(((upload, prepared), record_started)) = sample {
                 let recorded = self
                     .population_gate
                     .now()

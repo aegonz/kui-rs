@@ -112,6 +112,9 @@ pub(super) struct PopulationGate {
     /// The last upload [`Self::record`] was handed, and what it took.
     #[cfg(test)]
     last_sample: Option<(Upload, Duration)>,
+    /// How many times [`Self::now`] has been asked for the time.
+    #[cfg(test)]
+    clock_reads: std::sync::atomic::AtomicU64,
 }
 
 /// A clock a test holds still ([`PopulationGate::stop_clock`]; PF-20). It
@@ -240,6 +243,8 @@ impl PopulationGate {
             stopped_clock: None,
             #[cfg(test)]
             last_sample: None,
+            #[cfg(test)]
+            clock_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -290,10 +295,21 @@ impl PopulationGate {
     /// around the work a population is measured by: the wall clock.
     pub(super) fn now(&self) -> Instant {
         #[cfg(test)]
-        if let Some(clock) = self.stopped_clock {
-            return clock.now;
+        {
+            self.clock_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(clock) = self.stopped_clock {
+                return clock.now;
+            }
         }
         Instant::now()
+    }
+
+    /// How many times [`Self::now`] has been asked for the time, stopped
+    /// clock or not: each is a read of the wall clock outside a test.
+    #[cfg(test)]
+    pub(super) fn clock_reads(&self) -> u64 {
+        self.clock_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Hold the gate's clock at `at` (PF-20): [`Self::now`] reads `at`
