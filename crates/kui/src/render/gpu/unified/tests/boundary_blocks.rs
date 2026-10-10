@@ -616,8 +616,18 @@ fn a_recapture_allocates_no_segment_list() {
                 let other = hit_slice_over(&other_body);
                 assert!(offer_boundary(&mut renderer, &other, &other_body, viewport));
                 // The frame that found them exhausted retains nothing
-                // more: the boundary comes back in the next one.
-                renderer.finalize_frame();
+                // more: the boundary comes back in the next one, here
+                // after a frame that draws nothing.
+                let (texture, view) = scissor_test_target(&fixture, 1216, 800);
+                render_scissor_test_frame(
+                    &fixture,
+                    &mut renderer,
+                    &texture,
+                    &view,
+                    &[],
+                    &[],
+                    viewport,
+                );
             }
             _ => unreachable!(),
         }
@@ -759,6 +769,69 @@ fn a_frame_that_found_a_buffer_exhausted_populates_nothing_more() {
         assert_eq!(renderer.boundary_geometry_cache.len(), 3, "{frame}");
     }
     assert_eq!(renderer.boundary_populations, 4);
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// One frame of `primitives` into a [`DRIFT_VIEWPORT`] target of its own,
+/// submitted and not finalized: what a caller that only renders does, as
+/// the pixel harness of kui-test.
+fn render_frame_without_finalize(
+    fixture: &test_gpu_fixture::TestGpuFixture,
+    renderer: &mut UnifiedRenderer,
+    primitives: &[Primitive],
+    slices: &[BoundarySlice],
+) -> Vec<u8> {
+    let (width, height) = DRIFT_VIEWPORT;
+    let (texture, view) = scissor_test_target(fixture, width, height);
+    let mut encoder = fixture
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kui boundary blocks test encoder"),
+        });
+    renderer.render(
+        &mut encoder,
+        &view,
+        &texture,
+        primitives,
+        Size::new(width as f32, height as f32),
+        1.0,
+        None,
+        slices,
+    );
+    fixture.queue.submit(std::iter::once(encoder.finish()));
+    let _ = fixture.device.poll(wgpu::PollType::wait_indefinitely());
+    read_target_rgba(fixture, &texture, width, height)
+}
+
+/// A frame that found a buffer exhausted retains nothing more, and the
+/// next frame does again, whether or not its caller finalized the one
+/// before. A renderer that is only ever asked to render would otherwise
+/// retain nothing for the rest of its life once one frame had exhausted
+/// its buffers.
+#[test]
+fn the_frame_after_an_exhausted_one_populates_without_a_finalize() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+    let primitives = rect_line_path(60.0);
+    let slices = [hit_slice(0..primitives.len())];
+    let want = reference(&fixture, &primitives);
+
+    renderer.boundary_buffers.fill_for_test();
+    let got = render_frame_without_finalize(&fixture, &mut renderer, &primitives, &slices);
+    assert_same_frame(&got, &want, "the exhausted frame");
+    assert_eq!(renderer.boundary_populations, 0);
+    assert_eq!(
+        allocated(&renderer),
+        [0; 5],
+        "the exhaustion returned every block"
+    );
+
+    for frame in ["the frame after", "its replay"] {
+        let got = render_frame_without_finalize(&fixture, &mut renderer, &primitives, &slices);
+        assert_same_frame(&got, &want, frame);
+        assert_eq!(renderer.boundary_populations, 1, "{frame}");
+    }
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
