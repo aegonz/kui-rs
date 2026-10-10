@@ -3664,8 +3664,8 @@ fn a_populated_drifting_boundary_replays_at_its_current_position() {
 /// V1-D18: a population that does not fit the frame is deferred, and the
 /// slice is drawn uncached. Its bytes still sit where the boundary was
 /// captured, so the uncached draw must apply the slice's `replay_delta` as
-/// the replay does. Without it a drifting boundary too large to populate
-/// stays frozen at its captured position.
+/// the replay does. Without it a drifting boundary whose population is
+/// deferred stays frozen at its captured position.
 #[test]
 fn a_deferred_drifting_boundary_is_drawn_at_its_current_position() {
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
