@@ -615,6 +615,9 @@ fn a_recapture_allocates_no_segment_list() {
                 let other_body = one_rect_body(0.0, Color::RED);
                 let other = hit_slice_over(&other_body);
                 assert!(offer_boundary(&mut renderer, &other, &other_body, viewport));
+                // The frame that found them exhausted retains nothing
+                // more: the boundary comes back in the next one.
+                renderer.finalize_frame();
             }
             _ => unreachable!(),
         }
@@ -700,6 +703,63 @@ fn a_population_that_finds_a_buffer_exhausted_part_way_writes_nothing() {
         assert_eq!(renderer.boundary_populations, 3, "{exhausted}");
         assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
+}
+
+/// Exhaustion returns every block to its allocator, those of a boundary the
+/// frame has already replayed included, and that boundary's batches draw
+/// what the blocks hold when the frame is submitted. A population later in
+/// the same frame would be given those blocks and write another boundary's
+/// geometry into them. So a frame that found a buffer exhausted retains
+/// nothing more: the slices after the exhausted one are drawn from the
+/// frame's own buffers as it is, and populate in the next frame.
+#[test]
+fn a_frame_that_found_a_buffer_exhausted_populates_nothing_more() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+    // Retained in a frame of its own: the first block of every buffer its
+    // body draws with.
+    let mut primitives = rect_line_path(150.0);
+    let replayed = hit_slice(0..primitives.len());
+    render_drift_frame(&fixture, &mut renderer, &primitives, &[replayed]);
+    // The slice that finds the path buffer exhausted, and one after it with
+    // a body of the replayed one's shape: its blocks would be the ones the
+    // exhaustion returned, to the byte.
+    let start = primitives.len();
+    primitives.extend(rect_line_path(60.0));
+    let exhausting = hit_slice(start..primitives.len());
+    let start = primitives.len();
+    primitives.extend(rect_line_path(105.0));
+    let later = hit_slice(start..primitives.len());
+    let slices = [replayed, exhausting, later];
+    let want = reference(&fixture, &primitives);
+
+    renderer
+        .boundary_buffers
+        .fill_vertex_for_test(GeometryPipeline::PathAA);
+    let before = slots_and_writes(&renderer);
+    let got = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
+    assert_same_frame(&got, &want, "the exhausted frame");
+    assert_eq!(
+        slots_and_writes_since(&renderer, before),
+        (2, 0),
+        "the slice after the exhausted one took no block and wrote nothing"
+    );
+    assert!(renderer.boundary_geometry_cache.is_empty());
+    assert_eq!(allocated(&renderer), [0; 5]);
+    assert_eq!(
+        renderer.boundary_populations, 1,
+        "the exhausted frame retained nothing"
+    );
+
+    // That frame is over: all three populate in the next one, and replay.
+    for frame in ["the frame after", "its replay"] {
+        let got = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
+        assert_same_frame(&got, &want, frame);
+        assert_eq!(renderer.boundary_geometry_cache.len(), 3, "{frame}");
+    }
+    assert_eq!(renderer.boundary_populations, 4);
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 // ---------- A buffer that grows part-way through a population ----------
