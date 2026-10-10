@@ -22,13 +22,24 @@ fn gpu() -> Option<test_gpu_fixture::TestGpuFixture> {
     fixture
 }
 
-/// One primitive at `(x, y)`: [`rect_at`], [`line_at`] or [`path_at`].
+/// One primitive at `(x, y)`: [`rect_at`], [`rounded_rect_at`], [`line_at`]
+/// or [`path_at`].
 type PrimitiveAt = fn(f32, f32) -> Primitive;
 
 /// A red rect 20 px wide from `x` and 12 px high from `y`: one primitive of
 /// the unified pipeline.
 fn rect_at(x: f32, y: f32) -> Primitive {
     Primitive::filled_rect(Rect::from_xywh(x, y, 20.0, 12.0), Color::RED)
+}
+
+/// A blue rect with rounded corners, 20 px wide from `x` and 10 px high
+/// from `y`: one primitive of the rounded rect pipeline.
+fn rounded_rect_at(x: f32, y: f32) -> Primitive {
+    Primitive::Rect(
+        RectPrimitive::new(Rect::from_xywh(x, y, 20.0, 10.0))
+            .fill(Color::BLUE)
+            .corner_radii(CornerRadii::all(3.0)),
+    )
 }
 
 /// A blue line 20 px long from `x`, within the 12 px below `y`: one
@@ -64,11 +75,7 @@ fn rect_line_path(x: f32) -> Vec<Primitive> {
 /// geometry pipeline, in the top 80 px of the frame.
 fn every_pipeline_body(x: f32) -> Vec<Primitive> {
     let mut body = rect_line_path(x);
-    body.push(Primitive::Rect(
-        RectPrimitive::new(Rect::from_xywh(x, 66.0, 20.0, 10.0))
-            .fill(Color::BLUE)
-            .corner_radii(CornerRadii::all(3.0)),
-    ));
+    body.push(rounded_rect_at(x, 66.0));
     body
 }
 
@@ -419,19 +426,23 @@ fn every_way_an_entry_is_dropped_returns_all_its_blocks() {
 /// of that pipeline before the slice than the boundary buffer holds before
 /// the block.
 ///
-/// The slice under test follows four uncached primitives of one pipeline,
-/// so that pipeline's base is negative. Populated into empty buffers, the
-/// other two start at zero in both; behind a retained boundary they start
-/// after its blocks, with nothing before them in the frame, so their bases
-/// are positive, and no block of the slice starts at zero, the index block
-/// included. The frame that populates draws from the frame's own buffers,
-/// the three after it from the blocks.
+/// The slice under test draws with every pipeline and follows four
+/// uncached primitives of one of them, so that pipeline's base is negative.
+/// Populated into empty buffers, the other three start at zero in both;
+/// behind a retained boundary they start after its blocks, with nothing
+/// before them in the frame, so their bases are positive, and no block of
+/// the slice starts at zero, the index block included. Each pipeline is the
+/// crowded one in turn: each has vertices of a size of its own (36, 100, 44
+/// and 32 bytes), and a base vertex counts in those. The frame that
+/// populates draws from the frame's own buffers, the three after it from
+/// the blocks.
 #[test]
 fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() {
     let Some(fixture) = gpu() else { return };
     for behind_another in [false, true] {
-        let crowds: [(GeometryPipeline, PrimitiveAt); 3] = [
+        let crowds: [(GeometryPipeline, PrimitiveAt); 4] = [
             (GeometryPipeline::Unified, rect_at),
+            (GeometryPipeline::RoundedRect, rounded_rect_at),
             (GeometryPipeline::LineAA, line_at),
             (GeometryPipeline::PathAA, path_at),
         ];
@@ -451,7 +462,7 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
             if behind_another {
                 // Its pipelines come in another order than the subject's,
                 // so neither's indices draw the other's body.
-                let mut other = rect_line_path(150.0);
+                let mut other = every_pipeline_body(150.0);
                 other.reverse();
                 // A part far outside the frame makes it too large for a
                 // raster snapshot: every frame replays its geometry, as
@@ -466,10 +477,10 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
             // Four primitives of one pipeline, drawn uncached before the
             // subject, in a row below it.
             for step in 0..4 {
-                primitives.push(one_of(10.0 + 25.0 * step as f32, 76.0));
+                primitives.push(one_of(10.0 + 25.0 * step as f32, 82.0));
             }
             let start = primitives.len();
-            primitives.extend(rect_line_path(60.0));
+            primitives.extend(every_pipeline_body(60.0));
             let subject = hit_slice(start..primitives.len());
             slices.push(subject);
             let want = reference(&fixture, &primitives);
@@ -490,7 +501,21 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
             );
 
             let entry = &renderer.boundary_geometry_cache[&subject.boundary_id];
-            assert_eq!(entry.segments.len(), 3, "{context}");
+            let pipelines: Vec<GeometryPipeline> = entry
+                .segments
+                .iter()
+                .map(|segment| segment.pipeline)
+                .collect();
+            assert_eq!(
+                pipelines,
+                [
+                    GeometryPipeline::Unified,
+                    GeometryPipeline::LineAA,
+                    GeometryPipeline::PathAA,
+                    GeometryPipeline::RoundedRect,
+                ],
+                "{context}: a segment in each pipeline"
+            );
             for segment in &entry.segments {
                 let sign = if segment.pipeline == crowded {
                     -1
@@ -506,11 +531,10 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
             }
             if behind_another {
                 let blocks = blocks_of(&renderer, subject.boundary_id);
-                for buffer in [0, 2, 3, 4] {
+                for (buffer, block) in BUFFERS.iter().zip(blocks) {
                     assert!(
-                        blocks[buffer].start > 0,
-                        "{context}: the {} block follows the other boundary's",
-                        BUFFERS[buffer]
+                        block.start > 0,
+                        "{context}: the {buffer} block follows the other boundary's"
                     );
                 }
             }
