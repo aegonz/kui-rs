@@ -558,12 +558,21 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
 /// capacity alone would also be that of a new list of the same length, and
 /// its address that of a list freed and allocated again.)
 ///
+/// Every population's frame is ended as a rendered one is: its copies are
+/// recorded and it is finalized. So each route finds an entry that can be
+/// replayed and that the frame it goes in has not used, but for the one that
+/// captures the boundary again within the frame that populated it, whose
+/// entry still waits for its copies.
+///
 /// The call is the tessellation and the population. Lines and rects
 /// tessellate without allocating, and the population takes its blocks from
 /// allocators that hold them and queues its copies in a list the renderer
 /// keeps: after the first population there is nothing left to allocate.
 #[test]
 fn a_recapture_allocates_no_segment_list() {
+    const IN_THE_FRAME_THAT_POPULATED: &str =
+        "a hit of another capture in the frame that populated";
+
     let Some(fixture) = gpu() else { return };
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
     renderer.set_population_budget(Duration::MAX);
@@ -571,8 +580,13 @@ fn a_recapture_allocates_no_segment_list() {
     let mut slice = hit_slice_over(&body);
     let mut scratch = Scratch::default();
     let mut viewport = CHART_VIEWPORT;
+    let end_frame = |renderer: &mut UnifiedRenderer| {
+        submit_queued_copies(renderer);
+        renderer.finalize_frame();
+    };
 
     scratch.offer(&mut renderer, &slice, &body, viewport);
+    end_frame(&mut renderer);
     let (segments, capacity) = {
         let list = &renderer.boundary_geometry_cache[&slice.boundary_id].segments;
         (list.len(), list.capacity())
@@ -582,18 +596,31 @@ fn a_recapture_allocates_no_segment_list() {
 
     for route in [
         "a hit of another capture",
+        IN_THE_FRAME_THAT_POPULATED,
         "left out of a frame and back",
         "re-captured in a skipped frame",
         "another cache version",
         "a cache-version drift",
         "exhausted buffers",
     ] {
+        assert!(
+            !renderer.boundary_geometry_cache[&slice.boundary_id].copies_pending,
+            "{route}: the entry holds its bytes"
+        );
         match route {
             "a hit of another capture" => slice.capture_id = BoundaryCaptureId::next(),
-            "left out of a frame and back" => {
-                renderer.finalize_frame();
-                renderer.finalize_frame();
+            IN_THE_FRAME_THAT_POPULATED => {
+                // The frame populates the boundary, and a second slice of
+                // it is of yet another capture.
+                slice.capture_id = BoundaryCaptureId::next();
+                scratch.offer(&mut renderer, &slice, &body, viewport);
+                assert!(
+                    renderer.boundary_geometry_cache[&slice.boundary_id].copies_pending,
+                    "{route}: the entry waits for its copies"
+                );
+                slice.capture_id = BoundaryCaptureId::next();
             }
+            "left out of a frame and back" => renderer.finalize_frame(),
             "re-captured in a skipped frame" => {
                 slice.capture_id = BoundaryCaptureId::next();
                 renderer.note_skipped_frame(&[BoundarySlice {
@@ -636,7 +663,12 @@ fn a_recapture_allocates_no_segment_list() {
             }
             _ => unreachable!(),
         }
-        if route != "a hit of another capture" && route != "another cache version" {
+        let dropped_by_the_population = [
+            "a hit of another capture",
+            IN_THE_FRAME_THAT_POPULATED,
+            "another cache version",
+        ];
+        if !dropped_by_the_population.contains(&route) {
             assert!(
                 !renderer
                     .boundary_geometry_cache
@@ -664,6 +696,7 @@ fn a_recapture_allocates_no_segment_list() {
             "{route}: allocations and bytes allocated by the population, whose segment list \
              takes {list_bytes} bytes"
         );
+        end_frame(&mut renderer);
     }
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
