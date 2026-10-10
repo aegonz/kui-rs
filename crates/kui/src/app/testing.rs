@@ -227,6 +227,8 @@ pub struct LoopHarness {
     join: Option<tokio::task::JoinHandle<()>>,
     _control: ControlChannelsTx,
     sent: Sent,
+    #[cfg(feature = "devtools")]
+    devtools: crate::devtools::DevtoolsRequestTx,
 }
 
 impl LoopHarness {
@@ -288,6 +290,12 @@ impl LoopHarness {
             timings,
         });
         task.attach_probe(Arc::clone(&probe), config.park_delay);
+        #[cfg(feature = "devtools")]
+        let devtools = {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            task.attach_devtools(rx);
+            tx
+        };
         let shutdown = CancellationToken::new();
         let join = runtime.spawn(Box::pin(task.run(shutdown.clone())));
         Self {
@@ -303,7 +311,23 @@ impl LoopHarness {
             join: Some(join),
             _control: control,
             sent: Sent::default(),
+            #[cfg(feature = "devtools")]
+            devtools,
         }
+    }
+
+    /// Send a devtools command to the window task, as the debug socket
+    /// does, and wait for its reply.
+    #[cfg(feature = "devtools")]
+    pub fn devtools(
+        &self,
+        command: crate::devtools::DevtoolsCommand,
+    ) -> crate::devtools::DevtoolsResponse {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.devtools
+            .send((command, reply))
+            .expect("the window task serves devtools requests");
+        response.blocking_recv().expect("a devtools reply")
     }
 
     /// Send a window event.
