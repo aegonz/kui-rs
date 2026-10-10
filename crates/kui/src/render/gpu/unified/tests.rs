@@ -6187,7 +6187,10 @@ fn a_cache_version_drift_frees_full_buffers_for_the_next_population() {
 /// of a viewport without height is never kept: the frame that populated it
 /// had no main pass either, so nothing filled its blocks. So the job is
 /// queued here by the hit that reaches the threshold, offered by hand ahead
-/// of the frame; the test pins what the discard is for.
+/// of the frame; the test pins what the discard is for. That frame draws
+/// the body with no slice around it: a slice would be populated and dropped
+/// again with the frame, and an entry that is dropped takes the boundary's
+/// job with it whatever the frame does with the rest.
 #[test]
 fn a_raster_capture_job_does_not_outlive_a_frame_without_a_main_pass() {
     use crate::render::BoundaryCaptureId;
@@ -6233,8 +6236,12 @@ fn a_raster_capture_job_does_not_outlive_a_frame_without_a_main_pass() {
         &texture,
         &view,
         &body,
-        &[slice],
+        &[],
         Size::new(width as f32, 0.0),
+    );
+    assert!(
+        !renderer.boundary_geometry_cache.contains_key(&id),
+        "another cache version: the entry the job copied is gone"
     );
     assert!(
         renderer.scratch_boundary_raster_capture_jobs.is_empty(),
