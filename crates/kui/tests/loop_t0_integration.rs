@@ -1185,6 +1185,48 @@ fn a_presented_baseline_counts_a_frame_still_on_its_way_to_the_presenter() {
     run.harness.shutdown();
 }
 
+/// A harness torn down by an abort, or joined after its task panicked, while
+/// a test still holds the presenter. The task's drop joins the render
+/// thread, which sits in the held present, so both teardown paths release
+/// the hold first.
+fn teardown_releases_a_held_present(teardown: Teardown) {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(16); // slot 2's tick: a free slot
+    let hold = run.harness.hold_presents();
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(401, 300, 1.0),
+    });
+    let state = run.harness.probe();
+    let frame = *state.frames.last().expect("a frame");
+    assert_eq!(
+        (frame.kind, frame.published),
+        (FrameKind::Resize, true),
+        "the resize publishes a frame into the held presenter: {:?}",
+        state.frames
+    );
+    let (done, finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        teardown.finish(run);
+        let _ = done.send(());
+    });
+    assert!(
+        finished.recv_timeout(SETTLE).is_ok(),
+        "the teardown waited on the held present"
+    );
+    worker.join().expect("the teardown thread");
+    drop(hold);
+}
+
+#[test]
+fn an_aborted_harness_releases_a_held_present() {
+    teardown_releases_a_held_present(Teardown::Abort);
+}
+
+#[test]
+fn a_panicked_harness_releases_a_held_present() {
+    teardown_releases_a_held_present(Teardown::Panic);
+}
+
 /// PF-14 (present-path decision 11): the render thread stores each presented
 /// frame's feedback on the wake slot without a wake. A steady animation
 /// therefore wakes the window task once per slot, on its link tick, and never
@@ -2978,6 +3020,12 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
         .unwrap();
     let (request, request_generations) = snapshot(&run, &generations, input_generations + 16, None);
     assert_eq!(request_generations, input_generations + 16);
+    // A lane wake alone grants nothing: the request resumed the chain where
+    // it was made, once. Resumed again on the loop, a request whose thread
+    // was descheduled between its resume and its wake got 9 + 16 passes.
+    run.wake.signal(WakeReason::PAINT);
+    let lane_alone = snapshot(&run, &generations, request_generations, None).1;
+    assert_eq!(lane_alone, request_generations);
     // The request is content demand: fire its latch, then stop the idle link.
     // Every delivered tick/deadline grants 16 passes; a full-frame sweep adds one.
     run.steps(40);

@@ -26,10 +26,10 @@ pub const MIN_STAGE_COST_SAMPLES: usize = 8;
 /// No host reports them as separate `SchedulerEvent::StageCosts` components.
 /// h is the
 /// publish → render-thread wake, and a is the render thread's drawable
-/// acquire. Once the present path acquires before taking the newest
-/// publication, r (measured from the take) excludes a. On the current path
-/// acquire is still inside r, so reserving a as well is conservative.
-/// The late latch reserves h and a ([`latch_reserve`]).
+/// acquire. The present path configures and acquires before it takes the
+/// newest publication, and r is measured from the take to the present
+/// call's return, so r holds neither; the late latch reserves h and a
+/// on their own ([`latch_reserve`]).
 pub const HANDOFF_AND_ACQUIRE: Duration = Duration::from_micros(300);
 
 /// u + r + g at the reference period (ADR-047: 6.5 ms).

@@ -191,7 +191,9 @@ pub enum SchedulerEvent {
     },
     /// The window's geometry changed (resize or scale factor).
     Geometry,
-    /// The render thread presented a frame.
+    /// The render thread presented a frame. A host may feed only the newest
+    /// feedback it holds when it next runs (kui reads a latest-wins slot once
+    /// per loop iteration), so not every presented frame is observed.
     Presented(Presented),
     /// The window's activity changed.
     Activity(ActivityState),
