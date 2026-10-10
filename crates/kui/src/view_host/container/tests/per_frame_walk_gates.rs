@@ -524,6 +524,15 @@ fn plain_field_focus_request_applies_after_arming_rebuild() {
     assert_eq!(focused.element_id, leaf_id);
 }
 
+/// How many unnotified arms the two debug census checks below try before
+/// giving up. The census counters are process-global, so a concurrent
+/// test's bump can rescue any one frame; under a loaded all-features run
+/// 25 arms in a row were rescued once (2026-10-10). The loop leaves at
+/// the first clean window, so the bound only costs time when the check is
+/// broken.
+#[cfg(debug_assertions)]
+const UNNOTIFIED_ARMS: u32 = 10_000;
+
 /// The debug-checked census catches a plain-field arm that never
 /// notified: the gate would skip the request scan forever, so debug
 /// builds panic at the gate instead of silently never applying focus.
@@ -562,7 +571,7 @@ fn unnotified_plain_field_focus_request_trips_debug_census_check() {
     // deterministic even when concurrent tests' bumps rescue individual
     // frames (the rescued scan APPLIES and drains the request, so the
     // next cycle arms afresh).
-    for _ in 0..25 {
+    for _ in 0..UNNOTIFIED_ARMS {
         obs.set(true);
         container.rebuild();
         container.layout();
@@ -570,7 +579,7 @@ fn unnotified_plain_field_focus_request_trips_debug_census_check() {
         container.rebuild();
         container.layout();
     }
-    unreachable!("25 unnotified arms never hit a census-clean gate window");
+    unreachable!("{UNNOTIFIED_ARMS} unnotified arms never hit a census-clean gate window");
 }
 
 /// Downstream-style focusable leaf arming one-shot AUTO-FOCUS from a
@@ -742,7 +751,7 @@ fn unnotified_plain_field_auto_focus_trips_debug_census_check() {
     container.rebuild();
     container.layout();
 
-    for _ in 0..25 {
+    for _ in 0..UNNOTIFIED_ARMS {
         obs.set(true);
         container.rebuild();
         container.layout();
@@ -750,7 +759,7 @@ fn unnotified_plain_field_auto_focus_trips_debug_census_check() {
         container.rebuild();
         container.layout();
     }
-    unreachable!("25 unnotified arms never hit a census-clean gate window");
+    unreachable!("{UNNOTIFIED_ARMS} unnotified arms never hit a census-clean gate window");
 }
 
 // ---------------------------------------------------------------------
