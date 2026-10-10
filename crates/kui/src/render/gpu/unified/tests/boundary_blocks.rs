@@ -642,6 +642,10 @@ fn a_recapture_allocates_no_segment_list() {
         submit_queued_copies(renderer);
         renderer.finalize_frame();
     };
+    let draw_nothing = |renderer: &mut UnifiedRenderer, viewport: Size| {
+        let (texture, view) = scissor_test_target(&fixture, 1216, 800);
+        render_scissor_test_frame(&fixture, renderer, &texture, &view, &[], &[], viewport);
+    };
 
     scratch.offer(&mut renderer, &slice, &body, viewport);
     end_frame(&mut renderer);
@@ -688,17 +692,8 @@ fn a_recapture_allocates_no_segment_list() {
             }
             "another cache version" => viewport = Size::new(1208.0, 800.0),
             "a cache-version drift" => {
-                let (texture, view) = scissor_test_target(&fixture, 1216, 800);
                 viewport = Size::new(1216.0, 800.0);
-                render_scissor_test_frame(
-                    &fixture,
-                    &mut renderer,
-                    &texture,
-                    &view,
-                    &[],
-                    &[],
-                    viewport,
-                );
+                draw_nothing(&mut renderer, viewport);
             }
             "exhausted buffers" => {
                 renderer.boundary_buffers.fill_for_test();
@@ -708,16 +703,7 @@ fn a_recapture_allocates_no_segment_list() {
                 // The frame that found them exhausted retains nothing
                 // more: the boundary comes back in the next one, here
                 // after a frame that draws nothing.
-                let (texture, view) = scissor_test_target(&fixture, 1216, 800);
-                render_scissor_test_frame(
-                    &fixture,
-                    &mut renderer,
-                    &texture,
-                    &view,
-                    &[],
-                    &[],
-                    viewport,
-                );
+                draw_nothing(&mut renderer, viewport);
             }
             _ => unreachable!(),
         }
