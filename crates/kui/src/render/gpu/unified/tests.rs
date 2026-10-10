@@ -2858,7 +2858,8 @@ fn the_heavy_chart_scene_populates_at_both_refresh_rates() {
 ///   population is not admitted into a frame it does not fit.
 /// - The third frame has its whole budget, and retains the scene.
 /// - Every frame after it replays what was retained: it tessellates nothing
-///   (the frame's four vertex vectors stay empty) and populates nothing.
+///   (the frame's four vertex vectors and its indices stay empty), populates
+///   nothing, and draws each of the 3,168 segments from the blocks.
 #[test]
 fn the_heavy_chart_scene_is_retained_by_the_first_frame_it_fits_and_replayed_after() {
     use std::time::{Duration, Instant};
@@ -2943,11 +2944,25 @@ fn the_heavy_chart_scene_is_retained_by_the_first_frame_it_fits_and_replayed_aft
                 );
             }
             _ => {
-                assert!(!tessellated, "frame {frame}: a replay tessellates nothing");
+                assert!(
+                    !tessellated && renderer.scratch_indices.is_empty(),
+                    "frame {frame}: a replay tessellates nothing"
+                );
                 assert_eq!(
                     (retained, renderer.boundary_populations),
                     (true, 1),
                     "frame {frame}: the scene is replayed, not populated again"
+                );
+                let from_the_blocks = renderer
+                    .scratch_batches
+                    .iter()
+                    .filter(|batch| matches!(batch, DrawBatch::BoundaryGeometry { .. }))
+                    .count();
+                assert_eq!(
+                    (from_the_blocks, renderer.scratch_batches.len()),
+                    (scene.segments, scene.segments),
+                    "frame {frame}: every retained segment is drawn from its blocks, and \
+                     nothing else is drawn"
                 );
             }
         }
