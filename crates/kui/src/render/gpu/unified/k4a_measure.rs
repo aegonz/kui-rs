@@ -447,14 +447,14 @@ fn k4a_snapshot_measure() {
             let mut count = 0;
             for sample in 0..30 {
                 let started = Instant::now();
-                let (blocks, segments) = renderer
+                let (allocation, segments) = renderer
                     .snapshot_boundary_to_gpu(
                         &pre, &vertices, &rounded, &lines, &paths, &indices, &batches,
                     )
                     .expect("snapshot fits");
                 let took = started.elapsed();
                 count = segments.len();
-                renderer.boundary_buffers.free_blocks(&blocks);
+                renderer.boundary_buffers.free_blocks(&allocation.blocks);
                 renderer.boundary_segment_lists.give(segments);
                 fixture.queue.submit(std::iter::empty());
                 let _ = fixture.device.poll(wgpu::PollType::wait_indefinitely());
