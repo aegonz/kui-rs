@@ -746,6 +746,18 @@ pub struct UnifiedRenderer {
     /// frame's earlier batches replay from included, and a population
     /// would write its own geometry into them before those batches draw.
     boundary_populations_closed: bool,
+    /// The copies that fill the blocks of the entries this frame
+    /// populated, queued while it is tessellated and recorded into its
+    /// encoder once its own buffers are written
+    /// ([`Self::encode_population_copies`]). Empty between frames. Its
+    /// capacity is kept.
+    scratch_population_copies: Vec<boundary_buffers::PopulationCopy>,
+    /// The blocks of entries that were dropped in the frame being
+    /// tessellated after a slice of it had replayed them
+    /// ([`Self::drop_boundary_entry_mid_frame`]). That frame's batches
+    /// draw from them, so they go back to their allocators when the next
+    /// frame begins.
+    retired_boundary_blocks: Vec<boundary_buffers::BoundaryBlocks>,
     /// Monotonic frame counter used for cache-entry GC. Bumped once per
     /// completed `render()` call.
     frame_counter: u64,

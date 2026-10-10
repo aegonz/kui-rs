@@ -1177,6 +1177,7 @@ fn text_only_boundary_promotes_with_text_aware_paint_bounds() {
             cache_version,
         );
         assert!(handled, "text slices are cacheable and must be handled");
+        submit_queued_copies(&mut renderer);
     }
 
     let entry = renderer
@@ -1278,6 +1279,7 @@ fn clip_wrapped_boundary_slice_replays_retained_geometry_with_clip_scissor() {
             &mut batches,
             cache_version,
         );
+        submit_queued_copies(renderer);
         (handled, batches)
     };
 
@@ -1602,10 +1604,44 @@ fn retained_boundary_replay_to_smaller_target_keeps_scissors_inside_attachment()
 
 // ---------- V1-D14: a skipped frame must not leave stale retained geometry ----------
 
+/// End a frame whose slices were handed to the boundary path one by one, as
+/// far as its populations go: record the copies they queued and submit them,
+/// as a rendered frame does ahead of its main pass. From here on the entries
+/// can be replayed.
+///
+/// Those slices tessellated into vectors of their own, so the copies carry
+/// whatever the renderer's frame buffers hold in those places, and the
+/// buffers are sized here to hold them. This is for a test that counts
+/// batches and blocks. One that reads pixels renders its frames.
+fn submit_queued_copies(renderer: &mut UnifiedRenderer) {
+    let mut vertices = [0; GeometryPipeline::ALL.len()];
+    let mut indices = 0;
+    for copy in &renderer.scratch_population_copies {
+        for pipeline in GeometryPipeline::ALL {
+            let slot = pipeline.slot();
+            let end = copy.vertex_source[slot] + copy.blocks.vertex[slot].len();
+            vertices[slot] = vertices[slot].max(end.div_ceil(pipeline.vertex_stride()));
+        }
+        let end = copy.index_source + copy.blocks.index.len();
+        indices = indices.max(end.div_ceil(std::mem::size_of::<u32>()));
+    }
+    renderer.ensure_vertex_capacity(vertices[GeometryPipeline::Unified.slot()]);
+    renderer.ensure_rounded_rect_vertex_capacity(vertices[GeometryPipeline::RoundedRect.slot()]);
+    renderer.ensure_line_aa_vertex_capacity(vertices[GeometryPipeline::LineAA.slot()]);
+    renderer.ensure_path_aa_vertex_capacity(vertices[GeometryPipeline::PathAA.slot()]);
+    renderer.ensure_index_capacity(indices);
+    let mut encoder = renderer
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    renderer.encode_population_copies(&mut encoder);
+    renderer.queue.submit(std::iter::once(encoder.finish()));
+}
+
 /// Run one frame's cache-hit `slices` through the boundary path at a 200x100
-/// viewport. Returns, per slice, how many retained-geometry replays
-/// (`DrawBatch::BoundaryGeometry`) it emitted: zero means the slice was
-/// tessellated afresh and populated its cache entry.
+/// viewport, and end the frame for its populations
+/// ([`submit_queued_copies`]). Returns, per slice, how many retained-geometry
+/// replays (`DrawBatch::BoundaryGeometry`) it emitted: zero means the slice
+/// was tessellated afresh and populated its cache entry.
 fn boundary_replays_in_frame(
     renderer: &mut UnifiedRenderer,
     frame: u64,
@@ -1618,7 +1654,7 @@ fn boundary_replays_in_frame(
         boundary_cache::CacheVersion::new(viewport, scale_factor, renderer.atlas.generation());
     let white_uv = renderer.atlas.white_uv();
     renderer.frame_counter = frame;
-    slices
+    let replays = slices
         .iter()
         .map(|slice| {
             let mut vertices = Vec::new();
@@ -1648,7 +1684,9 @@ fn boundary_replays_in_frame(
                 .filter(|batch| matches!(batch, DrawBatch::BoundaryGeometry { .. }))
                 .count()
         })
-        .collect()
+        .collect();
+    submit_queued_copies(renderer);
+    replays
 }
 
 /// The GPU vertex and index slots of a boundary's retained geometry, per
@@ -2146,9 +2184,10 @@ fn a_boundary_under_an_animated_scale_is_drawn_at_the_current_scale() {
 }
 
 /// Run one cache-hit `slice` through the boundary path at a 200x100
-/// viewport. Returns how many batches it tessellated afresh
-/// (`DrawBatch::Geometry`: a population) and how many it replayed from
-/// retained geometry (`DrawBatch::BoundaryGeometry`).
+/// viewport, as a frame of its own ([`submit_queued_copies`]). Returns how
+/// many batches it tessellated afresh (`DrawBatch::Geometry`: a population)
+/// and how many it replayed from retained geometry
+/// (`DrawBatch::BoundaryGeometry`).
 fn populated_and_replayed_batches(
     renderer: &mut UnifiedRenderer,
     frame: u64,
@@ -2178,6 +2217,7 @@ fn populated_and_replayed_batches(
         cache_version,
     );
     assert!(handled, "a cache-hit rect slice is cacheable");
+    submit_queued_copies(renderer);
     let count = |wanted: fn(&DrawBatch) -> bool| batches.iter().filter(|b| wanted(b)).count();
     (
         count(|batch| matches!(batch, DrawBatch::Geometry { .. })),
@@ -2449,6 +2489,7 @@ fn over_budget_boundary_population_renders_uncached_then_populates_later() {
             cache_version,
         );
         renderer.population_gate.end_frame();
+        submit_queued_copies(renderer);
         assert!(
             handled,
             "frame {frame}: a cache-hit rect slice is drawn here"
@@ -2515,8 +2556,23 @@ fn offer_boundary_outside_a_frame(
 
 /// Offer `slice` to the boundary path, in whatever frame the gate is in.
 /// Returns whether the path handled the slice; `false` leaves it to the
-/// uncached tessellator.
+/// uncached tessellator. A population it made can be replayed by the next
+/// offer ([`submit_queued_copies`]).
 fn offer_boundary(
+    renderer: &mut UnifiedRenderer,
+    slice: &crate::render::BoundarySlice,
+    primitives: &[Primitive],
+    viewport: Size,
+) -> bool {
+    let handled = offer_boundary_to_a_frame_left_open(renderer, slice, primitives, viewport);
+    submit_queued_copies(renderer);
+    handled
+}
+
+/// [`offer_boundary`] without the end of the frame: the copies of a
+/// population it made stay queued, as in a frame whose encoder is still to
+/// come, or never does.
+fn offer_boundary_to_a_frame_left_open(
     renderer: &mut UnifiedRenderer,
     slice: &crate::render::BoundarySlice,
     primitives: &[Primitive],
@@ -6118,13 +6174,20 @@ fn a_cache_version_drift_frees_full_buffers_for_the_next_population() {
 // ---------- PF-24: a raster capture job goes with the frame that queued it ----------
 
 /// PF-24: capture jobs are rendered at the start of the main pass. A frame
-/// that queues one and then has no main pass (here: a viewport without
+/// that holds one and then has no main pass (here: a viewport without
 /// height) must drop it. Left over, it runs in a later frame, where the
 /// capture-id guard does not tell it from a job of that frame: the entry it
 /// copied its segments from can be gone and populated again under the same
 /// capture id, as after the cache-version drift below. The job would then
-/// snapshot slots that are free or reused, at the old viewport's scale, and
+/// snapshot blocks that are free or reused, at the old viewport's scale, and
 /// mark the entry populated this frame as promoted.
+///
+/// `render` cannot queue one in such a frame today. A job is queued by a hit
+/// of an entry of the frame's cache version, and an entry of the version
+/// of a viewport without height is never kept: the frame that populated it
+/// had no main pass either, so nothing filled its blocks. So the job is
+/// queued here by the hit that reaches the threshold, offered by hand ahead
+/// of the frame; the test pins what the discard is for.
 #[test]
 fn a_raster_capture_job_does_not_outlive_a_frame_without_a_main_pass() {
     use crate::render::BoundaryCaptureId;
@@ -6141,29 +6204,45 @@ fn a_raster_capture_job_does_not_outlive_a_frame_without_a_main_pass() {
     let body = one_rect_body(0.0, Color::RED);
     let slice = hit_of_capture(id, BoundaryCaptureId::next(), 1);
 
-    // The population, then the hits up to the promotion threshold: the
-    // last one queues the capture job.
-    let (texture, view) = scissor_test_target(&fixture, 200, 100);
-    for _ in 0..=u64::from(PROMOTION_THRESHOLD) {
-        render_scissor_test_frame(
-            &fixture,
-            &mut renderer,
-            &texture,
-            &view,
-            &body,
-            &[slice],
-            Size::new(200.0, 0.0),
-        );
+    // The population, then the hits up to one short of the promotion
+    // threshold.
+    for _ in 0..PROMOTION_THRESHOLD {
+        let rgba = render_drift_frame(&fixture, &mut renderer, &body, &[slice]);
+        assert_eq!(body_spots(&rgba), (Paint::Red, Paint::Neither));
     }
+    // The hit that reaches it queues the capture job.
+    let (width, height) = DRIFT_VIEWPORT;
+    assert!(offer_boundary(
+        &mut renderer,
+        &slice,
+        &body,
+        Size::new(width as f32, height as f32)
+    ));
     let entry = &renderer.boundary_geometry_cache[&id];
     assert_eq!(
         entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
         "the boundary reached the threshold, which queues a capture job"
     );
-    assert!(!entry.raster_promoted, "no main pass rendered that job");
+    assert_eq!(renderer.scratch_boundary_raster_capture_jobs.len(), 1);
+
+    // A frame without a main pass: its viewport has no height.
+    let (texture, view) = scissor_test_target(&fixture, width, height);
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &body,
+        &[slice],
+        Size::new(width as f32, 0.0),
+    );
     assert!(
         renderer.scratch_boundary_raster_capture_jobs.is_empty(),
         "the job went with the frame that could not render it"
+    );
+    assert!(
+        !renderer.boundary_raster_cache.contains(id),
+        "no main pass rendered that job"
     );
 
     // A frame with a viewport: another cache version, so the boundary is
@@ -6899,6 +6978,7 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+mod block_copies;
 mod boundary_blocks;
 
 // Ignored headless measurements for the K4a block-population work.

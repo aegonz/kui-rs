@@ -3,12 +3,18 @@ use super::{
     UnifiedRenderer, UnifiedVertex,
 };
 
+/// What every buffer of a frame's own geometry is used for besides being
+/// drawn from: it is written through the queue, and a population's blocks
+/// are filled by copies out of it
+/// ([`PopulationCopy`](super::boundary_buffers::PopulationCopy)).
+const TRANSIENT_USAGES: BufferUsages = BufferUsages::COPY_DST.union(BufferUsages::COPY_SRC);
+
 impl UnifiedRenderer {
     pub(super) fn create_vertex_buffer(device: &Device, capacity: usize) -> Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kui_unified_vertex_buffer"),
             size: (capacity * std::mem::size_of::<UnifiedVertex>()) as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            usage: TRANSIENT_USAGES | BufferUsages::VERTEX,
             mapped_at_creation: false,
         })
     }
@@ -17,7 +23,7 @@ impl UnifiedRenderer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kui_rounded_rect_vertex_buffer"),
             size: (capacity * std::mem::size_of::<RoundedRectVertex>()) as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            usage: TRANSIENT_USAGES | BufferUsages::VERTEX,
             mapped_at_creation: false,
         })
     }
@@ -26,7 +32,7 @@ impl UnifiedRenderer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kui_unified_index_buffer"),
             size: (capacity * std::mem::size_of::<u32>()) as u64,
-            usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+            usage: TRANSIENT_USAGES | BufferUsages::INDEX,
             mapped_at_creation: false,
         })
     }
@@ -35,7 +41,7 @@ impl UnifiedRenderer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kui_line_aa_vertex_buffer"),
             size: (capacity * std::mem::size_of::<LineAAVertex>()) as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            usage: TRANSIENT_USAGES | BufferUsages::VERTEX,
             mapped_at_creation: false,
         })
     }
@@ -44,7 +50,7 @@ impl UnifiedRenderer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kui_path_aa_vertex_buffer"),
             size: (capacity * std::mem::size_of::<PathAAVertex>()) as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            usage: TRANSIENT_USAGES | BufferUsages::VERTEX,
             mapped_at_creation: false,
         })
     }

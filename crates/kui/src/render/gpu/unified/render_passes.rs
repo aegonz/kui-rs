@@ -156,6 +156,17 @@ pub(super) struct PassScissors<'a> {
     target: ScissorRect,
 }
 
+/// When the blocks of a dropped boundary entry go back to the boundary
+/// buffers' allocators.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockRelease {
+    /// At once: nothing can still draw from them.
+    Now,
+    /// At once, unless the frame being tessellated has used the entry:
+    /// then when the next frame begins, by when this one is submitted.
+    WhenSubmitted,
+}
+
 /// Index-range info for a [`DrawBatch::BoundaryGeometry`] sub-batch.
 /// Bundled to keep `dispatch_boundary_geometry`'s arg count under
 /// clippy's `too_many_arguments` limit.
@@ -454,6 +465,11 @@ impl UnifiedRenderer {
     /// `TextureUsages::COPY_SRC` set; if no backdrop-blur primitives are
     /// present in `primitives`, `target_texture` is unused and may be any
     /// texture (the unified pass does not sample it).
+    ///
+    /// `encoder` must be submitted before this renderer renders again, and
+    /// not dropped: besides the frame's draws it carries the copies that
+    /// fill the geometry the frame retained for its repaint boundaries,
+    /// which later frames draw from.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -658,6 +674,52 @@ impl UnifiedRenderer {
         // version, and a frame with a batch and that viewport has a main
         // pass); this keeps it so whatever queues one later.
         self.scratch_boundary_raster_composite_jobs.clear();
+        // What the frame populated goes too: the copies that fill those
+        // entries' blocks were to be recorded ahead of the main pass.
+        self.drop_populations_without_copies();
+    }
+
+    /// Drop every entry whose copies are still queued, with its copies:
+    /// the populations of a frame whose encoder does not take them. Their
+    /// blocks hold nothing and never will, and a later frame would replay
+    /// whatever lies there. Nothing drew from them: their slices were
+    /// drawn from the frame's own buffers.
+    fn drop_populations_without_copies(&mut self) {
+        while let Some(copy) = self.scratch_population_copies.pop() {
+            self.drop_boundary_entry(copy.boundary_id);
+        }
+    }
+
+    /// Record the copies that fill the blocks of this frame's populations
+    /// into the frame's encoder, from the frame's own vertex and index
+    /// buffers. From here on the entries can be drawn from.
+    ///
+    /// This runs once the frame's buffers are final: sized for the frame
+    /// (`ensure_buffer_capacities` may have replaced one since the copies
+    /// were queued, and a boundary buffer may have grown) and written
+    /// (`upload_vertex_buffers`: queue writes land ahead of the encoder's
+    /// commands, and a buffer that was replaced is written in full). And
+    /// it runs before anything draws from the blocks: the raster capture
+    /// passes and the main pass follow in the same encoder.
+    pub(super) fn encode_population_copies(&mut self, encoder: &mut CommandEncoder) {
+        let frame_vertices = GeometryPipeline::ALL.map(|pipeline| match pipeline {
+            GeometryPipeline::Unified => &self.vertex_buffer,
+            GeometryPipeline::RoundedRect => &self.rounded_rect_vertex_buffer,
+            GeometryPipeline::LineAA => &self.line_aa_vertex_buffer,
+            GeometryPipeline::PathAA => &self.path_aa_vertex_buffer,
+        });
+        for copy in &self.scratch_population_copies {
+            self.boundary_buffers.copy_into_blocks(
+                encoder,
+                copy,
+                frame_vertices,
+                &self.index_buffer,
+            );
+            if let Some(entry) = self.boundary_geometry_cache.get_mut(&copy.boundary_id) {
+                entry.copies_pending = false;
+            }
+        }
+        self.scratch_population_copies.clear();
     }
 
     fn record_non_empty_render_metrics(&self, primitives_len: usize, scratch: &FrameScratch) {
@@ -954,16 +1016,53 @@ impl UnifiedRenderer {
     /// Drop one boundary's retained geometry: its blocks go back to the
     /// boundary buffers' allocators, and its segment list is kept for a
     /// population that follows. What was made from the entry goes with
-    /// it: the boundary's raster snapshot, and a capture job the frame
-    /// has queued for one.
+    /// it: the boundary's raster snapshot, a capture job the frame has
+    /// queued for one, and the copies still queued to fill its blocks.
     ///
-    /// Every drop of a single entry comes through here: a hit of another
-    /// capture or under a wider clip, an entry no slice of the frame
-    /// used, a boundary re-captured in a skipped frame, and the entry a
-    /// population replaces.
+    /// For a drop outside the tessellation of a frame, when nothing can
+    /// still draw from the blocks: an entry no slice of the submitted
+    /// frame used, a boundary re-captured in a skipped frame, and a
+    /// population whose frame has no main pass. A drop while a frame is
+    /// tessellated goes through [`Self::drop_boundary_entry_mid_frame`].
     pub(super) fn drop_boundary_entry(&mut self, id: crate::interaction::ElementId) {
+        self.drop_boundary_entry_with(id, BlockRelease::Now);
+    }
+
+    /// [`Self::drop_boundary_entry`] while a frame is tessellated: a hit
+    /// of another capture or under a wider clip, and the entry a
+    /// population replaces.
+    ///
+    /// An earlier slice of the frame may have replayed the entry, and its
+    /// batches draw from the blocks when the frame is submitted, with
+    /// whatever they hold then. Returned now, the blocks could be given
+    /// to a population later in the frame, whose copies run ahead of
+    /// every draw of the frame: the earlier slice would show that
+    /// geometry. So the blocks of an entry this frame used are kept until
+    /// the next frame begins. Any other entry's go back at once: one
+    /// last used by an earlier frame, which is how a boundary that is
+    /// captured again is populated into the blocks it had, and one this
+    /// frame populated, which nothing has drawn from.
+    pub(super) fn drop_boundary_entry_mid_frame(&mut self, id: crate::interaction::ElementId) {
+        self.drop_boundary_entry_with(id, BlockRelease::WhenSubmitted);
+    }
+
+    fn drop_boundary_entry_with(
+        &mut self,
+        id: crate::interaction::ElementId,
+        release: BlockRelease,
+    ) {
         if let Some(entry) = self.boundary_geometry_cache.remove(&id) {
-            self.boundary_buffers.free_blocks(&entry.blocks);
+            if entry.copies_pending {
+                self.scratch_population_copies
+                    .retain(|copy| copy.boundary_id != id);
+                self.boundary_buffers.free_blocks(&entry.blocks);
+            } else if release == BlockRelease::WhenSubmitted
+                && entry.last_used_frame == self.frame_counter
+            {
+                self.retired_boundary_blocks.push(entry.blocks);
+            } else {
+                self.boundary_buffers.free_blocks(&entry.blocks);
+            }
             self.boundary_segment_lists.give(entry.segments);
         }
         // ADR-002: a boundary that drops out of the geometry cache
@@ -988,10 +1087,14 @@ impl UnifiedRenderer {
     /// back to its allocator, also one no entry names; the buffers and
     /// their contents are untouched. The entries' segment lists are kept
     /// for the populations that follow, as far as the pool holds them.
+    /// No copy stays queued into a block, and no block stays kept for a
+    /// later return: the allocators hold them all again.
     pub(super) fn drop_all_boundary_entries(&mut self) {
         for (_, entry) in self.boundary_geometry_cache.drain() {
             self.boundary_segment_lists.give(entry.segments);
         }
+        self.scratch_population_copies.clear();
+        self.retired_boundary_blocks.clear();
         self.boundary_buffers.clear_all();
         self.boundary_raster_cache.clear();
     }
@@ -2045,10 +2148,20 @@ impl UnifiedRenderer {
         // them by exhausting the boundary buffers. That frame is
         // submitted (a renderer's frames cannot share a submission: each
         // rewrites the dynamic vertex buffers from offset zero), so bytes
-        // written from here on land after its batches have drawn. This
+        // copied from here on land after its batches have drawn. This
         // does not wait for `finalize_frame`: a caller that only renders
         // never calls it.
         self.boundary_populations_closed = false;
+        // For the same reason the blocks that frame kept for its batches
+        // go back to their allocators now.
+        for blocks in self.retired_boundary_blocks.drain(..) {
+            self.boundary_buffers.free_blocks(&blocks);
+        }
+        // A frame hands its copies to its encoder or drops what it
+        // populated, so none is queued here. One that is belongs to a
+        // population no encoder took, and its entry names blocks that
+        // hold nothing.
+        self.drop_populations_without_copies();
         // F3: snapshot the font-db version once per frame. Every
         // TextBufferCache key this frame (atlas preparation AND text
         // tessellation, including boundary-slice and blur-scratch
@@ -2216,6 +2329,7 @@ impl UnifiedRenderer {
         self.ensure_buffer_capacities(&scratch);
         self.upload_line_aa_uniforms(viewport);
         self.upload_vertex_buffers(&scratch);
+        self.encode_population_copies(encoder);
         self.run_main_passes_with_backdrop_blur(
             encoder,
             view,
