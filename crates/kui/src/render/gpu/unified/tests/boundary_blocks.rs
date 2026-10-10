@@ -134,6 +134,37 @@ pub(super) fn assert_same_frame(got: &[u8], want: &[u8], context: &str) {
     }
 }
 
+/// [`assert_same_frame`] for a frame composited from a raster snapshot. The
+/// body is blended into the snapshot and the snapshot onto the frame, so an
+/// antialiased edge may come out one step of a channel away from the body
+/// blended onto the frame at once.
+fn assert_same_frame_within_a_step(got: &[u8], want: &[u8], context: &str) {
+    assert_eq!(got.len(), want.len(), "the frames are of one size");
+    let width = DRIFT_VIEWPORT.0 as usize;
+    let differing: Vec<usize> = got
+        .chunks_exact(4)
+        .zip(want.chunks_exact(4))
+        .enumerate()
+        .filter(|(_, (got, want))| {
+            got.iter()
+                .zip(*want)
+                .any(|(got, want)| got.abs_diff(*want) > 1)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if let Some(&first) = differing.first() {
+        panic!(
+            "{context}: {} pixels differ by more than a step, the first at ({}, {}): got {:?}, \
+             want {:?}",
+            differing.len(),
+            first % width,
+            first / width,
+            &got[first * 4..first * 4 + 4],
+            &want[first * 4..first * 4 + 4],
+        );
+    }
+}
+
 /// The bytes allocated in each of [`BUFFERS`].
 pub(super) fn allocated(renderer: &UnifiedRenderer) -> [usize; 5] {
     let buffers = &renderer.boundary_buffers;
@@ -440,7 +471,9 @@ fn every_way_an_entry_is_dropped_returns_all_its_blocks() {
 /// crowded one in turn: each has vertices of a size of its own (36, 100, 44
 /// and 32 bytes), and a base vertex counts in those. The frame that
 /// populates draws from the frame's own buffers, the three after it from
-/// the blocks.
+/// the blocks. The third of those reaches the promotion threshold, so its
+/// capture pass draws the body's raster snapshot from the blocks as well,
+/// with the same base vertices, and a fifth frame composites that snapshot.
 #[test]
 fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() {
     let Some(fixture) = gpu() else { return };
@@ -485,6 +518,15 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
                 primitives.push(one_of(10.0 + 25.0 * step as f32, 82.0));
             }
             let start = primitives.len();
+            // The subject stands on an opaque backing that reaches past
+            // all of it. A snapshot is cut to its body's paint bounds, and
+            // a stroke or an antialiased edge paints a little outside
+            // those of its primitive. The backing shares the rect's
+            // segment.
+            primitives.push(Primitive::filled_rect(
+                Rect::from_xywh(52.0, 4.0, 36.0, 76.0),
+                Color::rgb(0x20, 0x20, 0x20),
+            ));
             primitives.extend(every_pipeline_body(60.0));
             let subject = hit_slice(start..primitives.len());
             slices.push(subject);
@@ -499,10 +541,29 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
                 let got = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
                 assert_same_frame(&got, &want, &format!("{context}: {frame}"));
             }
+            let got = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
+            assert_same_frame_within_a_step(
+                &got,
+                &want,
+                &format!("{context}: composited from the snapshot"),
+            );
             assert_eq!(
                 renderer.boundary_populations,
                 1 + u64::from(behind_another),
                 "{context}: populated once and replayed from then on"
+            );
+            assert!(
+                renderer.boundary_raster_cache.contains(subject.boundary_id),
+                "{context}: the third replay's capture pass drew the snapshot from the blocks"
+            );
+            assert_eq!(
+                renderer
+                    .scratch_batches
+                    .iter()
+                    .filter(|batch| matches!(batch, DrawBatch::RasterCacheComposite { .. }))
+                    .count(),
+                1,
+                "{context}: the last frame composites the subject's snapshot"
             );
 
             let entry = &renderer.boundary_geometry_cache[&subject.boundary_id];
