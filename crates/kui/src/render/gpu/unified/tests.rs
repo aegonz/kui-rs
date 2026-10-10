@@ -1652,16 +1652,19 @@ fn boundary_replays_in_frame(
 }
 
 /// The GPU vertex and index slots of a boundary's retained geometry, per
-/// segment, or `None` when it has no cache entry.
+/// pipeline it holds a vertex block of, or `None` when it has no cache
+/// entry.
 fn boundary_slots(
     renderer: &UnifiedRenderer,
     id: crate::interaction::ElementId,
 ) -> Option<Vec<(slot_allocator::SlotRange, slot_allocator::SlotRange)>> {
     renderer.boundary_geometry_cache.get(&id).map(|entry| {
         entry
-            .segments
+            .blocks
+            .vertex
             .iter()
-            .map(|segment| (segment.vertex_slot, segment.index_slot))
+            .filter(|block| !block.is_empty())
+            .map(|block| (*block, entry.blocks.index))
             .collect()
     })
 }
@@ -2626,17 +2629,17 @@ fn heavy_chart_scene_body(count: usize) -> Vec<Primitive> {
 }
 
 /// What the retained entry of `id` holds: its segments, and the vertex and
-/// index bytes in their slots.
+/// index bytes in its blocks.
 fn retained_upload(
     renderer: &UnifiedRenderer,
     id: crate::interaction::ElementId,
 ) -> (usize, usize) {
-    let segments = &renderer.boundary_geometry_cache[&id].segments;
-    let bytes = segments
-        .iter()
-        .map(|segment| segment.vertex_slot.len() + segment.index_slot.len())
-        .sum();
-    (segments.len(), bytes)
+    let entry = &renderer.boundary_geometry_cache[&id];
+    let vertex_bytes: usize = entry.blocks.vertex.iter().map(|block| block.len()).sum();
+    (
+        entry.segments.len(),
+        vertex_bytes + entry.blocks.index.len(),
+    )
 }
 
 /// PF-12: 4,000 rects are one retained segment, and uploading it takes
@@ -4243,9 +4246,15 @@ fn adjacent_slices_populated_in_one_frame_each_retain_their_geometry() {
 enum TableBody {
     /// Two plain rects: geometry the renderer retains.
     Plain,
+    /// A rect, a line and a path: retained geometry in three pipelines,
+    /// each with a vertex buffer and a base vertex of its own.
+    ThreePipelines,
     /// One clip group and nothing else, with content that overflows the
     /// clip on three sides (PF-8).
     LoneClipGroup,
+    /// One clip group that cuts into a rect, a line and a path: retained
+    /// in three pipelines under one scissor while it has not drifted.
+    ThreePipelinesInAClip,
     /// A plain rect and a clip group: never retained.
     WithGroup,
 }
@@ -4258,8 +4267,36 @@ impl TableBody {
 
         let red = |x, y, w, h| Primitive::filled_rect(Rect::from_xywh(x, y, w, h), Color::RED);
         let blue = |x, y, w, h| Primitive::filled_rect(Rect::from_xywh(x, y, w, h), Color::BLUE);
+        // A rect, a line and a path, each 30 px wide from x = 10, on rows
+        // of their own below the neighbours' row.
+        let three_pipelines = || {
+            use crate::layout::Point;
+            use crate::render::primitives::{PathCommand, PathPrimitive};
+            use crate::style::Stroke;
+            vec![
+                red(10.0, 12.0, 30.0, 12.0),
+                Primitive::line(
+                    Point::new(10.0, 36.0),
+                    Point::new(40.0, 36.0),
+                    Stroke::new(Color::BLUE, 4.0),
+                ),
+                Primitive::Path(
+                    PathPrimitive::new(vec![
+                        PathCommand::MoveTo(Point::new(10.0, 50.0)),
+                        PathCommand::LineTo(Point::new(40.0, 50.0)),
+                        PathCommand::LineTo(Point::new(25.0, 64.0)),
+                    ])
+                    .stroke(Stroke::new(Color::RED, 3.0)),
+                ),
+            ]
+        };
         match self {
             Self::Plain => vec![red(10.0, 10.0, 30.0, 20.0), blue(10.0, 40.0, 30.0, 20.0)],
+            Self::ThreePipelines => three_pipelines(),
+            Self::ThreePipelinesInAClip => vec![Primitive::Group(
+                GroupPrimitive::with_primitives(three_pipelines())
+                    .clip(Rect::from_xywh(18.0, 16.0, 16.0, 42.0)),
+            )],
             Self::LoneClipGroup => vec![Primitive::Group(
                 GroupPrimitive::with_primitives(vec![
                     red(0.0, 10.0, 60.0, 20.0),
@@ -4438,8 +4475,8 @@ fn check_table_row(
     // a body with a group in it is never retained, and a lone clip group
     // only while it has not drifted.
     let retainable = match body {
-        TableBody::Plain => true,
-        TableBody::LoneClipGroup => delta.is_none(),
+        TableBody::Plain | TableBody::ThreePipelines => true,
+        TableBody::LoneClipGroup | TableBody::ThreePipelinesInAClip => delta.is_none(),
         TableBody::WithGroup => false,
     };
     let mut check = |path: &str,
@@ -4557,6 +4594,38 @@ fn every_path_that_draws_a_boundary_slice_shows_the_same_pixels() {
     );
 }
 
+/// The path table for a body in three pipelines. Its retained geometry
+/// lies in three vertex buffers, each segment drawing from its pipeline's
+/// with that pipeline's base vertex; between neighbours, which draw rects
+/// alone, the frame holds vertices before the body in one pipeline and not
+/// in the other two. Under a clip the three share one scissor.
+#[test]
+fn every_path_that_draws_a_slice_in_three_pipelines_shows_the_same_pixels() {
+    use crate::layout::Transform2D;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let mut failures = Vec::new();
+    let mut rows = 0;
+    for body in [TableBody::ThreePipelines, TableBody::ThreePipelinesInAClip] {
+        for delta in [None, Some(Transform2D::translate(60.0, 20.0))] {
+            for adjacent in [false, true] {
+                rows += 1;
+                check_table_row(&fixture, body, delta, adjacent, &mut failures);
+            }
+        }
+    }
+    assert_eq!(rows, 8);
+    assert!(
+        failures.is_empty(),
+        "the path table found {} problems:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// PF-12: what a population uploads is counted from the batches and the
 /// bytes the slice appended. A slice whose first primitives coalesced into
 /// the batch before it (PF-9) retains that part as a segment of its own,
@@ -4580,7 +4649,7 @@ fn a_slice_that_extended_the_batch_before_it_counts_that_part_as_a_segment() {
     let pre = SnapshotState {
         batch_len: 1,
         index_len: 6,
-        vertex_bytes: 4 * vertex,
+        vertex_counts: [4, 0, 0, 0],
     };
     // The slice appended two rects: 8 vertices and 12 indices.
     let vertex_bytes_now = 12 * vertex;
@@ -4619,7 +4688,7 @@ fn a_slice_that_extended_the_batch_before_it_counts_that_part_as_a_segment() {
     let first = SnapshotState {
         batch_len: 0,
         index_len: 0,
-        vertex_bytes: 0,
+        vertex_counts: [0; 4],
     };
     assert_eq!(
         boundary_slice::upload_of_slice(&first, 4 * vertex, &indices[..6], &[geometry(0, 6)]),
@@ -6683,6 +6752,8 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
     assert_eq!(renderer.boundary_populations, 1);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+mod boundary_blocks;
 
 // Ignored headless measurements for the K4a block-population work.
 #[path = "k4a_measure.rs"]

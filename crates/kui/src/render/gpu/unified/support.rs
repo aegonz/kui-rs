@@ -91,6 +91,32 @@ pub(super) enum GeometryPipeline {
 }
 
 impl GeometryPipeline {
+    /// Every geometry pipeline, each at its own [`Self::slot`]: the order
+    /// of whatever is kept once per pipeline.
+    pub(super) const ALL: [Self; 4] =
+        [Self::Unified, Self::RoundedRect, Self::LineAA, Self::PathAA];
+
+    /// The pipeline's place in [`Self::ALL`].
+    pub(super) const fn slot(self) -> usize {
+        match self {
+            Self::Unified => 0,
+            Self::RoundedRect => 1,
+            Self::LineAA => 2,
+            Self::PathAA => 3,
+        }
+    }
+
+    /// The size of one vertex in the pipeline's vertex buffers, in bytes.
+    pub(super) const fn vertex_stride(self) -> usize {
+        use super::super::types::{LineAAVertex, PathAAVertex, RoundedRectVertex, UnifiedVertex};
+        match self {
+            Self::Unified => std::mem::size_of::<UnifiedVertex>(),
+            Self::RoundedRect => std::mem::size_of::<RoundedRectVertex>(),
+            Self::LineAA => std::mem::size_of::<LineAAVertex>(),
+            Self::PathAA => std::mem::size_of::<PathAAVertex>(),
+        }
+    }
+
     /// Map a `batch_sort::PipelineTier` into the matching
     /// `GeometryPipeline` for geometry batch dispatch.
     ///
@@ -165,8 +191,9 @@ pub(super) enum DrawBatch {
     /// buffers (Phase 4 stable-slot allocator), with an optional
     /// scissor. `first_index` and `index_count` index into the shared
     /// boundary index buffer; `base_vertex` adds to every fetched
-    /// index to reach the slot's vertex range in the per-pipeline
-    /// boundary vertex buffer.
+    /// index to reach the entry's block in the per-pipeline boundary
+    /// vertex buffer. It is negative when the block begins before the
+    /// vertices did in the frame the indices were tessellated in.
     ///
     /// `uniform_override` indexes into
     /// `UnifiedRenderer::scratch_boundary_uniform_overrides` when this

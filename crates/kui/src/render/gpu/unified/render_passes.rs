@@ -568,7 +568,6 @@ impl UnifiedRenderer {
         if let Some((_, any)) = self.boundary_geometry_cache.iter().next()
             && any.version != cache_version
         {
-            self.boundary_geometry_cache.clear();
             // PF-23: the entries' GPU slots go back to the allocators with
             // them. Left allocated they are lost, because no entry names
             // them any more: every frame of a live resize leaked the slots
@@ -583,13 +582,13 @@ impl UnifiedRenderer {
             // rewrites the dynamic vertex buffers from offset zero. And a
             // raster capture job, which copies an entry's segments, does
             // not outlive the frame that queued it (PF-24).
-            self.boundary_buffers.clear_all();
+            //
             // ADR-002: the raster cache piggybacks on the boundary
             // geometry cache's version invariant — its snapshots
             // embed scale_factor (via the pixel-space dest_rect) and
             // atlas UVs (text/image content). When CacheVersion
             // drifts, every cached snapshot is stale. Drop them all.
-            self.boundary_raster_cache.clear();
+            self.drop_all_boundary_entries();
         }
         cache_version
     }
@@ -952,15 +951,18 @@ impl UnifiedRenderer {
         self.frame_counter = self.frame_counter.wrapping_add(1);
     }
 
-    /// Drop one boundary's retained geometry and return its GPU vertex and
-    /// index slots to the boundary buffers' allocators.
+    /// Drop one boundary's retained geometry: its blocks go back to the
+    /// boundary buffers' allocators, and its segment list is kept for a
+    /// population that follows.
+    ///
+    /// Every drop of a single entry comes through here: a hit of another
+    /// capture or under a wider clip, an entry no slice of the frame
+    /// used, a boundary re-captured in a skipped frame, and the entry a
+    /// population replaces.
     pub(super) fn drop_boundary_entry(&mut self, id: crate::interaction::ElementId) {
         if let Some(entry) = self.boundary_geometry_cache.remove(&id) {
-            for segment in &entry.segments {
-                self.boundary_buffers
-                    .free_vertex(segment.pipeline, segment.vertex_slot);
-                self.boundary_buffers.free_index(segment.index_slot);
-            }
+            self.boundary_buffers.free_blocks(&entry.blocks);
+            self.boundary_segment_lists.give(entry.segments);
         }
         // ADR-002: a boundary that drops out of the geometry cache
         // also drops out of the raster cache — its snapshot would
@@ -968,6 +970,19 @@ impl UnifiedRenderer {
         // entry to flip `raster_promoted` against), and the
         // snapshot's bytes are pure leak.
         self.boundary_raster_cache.remove(id);
+    }
+
+    /// Drop every boundary's retained geometry at once, and the raster
+    /// snapshots made from it. Every slot of the boundary buffers goes
+    /// back to its allocator, also one no entry names; the buffers and
+    /// their contents are untouched. The entries' segment lists are kept
+    /// for the populations that follow, as far as the pool holds them.
+    pub(super) fn drop_all_boundary_entries(&mut self) {
+        for (_, entry) in self.boundary_geometry_cache.drain() {
+            self.boundary_segment_lists.give(entry.segments);
+        }
+        self.boundary_buffers.clear_all();
+        self.boundary_raster_cache.clear();
     }
 
     /// Account for a frame the compositor consumed but did not render: its

@@ -172,8 +172,8 @@ enum BufferSource {
 }
 
 /// Min/max indexed vertex in a batch's index range — used by the
-/// Phase 4 snapshot path to determine which slice of the per-pipeline
-/// scratch vertex Vec to upload into a boundary slot.
+/// Phase 4 snapshot path to check, in builds with debug assertions,
+/// that a slice's batch draws only vertices the slice appended.
 fn min_max_index(indices: &[u32]) -> Option<(u32, u32)> {
     let mut iter = indices.iter().copied();
     let first = iter.next()?;
@@ -736,6 +736,10 @@ pub struct UnifiedRenderer {
     /// scale change. Entries not touched for a frame are GC'd in
     /// [`Self::finalize_frame`].
     boundary_geometry_cache: BoundaryCacheMap,
+    /// The segment lists of the entries dropped from
+    /// `boundary_geometry_cache`, for the populations that follow: a
+    /// boundary that is captured again does not allocate one.
+    boundary_segment_lists: boundary_cache::SegmentListPool,
     /// Monotonic frame counter used for cache-entry GC. Bumped once per
     /// completed `render()` call.
     frame_counter: u64,

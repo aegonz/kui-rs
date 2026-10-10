@@ -179,6 +179,7 @@ impl UnifiedRenderer {
             scratch_shader_paint_jobs: Vec::new(),
             scratch_shader_effect_jobs: Vec::new(),
             boundary_geometry_cache: BoundaryCacheMap::default(),
+            boundary_segment_lists: super::boundary_cache::SegmentListPool::new(),
             frame_counter: 0,
             population_gate: super::population_gate::PopulationGate::default(),
             #[cfg(test)]
