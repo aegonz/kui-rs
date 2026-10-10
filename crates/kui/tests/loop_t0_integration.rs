@@ -2920,63 +2920,67 @@ fn large_cancellation_backlog_beneath_live_registrations() {
     }
 }
 
+/// A capture whose destructor counts itself and, while `enabled`, registers
+/// the next one: a destructor chain that never ends by itself.
+struct ReplicatingChain {
+    binding: std::sync::Weak<SchedulerBinding>,
+    generations: Arc<AtomicU32>,
+    enabled: Arc<AtomicBool>,
+}
+impl Drop for ReplicatingChain {
+    fn drop(&mut self) {
+        self.generations.fetch_add(1, Ordering::SeqCst);
+        if !self.enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(binding) = self.binding.upgrade() else {
+            return;
+        };
+        let next = Self {
+            binding: self.binding.clone(),
+            generations: Arc::clone(&self.generations),
+            enabled: Arc::clone(&self.enabled),
+        };
+        drop(
+            binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                std::hint::black_box(&next);
+                ControlFlow::Break
+            }),
+        );
+    }
+}
+
+/// The probe once the loop is parked with nothing pending and the chain has
+/// counted at least `minimum`, and the count then. The count is read while
+/// holding the same probe lock as the parked state, before a later wake can
+/// begin the next iteration; `disable` stops the replication under that
+/// lock too.
+fn parked_chain_snapshot(
+    run: &Manual,
+    generations: &AtomicU32,
+    minimum: u32,
+    disable: Option<&AtomicBool>,
+) -> (ProbeState, u32) {
+    let observed = Cell::new(0);
+    let state = run.harness.wait_until(SETTLE, |state| {
+        let count = generations.load(Ordering::SeqCst);
+        if state.parked && count >= minimum && wake_slot_is_empty(&run.wake) {
+            observed.set(count);
+            if let Some(enabled) = disable {
+                enabled.store(false, Ordering::SeqCst);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    (state, observed.get())
+}
+
 /// Outside activity grants a parked self-replicating chain a fresh budget:
 /// an input event, a frame request and cancellation from another thread.
 #[test]
 fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation() {
-    struct Chain {
-        binding: std::sync::Weak<SchedulerBinding>,
-        generations: Arc<AtomicU32>,
-        enabled: Arc<AtomicBool>,
-    }
-    impl Drop for Chain {
-        fn drop(&mut self) {
-            self.generations.fetch_add(1, Ordering::SeqCst);
-            if !self.enabled.load(Ordering::SeqCst) {
-                return;
-            }
-            let Some(binding) = self.binding.upgrade() else {
-                return;
-            };
-            let next = Self {
-                binding: self.binding.clone(),
-                generations: Arc::clone(&self.generations),
-                enabled: Arc::clone(&self.enabled),
-            };
-            drop(
-                binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
-                    std::hint::black_box(&next);
-                    ControlFlow::Break
-                }),
-            );
-        }
-    }
-
-    // Read the count while holding the same probe lock as the parked state,
-    // before a later wake can begin the next iteration. On the last snapshot,
-    // disable replication under that lock too.
-    fn snapshot(
-        run: &Manual,
-        generations: &AtomicU32,
-        minimum: u32,
-        disable: Option<&AtomicBool>,
-    ) -> (ProbeState, u32) {
-        let observed = Cell::new(0);
-        let state = run.harness.wait_until(SETTLE, |state| {
-            let count = generations.load(Ordering::SeqCst);
-            if state.parked && count >= minimum && wake_slot_is_empty(&run.wake) {
-                observed.set(count);
-                if let Some(enabled) = disable {
-                    enabled.store(false, Ordering::SeqCst);
-                }
-                true
-            } else {
-                false
-            }
-        });
-        (state, observed.get())
-    }
-
     let mut run = Manual::start(Box::new(empty));
     // Pause both handles while hidden: an initially active head must not
     // produce a setup frame before its cancellation reaches the host.
@@ -2988,7 +2992,7 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
     victim.pause();
     let generations = Arc::new(AtomicU32::new(0));
     let enabled = Arc::new(AtomicBool::new(true));
-    let capture = Chain {
+    let capture = ReplicatingChain {
         binding: Arc::downgrade(&binding),
         generations: Arc::clone(&generations),
         enabled: Arc::clone(&enabled),
@@ -3003,12 +3007,13 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
     let before = run.settle();
     // Dropping the paused head sends only RECLAIM, preserving the free slot.
     drop(head);
-    let (parked, initial) = snapshot(&run, &generations, 16, None);
+    let (parked, initial) = parked_chain_snapshot(&run, &generations, 16, None);
     assert_eq!(initial, 16, "parked at the cap");
     assert_eq!(parked.frames.len(), before.frames.len());
 
     run.send(pointer(run.now(), 0));
-    let (after_input, input_generations) = snapshot(&run, &generations, initial + 16, None);
+    let (after_input, input_generations) =
+        parked_chain_snapshot(&run, &generations, initial + 16, None);
     assert_eq!(
         input_generations,
         initial + 1 + 16,
@@ -3018,18 +3023,20 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
     std::thread::spawn(move || binding.request_frame(Lane::Paint))
         .join()
         .unwrap();
-    let (request, request_generations) = snapshot(&run, &generations, input_generations + 16, None);
+    let (request, request_generations) =
+        parked_chain_snapshot(&run, &generations, input_generations + 16, None);
     assert_eq!(request_generations, input_generations + 16);
     // A lane wake alone grants nothing: the request resumed the chain where
     // it was made, once. Resumed again on the loop, a request whose thread
     // was descheduled between its resume and its wake got 9 + 16 passes.
     run.wake.signal(WakeReason::PAINT);
-    let lane_alone = snapshot(&run, &generations, request_generations, None).1;
+    let lane_alone = parked_chain_snapshot(&run, &generations, request_generations, None).1;
     assert_eq!(lane_alone, request_generations);
     // The request is content demand: fire its latch, then stop the idle link.
     // Every delivered tick/deadline grants 16 passes; a full-frame sweep adds one.
     run.steps(40);
-    let (after_frame, frame_generations) = snapshot(&run, &generations, request_generations, None);
+    let (after_frame, frame_generations) =
+        parked_chain_snapshot(&run, &generations, request_generations, None);
     let subsequent_activity =
         after_frame.link_ticks - request.link_ticks + after_frame.deadlines - request.deadlines;
     assert_eq!(
@@ -3042,7 +3049,7 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
     // granting another budget before the cancellation being measured.
     std::thread::spawn(move || drop(victim)).join().unwrap();
     let (after_cancel, cancel_generations) =
-        snapshot(&run, &generations, frame_generations + 16, Some(&enabled));
+        parked_chain_snapshot(&run, &generations, frame_generations + 16, Some(&enabled));
     assert_eq!(cancel_generations, frame_generations + 16);
     eprintln!(
         concat!(
@@ -3060,5 +3067,44 @@ fn a_parked_destructor_chain_rearms_on_input_request_and_external_cancellation()
     assert!(after_cancel.parked);
     assert_eq!(run.link.lock().armed, None);
     assert!(!run.link.lock().running);
+    run.harness.shutdown();
+}
+
+/// A devtools request is outside activity for a parked destructor chain. It
+/// posts its Rebuild lane on the window's wake slot itself, not through the
+/// binding, and an occluded window produces no frame that would reset the
+/// chain, so the request resumes it where it is served.
+#[cfg(feature = "devtools")]
+#[test]
+fn a_devtools_request_resumes_a_parked_destructor_chain_in_an_occluded_window() {
+    let mut run = Manual::start(Box::new(empty));
+    run.send(WindowEvent::Occluded { occluded: true });
+    let binding = Arc::clone(run.harness.scheduler());
+    let generations = Arc::new(AtomicU32::new(0));
+    let enabled = Arc::new(AtomicBool::new(true));
+    let capture = ReplicatingChain {
+        binding: Arc::downgrade(&binding),
+        generations: Arc::clone(&generations),
+        enabled: Arc::clone(&enabled),
+    };
+    let head = binding.on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+        std::hint::black_box(&capture);
+        ControlFlow::Break
+    });
+    head.pause();
+    let before = run.settle();
+    let starts = run.link.lock().starts;
+    drop(head);
+    let (_, initial) = parked_chain_snapshot(&run, &generations, 16, None);
+    assert_eq!(initial, 16, "parked at the cap");
+
+    let _tree = run.harness.devtools(kui::devtools::DevtoolsCommand::Tree);
+    let (after, resumed) = parked_chain_snapshot(&run, &generations, initial + 16, Some(&enabled));
+    assert_eq!(resumed, initial + 16, "the request grants one budget");
+    assert_eq!(
+        (after.frames.len(), run.link.lock().starts),
+        (before.frames.len(), starts),
+        "an occluded window produces no frame and starts no link"
+    );
     run.harness.shutdown();
 }

@@ -687,6 +687,11 @@ impl WindowTask {
     /// Execute a devtools request. Injected commands can change the view
     /// invisibly to the registry, so it forces a Rebuild-lane frame.
     fn serve_devtools(&mut self, request: DevtoolsRequest) {
+        // Outside activity for a parked destructor chain, like an event. The
+        // lane below is posted on the wake slot directly, not through the
+        // binding, and an occluded window produces no frame to reset the
+        // chain, so the request resumes it here.
+        self.step.container.scheduler().resume_reclaim();
         self.handle_devtools_request(request);
         self.wake.signal(WakeReason::REBUILD);
     }
@@ -762,12 +767,14 @@ impl WindowTask {
                 reasons.contains(WakeReason::RETRY),
             );
         }
-        // A lane is not in this list. A request resumes a parked destructor
-        // chain where it is made (`SchedulerBinding::signal`), once, and the
-        // frame it leads to resets the chain. Resumed here as well, a request
-        // whose thread was descheduled between its resume and its wake was
-        // granted its passes twice, and a destructor's own request reset its
-        // own limit an iteration later.
+        // A lane is not in this list. A request that wakes the window
+        // resumes a parked destructor chain where it is made
+        // (`SchedulerBinding::signal`, `serve_devtools`), once; a frame the
+        // lane leads to resets the chain as well (an occluded window
+        // produces none). Resumed here too, a request whose thread was
+        // descheduled between its resume and its wake was granted its passes
+        // twice, and a destructor's own request reset its own limit an
+        // iteration later.
         if reasons.contains(WakeReason::LINK)
             || reasons.contains(WakeReason::DEADLINE)
             || reasons.contains(WakeReason::RETRY)
