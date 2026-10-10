@@ -8,7 +8,9 @@
 //! previous in-line damage + render block.
 
 use crate::damage::{DamageRegion, FullDamageReason, PrimitiveDamageTracker};
-use crate::graphics::{RenderStageStamps, SurfaceFrameOutcome, SurfaceFrameStatus, WindowSurface};
+use crate::graphics::{
+    RenderStageStamps, SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus, WindowSurface,
+};
 use crate::layout::Size;
 use crate::metrics::metrics;
 use crate::render::{FrameSnapshot, LayerTreeDiffer, RecordedPrimitives};
@@ -17,6 +19,30 @@ use wgpu::PresentMode;
 
 /// Owns the GPU surface and damage state for one window, consuming
 /// [`FrameSnapshot`]s and presenting them.
+///
+/// The acquire-ahead pair, `acquire` and `discard_acquired`, belongs to the
+/// render loop, its only caller, and is crate-internal. Neither can be
+/// called from outside the crate:
+///
+/// ```compile_fail,E0624
+/// fn acquire_ahead(compositor: &mut kui::graphics::Compositor) {
+///     compositor.acquire();
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// fn release(compositor: &mut kui::graphics::Compositor) {
+///     compositor.discard_acquired();
+/// }
+/// ```
+///
+/// The same shape compiles for a method that is public:
+///
+/// ```no_run
+/// fn modes(compositor: &kui::graphics::Compositor) -> usize {
+///     compositor.available_present_modes().len()
+/// }
+/// ```
 pub struct Compositor {
     /// GPU surface for this window (owns swap chain and renderer).
     surface: WindowSurface,
@@ -29,6 +55,8 @@ pub struct Compositor {
     /// submitted an [`Arc<Layer>`][crate::render::Layer]; otherwise the
     /// primitive tracker runs against the flat stream as before.
     layer_damage: LayerTreeDiffer,
+    /// The acquire stage of a drawable `acquire` took ahead of its snapshot.
+    acquire_stamps: RenderStageStamps,
 }
 
 impl Compositor {
@@ -44,25 +72,46 @@ impl Compositor {
             damage,
             primitive_damage: PrimitiveDamageTracker::with_text_measurer(text_measurer),
             layer_damage: LayerTreeDiffer::new(),
+            acquire_stamps: RenderStageStamps::new(),
         }
     }
 
-    /// Compute damage, render, and submit one frame for present from `snapshot`.
+    /// Acquire the drawable for the next frame before its snapshot is taken
+    /// (V1-D12). Under Fifo this blocks until the swapchain frees a
+    /// drawable. The drawable, or the reason the acquire failed, waits for
+    /// [`Self::composite`].
     ///
-    /// Reconstructs a borrowed [`RecordedPrimitives`] from the snapshot's
-    /// owned `Vec`s, runs the damage diff against this compositor's own
-    /// trackers (using `snapshot.viewport`), records damage-region metrics,
-    /// then submits the primitive stream to the GPU surface. Returns the
-    /// surface frame status; call [`Self::on_frame_submitted`] with it to
-    /// drive the post-submission damage lifecycle.
+    /// Crate-internal: the render loop is the only caller, and it alone
+    /// knows when a drawable may be held (never across a wait for a
+    /// publication).
+    pub(crate) fn acquire(&mut self) {
+        self.surface.acquire_frame(&mut self.acquire_stamps);
+    }
+
+    /// Drop a drawable [`Self::acquire`] took, without presenting it.
+    /// Crate-internal, as [`Self::acquire`] is.
+    pub(crate) fn discard_acquired(&mut self) {
+        self.surface.discard_acquired();
+        self.acquire_stamps = RenderStageStamps::new();
+    }
+
+    /// Diff damage, then render and submit `snapshot` for present into the
+    /// drawable [`Self::acquire`] took, or acquire one now.
+    ///
+    /// A failed acquire skips the frame with its reason. Empty damage skips
+    /// it with [`SkipReason::EmptyDamage`] and discards the drawable: no
+    /// render and no present (V1-D14). Either way the renderer is told
+    /// which boundaries the skipped frame re-captured, so it can free their
+    /// retained geometry now. (What keeps old geometry off the screen is
+    /// the capture id on every slice: a skipped frame cannot list a
+    /// boundary that re-captured without recording a slice.) Call
+    /// [`Self::on_frame_submitted`] with the status to drive the
+    /// post-submission damage lifecycle.
     ///
     /// Takes the snapshot mutably (audit C-017): the surface's
     /// sparse-damage-with-slices path splices its damage clears into
-    /// `snapshot.primitives` in place instead of re-cloning the full
-    /// stream into scratch. The damage diff above consumed the stream
-    /// before any mutation; afterwards the snapshot is spent — the
-    /// render loop recycles it as a shell, whose buffers are cleared
-    /// before reuse.
+    /// `snapshot.primitives` in place. The damage diff consumed the stream
+    /// before any mutation; afterwards the snapshot is spent.
     pub fn composite(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
         let recorded = RecordedPrimitives::with_layer_tree(
             &snapshot.primitives,
@@ -78,23 +127,33 @@ impl Compositor {
             snapshot.viewport,
             recorded,
         );
-        let mut stamps = RenderStageStamps::new();
+        let mut stamps = std::mem::take(&mut self.acquire_stamps);
         stamps.mark_damage_diffed();
-        // Note: we DELIBERATELY do not early-return on empty damage.
-        // Previously this path skipped `surface.render*` to save GPU work,
-        // but bypassing present also bypassed swapchain pacing — meaning a ticker that
-        // re-armed without producing damage could spin the host loop at full
-        // CPU. With every frame submitted in Fifo mode, a later acquire blocks
-        // when the finite swapchain buffers fill, naturally gating the loop.
-        // The GPU cost of a no-damage present is microseconds: the renderer
-        // skips draw work when `damage.rects()` is empty.
         record_damage_region_metrics(&self.damage);
+        // V1-D14: no render and no present on empty damage. The old rule
+        // here (always present, so that Fifo backpressure paced the host
+        // loop) is gone: link pacing paces production (ADR-047 rule 1), and
+        // an empty-damage frame cost 75-95% of a full frame's CPU (MR-14).
+        if let FrameDisposition::Skip(reason) =
+            frame_disposition(&self.damage, self.surface.take_acquire_failure())
+        {
+            self.surface.discard_acquired();
+            // The renderer never sees this frame, so it cannot retire the
+            // retained geometry of a boundary the frame re-captured. Tell
+            // it, so that the slots are free before the next frame
+            // populates. A later cache hit of the new capture would not
+            // replay that geometry either way: the capture ids differ.
+            self.surface.note_skipped_frame(&snapshot.boundary_slices);
+            return SurfaceFrameOutcome::skipped_with(reason, stamps);
+        }
 
+        // The frame's render budget r(T) and the instant it runs from: the
+        // take, which the damage diff above already follows (PF-15).
+        self.surface
+            .begin_render_stage(snapshot.render_budget, snapshot.render_started_at);
         #[cfg(feature = "gpu-timing")]
         self.surface.begin_gpu_timing_frame(snapshot.frame_id);
         profiling::scope!("kui::gpu_render_and_present");
-        // GPU work: acquire swapchain texture, encode, submit to queue,
-        // present.
         let outcome = self.surface.render_frame_primitives_with_damage_stamped(
             &mut snapshot.primitives,
             snapshot.scale_factor as f32,
@@ -102,12 +161,14 @@ impl Compositor {
             &snapshot.boundary_slices,
             stamps,
         );
-        // A frame skipped at acquire never reaches `finalize_frame`. Drop its
-        // GPU-timing tag, so that a later untagged render is not timed under
-        // its id.
-        #[cfg(feature = "gpu-timing")]
+        // A frame whose lazy acquire failed never reaches the renderer or
+        // `finalize_frame`. Drop its GPU-timing tag, so that a later render
+        // is not timed under its id, and the retained geometry of the
+        // boundaries it re-captured.
         if !outcome.status().is_submitted() {
+            #[cfg(feature = "gpu-timing")]
             self.surface.cancel_gpu_timing_frame();
+            self.surface.note_skipped_frame(&snapshot.boundary_slices);
         }
         outcome
     }
@@ -149,6 +210,7 @@ impl Compositor {
         logical_size: Size,
         reason: FullDamageReason,
     ) {
+        self.discard_acquired();
         self.surface.resize(physical_width, physical_height);
         self.damage.mark_full_with_reason(logical_size, reason);
         self.primitive_damage.invalidate();
@@ -161,10 +223,15 @@ impl Compositor {
         self.primitive_damage.invalidate();
     }
 
-    /// Reconfigure the surface present mode (no-op if unchanged).
-    #[inline]
-    pub fn reconfigure_present_mode(&mut self, new_mode: PresentMode) {
-        self.surface.reconfigure_present_mode(new_mode);
+    /// Apply a requested present mode. It is a no-op if the surface's mode
+    /// and frame latency already match. A reconfigured surface drops any
+    /// held drawable and forces full damage, so the frame carrying the
+    /// change is rendered and never skipped as empty (V1-D14).
+    pub fn reconfigure_present_mode(&mut self, new_mode: PresentMode, viewport: Size) {
+        if self.surface.reconfigure_present_mode(new_mode) {
+            self.acquire_stamps = RenderStageStamps::new();
+            self.mark_full_damage(viewport, FullDamageReason::Surface);
+        }
     }
 
     /// Present modes advertised by the surface at creation time.
@@ -243,6 +310,31 @@ fn update_damage_for_frame(
         damage.merge(primitive_damage_rects);
     }
     damage.normalize_for_viewport(size);
+}
+
+/// What a composite does with the damage it diffed (V1-D14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameDisposition {
+    /// Render and present.
+    Render,
+    /// Neither render nor present, for this reason.
+    Skip(SkipReason),
+}
+
+/// A failed acquire decides the frame first: an occluded window reports
+/// `Occluded`, and a lost swapchain keeps its one retry. Otherwise empty
+/// damage skips. Every rider that must reach the screen (the initial frame,
+/// un-occlusion, resize, a present-mode change) marks full damage first, so
+/// its frame is never empty.
+fn frame_disposition(
+    damage: &DamageRegion,
+    acquire_failure: Option<SkipReason>,
+) -> FrameDisposition {
+    match acquire_failure {
+        Some(reason) => FrameDisposition::Skip(reason),
+        None if damage.is_empty() => FrameDisposition::Skip(SkipReason::EmptyDamage),
+        None => FrameDisposition::Render,
+    }
 }
 
 fn record_damage_region_metrics(damage: &DamageRegion) {
@@ -375,6 +467,7 @@ mod tests {
         let ids = vec![PrimitiveId::element(boundary_id, 0), PrimitiveId::root(0)];
         let slices = vec![BoundarySlice {
             boundary_id,
+            capture_id: crate::render::BoundaryCaptureId::next(),
             start: 0,
             end: 1,
             cache_hit,
@@ -527,6 +620,7 @@ mod tests {
         let slices = vec![
             BoundarySlice {
                 boundary_id: imperative_id,
+                capture_id: crate::render::BoundaryCaptureId::next(),
                 start: 0,
                 end: 1,
                 cache_hit: imperative_cache_hit,
@@ -534,6 +628,7 @@ mod tests {
             },
             BoundarySlice {
                 boundary_id: element_id,
+                capture_id: crate::render::BoundaryCaptureId::next(),
                 start: 1,
                 end: 2,
                 cache_hit: element_cache_hit,
@@ -635,6 +730,7 @@ mod tests {
         let frame_a = [Primitive::filled_rect(rect, Color::RED)];
         let miss = [BoundarySlice {
             boundary_id,
+            capture_id: crate::render::BoundaryCaptureId::next(),
             start: 0,
             end: 1,
             cache_hit: false,
@@ -656,6 +752,7 @@ mod tests {
         let frame_c = [Primitive::filled_rect(rect, Color::BLUE)];
         let producer_hit = [BoundarySlice {
             boundary_id,
+            capture_id: crate::render::BoundaryCaptureId::next(),
             start: 0,
             end: 1,
             cache_hit: true,
@@ -731,6 +828,7 @@ mod tests {
             ];
             let slices = vec![BoundarySlice {
                 boundary_id,
+                capture_id: crate::render::BoundaryCaptureId::next(),
                 start: 0,
                 end: 1,
                 cache_hit,
@@ -834,6 +932,7 @@ mod tests {
                 let slices = if with_layers {
                     vec![BoundarySlice {
                         boundary_id,
+                        capture_id: crate::render::BoundaryCaptureId::next(),
                         start: 0,
                         end: 1,
                         cache_hit: frame == 2,
@@ -927,5 +1026,47 @@ mod tests {
             bounds.contains_rect(&Rect::from_xywh(50.0, 50.0, 10.0, 10.0)),
             "damage must cover the primitive's new position, got {bounds:?}",
         );
+    }
+
+    #[test]
+    fn empty_damage_skips_the_frame() {
+        assert_eq!(
+            frame_disposition(&DamageRegion::new(), None),
+            FrameDisposition::Skip(SkipReason::EmptyDamage)
+        );
+    }
+
+    #[test]
+    fn a_failed_acquire_decides_the_frame_before_damage() {
+        assert_eq!(
+            frame_disposition(&DamageRegion::new(), Some(SkipReason::Occluded)),
+            FrameDisposition::Skip(SkipReason::Occluded),
+            "an occluded window reports Occluded, not an empty-damage skip"
+        );
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(10.0, 10.0));
+        assert_eq!(
+            frame_disposition(&damage, Some(SkipReason::Transient)),
+            FrameDisposition::Skip(SkipReason::Transient)
+        );
+    }
+
+    #[test]
+    fn riders_force_damage_so_their_frames_render() {
+        // The initial frame and un-occlusion mark InitialFrame, resize marks
+        // Resize, and a present-mode reconfigure marks Surface.
+        for reason in [
+            FullDamageReason::InitialFrame,
+            FullDamageReason::Resize,
+            FullDamageReason::Surface,
+        ] {
+            let mut damage = DamageRegion::new();
+            damage.mark_full_with_reason(Size::new(320.0, 240.0), reason);
+            assert_eq!(
+                frame_disposition(&damage, None),
+                FrameDisposition::Render,
+                "{reason:?}"
+            );
+        }
     }
 }

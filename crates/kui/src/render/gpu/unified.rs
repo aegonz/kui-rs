@@ -46,6 +46,7 @@ mod init;
 mod jobs;
 mod occlusion;
 mod pipeline_variant;
+mod population_gate;
 mod render_passes;
 mod scratch_textures;
 mod shapes;
@@ -738,6 +739,12 @@ pub struct UnifiedRenderer {
     /// Monotonic frame counter used for cache-entry GC. Bumped once per
     /// completed `render()` call.
     frame_counter: u64,
+    /// Boundary-population budget (MR-07, V1-D18).
+    population_gate: population_gate::PopulationGate,
+    /// How many boundary populations this renderer has retained. The
+    /// tests that say "replayed, not populated again" count them.
+    #[cfg(test)]
+    boundary_populations: u64,
     /// Main-pass GPU timer (`gpu-timing`). Inert until a surface frame
     /// calls `begin_gpu_timing_frame`.
     #[cfg(feature = "gpu-timing")]
@@ -770,8 +777,10 @@ pub struct UnifiedRenderer {
     /// batches emitted on behalf of animated boundaries whose cached
     /// vertex bytes encode a captured-frame world position
     /// (Wave 1 Phase 6 follow-up: eliminates the pre-promotion
-    /// 1-3 px artifact). Indexed by the `uniform_override: Option<u32>`
-    /// field on the batch. Linearly deduplicated by `origin_offset_px`
+    /// 1-3 px artifact), and for the `DrawBatch::Geometry` batches of
+    /// such a boundary while it is drawn uncached. Indexed by the
+    /// `uniform_override: Option<u32>` field on the batch. Linearly
+    /// deduplicated by `origin_offset_px`
     /// so multiple boundaries sharing the same translate delta reuse
     /// one bind-group pair. Cleared at the start of each main pass.
     scratch_boundary_uniform_overrides: Vec<support::BoundaryUniformOverride>,
@@ -821,13 +830,26 @@ pub struct UnifiedRenderer {
     /// any positive pre-slice depth under the `GreaterEqual` test.
     ///
     /// Set/cleared by `dispatch_boundary_slice_v2` and
-    /// `try_handle_boundary_slice`'s snapshot loop around their
+    /// `try_handle_boundary_slice`'s tessellation loop around their
     /// `tessellate_one_primitive` calls. The flag also breaks
     /// coalesce with surrounding batches (`DrawBatch::push` keys on
     /// `no_depth`) so the slice's content stays in a separately
     /// dispatchable batch instead of merging into a pre-slice batch
     /// that carries the wrong depth-test variant.
     pub(crate) tessellating_boundary_slice_no_depth: bool,
+    /// In-flight companion of `tessellating_boundary_slice_no_depth`: the
+    /// uniform override (an index into
+    /// `scratch_boundary_uniform_overrides`) that
+    /// `tessellate_primitive_and_push_batch` tags its
+    /// `DrawBatch::Geometry` with.
+    ///
+    /// Set while `try_handle_boundary_slice` tessellates a cache-hit slice
+    /// with a translate-only `replay_delta`: on the frame that populates
+    /// it, and on every frame its population is deferred (V1-D18). The
+    /// bytes that loop produces sit at the captured-frame position, and
+    /// the override's `origin_offset` draws them at the current one, as it
+    /// does for a replay. `None` otherwise.
+    tessellating_boundary_slice_uniform_override: Option<u32>,
 }
 
 /// Per-frame work emitted by tessellation for one `Primitive::Shader`.
@@ -901,6 +923,27 @@ struct ShaderEffectOutput {
 }
 
 impl UnifiedRenderer {
+    /// Begin the render stage of the frame about to be rendered (V1-D18;
+    /// ADR-047 rule R1): `budget` is its render-stage budget r(T), which
+    /// bounds boundary population in that frame, and `started` the instant
+    /// the stage began, from which the budget runs (PF-15). `None` starts
+    /// the budget at the renderer's own frame start. The start bounds the
+    /// next rendered frame only; the budget stays until it is replaced.
+    pub(crate) fn begin_render_stage(
+        &mut self,
+        budget: std::time::Duration,
+        started: Option<std::time::Instant>,
+    ) {
+        self.population_gate.begin_stage(budget, started);
+    }
+
+    /// Bound boundary population by `budget` from here on, with no render
+    /// stage start: each frame's budget runs from its own start.
+    #[cfg(test)]
+    pub(crate) fn set_population_budget(&mut self, budget: std::time::Duration) {
+        self.population_gate.set_budget(budget);
+    }
+
     /// Load a font from bytes.
     pub fn load_font(&mut self, data: &[u8]) -> usize {
         let mut text_system = self.text_system.lock().unwrap();

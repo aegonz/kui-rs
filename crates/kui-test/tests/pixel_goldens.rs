@@ -13,7 +13,7 @@
 use kui_test::golden_corpus::{
     GOLDEN_SCALES, asymmetric_corpus, golden_id, golden_renderer, render_fixture,
 };
-use kui_test::goldens::{PixelTolerance, assert_pixel_golden};
+use kui_test::goldens::{PixelTolerance, assert_pixel_golden, diff_images};
 
 #[test]
 fn asymmetric_corpus_matches_pixel_goldens() {
@@ -22,5 +22,44 @@ fn asymmetric_corpus_matches_pixel_goldens() {
             let frame = render_fixture(&mut golden_renderer(), &fixture, scale);
             assert_pixel_golden(&golden_id(&fixture, scale), &frame, PixelTolerance::GPU);
         }
+    }
+}
+
+/// GPU-16 (present-path review PF-9), and the arbiter for the re-baselined
+/// `adjacent_boundary_slices` goldens: a boundary annotation must not change
+/// what a frame shows. Two adjacent cached slices, rendered for as many
+/// frames as the fixture asks, show exactly what the same primitives show
+/// with no slice at all, and both squares are there.
+///
+/// Before the fix the second slice kept no retained geometry (its only
+/// batch had coalesced into the first slice's), so it was missing from the
+/// first replay frame on, and the goldens recorded that.
+#[test]
+fn adjacent_cached_slices_show_what_the_same_primitives_show_unsliced() {
+    let fixture = asymmetric_corpus()
+        .into_iter()
+        .find(|fixture| fixture.id == "adjacent_boundary_slices")
+        .expect("the corpus has the adjacent-slices fixture");
+    assert!(fixture.frames >= 3, "the fixture reaches a replay frame");
+    for scale in GOLDEN_SCALES {
+        let sliced = render_fixture(&mut golden_renderer(), &fixture, scale);
+        let unsliced = golden_renderer().render_to_image(
+            &fixture.primitives,
+            &[],
+            fixture.logical_size,
+            scale,
+        );
+        let diff = diff_images(&unsliced, &sliced, PixelTolerance::EXACT.channel);
+        assert_eq!(
+            diff.differing_pixels, 0,
+            "at {scale}x the sliced frame differs from the unsliced one: {diff:?}"
+        );
+        let at = |x: f32, y: f32| sliced.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+        assert_eq!(at(8.0, 8.0), [255, 0, 0, 255], "the red square at {scale}x");
+        assert_eq!(
+            at(48.0, 8.0),
+            [0, 255, 0, 255],
+            "the green square at {scale}x"
+        );
     }
 }

@@ -446,6 +446,11 @@ impl UnifiedRenderer {
                 // against — so the `no_depth` flag from boundary-slice
                 // dispatch is meaningless here. Ignore it.
                 no_depth: _,
+                // A slice's uniform override is only set while a slice
+                // of plain geometry is tessellated. Such a slice holds
+                // no group, so no scratch batch carries one, and the
+                // scratch pass binds its own uniforms.
+                uniform_override: _,
                 start_index,
                 end_index,
             } = *batch
@@ -690,8 +695,9 @@ impl UnifiedRenderer {
                 // See the matching comment in the blur-inner scratch
                 // dispatch above — scratch passes have their own depth
                 // attachment, so the boundary-slice `no_depth` flag is
-                // meaningless here.
+                // meaningless here. So is its uniform override.
                 no_depth: _,
+                uniform_override: _,
                 start_index,
                 end_index,
             } = *batch

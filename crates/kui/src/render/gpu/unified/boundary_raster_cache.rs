@@ -80,14 +80,15 @@ pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
     /// time the boundary emits a `RasterCacheComposite`. Drives LRU
     /// eviction when the cache exceeds its byte budget.
     pub(super) last_used_frame: u64,
-    /// `paint_bounds` of the boundary in viewport pixel space at the
-    /// time of capture. Used as `dest_rect` for the composite quad,
-    /// and as a demotion gate: if the boundary's paint_bounds drift
-    /// (rare under cache-hit semantics, but defensive) the snapshot
-    /// is freed. Today the composite path reads paint_bounds from the
-    /// `BoundaryGeometryCache` entry (the live observed value) — kept
-    /// here for B5.7 demotion-on-bounds-drift detection at the
-    /// snapshot level.
+    /// The boundary's paint bounds where it was captured: the region
+    /// the texture holds, in the coordinates of the retained vertices
+    /// it was rendered from ([`RasterCaptureJob::capture_bounds`]).
+    /// This is not the composite quad's `dest_rect`. The composite
+    /// path reads the live `paint_bounds` of the
+    /// `BoundaryGeometryCache` entry, which is where the boundary is
+    /// now. The entry's `captured_paint_bounds` are these bounds for
+    /// as long as the snapshot is composited: a hit whose body sits
+    /// elsewhere demotes it. Kept here for diagnostics.
     #[allow(dead_code)]
     pub(super) paint_bounds: Rect,
 }
@@ -106,11 +107,17 @@ impl<H> BoundaryRasterSnapshot<H> {
 /// time (after `consecutive_cache_hits` reaches the threshold and the
 /// snapshot capture pass writes the texture). Removal happens on:
 /// - slice cache miss for a previously-promoted boundary,
+/// - a cache hit the boundary's entry cannot answer: one of another
+///   capture (PF-1), or under a clip its population did not cover
+///   (PF-17),
 /// - cache-version mismatch (viewport / scale / atlas generation),
-/// - `paint_bounds` drift,
+/// - a hit that shows another body of the capture than the snapshot was
+///   made from (the capture under another ancestor clip),
 /// - LRU eviction when the budget is exceeded,
 /// - `finalize_frame` eviction of the matching
-///   `BoundaryGeometryCache` entry whose `last_used_frame` is stale.
+///   `BoundaryGeometryCache` entry whose `last_used_frame` is stale,
+/// - exhaustion of the boundary buffers, which drops every
+///   `BoundaryGeometryCache` entry at once (PF-25).
 ///
 /// Generic over the snapshot's GPU-handle payload `H` (see
 /// [`BoundaryRasterSnapshot`]); every method below is pure
@@ -183,9 +190,9 @@ impl<H> BoundaryRasterCache<H> {
         self.entries.remove(&id)
     }
 
-    /// Drop all entries. Called on boundary-cache wholesale
-    /// invalidation (cache version mismatch). Used in B5.7 demotion
-    /// paths.
+    /// Drop all entries. Called when the boundary geometry cache is
+    /// dropped wholesale: on a cache version mismatch, and when the
+    /// boundary buffers are exhausted (PF-25).
     #[allow(dead_code)]
     pub(super) fn clear(&mut self) {
         self.entries.clear();
@@ -242,9 +249,9 @@ impl<H> Default for BoundaryRasterCache<H> {
 ///
 /// The capture pass renders the boundary's retained tessellation
 /// (the `segments` from its `BoundaryGeometryCache`) into a scratch
-/// texture sized to `paint_bounds × scale_factor`. The vertex
+/// texture sized to `capture_bounds × scale_factor`. The vertex
 /// shaders translate their world-space vertex positions by
-/// `-paint_bounds.origin * scale_factor` (via the new `origin_offset`
+/// `-capture_bounds.origin * scale_factor` (via the new `origin_offset`
 /// uniform lane — see ADR-002) so the boundary's geometry lands at
 /// (0, 0) in the scratch.
 #[derive(Debug, Clone)]
@@ -252,15 +259,48 @@ pub(super) struct RasterCaptureJob {
     /// Element id of the `RepaintBoundary` being snapshotted. Matches
     /// the key both this cache and `BoundaryGeometryCache` use.
     pub(super) boundary_id: ElementId,
+    /// The capture whose retained geometry `segments` copies. The capture
+    /// pass runs the job only while the boundary's entry still holds that
+    /// capture (PF-1).
+    pub(super) capture_id: crate::render::BoundaryCaptureId,
     /// Copy of the boundary's cached segments. We can't borrow them
     /// from the cache because the capture pass needs `&self` while
     /// the cache is `&mut self`-borrowed.
     pub(super) segments: Vec<CachedSegment>,
-    /// Boundary paint_bounds in viewport pixel space.
-    pub(super) paint_bounds: Rect,
+    /// The boundary's paint bounds where it was captured: the
+    /// coordinates of the retained vertices in `segments`, which is
+    /// what the capture pass draws. A boundary that has moved since its
+    /// capture is drawn somewhere else by now (its slices carry the
+    /// move as `replay_delta`, and the composite places the snapshot
+    /// there), but its vertices have not moved, so the capture's origin
+    /// does not move either (PF-18).
+    pub(super) capture_bounds: Rect,
     /// Physical-pixel scale factor used for the snapshot size and the
     /// origin_offset multiplier.
     pub(super) scale_factor: f32,
+}
+
+/// The size, in physical pixels, of the snapshot of a boundary whose paint
+/// bounds are `capture_bounds`: what the capture pass draws into, and what
+/// the composite samples.
+pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u32) {
+    let side = |logical: f32| (logical * scale_factor).ceil().max(1.0) as u32;
+    (side(capture_bounds.width()), side(capture_bounds.height()))
+}
+
+/// Whether a snapshot of `capture_bounds` fits a scratch texture, whose
+/// sides are `max_dimension` at most (`ScratchTexturePool::max_dimension`).
+///
+/// A larger boundary must not be promoted. The pool clamps the texture it
+/// hands out, so the capture pass would draw only the part of the boundary
+/// that fits, and the composite, which maps the whole of the paint bounds
+/// onto texture coordinates, would run past the texture's edge and show
+/// its edge texels over the rest. On a device whose own limit is lower
+/// than the pool's cap the texture could not be created at all, and wgpu
+/// would reject the frame's command buffer.
+pub(super) fn snapshot_fits(capture_bounds: Rect, scale_factor: f32, max_dimension: u32) -> bool {
+    let (width, height) = snapshot_size(capture_bounds, scale_factor);
+    width <= max_dimension && height <= max_dimension
 }
 
 /// Output record consumed by `DrawBatch::RasterCacheComposite` in the
@@ -284,7 +324,8 @@ impl super::UnifiedRenderer {
     /// during tessellation. Each job:
     ///
     /// 1. Acquires a scratch texture sized to the boundary's
-    ///    paint_bounds × scale_factor (quantised by `ScratchTexturePool`).
+    ///    capture-space paint bounds × scale_factor (quantised by
+    ///    `ScratchTexturePool`).
     /// 2. Renders the boundary's retained `CachedSegment` geometry
     ///    into the scratch in a single offscreen pass using the
     ///    capture-pass uniform bind groups (origin_offset set to
@@ -294,11 +335,14 @@ impl super::UnifiedRenderer {
     ///    marks the matching `BoundaryGeometryCache` entry as
     ///    `raster_promoted = true`.
     ///
+    /// A job whose boundary has been captured again since it was enqueued
+    /// is skipped: its segments belong to the capture before (PF-1).
+    ///
     /// The scratch texture is *not* returned to the
     /// `scratch_textures` pool — the snapshot holds it across frames.
-    /// Demotion (cache miss / version mismatch / paint_bounds drift /
-    /// LRU eviction) drops the `Arc<Texture>`, releasing the GPU
-    /// resource.
+    /// Demotion (cache miss / version mismatch / a hit that shows
+    /// another body / LRU eviction) drops the `Arc<Texture>`, releasing
+    /// the GPU resource.
     pub(super) fn render_boundary_raster_capture_jobs(
         &mut self,
         encoder: &mut CommandEncoder,
@@ -310,8 +354,25 @@ impl super::UnifiedRenderer {
         profiling::scope!("unified::render_boundary_raster_capture_jobs");
 
         for job in jobs {
-            self.capture_one_boundary_snapshot(encoder, job);
+            // PF-1: the job copied the segments of one capture. If the
+            // boundary's entry no longer holds that capture (it was
+            // dropped, or repopulated from a later one, while the job
+            // waited for a main pass), those segments name GPU slots that
+            // are free or reused, and the snapshot would be composited
+            // for the new capture. A boundary that is still stable reaches
+            // the threshold again and enqueues a job of its own.
+            if self.entry_holds_capture_of(job) {
+                self.capture_one_boundary_snapshot(encoder, job);
+            }
         }
+    }
+
+    /// Whether the boundary's retained geometry is still the capture
+    /// `job` copied its segments from.
+    fn entry_holds_capture_of(&self, job: &RasterCaptureJob) -> bool {
+        self.boundary_geometry_cache
+            .get(&job.boundary_id)
+            .is_some_and(|entry| entry.capture_id == job.capture_id)
     }
 
     /// Capture a single boundary's retained tessellation into a
@@ -321,22 +382,21 @@ impl super::UnifiedRenderer {
         encoder: &mut CommandEncoder,
         job: &RasterCaptureJob,
     ) {
-        let used_w = (job.paint_bounds.width() * job.scale_factor)
-            .ceil()
-            .max(1.0) as u32;
-        let used_h = (job.paint_bounds.height() * job.scale_factor)
-            .ceil()
-            .max(1.0) as u32;
+        // A job is queued only for bounds that fit a scratch texture
+        // (`snapshot_fits`), so the key below is not a clamped one.
+        let (used_w, used_h) = snapshot_size(job.capture_bounds, job.scale_factor);
         let key = ScratchTextureKey::quantise(used_w, used_h, self.scratch_format);
         let scratch = self.scratch_textures.acquire(key);
 
         // Capture-pass uniforms: pseudo-viewport sized to the scratch,
         // origin_offset translates retained world-space pixel coords
-        // into scratch-local pixel coords.
+        // into scratch-local pixel coords. The retained vertices sit
+        // where the boundary was captured, so that is the origin
+        // (PF-18).
         let pseudo_viewport = [scratch.key.width as f32, scratch.key.height as f32];
         let origin_offset = [
-            -job.paint_bounds.left() * job.scale_factor,
-            -job.paint_bounds.top() * job.scale_factor,
+            -job.capture_bounds.left() * job.scale_factor,
+            -job.capture_bounds.top() * job.scale_factor,
         ];
         let uniforms = self.build_capture_pass_uniform_bind_groups(pseudo_viewport, origin_offset);
 
@@ -464,7 +524,7 @@ impl super::UnifiedRenderer {
             used_size: (used_w, used_h),
             captured_frame: self.frame_counter,
             last_used_frame: self.frame_counter,
-            paint_bounds: job.paint_bounds,
+            paint_bounds: job.capture_bounds,
         };
         self.boundary_raster_cache.insert(job.boundary_id, snapshot);
 
@@ -687,10 +747,11 @@ mod boundary_cache_promotion_tests {
     //! pass + composite dispatch are exercised through the
     //! existing `kui-test` pixel harness when needed.
 
-    use crate::layout::{Rect, Size};
+    use crate::layout::{Rect, Size, Transform2D};
     use crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD;
 
     use super::super::boundary_cache::{BoundaryGeometryCache, CacheVersion};
+    use super::super::boundary_slice::apply_paint_bounds_drift_for_test;
 
     fn make_version() -> CacheVersion {
         CacheVersion::new(Size::new(1024.0, 768.0), 2.0, 7)
@@ -720,41 +781,91 @@ mod boundary_cache_promotion_tests {
         assert_eq!(entry.last_used_frame, 42);
     }
 
-    #[test]
-    fn paint_bounds_size_change_resets_counter_and_clears_promoted_flag() {
-        // Real shape change (size differs) demotes a promoted snapshot.
+    /// An entry at the promotion threshold with a raster snapshot, whose
+    /// body sits at `bounds` and has not moved from there.
+    fn promoted_entry(bounds: Rect) -> BoundaryGeometryCache {
         let mut entry = BoundaryGeometryCache::new(make_version(), 0);
         entry.consecutive_cache_hits = PROMOTION_THRESHOLD;
         entry.raster_promoted = true;
-        entry.paint_bounds = Some(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
-
-        // Size changes (50 → 80 tall) → not a translate-only drift.
-        let new_bounds = Rect::from_xywh(20.0, 20.0, 100.0, 80.0);
-        let demote =
-            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
-
-        assert!(demote, "size change of a promoted snapshot must demote");
-        assert_eq!(entry.consecutive_cache_hits, 0);
-        assert!(!entry.raster_promoted);
-        assert_eq!(entry.paint_bounds, Some(new_bounds));
+        entry.captured_paint_bounds = Some(bounds);
+        entry.paint_bounds = Some(bounds);
+        entry
     }
 
-    /// C1 Phase 4: translate-only drift (same size, different origin)
-    /// must NOT demote the snapshot. Under animated outer transforms
-    /// (where Phase 3's `Primitive::transformed(&delta)` shifts the
-    /// cached primitive stream's AABB each frame), demoting per-frame
-    /// would prevent the snapshot from ever stabilising.
+    #[test]
+    fn another_body_resets_counter_and_clears_promoted_flag() {
+        // A hit whose body sits elsewhere, and is of another size too,
+        // shows another body: a promoted snapshot is not a picture of it.
+        let mut entry = promoted_entry(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
+
+        let other = Rect::from_xywh(20.0, 20.0, 100.0, 80.0);
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, Some(other), None);
+
+        assert!(demote, "a snapshot of another body must be demoted");
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+        assert_eq!(entry.captured_paint_bounds, Some(other));
+        assert_eq!(entry.paint_bounds, Some(other));
+    }
+
+    /// Two bodies of one capture can be equally large: a clip that jumps
+    /// from one of two same-sized children to the other. The body under
+    /// the clip sits elsewhere, with no `replay_delta` to have moved it
+    /// there, so it is another body. Its bounds changing by a translation
+    /// used to pass for a move, and the first child's snapshot was
+    /// composited where the second one stands.
+    #[test]
+    fn another_body_of_the_same_size_is_not_a_body_that_moved() {
+        let mut entry = promoted_entry(Rect::from_xywh(0.0, 0.0, 40.0, 40.0));
+
+        let other = Rect::from_xywh(100.0, 0.0, 40.0, 40.0);
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, Some(other), None);
+
+        assert!(demote, "the snapshot is a picture of the other body");
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+        assert_eq!(entry.captured_paint_bounds, Some(other));
+        assert_eq!(entry.paint_bounds, Some(other));
+    }
+
+    /// The same, under a `replay_delta`: the delta moves the body, and it
+    /// does not make another body the one before.
+    #[test]
+    fn another_body_under_a_replay_delta_is_still_another_body() {
+        let mut entry = promoted_entry(Rect::from_xywh(0.0, 0.0, 40.0, 40.0));
+
+        let other = Rect::from_xywh(100.0, 0.0, 40.0, 40.0);
+        let back = Transform2D::translate(-100.0, 0.0);
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, Some(other), Some(back));
+
+        assert!(
+            demote,
+            "moved onto the place of the body before, it is not that body"
+        );
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+        assert_eq!(entry.captured_paint_bounds, Some(other));
+        assert_eq!(
+            entry.paint_bounds,
+            Some(Rect::from_xywh(0.0, 0.0, 40.0, 40.0))
+        );
+    }
+
+    /// C1 Phase 4: a body moved by a `replay_delta` must NOT demote the
+    /// snapshot. Under animated outer transforms the boundary's current
+    /// bounds shift each frame; demoting per-frame would prevent the
+    /// snapshot from ever stabilising.
     #[test]
     fn translate_only_drift_keeps_promoted_and_counter() {
-        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
-        entry.consecutive_cache_hits = PROMOTION_THRESHOLD;
-        entry.raster_promoted = true;
-        entry.paint_bounds = Some(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
+        let captured = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
+        let mut entry = promoted_entry(captured);
 
-        // Origin shifts by +30/+15; size unchanged.
-        let new_bounds = Rect::from_xywh(40.0, 25.0, 100.0, 50.0);
-        let demote =
-            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
+        // The boundary has moved by +30/+15; its body sits where it sat.
+        let demote = apply_paint_bounds_drift_for_test(
+            &mut entry,
+            Some(captured),
+            Some(Transform2D::translate(30.0, 15.0)),
+        );
 
         assert!(
             !demote,
@@ -770,61 +881,102 @@ mod boundary_cache_promotion_tests {
         );
         assert_eq!(
             entry.paint_bounds,
-            Some(new_bounds),
+            Some(Rect::from_xywh(40.0, 25.0, 100.0, 50.0)),
             "paint_bounds must refresh to current so the composite quad lands at \
              the new world position",
         );
+        assert_eq!(
+            entry.captured_paint_bounds,
+            Some(captured),
+            "the body sits where it sat: that is what makes it the same body",
+        );
+    }
+
+    /// A boundary that moves back to where it was captured is a hit with
+    /// no `replay_delta` at all, of the same body: its current bounds
+    /// change, and the snapshot stays.
+    #[test]
+    fn a_move_back_to_the_capture_position_keeps_promoted_and_counter() {
+        let captured = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
+        let mut entry = promoted_entry(captured);
+        let away = Some(Transform2D::translate(30.0, 15.0));
+        assert!(!apply_paint_bounds_drift_for_test(
+            &mut entry,
+            Some(captured),
+            away
+        ));
+        assert_ne!(entry.paint_bounds, Some(captured));
+
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, Some(captured), None);
+
+        assert!(!demote);
+        assert_eq!(entry.consecutive_cache_hits, PROMOTION_THRESHOLD);
+        assert!(entry.raster_promoted);
+        assert_eq!(entry.paint_bounds, Some(captured));
+        assert_eq!(entry.captured_paint_bounds, Some(captured));
     }
 
     /// Identity case: no drift at all (bounds match exactly) is a
     /// no-op; the promoted snapshot remains valid.
     #[test]
     fn unchanged_bounds_keep_promoted_and_counter() {
-        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
-        entry.consecutive_cache_hits = PROMOTION_THRESHOLD;
-        entry.raster_promoted = true;
         let bounds = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
-        entry.paint_bounds = Some(bounds);
+        let mut entry = promoted_entry(bounds);
 
-        let demote =
-            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, bounds);
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, Some(bounds), None);
 
         assert!(!demote);
         assert_eq!(entry.consecutive_cache_hits, PROMOTION_THRESHOLD);
         assert!(entry.raster_promoted);
         assert_eq!(entry.paint_bounds, Some(bounds));
+        assert_eq!(entry.captured_paint_bounds, Some(bounds));
     }
 
-    /// First observation populates `paint_bounds` without demotion,
-    /// even when the entry was already promoted (a hypothetical path
-    /// that doesn't actually occur in production but is exercised here
-    /// to lock down the helper's contract: `None → Some(_)` never demotes).
+    /// An entry whose population could not measure its body has no
+    /// bounds. A hit that can gives it its first: there is no snapshot to
+    /// demote.
     #[test]
     fn first_observation_populates_paint_bounds_without_demote() {
         let mut entry = BoundaryGeometryCache::new(make_version(), 0);
         entry.paint_bounds = None;
 
         let new_bounds = Rect::from_xywh(0.0, 0.0, 50.0, 25.0);
-        let demote =
-            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, Some(new_bounds), None);
 
         assert!(!demote);
         assert_eq!(entry.paint_bounds, Some(new_bounds));
+        assert_eq!(entry.captured_paint_bounds, Some(new_bounds));
     }
 
-    /// Size-change drift on an *unpromoted* boundary still resets the
+    /// A body whose bounds cannot be measured cannot be known for the
+    /// body a snapshot was made from, so it is another body.
+    #[test]
+    fn a_body_without_bounds_is_another_body() {
+        let mut entry = promoted_entry(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
+
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, None, None);
+
+        assert!(demote);
+        assert_eq!(entry.consecutive_cache_hits, 0);
+        assert!(!entry.raster_promoted);
+        assert_eq!(entry.captured_paint_bounds, None);
+        assert_eq!(entry.paint_bounds, None);
+    }
+
+    /// Another body on an *unpromoted* boundary still resets the
     /// counter (so a churning boundary never reaches promotion) but
     /// does not request demotion (there's nothing to demote).
     #[test]
-    fn size_change_on_unpromoted_resets_counter_no_demote() {
+    fn another_body_on_unpromoted_resets_counter_no_demote() {
         let mut entry = BoundaryGeometryCache::new(make_version(), 0);
         entry.consecutive_cache_hits = 2;
         entry.raster_promoted = false;
-        entry.paint_bounds = Some(Rect::from_xywh(10.0, 10.0, 100.0, 50.0));
+        let bounds = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
+        entry.captured_paint_bounds = Some(bounds);
+        entry.paint_bounds = Some(bounds);
 
         let new_bounds = Rect::from_xywh(10.0, 10.0, 200.0, 50.0);
-        let demote =
-            super::super::boundary_slice::apply_paint_bounds_drift_for_test(&mut entry, new_bounds);
+        let demote = apply_paint_bounds_drift_for_test(&mut entry, Some(new_bounds), None);
 
         assert!(
             !demote,
@@ -850,39 +1002,36 @@ mod boundary_cache_promotion_tests {
     fn animated_boundary_reaches_promotion_within_threshold_frames() {
         let mut entry = BoundaryGeometryCache::new(make_version(), 0);
         // Frame 0: cache miss (snapshot path); the renderer would
-        // insert a fresh entry with counter=0. We start from that
-        // state.
+        // insert a fresh entry with counter=0 and the bounds its body
+        // was captured at. We start from that state.
         assert_eq!(entry.consecutive_cache_hits, 0);
         assert!(!entry.raster_promoted);
+        let base = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
+        entry.captured_paint_bounds = Some(base);
+        entry.paint_bounds = Some(base);
 
-        // Frames 1..=PROMOTION_THRESHOLD: each is a cache-hit with a
-        // translate-only paint_bounds drift (the boundary moves 1px
-        // along x per frame). The renderer's
+        // Frames 1..=PROMOTION_THRESHOLD: each is a cache-hit of the
+        // same body under a translate-only `replay_delta` (the boundary
+        // moves 1px along x per frame). The renderer's
         // `handle_cache_hit_bookkeeping` does two things per frame:
         //   1. Increment counter (saturating at PROMOTION_THRESHOLD).
         //   2. Refresh paint_bounds via apply_paint_bounds_drift.
         // We replicate that here and assert the invariants.
-        let base = Rect::from_xywh(10.0, 10.0, 100.0, 50.0);
-        entry.paint_bounds = Some(base);
-
         for frame in 1..=u16::from(PROMOTION_THRESHOLD) {
-            // Translate-only drift: origin shifts, size unchanged.
-            let new_bounds = Rect::from_xywh(10.0 + f32::from(frame), 10.0, 100.0, 50.0);
-            let demote = super::super::boundary_slice::apply_paint_bounds_drift_for_test(
-                &mut entry, new_bounds,
+            entry.consecutive_cache_hits = entry
+                .consecutive_cache_hits
+                .saturating_add(1)
+                .min(PROMOTION_THRESHOLD);
+            let demote = apply_paint_bounds_drift_for_test(
+                &mut entry,
+                Some(base),
+                Some(Transform2D::translate(f32::from(frame), 0.0)),
             );
             assert!(
                 !demote,
                 "frame {frame}: translate-only drift must NEVER demote — that's the \
                  invariant Phase 6's perf win depends on",
             );
-            // The renderer increments AFTER drift detection (so the
-            // first observation doesn't count as a hit). We mirror that
-            // ordering.
-            entry.consecutive_cache_hits = entry
-                .consecutive_cache_hits
-                .saturating_add(1)
-                .min(PROMOTION_THRESHOLD);
             assert_eq!(
                 entry.consecutive_cache_hits,
                 frame.min(u16::from(PROMOTION_THRESHOLD)) as u8,
@@ -890,7 +1039,7 @@ mod boundary_cache_promotion_tests {
             );
             assert_eq!(
                 entry.paint_bounds,
-                Some(new_bounds),
+                Some(Rect::from_xywh(10.0 + f32::from(frame), 10.0, 100.0, 50.0)),
                 "paint_bounds must track current — that's what feeds the composite \
                  quad's dest_rect post-promotion",
             );
@@ -909,26 +1058,26 @@ mod boundary_cache_promotion_tests {
         // One more frame: counter saturates, paint_bounds keeps
         // tracking. This models the post-promotion steady-state where
         // every frame emits one RasterCacheComposite quad.
-        let next_bounds = Rect::from_xywh(
-            10.0 + f32::from(PROMOTION_THRESHOLD) + 1.0,
-            10.0,
-            100.0,
-            50.0,
-        );
-        let demote = super::super::boundary_slice::apply_paint_bounds_drift_for_test(
-            &mut entry,
-            next_bounds,
-        );
+        let next = f32::from(PROMOTION_THRESHOLD) + 1.0;
         entry.consecutive_cache_hits = entry
             .consecutive_cache_hits
             .saturating_add(1)
             .min(PROMOTION_THRESHOLD);
+        let demote = apply_paint_bounds_drift_for_test(
+            &mut entry,
+            Some(base),
+            Some(Transform2D::translate(next, 0.0)),
+        );
         assert!(!demote);
         assert_eq!(
             entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
             "counter must saturate at PROMOTION_THRESHOLD on subsequent cache hits",
         );
-        assert_eq!(entry.paint_bounds, Some(next_bounds));
+        assert_eq!(
+            entry.paint_bounds,
+            Some(Rect::from_xywh(10.0 + next, 10.0, 100.0, 50.0))
+        );
+        assert_eq!(entry.captured_paint_bounds, Some(base));
     }
 }
 

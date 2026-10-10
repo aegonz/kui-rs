@@ -27,6 +27,18 @@
 //! - A capture made under an effective clip is reusable only while the
 //!   current clip is contained by that capture-time clip. Growing or removing
 //!   the clip re-captures primitives that may have been culled originally.
+//! - A capture is made with no viewport: it holds the children that lie
+//!   outside the window too. The window is no part of what keeps a capture
+//!   valid, so a capture cut to it would lack them when a translation or a
+//!   larger window brings them into view.
+//! - A capture is reusable only while the ancestor transform is the one it
+//!   was made under, or a pure translation away from it (and then only at
+//!   the root level, where the slice can carry the translation). A changed
+//!   scale or rotation captures again.
+//! - Every capture takes a new [`BoundaryCaptureId`], and every slice
+//!   emitted from it carries that id. The renderer does not render every
+//!   recorded frame, so the id, not `cache_hit`, is what tells it whether
+//!   the geometry it retained for the boundary is still the boundary's.
 //!
 //! [flutter-rb]: https://api.flutter.dev/flutter/widgets/RepaintBoundary-class.html
 //! [damage]: crate::damage::PrimitiveDamageTracker
@@ -39,10 +51,10 @@ use crate::component::{
     EventOutcome, InputEvent, LayoutCtx, View,
 };
 use crate::interaction::ElementId;
-use crate::layout::{BoxConstraints, Point, Rect, Size, Transform2D};
+use crate::layout::{BoxConstraints, Point, Rect, Size, Transform2D, Viewport};
 use crate::reconciler::Reconciler;
 use crate::render::layer::Layer;
-use crate::render::{Primitive, PrimitiveId, PropertyNodeRefs, RenderContext};
+use crate::render::{BoundaryCaptureId, Primitive, PrimitiveId, PropertyNodeRefs, RenderContext};
 
 /// View wrapper that caches the wrapped subtree's primitive output.
 ///
@@ -140,6 +152,11 @@ pub struct RepaintBoundaryElement {
 #[derive(Default)]
 struct RepaintCache {
     primitives: Vec<Primitive>,
+    /// The identity of the capture `primitives` holds: taken when they were
+    /// captured, and put on every slice emitted from them, so that a
+    /// consumer can tell this capture from the one before it (see
+    /// [`BoundaryCaptureId`]). `None` while the cache holds no capture.
+    capture_id: Option<BoundaryCaptureId>,
     /// Size the cache was produced at. A re-render at a different size
     /// invalidates the cache because primitives positioned against the
     /// boundary's bounds would no longer fit.
@@ -165,9 +182,24 @@ struct RepaintCache {
 }
 
 impl RepaintBoundaryElement {
+    /// A boundary around `child` with an empty cache, for tests outside
+    /// this module that drive `render` by hand (the renderer's end-to-end
+    /// boundary tests).
+    #[cfg(test)]
+    pub(crate) fn for_test(child: ElementNode) -> Self {
+        Self {
+            id: ElementId::new(),
+            child,
+            child_bounds: vec![Rect::ZERO],
+            dirty: DirtyFlags::default(),
+            cache: RefCell::new(RepaintCache::default()),
+        }
+    }
+
     fn invalidate_cache(&self) {
         let mut cache = self.cache.borrow_mut();
         cache.primitives.clear();
+        cache.capture_id = None;
         cache.cached_size = None;
         cache.captured_transform = Transform2D::IDENTITY;
         cache.layer = None;
@@ -178,7 +210,8 @@ impl RepaintBoundaryElement {
     /// `current_clip`, and the boundary subtree has nothing paint-dirty.
     fn cache_is_valid(&self, size: Size, current_clip: Option<Rect>) -> bool {
         let cache = self.cache.borrow();
-        let size_matches = cache.cached_size == Some(size);
+        // A capture and its id are stored and dropped together.
+        let size_matches = cache.cached_size == Some(size) && cache.capture_id.is_some();
         let paint_clean = !self.dirty.any_paint_dirty();
         let rebuild_clean = !self.dirty.any_rebuild_dirty();
         let clip_covered = match (cache.captured_clip, current_clip) {
@@ -208,6 +241,7 @@ impl Element for RepaintBoundaryElement {
         let mut cache = self.cache.borrow_mut();
         if cache.cached_size != Some(new_size) {
             cache.primitives.clear();
+            cache.capture_id = None;
             cache.cached_size = None;
             cache.captured_transform = Transform2D::IDENTITY;
             cache.layer = None;
@@ -228,11 +262,14 @@ impl Element for RepaintBoundaryElement {
             //
             // The cached primitives carry the *captured-frame* outer
             // transform baked into their per-primitive transform field
-            // (Rect) or bounds (other types). If the current outer
-            // transform has drifted from the captured one, compute
-            // `delta = current * inverse(captured)` and apply it to
-            // each cached primitive at emit time so the replayed scene
-            // lands at the current world position. See ADR-003 Phase 3.
+            // (Rect) or bounds (other types), and a replay emits them
+            // unchanged: that is what `cache_hit = true` promises. If
+            // the outer transform has drifted from the captured one by a
+            // pure translation, the slice carries the drift as
+            // `replay_delta = current * inverse(captured)` and the
+            // renderer draws the same bytes that far away. Any other
+            // drift (an animated scale or rotation) cannot be expressed
+            // that way and is captured again (PF-1 route (d)).
             //
             // The cached `Arc<Layer>` is resubmitted verbatim ONLY when
             // the resolved ancestor properties still match its snapshot
@@ -247,12 +284,12 @@ impl Element for RepaintBoundaryElement {
             //
             // Singular transforms (det ≈ 0) are rare and get a
             // defensive cache miss — falling back to a fresh capture
-            // is always correct. Two flavors: a singular CAPTURED
-            // transform fails the delta inversion below, and a
-            // singular cached-LAYER snapshot (stored back while an
-            // ancestor scale animated through zero) fails the property
-            // refresh remap. Both re-enter `render` before any
-            // primitive is emitted.
+            // is always correct. A singular CAPTURED transform fails
+            // the delta inversion below. A singular cached-LAYER
+            // snapshot would fail the property refresh remap; that arm
+            // is kept for `Layer::with_properties`' contract, although
+            // no drift reaches it any more (see there). Both re-enter
+            // `render` before any primitive is emitted.
             let current = ctx.current_transform();
             let cache = self.cache.borrow();
             let captured = cache.captured_transform;
@@ -284,12 +321,25 @@ impl Element for RepaintBoundaryElement {
                 self.invalidate_cache();
                 return self.render(ctx, size);
             }
+            // PF-1 route (d): only a pure translation is replayed. A
+            // drift with a scale or a rotation in it used to re-emit
+            // every primitive composed with the delta under
+            // `cache_hit = true`: bytes that differ from the capture,
+            // under the flag that promises they do not. The renderer
+            // replayed the geometry it had retained at the captured
+            // transform, so the boundary stayed frozen at its captured
+            // scale while its frame was rendered and damaged. Capture
+            // again instead: the renderer gets a `cache_hit = false`
+            // slice of a new capture, and the child's primitives are
+            // recorded under the current transform, with nothing to
+            // compose. A captured transform that cannot be inverted has
+            // no delta at all and takes the same way out.
             let delta = if current == captured {
                 None
             } else {
-                match captured.inverse() {
-                    Some(inv) => Some(current.then(&inv)),
-                    None => {
+                match captured.inverse().map(|inverse| current.then(&inverse)) {
+                    Some(delta) if delta.is_translate_only() => Some(delta),
+                    _ => {
                         drop(cache);
                         self.invalidate_cache();
                         // Re-enter render() to take the cache-miss path
@@ -333,17 +383,23 @@ impl Element for RepaintBoundaryElement {
                         // whichever snapshot the layer holds.
                         Some((rebuilt, true))
                     } else {
-                        // Singular OLD snapshot on the cached layer: an
-                        // ancestor scale that animated THROUGH det == 0
-                        // was stored back here on the previous frame.
-                        // The captured-transform check above doesn't see
-                        // it — `cache.captured_transform` keeps its
-                        // capture-frame value while the layer snapshot
-                        // is refreshed on every drifted hit. The
-                        // paint_bounds remap is impossible, so honor
+                        // Singular OLD snapshot on the cached layer:
+                        // the paint_bounds remap is impossible, so honor
                         // `Layer::with_properties`' contract: treat the
                         // frame as a cache miss and re-capture under the
                         // current state.
+                        //
+                        // The remap needs the old snapshot's inverse only
+                        // when the world transform changed. Before PF-1
+                        // route (d) an ancestor scale animating THROUGH
+                        // det == 0 got here: its hit at zero stored a
+                        // singular snapshot back. A hit now moves by a
+                        // pure translation from an invertible capture at
+                        // most, so every snapshot a hit stores back is
+                        // invertible, and a capture under a singular
+                        // transform is only hit at that same transform.
+                        // Nothing in this function reaches the arm; it
+                        // stays as the safe answer to `None`.
                         drop(cache);
                         self.invalidate_cache();
                         return self.render(ctx, size);
@@ -351,33 +407,27 @@ impl Element for RepaintBoundaryElement {
                 }
             };
 
-            // Wave 1 Phase 6: when the delta is identity *or* translate-only,
-            // push cached primitives unchanged into the slice (skipping the
-            // per-primitive `transformed()` clone+compose cost) and let the
-            // renderer use `BoundarySlice::replay_delta` to shift the
-            // composite quad's `dest_rect` via the paint_bounds drift path.
-            // Non-translate deltas (scale/rotate) fall back to today's
-            // per-primitive composition — visually correct, but the slice
-            // bytes differ across frames so promotion is rare in that case.
-            let ((), token) = match delta {
-                None => ctx.with_repaint_boundary_slice(self.id, true, None, |inner| {
+            // Wave 1 Phase 6: push the cached primitives unchanged into
+            // the slice. A translate-only drift rides on the slice as
+            // `replay_delta`, which the renderer applies on every path
+            // that draws the slice.
+            //
+            // The slice replays the capture in the cache, so it carries
+            // that capture's id: the renderer keeps its retained geometry
+            // only while the ids agree (PF-1).
+            let Some(capture_id) = cache.capture_id else {
+                // `cache_is_valid` requires an id, so this is unreachable;
+                // a fresh capture is the safe answer all the same.
+                drop(cache);
+                self.invalidate_cache();
+                return self.render(ctx, size);
+            };
+            let ((), token) =
+                ctx.with_repaint_boundary_slice(self.id, capture_id, true, delta, |inner| {
                     for p in &cache.primitives {
                         inner.add(p.clone());
                     }
-                }),
-                Some(delta) if delta.is_translate_only() => {
-                    ctx.with_repaint_boundary_slice(self.id, true, Some(delta), |inner| {
-                        for p in &cache.primitives {
-                            inner.add(p.clone());
-                        }
-                    })
-                }
-                Some(delta) => ctx.with_repaint_boundary_slice(self.id, true, None, |inner| {
-                    for p in &cache.primitives {
-                        inner.add(p.transformed(&delta));
-                    }
-                }),
-            };
+                });
             drop(cache);
             if let Some((layer, store_back)) = refreshed_layer {
                 if store_back {
@@ -407,14 +457,38 @@ impl Element for RepaintBoundaryElement {
         // annotation wraps the re-emit step only.
         let captured_transform = ctx.current_transform();
         let captured_clip = ctx.current_clip();
+        // PF-17, the viewport sibling: the capture is made with no
+        // viewport. The recorder's viewport is the window, and a
+        // container skips a child that lies outside it
+        // (`Element::render_culled` -> `RenderContext::should_render`).
+        // Nothing about the window is part of `cache_is_valid`, and it
+        // need not be as long as the capture is whole: a hit replays the
+        // capture wherever a translation has taken the boundary and
+        // whatever size the window has by then. Cut to the window, the
+        // capture lacked the children that were outside it, and a clean
+        // boundary that slid into view (a drawer, a toast), or that the
+        // window grew over, was drawn without them until it happened to
+        // repaint.
+        //
+        // The open clip still culls inside the capture, which is what
+        // `captured_clip` is kept for. The cost is that a boundary with no
+        // ancestor clip records what the window does not show of it, once
+        // per capture. Capturing again whenever the visible part changes
+        // would cost the child's render on every frame of such a move,
+        // which is the work a boundary exists to avoid.
+        let window = ctx.viewport();
+        ctx.set_viewport(Viewport::INFINITE);
         let captured = ctx.record_to_buffer(|inner| {
             self.child.render(inner, size);
         });
-        let ((), token) = ctx.with_repaint_boundary_slice(self.id, false, None, |inner| {
-            for p in &captured {
-                inner.add(p.clone());
-            }
-        });
+        ctx.set_viewport(window);
+        let capture_id = BoundaryCaptureId::next();
+        let ((), token) =
+            ctx.with_repaint_boundary_slice(self.id, capture_id, false, None, |inner| {
+                for p in &captured {
+                    inner.add(p.clone());
+                }
+            });
         let property_refs = ctx.current_property_refs();
         let properties =
             crate::render::LayerProperties::resolve(property_refs, ctx.property_trees());
@@ -437,6 +511,7 @@ impl Element for RepaintBoundaryElement {
         }
         let mut cache = self.cache.borrow_mut();
         cache.primitives = captured;
+        cache.capture_id = Some(capture_id);
         cache.cached_size = Some(size);
         cache.captured_transform = captured_transform;
         cache.layer = Some(layer);
@@ -692,6 +767,7 @@ mod tests {
     fn seed_cache(boundary: &RepaintBoundaryElement, size: Size) {
         let mut cache = boundary.cache.borrow_mut();
         cache.cached_size = Some(size);
+        cache.capture_id = Some(BoundaryCaptureId::next());
         cache
             .primitives
             .push(Primitive::Rect(RectPrimitive::new(Rect::new(
@@ -1033,22 +1109,22 @@ mod tests {
         );
     }
 
-    /// D2 review fix: a cache hit whose CACHED LAYER snapshot holds a
-    /// singular world transform must degrade to a cache miss, honoring
-    /// `Layer::with_properties`' documented treat-as-miss contract.
+    /// An ancestor scale that animates THROUGH zero never panics and never
+    /// replays: every step of it is captured afresh under the current
+    /// transform.
     ///
-    /// Reachable through the public pipeline even though the
-    /// captured-TRANSFORM singular check sits earlier in the hit path:
-    /// `cache.captured_transform` keeps its capture-frame value while
-    /// the cached layer's property snapshot is refreshed on every
-    /// drifted hit (D2 store-back). An ancestor scale animating THROUGH
-    /// det == 0 stores back a singular-snapshot layer on frame N; frame
-    /// N + 1 cannot invert that snapshot. Pre-fix that arm hit
-    /// `debug_assert!(false)` (debug panic) and resubmitted the stale
-    /// Arc in release (differ `ptr_eq` -> zero damage -> boundary
-    /// frozen with degenerate paint_bounds).
+    /// Before PF-1 route (d) the frame at scale zero was a cache HIT (the
+    /// captured transform, identity, was still invertible), and its D2
+    /// property refresh stored back a layer whose snapshot world transform
+    /// was singular. The frame after it could not remap that layer's paint
+    /// bounds: `Layer::with_properties` returned `None`, which once hit a
+    /// `debug_assert!(false)` and resubmitted the stale Arc in release
+    /// (differ `ptr_eq` -> zero damage -> boundary frozen with degenerate
+    /// paint_bounds). A scale drift is now a re-capture before any
+    /// refresh, and the frame after the singular one re-captures because
+    /// its captured transform has no inverse.
     #[test]
-    fn cache_hit_with_singular_layer_snapshot_recovers_as_cache_miss() {
+    fn an_ancestor_scale_animating_through_zero_recaptures_every_step() {
         use crate::layout::Transform2D;
         use crate::style::Color;
 
@@ -1083,29 +1159,30 @@ mod tests {
         // Frame 1: capture at the identity ancestor transform.
         let mut ctx1 = RenderContext::new();
         boundary.render(&mut ctx1, size);
+        let first_capture = boundary.cache.borrow().capture_id;
 
-        // Frame 2: the ancestor scale animates through det == 0. The
-        // CAPTURED transform (identity) is still invertible so the hit
-        // path proceeds, and the D2 property refresh stores back a
-        // layer whose snapshot world transform is SINGULAR.
+        // Frame 2: the ancestor scale stands at zero. A scale drift is
+        // captured again, here under a singular transform.
         assert!(boundary.cache_is_valid(size, None));
         let mut ctx2 = RenderContext::new();
         ctx2.push_transform(Transform2D::scale(0.0, 0.0));
         boundary.render(&mut ctx2, size);
+        let second_capture = boundary.cache.borrow().capture_id;
+        assert_ne!(second_capture, first_capture);
         {
             let cache = boundary.cache.borrow();
+            assert_eq!(cache.captured_transform, Transform2D::scale(0.0, 0.0));
             let layer = cache.layer.as_ref().expect("layer cached after frame 2");
             assert_eq!(
                 layer.properties.world_transform,
                 Transform2D::scale(0.0, 0.0),
-                "precondition: frame 2 must store back the singular snapshot",
+                "the layer was built under the singular transform",
             );
         }
 
         // Frame 3: the scale keeps animating (invertible again). The
-        // cached layer's OLD snapshot cannot be inverted, so the hit
-        // must degrade to a fresh capture — no panic, and the miss is
-        // observable on the recorded slice.
+        // captured transform cannot be inverted, so there is no delta to
+        // replay under: a fresh capture, observable on the recorded slice.
         assert!(boundary.cache_is_valid(size, None));
         let mut ctx3 = RenderContext::new();
         ctx3.push_transform(Transform2D::scale(0.5, 0.5));
@@ -1115,8 +1192,9 @@ mod tests {
         assert_eq!(slices.len(), 1, "exactly one slice for the boundary");
         assert!(
             !slices[0].cache_hit,
-            "a singular cached-layer snapshot must degrade to a cache miss",
+            "a singular captured transform must degrade to a cache miss",
         );
+        assert_ne!(Some(slices[0].capture_id), second_capture);
         {
             let cache = boundary.cache.borrow();
             assert_eq!(
@@ -1538,7 +1616,7 @@ mod tests {
         // miss re-captured under the CURRENT transform.
         let outer_id = ElementId::new();
         let mut ctx2 = RenderContext::new();
-        ctx2.with_repaint_boundary(outer_id, false, |outer| {
+        ctx2.with_repaint_boundary(outer_id, BoundaryCaptureId::next(), false, |outer| {
             outer.with_transform(Transform2D::translate(7.0, 3.0), |inner| {
                 boundary.render(inner, size);
             });
@@ -1964,5 +2042,305 @@ mod tests {
             layer.properties.world_transform,
             crate::layout::Transform2D::translate(12.0, 0.0)
         );
+    }
+
+    // ---------- PF-1: every capture has an identity ----------
+
+    /// A boundary around one 10x10 rect.
+    fn ten_px_rect_boundary() -> RepaintBoundaryElement {
+        dyn_rect_boundary(&Arc::new(std::sync::Mutex::new(Rect::from_xywh(
+            0.0, 0.0, 10.0, 10.0,
+        ))))
+    }
+
+    /// Render `boundary` at the root of a new recording under `outer`.
+    fn record_at_root_under(
+        boundary: &RepaintBoundaryElement,
+        outer: crate::layout::Transform2D,
+    ) -> RenderContext {
+        let mut ctx = RenderContext::new();
+        ctx.push_transform(outer);
+        boundary.render(&mut ctx, Size::new(10.0, 10.0));
+        ctx
+    }
+
+    /// Render `boundary` at the root of a new recording under `outer`, and
+    /// return the one slice it recorded.
+    fn root_slice_under(
+        boundary: &RepaintBoundaryElement,
+        outer: crate::layout::Transform2D,
+    ) -> crate::render::BoundarySlice {
+        let ctx = record_at_root_under(boundary, outer);
+        let slices = ctx.boundary_slices();
+        assert_eq!(slices.len(), 1, "a root-level boundary records one slice");
+        slices[0]
+    }
+
+    /// PF-1: a cache-hit slice names the capture it replays. A consumer
+    /// that kept state from the capture's own slice finds the same id on
+    /// every later slice of that capture, with or without a drift delta.
+    #[test]
+    fn a_cache_hit_slice_carries_the_id_of_the_capture_it_replays() {
+        use crate::layout::Transform2D;
+
+        let boundary = ten_px_rect_boundary();
+        let captured = root_slice_under(&boundary, Transform2D::IDENTITY);
+        assert!(!captured.cache_hit);
+
+        let replayed = root_slice_under(&boundary, Transform2D::IDENTITY);
+        assert!(replayed.cache_hit);
+        assert_eq!(replayed.replay_delta, None);
+        assert_eq!(
+            replayed.capture_id, captured.capture_id,
+            "a replay at rest is the same capture"
+        );
+
+        let drifted = root_slice_under(&boundary, Transform2D::translate(30.0, 0.0));
+        assert!(drifted.cache_hit);
+        assert!(drifted.replay_delta.is_some());
+        assert_eq!(
+            drifted.capture_id, captured.capture_id,
+            "a translated replay is the same capture"
+        );
+    }
+
+    /// PF-1: every re-capture is a new capture, whatever caused it.
+    #[test]
+    fn every_recapture_takes_a_new_capture_id() {
+        use crate::layout::Transform2D;
+
+        let boundary = ten_px_rect_boundary();
+        let first = root_slice_under(&boundary, Transform2D::IDENTITY);
+        boundary.invalidate_cache();
+        let second = root_slice_under(&boundary, Transform2D::IDENTITY);
+        assert!(!second.cache_hit);
+        assert_ne!(second.capture_id, first.capture_id);
+        assert!(
+            second.capture_id.get() > first.capture_id.get(),
+            "capture ids only grow"
+        );
+    }
+
+    /// PF-1 route (b): a boundary re-captures without recording a slice
+    /// when it is rendered inside a blur (audit C-066). The next frame
+    /// that does record its slice is a cache hit with no delta, and
+    /// nothing else in the stream says that the boundary's primitives
+    /// changed in between. The slice's capture id says it.
+    #[test]
+    fn a_capture_made_without_a_slice_names_the_hit_that_replays_it() {
+        use crate::layout::Transform2D;
+
+        let boundary = ten_px_rect_boundary();
+        let size = Size::new(10.0, 10.0);
+        let at_rest = root_slice_under(&boundary, Transform2D::IDENTITY);
+        assert_eq!(
+            root_slice_under(&boundary, Transform2D::IDENTITY).capture_id,
+            at_rest.capture_id
+        );
+
+        // Moved by 100 px and blurred: a re-capture, and no slice.
+        let moved = Transform2D::translate(100.0, 0.0);
+        let mut blurred = RenderContext::new();
+        blurred.with_blur(4.0, |scope| {
+            scope.with_transform(moved, |inner| boundary.render(inner, size));
+        });
+        assert!(blurred.boundary_slices().is_empty());
+
+        // Still moved, no longer blurred: a cache hit of the blurred
+        // frame's capture.
+        let after = root_slice_under(&boundary, moved);
+        assert!(after.cache_hit);
+        assert_eq!(after.replay_delta, None);
+        assert_ne!(
+            after.capture_id, at_rest.capture_id,
+            "the hit replays the capture made inside the blur, not the one at rest"
+        );
+        assert_eq!(
+            root_slice_under(&boundary, moved).capture_id,
+            after.capture_id,
+            "and keeps naming it"
+        );
+    }
+
+    /// PF-1 route (d): a cache-valid boundary whose ancestor transform
+    /// changed by more than a translation (an animated scale or rotation)
+    /// cannot be replayed. Its captured primitives sit under the old
+    /// transform, and a `cache_hit = true` slice promises the renderer
+    /// the bytes it already retained, so the renderer would keep drawing
+    /// the boundary at its captured scale. It is captured again under the
+    /// current transform, as a `cache_hit = false` slice of a new capture.
+    #[test]
+    fn a_boundary_under_a_changed_scale_or_rotation_recaptures() {
+        use crate::layout::Transform2D;
+
+        let boundary = ten_px_rect_boundary();
+        let at_rest = Transform2D::translate(100.0, 0.0);
+        let captured = root_slice_under(&boundary, at_rest);
+        assert!(root_slice_under(&boundary, at_rest).cache_hit);
+
+        let mut previous = captured;
+        for (what, outer) in [
+            ("scaled", at_rest.then(&Transform2D::scale(2.0, 2.0))),
+            (
+                "scaled further",
+                at_rest.then(&Transform2D::scale(3.0, 3.0)),
+            ),
+            ("rotated", at_rest.then(&Transform2D::rotate(0.5))),
+        ] {
+            let ctx = record_at_root_under(&boundary, outer);
+            let slice = ctx.boundary_slices()[0];
+            assert!(!slice.cache_hit, "{what}: a re-capture, not a replay");
+            assert_eq!(slice.replay_delta, None, "{what}");
+            assert_ne!(slice.capture_id, previous.capture_id, "{what}");
+            assert_eq!(
+                boundary.cache.borrow().captured_transform,
+                outer,
+                "{what}: captured under the current transform"
+            );
+            let Primitive::Rect(rect) = &ctx.primitives()[slice.start] else {
+                panic!("{what}: expected the boundary's rect");
+            };
+            assert_eq!(
+                rect.world_bounds(),
+                outer.transform_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0)),
+                "{what}: the emitted rect sits under the current transform"
+            );
+
+            // The transform holds still: an ordinary hit of that capture.
+            let settled = root_slice_under(&boundary, outer);
+            assert!(settled.cache_hit, "{what}: settled");
+            assert_eq!(settled.capture_id, slice.capture_id, "{what}: settled");
+            previous = slice;
+        }
+    }
+
+    /// A container for the viewport tests: a 10x10 rect of its own at the
+    /// origin, and a child 100 px to its right that it draws through
+    /// `Element::render_culled`, as every container draws its children.
+    struct RectWithCulledChild {
+        id: ElementId,
+        dirty: DirtyFlags,
+        child: EmitDynRect,
+    }
+
+    impl RectWithCulledChild {
+        const SIZE: Size = Size::new(110.0, 10.0);
+
+        fn new() -> Self {
+            Self {
+                id: ElementId::new(),
+                dirty: DirtyFlags::default(),
+                child: ten_px_rect_child(),
+            }
+        }
+    }
+
+    impl Element for RectWithCulledChild {
+        fn layout(&mut self, _: BoxConstraints, _: &mut LayoutCtx) -> Size {
+            Self::SIZE
+        }
+        fn render(&self, ctx: &mut RenderContext, _: Size) {
+            ctx.fill_rect(
+                Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+                crate::style::Color::RED,
+            );
+            ctx.with_transform(Transform2D::translate(100.0, 0.0), |inner| {
+                self.child.render_culled(inner, Size::new(10.0, 10.0));
+            });
+        }
+        fn element_id(&self) -> ElementId {
+            self.id
+        }
+        fn dirty_flags(&self) -> DirtyFlags {
+            self.dirty
+        }
+        fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+            Some(&mut self.dirty)
+        }
+    }
+
+    /// A 10x10 rect at its own origin.
+    fn ten_px_rect_child() -> EmitDynRect {
+        EmitDynRect(
+            ElementId::new(),
+            DirtyFlags::default(),
+            Arc::new(std::sync::Mutex::new(Rect::from_xywh(0.0, 0.0, 10.0, 10.0))),
+        )
+    }
+
+    /// The viewport the live `ViewContainer` gives the recorder for a
+    /// 200x100 window.
+    fn window_viewport() -> crate::layout::Viewport {
+        crate::layout::Viewport::new(Rect::from_xywh(0.0, 0.0, 200.0, 100.0))
+    }
+
+    /// PF-17, the viewport sibling: the recorder's viewport is the window,
+    /// and a container skips a child outside it. A capture is valid
+    /// wherever the boundary is translated to and whatever the window's
+    /// size becomes, so it must hold that child: it is made with no
+    /// viewport at all.
+    #[test]
+    fn a_capture_holds_the_child_the_recorders_viewport_would_cull() {
+        let size = RectWithCulledChild::SIZE;
+        // The container's own rect at x 190..200, in the window; its child
+        // at 290..300, past the window and the margin around it.
+        let out = Transform2D::translate(190.0, 0.0);
+
+        // With no boundary around it the child is culled.
+        let mut bare = RenderContext::with_viewport(window_viewport());
+        bare.with_transform(out, |inner| {
+            RectWithCulledChild::new().render(inner, size);
+        });
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare.cull_stats().culled_elements, 1);
+
+        let boundary =
+            RepaintBoundaryElement::for_test(ElementNode::new(RectWithCulledChild::new()));
+        let mut captured = RenderContext::with_viewport(window_viewport());
+        captured.with_transform(out, |inner| boundary.render(inner, size));
+        let capture = captured.boundary_slices()[0];
+        assert!(!capture.cache_hit);
+        assert_eq!(
+            boundary.cache.borrow().primitives.len(),
+            2,
+            "the capture holds the child that lies outside the window"
+        );
+        assert_eq!(capture.end - capture.start, 2);
+
+        // Slid into view: the same capture, replayed under the move.
+        let mut moved = RenderContext::with_viewport(window_viewport());
+        boundary.render(&mut moved, size);
+        let hit = moved.boundary_slices()[0];
+        assert!(hit.cache_hit);
+        assert_eq!(hit.capture_id, capture.capture_id);
+        let delta = hit
+            .replay_delta
+            .expect("a moved boundary's hit has a delta");
+        assert!(delta.is_translate_only());
+        assert!((delta.tx() + 190.0).abs() < 1e-4 && delta.ty().abs() < 1e-4);
+        assert_eq!(hit.end - hit.start, 2, "both rects are replayed");
+    }
+
+    /// Only the capture is made with no viewport. The recorder has its own
+    /// back afterwards: what is drawn after the boundary, outside the
+    /// window, is culled as before.
+    #[test]
+    fn the_recorders_viewport_is_back_after_a_capture() {
+        let window = window_viewport();
+        let boundary =
+            RepaintBoundaryElement::for_test(ElementNode::new(RectWithCulledChild::new()));
+        let mut ctx = RenderContext::with_viewport(window);
+        boundary.render(&mut ctx, RectWithCulledChild::SIZE);
+        assert!(!ctx.boundary_slices()[0].cache_hit, "a capture");
+        assert_eq!(ctx.len(), 2);
+        assert_eq!(ctx.viewport().bounds, window.bounds);
+        assert_eq!(ctx.viewport().margin, window.margin);
+
+        let sibling = ten_px_rect_child();
+        ctx.with_transform(Transform2D::translate(500.0, 0.0), |inner| {
+            sibling.render_culled(inner, Size::new(10.0, 10.0));
+        });
+        assert_eq!(ctx.len(), 2, "the sibling outside the window drew nothing");
+        assert_eq!(ctx.cull_stats().culled_elements, 1);
     }
 }

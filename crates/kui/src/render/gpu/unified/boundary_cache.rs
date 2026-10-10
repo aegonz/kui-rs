@@ -9,6 +9,16 @@
 //! issuing a `draw_indexed` against the retained slot — no CPU
 //! tessellation, no `extend_from_slice`, no upload.
 //!
+//! An entry belongs to one capture of its boundary: it records the
+//! [`BoundaryCaptureId`] of the slice that populated it and is replayed
+//! only for slices of that capture. Any other slice finds it stale, however
+//! the frames in between were lost (PF-1).
+//!
+//! An entry also belongs to the ancestor clip it was populated under. A
+//! slice recorded under a clip holds only the primitives that reach into
+//! the clip, so the entry made from it holds no more than that, and it is
+//! replayed only under a clip that one covers (PF-17).
+//!
 //! The cache covers pure geometry (`Rect` / `Circle` / `Line` /
 //! `Path` / `Shadow`) plus atlas-backed primitives (`Text` / `Image`).
 //! Atlas-backed coverage works because the cache's [`CacheVersion`]
@@ -25,7 +35,7 @@ use std::collections::HashMap;
 
 use crate::interaction::ElementId;
 use crate::layout::{Rect, Size};
-use crate::render::Primitive;
+use crate::render::{BoundaryCaptureId, Primitive};
 
 use super::slot_allocator::SlotRange;
 use super::support::{GeometryPipeline, ScissorRect};
@@ -102,6 +112,27 @@ pub(super) struct CachedSegment {
 #[derive(Debug)]
 pub(super) struct BoundaryGeometryCache {
     pub(super) version: CacheVersion,
+    /// The capture whose primitives `segments` were tessellated from (the
+    /// [`BoundarySlice::capture_id`](crate::render::BoundarySlice) of the
+    /// slice that populated the entry). The entry answers a cache-hit slice
+    /// only while the slice names the same capture: a `cache_hit` flag
+    /// compares a slice with the frame its producer emitted before it, and
+    /// the renderer does not render every frame a producer emits (PF-1).
+    pub(super) capture_id: BoundaryCaptureId,
+    /// The ancestor clip of the slice that populated the entry, in the
+    /// tessellators' physical-pixel `[left, top, right, bottom]` encoding
+    /// ([`NO_CLIP`](super::super::types::UnifiedVertex::NO_CLIP) when
+    /// there was none).
+    ///
+    /// `segments` hold what that slice held, and a slice recorded under a
+    /// clip does not hold its whole capture: `RenderContext::add` drops
+    /// each primitive that lies outside the open clip. The population also
+    /// stored the clip as every segment's scissor. So the entry answers a
+    /// cache-hit slice only under a clip this one covers
+    /// ([`clip_covers`](super::boundary_slice::clip_covers)). The capture
+    /// id cannot tell: a capture stays valid, with the same id, while the
+    /// clip around it narrows and widens again (PF-17).
+    pub(super) populated_clip: [f32; 4],
     pub(super) segments: Vec<CachedSegment>,
     pub(super) last_used_frame: u64,
     /// Consecutive cache-hit frames this boundary has accumulated.
@@ -113,15 +144,33 @@ pub(super) struct BoundaryGeometryCache {
     /// snapshot texture for this boundary. The composite-side
     /// dispatch emits `DrawBatch::RasterCacheComposite` (one quad)
     /// instead of N `BoundaryGeometry` draws when this is set.
-    /// Cleared on demotion (cache miss / version mismatch /
-    /// paint_bounds drift / LRU eviction).
+    /// Cleared on demotion (cache miss / version mismatch / a hit that
+    /// shows another body of the capture / LRU eviction).
     pub(super) raster_promoted: bool,
-    /// Most-recently-observed paint_bounds for this boundary in
-    /// viewport pixel space. `None` until a frame has populated
-    /// it. Used to drive the snapshot's `dest_rect` at composite
-    /// time and to detect bounds drift that would invalidate the
-    /// snapshot.
+    /// Where the boundary's body is now, in logical pixels: the paint
+    /// bounds of the last slice the entry answered, moved by that slice's
+    /// `replay_delta`. A promoted boundary's snapshot is composited over
+    /// this rect. `None` while the body has no bounds that can be
+    /// measured. The population sets it to where the body's primitives
+    /// sit, and every hit sets it before anything reads it.
     pub(super) paint_bounds: Option<Rect>,
+    /// The same bounds where the body's primitives sit, which is where
+    /// the boundary was captured and where `segments` are: `paint_bounds`
+    /// without the `replay_delta`.
+    ///
+    /// They tell a body that has moved from another body. A `replay_delta`
+    /// moves `paint_bounds` and leaves these alone. A slice recorded under
+    /// another clip holds other primitives of the same capture
+    /// (`RenderContext::add` keeps the ones that reach into the clip), and
+    /// these bounds change with them, also when the new body happens to be
+    /// as large as the one before.
+    ///
+    /// A raster snapshot is a picture of `segments` over the rect these
+    /// bounds were at the hit that made it, and the composite stretches
+    /// that picture over `paint_bounds`. So a promoted boundary is
+    /// composited only while these are that rect: a hit with other bounds
+    /// drops the snapshot.
+    pub(super) captured_paint_bounds: Option<Rect>,
 }
 
 impl BoundaryGeometryCache {
@@ -129,11 +178,14 @@ impl BoundaryGeometryCache {
     pub(super) fn new(version: CacheVersion, frame_counter: u64) -> Self {
         Self {
             version,
+            capture_id: BoundaryCaptureId::next(),
+            populated_clip: super::super::types::UnifiedVertex::NO_CLIP,
             segments: Vec::new(),
             last_used_frame: frame_counter,
             consecutive_cache_hits: 0,
             raster_promoted: false,
             paint_bounds: None,
+            captured_paint_bounds: None,
         }
     }
 }
@@ -141,16 +193,26 @@ impl BoundaryGeometryCache {
 /// Cache table keyed by [`ElementId`] (the `RepaintBoundary` owner id).
 pub(super) type BoundaryCacheMap = HashMap<ElementId, BoundaryGeometryCache>;
 
-/// Pre-tessellation snapshot of the live `batches` Vec length. Taken
-/// just before a boundary slice is tessellated; the post-tessellation
-/// `batches[pre.batch_len..]` range identifies which batches the
-/// slice produced for GPU-slot promotion. Individual vertex/index Vec
-/// lengths used to be tracked here but are no longer needed — the
-/// snapshot path reads vertex ranges from each batch's
-/// `start_index..end_index` directly.
+/// Pre-tessellation snapshot of the live `batches` and `indices` Vec
+/// lengths. Taken just before a boundary slice is tessellated; the
+/// post-tessellation `batches[pre.batch_len..]` range identifies which
+/// batches the slice produced for GPU-slot promotion, and each batch's
+/// `start_index..end_index` gives the vertex range the snapshot reads.
+///
+/// `index_len` is the slice's first index. A slice whose first primitives
+/// coalesced into the batch before it extended that batch past
+/// `index_len` instead of pushing one of its own; the snapshot path
+/// splits the batch there, so that the slice's whole geometry lies in
+/// `batches[pre.batch_len..]` (PF-9).
+///
+/// `vertex_bytes` is what the four per-pipeline vertex buffers held, in
+/// bytes. With `index_len` it measures what the slice appended, which is
+/// what a population of it uploads (PF-12).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SnapshotState {
     pub(super) batch_len: usize,
+    pub(super) index_len: usize,
+    pub(super) vertex_bytes: usize,
 }
 
 /// Decide whether a primitive's tessellation is safe to retain across

@@ -60,7 +60,8 @@ pub struct LinkSlotCounters {
     pub slots_presented: u64,
     /// Demanded closed slots with no presented frame (missed refreshes).
     pub slots_missed: u64,
-    /// Demanded closed slots whose only demand the clean-frame gate skipped.
+    /// Demanded slots that needed no present: their demand was clean, or
+    /// their frame's damage was empty (V1-D14).
     pub slots_clean_skipped: u64,
     /// Frames that started production (live).
     pub frames_produced: u64,
@@ -79,6 +80,7 @@ struct SlotState {
     index: u64,
     demanded: bool,
     clean_skipped: bool,
+    unchanged: bool,
     produced: u32,
     presented: u32,
 }
@@ -171,6 +173,16 @@ impl LinkSlotAccountant {
         match self.open_slot(produce_slot) {
             Some(slot) => slot.presented = slot.presented.saturating_add(1),
             None => self.counters.late_presents += 1,
+        }
+    }
+
+    /// The frame produced in `produce_slot` retired with empty damage at
+    /// `at`: the screen already showed its content, so the slot is current
+    /// without a present (V1-D14). It counts as clean, not missed.
+    pub fn note_unchanged(&mut self, produce_slot: u64, at: Instant) {
+        self.advance_at(at);
+        if let Some(slot) = self.open_slot(produce_slot) {
+            slot.unchanged = true;
         }
     }
 
@@ -271,7 +283,7 @@ impl LinkSlotAccountant {
         if slot.demanded {
             counters.slots_demanded += 1;
             if slot.presented == 0 {
-                if slot.produced == 0 && slot.clean_skipped {
+                if (slot.produced == 0 && slot.clean_skipped) || slot.unchanged {
                     counters.slots_clean_skipped += 1;
                 } else {
                     counters.slots_missed += 1;
@@ -502,5 +514,23 @@ mod tests {
             LinkSlotAccountant::new(Duration::ZERO).period(),
             DEFAULT_SLOT_PERIOD
         );
+    }
+
+    #[test]
+    fn an_empty_damage_frame_leaves_its_slot_current_not_missed() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_wake(base);
+        accountant.note_demand(base, true);
+        let slot = accountant.note_produced(after(base, 500));
+        accountant.note_unchanged(slot, after(base, 2_000));
+        let counters = accountant.counters_at(after(base, 35_000));
+        assert_eq!(counters.slots_demanded, 1);
+        assert_eq!(
+            counters.slots_missed, 0,
+            "V1-D14: nothing changed on screen, so no refresh was missed"
+        );
+        assert_eq!(counters.slots_clean_skipped, 1);
+        assert_eq!(counters.frames_presented, 0);
     }
 }

@@ -67,12 +67,14 @@
 //! use std::sync::Arc;
 //!
 //! use kui::interaction::ElementId;
-//! use kui::render::{Layer, LayerContent, LayerProperties, RenderContext};
+//! use kui::render::{BoundaryCaptureId, Layer, LayerContent, LayerProperties, RenderContext};
 //! use kui::scene::SceneId;
 //!
 //! fn section_cache_surface(ctx: &mut RenderContext, id: ElementId, layer: &Arc<Layer>) {
 //!     let _captured = ctx.record_to_buffer(|_inner| {});
-//!     let ((), token) = ctx.with_repaint_boundary_slice(id, true, None, |_inner| {});
+//!     // One id per capture, kept with the captured primitives.
+//!     let capture = BoundaryCaptureId::next();
+//!     let ((), token) = ctx.with_repaint_boundary_slice(id, capture, true, None, |_inner| {});
 //!     if let Some(token) = token {
 //!         ctx.submit_boundary_layer(token, Arc::clone(layer));
 //!     }
@@ -115,7 +117,9 @@ pub use property_tree::{
     ClipNode, ClipNodeId, EffectNode, EffectNodeId, PropertyNodeDiff, PropertyNodeRefs,
     PropertyTreeSet, ScrollNode, ScrollNodeId, TransformNode, TransformNodeId,
 };
-pub use recorded::{BoundarySlice, PrimitiveId, PrimitiveScope, RecordedPrimitives};
+pub use recorded::{
+    BoundaryCaptureId, BoundarySlice, PrimitiveId, PrimitiveScope, RecordedPrimitives,
+};
 pub use shader_registry::{
     LayoutField, RegisteredShader, ShaderFlavor, ShaderId, ShaderLayout, ShaderRegistry,
     ShaderSchema, ShaderSource, ShaderUniforms, UniformField, UniformKind, emit_user_uniforms_wgsl,

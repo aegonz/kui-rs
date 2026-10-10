@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use kui::interaction::ElementId;
 use kui::layout::Rect;
-use kui::render::{Layer, Primitive, PrimitiveId, RenderContext};
+use kui::render::{BoundaryCaptureId, Layer, Primitive, PrimitiveId, RenderContext};
 
 use super::model::{Candle, ChartModelReplica};
 use super::paint::{self, ChartGeometry};
@@ -67,6 +67,9 @@ pub struct SectionCache {
     id: ElementId,
     fingerprint: Option<u64>,
     primitives: Vec<Primitive>,
+    /// The id of the capture `primitives` holds: taken on each miss, and put
+    /// on every slice that replays it.
+    capture_id: BoundaryCaptureId,
     layer: Option<Arc<Layer>>,
     status: SectionStatus,
 }
@@ -78,6 +81,7 @@ impl SectionCache {
             id: ElementId::new(),
             fingerprint: None,
             primitives: Vec::new(),
+            capture_id: BoundaryCaptureId::next(),
             layer: None,
             status: SectionStatus::Idle,
         }
@@ -111,11 +115,12 @@ impl SectionCache {
                 return;
             }
             let primitives = &self.primitives;
-            let ((), token) = ctx.with_repaint_boundary_slice(self.id, true, None, |inner| {
-                for primitive in primitives {
-                    inner.add(primitive.clone());
-                }
-            });
+            let ((), token) =
+                ctx.with_repaint_boundary_slice(self.id, self.capture_id, true, None, |inner| {
+                    for primitive in primitives {
+                        inner.add(primitive.clone());
+                    }
+                });
             if let (Some(token), Some(layer)) = (token, self.layer.as_ref()) {
                 ctx.submit_boundary_layer(token, Arc::clone(layer));
             }
@@ -124,17 +129,19 @@ impl SectionCache {
         self.status = SectionStatus::Miss;
         let captured = ctx.record_to_buffer(draw);
         self.fingerprint = Some(fingerprint);
+        self.capture_id = BoundaryCaptureId::next();
         if captured.is_empty() {
             self.layer = None;
             self.primitives = captured;
             return;
         }
         let id = self.id;
-        let ((), token) = ctx.with_repaint_boundary_slice(id, false, None, |inner| {
-            for primitive in &captured {
-                inner.add(primitive.clone());
-            }
-        });
+        let ((), token) =
+            ctx.with_repaint_boundary_slice(id, self.capture_id, false, None, |inner| {
+                for primitive in &captured {
+                    inner.add(primitive.clone());
+                }
+            });
         self.layer = token.map(|token| {
             let layer = picture_layer(id, &captured);
             ctx.submit_boundary_layer(token, Arc::clone(&layer));
@@ -270,6 +277,28 @@ mod tests {
         assert_eq!(second.boundary_slices().len(), 1);
         assert!(second.boundary_slices()[0].cache_hit);
         assert_eq!(second.primitives().len(), 1);
+    }
+
+    /// A replay names the capture it replays, and a repaint is a new one:
+    /// the renderer keys its retained geometry on that id.
+    #[test]
+    fn a_replay_carries_the_id_of_the_capture_it_replays() {
+        let mut cache = SectionCache::new();
+        let slice_of = |cache: &mut SectionCache, fingerprint: u64| {
+            let mut ctx = RenderContext::new();
+            cache.render(&mut ctx, fingerprint, square);
+            ctx.boundary_slices()[0]
+        };
+        let painted = slice_of(&mut cache, 7);
+        let replayed = slice_of(&mut cache, 7);
+        assert!(replayed.cache_hit);
+        assert_eq!(replayed.capture_id, painted.capture_id);
+        assert_eq!(slice_of(&mut cache, 7).capture_id, painted.capture_id);
+
+        let repainted = slice_of(&mut cache, 8);
+        assert!(!repainted.cache_hit);
+        assert_ne!(repainted.capture_id, painted.capture_id);
+        assert_eq!(slice_of(&mut cache, 8).capture_id, repainted.capture_id);
     }
 
     #[test]

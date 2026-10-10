@@ -38,7 +38,7 @@ use super::draw_order;
 use super::jobs::full_screen_blur_uniforms;
 use super::occlusion;
 use super::scratch_textures::{ScratchTexture, ScratchTextureKey};
-use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect};
+use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect, physical_clip};
 use super::upload_cache;
 use super::{
     BackdropBlurJob, BlurOutput, BufferSource, GeometryPipelineVariant, PipelineKind,
@@ -73,10 +73,12 @@ struct PassDrawState {
     /// exactly on source transitions via
     /// [`Self::needs_index_rebind`].
     source: Option<BufferSource>,
-    /// Most-recently-bound `DrawBatch::BoundaryGeometry` uniform
-    /// override (Wave 1 Phase 6 follow-up). Used to skip a rebind
-    /// when consecutive boundary batches share the same override
-    /// (typical case: many segments of one animated boundary).
+    /// The uniform override most recently bound by a geometry dispatch
+    /// of either source (Wave 1 Phase 6 follow-up): a
+    /// `DrawBatch::BoundaryGeometry` replay, or the `DrawBatch::Geometry`
+    /// of a boundary slice drawn uncached. Used to skip a rebind when
+    /// consecutive batches share the same override (typical case: many
+    /// segments of one animated boundary).
     boundary_uniform_override: BoundaryOverrideState,
     /// Running per-pass draw-call counter, flushed to the global
     /// `render_draw_calls` metric once after the pass finishes. Local
@@ -101,8 +103,8 @@ impl PassDrawState {
 /// See [`PassDrawState::boundary_uniform_override`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoundaryOverrideState {
-    /// No boundary draw has been issued in this pass yet — the next
-    /// boundary batch must rebind unconditionally.
+    /// No geometry draw has been issued in this pass yet — the next
+    /// geometry batch must rebind unconditionally.
     Unknown,
     /// The frame-global default uniforms (origin_offset = 0) are
     /// currently bound.
@@ -554,6 +556,9 @@ impl UnifiedRenderer {
     /// The cached vertices embed pixel positions and atlas UVs tied to the
     /// snapshot-time values; replaying them against changed values would
     /// render at the wrong size, sample the wrong texels, or both.
+    ///
+    /// The entries' GPU slots are returned to the boundary buffers, and the
+    /// raster snapshots made from the entries are dropped with them.
     fn invalidate_stale_boundary_cache(
         &mut self,
         viewport: Size,
@@ -564,6 +569,21 @@ impl UnifiedRenderer {
             && any.version != cache_version
         {
             self.boundary_geometry_cache.clear();
+            // PF-23: the entries' GPU slots go back to the allocators with
+            // them. Left allocated they are lost, because no entry names
+            // them any more: every frame of a live resize leaked the slots
+            // of every retained boundary, until the buffers had grown to
+            // their maximum size and the exhaustion path dropped the whole
+            // cache.
+            //
+            // Nothing can still draw from a slot here. This runs before the
+            // frame tessellates anything, so none of its batches names one.
+            // The frame before was submitted before this one began: a
+            // renderer's frames cannot share a submission, since each
+            // rewrites the dynamic vertex buffers from offset zero. And a
+            // raster capture job, which copies an entry's segments, does
+            // not outlive the frame that queued it (PF-24).
+            self.boundary_buffers.clear_all();
             // ADR-002: the raster cache piggybacks on the boundary
             // geometry cache's version invariant — its snapshots
             // embed scale_factor (via the pixel-space dest_rect) and
@@ -608,11 +628,37 @@ impl UnifiedRenderer {
         self.update_scratch_shrink_window(v_used, rr_v_used, la_v_used, pa_v_used, i_used, b_used);
     }
 
+    /// Drop what a frame queued for a main pass it turns out not to run
+    /// (it produced no batch, or its viewport is empty).
     fn discard_pending_offscreen_jobs(&mut self) {
         self.scratch_blur_jobs.clear();
         self.scratch_static_graphic_jobs.clear();
         self.scratch_shader_paint_jobs.clear();
         self.scratch_shader_effect_jobs.clear();
+        // PF-11: the frame's uniform overrides go with it, as they do at
+        // the end of a main pass. An override is found again by its
+        // offset alone, and its bind groups hold this frame's viewport in
+        // this frame's arena slot: the next frame's slice with the same
+        // drift must build its own.
+        self.scratch_boundary_uniform_overrides.clear();
+        // PF-24: a raster capture job is rendered at the start of the main
+        // pass, so one this frame queued has nowhere to run. It copied an
+        // entry's segments as they were in this frame. Left for a later
+        // frame's main pass, it passes the capture-id guard there even
+        // when that entry is gone and the boundary was populated again
+        // from the same capture (under another cache version, or another
+        // clip, PF-17), and it snapshots slots that are free or reused.
+        // Nothing is lost by dropping it: the boundary stays at the
+        // promotion threshold, and its next hit queues a job of its own.
+        self.scratch_boundary_raster_capture_jobs.clear();
+        // A promoted boundary's composite job goes the same way: it holds
+        // the snapshot's texture bind group and a uniform bind group of
+        // this frame, and the main pass that would have dropped it does
+        // not run. `render` queues none in such a frame today (a composite
+        // comes with its batch, from an entry of this frame's cache
+        // version, and a frame with a batch and that viewport has a main
+        // pass); this keeps it so whatever queues one later.
+        self.scratch_boundary_raster_composite_jobs.clear();
     }
 
     fn record_non_empty_render_metrics(&self, primitives_len: usize, scratch: &FrameScratch) {
@@ -891,6 +937,7 @@ impl UnifiedRenderer {
         // Each dropped entry returns its GPU vertex + index slots so
         // the boundary buffers' allocators can reuse them.
         let current = self.frame_counter;
+        self.population_gate.end_frame();
         let stale_ids: Vec<crate::interaction::ElementId> = self
             .boundary_geometry_cache
             .iter()
@@ -899,26 +946,68 @@ impl UnifiedRenderer {
             .collect();
         let _n_dropped = stale_ids.len();
         for id in stale_ids {
-            if let Some(entry) = self.boundary_geometry_cache.remove(&id) {
-                for segment in &entry.segments {
-                    self.boundary_buffers
-                        .free_vertex(segment.pipeline, segment.vertex_slot);
-                    self.boundary_buffers.free_index(segment.index_slot);
-                }
-            }
-            // ADR-002: a boundary that drops out of the geometry cache
-            // also drops out of the raster cache — its snapshot would
-            // never be composited again (no live BoundaryGeometryCache
-            // entry to flip `raster_promoted` against), and the
-            // snapshot's bytes are pure leak.
-            self.boundary_raster_cache.remove(id);
+            self.drop_boundary_entry(id);
         }
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
     }
 
+    /// Drop one boundary's retained geometry and return its GPU vertex and
+    /// index slots to the boundary buffers' allocators.
+    pub(super) fn drop_boundary_entry(&mut self, id: crate::interaction::ElementId) {
+        if let Some(entry) = self.boundary_geometry_cache.remove(&id) {
+            for segment in &entry.segments {
+                self.boundary_buffers
+                    .free_vertex(segment.pipeline, segment.vertex_slot);
+                self.boundary_buffers.free_index(segment.index_slot);
+            }
+        }
+        // ADR-002: a boundary that drops out of the geometry cache
+        // also drops out of the raster cache — its snapshot would
+        // never be composited again (no live BoundaryGeometryCache
+        // entry to flip `raster_promoted` against), and the
+        // snapshot's bytes are pure leak.
+        self.boundary_raster_cache.remove(id);
+    }
+
+    /// Account for a frame the compositor consumed but did not render: its
+    /// acquire failed, or its damage was empty (V1-D14).
+    ///
+    /// Rendering the frame that re-captured a boundary retires the
+    /// boundary's retained geometry: a `cache_hit = false` slice leaves the
+    /// entry untouched, and [`Self::finalize_frame`] drops untouched
+    /// entries. A skipped frame reaches neither, so the entry of every
+    /// boundary it re-captured is dropped here, and its GPU slots are free
+    /// before the next frame populates.
+    ///
+    /// This is housekeeping, not what keeps a stale entry off the screen.
+    /// A boundary this frame replayed keeps its entry. So does a boundary
+    /// the frame does not list, and that one may well have changed: it
+    /// re-captures without recording a slice whenever it is rendered inside
+    /// a blur, a compositing group or another boundary. Whatever a skipped
+    /// frame hides, an entry is replayed only for a slice that names the
+    /// capture it was populated from
+    /// ([`BoundarySlice::capture_id`], PF-1), and an entry no later frame
+    /// touches is dropped by that frame's [`Self::finalize_frame`].
+    ///
+    /// The skipped frame's population budget ends here too, as
+    /// `finalize_frame` ends a rendered frame's.
+    pub(crate) fn note_skipped_frame(&mut self, boundary_slices: &[BoundarySlice]) {
+        // A render stage start handed over for this frame goes with it
+        // (PF-15): it must not bound the next frame that is rendered.
+        self.population_gate.end_frame();
+        for slice in boundary_slices {
+            if !slice.cache_hit {
+                self.drop_boundary_entry(slice.boundary_id);
+            }
+        }
+    }
+
     /// Tag the timed passes of the next submitted frame with `frame_id`
-    /// (`gpu-timing`). `Compositor::composite` calls this for every frame.
+    /// (`gpu-timing`). `Compositor::composite` calls this for each frame it
+    /// is about to render. A frame it skips before that (empty damage, or a
+    /// held acquire that failed) is never tagged, and one whose lazy acquire
+    /// fails has its tag dropped by `cancel_gpu_timing_frame`.
     /// An offscreen caller, such as a T2 runner, calls it before `render`,
     /// then submits and calls `finalize_frame`, on a device created with
     /// `TIMESTAMP_QUERY`.
@@ -1107,6 +1196,7 @@ impl UnifiedRenderer {
                     scissor,
                     is_opaque,
                     no_depth,
+                    uniform_override,
                     start_index,
                     end_index,
                 } => self.dispatch_geometry(
@@ -1117,6 +1207,7 @@ impl UnifiedRenderer {
                     scissor,
                     is_opaque,
                     no_depth,
+                    uniform_override,
                     start_index..end_index,
                 ),
                 DrawBatch::BoundaryGeometry {
@@ -1236,6 +1327,31 @@ impl UnifiedRenderer {
         metrics().inc_render_draw_calls(state.draw_calls);
     }
 
+    /// The slot-0 uniform bind groups of a geometry draw, as
+    /// `(unified / rounded-rect / path-AA, line-AA)`.
+    ///
+    /// The default (`uniform_override = None`) is the frame-global pair
+    /// built by `update_viewport_uniforms` with `origin_offset = 0`. A
+    /// `Some(idx)` override carries a translate-only `origin_offset`
+    /// for an animated boundary whose vertex bytes sit at the
+    /// captured-frame position (Wave 1 Phase 6 follow-up): the shader
+    /// adds it to every vertex position before the NDC transform, so
+    /// those vertices land at the current world position. The bytes
+    /// are either retained geometry being replayed, or the same
+    /// geometry tessellated this frame for an uncached draw.
+    fn geometry_uniform_bind_groups(
+        &self,
+        uniform_override: Option<u32>,
+    ) -> (&wgpu::BindGroup, &wgpu::BindGroup) {
+        match uniform_override {
+            Some(idx) => {
+                let entry = &self.scratch_boundary_uniform_overrides[idx as usize];
+                (&entry.unified_bg, &entry.line_aa_bg)
+            }
+            None => (&self.uniform_bind_group, &self.line_aa_uniform_bind_group),
+        }
+    }
+
     /// Bind the geometry pipeline + groups + vertex buffer for the
     /// dynamic per-frame vertex/index source.
     ///
@@ -1252,12 +1368,17 @@ impl UnifiedRenderer {
     ///   depth. Used by the snapshot path's just-tessellated boundary
     ///   slice batches whose vertices carry `depth = 0.0`
     ///   placeholders.
+    ///
+    /// `uniform_override` selects the slot-0 uniform bind group — see
+    /// [`Self::geometry_uniform_bind_groups`].
     fn bind_geometry_pipeline_dynamic(
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
         pipeline: GeometryPipeline,
         variant: GeometryPipelineVariant,
+        uniform_override: Option<u32>,
     ) {
+        let (unified_bg, line_aa_bg) = self.geometry_uniform_bind_groups(uniform_override);
         // Pick the pipeline variant: opaque / translucent / depth-noop
         // per `variant`.
         match pipeline {
@@ -1268,7 +1389,7 @@ impl UnifiedRenderer {
                     GeometryPipelineVariant::DepthNoop => &self.pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[]);
                 render_pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             }
@@ -1279,7 +1400,7 @@ impl UnifiedRenderer {
                     GeometryPipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[]);
                 render_pass.set_vertex_buffer(0, self.rounded_rect_vertex_buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -1289,7 +1410,7 @@ impl UnifiedRenderer {
                     GeometryPipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, &self.line_aa_uniform_bind_group, &[]);
+                render_pass.set_bind_group(0, line_aa_bg, &[]);
                 render_pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, self.line_aa_vertex_buffer.slice(..));
             }
@@ -1300,7 +1421,7 @@ impl UnifiedRenderer {
                     GeometryPipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[]);
                 render_pass.set_vertex_buffer(0, self.path_aa_vertex_buffer.slice(..));
             }
         }
@@ -1325,23 +1446,7 @@ impl UnifiedRenderer {
         variant: GeometryPipelineVariant,
         uniform_override: Option<u32>,
     ) {
-        // Pick the right uniform bind group for this pipeline. The
-        // default (`uniform_override = None`) uses the frame-global
-        // bind group built by `update_viewport_uniforms` with
-        // `origin_offset = 0`. A `Some(idx)` override carries a
-        // translate-only `origin_offset` for pre-promotion replay of
-        // an animated boundary (Wave 1 Phase 6 follow-up); the shader
-        // adds it to every vertex position before NDC transform so the
-        // cached captured-frame vertices land at the current world
-        // position.
-        let (unified_bg, line_aa_bg): (&wgpu::BindGroup, &wgpu::BindGroup) = match uniform_override
-        {
-            Some(idx) => {
-                let entry = &self.scratch_boundary_uniform_overrides[idx as usize];
-                (&entry.unified_bg, &entry.line_aa_bg)
-            }
-            None => (&self.uniform_bind_group, &self.line_aa_uniform_bind_group),
-        };
+        let (unified_bg, line_aa_bg) = self.geometry_uniform_bind_groups(uniform_override);
         // Pick the pipeline variant: opaque / translucent / depth-noop
         // per `variant`.
         match pipeline {
@@ -1403,6 +1508,11 @@ impl UnifiedRenderer {
     /// `try_handle_boundary_slice` for its just-tessellated boundary
     /// content. Surrounding non-boundary batches pass `no_depth =
     /// false` so they get the normal opaque / translucent treatment.
+    ///
+    /// `uniform_override` is `Some` only for a boundary slice drawn
+    /// uncached from captured-frame bytes (see
+    /// [`DrawBatch::Geometry`]); it binds that slice's `origin_offset`
+    /// uniform in place of the frame-global one.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_geometry(
         &self,
@@ -1413,22 +1523,29 @@ impl UnifiedRenderer {
         scissor: Option<ScissorRect>,
         is_opaque: bool,
         no_depth: bool,
+        uniform_override: Option<u32>,
         index_range: std::ops::Range<u32>,
     ) {
         let variant = variant_for_batch(is_opaque, no_depth);
         let desired = geometry_pipeline_kind(pipeline, variant);
-        let needs_rebind =
-            state.pipeline != Some(desired) || state.source != Some(BufferSource::Dynamic);
+        // As in `dispatch_boundary_geometry`: a change of uniform
+        // override alone forces a rebind, because the rebind is what
+        // sets the slot-0 bind group.
+        let needs_rebind = state.pipeline != Some(desired)
+            || state.source != Some(BufferSource::Dynamic)
+            || !state.boundary_uniform_override.matches(uniform_override);
         if needs_rebind {
             // Index buffer is keyed by source alone (audit E9) — skip
-            // it on pipeline-only transitions.
+            // it on pipeline/override-only transitions.
             if state.needs_index_rebind(BufferSource::Dynamic) {
                 render_pass
                     .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             }
-            self.bind_geometry_pipeline_dynamic(render_pass, pipeline, variant);
+            self.bind_geometry_pipeline_dynamic(render_pass, pipeline, variant, uniform_override);
             state.pipeline = Some(desired);
             state.source = Some(BufferSource::Dynamic);
+            state.boundary_uniform_override =
+                BoundaryOverrideState::from_requested(uniform_override);
         }
         let mut draws: u64 = 0;
         Self::run_for_scissors(scissors, scissor, |scissor| {
@@ -1894,6 +2011,10 @@ impl UnifiedRenderer {
         // All `frame_arena_pool::alloc_*` calls below land in the
         // freshly-reset slot.
         self.frame_arena_pool.begin_frame();
+        // The population budget's clock: the render stage's start when
+        // the compositor handed one over (PF-15), else this frame's own
+        // start, which is the only case that reads the clock here.
+        self.population_gate.begin_frame(std::time::Instant::now);
         // F3: snapshot the font-db version once per frame. Every
         // TextBufferCache key this frame (atlas preparation AND text
         // tessellation, including boundary-slice and blur-scratch
@@ -1967,13 +2088,7 @@ impl UnifiedRenderer {
             match batch.kind {
                 BatchKind::ClipOpen { clip, .. } => {
                     let ClipShape::Rect(rect) = clip;
-                    let phys = [
-                        rect.left() * scale_factor,
-                        rect.top() * scale_factor,
-                        rect.right() * scale_factor,
-                        rect.bottom() * scale_factor,
-                    ];
-                    clip_stack.push(phys);
+                    clip_stack.push(physical_clip(rect, scale_factor));
                 }
                 BatchKind::ClipClose { .. } => {
                     clip_stack.pop();
@@ -2302,13 +2417,20 @@ impl UnifiedRenderer {
     /// Dispatch a single boundary slice through `try_handle_boundary_slice`.
     ///
     /// The helper appends `DrawBatch::BoundaryGeometry` records pointing
-    /// at retained slot ranges (cache hit) or tessellates fresh +
-    /// snapshots the result for next frame (cache miss). Either path
-    /// leaves the scratch buffers in a consistent state for the
-    /// dispatch loop downstream. When the slice is non-cacheable
-    /// (contains Group / StaticGraphic / Shader / BackdropBlur), the
-    /// helper returns `false` and this method falls back to per-
-    /// primitive tessellation over the slice's range.
+    /// at retained slot ranges (cache hit with an entry), or tessellates
+    /// the slice afresh and retains the result for next frame when the
+    /// upload fits the frame budget (V1-D18). Either path leaves the
+    /// scratch buffers in a consistent state for the dispatch loop
+    /// downstream. The helper returns `false` when the slice is
+    /// non-cacheable (contains Group / StaticGraphic / Shader /
+    /// BackdropBlur, or is one clip group that has drifted, PF-8) or is
+    /// not a cache hit; this method then draws the slice uncached, by
+    /// per-primitive tessellation over its range.
+    ///
+    /// The uncached draw honours the slice's `replay_delta` as the
+    /// replay does: a cache-hit slice's primitives sit where the
+    /// boundary was captured, and the delta is how far it has moved
+    /// since.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_boundary_slice_v2(
         &mut self,
@@ -2337,15 +2459,17 @@ impl UnifiedRenderer {
             cache_version,
         );
         if !handled {
-            // Non-cacheable slice (contains text, images, groups, or
-            // other non-deterministic primitives) OR a not-yet-cached
-            // animated slice — drive primitives through the
-            // per-primitive tessellator. Each
-            // `tessellate_one_primitive` call pushes its own batch(es)
-            // into scratch.batches; downstream dispatch handles them
-            // exactly as it would non-slice content.
+            // Non-cacheable slice (contains groups, static graphics,
+            // shaders or backdrop blurs) or a not-yet-cached animated
+            // slice — drive primitives through the per-primitive
+            // tessellator. Each `tessellate_one_primitive` call pushes
+            // its own batch(es) into scratch.batches; downstream
+            // dispatch handles them exactly as it would non-slice
+            // content. (A cache-hit slice of plain geometry never gets
+            // here: `try_handle_boundary_slice` draws it itself, also
+            // when its population is deferred, V1-D18.)
             //
-            // Phase C.1.2.5: same reasoning as the snapshot path in
+            // Phase C.1.2.5: same reasoning as the tessellation in
             // `try_handle_boundary_slice` — the per-primitive
             // tessellator writes `depth = 0.0` placeholders that would
             // be depth-rejected under the `GreaterEqual` test. Set the
@@ -2358,24 +2482,84 @@ impl UnifiedRenderer {
             // variant for these batches.
             let prev_no_depth_flag =
                 std::mem::replace(&mut self.tessellating_boundary_slice_no_depth, true);
-            for primitive in &prims[slice.start..slice.end] {
-                self.tessellate_one_primitive(
-                    primitive,
-                    white_uv,
-                    scale_factor,
-                    clip_rect,
-                    viewport,
-                    &mut scratch.vertices,
-                    &mut scratch.rounded_rect_vertices,
-                    &mut scratch.line_aa_vertices,
-                    &mut scratch.path_aa_vertices,
-                    &mut scratch.indices,
-                    &mut scratch.batches,
-                    cache_version,
-                );
+            // Whatever this arm draws is tessellated where it belongs,
+            // so its batches bind the frame's own uniform. Say so here
+            // instead of trusting whichever slice drew last to have put
+            // the field back (PF-10): a leftover override would move
+            // the primitives a second time.
+            self.tessellating_boundary_slice_uniform_override = None;
+            let body = &prims[slice.start..slice.end];
+            match slice.replay_delta {
+                // A drifted slice the boundary path does not draw: its
+                // body holds a group or a composite. Those place
+                // scissors, scratch jobs and composite quads on the
+                // CPU, where the replay's `origin_offset` uniform
+                // cannot reach, so move the primitives themselves. The
+                // delta is world-side, like that uniform: it wraps a
+                // primitive's own stored transform. `RepaintBoundary`
+                // sends a delta only for a root-level cache-hit slice,
+                // so there is no clip wrapper here that would have to
+                // stay in place: a clip group in the body, also one
+                // that is the whole body (PF-8), is content and moves
+                // with it.
+                Some(delta) => {
+                    for primitive in body {
+                        self.tessellate_uncached_slice_primitive(
+                            &primitive.pre_transformed(&delta),
+                            clip_rect,
+                            scale_factor,
+                            viewport,
+                            white_uv,
+                            cache_version,
+                            scratch,
+                        );
+                    }
+                }
+                None => {
+                    for primitive in body {
+                        self.tessellate_uncached_slice_primitive(
+                            primitive,
+                            clip_rect,
+                            scale_factor,
+                            viewport,
+                            white_uv,
+                            cache_version,
+                            scratch,
+                        );
+                    }
+                }
             }
             self.tessellating_boundary_slice_no_depth = prev_no_depth_flag;
         }
+    }
+
+    /// Tessellate one primitive of a boundary slice that is drawn
+    /// uncached into the frame's scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn tessellate_uncached_slice_primitive(
+        &mut self,
+        primitive: &Primitive,
+        clip_rect: [f32; 4],
+        scale_factor: f32,
+        viewport: Size,
+        white_uv: [f32; 2],
+        cache_version: CacheVersion,
+        scratch: &mut FrameScratch,
+    ) {
+        self.tessellate_one_primitive(
+            primitive,
+            white_uv,
+            scale_factor,
+            clip_rect,
+            viewport,
+            &mut scratch.vertices,
+            &mut scratch.rounded_rect_vertices,
+            &mut scratch.line_aa_vertices,
+            &mut scratch.path_aa_vertices,
+            &mut scratch.indices,
+            &mut scratch.batches,
+            cache_version,
+        );
     }
 
     /// Dispatch a single `Primitive::Group` carrying a `GroupEffect`

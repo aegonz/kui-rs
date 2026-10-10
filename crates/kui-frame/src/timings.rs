@@ -69,7 +69,7 @@ pub fn instant_from_stamp_ns(stamp: u64) -> Option<Instant> {
 }
 
 /// Number of stamped stages per frame.
-pub const FRAME_STAGE_COUNT: usize = 12;
+pub const FRAME_STAGE_COUNT: usize = 13;
 
 /// Pipeline stages stamped per frame, in pipeline order.
 ///
@@ -93,21 +93,33 @@ pub enum FrameStage {
     Recorded = 4,
     /// UI: snapshot handed to the render-thread mailbox.
     Published = 5,
-    /// Render: snapshot dequeued from the mailbox.
+    /// Render: the render thread woke for a pending publication. V1 takes
+    /// the snapshot later, at `TakeLatest`, after the acquire. This is the
+    /// wake for the slot, not for the frame taken: on a frame taken in
+    /// place of the one the thread woke for
+    /// ([`FrameTimings::swapped_after_acquire`]) it precedes that frame's
+    /// own `Published`. The acquire wait is measured from it
+    /// (`Dequeued` → `Acquired`), which is why it stays at the wake.
     Dequeued = 6,
+    /// Render: `Surface::get_current_texture` returned a drawable. V1
+    /// acquires before it takes the newest publication (V1-D12). A frame
+    /// whose rider reconfigured the surface acquires again after
+    /// `DamageDiffed`, and this stamp is that later acquire.
+    Acquired = 7,
+    /// Render: `FrameMailbox::take_latest` returned the newest publication,
+    /// after the acquire.
+    TakeLatest = 8,
     /// Render: damage diff finished.
-    DamageDiffed = 7,
-    /// Render: `Surface::get_current_texture` returned a drawable.
-    Acquired = 8,
+    DamageDiffed = 9,
     /// Render: `CommandEncoder::finish` returned for the frame's commands
     /// (prep, encode and the retained-frame copy). wgpu-core does the real
     /// encode inside `finish`, so `Encoded`→`Submitted` is `Queue::submit`
     /// alone.
-    Encoded = 9,
+    Encoded = 10,
     /// Render: `Queue::submit` returned.
-    Submitted = 10,
+    Submitted = 11,
     /// Render: `Queue::present` returned.
-    PresentCalled = 11,
+    PresentCalled = 12,
 }
 
 impl FrameStage {
@@ -120,8 +132,9 @@ impl FrameStage {
         Self::Recorded,
         Self::Published,
         Self::Dequeued,
-        Self::DamageDiffed,
         Self::Acquired,
+        Self::TakeLatest,
+        Self::DamageDiffed,
         Self::Encoded,
         Self::Submitted,
         Self::PresentCalled,
@@ -144,6 +157,7 @@ impl FrameStage {
             Self::Dequeued => "dequeued",
             Self::DamageDiffed => "damage_diffed",
             Self::Acquired => "acquired",
+            Self::TakeLatest => "take_latest",
             Self::Encoded => "encoded",
             Self::Submitted => "submitted",
             Self::PresentCalled => "present_called",
@@ -164,6 +178,9 @@ pub enum FrameOutcome {
     SkippedTransient,
     /// The window was occluded, so there was no present.
     SkippedOccluded,
+    /// Its damage was empty: nothing changed on screen, so it was neither
+    /// rendered nor presented (V1-D14). Not a failure; no retry is owed.
+    SkippedEmptyDamage,
     /// Displaced in the latest-wins mailbox before the render thread
     /// dequeued it. Its consumed input is also carried by the frame that
     /// displaced it.
@@ -228,6 +245,12 @@ pub struct FrameTimings {
     pub presented_source: PresentedSource,
     /// Terminal outcome.
     pub outcome: FrameOutcome,
+    /// A newer publication displaced the one the render thread woke for
+    /// while it acquired the drawable, so this frame was taken in its place
+    /// (V1-D12, MR-05). Its `Dequeued` stamp is that earlier wake and
+    /// precedes its `Published` stamp: [`Self::handoff_ns`] reads 0, and
+    /// [`Self::render_cpu_ns`] starts before the frame was published.
+    pub swapped_after_acquire: bool,
     /// Main-pass GPU timing, amended frames later (`gpu-timing`). Frames are
     /// sampled, with at most one timed frame in flight: 1 frame in 2 is
     /// timed when frames are paced, roughly 1 in 3 when a swapchain bounds
@@ -274,12 +297,16 @@ impl FrameTimings {
         self.span_ns(FrameStage::ProduceStart, FrameStage::Published)
     }
 
-    /// Mailbox handoff: `Published` → `Dequeued`.
+    /// Mailbox handoff, until the render thread wakes: `Published` →
+    /// `Dequeued`. It is 0 on a `swapped_after_acquire` frame: the thread
+    /// was already awake, acquiring, when the frame was published.
     pub fn handoff_ns(&self) -> Option<u64> {
         self.span_ns(FrameStage::Published, FrameStage::Dequeued)
     }
 
-    /// Render-thread CPU through the present call: `Dequeued` → `PresentCalled`.
+    /// Render thread from its wake for the slot through the present call,
+    /// acquire wait included: `Dequeued` → `PresentCalled`. On a
+    /// `swapped_after_acquire` frame that wake precedes the frame's publish.
     pub fn render_cpu_ns(&self) -> Option<u64> {
         self.span_ns(FrameStage::Dequeued, FrameStage::PresentCalled)
     }
@@ -468,5 +495,38 @@ mod tests {
         assert!(gpu.is_valid());
         gpu.degenerate_pass_count = 1;
         assert!(!gpu.is_valid());
+    }
+
+    #[test]
+    fn take_latest_sits_between_the_acquire_and_the_damage_diff() {
+        let render: Vec<&str> = FrameStage::ALL[FrameStage::Dequeued.index()..]
+            .iter()
+            .map(|stage| stage.name())
+            .collect();
+        assert_eq!(
+            render,
+            [
+                "dequeued",
+                "acquired",
+                "take_latest",
+                "damage_diffed",
+                "encoded",
+                "submitted",
+                "present_called"
+            ],
+            "V1-D12: the render thread acquires before it takes the newest publication"
+        );
+        assert_eq!(FRAME_STAGE_COUNT, 13);
+    }
+
+    #[test]
+    fn a_new_record_is_pending_and_not_swapped() {
+        let record = FrameTimings::new(3);
+        assert!(!record.swapped_after_acquire);
+        assert_eq!(record.outcome, FrameOutcome::Pending);
+        assert_ne!(
+            FrameOutcome::SkippedEmptyDamage,
+            FrameOutcome::SkippedOccluded
+        );
     }
 }

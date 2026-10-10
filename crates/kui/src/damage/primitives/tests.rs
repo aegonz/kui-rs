@@ -440,6 +440,7 @@ fn boundary_slice(
 ) -> BoundarySlice {
     BoundarySlice {
         boundary_id,
+        capture_id: crate::render::BoundaryCaptureId::next(),
         start,
         end,
         cache_hit,
@@ -1048,6 +1049,7 @@ fn rect_change_in_segmented_tail_damages_world_position() {
     let boundary_id = ElementId::from_raw(99);
     let slices = vec![BoundarySlice {
         boundary_id,
+        capture_id: crate::render::BoundaryCaptureId::next(),
         start: 0,
         end: 1,
         cache_hit: false,
@@ -1300,6 +1302,7 @@ fn line_change_in_segmented_tail_damages_world_position() {
     let boundary_id = ElementId::from_raw(99);
     let slices = vec![BoundarySlice {
         boundary_id,
+        capture_id: crate::render::BoundaryCaptureId::next(),
         start: 0,
         end: 1,
         cache_hit: false,

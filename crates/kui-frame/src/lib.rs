@@ -17,12 +17,12 @@
 //! - [`timings`]: the FrameTimings record types and their stamp clock.
 //!
 //! The crate depends only on `serde` (the timing records derive
-//! `Serialize`). Nothing that schedules reads a clock except
-//! [`SystemClock`], the grid's `start` and the link thread
-//! ([`link_thread`]); [`timings::timing_epoch`] reads `Instant::now` once,
-//! for stamps only. It has no feature that changes scheduling. The
-//! `testing` feature adds `ManualClock`, `ScriptedLink` and `LinkScript` for
-//! the T0 suite (`cargo test -p kui-frame`).
+//! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]). Nothing
+//! that schedules reads a clock except [`SystemClock`], the grid's `start`
+//! and the link thread ([`link_thread`]); [`timings::timing_epoch`] reads
+//! `Instant::now` once, for stamps only. It has no feature that changes
+//! scheduling. The `testing` feature adds `ManualClock`, `ScriptedLink` and
+//! `LinkScript` for the T0 suite (`cargo test -p kui-frame`).
 
 #![deny(unsafe_code)]
 
@@ -32,6 +32,7 @@ mod demand;
 mod info;
 mod latch;
 pub mod link_thread;
+pub mod qos;
 mod scheduler;
 mod slot;
 pub mod timings;

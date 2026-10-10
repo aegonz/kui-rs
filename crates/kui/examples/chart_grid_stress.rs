@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use kui::interaction::ElementId;
 use kui::layout::{Point, Rect, Size};
-use kui::render::RenderContext;
+use kui::render::{BoundaryCaptureId, RenderContext};
 use kui::state::Observable;
 use kui::{
     App, CanvasView, Color, DashPattern, Reactive, ReactiveContext, Stroke, WindowInstancePolicy,
@@ -193,7 +193,9 @@ fn launch_stress_app(
     //
     // Sentinel `f32::NAN` for the first-draw priming pass; NaN never
     // equals itself so the first frame always reports cache_hit = false.
-    let cell_last_phase: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(vec![f32::NAN; ROWS * COLS]));
+    let cell_last_phase: Arc<Mutex<Vec<CellCapture>>> = Arc::new(Mutex::new(
+        (0..ROWS * COLS).map(|_| CellCapture::unseen()).collect(),
+    ));
 
     App::new()
         .window_scene("chart-stress", WindowInstancePolicy::Singleton, {
@@ -244,6 +246,42 @@ fn draw_chart_grid(ctx: &mut RenderContext, size: Size, phase: f32) {
     }
 }
 
+/// What a boundary-wrapped cell was last drawn with.
+///
+/// `phase` decides `cache_hit`: a cell drawn again with the phase it was
+/// last drawn with emits the same primitives. `capture_id` names that
+/// drawing for the renderer ([`BoundaryCaptureId`]): a new id each time the
+/// cell's primitives change, the same id for as long as they repeat.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CellCapture {
+    phase: f32,
+    capture_id: BoundaryCaptureId,
+}
+
+impl CellCapture {
+    /// A cell that has not been drawn: NaN never compares equal, so its
+    /// first draw is a cache miss and takes its own capture id.
+    fn unseen() -> Self {
+        Self {
+            phase: f32::NAN,
+            capture_id: BoundaryCaptureId::next(),
+        }
+    }
+
+    /// Record a draw at `phase`. Returns whether it repeats the last draw
+    /// (`cache_hit`) and the id of the capture it shows.
+    fn draw(&mut self, phase: f32) -> (bool, BoundaryCaptureId) {
+        let cache_hit = self.phase == phase;
+        if !cache_hit {
+            *self = Self {
+                phase,
+                capture_id: BoundaryCaptureId::next(),
+            };
+        }
+        (cache_hit, self.capture_id)
+    }
+}
+
 /// Boundary-wrapped variant for Phase 2 cache verification.
 ///
 /// Each cell is wrapped in [`RenderContext::with_repaint_boundary`] with
@@ -259,7 +297,7 @@ fn draw_chart_grid_with_boundaries(
     ctx: &mut RenderContext,
     size: Size,
     phase: f32,
-    last_phase: &Arc<Mutex<Vec<f32>>>,
+    last_phase: &Arc<Mutex<Vec<CellCapture>>>,
 ) {
     let cell_w = size.width / COLS as f32;
     let cell_h = size.height / ROWS as f32;
@@ -279,10 +317,9 @@ fn draw_chart_grid_with_boundaries(
             // intentional: the renderer demands byte-identical
             // primitives between snapshot and replay, and any phase
             // drift would change the tessellated output.
-            let cache_hit = last_phase[cell_index] == chart_phase;
-            last_phase[cell_index] = chart_phase;
+            let (cache_hit, capture_id) = last_phase[cell_index].draw(chart_phase);
             let boundary_id = ElementId::from_raw(BOUNDARY_ID_BASE + cell_index as u64);
-            ctx.with_repaint_boundary(boundary_id, cache_hit, |inner| {
+            ctx.with_repaint_boundary(boundary_id, capture_id, cache_hit, |inner| {
                 draw_one_chart(inner, x, y, cell_w, cell_h, chart_phase);
             });
         }

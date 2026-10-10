@@ -1789,6 +1789,7 @@ mod tests {
         // emitted regardless. Defaults are arbitrary here.
         BoundarySlice {
             boundary_id,
+            capture_id: crate::render::BoundaryCaptureId::next(),
             start,
             end,
             cache_hit: true,

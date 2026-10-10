@@ -9,12 +9,14 @@
 //! # Architecture (KUI v2 V1)
 //!
 //! ```text
-//! link thread ──tick/deadline──┐        render thread ──RETRY/cost──┐
+//! link thread ──tick/deadline──┐        render thread ──RETRY───────┐
 //! scheduler binding ──edges────┼──▶ WakeSlot (bits + Notify) ◀──────┘
-//!                              │
+//!                              │    WakeSlot (stored, no wake) ◀── render
+//!                              │      thread: render cost, presented feedback
 //! WindowTask::run, per iteration:
 //!   now = clock.now()                       (the one clock sample)
-//!   events + wake bits → FrameScheduler::observe(..)
+//!   events + wake bits + stored presented feedback
+//!             → FrameScheduler::observe(..)
 //!   registry: pending lanes (content demand) and next_registration_wake
 //!             → FrameScheduler::observe(..)
 //!   step(now): Produce → FrameStep::run → loop
@@ -579,11 +581,13 @@ impl WindowTask {
     ///
     /// Each iteration takes one clock sample, handles what woke it (window
     /// events, then wake bits: link ticks, deadlines, lane-request edges,
-    /// `STATE`, render retries, presented feedback), reads the registry's
-    /// pending lane requests (content demand, which waits for L(k)) and the
-    /// registrations' next wake, and asks the frame scheduler. `Produce`
-    /// runs the frame step at once and loops. `WaitUntil` arms the deadline on
-    /// the link thread, and `Idle` disarms one the loop no longer waits for.
+    /// `STATE`, render retries), feeds the scheduler the presented feedback
+    /// the render thread stored meanwhile (it raises no wake of its own),
+    /// reads the registry's pending lane requests (content demand, which
+    /// waits for L(k)) and the registrations' next wake, and asks the frame
+    /// scheduler. `Produce` runs the frame step at once and loops.
+    /// `WaitUntil` arms the deadline on the link thread, and `Idle` disarms
+    /// one the loop no longer waits for.
     /// The loop waits only when the scheduler has nothing due, so it never
     /// parks with a due frame (HOST-15), and nothing on the frame path waits
     /// on a millisecond-rounded tokio timer (MR-01).
@@ -622,6 +626,7 @@ impl WindowTask {
                 self.step.container.scheduler().resume_reclaim();
                 self.process_event_batch(first, now);
             }
+            self.observe_presented();
             self.observe_wake(now);
             self.observe_registrations(now);
             match self.scheduler.step(now) {
@@ -725,6 +730,23 @@ impl WindowTask {
         }
     }
 
+    /// Feed the render thread's newest presented feedback, if any, to the
+    /// scheduler.
+    ///
+    /// The render thread stores it without a wake ([`WakeSlot::presented`]),
+    /// so this runs on every iteration, whatever woke it, before the
+    /// scheduler decides: the scheduler sees the feedback at the same
+    /// decision it would have seen it at had the store woken the loop.
+    fn observe_presented(&mut self) {
+        if let Some(presented) = self.wake.take_presented() {
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &self.probe {
+                probe.presented(presented.frame_id);
+            }
+            self.scheduler.observe(SchedulerEvent::Presented(presented));
+        }
+    }
+
     /// Drain wake bits into scheduler events. RECLAIM carries no demand;
     /// cancelled captures drop before waiting or after a producing frame.
     fn observe_wake(&mut self, now: Instant) {
@@ -742,7 +764,6 @@ impl WindowTask {
         }
         if reasons.contains(WakeReason::LINK)
             || reasons.contains(WakeReason::DEADLINE)
-            || reasons.contains(WakeReason::PRESENTED)
             || reasons.contains(WakeReason::RETRY)
             || !reasons.lanes().is_empty()
         {
@@ -764,11 +785,6 @@ impl WindowTask {
             && let Some(tick) = self.wake.take_link()
         {
             self.scheduler.observe(SchedulerEvent::Link(tick));
-        }
-        if reasons.contains(WakeReason::PRESENTED)
-            && let Some(presented) = self.wake.take_presented()
-        {
-            self.scheduler.observe(SchedulerEvent::Presented(presented));
         }
         let mut lanes = reasons.lanes();
         if reasons.contains(WakeReason::RETRY) {
@@ -849,13 +865,20 @@ impl WindowTask {
         let outcome = self.step.run(produce, now);
         #[cfg(feature = "testing")]
         if let Some(probe) = &self.probe {
-            probe.produced(super::testing::ProducedFrame {
-                slot: produce.info.slot.0,
-                kind: produce.info.kind,
-                at: now,
-                period: produce.info.period,
-                published: matches!(outcome, StepOutcome::Published { .. }),
-            });
+            let published = match outcome {
+                StepOutcome::Published { frame_id, .. } => Some(frame_id),
+                StepOutcome::Clean => None,
+            };
+            probe.produced(
+                super::testing::ProducedFrame {
+                    slot: produce.info.slot.0,
+                    kind: produce.info.kind,
+                    at: now,
+                    period: produce.info.period,
+                    published: published.is_some(),
+                },
+                published,
+            );
         }
         // A clean step reports no `Completed`: kui-frame counts it as
         // published, so it keeps its slot and cannot spin (decision 6).

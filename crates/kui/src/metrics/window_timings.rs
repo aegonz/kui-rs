@@ -131,7 +131,8 @@ impl WindowTimings {
     /// Recorder: commit a terminal frame record (render thread, or
     /// `RenderThread::publish` for overwrites). A submitted frame also
     /// counts as presented for its produce slot and feeds the input-latency
-    /// histograms.
+    /// histograms; an empty-damage frame leaves its produce slot current
+    /// (V1-D14).
     #[doc(hidden)]
     pub fn commit_frame(&self, record: FrameTimings) {
         if record.outcome == FrameOutcome::Submitted {
@@ -142,6 +143,12 @@ impl WindowTimings {
                 self.slots.lock().note_presented(record.slot_index, at);
             }
             self.input_latency.lock().record(&record);
+        } else if record.outcome == FrameOutcome::SkippedEmptyDamage
+            && let Some(at) = record
+                .stamp(FrameStage::DamageDiffed)
+                .and_then(instant_from_stamp_ns)
+        {
+            self.slots.lock().note_unchanged(record.slot_index, at);
         }
         self.ring.commit(record);
     }
@@ -273,6 +280,32 @@ mod tests {
                 .frames_presented,
             0
         );
+    }
+
+    #[test]
+    fn an_empty_damage_commit_leaves_its_produce_slot_current() {
+        let timings = window_timings_for_test();
+        let base = timing_epoch() + Duration::from_secs(1);
+        timings.note_wake(base);
+        timings.note_demand(base, true);
+        let slot = timings.note_produced(base);
+        let mut record = FrameTimings::new(1);
+        record.slot_index = slot;
+        record.set_stamp(FrameStage::ProduceStart, base);
+        record.set_stamp(FrameStage::DamageDiffed, base + Duration::from_millis(2));
+        record.outcome = FrameOutcome::SkippedEmptyDamage;
+        timings.commit_frame(record);
+
+        assert_eq!(timings.ring().total_committed(), 1);
+        assert_eq!(timings.input_latency().frames_with_input, 0);
+        let counters = timings.link_slot_counters(base + Duration::from_millis(35));
+        assert_eq!(counters.slots_demanded, 1);
+        assert_eq!(
+            counters.slots_missed, 0,
+            "V1-D14: an empty-damage frame is not a missed refresh"
+        );
+        assert_eq!(counters.slots_clean_skipped, 1);
+        assert_eq!(counters.frames_presented, 0);
     }
 
     fn frame_info(slot: u64, begin: Instant) -> kui_frame::FrameInfo {

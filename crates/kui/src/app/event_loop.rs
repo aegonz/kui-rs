@@ -354,7 +354,7 @@ impl AppHandler {
         let surface = WindowSurface::new(
             &self.graphics,
             window.clone(),
-            options.latency_profile.low_latency_present_mode(),
+            options.latency_profile,
             &self.shader_registry,
         );
         self.windows

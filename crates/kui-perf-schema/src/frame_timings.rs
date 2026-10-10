@@ -12,7 +12,7 @@ use crate::error::SchemaError;
 use crate::metric::{Distribution, Metric};
 
 /// `kui_frame::timings::FrameStage::name()` of every stage, in pipeline order.
-pub const FRAME_STAGE_NAMES: [&str; 12] = [
+pub const FRAME_STAGE_NAMES: [&str; 13] = [
     "produce_start",
     "rebuilt",
     "laid_out",
@@ -20,15 +20,16 @@ pub const FRAME_STAGE_NAMES: [&str; 12] = [
     "recorded",
     "published",
     "dequeued",
-    "damage_diffed",
     "acquired",
+    "take_latest",
+    "damage_diffed",
     "encoded",
     "submitted",
     "present_called",
 ];
 
 /// `(field, from stage, to stage)` of every `FrameSpans` field, in field order.
-pub const FRAME_SPAN_STAGES: [(&str, &str, &str); 13] = [
+pub const FRAME_SPAN_STAGES: [(&str, &str, &str); 14] = [
     ("ui_ns", "produce_start", "published"),
     ("handoff_ns", "published", "dequeued"),
     ("render_cpu_ns", "dequeued", "present_called"),
@@ -37,9 +38,10 @@ pub const FRAME_SPAN_STAGES: [(&str, &str, &str); 13] = [
     ("a11y_ns", "laid_out", "a11y_done"),
     ("record_ns", "a11y_done", "recorded"),
     ("publish_ns", "recorded", "published"),
-    ("damage_diff_ns", "dequeued", "damage_diffed"),
-    ("acquire_wait_ns", "damage_diffed", "acquired"),
-    ("encode_ns", "acquired", "encoded"),
+    ("acquire_wait_ns", "dequeued", "acquired"),
+    ("take_latest_ns", "acquired", "take_latest"),
+    ("damage_diff_ns", "take_latest", "damage_diffed"),
+    ("encode_ns", "damage_diffed", "encoded"),
     ("submit_ns", "encoded", "submitted"),
     ("present_call_ns", "submitted", "present_called"),
 ];
@@ -56,6 +58,8 @@ pub struct FrameOutcomeCounts {
     pub skipped_transient: u64,
     /// The window was occluded.
     pub skipped_occluded: u64,
+    /// Empty damage: neither rendered nor presented (V1-D14).
+    pub skipped_empty_damage: u64,
     /// Displaced in the mailbox before the render thread dequeued it.
     pub overwritten: u64,
 }
@@ -64,6 +68,9 @@ impl FrameOutcomeCounts {
     /// Records across every outcome, or `None` if the sum overflows `u64`.
     pub const fn total(&self) -> Option<u64> {
         let Some(skipped) = self.skipped_transient.checked_add(self.skipped_occluded) else {
+            return None;
+        };
+        let Some(skipped) = skipped.checked_add(self.skipped_empty_damage) else {
             return None;
         };
         let Some(terminal) = self.submitted.checked_add(self.overwritten) else {
@@ -79,9 +86,14 @@ impl FrameOutcomeCounts {
 pub struct FrameSpans {
     /// `produce_start` to `published`: UI produce cost.
     pub ui_ns: Metric<Distribution>,
-    /// `published` to `dequeued`: mailbox handoff.
+    /// `published` to `dequeued`: mailbox handoff, until the render thread
+    /// wakes. `dequeued` is the wake for the slot, so a frame taken in
+    /// place of the one the thread woke for (`swapped_after_acquire`)
+    /// contributes 0: the thread was already awake when it was published.
     pub handoff_ns: Metric<Distribution>,
-    /// `dequeued` to `present_called`: render-thread CPU through the present call.
+    /// `dequeued` to `present_called`: render thread from its wake for the
+    /// slot through the present call, acquire wait included. On a
+    /// `swapped_after_acquire` frame that wake precedes the frame's publish.
     pub render_cpu_ns: Metric<Distribution>,
     /// `produce_start` to `rebuilt`.
     pub rebuild_ns: Metric<Distribution>,
@@ -93,12 +105,14 @@ pub struct FrameSpans {
     pub record_ns: Metric<Distribution>,
     /// `recorded` to `published`.
     pub publish_ns: Metric<Distribution>,
-    /// `dequeued` to `damage_diffed`.
-    pub damage_diff_ns: Metric<Distribution>,
-    /// `damage_diffed` to `acquired`: the drawable wait.
+    /// `dequeued` to `acquired`: the drawable wait, before the take (V1-D12).
     pub acquire_wait_ns: Metric<Distribution>,
-    /// `acquired` to `encoded`: prep, encoding and `CommandEncoder::finish`,
-    /// inside which wgpu-core does the real encode.
+    /// `acquired` to `take_latest`: taking the newest publication.
+    pub take_latest_ns: Metric<Distribution>,
+    /// `take_latest` to `damage_diffed`.
+    pub damage_diff_ns: Metric<Distribution>,
+    /// `damage_diffed` to `encoded`: prep, encoding and
+    /// `CommandEncoder::finish`, inside which wgpu-core does the real encode.
     pub encode_ns: Metric<Distribution>,
     /// `encoded` to `submitted`: `Queue::submit` alone.
     pub submit_ns: Metric<Distribution>,
@@ -108,7 +122,7 @@ pub struct FrameSpans {
 
 impl FrameSpans {
     /// Build from spans in `FRAME_SPAN_STAGES` order.
-    pub fn from_array(spans: [Metric<Distribution>; 13]) -> Self {
+    pub fn from_array(spans: [Metric<Distribution>; 14]) -> Self {
         let [
             ui_ns,
             handoff_ns,
@@ -118,8 +132,9 @@ impl FrameSpans {
             a11y_ns,
             record_ns,
             publish_ns,
-            damage_diff_ns,
             acquire_wait_ns,
+            take_latest_ns,
+            damage_diff_ns,
             encode_ns,
             submit_ns,
             present_call_ns,
@@ -133,8 +148,9 @@ impl FrameSpans {
             a11y_ns,
             record_ns,
             publish_ns,
-            damage_diff_ns,
             acquire_wait_ns,
+            take_latest_ns,
+            damage_diff_ns,
             encode_ns,
             submit_ns,
             present_call_ns,
@@ -142,7 +158,7 @@ impl FrameSpans {
     }
 
     /// The spans in `FRAME_SPAN_STAGES` order.
-    pub const fn in_order(&self) -> [&Metric<Distribution>; 13] {
+    pub const fn in_order(&self) -> [&Metric<Distribution>; 14] {
         [
             &self.ui_ns,
             &self.handoff_ns,
@@ -152,8 +168,9 @@ impl FrameSpans {
             &self.a11y_ns,
             &self.record_ns,
             &self.publish_ns,
-            &self.damage_diff_ns,
             &self.acquire_wait_ns,
+            &self.take_latest_ns,
+            &self.damage_diff_ns,
             &self.encode_ns,
             &self.submit_ns,
             &self.present_call_ns,
@@ -224,7 +241,8 @@ pub struct LinkSlotSection {
     pub slots_presented: u64,
     /// Demanded slots with no presented frame: missed refreshes.
     pub slots_missed: u64,
-    /// Demanded slots whose only demand the clean-frame gate skipped.
+    /// Demanded slots that needed no present: their demand was clean, or
+    /// their frame's damage was empty (V1-D14).
     pub slots_clean_skipped: u64,
     /// Frames that started production.
     pub frames_produced: u64,
@@ -277,6 +295,9 @@ pub struct FrameTimingsSection {
     pub records_dropped: u64,
     /// Records by outcome.
     pub outcomes: FrameOutcomeCounts,
+    /// Records whose frame was taken in place of the publication the render
+    /// thread woke for (`FrameTimings::swapped_after_acquire`).
+    pub swapped_after_acquire: u64,
     /// Stage spans.
     pub spans: FrameSpans,
     /// Intervals between consecutive presented times; `max` is the longest hitch.
@@ -322,6 +343,16 @@ impl FrameTimingsSection {
                 ));
             }
             Some(_) => {}
+        }
+        if self.swapped_after_acquire > self.records {
+            return Err(SchemaError::invalid(
+                document,
+                "frame_timings.swapped_after_acquire",
+                format!(
+                    "{} swapped frames for {} records",
+                    self.swapped_after_acquire, self.records
+                ),
+            ));
         }
         for ((name, _, _), metric) in FRAME_SPAN_STAGES.iter().zip(self.spans.in_order()) {
             bounded_population(
@@ -516,8 +547,10 @@ mod tests {
                 submitted: 8,
                 skipped_transient: 0,
                 skipped_occluded: 0,
+                skipped_empty_damage: 0,
                 overwritten: 2,
             },
+            swapped_after_acquire: 1,
             spans: FrameSpans::from_array([
                 measured(10),
                 measured(8),
@@ -527,6 +560,7 @@ mod tests {
                 measured(10),
                 measured(10),
                 measured(10),
+                measured(8),
                 measured(8),
                 measured(8),
                 measured(8),
@@ -583,18 +617,45 @@ mod tests {
 
     #[test]
     fn stage_names_and_span_stages_agree() {
-        assert_eq!(FRAME_STAGE_NAMES.len(), 12);
-        for (_, from, to) in FRAME_SPAN_STAGES {
-            assert!(FRAME_STAGE_NAMES.contains(&from), "{from}");
-            assert!(FRAME_STAGE_NAMES.contains(&to), "{to}");
+        assert_eq!(FRAME_STAGE_NAMES.len(), 13);
+        for (field, from, to) in FRAME_SPAN_STAGES {
+            let from_index = FRAME_STAGE_NAMES.iter().position(|name| *name == from);
+            let to_index = FRAME_STAGE_NAMES.iter().position(|name| *name == to);
+            assert!(from_index.is_some() && to_index.is_some(), "{field}");
+            assert!(
+                from_index < to_index,
+                "{field} must run forward in pipeline order"
+            );
         }
         let section = section();
         let spans = section.spans.in_order();
         assert!(std::ptr::eq(spans[0], &raw const section.spans.ui_ns));
         assert!(std::ptr::eq(
-            spans[12],
+            spans[13],
             &raw const section.spans.present_call_ns
         ));
+    }
+
+    #[test]
+    fn swapped_frames_cannot_exceed_the_records() {
+        let mut section = section();
+        section.swapped_after_acquire = 11;
+        let error = section.validate("test").unwrap_err();
+        assert!(
+            error.to_string().contains("swapped_after_acquire"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn empty_damage_skips_count_toward_the_records() {
+        let mut section = section();
+        section.outcomes.skipped_empty_damage = 1;
+        section.validate("test").unwrap_err();
+        section.records = 11;
+        section
+            .validate("test")
+            .expect("an empty-damage skip is a terminal outcome");
     }
 
     #[test]
@@ -655,6 +716,7 @@ mod tests {
             records: 0,
             records_dropped: 0,
             outcomes: FrameOutcomeCounts::default(),
+            swapped_after_acquire: 0,
             spans: FrameSpans::from_array(std::array::from_fn(|_| {
                 not_captured(NotCapturedReason::NoFramesRecorded)
             })),

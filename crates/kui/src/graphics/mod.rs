@@ -35,7 +35,12 @@
 //! let context = GraphicsContext::new().await;
 //!
 //! // Create a surface for a window
-//! let surface = WindowSurface::new(&context, window);
+//! let surface = WindowSurface::new(
+//!     &context,
+//!     window,
+//!     LatencyProfile::default(),
+//!     &shader_registry,
+//! );
 //!
 //! // Render loop
 //! surface.render();

@@ -49,8 +49,13 @@ profile-with-puffin = [
     "dep:puffin",
     "dep:puffin_http",
 ]
-# Debug-only live-window devtools channel (Unix socket + JSON). Never
-# enable in release builds — gate consumers behind cfg(debug_assertions).
+# Live-window devtools: the debug socket channel (Unix socket + JSON) and
+# the present-mode override. This feature is their only compile-time gate:
+# nothing checks `debug_assertions`, and kui-test turns the feature on for
+# every build that depends on it, release builds of kui-canary included (the
+# owner's present-mode A/B is measured on one). At run time the socket
+# server starts only when `KUI_DEVTOOLS` is set, and the override applies
+# only when `KUI_PRESENT_MODE_OVERRIDE` is set. Shipping apps leave it off.
 devtools = ["dep:image"]
 
 [dependencies]

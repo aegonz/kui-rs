@@ -9,8 +9,7 @@
 //!   (`RECLAIM`, which carries no render demand);
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
 //!   deadline ([`LinkSink::deadline`], which keeps the deadline's instant);
-//! - the render thread, on a transient present skip (`RETRY`), and with
-//!   present-path on every presented frame (`PRESENTED`).
+//! - the render thread, on a transient present skip (`RETRY`).
 //!
 //! Bits coalesce, so a burst of requests costs one wake, and only a signal
 //! that sets a new bit notifies. `wait` returns at once while any bit is
@@ -20,9 +19,20 @@
 //! re-checks the bits after every notification, so it absorbs that permit
 //! and returns only when a reason is pending: no empty iterations. The
 //! window task drains the bits with `take` at the top of each iteration.
+//!
+//! The slot also carries two values the render thread stores without a
+//! wake, because no decision waits on them: its last render cost
+//! ([`WakeSlot::note_render_cost`]) and its newest presented feedback
+//! ([`WakeSlot::presented`]). The window task reads both on an iteration
+//! something else woke: the feedback at the top of every iteration, and the
+//! cost when a frame publishes. A presented frame therefore costs the
+//! window task no wake, and an idle window takes none after its last frame
+//! (present-path decision 11). Both are atomics, not locks: the render
+//! thread never waits for the window task to store them, and the window
+//! task never waits for the render thread to read them.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented};
@@ -42,8 +52,8 @@ impl WakeReason {
     /// due is waiting in the slot for the window task, which clears the
     /// deadline it armed only when that instant matches it.
     pub const DEADLINE: Self = Self(1 << 1);
-    /// Presented feedback is waiting in [`WakeSlot::take_presented`].
-    pub const PRESENTED: Self = Self(1 << 2);
+    // Bit 2 is unassigned. It was the presented-feedback reason until
+    // that feedback stopped waking the window ([`WakeSlot::presented`]).
     /// The render thread skipped a present transiently and asks for a
     /// re-produce; the retry frame must not be skipped as clean.
     pub const RETRY: Self = Self(1 << 3);
@@ -104,6 +114,129 @@ impl WakeReason {
     }
 }
 
+/// The newest presented feedback, handed from the render thread to the
+/// window task without a lock (PF-14).
+///
+/// The render thread stores at user-interactive QoS. The window task takes
+/// on a tokio worker, at the top of every loop iteration. A lock between
+/// them would park the render thread, on the frame path, whenever the
+/// system preempted the worker inside its take: a `parking_lot` lock names
+/// no owner the system could lend the render thread's priority to. So this
+/// is a sequence lock over atomics, for one writer and one reader, and
+/// neither side ever waits.
+///
+/// `seq` only grows. It is odd while a store is in progress and even
+/// otherwise, and an even `seq` names the store that finished last. A take
+/// reads `seq`, the fields, and `seq` again, and keeps what it read only
+/// when `seq` was even and has not moved. Otherwise it returns nothing, and
+/// a later take delivers the present: nothing waits on this feedback, so a
+/// take never retries.
+///
+/// Orderings. The fields are stored with `Release` and loaded with
+/// `Acquire`, so a take that reads a field of a later store has also
+/// observed that store's odd `seq`, and its second read of `seq` differs
+/// from its first. The closing `seq` is stored with `Release` and first
+/// read with `Acquire`, so a take that reads an even `seq` reads the fields
+/// of that store or of a later one.
+#[derive(Debug)]
+struct PresentedCell {
+    /// Origin of `at_ns`. Any instant serves: the offset is signed.
+    origin: Instant,
+    seq: AtomicU64,
+    frame_id: AtomicU64,
+    /// [`Presented::at`] in nanoseconds from `origin`.
+    at_ns: AtomicI64,
+    exact: AtomicBool,
+    /// `seq` of the store the reader took last. Only the reader touches it.
+    taken: AtomicU64,
+}
+
+impl PresentedCell {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            seq: AtomicU64::new(0),
+            frame_id: AtomicU64::new(0),
+            at_ns: AtomicI64::new(0),
+            exact: AtomicBool::new(false),
+            taken: AtomicU64::new(0),
+        }
+    }
+
+    /// Store `presented` over the last present. One thread stores (the
+    /// window's render thread). Never waits.
+    fn store(&self, presented: Presented) {
+        self.store_with(presented, || {});
+    }
+
+    /// [`Self::store`], with `mid_store` run half-way through it: where a
+    /// take can find a store in progress. Tests take there.
+    #[inline]
+    fn store_with(&self, presented: Presented, mid_store: impl FnOnce()) {
+        let at_ns = offset_ns(self.origin, presented.at);
+        // One writer: `seq` cannot move between this load and the stores.
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        self.frame_id.store(presented.frame_id, Ordering::Release);
+        mid_store();
+        self.at_ns.store(at_ns, Ordering::Release);
+        self.exact.store(presented.exact, Ordering::Release);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The present stored since the last take, if a whole one can be read
+    /// now. One thread takes (the window task). Never waits.
+    fn take(&self) -> Option<Presented> {
+        self.take_with(|| {})
+    }
+
+    /// [`Self::take`], with `mid_take` run between its reads of the fields:
+    /// where a store can race it. Tests store there.
+    #[inline]
+    fn take_with(&self, mid_take: impl FnOnce()) -> Option<Presented> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & 1 == 1 || seq == self.taken.load(Ordering::Relaxed) {
+            // A store is in progress, or nothing was stored since the last
+            // take.
+            return None;
+        }
+        let frame_id = self.frame_id.load(Ordering::Acquire);
+        mid_take();
+        let at_ns = self.at_ns.load(Ordering::Acquire);
+        let exact = self.exact.load(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != seq {
+            // A store began since the first read: the fields read may
+            // belong to two presents.
+            return None;
+        }
+        self.taken.store(seq, Ordering::Relaxed);
+        Some(Presented {
+            frame_id,
+            at: instant_at(self.origin, at_ns),
+            exact,
+        })
+    }
+}
+
+/// `at` in nanoseconds from `origin`, negative when it precedes it.
+fn offset_ns(origin: Instant, at: Instant) -> i64 {
+    at.checked_duration_since(origin).map_or_else(
+        || i64::try_from(origin.duration_since(at).as_nanos()).map_or(i64::MIN, |nanos| -nanos),
+        |after| i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+    )
+}
+
+/// Inverse of [`offset_ns`].
+fn instant_at(origin: Instant, offset_ns: i64) -> Instant {
+    let offset = Duration::from_nanos(offset_ns.unsigned_abs());
+    if offset_ns < 0 {
+        origin.checked_sub(offset)
+    } else {
+        origin.checked_add(offset)
+    }
+    .unwrap_or(origin)
+}
+
 /// A window's wake slot: reason bits, the newest link tick, the last
 /// deadline to come due, the newest presented feedback and the render
 /// thread's last render cost.
@@ -112,7 +245,7 @@ pub struct WakeSlot {
     reasons: AtomicU32,
     link: Mutex<Option<LinkTick>>,
     deadline: Mutex<Option<Instant>>,
-    presented: Mutex<Option<Presented>>,
+    presented: PresentedCell,
     render_cost_ns: AtomicU64,
     notify: Notify,
     /// `notify_one` calls, for tests.
@@ -127,7 +260,7 @@ impl WakeSlot {
             reasons: AtomicU32::new(0),
             link: Mutex::new(None),
             deadline: Mutex::new(None),
-            presented: Mutex::new(None),
+            presented: PresentedCell::new(),
             render_cost_ns: AtomicU64::new(0),
             notify: Notify::new(),
             #[cfg(test)]
@@ -180,19 +313,48 @@ impl WakeSlot {
         self.deadline.lock().take()
     }
 
-    /// Presented feedback from the render thread (present-path).
+    /// Store presented feedback from the render thread: `Queue::present`
+    /// returned for frame `presented.frame_id` at `presented.at`. With
+    /// `exact: false` that instant is the present call's return, a lower
+    /// bound on when the frame reaches the screen, not a display time.
+    ///
+    /// It does not wake the window. The scheduler reads the feedback only
+    /// when it next decides, and it decides on an iteration that a tick, a
+    /// deadline, an event or a request woke; the window task takes the
+    /// stored value at the top of every iteration
+    /// ([`Self::take_presented`]). A wake here would cost one loop
+    /// iteration per presented frame, and one after the last frame of every
+    /// animation, for nothing. The slot keeps the newest present only.
+    ///
+    /// It takes no lock either, so the render thread never waits here for
+    /// the window task. Only that thread may call it: the slot has one
+    /// writer.
     pub fn presented(&self, presented: Presented) {
-        *self.presented.lock() = Some(presented);
-        self.signal(WakeReason::PRESENTED);
+        self.presented.store(presented);
     }
 
-    /// The newest presented feedback since the last call, if any.
+    /// The newest presented feedback since the last call, if any. Only the
+    /// window task reads it.
+    ///
+    /// It never waits for the render thread. A call that a store races
+    /// returns `None`, and a later call returns that present.
     pub fn take_presented(&self) -> Option<Presented> {
-        self.presented.lock().take()
+        self.presented.take()
     }
 
-    /// The render thread's dequeue→present-return time for its last
-    /// submitted frame. It does not wake the window.
+    /// How many times the render thread has stored presented feedback. A
+    /// store raises no wake and nothing else reports one, so a test that
+    /// must wait for a store polls this.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn presented_stores(&self) -> u64 {
+        self.presented.seq.load(Ordering::Acquire) / 2
+    }
+
+    /// The render thread's take→present-call-return time for its last
+    /// submitted frame: the stage cost `r` of the window's late latch. The
+    /// rider configure and the acquire wait before the take are not in it,
+    /// nor is the work after the present call returns. It does not wake
+    /// the window.
     pub fn note_render_cost(&self, cost: Duration) {
         let nanos = u64::try_from(cost.as_nanos()).unwrap_or(u64::MAX).max(1);
         self.render_cost_ns.store(nanos, Ordering::Relaxed);
@@ -313,23 +475,240 @@ mod tests {
         assert!(wake.take_link().is_none());
     }
 
+    /// PF-14 (present-path decision 11): presented feedback has no consumer
+    /// that waits on it, so storing it must not cost the window task a wake.
     #[test]
-    fn deadlines_and_presents_set_their_reasons() {
+    fn presented_feedback_is_stored_without_a_wake() {
         let wake = WakeSlot::new();
-        let now = Instant::now();
-        wake.deadline(now);
-        wake.presented(Presented {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut waiting = pin!(wake.wait());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        let presented = Presented {
             frame_id: 7,
-            at: now,
+            at: Instant::now(),
             exact: false,
-        });
-        let taken = wake.take();
-        assert!(taken.contains(WakeReason::DEADLINE) && taken.contains(WakeReason::PRESENTED));
+        };
+        wake.presented(presented);
+        assert_eq!(
+            wake.notifies.load(Ordering::Relaxed),
+            0,
+            "presented feedback notifies nobody"
+        );
+        assert!(
+            waiting.as_mut().poll(&mut cx).is_pending(),
+            "a parked window task stays parked"
+        );
+        assert!(wake.take().is_empty(), "it sets no reason");
+        assert_eq!(wake.take_presented(), Some(presented));
+        assert!(wake.take_presented().is_none(), "take_presented drains");
+    }
+
+    #[test]
+    fn presented_feedback_keeps_the_newest_present() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        for frame_id in [7, 8] {
+            wake.presented(Presented {
+                frame_id,
+                at,
+                exact: false,
+            });
+        }
         assert_eq!(
             wake.take_presented().map(|presented| presented.frame_id),
-            Some(7)
+            Some(8)
         );
-        assert!(wake.take_presented().is_none(), "take_presented drains");
+    }
+
+    /// How long a store or a take on another thread may take before it
+    /// counts as blocked. Neither ever waits, so only a failing run spends
+    /// it.
+    const BLOCKED: Duration = Duration::from_secs(5);
+
+    /// Run `op` on another thread. `None` when it has not returned within
+    /// [`BLOCKED`].
+    fn returns_at_once<T: Send + 'static>(op: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(op());
+        });
+        done_rx.recv_timeout(BLOCKED).ok()
+    }
+
+    fn presented_frame(frame_id: u64, at: Instant) -> Presented {
+        Presented {
+            frame_id,
+            at,
+            exact: false,
+        }
+    }
+
+    /// PF-14 (a): the render thread stores at user-interactive QoS, and the
+    /// window task takes on a tokio worker that the system can preempt in
+    /// the middle of a take. The store must return regardless: a lock here
+    /// would park the render thread, on the frame path, until the worker
+    /// runs again. The take that the store raced reads nothing, never half
+    /// of each present, and the next take delivers the new present once.
+    #[test]
+    fn a_store_never_waits_for_a_take_in_progress() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        let (older, newer) = (
+            presented_frame(7, at),
+            presented_frame(8, at + Duration::from_millis(8)),
+        );
+        wake.presented(older);
+        let render_thread = Arc::clone(&wake);
+        let mut stored = false;
+        let raced = wake.presented.take_with(|| {
+            // The window task is preempted here, in the middle of its take.
+            stored = returns_at_once(move || render_thread.presented(newer)).is_some();
+        });
+        assert!(
+            stored,
+            "the render thread's store waited for the window task's take"
+        );
+        assert_eq!(
+            raced, None,
+            "a take that a store raced reads nothing, not half of each present"
+        );
+        assert_eq!(wake.take_presented(), Some(newer));
+        assert_eq!(wake.take_presented(), None, "delivered once");
+    }
+
+    /// PF-14 (a), the other direction: the window task never waits for the
+    /// render thread. A take that finds a store in progress returns nothing
+    /// at once, and the next take delivers the stored present.
+    #[test]
+    fn a_take_never_waits_for_a_store_in_progress() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        let (older, newer) = (
+            presented_frame(7, at),
+            presented_frame(8, at + Duration::from_millis(8)),
+        );
+        wake.presented(older);
+        let window_task = Arc::clone(&wake);
+        let mut taken = None;
+        wake.presented.store_with(newer, || {
+            // The render thread is preempted here, half-way through its store.
+            taken = returns_at_once(move || window_task.take_presented());
+        });
+        assert_eq!(
+            taken,
+            Some(None),
+            "a take during a store returns at once (`Some`) and reads nothing (`None`): `None` \
+             here is a take that waited for the store"
+        );
+        assert_eq!(wake.take_presented(), Some(newer));
+        assert_eq!(wake.take_presented(), None, "delivered once");
+    }
+
+    #[test]
+    fn a_store_between_two_takes_is_delivered_once() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        assert_eq!(wake.take_presented(), None, "nothing was stored yet");
+        for frame_id in 1..=3 {
+            let presented = presented_frame(frame_id, at + Duration::from_millis(frame_id));
+            wake.presented(presented);
+            assert_eq!(wake.take_presented(), Some(presented));
+            assert_eq!(
+                wake.take_presented(),
+                None,
+                "frame {frame_id} is delivered once"
+            );
+        }
+    }
+
+    /// A test that must wait for the render thread's store polls this count:
+    /// nothing else reports a store. A store in progress does not count.
+    #[test]
+    fn presented_stores_counts_finished_stores() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        assert_eq!(wake.presented_stores(), 0);
+        wake.presented(presented_frame(1, at));
+        assert_eq!(wake.presented_stores(), 1);
+        assert_eq!(wake.take_presented(), Some(presented_frame(1, at)));
+        assert_eq!(wake.presented_stores(), 1, "a take is not a store");
+        let mut during = None;
+        wake.presented.store_with(presented_frame(2, at), || {
+            during = Some(wake.presented_stores());
+        });
+        assert_eq!(during, Some(1), "a store in progress does not count yet");
+        assert_eq!(wake.presented_stores(), 2);
+    }
+
+    /// The slot keeps the instant as an offset from its own origin. The
+    /// offset is signed and in nanoseconds, so an instant from before the
+    /// slot existed (a scripted presenter's) comes back unchanged, and so
+    /// does `exact`.
+    #[test]
+    fn presented_feedback_comes_back_unchanged() {
+        let before = Instant::now();
+        let earlier = before.checked_sub(Duration::from_secs(3)).unwrap_or(before);
+        let wake = WakeSlot::new();
+        let after = Instant::now() + Duration::from_nanos(8_333_333);
+        for (frame_id, at, exact) in [
+            (1, before, false),
+            (u64::MAX, earlier, true),
+            (0, after, false),
+        ] {
+            let presented = Presented {
+                frame_id,
+                at,
+                exact,
+            };
+            wake.presented(presented);
+            assert_eq!(wake.take_presented(), Some(presented));
+        }
+    }
+
+    /// A render thread storing as fast as it can against a window task
+    /// taking as fast as it can: every present taken is whole (its instant
+    /// is its own frame's), none is delivered twice or out of order, and the
+    /// newest one is never lost.
+    #[test]
+    fn presented_feedback_is_whole_under_a_racing_store() {
+        const PRESENTS: u64 = 200_000;
+        let wake = WakeSlot::new();
+        let origin = Instant::now();
+        let render_thread = Arc::clone(&wake);
+        let writer = std::thread::spawn(move || {
+            for frame_id in 1..=PRESENTS {
+                render_thread.presented(presented_frame(
+                    frame_id,
+                    origin + Duration::from_nanos(frame_id),
+                ));
+            }
+        });
+        let mut newest = 0;
+        let mut check = |presented: Presented| {
+            assert!(
+                presented.frame_id > newest,
+                "frame {} taken after frame {newest}",
+                presented.frame_id
+            );
+            assert_eq!(
+                presented.at,
+                origin + Duration::from_nanos(presented.frame_id),
+                "frame {} came with another frame's instant",
+                presented.frame_id
+            );
+            newest = presented.frame_id;
+        };
+        while !writer.is_finished() {
+            if let Some(presented) = wake.take_presented() {
+                check(presented);
+            }
+        }
+        writer.join().expect("writer");
+        if let Some(presented) = wake.take_presented() {
+            check(presented);
+        }
+        assert_eq!(newest, PRESENTS, "the newest present is never lost");
+        assert_eq!(wake.take_presented(), None);
     }
 
     #[test]

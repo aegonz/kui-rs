@@ -27,26 +27,52 @@ use super::boundary_buffers;
 use super::boundary_cache::{
     BoundaryGeometryCache, CacheVersion, CachedSegment, SnapshotState, slice_is_cacheable,
 };
-use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect};
+use super::population_gate::{Population, Upload};
+use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect, physical_clip};
 use super::{UnifiedRenderer, min_max_index};
 
 impl UnifiedRenderer {
     /// Try to replay a cached tessellation for `slice`, or snapshot the
     /// new tessellation into the cache, depending on the slice's
-    /// `cache_hit` flag and whether a matching cache entry exists.
+    /// `cache_hit` flag and whether a matching cache entry exists: one of
+    /// the frame's cache version that was populated from the slice's
+    /// capture, under an ancestor clip that covers the slice's. An entry
+    /// of another capture is dropped, never replayed (PF-1), and so is one
+    /// populated under a clip that hid part of what the slice shows now
+    /// (PF-17).
     ///
     /// A slice preserved under a clip (audit C-020) covers exactly one
     /// clip-only `Group` wrapper; it is unwrapped first, so
     /// cacheability is judged on the wrapper's children with the
-    /// wrapper's clip as the scissor.
+    /// wrapper's clip as the scissor. A slice that carries a
+    /// `replay_delta` is not unwrapped: there a lone clip group is
+    /// content that drifted with the boundary (PF-8).
     ///
-    /// Returns `true` when the slice was handled here (either replayed or
-    /// snapshotted-and-tessellated); the caller advances past it. Returns
-    /// `false` when the slice's body is not cacheable (contains images,
-    /// nested groups, or other non-deterministic primitives) — the
-    /// caller then proceeds with the standard per-primitive path.
+    /// Returns `true` when the slice was handled here; the caller
+    /// advances past it. A cache-hit slice with a cacheable body always
+    /// is: it is replayed from its retained geometry, or tessellated
+    /// here, which draws it this frame (an empty body draws nothing).
+    /// Returns `false` when the caller must draw the slice uncached
+    /// through the standard per-primitive path:
+    ///
+    /// - the slice's body is not cacheable (it holds a group, a static
+    ///   graphic, a shader or a backdrop blur, or it is one clip group
+    ///   that has drifted);
+    /// - the slice is not a cache hit (first frame, or animated content).
+    ///
+    /// A slice tessellated here populates the cache when uploading its
+    /// geometry fits what is left of the frame's render budget (V1-D18).
+    /// The decision follows the tessellation, which says exactly what
+    /// the upload holds, and costs only the upload: the slice is drawn
+    /// either way (PF-12). A population that does not fit is deferred,
+    /// never forced: a later frame with slack populates the slice, and
+    /// until then every frame tessellates it again.
+    ///
+    /// Every path that draws a slice applies its translate-only
+    /// `replay_delta`, because a cache-hit slice's primitives sit where
+    /// the boundary was captured: the replay, the tessellation here
+    /// (populated or deferred), and the caller's uncached draw.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_handle_boundary_slice(
         &mut self,
         slice: &BoundarySlice,
@@ -72,23 +98,34 @@ impl UnifiedRenderer {
         // time, in logical px) becomes the replay scissor and the
         // snapshot tessellation clip. Root-level slices leave both
         // untouched.
+        //
+        // PF-8: only a slice at rest is unwrapped. Under a `replay_delta`
+        // a lone clip group is not a wrapper: `RepaintBoundary` sends a
+        // delta for a root-level boundary only, so the group is the
+        // boundary's own content (everything it drew sits inside one
+        // `with_clip`), captured where the boundary was and drifted with
+        // it. Unwrapped, its clip became a scissor at the captured
+        // position while the delta moved the geometry out from under it:
+        // the boundary painted nothing once it had moved by its own
+        // width. Left wrapped, the body holds a group, so the caller
+        // draws it uncached with each primitive moved by the delta, and
+        // the clip moves with the content it cuts.
         let mut body: &[Primitive] = &primitives[slice.start..slice.end];
         let mut effective_clip = clip_rect;
-        while let [Primitive::Group(group)] = body {
-            if group.effect.is_some() {
-                break;
+        if slice.replay_delta.is_none() {
+            while let [Primitive::Group(group)] = body {
+                if group.effect.is_some() {
+                    break;
+                }
+                let Some(clip) = group.clip else { break };
+                // `physical_clip`: a wrapper clip that ends above the
+                // surface stays a clip. Read as "no clip", it drew the
+                // body in full and was stored as the clip of a population
+                // that covers everything (PF-17).
+                effective_clip =
+                    intersect_clip_rects(effective_clip, physical_clip(clip, scale_factor));
+                body = &group.primitives;
             }
-            let Some(clip) = group.clip else { break };
-            effective_clip = intersect_clip_rects(
-                effective_clip,
-                [
-                    clip.left() * scale_factor,
-                    clip.top() * scale_factor,
-                    clip.right() * scale_factor,
-                    clip.bottom() * scale_factor,
-                ],
-            );
-            body = &group.primitives;
         }
 
         if !slice_is_cacheable(body, 0, body.len()) {
@@ -120,6 +157,7 @@ impl UnifiedRenderer {
         let clip_scissor = match ScissorRect::from_clip(effective_clip, viewport) {
             ClipScissor::Culled => {
                 // Boundary is fully clipped out; nothing to draw.
+                self.keep_entry_of_culled_slice(slice);
                 return true;
             }
             ClipScissor::Unclipped => None,
@@ -132,11 +170,34 @@ impl UnifiedRenderer {
         // ends so the cache and scratch lists are accessible mutably.
         let CacheHitDecision {
             handled,
+            stale_entry,
             demote_snapshot,
             enqueue_capture,
             emit_composite_for,
-        } = self.handle_cache_hit_bookkeeping(slice, body, cache_version);
+        } = self.handle_cache_hit_bookkeeping(slice, body, effective_clip, cache_version);
 
+        if stale_entry {
+            // The entry does not hold what this slice shows.
+            //
+            // PF-1: it was populated from another capture of this
+            // boundary. The slice is a cache hit against a frame this
+            // renderer never rendered: one displaced in the mailbox, one
+            // the compositor skipped, or one in which the boundary
+            // re-captured without recording a slice.
+            //
+            // PF-17: it was populated from this capture, under an ancestor
+            // clip that did not cover the slice's. The slice it was made
+            // from was cut to that clip when it was recorded, so the entry
+            // lacks the primitives the wider clip has brought into view,
+            // and its segments are scissored to the old clip.
+            //
+            // Either way the geometry, and the raster snapshot made from
+            // it, are not this slice's. Drop both now, whether or not this
+            // frame has the budget to populate again: a deferred slice is
+            // drawn uncached from its own primitives, never from the stale
+            // entry.
+            self.drop_boundary_entry(slice.boundary_id);
+        }
         if demote_snapshot {
             self.boundary_raster_cache.remove(slice.boundary_id);
         }
@@ -168,10 +229,9 @@ impl UnifiedRenderer {
             // every vertex position before NDC transform — the cached
             // captured-frame vertices land at the current world
             // position without re-tessellation.
-            let uniform_override = slice.replay_delta.map(|delta| {
-                let origin_offset_px = [delta.tx() * scale_factor, delta.ty() * scale_factor];
-                self.get_or_create_boundary_uniform_override(origin_offset_px, viewport)
-            });
+            let uniform_override = slice
+                .replay_delta
+                .map(|delta| self.boundary_replay_uniform_override(delta, scale_factor, viewport));
             // Promoted-but-snapshot-missing falls through to the
             // BoundaryGeometry emission path below.
             if let Some(entry) = self.boundary_geometry_cache.get(&slice.boundary_id) {
@@ -204,13 +264,24 @@ impl UnifiedRenderer {
             }
             return true;
         }
-        // Cache claimed a hit but our retained entry is stale
-        // (version mismatch or missing); fall through to the
-        // snapshot path to repopulate.
+        // The producer reports a hit, but there is no entry to replay:
+        // none yet, one of another cache version, or one of another
+        // capture or of a narrower clip (dropped above). Fall through to
+        // populate.
 
-        // Snapshot path: capture pre-state, tessellate normally, then
-        // mirror the produced vertex/index data into the boundary GPU
-        // slot allocator so the next cache-hit frame can replay it.
+        // PF-12: a body with nothing in it (a wrapper clip around no
+        // content) has nothing to retain and nothing to draw, so it is
+        // not a population. Admitted, it left an entry with no geometry
+        // and taught the gate the cost of the bare call.
+        if body.is_empty() {
+            return true;
+        }
+
+        // Tessellate the slice. That draws it this frame, whether its
+        // geometry is then retained or not, and it is what a population
+        // uploads: the slice's vertex / index data is mirrored into the
+        // boundary GPU slot allocator so the next cache-hit frame can
+        // replay it.
         //
         // Phase C.1.2.5: the boundary's primitives are tessellated
         // through the legacy `tessellate_one_primitive` path, which
@@ -231,10 +302,31 @@ impl UnifiedRenderer {
         // write); painter's order is preserved by batch_sort's
         // BoundarySlice barrier (the slice's batches dispatch at the
         // correct submission-order position).
+        //
+        // The bytes sit where the boundary was captured, so a slice
+        // that has drifted since (a population deferred for some
+        // frames lands on a later one, or never) is drawn under the
+        // replay's `origin_offset` uniform. The override only
+        // positions this frame's draw: retained bytes stay at the
+        // captured position, which every later replay offsets from.
         let prev_no_depth_flag =
             std::mem::replace(&mut self.tessellating_boundary_slice_no_depth, true);
+        let uniform_override = slice
+            .replay_delta
+            .map(|delta| self.boundary_replay_uniform_override(delta, scale_factor, viewport));
+        let prev_uniform_override = std::mem::replace(
+            &mut self.tessellating_boundary_slice_uniform_override,
+            uniform_override,
+        );
         let pre = SnapshotState {
             batch_len: batches.len(),
+            index_len: indices.len(),
+            vertex_bytes: vertex_bytes(
+                vertices,
+                rounded_rect_vertices,
+                line_aa_vertices,
+                path_aa_vertices,
+            ),
         };
         for primitive in body {
             self.tessellate_one_primitive(
@@ -253,6 +345,39 @@ impl UnifiedRenderer {
             );
         }
         self.tessellating_boundary_slice_no_depth = prev_no_depth_flag;
+        self.tessellating_boundary_slice_uniform_override = prev_uniform_override;
+        // The tessellation ends here. A test that has stopped the gate's
+        // clock moves it on at this point, so a clock read above this line
+        // has not seen the tessellation (PF-20).
+        #[cfg(test)]
+        self.population_gate.slice_tessellated();
+
+        // MR-07 (V1-D18): retaining the geometry is an upload, and the
+        // tessellation says exactly what it holds. When the upload would
+        // push this frame past its render budget, the slice stays
+        // uncached: the batches above have drawn it, and a later frame
+        // with slack populates it. A population that never fits is never
+        // forced (ADR-046:368). The frame's clock is read after the
+        // tessellation, so that is charged to the frame, not to the
+        // upload: the frame spends it either way (PF-12).
+        let upload = upload_of_slice(
+            &pre,
+            vertex_bytes(
+                vertices,
+                rounded_rect_vertices,
+                line_aa_vertices,
+                path_aa_vertices,
+            ),
+            indices,
+            batches,
+        );
+        let upload_started = self.population_gate.now();
+        let elapsed = self.population_gate.elapsed(upload_started);
+        if self.population_gate.admit(upload, elapsed) == Population::Defer {
+            return true;
+        }
+
+        split_batch_at_slice_start(batches, &pre);
         if let Some(segments) = self.snapshot_boundary_to_gpu(
             &pre,
             vertices,
@@ -280,10 +405,22 @@ impl UnifiedRenderer {
             // snapshot is now stale. Drop both the rebuilt cache
             // entry's counter and the matching raster snapshot.
             self.boundary_raster_cache.remove(slice.boundary_id);
+            // Text-aware fold (audit E10): the cached segments embed
+            // glyph vertices, so the future raster snapshot must be sized
+            // to include them. These are the bounds where the body's
+            // primitives sit; a slice populated while it drifts is moved
+            // by its next hit.
+            let captured_paint_bounds =
+                super::paint_bounds_of_primitives(body, Some(&self.text_measurer()));
             self.boundary_geometry_cache.insert(
                 slice.boundary_id,
                 BoundaryGeometryCache {
                     version: cache_version,
+                    capture_id: slice.capture_id,
+                    // What the body above was cut to when it was recorded,
+                    // and what the tessellation above scissored every
+                    // segment to (PF-17).
+                    populated_clip: effective_clip,
                     segments,
                     last_used_frame: self.frame_counter,
                     // ADR-002: a fresh snapshot resets the
@@ -292,15 +429,21 @@ impl UnifiedRenderer {
                     // frames before re-promotion.
                     consecutive_cache_hits: 0,
                     raster_promoted: false,
-                    // Text-aware fold (audit E10): the cached segments
-                    // embed glyph vertices, so the future raster
-                    // snapshot must be sized to include them.
-                    paint_bounds: super::paint_bounds_of_primitives(
-                        body,
-                        Some(&self.text_measurer()),
-                    ),
+                    paint_bounds: captured_paint_bounds,
+                    captured_paint_bounds,
                 },
             );
+            // Only an upload that was retained is a sample of what one
+            // costs.
+            let took = self
+                .population_gate
+                .now()
+                .saturating_duration_since(upload_started);
+            self.population_gate.record(upload, took);
+            #[cfg(test)]
+            {
+                self.boundary_populations += 1;
+            }
         }
         // Snapshot may fail only on true exhaustion — an allocation
         // failed even after contents-preserving growth, i.e. at
@@ -309,6 +452,53 @@ impl UnifiedRenderer {
         // this frame via the Geometry batches pushed by
         // `tessellate_one_primitive`. Next frame retries.
         true
+    }
+
+    /// Note that the entry a cache-hit slice would replay is in use this
+    /// frame, although the slice's clip leaves none of it on the surface
+    /// and nothing of it is drawn.
+    ///
+    /// [`Self::finalize_frame`] drops every entry no slice of the frame
+    /// used, and the raster snapshot with it: that is how the geometry of a
+    /// boundary that left the frame is released. A boundary whose clip
+    /// left the surface is still in the frame, of the same capture, and
+    /// what it retained is as good as it was. Dropped, it was populated
+    /// again by the frame that brought the clip back, and promoted again
+    /// three hits later.
+    ///
+    /// Only the entry the slice would replay is kept: the one of its
+    /// capture. (Every entry is of the frame's cache version: a drift of
+    /// that drops them all before the frame tessellates anything.) Whether
+    /// its population covers the clip is left to the hit that draws
+    /// something. Nothing else of it changes: a frame that shows nothing
+    /// of the boundary is neither a hit towards its promotion nor a reason
+    /// to start over.
+    fn keep_entry_of_culled_slice(&mut self, slice: &BoundarySlice) {
+        if let Some(entry) = self.boundary_geometry_cache.get_mut(&slice.boundary_id)
+            && entry.capture_id == slice.capture_id
+        {
+            entry.last_used_frame = self.frame_counter;
+        }
+    }
+
+    /// The uniform override that draws a drifted slice's captured-frame
+    /// bytes at the boundary's current position: `replay_delta`'s
+    /// translation as an `origin_offset` in physical pixels.
+    ///
+    /// Shared by every draw of a drifted slice from those bytes: the
+    /// replay of retained geometry, the frame that populates it, and the
+    /// uncached draw of a deferred population.
+    pub(super) fn boundary_replay_uniform_override(
+        &mut self,
+        replay_delta: crate::layout::Transform2D,
+        scale_factor: f32,
+        viewport: Size,
+    ) -> u32 {
+        let origin_offset_px = [
+            replay_delta.tx() * scale_factor,
+            replay_delta.ty() * scale_factor,
+        ];
+        self.get_or_create_boundary_uniform_override(origin_offset_px, viewport)
     }
 
     /// Get-or-create a boundary uniform override encoding the given
@@ -459,6 +649,10 @@ impl UnifiedRenderer {
             // the cache entry only needs `is_opaque` carried through —
             // future replays decide variant via `fill_main_pass`.
             no_depth: _,
+            // The override positions this frame's draw of a drifted
+            // slice. The retained bytes stay at the captured position,
+            // and each replay binds the override for its own delta.
+            uniform_override: _,
             start_index,
             end_index,
         } = *batch
@@ -534,7 +728,9 @@ impl UnifiedRenderer {
     /// hit `MAX_CAPACITY_BYTES`). No buffer was replaced and no slot
     /// was invalidated — already-emitted draws this frame remain
     /// correct; the clear is purely to reclaim slot space so later
-    /// frames can re-allocate. Boundaries resnapshot next frame.
+    /// frames can re-allocate. Boundaries resnapshot next frame. The
+    /// raster snapshots made from the dropped entries go with them
+    /// (PF-25).
     ///
     /// Known imperfection (pre-existing): a boundary snapshotted
     /// *later this same frame* can be handed a just-cleared range and
@@ -559,7 +755,102 @@ impl UnifiedRenderer {
         self.boundary_buffers.clear_all();
         // Allocator ranges were returned to the free list; buffers and
         // their contents are untouched.
+        //
+        // PF-25: the raster snapshots go with the entries they were made
+        // from. Everywhere else a snapshot is dropped with its entry
+        // (`drop_boundary_entry`) or when the entry is populated again.
+        // With every entry gone at once, the snapshot of a boundary that
+        // does not come back had nothing left to drop it, and kept its
+        // texture until the snapshot budget evicted it. A composite this
+        // frame has already emitted holds its own reference to the
+        // snapshot's bind group, so it still draws.
+        self.boundary_raster_cache.clear();
     }
+}
+
+/// Bytes in a frame's four per-pipeline vertex buffers.
+fn vertex_bytes(
+    unified: &[UnifiedVertex],
+    rounded_rect: &[RoundedRectVertex],
+    line_aa: &[LineAAVertex],
+    path_aa: &[PathAAVertex],
+) -> usize {
+    std::mem::size_of_val(unified)
+        + std::mem::size_of_val(rounded_rect)
+        + std::mem::size_of_val(line_aa)
+        + std::mem::size_of_val(path_aa)
+}
+
+/// Whether the slice tessellated since `pre` put its first primitives into
+/// the batch before it instead of a batch of its own (PF-9).
+fn slice_extended_the_batch_before(batches: &[DrawBatch], pre: &SnapshotState) -> bool {
+    let Some(before) = pre.batch_len.checked_sub(1) else {
+        return false;
+    };
+    matches!(
+        batches[before],
+        DrawBatch::Geometry { end_index, .. } if end_index > pre.index_len as u32
+    )
+}
+
+/// What populating the slice tessellated since `pre` would upload (PF-12):
+/// the population gate's question, answered from the tessellation.
+///
+/// A segment is retained for every batch the slice pushed, and one more
+/// when its first primitives extended the batch before it: the snapshot
+/// splits that part off into a segment of its own
+/// ([`split_batch_at_slice_start`]). The bytes are every vertex and index
+/// the slice appended; `vertex_bytes_now` is [`vertex_bytes`] after it.
+pub(super) fn upload_of_slice(
+    pre: &SnapshotState,
+    vertex_bytes_now: usize,
+    indices: &[u32],
+    batches: &[DrawBatch],
+) -> Upload {
+    let own_batches = batches.len() - pre.batch_len;
+    let index_bytes = (indices.len() - pre.index_len) * std::mem::size_of::<u32>();
+    Upload {
+        segments: own_batches + usize::from(slice_extended_the_batch_before(batches, pre)),
+        bytes: vertex_bytes_now - pre.vertex_bytes + index_bytes,
+    }
+}
+
+/// Give a populating slice batches of its own (PF-9).
+///
+/// A slice's first primitives coalesce into the batch before the slice
+/// whenever the two share a batch key (pipeline, scissor, opacity, depth
+/// mode, uniform override) and their indices are contiguous: the slice
+/// before it was drawn uncached or populated with the same key. The
+/// snapshot reads the slice's geometry from the batches pushed since
+/// `pre`, so the coalesced part was never retained: a one-batch slice
+/// kept no geometry at all and vanished from the next frame on.
+///
+/// Split that batch at the slice's first index. The earlier batch keeps
+/// the indices from before the slice and the slice's part becomes a batch
+/// of its own, which is also what this frame draws. A slice that follows
+/// is split from this one the same way when it populates; one that does
+/// not populate may coalesce into this slice's last batch, after the
+/// snapshot was taken.
+fn split_batch_at_slice_start(batches: &mut Vec<DrawBatch>, pre: &SnapshotState) {
+    if !slice_extended_the_batch_before(batches, pre) {
+        return;
+    }
+    let before = pre.batch_len - 1;
+    let slice_start = pre.index_len as u32;
+    let mut own = batches[before];
+    let (
+        DrawBatch::Geometry { end_index, .. },
+        DrawBatch::Geometry {
+            start_index: own_start,
+            ..
+        },
+    ) = (&mut batches[before], &mut own)
+    else {
+        return;
+    };
+    *end_index = slice_start;
+    *own_start = slice_start;
+    batches.insert(pre.batch_len, own);
 }
 
 /// Intersect two physical-pixel clip rects in the `[left, top, right,
@@ -582,6 +873,40 @@ fn intersect_clip_rects(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         a[2].min(b[2]),
         a[3].min(b[3]),
     ]
+}
+
+/// Whether an entry populated under the ancestor clip `populated` holds
+/// everything a slice under the ancestor clip `current` shows (PF-17).
+///
+/// Both are physical-pixel `[left, top, right, bottom]` clips in the
+/// tessellators' encoding, `bottom < 0.0` meaning no clip
+/// ([`UnifiedVertex::NO_CLIP`](super::super::types::UnifiedVertex::NO_CLIP)).
+///
+/// A slice recorded under a clip holds the primitives that reach into the
+/// clip and no others, and its population scissors every segment to that
+/// clip. So:
+///
+/// - a population with no clip holds the whole capture, and covers
+///   everything;
+/// - a population under a clip covers that clip and every clip inside it;
+/// - nothing but a population with no clip covers a slice with no clip.
+///
+/// The clips are compared as they were recorded, not as scissors. A
+/// scissor is rounded out to whole pixels and clamped to the viewport, and
+/// two clips with the same scissor do not cut the same primitives out of a
+/// body. A clip that grows only outside the viewport is therefore not
+/// covered either: the entry is populated again, which costs an upload and
+/// never a wrong pixel.
+#[inline]
+pub(super) fn clip_covers(populated: [f32; 4], current: [f32; 4]) -> bool {
+    if populated[3] < 0.0 {
+        return true;
+    }
+    current[3] >= 0.0
+        && populated[0] <= current[0]
+        && populated[1] <= current[1]
+        && populated[2] >= current[2]
+        && populated[3] >= current[3]
 }
 
 /// Borrowed view over the per-pipeline tessellation vertex buffers a
@@ -643,10 +968,18 @@ impl BoundaryVertexBuffers<'_> {
 /// borrows (e.g. `boundary_raster_cache.remove(...)`,
 /// `scratch_boundary_raster_capture_jobs.push(...)`).
 pub(super) struct CacheHitDecision {
-    /// Entry was found and the version matched (i.e. the cache hit).
+    /// An entry was found, of the frame's cache version and of the slice's
+    /// capture, populated under a clip that covers the slice's: the slice
+    /// replays it.
     handled: bool,
-    /// The boundary's `paint_bounds` changed under cache_hit — defensively
-    /// drop any snapshot it had.
+    /// An entry was found, but it does not hold what the slice shows: it
+    /// was populated from another capture of the boundary (PF-1), or under
+    /// an ancestor clip that did not cover the slice's (PF-17). The caller
+    /// drops it; nothing of it is replayed.
+    stale_entry: bool,
+    /// The slice shows another body of the capture than the one the
+    /// boundary's raster snapshot was made from: the caller drops the
+    /// snapshot.
     demote_snapshot: bool,
     /// Boundary just reached `PROMOTION_THRESHOLD` consecutive cache
     /// hits. Capture job to enqueue.
@@ -656,56 +989,63 @@ pub(super) struct CacheHitDecision {
     emit_composite_for: Option<crate::layout::Rect>,
 }
 
-/// Apply an observed `paint_bounds` change to a `BoundaryGeometryCache`
-/// entry and return whether the matching snapshot should be demoted.
+/// Note the paint bounds of the body a cache-hit slice shows on its
+/// `BoundaryGeometryCache` entry, and return whether the boundary's raster
+/// snapshot must be dropped.
 ///
-/// Phase 4 (ADR-002, C1 Phase 4) distinguishes two kinds of paint_bounds
-/// drift:
+/// `captured` are the bounds where the body's primitives sit, which is
+/// where the boundary was captured (`None` for a body that has no bounds
+/// that can be measured). `replay_delta` is the slice's: how far the
+/// boundary has moved from there.
 ///
-/// - **Translate-only** (`old.size == new.size`, just shifted origin):
-///   under Phase 3 the cached primitive stream's bounds shift by the
-///   delta between captured and current outer transform. The boundary's
-///   *local* geometry is unchanged, so the snapshot's texture content
-///   remains valid. Refresh `entry.paint_bounds` to `new` so the
-///   composite-side dispatch lands the textured quad at the current
-///   world position; keep `raster_promoted` and `consecutive_cache_hits`
-///   untouched. Returns `false`.
+/// - **The same body** (`captured` is what the entry had). It has at most
+///   moved, by the `replay_delta`, and a snapshot of it still shows what
+///   it showed. `entry.paint_bounds` follows the move, so that the
+///   composite lands where the boundary is; `raster_promoted` and
+///   `consecutive_cache_hits` stay. Returns `false`.
 ///
-/// - **Real shape change** (`old.size != new.size`): the boundary's
-///   local geometry changed (size grew/shrank, or rotation produced a
-///   different AABB). The snapshot's texture is stale. Reset the
-///   promotion counter, clear `raster_promoted`, and signal demotion.
-///   Returns `true` iff a snapshot was previously promoted.
+/// - **Another body** (`captured` differs). A hit replays its capture
+///   unchanged, so this is the same capture cut by another ancestor clip:
+///   a slice recorded under a clip holds the primitives that reach into
+///   it, and no others. A snapshot is a picture of the entry's geometry
+///   over the bounds of the body of the hit that made it, and the
+///   composite stretches it over the current bounds: over this body's it
+///   would show another part of the capture, or the right part at the
+///   wrong size. The count of hits starts over and `raster_promoted` is
+///   cleared. Returns `true` iff the boundary was promoted.
 ///
-/// Returns `false` when `entry.paint_bounds == None` (first observation
-/// of this boundary; no drift to compare against).
+/// Bodies are told apart by where they sit, not by how large they are. A
+/// change of the current bounds that kept their size used to pass for a
+/// move, and two bodies of one capture can be equally large: a clip that
+/// jumped from one of two same-sized children to the other left the first
+/// one's snapshot composited where the second one stands. Only a
+/// `replay_delta` moves a body, and it does not move `captured`.
 #[cfg(test)]
 pub(super) fn apply_paint_bounds_drift_for_test(
     entry: &mut super::boundary_cache::BoundaryGeometryCache,
-    new_bounds: crate::layout::Rect,
+    captured: Option<crate::layout::Rect>,
+    replay_delta: Option<crate::layout::Transform2D>,
 ) -> bool {
-    apply_paint_bounds_drift(entry, new_bounds)
+    apply_paint_bounds_drift(entry, captured, replay_delta)
 }
 
 fn apply_paint_bounds_drift(
     entry: &mut super::boundary_cache::BoundaryGeometryCache,
-    new_bounds: crate::layout::Rect,
+    captured: Option<crate::layout::Rect>,
+    replay_delta: Option<crate::layout::Transform2D>,
 ) -> bool {
-    let Some(old) = entry.paint_bounds else {
-        entry.paint_bounds = Some(new_bounds);
-        return false;
+    let another_body = entry.captured_paint_bounds != captured;
+    entry.captured_paint_bounds = captured;
+    entry.paint_bounds = match (captured, replay_delta) {
+        (Some(bounds), Some(delta)) => Some(bounds.translate(delta.tx(), delta.ty())),
+        (bounds, _) => bounds,
     };
-    if old == new_bounds {
-        return false;
-    }
-    if old.size == new_bounds.size {
-        entry.paint_bounds = Some(new_bounds);
+    if !another_body {
         return false;
     }
     let was_promoted = entry.raster_promoted;
     entry.raster_promoted = false;
     entry.consecutive_cache_hits = 0;
-    entry.paint_bounds = Some(new_bounds);
     was_promoted
 }
 
@@ -720,21 +1060,25 @@ impl super::UnifiedRenderer {
     /// `body` is the slice's resolved primitive body: for root-level
     /// slices, `primitives[slice.start..slice.end]`; for clip-preserved
     /// slices (audit C-020), the innermost wrapper group's children as
-    /// unwrapped by [`Self::try_handle_boundary_slice`].
+    /// unwrapped by [`Self::try_handle_boundary_slice`]. `effective_clip`
+    /// is the slice's resolved ancestor clip: the wrapper's, or none.
     pub(super) fn handle_cache_hit_bookkeeping(
         &mut self,
         slice: &crate::render::BoundarySlice,
         body: &[crate::render::Primitive],
+        effective_clip: [f32; 4],
         cache_version: super::boundary_cache::CacheVersion,
     ) -> CacheHitDecision {
         let mut decision = CacheHitDecision {
             handled: false,
+            stale_entry: false,
             demote_snapshot: false,
             enqueue_capture: None,
             emit_composite_for: None,
         };
 
         let snapshot_present = self.boundary_raster_cache.contains(slice.boundary_id);
+        let max_snapshot_side = self.scratch_textures.max_dimension();
         // Built before the `&mut` cache-entry borrow below (the
         // measurer only clones the shared TextSystem Arc).
         let text_measurer = self.text_measurer();
@@ -745,6 +1089,12 @@ impl super::UnifiedRenderer {
         if entry.version != cache_version {
             return decision;
         }
+        if entry.capture_id != slice.capture_id
+            || !clip_covers(entry.populated_clip, effective_clip)
+        {
+            decision.stale_entry = true;
+            return decision;
+        }
         decision.handled = true;
         entry.last_used_frame = self.frame_counter;
         entry.consecutive_cache_hits = entry
@@ -752,27 +1102,22 @@ impl super::UnifiedRenderer {
             .saturating_add(1)
             .min(crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD);
 
+        // The fold gives the bounds where the body's primitives sit,
+        // which is where the boundary was captured and where the retained
+        // vertices are: a raster capture renders from there, and a body
+        // is known again by them. Same text-aware fold as the snapshot
+        // site (audit E10): a text-blind observation here would
+        // permanently disagree with the bounds the population stored and
+        // demote the snapshot every frame.
+        //
         // Wave 1 Phase 6: when the producer pushed primitives unchanged
         // and annotated the slice with a translate-only `replay_delta`,
-        // the cached primitives encode the *captured-frame* world coords.
-        // Shift the observed bounds by the delta so paint_bounds drift
-        // detection sees the current-frame bounds and updates `paint_bounds`
-        // — which becomes the composite quad's `dest_rect` and lands the
-        // snapshot at the current world position.
-        // Same text-aware fold as the snapshot site (audit E10) — a
-        // text-blind observation here would permanently disagree with
-        // the cached text-aware paint_bounds and demote the snapshot
-        // every frame.
-        let observed_bounds =
-            super::paint_bounds_of_primitives(body, Some(&text_measurer)).map(|b| {
-                match slice.replay_delta {
-                    Some(delta) => b.translate(delta.tx(), delta.ty()),
-                    None => b,
-                }
-            });
-        if let Some(new_bounds) = observed_bounds
-            && apply_paint_bounds_drift(entry, new_bounds)
-        {
+        // the boundary now stands that far from them. The bounds moved
+        // by the delta become `entry.paint_bounds`, the composite quad's
+        // `dest_rect`, and land the snapshot at the current world
+        // position.
+        let captured_bounds = super::paint_bounds_of_primitives(body, Some(&text_measurer));
+        if apply_paint_bounds_drift(entry, captured_bounds, slice.replay_delta) {
             decision.demote_snapshot = true;
         }
 
@@ -781,12 +1126,35 @@ impl super::UnifiedRenderer {
         } else if entry.consecutive_cache_hits
             == crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD
             && !entry.raster_promoted
-            && let Some(paint_bounds) = entry.paint_bounds
+            && let Some(capture_bounds) = captured_bounds
+            // A boundary larger than a scratch texture can be is not
+            // promoted: its snapshot would hold a part of it only (see
+            // `snapshot_fits`). It stays at the threshold and keeps
+            // replaying its retained geometry, at the cost of this
+            // compare on each hit. A capture is not cut to the window, so
+            // nothing else bounds what a boundary's paint bounds can be.
+            && super::boundary_raster_cache::snapshot_fits(
+                capture_bounds,
+                f32::from_bits(cache_version.scale_factor_bits),
+                max_snapshot_side,
+            )
         {
+            // PF-18: the capture pass draws the entry's retained vertices,
+            // and those sit where the boundary was captured.
+            // `entry.paint_bounds` is where the boundary is now, the
+            // composite's destination. As the capture's origin it rendered
+            // the snapshot `replay_delta` away from the content whenever a
+            // boundary reached the threshold after it had moved: nothing
+            // of it when it had moved by more than its size, a shifted
+            // part otherwise. The two rects differ by that translation
+            // alone (the drift above just set `entry.paint_bounds` to the
+            // moved one), so the snapshot is as large as the composite's
+            // destination.
             decision.enqueue_capture = Some(super::boundary_raster_cache::RasterCaptureJob {
                 boundary_id: slice.boundary_id,
+                capture_id: slice.capture_id,
                 segments: entry.segments.clone(),
-                paint_bounds,
+                capture_bounds,
                 scale_factor: f32::from_bits(cache_version.scale_factor_bits),
             });
         }

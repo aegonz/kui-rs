@@ -16,12 +16,13 @@
 //!
 //! These controls were correctly oriented: flat content, raster-cache
 //! promotion and static graphics. The corpus also has a GPU-16 fixture
-//! (adjacent cached boundary slices) and a GPU-23 fixture (a sharp stroked
-//! rect). The raster-promotion control is still correctly oriented for
-//! GPU-15, but its 1x golden also encodes GPU-25 (a promoted boundary's
-//! raster-cache composite misregisters when `paint_bounds × scale` is not
-//! whole device pixels). Text fixtures use the bundled Tuffy face, so glyph
-//! raster output does not depend on the host.
+//! (adjacent cached boundary slices; fixed, so its goldens are a regression
+//! pin) and a GPU-23 fixture (a sharp stroked rect). The raster-promotion
+//! control is still correctly oriented for GPU-15, but its 1x golden also
+//! encodes GPU-25 (a promoted boundary's raster-cache composite misregisters
+//! when `paint_bounds × scale` is not whole device pixels). Text fixtures use
+//! the bundled Tuffy face, so glyph raster output does not depend on the
+//! host.
 //!
 //! Goldens are captured after the swash 0.2.10 bump. A fixture's
 //! `known_defects` lists the audit ids its `v2-baseline` golden encodes. The
@@ -33,8 +34,8 @@ use std::sync::{Arc, Mutex};
 use kui::interaction::ElementId;
 use kui::layout::{CornerRadii, Point, Rect, Size};
 use kui::render::{
-    BackdropBlurPrimitive, BoundarySlice, Primitive, RenderContext, ShaderRegistry,
-    VectorSupersamplingPolicy,
+    BackdropBlurPrimitive, BoundaryCaptureId, BoundarySlice, Primitive, RenderContext,
+    ShaderRegistry, VectorSupersamplingPolicy,
 };
 use kui::style::{Color, Stroke, TextStyle};
 use kui::{GraphicDocument, GraphicFit, GraphicIntent, GraphicQuality};
@@ -94,9 +95,13 @@ fn text_marks() -> Vec<Primitive> {
     ]
 }
 
+/// A cache-hit slice of its own boundary and its own capture. A fixture
+/// submits the same slice every frame, so every frame after the first
+/// replays that capture.
 fn cached_slice(start: usize, end: usize) -> BoundarySlice {
     BoundarySlice {
         boundary_id: ElementId::new(),
+        capture_id: BoundaryCaptureId::next(),
         start,
         end,
         cache_hit: true,
@@ -233,7 +238,9 @@ fn adjacent_boundary_slices_fixture() -> GoldenFixture {
             Primitive::filled_rect(Rect::from_xywh(40.0, 0.0, 16.0, 16.0), Color::GREEN),
         ],
         boundary_slices: vec![cached_slice(0, 1), cached_slice(1, 2)],
-        known_defects: &["GPU-16"],
+        // GPU-16 is fixed (present-path review PF-9): the goldens show both
+        // squares, and `pixel_goldens.rs` holds them to the unsliced frame.
+        known_defects: NO_DEFECTS,
     }
 }
 

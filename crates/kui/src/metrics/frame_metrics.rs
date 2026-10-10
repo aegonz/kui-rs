@@ -162,7 +162,8 @@ pub struct FrameMetrics {
     /// WGPU exposes no portable display-completion feedback. This does not
     /// mean the frame reached the compositor, scan-out, or photons.
     pub present_submission_count: u64,
-    /// Cumulative dequeued snapshots that could not reach `Queue::present`.
+    /// Cumulative dequeued snapshots that did not reach `Queue::present`:
+    /// surface failures and (V1-D14) empty-damage skips.
     pub present_submission_failure_count: u64,
     /// Present submissions carrying valid monotonic latency samples.
     pub publish_to_present_submission_sample_count: u64,
@@ -172,7 +173,10 @@ pub struct FrameMetrics {
     /// Largest producer publish → `Queue::present` return latency observed.
     pub publish_to_present_submission_max_time: Duration,
     /// Sum of render-thread dequeue → `Queue::present` return time across the
-    /// same sampled submissions.
+    /// same sampled submissions. The dequeue is the thread's wake for the
+    /// slot, before its acquire. On a frame taken in place of the one it
+    /// woke for, that wake precedes the frame's publish, so this time
+    /// exceeds that frame's publish → present latency.
     pub render_thread_present_submission_total_time: Duration,
     /// Largest render-thread dequeue → `Queue::present` return time observed.
     pub render_thread_present_submission_max_time: Duration,

@@ -62,7 +62,8 @@
   "frame_timings": {"measured": {
     "records": 610,
     "records_dropped": 0,
-    "outcomes": {"submitted": 600, "skipped_transient": 0, "skipped_occluded": 0, "overwritten": 10},
+    "outcomes": {"submitted": 600, "skipped_transient": 0, "skipped_occluded": 0, "skipped_empty_damage": 0, "overwritten": 10},
+    "swapped_after_acquire": 0,
     "spans": {
       "ui_ns": {"measured": {"samples": 610, "p50": 96000, "p95": 104000, "p99": 110800, "max": 240000, "mean": 97500}},
       "handoff_ns": {"measured": {"samples": 600, "p50": 20000, "p95": 45000, "p99": 60000, "max": 90000, "mean": 23000}},
@@ -74,6 +75,7 @@
       "publish_ns": {"measured": {"samples": 610, "p50": 3000, "p95": 4000, "p99": 5000, "max": 12000, "mean": 3200}},
       "damage_diff_ns": {"measured": {"samples": 600, "p50": 40000, "p95": 52000, "p99": 60000, "max": 130000, "mean": 42000}},
       "acquire_wait_ns": {"measured": {"samples": 600, "p50": 5000, "p95": 900000, "p99": 2400000, "max": 6100000, "mean": 120000}},
+      "take_latest_ns": {"measured": {"samples": 600, "p50": 3000, "p95": 5000, "p99": 8000, "max": 20000, "mean": 3500}},
       "encode_ns": {"measured": {"samples": 600, "p50": 410000, "p95": 470000, "p99": 520000, "max": 900000, "mean": 420000}},
       "submit_ns": {"measured": {"samples": 600, "p50": 90000, "p95": 110000, "p99": 130000, "max": 300000, "mean": 95000}},
       "present_call_ns": {"measured": {"samples": 600, "p50": 60000, "p95": 80000, "p99": 95000, "max": 400000, "mean": 64000}}

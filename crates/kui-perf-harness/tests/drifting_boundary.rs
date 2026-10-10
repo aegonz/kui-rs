@@ -1,0 +1,487 @@
+//! A `RepaintBoundary` under an animated translate is drawn where it is now,
+//! whether the renderer replays its retained geometry or draws it uncached.
+//!
+//! A cache-hit boundary re-emits the primitives it captured, unchanged, and
+//! carries its drift since the capture as the slice's `replay_delta`. The
+//! renderer applies that delta on every path that draws the slice:
+//!
+//! - the replay of retained geometry (a small boundary, once populated);
+//! - the uncached draw of a boundary whose population is deferred past the
+//!   frame budget (V1-D18): one whose upload never fits it, such as a
+//!   boundary of thousands of retained segments, on every frame;
+//! - the uncached draw of a boundary whose body is not geometry-cacheable.
+//!
+//! The scenes render offscreen through `kui_test::Harness`.
+
+use std::sync::Arc;
+
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use kui::CanvasView;
+use kui::component::layout::HStack;
+use kui::component::primitives::RectView;
+use kui::component::{
+    AnyView, BuildContext, DirtyFlags, Element, ElementNode, LayoutCtx, View, VisualModifiers,
+};
+use kui::composites::RepaintBoundary;
+use kui::interaction::ElementId;
+use kui::layout::{BoxConstraints, Point, Rect, Size, Transform2D};
+use kui::reconciler::Reconciler;
+use kui::render::RenderContext;
+use kui::state::Observable;
+use kui::style::Color;
+use kui::{Reactive, ReactiveContext};
+use kui_perf_harness::Scene;
+use kui_perf_harness::scenes::animated_boundary::AnimatedBoundaryScene;
+use kui_perf_harness::scenes::animated_boundary_heavy::AnimatedBoundaryHeavyScene;
+use kui_perf_harness::scenes::helpers::{AnimatedTranslate, triangle_wave};
+
+/// The tick at which the scenes' triangle wave has moved the boundary by
+/// [`DRIFT_PX`].
+const DRIFT_TICK: u64 = 50;
+/// `triangle_wave(DRIFT_TICK, 200, 100.0)`.
+const DRIFT_PX: u32 = 50;
+
+/// The leftmost column of a `width` x `height` RGBA image holding any
+/// painted pixel.
+fn left_edge(rgba: &[u8], width: u32, height: u32) -> Option<u32> {
+    (0..width).find(|&x| (0..height).any(|y| rgba[((y * width + x) * 4 + 3) as usize] != 0))
+}
+
+/// The scene's left edge once it has settled at its captured position, and
+/// its left edge on the frame after it moved by [`DRIFT_PX`].
+fn left_edge_before_and_after_the_drift(scene: Arc<dyn Scene>) -> (Option<u32>, Option<u32>) {
+    let (width, height) = scene.size();
+    let factory = Arc::clone(&scene);
+    let mut harness = kui_test::Harness::builder()
+        .size(width, height)
+        .scale_factor(scene.scale_factor())
+        .build(move || factory.root_blueprint());
+    harness.pump_until_idle();
+    // The capture, then cache-hit frames at the captured position: a
+    // boundary that fits the budget populates its retained geometry here.
+    let mut settled = harness.render_to_image();
+    for _ in 0..4 {
+        scene.tick(0);
+        harness.pump_until_idle();
+        settled = harness.render_to_image();
+    }
+    scene.tick(DRIFT_TICK);
+    harness.pump_until_idle();
+    let drifted = harness.render_to_image();
+    (
+        left_edge(settled.as_raw(), settled.width(), settled.height()),
+        left_edge(drifted.as_raw(), drifted.width(), drifted.height()),
+    )
+}
+
+fn assert_follows_its_translate(scene: Arc<dyn Scene>) {
+    let name = scene.name();
+    let (settled, drifted) = left_edge_before_and_after_the_drift(scene);
+    assert!(settled.is_some(), "{name} paints something");
+    assert_eq!(
+        drifted,
+        settled.map(|x| x + DRIFT_PX),
+        "{name}: the boundary moved {DRIFT_PX} px to the right"
+    );
+}
+
+/// About 125 primitives: the population fits the budget, so the drifted
+/// frame is expected to replay retained geometry. The test cannot tell: it
+/// checks the pixels, which every path that draws the slice must produce.
+#[test]
+fn a_small_animated_boundary_follows_its_translate() {
+    assert_follows_its_translate(Arc::new(AnimatedBoundaryScene::new()));
+}
+
+/// About 3,840 primitives in more than 3,000 retained segments: uploading
+/// them never fits the budget, so every frame draws the boundary uncached.
+#[test]
+fn a_boundary_too_large_to_populate_follows_its_translate() {
+    assert_follows_its_translate(Arc::new(AnimatedBoundaryHeavyScene::new()));
+}
+
+/// A boundary whose body holds a clip group, which the renderer never
+/// geometry-caches.
+struct ClippedContentScene {
+    tick: Observable<u64>,
+    inner: CanvasView,
+}
+
+impl ClippedContentScene {
+    fn new() -> Self {
+        Self {
+            tick: Observable::new(0),
+            inner: CanvasView::new(|ctx, _size| {
+                ctx.fill_rect(Rect::from_xywh(10.0, 10.0, 40.0, 40.0), Color::RED);
+                ctx.with_clip(Rect::from_xywh(10.0, 60.0, 40.0, 40.0), |ctx| {
+                    ctx.fill_rect(Rect::from_xywh(10.0, 60.0, 40.0, 40.0), Color::BLUE);
+                });
+            }),
+        }
+    }
+}
+
+impl Scene for ClippedContentScene {
+    fn name(&self) -> &'static str {
+        "clipped_content_boundary"
+    }
+
+    fn size(&self) -> (f32, f32) {
+        (300.0, 200.0)
+    }
+
+    fn root_blueprint(&self) -> Box<dyn AnyView> {
+        let tick = self.tick.clone();
+        let inner = self.inner.clone();
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            let tx = triangle_wave(ctx.read(&tick), 200, 100.0);
+            AnimatedTranslate {
+                translate: (tx, 0.0),
+                child: RepaintBoundary::new(inner.clone()),
+            }
+        }))
+    }
+
+    fn tick(&self, frame: u64) {
+        self.tick.set(frame);
+    }
+}
+
+#[test]
+fn a_boundary_with_clipped_content_follows_its_translate() {
+    assert_follows_its_translate(Arc::new(ClippedContentScene::new()));
+}
+
+/// A boundary whose WHOLE content is one clip group: `rects` blue rects, all
+/// drawn inside one `with_clip`.
+struct OnlyClippedContentScene {
+    tick: Observable<u64>,
+    inner: CanvasView,
+}
+
+impl OnlyClippedContentScene {
+    fn new(rects: usize) -> Self {
+        Self {
+            tick: Observable::new(0),
+            inner: CanvasView::new(move |ctx, _size| {
+                ctx.with_clip(Rect::from_xywh(10.0, 60.0, 40.0, 40.0), |ctx| {
+                    for _ in 0..rects {
+                        ctx.fill_rect(Rect::from_xywh(10.0, 60.0, 40.0, 40.0), Color::BLUE);
+                    }
+                });
+            }),
+        }
+    }
+}
+
+impl Scene for OnlyClippedContentScene {
+    fn name(&self) -> &'static str {
+        "only_clipped_content_boundary"
+    }
+
+    fn size(&self) -> (f32, f32) {
+        (300.0, 200.0)
+    }
+
+    fn root_blueprint(&self) -> Box<dyn AnyView> {
+        let tick = self.tick.clone();
+        let inner = self.inner.clone();
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            let tx = triangle_wave(ctx.read(&tick), 200, 100.0);
+            AnimatedTranslate {
+                translate: (tx, 0.0),
+                child: RepaintBoundary::new(inner.clone()),
+            }
+        }))
+    }
+
+    fn tick(&self, frame: u64) {
+        self.tick.set(frame);
+    }
+}
+
+/// How many pixels of a `width` x `height` RGBA image are painted.
+fn painted(rgba: &[u8], width: u32, height: u32) -> usize {
+    (0..width * height)
+        .filter(|i| rgba[(i * 4 + 3) as usize] != 0)
+        .count()
+}
+
+/// A boundary whose whole content is one clip group moves with its
+/// translate: the clip moves with the content it cuts (PF-8). The renderer
+/// reads a slice that is one clip group as a boundary recorded under a clip
+/// (audit C-020) and keeps that clip in place. For a root-level boundary
+/// the group is content, and when the clip stayed behind the boundary
+/// painted nothing at all once it had moved by its own width.
+///
+/// Three frames are rendered at the drifted position, so the boundary is
+/// seen while its retained geometry is populated and while it is replayed.
+#[test]
+fn a_boundary_that_is_one_clip_group_follows_its_translate() {
+    let mut failures = Vec::new();
+    for (label, rects, settle_frames) in [
+        ("one rect, populated before the drift", 1_usize, 4_usize),
+        ("one rect, drifting from its first hit", 1, 0),
+        (
+            "600 rects, populated before the drift if the budget allows",
+            600,
+            4,
+        ),
+    ] {
+        let scene: Arc<dyn Scene> = Arc::new(OnlyClippedContentScene::new(rects));
+        let (width, height) = scene.size();
+        let factory = Arc::clone(&scene);
+        let mut harness = kui_test::Harness::builder()
+            .size(width, height)
+            .scale_factor(scene.scale_factor())
+            .build(move || factory.root_blueprint());
+        harness.pump_until_idle();
+        let mut settled = harness.render_to_image();
+        for _ in 0..settle_frames {
+            scene.tick(0);
+            harness.pump_until_idle();
+            settled = harness.render_to_image();
+        }
+        let settled_edge = left_edge(settled.as_raw(), settled.width(), settled.height());
+        let settled_pixels = painted(settled.as_raw(), settled.width(), settled.height());
+        assert_eq!(settled_edge, Some(10), "{label}: the settled frame");
+        assert_eq!(settled_pixels, 40 * 40, "{label}: the settled frame");
+
+        for frame in 0..3 {
+            scene.tick(DRIFT_TICK);
+            harness.pump_until_idle();
+            let image = harness.render_to_image();
+            let edge = left_edge(image.as_raw(), image.width(), image.height());
+            let pixels = painted(image.as_raw(), image.width(), image.height());
+            if edge != Some(10 + DRIFT_PX) || pixels != settled_pixels {
+                failures.push(format!(
+                    "{label}: drifted frame {frame}: left edge {edge:?}, {pixels} painted \
+                     pixels; expected left edge {:?}, {settled_pixels} painted pixels",
+                    Some(10 + DRIFT_PX)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Moves its child to the right by an `x` it reads when it renders. A move
+/// is then a new frame of the same tree, with no rebuild and no layout
+/// under it: what an animated offset is, and what leaves a clean
+/// `RepaintBoundary` below it valid.
+struct SlidBy<C: View> {
+    x: Arc<AtomicI32>,
+    child: C,
+}
+
+impl<C: View> View for SlidBy<C> {
+    type Element = SlidByElement;
+
+    fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+        SlidByElement {
+            id: ElementId::new(),
+            x: Arc::clone(&self.x),
+            child: self.child.build_any(ctx),
+            child_bounds: vec![Rect::ZERO],
+            dirty: DirtyFlags::needs_rebuild(),
+        }
+    }
+
+    fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        element.dirty.clear_rebuild();
+        element.x = Arc::clone(&self.x);
+        let (child_changed, matched) =
+            Reconciler::reconcile_any(&self.child, element.child.as_mut(), ctx);
+        if !matched {
+            element.child = self.child.build_any(ctx);
+            return true;
+        }
+        child_changed
+    }
+}
+
+struct SlidByElement {
+    id: ElementId,
+    x: Arc<AtomicI32>,
+    child: ElementNode,
+    child_bounds: Vec<Rect>,
+    dirty: DirtyFlags,
+}
+
+impl Element for SlidByElement {
+    fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+        let size = ctx.layout_child(&mut self.child, constraints, true);
+        self.child_bounds[0] = Rect::new(Point::ZERO, size);
+        size
+    }
+
+    fn render(&self, ctx: &mut RenderContext, size: Size) {
+        let x = self.x.load(Ordering::Relaxed) as f32;
+        ctx.push_transform(Transform2D::translate(x, 0.0));
+        self.child.render(ctx, size);
+        ctx.pop_transform();
+    }
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn children(&self) -> &[ElementNode] {
+        std::slice::from_ref(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [ElementNode] {
+        std::slice::from_mut(&mut self.child)
+    }
+
+    fn cached_child_bounds(&self) -> &[Rect] {
+        &self.child_bounds
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+/// A row of a 40x40 red square and a 40x40 blue one, 60 px apart: two
+/// children of a real container, which draws each of them through
+/// `Element::render_culled`.
+fn red_and_blue_row() -> impl View {
+    HStack::new((
+        RectView::filled(Color::RED).size(40.0, 40.0),
+        RectView::filled(Color::BLUE).size(40.0, 40.0),
+    ))
+    .spacing(60.0)
+}
+
+/// Whether an RGBA pixel is opaque and of one primary: `channel` 0 is red,
+/// 2 is blue.
+fn is_primary(pixel: &[u8], channel: usize) -> bool {
+    pixel[3] > 200
+        && pixel[channel] > 200
+        && (0..3).all(|other| other == channel || pixel[other] < 50)
+}
+
+/// How many pixels of an RGBA image are red, and how many are blue.
+fn red_and_blue_pixels(rgba: &[u8]) -> (usize, usize) {
+    let count = |channel| {
+        rgba.chunks_exact(4)
+            .filter(|pixel| is_primary(pixel, channel))
+            .count()
+    };
+    (count(0), count(2))
+}
+
+/// The leftmost column of a `width` x `height` RGBA image holding a red
+/// pixel.
+fn red_left_edge(rgba: &[u8], width: u32, height: u32) -> Option<u32> {
+    (0..width).find(|&x| {
+        (0..height).any(|y| {
+            let at = ((y * width + x) * 4) as usize;
+            is_primary(&rgba[at..at + 4], 0)
+        })
+    })
+}
+
+/// A drawer that slides in from off the window: a clean `RepaintBoundary`
+/// around a row, in a 300 px window. It is captured while only its red
+/// square is in the window. The blue one is past the edge and the
+/// recorder's margin around it, where the row does not render its child at
+/// all (`Element::render_culled`). The slide is a cache hit of that capture
+/// under a `replay_delta`, so the capture must hold the blue square all the
+/// same: nothing about the window is part of what keeps a capture valid
+/// (review PF-17, the viewport sibling).
+///
+/// The frames go through the live `ViewContainer`, which gives the recorder
+/// the window as its viewport, and each is compared with the same row drawn
+/// with no boundary around it.
+#[test]
+fn a_boundary_that_slides_into_the_window_brings_its_children_with_it() {
+    const WINDOW: (f32, f32) = (300.0, 100.0);
+
+    // The row with no boundary, at rest: where the layout puts the squares.
+    let bare_x = Arc::new(AtomicI32::new(0));
+    let factory_x = Arc::clone(&bare_x);
+    let mut bare = kui_test::Harness::builder()
+        .size(WINDOW.0, WINDOW.1)
+        .build(move || {
+            Box::new(SlidBy {
+                x: Arc::clone(&factory_x),
+                child: red_and_blue_row(),
+            })
+        });
+    bare.pump_until_idle();
+    let at_rest = bare.render_to_image();
+    assert_eq!(red_and_blue_pixels(at_rest.as_raw()), (40 * 40, 40 * 40));
+    let red_at = red_left_edge(at_rest.as_raw(), at_rest.width(), at_rest.height())
+        .expect("the red square is in view");
+
+    // The red square against the window's right edge: the blue one starts
+    // 60 px past the edge, beyond the recorder's 50 px margin.
+    let out = WINDOW.0 as i32 - 40 - red_at as i32;
+    bare_x.store(out, Ordering::Relaxed);
+    let want_out = bare.render_to_image();
+    assert_eq!(red_and_blue_pixels(want_out.as_raw()), (40 * 40, 0));
+
+    let x = Arc::new(AtomicI32::new(out));
+    let factory_x = Arc::clone(&x);
+    let mut bounded = kui_test::Harness::builder()
+        .size(WINDOW.0, WINDOW.1)
+        .build(move || {
+            Box::new(SlidBy {
+                x: Arc::clone(&factory_x),
+                child: red_and_blue_row().repaint_boundary(),
+            })
+        });
+    bounded.pump_until_idle();
+    // The capture if no frame has made it yet, then cache hits where it was
+    // captured: the boundary's retained geometry is populated and replayed.
+    let mut capture = None;
+    for frame in 0..3 {
+        let (_, _, slices) = bounded.render_owned_recording();
+        let [slice] = slices.as_slice() else {
+            panic!("frame {frame} before the slide: one boundary, one slice: {slices:?}");
+        };
+        assert_eq!(*capture.get_or_insert(slice.capture_id), slice.capture_id);
+        let image = bounded.render_to_image();
+        assert!(
+            image.as_raw() == want_out.as_raw(),
+            "frame {frame} before the slide: {:?} red and blue pixels",
+            red_and_blue_pixels(image.as_raw())
+        );
+    }
+
+    // The slide, and then the drawer at rest: the last frames are composited
+    // from the boundary's raster snapshot.
+    for (frame, at) in [out / 2, 0, 0, 0, 0, 0].into_iter().enumerate() {
+        x.store(at, Ordering::Relaxed);
+        bare_x.store(at, Ordering::Relaxed);
+        let (_, _, slices) = bounded.render_owned_recording();
+        assert!(
+            matches!(
+                slices.as_slice(),
+                [slice] if slice.cache_hit
+                    && Some(slice.capture_id) == capture
+                    && slice.replay_delta.is_some()
+            ),
+            "frame {frame} at {at}: the slide replays the capture under a delta, it \
+             does not render the row again: {slices:?}"
+        );
+        let image = bounded.render_to_image();
+        let want = bare.render_to_image();
+        if at == 0 {
+            assert_eq!(red_and_blue_pixels(want.as_raw()), (40 * 40, 40 * 40));
+        }
+        assert!(
+            image.as_raw() == want.as_raw(),
+            "frame {frame} at {at}: {:?} red and blue pixels, {:?} with no boundary",
+            red_and_blue_pixels(image.as_raw()),
+            red_and_blue_pixels(want.as_raw())
+        );
+    }
+}

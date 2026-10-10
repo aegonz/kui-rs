@@ -42,7 +42,7 @@ use kui_perf_schema::{
 };
 
 /// The stage pair of every `FrameSpans` field, in `FRAME_SPAN_STAGES` order.
-pub const SPAN_STAGE_PAIRS: [(FrameStage, FrameStage); 13] = [
+pub const SPAN_STAGE_PAIRS: [(FrameStage, FrameStage); 14] = [
     (FrameStage::ProduceStart, FrameStage::Published),
     (FrameStage::Published, FrameStage::Dequeued),
     (FrameStage::Dequeued, FrameStage::PresentCalled),
@@ -51,9 +51,10 @@ pub const SPAN_STAGE_PAIRS: [(FrameStage, FrameStage); 13] = [
     (FrameStage::LaidOut, FrameStage::A11yDone),
     (FrameStage::A11yDone, FrameStage::Recorded),
     (FrameStage::Recorded, FrameStage::Published),
-    (FrameStage::Dequeued, FrameStage::DamageDiffed),
-    (FrameStage::DamageDiffed, FrameStage::Acquired),
-    (FrameStage::Acquired, FrameStage::Encoded),
+    (FrameStage::Dequeued, FrameStage::Acquired),
+    (FrameStage::Acquired, FrameStage::TakeLatest),
+    (FrameStage::TakeLatest, FrameStage::DamageDiffed),
+    (FrameStage::DamageDiffed, FrameStage::Encoded),
     (FrameStage::Encoded, FrameStage::Submitted),
     (FrameStage::Submitted, FrameStage::PresentCalled),
 ];
@@ -86,6 +87,10 @@ pub fn summarize_frame_timings(input: &FrameTimingsInput<'_>) -> FrameTimingsSec
         records: records.len() as u64,
         records_dropped: input.records_dropped,
         outcomes: count_outcomes(records),
+        swapped_after_acquire: records
+            .iter()
+            .filter(|record| record.swapped_after_acquire)
+            .count() as u64,
         spans: FrameSpans::from_array(SPAN_STAGE_PAIRS.map(|(from, to)| {
             let values: Vec<u64> = records
                 .iter()
@@ -164,6 +169,7 @@ fn count_outcomes(records: &[FrameTimings]) -> FrameOutcomeCounts {
             FrameOutcome::Submitted => counts.submitted += 1,
             FrameOutcome::SkippedTransient => counts.skipped_transient += 1,
             FrameOutcome::SkippedOccluded => counts.skipped_occluded += 1,
+            FrameOutcome::SkippedEmptyDamage => counts.skipped_empty_damage += 1,
             FrameOutcome::Overwritten => counts.overwritten += 1,
             // Counted as an error, not dropped: the record is in
             // `records`, so the outcomes no longer sum to it and the
@@ -462,6 +468,7 @@ mod tests {
         assert_eq!(intervals.samples, 2);
         assert_eq!(intervals.p50, 8_000_000);
         assert_eq!(section.input.frames_with_input, 1);
+        // PresentCalled is stage 12 (V1-D12 re-indexing): 1.3 ms + 0.5 ms.
         assert_eq!(
             section
                 .input
@@ -469,7 +476,7 @@ mod tests {
                 .measured()
                 .expect("latency")
                 .p50,
-            1_700_000
+            1_800_000
         );
         assert_eq!(section.input.presented_source.present_call_lower_bound, 3);
         assert_eq!(section.gpu.status, GpuTimingState::NotCompiled);
@@ -884,5 +891,20 @@ mod tests {
             at_report_time.slots_missed, 48,
             "a late `now` turns the time after the window exited into missed slots"
         );
+    }
+
+    #[test]
+    fn empty_damage_skips_and_swaps_are_counted() {
+        let mut swapped = record(2, 8, FrameOutcome::Submitted, false);
+        swapped.swapped_after_acquire = true;
+        let records = [
+            record(1, 0, FrameOutcome::SkippedEmptyDamage, false),
+            swapped,
+        ];
+        let section = summarize_frame_timings(&input(&records, GpuTimingStatus::NotCompiled));
+        assert_eq!(section.outcomes.skipped_empty_damage, 1);
+        assert_eq!(section.outcomes.submitted, 1);
+        assert_eq!(section.swapped_after_acquire, 1);
+        section.validate("test").expect("consistent section");
     }
 }

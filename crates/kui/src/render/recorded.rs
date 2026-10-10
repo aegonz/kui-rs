@@ -1,6 +1,8 @@
 //! Recorded primitive metadata for retained rendering diffing.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::interaction::ElementId;
 use crate::layout::Transform2D;
@@ -56,6 +58,58 @@ impl PrimitiveId {
     }
 }
 
+/// The identity of one capture of a boundary's primitives.
+///
+/// A producer that keeps a boundary's primitives across frames
+/// ([`RepaintBoundary`](crate::composites::RepaintBoundary), or a custom
+/// cache built on
+/// [`RenderContext::with_repaint_boundary_slice`](super::RenderContext::with_repaint_boundary_slice))
+/// takes a new id from [`Self::next`] each time it captures them, keeps the
+/// id with the captured primitives, and puts it on every slice it emits from
+/// that capture: the `cache_hit = false` slice of the frame that captured,
+/// and each `cache_hit = true` slice that replays the capture afterwards,
+/// with or without a `replay_delta`.
+///
+/// The id is what lets a consumer that keeps state per boundary trust a
+/// `cache_hit = true` slice. `cache_hit` compares a slice with the frame the
+/// producer emitted before it, and a consumer does not see every frame: the
+/// frame mailbox drops frames, the compositor skips frames, and a boundary
+/// rendered inside a blur, a compositing group or another boundary re-captures
+/// without emitting a slice at all. Two slices with the same id replay the
+/// same capture, whatever happened in between. A slice whose id differs from
+/// the one a consumer retained its state from must not be answered from that
+/// state.
+///
+/// Ids are process-wide, never zero, and never reused: [`Self::next`] is the
+/// only way to make one. A producer must not put an id on a capture other
+/// than the one it was taken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BoundaryCaptureId(NonZeroU64);
+
+impl BoundaryCaptureId {
+    /// Take the id of a new capture.
+    ///
+    /// One relaxed atomic increment: no allocation and no lock. The counter is
+    /// 64 bits wide, so at one capture per nanosecond it would take 584 years
+    /// to wrap.
+    #[inline]
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        loop {
+            // Zero is skipped, so that a wrapped counter still never yields it.
+            if let Some(id) = NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed)) {
+                return Self(id);
+            }
+        }
+    }
+
+    /// The id as an integer, for logs and diagnostics. Never zero.
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
 /// Contiguous slice of recorded primitives produced by a single
 /// `RepaintBoundary`.
 ///
@@ -67,29 +121,47 @@ impl PrimitiveId {
 /// tracker verifies the bytes against its last consumed slice before it
 /// skips the diff.
 ///
+/// The GPU renderer cannot compare bytes: it keeps tessellated geometry,
+/// not primitives. It trusts a cache hit by `capture_id` instead. Each
+/// capture of a boundary's primitives has its own id, every slice emitted
+/// from a capture carries it, and the renderer replays the geometry it
+/// retained only for a slice of the capture that geometry was tessellated
+/// from. See [`BoundaryCaptureId`].
+///
 /// Wave 1 Phase 6 adds `replay_delta`: when a cache-hit slice is replayed
 /// under an outer transform that drifts from the captured frame's outer
 /// transform, the boundary annotates the slice with the delta so the
 /// renderer can composite the cached vertices under the current frame's
 /// position without re-tessellation. `None` means identity (or non-cache-
 /// hit, where the primitives encode the current frame's transform
-/// directly). The first consumer is the boundary geometry-cache replay
-/// path (Phase 6.4); until that lands, the field is ignored.
+/// directly).
+///
+/// A slice that carries a delta holds primitives positioned where the
+/// boundary was captured, so every consumer that draws it must apply the
+/// delta. The GPU renderer does so on each of its paths: the replay of
+/// retained geometry, the frame that populates it, and the uncached draw
+/// of a slice it does not (or not yet) retain.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundarySlice {
     /// Owning `RepaintBoundary` element id.
     pub boundary_id: ElementId,
+    /// The capture this slice's primitives come from: a new id on the slice
+    /// that captured them (`cache_hit = false`), the same id on every slice
+    /// that replays that capture. See [`BoundaryCaptureId`].
+    pub capture_id: BoundaryCaptureId,
     /// First primitive index in the flat stream (inclusive).
     pub start: usize,
     /// One past the last primitive index (exclusive).
     pub end: usize,
     /// True when the slice was replayed from the boundary's cache and is
     /// byte-identical to the producer's previous frame emission. Consumers
-    /// must verify against their own retained frame before skipping work.
+    /// must verify against their own retained frame before skipping work:
+    /// by comparing the bytes, or by `capture_id`.
     pub cache_hit: bool,
     /// Outer-transform delta from the captured frame to the current
     /// frame, for cache-hit slices replayed under a drifting outer
-    /// transform. `None` means identity / not-applicable.
+    /// transform. Always a pure translation. `None` means identity /
+    /// not-applicable.
     pub replay_delta: Option<Transform2D>,
 }
 
@@ -230,6 +302,39 @@ mod tests {
         assert_eq!(id.local_key(), 7);
         assert_eq!(PrimitiveId::root(3).scope(), PrimitiveScope::Root);
         assert_eq!(PrimitiveId::new(PrimitiveScope::Root, 5).local_key(), 5);
+    }
+
+    /// PF-1: a capture id is never zero, and one thread sees them grow.
+    #[test]
+    fn capture_ids_are_never_zero_and_grow() {
+        let mut previous = BoundaryCaptureId::next();
+        assert_ne!(previous.get(), 0);
+        for _ in 0..1_000 {
+            let next = BoundaryCaptureId::next();
+            assert!(next.get() > previous.get(), "{next:?} after {previous:?}");
+            previous = next;
+        }
+    }
+
+    /// PF-1: no two captures share an id, whichever threads take them.
+    #[test]
+    fn capture_ids_are_never_reused_across_threads() {
+        let takers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..2_000)
+                        .map(|_| BoundaryCaptureId::next())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for taker in takers {
+            for id in taker.join().expect("the taker thread finished") {
+                assert!(seen.insert(id), "{id:?} was handed out twice");
+            }
+        }
+        assert_eq!(seen.len(), 8_000);
     }
 
     #[test]

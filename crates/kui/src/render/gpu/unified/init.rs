@@ -180,6 +180,9 @@ impl UnifiedRenderer {
             scratch_shader_effect_jobs: Vec::new(),
             boundary_geometry_cache: BoundaryCacheMap::default(),
             frame_counter: 0,
+            population_gate: super::population_gate::PopulationGate::default(),
+            #[cfg(test)]
+            boundary_populations: 0,
             #[cfg(feature = "gpu-timing")]
             gpu_pass_timer,
             upload_cache: upload_cache::UploadCache::default(),
@@ -193,6 +196,7 @@ impl UnifiedRenderer {
             depth_view: None,
             depth_texture_size: (0, 0),
             tessellating_boundary_slice_no_depth: false,
+            tessellating_boundary_slice_uniform_override: None,
             scratch_materialized_source: Vec::new(),
         }
     }

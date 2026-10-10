@@ -90,7 +90,8 @@ pub struct DeliverySection {
     pub mailbox_overwrite_count: u64,
     /// Frames whose `Queue::present` returned.
     pub present_submission_count: u64,
-    /// Frames whose present failed.
+    /// Frames that did not reach `Queue::present`: a surface failure, or an
+    /// empty-damage skip (nothing changed, so nothing was rendered).
     pub present_submission_failure_count: u64,
     /// Frames in flight when the interval started.
     pub starting_inflight_frame_count: u64,

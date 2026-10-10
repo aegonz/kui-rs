@@ -21,5 +21,9 @@ testing = []
 [dependencies]
 serde.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# pthread QoS for the render and link threads (V1-D16, ADR-047 rule 6).
+libc = "0.2.186"
+
 [dev-dependencies]
 kui-frame = { path = ".", features = ["testing"] }

@@ -65,7 +65,7 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use kui::alloc_counter::SystemCountingAllocator;
 use kui::interaction::ElementId;
 use kui::layout::{Point, Rect};
-use kui::render::{Primitive, RenderContext};
+use kui::render::{BoundaryCaptureId, Primitive, RenderContext};
 use kui::style::{Color, Stroke};
 
 mod common;
@@ -158,9 +158,10 @@ fn bench_boundary_cache(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("line/cached", n), &n, |b, &n| {
             let cached = capture(n, emit_lines_fresh);
             let id = ElementId::new();
+            let capture_id = BoundaryCaptureId::next();
             iter_custom_tracked(b, &format!("boundary_cache/line/cached/{n}"), || {
                 let mut ctx = RenderContext::with_capacity(n);
-                ctx.with_repaint_boundary(id, true, |inner| {
+                ctx.with_repaint_boundary(id, capture_id, true, |inner| {
                     for p in &cached {
                         inner.add(p.clone());
                     }
@@ -180,9 +181,10 @@ fn bench_boundary_cache(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("rect/cached", n), &n, |b, &n| {
             let cached = capture(n, emit_rects_fresh);
             let id = ElementId::new();
+            let capture_id = BoundaryCaptureId::next();
             iter_custom_tracked(b, &format!("boundary_cache/rect/cached/{n}"), || {
                 let mut ctx = RenderContext::with_capacity(n);
-                ctx.with_repaint_boundary(id, true, |inner| {
+                ctx.with_repaint_boundary(id, capture_id, true, |inner| {
                     for p in &cached {
                         inner.add(p.clone());
                     }
@@ -202,9 +204,10 @@ fn bench_boundary_cache(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("path_8pt/cached", n), &n, |b, &n| {
             let cached = capture(n, emit_paths_fresh);
             let id = ElementId::new();
+            let capture_id = BoundaryCaptureId::next();
             iter_custom_tracked(b, &format!("boundary_cache/path_8pt/cached/{n}"), || {
                 let mut ctx = RenderContext::with_capacity(n);
-                ctx.with_repaint_boundary(id, true, |inner| {
+                ctx.with_repaint_boundary(id, capture_id, true, |inner| {
                     for p in &cached {
                         inner.add(p.clone());
                     }

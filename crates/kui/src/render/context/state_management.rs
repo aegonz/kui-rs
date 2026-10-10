@@ -15,7 +15,7 @@ use crate::layout::{CullStats, Point, Rect, Transform2D, Viewport};
 
 use super::super::primitives::{GroupEffect, Primitive, VectorSupersamplingPolicy};
 use super::super::property_tree::PropertyNodeRefs;
-use super::super::{BoundarySlice, PrimitiveId, PrimitiveScope};
+use super::super::{BoundaryCaptureId, BoundarySlice, PrimitiveId, PrimitiveScope};
 use super::{
     ClipRegion, PRIMITIVE_KEY_OFFSET, PRIMITIVE_KEY_PRIME, PrimitiveKeyState, PrimitiveScopeState,
     RenderContext,
@@ -110,56 +110,62 @@ impl RenderContext {
     /// without re-entering inner boundary code, so no inner annotation
     /// is emitted for that frame.
     ///
+    /// `capture_id` names the capture the emitted primitives come from
+    /// (see [`BoundaryCaptureId`]): take a new one with
+    /// [`BoundaryCaptureId::next`] whenever the primitives change, which
+    /// is every `cache_hit = false` call, and pass the same one for as
+    /// long as `f` emits the same primitives again (`cache_hit = true`).
+    ///
     /// Equivalent to
-    /// [`with_repaint_boundary_with_delta`](Self::with_repaint_boundary_with_delta)
-    /// with `replay_delta = None` — i.e. the cached primitives (if any)
+    /// [`with_repaint_boundary_slice`](Self::with_repaint_boundary_slice)
+    /// with `replay_delta = None` and its token dropped: the primitives
     /// already encode the current frame's outer transform.
     ///
     /// [rb]: crate::composites::RepaintBoundary
     pub fn with_repaint_boundary<R>(
         &mut self,
         boundary_id: ElementId,
+        capture_id: BoundaryCaptureId,
         cache_hit: bool,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.with_repaint_boundary_with_delta(boundary_id, cache_hit, None, f)
-    }
-
-    /// Wave 1 Phase 6 variant of
-    /// [`with_repaint_boundary`](Self::with_repaint_boundary) that
-    /// additionally annotates the recorded slice with an outer-transform
-    /// delta. Used by `RepaintBoundary::render` on a cache hit when the
-    /// captured-frame outer transform differs from the current frame's;
-    /// the renderer's boundary geometry-cache replay path (Phase 6.4)
-    /// reads the delta to composite cached vertex bytes under the
-    /// current position without re-tessellation. `None` is identical to
-    /// calling [`with_repaint_boundary`](Self::with_repaint_boundary).
-    pub fn with_repaint_boundary_with_delta<R>(
-        &mut self,
-        boundary_id: ElementId,
-        cache_hit: bool,
-        replay_delta: Option<Transform2D>,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        self.with_repaint_boundary_slice(boundary_id, cache_hit, replay_delta, f)
+        self.with_repaint_boundary_slice(boundary_id, capture_id, cache_hit, None, f)
             .0
     }
 
     /// Token-returning form of
-    /// [`with_repaint_boundary_with_delta`](Self::with_repaint_boundary_with_delta)
-    /// (audit D4). Returns the closure result plus a
-    /// [`BoundarySliceToken`] when a [`BoundarySlice`] was actually
-    /// recorded — `None` when slice emission was suppressed (rendered
-    /// inside a group-recording helper / another boundary, or an empty
-    /// body). An open CLIP no longer suppresses recording (audit
-    /// C-020): `pop_clip` preserves the slice as its own clipped group.
+    /// [`with_repaint_boundary`](Self::with_repaint_boundary) (audit D4),
+    /// which can also annotate the slice with an outer-transform delta.
+    ///
+    /// `replay_delta` is for a cache hit whose outer transform has moved
+    /// by a pure translation since the capture (Wave 1 Phase 6): `f`
+    /// emits the captured primitives unchanged, and the renderer draws
+    /// them `replay_delta` away from where they were captured, on every
+    /// path that draws the slice. Everything `f` emits is then taken to
+    /// sit where the boundary was captured, clip groups included, so do
+    /// not pass a delta under an open clip: capture again there, as
+    /// `RepaintBoundary` does. `None` means the primitives encode the
+    /// current frame's transform. A drift that is more than a
+    /// translation has no delta either: it is a new capture.
+    ///
+    /// Returns the closure result plus a [`BoundarySliceToken`] when a
+    /// [`BoundarySlice`] was actually recorded: `None` when slice
+    /// emission was suppressed (rendered inside a group-recording helper
+    /// / another boundary, or an empty body). An open CLIP no longer
+    /// suppresses recording (audit C-020): `pop_clip` preserves the slice
+    /// as its own clipped group.
     /// `RepaintBoundary::render` submits its `Arc<Layer>` through
     /// [`submit_boundary_layer`](Self::submit_boundary_layer) ONLY when
     /// it holds a token; tokenless boundaries render inline and the
     /// non-boundary tail diff owns their damage.
+    ///
+    /// A suppressed slice still needs its `capture_id` kept by the
+    /// producer: a later frame may record the same capture as a slice,
+    /// and that slice must carry the id of the capture it replays.
     pub fn with_repaint_boundary_slice<R>(
         &mut self,
         boundary_id: ElementId,
+        capture_id: BoundaryCaptureId,
         cache_hit: bool,
         replay_delta: Option<Transform2D>,
         f: impl FnOnce(&mut Self) -> R,
@@ -197,6 +203,7 @@ impl RenderContext {
             );
             self.boundary_slices.push(BoundarySlice {
                 boundary_id,
+                capture_id,
                 start,
                 end,
                 cache_hit,
