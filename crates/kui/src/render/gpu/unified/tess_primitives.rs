@@ -168,6 +168,10 @@ impl UnifiedRenderer {
         // merging into a surrounding pre-slice batch that carries
         // the wrong (incompatible) depth-test variant.
         let no_depth = self.tessellating_boundary_slice_no_depth;
+        // A boundary slice drawn uncached from captured-frame bytes
+        // carries its translate as a uniform override; outside such a
+        // slice this is `None` (the frame-global uniform).
+        let uniform_override = self.tessellating_boundary_slice_uniform_override;
 
         DrawBatch::push_with_depth_mode(
             batches,
@@ -176,6 +180,7 @@ impl UnifiedRenderer {
             viewport,
             is_opaque,
             no_depth,
+            uniform_override,
             start_index,
             indices.len() as u32,
         );

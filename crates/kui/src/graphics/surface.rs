@@ -4,7 +4,6 @@
 //! and swap chain for rendering to a specific window.
 
 use std::sync::Arc;
-#[cfg(feature = "metrics")]
 use std::time::Instant;
 
 use tracing::{error, warn};
@@ -22,6 +21,7 @@ use crate::render::{
     PrependedPrimitiveSource, Primitive, PrimitiveSource, UnifiedRenderer,
 };
 use crate::style::Color;
+use crate::window::LatencyProfile;
 
 /// Default clear color using Catppuccin Mocha "Base" (#1e1e2e).
 ///
@@ -54,7 +54,8 @@ pub enum SurfaceFrameStatus {
     /// This is not compositor acceptance or display completion. WGPU 30 has no
     /// portable callback for either boundary.
     Submitted,
-    /// No present submission was made because the surface was unavailable.
+    /// No present submission was made: the surface was unavailable, or the
+    /// frame had no damage.
     Skipped(SkipReason),
 }
 
@@ -62,7 +63,8 @@ pub enum SurfaceFrameStatus {
 ///
 /// With the `metrics` feature, each field holds the instant a stage finished
 /// (KUI v2 V0 FrameTimings). Without it, the struct is zero-sized and every
-/// `mark_*` call compiles to nothing, so shipping builds read no clocks.
+/// `mark_*` and `set_*` call compiles to nothing, so the stamps read no
+/// clocks in shipping builds.
 ///
 /// The struct is `#[non_exhaustive]`: its fields exist only with `metrics`,
 /// so code outside KUI builds it with [`RenderStageStamps::new`] or
@@ -141,11 +143,13 @@ impl RenderStageStamps {
     }
 
     #[inline]
-    pub(crate) fn mark_present_called(&mut self) {
+    pub(crate) fn set_present_called(&mut self, at: Instant) {
         #[cfg(feature = "metrics")]
         {
-            self.present_called = Some(Instant::now());
+            self.present_called = Some(at);
         }
+        #[cfg(not(feature = "metrics"))]
+        let _ = at;
     }
 }
 
@@ -156,27 +160,32 @@ impl RenderStageStamps {
 /// [`wgpu::Queue::present`] returns. Keeping that boundary in the outcome
 /// prevents later renderer finalization or compositor bookkeeping from
 /// inflating present-submission latency. Skipped outcomes carry only the
-/// stages reached before the skip.
+/// stages reached before the skip. The `Queue::present` return instant exists
+/// in every build: it is the FrameScheduler's presented feedback (V1-D12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceFrameOutcome {
     status: SurfaceFrameStatus,
     stamps: RenderStageStamps,
+    present_returned_at: Option<Instant>,
 }
 
 impl SurfaceFrameOutcome {
-    /// A returned `Queue::present`. Marks the present-call stage now.
+    /// A returned `Queue::present`. Reads the clock once, now, for both the
+    /// present-call stage and the presented feedback.
     ///
     /// Call this immediately after `Queue::present` returns, before any
-    /// other work (renderer finalisation, bookkeeping). The present-call
-    /// instant it stamps is `present_submission_at` (`metrics`), which feeds
-    /// the `render_thread_present_submission` span and its gated perfcheck
-    /// row, so any work in between inflates that row.
+    /// other work (renderer finalisation, bookkeeping). The instant is
+    /// `present_submission_at` (`metrics`), which feeds the
+    /// `render_thread_present_submission` span and its gated perfcheck row,
+    /// so any work in between inflates that row.
     #[inline]
     fn submitted(mut stamps: RenderStageStamps) -> Self {
-        stamps.mark_present_called();
+        let present_returned_at = Instant::now();
+        stamps.set_present_called(present_returned_at);
         Self {
             status: SurfaceFrameStatus::Submitted,
             stamps,
+            present_returned_at: Some(present_returned_at),
         }
     }
 
@@ -191,6 +200,7 @@ impl SurfaceFrameOutcome {
         Self {
             status: SurfaceFrameStatus::Skipped(reason),
             stamps,
+            present_returned_at: None,
         }
     }
 
@@ -208,6 +218,14 @@ impl SurfaceFrameOutcome {
         self.stamps
     }
 
+    /// When `Queue::present` returned, for a submitted frame. It is a lower
+    /// bound on presentation (`PresentedSource::PresentCallLowerBound`;
+    /// owner decision 7 is pending).
+    #[inline]
+    pub const fn present_returned_at(self) -> Option<Instant> {
+        self.present_returned_at
+    }
+
     /// Return the exact `Queue::present` return instant, when one exists.
     #[cfg(feature = "metrics")]
     #[inline]
@@ -215,12 +233,15 @@ impl SurfaceFrameOutcome {
         self.stamps.present_called
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    /// A scripted outcome with no stamps and no present-return instant, so
+    /// it reports no presented feedback.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn for_test(status: SurfaceFrameStatus) -> Self {
         Self {
             status,
             stamps: RenderStageStamps::new(),
+            present_returned_at: None,
         }
     }
 
@@ -230,17 +251,33 @@ impl SurfaceFrameOutcome {
         status: SurfaceFrameStatus,
         stamps: RenderStageStamps,
     ) -> Self {
-        Self { status, stamps }
+        let present_returned_at = match status {
+            SurfaceFrameStatus::Submitted => stamps.present_called,
+            SurfaceFrameStatus::Skipped(_) => None,
+        };
+        Self {
+            status,
+            stamps,
+            present_returned_at,
+        }
     }
 
-    #[cfg(all(test, feature = "metrics"))]
+    /// A scripted returned present whose `Queue::present` returned at
+    /// `present_returned_at`. It reports presented feedback, as a real
+    /// present does; the `testing` loop harness uses it for that.
+    #[cfg(any(test, feature = "testing"))]
     #[inline]
-    pub(crate) const fn submitted_at(present_submission_at: Instant) -> Self {
+    pub(crate) const fn submitted_at(present_returned_at: Instant) -> Self {
+        #[cfg_attr(not(feature = "metrics"), allow(unused_mut))]
         let mut stamps = RenderStageStamps::new();
-        stamps.present_called = Some(present_submission_at);
+        #[cfg(feature = "metrics")]
+        {
+            stamps.present_called = Some(present_returned_at);
+        }
         Self {
             status: SurfaceFrameStatus::Submitted,
             stamps,
+            present_returned_at: Some(present_returned_at),
         }
     }
 }
@@ -251,10 +288,14 @@ impl SurfaceFrameOutcome {
 /// skip is worth one re-produce request (the frame's content would
 /// otherwise be lost until an unrelated event), while an [`Occluded`]
 /// skip is not — the OS will not present an invisible window, and the
-/// un-occlude event already triggers a full-damage re-render.
+/// un-occlude event already triggers a full-damage re-render. An
+/// [`EmptyDamage`] skip is not a failure at all: nothing changed, so the
+/// screen is current, no re-produce is owed, and it ends a failure episode
+/// as a present does.
 ///
 /// [`Transient`]: SkipReason::Transient
 /// [`Occluded`]: SkipReason::Occluded
+/// [`EmptyDamage`]: SkipReason::EmptyDamage
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     /// The OS reports the window as not visible; presenting is pointless
@@ -265,6 +306,10 @@ pub enum SkipReason {
     /// validation failure. A retry against the recovered surface can
     /// succeed.
     Transient,
+    /// The frame's damage was empty: nothing changed on screen, so it was
+    /// neither rendered nor presented (V1-D14). Not a failure: no retry is
+    /// owed.
+    EmptyDamage,
 }
 
 impl SurfaceFrameStatus {
@@ -358,6 +403,28 @@ pub(crate) fn select_present_mode(
     }
 }
 
+/// How a surface turns a requested present mode into its configured mode
+/// and frame latency (V1-D13, V1-D15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresentPolicy {
+    latency_profile: LatencyProfile,
+    /// The devtools present-mode override. It wins over every request.
+    #[cfg(feature = "devtools")]
+    forced: Option<crate::devtools::PresentModeOverride>,
+}
+
+impl PresentPolicy {
+    /// The present mode and `desired_maximum_frame_latency` to configure
+    /// for `requested`.
+    fn resolve(self, requested: PresentMode) -> (PresentMode, u32) {
+        #[cfg(feature = "devtools")]
+        if let Some(forced) = self.forced {
+            return forced.present_config();
+        }
+        (requested, self.latency_profile.frame_latency(requested))
+    }
+}
+
 /// A GPU rendering surface attached to a specific window.
 ///
 /// `WindowSurface` manages the swap chain and rendering operations for a
@@ -412,13 +479,18 @@ pub(crate) fn select_present_mode(
 /// The swap chain uses:
 /// - **VSync**: `AutoVsync` mode for smooth presentation
 /// - **Format**: sRGB preferred for correct color reproduction
-/// - **Frame Latency**: 2 frames for smooth animation
+/// - **Frame latency**: [`LatencyProfile::frame_latency`] of the configured mode
 ///
 /// # Example
 ///
 /// ```ignore
 /// // Create a surface for a window
-/// let surface = WindowSurface::new(&graphics_context, window.clone());
+/// let surface = WindowSurface::new(
+///     &graphics_context,
+///     window.clone(),
+///     LatencyProfile::default(),
+///     &shader_registry,
+/// );
 ///
 /// // Handle resize (called from WindowEvent::Resized handler)
 /// surface.resize(new_width, new_height);
@@ -427,6 +499,13 @@ pub(crate) fn select_present_mode(
 /// surface.render();
 /// ```
 pub struct WindowSurface {
+    /// The drawable `acquire_frame` took ahead of its snapshot, or why that
+    /// acquire failed (V1-D12). The next render call consumes it. A resize,
+    /// a reconfigure or an empty-damage skip drops it unpresented, which
+    /// discards it back to the swapchain. Declared first so that it drops
+    /// before `surface`.
+    acquired: Option<Result<wgpu::SurfaceTexture, SkipReason>>,
+
     /// The wgpu surface representing the window's drawable area.
     ///
     /// The surface is the connection between wgpu and the windowing system,
@@ -477,6 +556,10 @@ pub struct WindowSurface {
     /// and exposed via `available_present_modes()` so `WindowTask` can call
     /// `select_present_mode` without duplicating policy.
     available_present_modes: Vec<PresentMode>,
+
+    /// Turns a requested present mode into the configured mode and frame
+    /// latency (V1-D13, V1-D15).
+    present_policy: PresentPolicy,
 
     /// Reusable storage for sparse retained DisplayList replay.
     display_list_replay_scratch: DisplayListReplayScratch,
@@ -650,12 +733,12 @@ impl RetainedRenderScratch {
         self.shifted_slices.reserve(boundary_slices.len());
         let shift = self.clear_primitives.len();
         for slice in boundary_slices {
+            // Only the range moves. The slice stays the same boundary,
+            // the same capture and the same annotation.
             self.shifted_slices.push(BoundarySlice {
-                boundary_id: slice.boundary_id,
                 start: slice.start + shift,
                 end: slice.end + shift,
-                cache_hit: slice.cache_hit,
-                replay_delta: slice.replay_delta,
+                ..*slice
             });
         }
     }
@@ -683,7 +766,9 @@ impl WindowSurface {
     ///
     /// * `context` - The shared graphics context
     /// * `window` - The window to create a surface for (wrapped in `Arc`)
-    /// * `low_latency` - If true, prefer Mailbox/Immediate present modes
+    /// * `latency_profile` - Picks low-latency present modes and the frame latency
+    /// * `shader_registry` - The app's registered user shaders; the
+    ///   surface's renderer compiles one pipeline per shader
     ///
     /// # Surface Format Selection
     ///
@@ -699,14 +784,20 @@ impl WindowSurface {
     ///
     /// ```ignore
     /// let window = Arc::new(event_loop.create_window(attrs)?);
-    /// let surface = WindowSurface::new(&context, window, false);
+    /// let surface = WindowSurface::new(
+    ///     &context,
+    ///     window,
+    ///     LatencyProfile::default(),
+    ///     &shader_registry,
+    /// );
     /// ```
     pub fn new(
         context: &GraphicsContext,
         window: Arc<Window>,
-        low_latency: bool,
+        latency_profile: LatencyProfile,
         shader_registry: &crate::render::ShaderRegistry,
     ) -> Self {
+        let low_latency = latency_profile.low_latency_present_mode();
         let size = window.inner_size();
 
         // Query display capabilities before moving `window` into create_surface.
@@ -744,9 +835,31 @@ impl WindowSurface {
         let supports_immediate = caps.present_modes.contains(&PresentMode::Immediate);
         let available_present_modes = caps.present_modes.clone();
 
-        // Select present mode based on low-latency preference and display caps.
-        let present_mode =
-            select_present_mode(&caps.present_modes, low_latency, safe_for_immediate);
+        // Select the present mode from the low-latency preference and the
+        // display caps, then take its frame latency from the latency
+        // profile (V1-D13). A devtools present-mode override wins over both
+        // (V1-D15).
+        let present_policy = PresentPolicy {
+            latency_profile,
+            #[cfg(feature = "devtools")]
+            forced: crate::devtools::PresentModeOverride::from_env().filter(|forced| {
+                let supported = caps.present_modes.contains(&forced.present_config().0);
+                if supported {
+                    warn!(?forced, "devtools present-mode override active");
+                } else {
+                    warn!(
+                        ?forced,
+                        "devtools present-mode override names a mode this surface does not advertise; ignoring it"
+                    );
+                }
+                supported
+            }),
+        };
+        let (present_mode, frame_latency) = present_policy.resolve(select_present_mode(
+            &caps.present_modes,
+            low_latency,
+            safe_for_immediate,
+        ));
 
         let (surface_usage, retained_presentation) = surface_usage_for_caps(caps.usages);
         if !retained_presentation {
@@ -777,8 +890,9 @@ impl WindowSurface {
             alpha_mode: caps.alpha_modes[0],
             // No additional view formats needed
             view_formats: vec![],
-            // Allow up to 2 frames in flight for smooth animation
-            desired_maximum_frame_latency: 2,
+            // Frame latency from the latency profile (V1-D13): 1 under
+            // vsync, 2 under Immediate until the owner's reading.
+            desired_maximum_frame_latency: frame_latency,
         };
 
         surface.configure(&context.device, &config);
@@ -793,6 +907,7 @@ impl WindowSurface {
         );
 
         Self {
+            acquired: None,
             surface,
             config,
             device: context.device.clone(),
@@ -802,6 +917,7 @@ impl WindowSurface {
             retained_presentation,
             supports_immediate,
             available_present_modes,
+            present_policy,
             display_list_replay_scratch: DisplayListReplayScratch::new(),
             retained_render_scratch: RetainedRenderScratch::new(),
         }
@@ -853,6 +969,7 @@ impl WindowSurface {
     pub fn resize(&mut self, width: u32, height: u32) {
         // Ignore zero-sized resize (happens when window is minimized)
         if width > 0 && height > 0 {
+            self.acquired = None;
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
@@ -888,21 +1005,26 @@ impl WindowSurface {
         self.config.format
     }
 
-    /// Switch the present mode of a live surface without recreating it.
+    /// Apply a requested present mode, at the frame latency its
+    /// [`LatencyProfile`] gives it (V1-D13).
     ///
-    /// Used when the window crosses onto a monitor with different
-    /// capabilities (e.g. M-series internal ProMotion → external 60 Hz panel).
-    /// `wgpu::Surface::configure` is safe to call mid-frame: it tears down
-    /// the current swap chain and rebuilds it with the new config.
-    ///
-    /// No-op if the requested mode equals the current `present_mode`.
-    pub fn reconfigure_present_mode(&mut self, new_mode: PresentMode) {
-        if self.config.present_mode == new_mode {
-            return;
+    /// Returns whether the surface was reconfigured. A change of mode or
+    /// latency reconfigures the swapchain and drops the retained frame; an
+    /// unchanged configuration is a no-op. In devtools builds a
+    /// `KUI_PRESENT_MODE_OVERRIDE` wins over the request.
+    pub fn reconfigure_present_mode(&mut self, requested: PresentMode) -> bool {
+        let (present_mode, frame_latency) = self.present_policy.resolve(requested);
+        if self.config.present_mode == present_mode
+            && self.config.desired_maximum_frame_latency == frame_latency
+        {
+            return false;
         }
-        self.config.present_mode = new_mode;
+        self.acquired = None;
+        self.config.present_mode = present_mode;
+        self.config.desired_maximum_frame_latency = frame_latency;
         self.surface.configure(&self.device, &self.config);
         self.retained_frame = None;
+        true
     }
 
     /// Current configured present mode. Exposed for diagnostics and so the
@@ -971,6 +1093,7 @@ impl WindowSurface {
     /// ```
     pub fn render(&mut self) -> SurfaceFrameOutcome {
         self.retained_frame = None;
+        self.acquired = None;
 
         // Acquire the next frame from the swap chain
         let frame = match self.surface.get_current_texture() {
@@ -1215,11 +1338,20 @@ impl WindowSurface {
         boundary_slices: &[BoundarySlice],
         mut stamps: RenderStageStamps,
     ) -> SurfaceFrameOutcome {
-        let frame = match self.acquire_next_frame() {
-            Ok(frame) => frame,
-            Err(reason) => return SurfaceFrameOutcome::skipped_with(reason, stamps),
+        // Use the drawable `acquire_frame` held for this frame (V1-D12), or
+        // acquire now, once: a rider still on the snapshot after the loop's
+        // late-rider rounds reconfigured the surface and dropped it.
+        let frame = match self.acquired.take() {
+            Some(Ok(frame)) => frame,
+            Some(Err(reason)) => return SurfaceFrameOutcome::skipped_with(reason, stamps),
+            None => match self.acquire_next_frame() {
+                Ok(frame) => {
+                    stamps.mark_acquired();
+                    frame
+                }
+                Err(reason) => return SurfaceFrameOutcome::skipped_with(reason, stamps),
+            },
         };
-        stamps.mark_acquired();
 
         let encoder = self
             .device
@@ -1276,6 +1408,45 @@ impl WindowSurface {
                 Err(SkipReason::Transient)
             }
         }
+    }
+
+    /// Acquire the drawable for the next frame ahead of its snapshot
+    /// (V1-D12). Under Fifo this blocks until the swapchain frees a
+    /// drawable. The drawable, or the reason the acquire failed, is held for
+    /// the next render call. A held one makes this a no-op. `stamps` gets
+    /// the acquire stage.
+    pub(crate) fn acquire_frame(&mut self, stamps: &mut RenderStageStamps) {
+        if self.acquired.is_some() {
+            return;
+        }
+        let acquired = self.acquire_next_frame();
+        if acquired.is_ok() {
+            stamps.mark_acquired();
+        }
+        self.acquired = Some(acquired);
+    }
+
+    /// Take the reason a held acquire failed, if it did.
+    pub(crate) fn take_acquire_failure(&mut self) -> Option<SkipReason> {
+        let Some(Err(reason)) = self.acquired.as_ref() else {
+            return None;
+        };
+        let reason = *reason;
+        self.acquired = None;
+        Some(reason)
+    }
+
+    /// Drop a held drawable without presenting it. wgpu discards it back to
+    /// the swapchain.
+    pub(crate) fn discard_acquired(&mut self) {
+        self.acquired = None;
+    }
+
+    /// Tell the renderer about a frame that was consumed but not rendered (a
+    /// failed acquire, or empty damage), so that it drops the retained
+    /// geometry of every boundary that frame re-captured.
+    pub(crate) fn note_skipped_frame(&mut self, boundary_slices: &[BoundarySlice]) {
+        self.renderer.note_skipped_frame(boundary_slices);
     }
 
     /// Fast path: no retained scratch texture. Clears the swap-chain
@@ -1436,6 +1607,18 @@ impl WindowSurface {
     /// allowing accurate text measurement during layout.
     pub fn text_measurer(&self) -> crate::text::TextMeasurer {
         self.renderer.text_measurer()
+    }
+
+    /// Begin the render stage of the frame about to be rendered (V1-D18):
+    /// boundary population in it is bounded by `budget`, the render-stage
+    /// budget r(T) of its refresh period, counted from `started`, the
+    /// instant the render thread took the frame (PF-15).
+    pub(crate) fn begin_render_stage(
+        &mut self,
+        budget: std::time::Duration,
+        started: Option<std::time::Instant>,
+    ) {
+        self.renderer.begin_render_stage(budget, started);
     }
 
     /// Tag this frame's timed passes with `frame_id` (`gpu-timing`).
@@ -1890,6 +2073,7 @@ mod tests {
         ];
         let slices = vec![BoundarySlice {
             boundary_id: ElementId::from_raw(7),
+            capture_id: crate::render::BoundaryCaptureId::next(),
             start: 1,
             end: 3,
             cache_hit: true,
@@ -1909,6 +2093,54 @@ mod tests {
 
         assert_eq!(owned_stream, borrowed_stream);
         assert_eq!(scratch.shifted_slices(), &borrowed_slices[..]);
+    }
+
+    /// PF-1: shifting a slice past the damage clears moves its range and
+    /// nothing else. In particular it stays the same capture: the renderer
+    /// validates its retained geometry against the slice's capture id.
+    #[test]
+    fn shifted_slices_keep_everything_but_their_range() {
+        use crate::interaction::ElementId;
+        use crate::layout::Transform2D;
+        use crate::render::BoundaryCaptureId;
+
+        let mut damage = DamageRegion::new();
+        damage.mark_rect(Rect::from_xywh(4.0, 8.0, 16.0, 20.0));
+        damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
+        let mut scratch = RetainedRenderScratch::new();
+        scratch.prepare_sparse_damage(&damage, 2.0);
+        let shift = scratch.clear_primitives().len();
+        assert_eq!(shift, 2);
+
+        let slices = [
+            BoundarySlice {
+                boundary_id: ElementId::from_raw(7),
+                capture_id: BoundaryCaptureId::next(),
+                start: 0,
+                end: 2,
+                cache_hit: true,
+                replay_delta: Some(Transform2D::translate(5.0, 6.0)),
+            },
+            BoundarySlice {
+                boundary_id: ElementId::from_raw(8),
+                capture_id: BoundaryCaptureId::next(),
+                start: 2,
+                end: 3,
+                cache_hit: false,
+                replay_delta: None,
+            },
+        ];
+        scratch.set_shifted_slices(&slices);
+
+        let expected: Vec<BoundarySlice> = slices
+            .iter()
+            .map(|slice| BoundarySlice {
+                start: slice.start + shift,
+                end: slice.end + shift,
+                ..*slice
+            })
+            .collect();
+        assert_eq!(scratch.shifted_slices(), expected.as_slice());
     }
 
     #[test]
@@ -1981,9 +2213,65 @@ mod tests {
     #[test]
     fn render_stage_stamps_are_zero_sized_without_metrics() {
         assert_eq!(std::mem::size_of::<RenderStageStamps>(), 0);
+        // The tuple has the alignment padding between the two fields, which
+        // a plain sum of their sizes leaves out.
+        assert!(
+            std::mem::size_of::<SurfaceFrameOutcome>()
+                <= std::mem::size_of::<(SurfaceFrameStatus, Option<Instant>)>(),
+            "without metrics an outcome carries only its status and the present-return instant"
+        );
+    }
+
+    #[test]
+    fn present_policy_takes_frame_latency_from_the_latency_profile() {
+        let policy = PresentPolicy {
+            latency_profile: LatencyProfile::LowLatency120Hz,
+            #[cfg(feature = "devtools")]
+            forced: None,
+        };
+        assert_eq!(policy.resolve(PresentMode::Fifo), (PresentMode::Fifo, 1));
         assert_eq!(
-            std::mem::size_of::<SurfaceFrameOutcome>(),
-            std::mem::size_of::<SurfaceFrameStatus>()
+            policy.resolve(PresentMode::Immediate),
+            (PresentMode::Immediate, 2)
+        );
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn a_devtools_override_wins_over_the_requested_mode() {
+        use crate::devtools::PresentModeOverride;
+
+        let forced = |forced| PresentPolicy {
+            latency_profile: LatencyProfile::LowLatency120Hz,
+            forced: Some(forced),
+        };
+        assert_eq!(
+            forced(PresentModeOverride::FifoLatency1).resolve(PresentMode::Immediate),
+            (PresentMode::Fifo, 1)
+        );
+        assert_eq!(
+            forced(PresentModeOverride::Immediate).resolve(PresentMode::Fifo),
+            (PresentMode::Immediate, 1)
+        );
+    }
+
+    #[test]
+    fn a_submitted_outcome_carries_its_present_return_instant_and_skips_do_not() {
+        let outcome = SurfaceFrameOutcome::submitted(RenderStageStamps::new());
+        let at = outcome
+            .present_returned_at()
+            .expect("a returned present has an instant");
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            outcome.stamps().present_called,
+            Some(at),
+            "the Presented feedback and the PresentCalled stamp share one clock read"
+        );
+        #[cfg(not(feature = "metrics"))]
+        let _ = at;
+        assert_eq!(
+            SurfaceFrameOutcome::skipped(SkipReason::Transient).present_returned_at(),
+            None
         );
     }
 }

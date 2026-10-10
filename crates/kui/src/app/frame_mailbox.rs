@@ -3,24 +3,37 @@
 //! The UI (tokio) thread produces a [`FrameSnapshot`] per frame and
 //! [`publishes`](FrameMailbox::publish) it without ever blocking on the GPU.
 //! The dedicated render thread parks in
-//! [`wait_for_snapshot`](FrameMailbox::wait_for_snapshot) until a snapshot is
-//! available, then composites it. The slot holds at most one snapshot:
+//! [`wait_for_publication`](FrameMailbox::wait_for_publication) until a
+//! snapshot is published, applies its surface riders, acquires a drawable,
+//! then takes the newest snapshot with
+//! [`take_latest_settled`](FrameMailbox::take_latest_settled), or with
+//! [`take_latest`](FrameMailbox::take_latest) once its late-rider rounds
+//! are spent. The slot holds at most one snapshot:
 //! publishing while one is already queued drops the older one (latest-wins),
 //! so a fast producer never grows an unbounded backlog and the render thread
 //! always presents the freshest frame. One-shot surface mutations riding a
 //! displaced frame (resize / present mode / forced full damage) fold into
 //! the surviving snapshot — they were `take()`n from the producer, so the
-//! overwrite is their only chance to reach the render thread. With
-//! `metrics`, the displaced frame's consumed input is folded into the
-//! survivor's FrameTimings too, because the survivor is the frame that
-//! shows that input.
+//! overwrite is their only chance to reach the render thread. The render
+//! thread moves the reconfiguring riders (present mode, resize) off the
+//! pending snapshot with
+//! [`take_surface_riders`](FrameMailbox::take_surface_riders) before it
+//! acquires, and with
+//! [`take_latest_settled`](FrameMailbox::take_latest_settled) when one
+//! arrives during the configure or the acquire, so a fold only ever carries
+//! riders not yet applied. With `metrics`, the displaced frame's consumed
+//! input is folded into the survivor's FrameTimings too, because the
+//! survivor is the frame that shows that input.
 //!
 //! Shutdown is cooperative: [`shutdown`](FrameMailbox::shutdown) flips a flag
 //! and wakes any parked consumer so its loop can exit.
 
 use std::sync::{Condvar, Mutex};
 
-use crate::render::FrameSnapshot;
+use wgpu::PresentMode;
+
+use crate::layout::Size;
+use crate::render::{FrameSnapshot, PendingWindowGeometry};
 
 /// Mutex-guarded mailbox state.
 struct Inner {
@@ -31,6 +44,11 @@ struct Inner {
     /// Last published id for this mailbox's cumulative forward-span metric.
     #[cfg(feature = "metrics")]
     last_published_frame_id: Option<u64>,
+    /// The frame `wait_for_publication` last reported, so that
+    /// `take_latest` can tell whether a newer publication displaced it
+    /// meanwhile.
+    #[cfg(feature = "metrics")]
+    awaited_frame_id: Option<u64>,
 }
 
 /// Maximum spent snapshot shells retained for buffer recycling (audit
@@ -38,6 +56,49 @@ struct Inner {
 /// recorded, one queued, one being submitted for present); a burst beyond that
 /// drops shells rather than hoarding their capacity.
 const SHELL_POOL_CAP: usize = 3;
+
+/// The riders that reconfigure the surface: a present-mode change and a
+/// resize (V1-D12).
+///
+/// [`FrameMailbox::take_surface_riders`] moves them off the pending
+/// publication, so the render thread applies them before it acquires a
+/// drawable. `force_full_damage` is not one: it does not reconfigure, so it
+/// stays on the snapshot unless a taken resize subsumes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceRiders {
+    /// The present mode to reconfigure to, if any.
+    pub present_mode: Option<PresentMode>,
+    /// The resize to apply, if any.
+    pub pending_geometry: Option<PendingWindowGeometry>,
+    /// The publication's viewport. A present-mode change forces full damage
+    /// over it.
+    pub viewport: Size,
+}
+
+impl SurfaceRiders {
+    /// Whether a reconfiguring rider (a present mode or a resize) rides
+    /// `snapshot`. Applying one configures the surface, which drops a held
+    /// drawable.
+    pub const fn ride(snapshot: &FrameSnapshot) -> bool {
+        snapshot.present_mode.is_some() || snapshot.pending_geometry.is_some()
+    }
+
+    /// Move the reconfiguring riders off `snapshot`.
+    ///
+    /// `force_full_damage` stays unless a resize is taken: the resize forces
+    /// full damage for its new viewport and subsumes it, as in V0.
+    pub fn take_from(snapshot: &mut FrameSnapshot) -> Self {
+        let pending_geometry = snapshot.pending_geometry.take();
+        if pending_geometry.is_some() {
+            snapshot.force_full_damage = None;
+        }
+        Self {
+            present_mode: snapshot.present_mode.take(),
+            pending_geometry,
+            viewport: snapshot.viewport,
+        }
+    }
+}
 
 /// Latest-wins, single-slot frame handoff shared as an `Arc` between the
 /// UI thread (producer) and the render thread (consumer).
@@ -65,6 +126,8 @@ impl FrameMailbox {
                 shutdown: false,
                 #[cfg(feature = "metrics")]
                 last_published_frame_id: None,
+                #[cfg(feature = "metrics")]
+                awaited_frame_id: None,
             }),
             available: Condvar::new(),
             shell_pool: Mutex::new(Vec::new()),
@@ -174,32 +237,101 @@ impl FrameMailbox {
         self.shell_pool.lock().expect("shell pool poisoned").pop()
     }
 
-    /// Block until a frame is available or shutdown is requested.
+    /// Block until a publication is pending or shutdown is requested,
+    /// without taking it (V1-D12).
     ///
-    /// Returns the queued frame (clearing the slot), or `None` once
-    /// [`shutdown`](Self::shutdown) has been called so the consumer loop
-    /// can exit. The consumer parks here with zero CPU between frames.
-    pub fn wait_for_snapshot(&self) -> Option<FrameSnapshot> {
+    /// Returns `true` when a frame is pending. The render thread then
+    /// applies its surface riders ([`Self::take_surface_riders`]), acquires
+    /// a drawable, and only afterwards takes the newest publication: with
+    /// [`Self::take_latest_settled`], which hands back a rider published
+    /// meanwhile instead, and with [`Self::take_latest`] once the
+    /// late-rider rounds are spent. A frame published while the acquire
+    /// blocked is therefore the one presented. Returns `false` once
+    /// shutdown is requested and the slot is empty; a frame published
+    /// before shutdown is still reported first. The consumer parks here
+    /// with zero CPU between frames.
+    pub fn wait_for_publication(&self) -> bool {
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
         loop {
-            if let Some(snapshot) = inner.slot.take() {
-                return Some(snapshot);
+            if let Some(frame_id) = inner.slot.as_ref().map(|pending| pending.frame_id) {
+                #[cfg(feature = "metrics")]
+                {
+                    inner.awaited_frame_id = Some(frame_id);
+                }
+                #[cfg(not(feature = "metrics"))]
+                let _ = frame_id;
+                return true;
             }
             if inner.shutdown {
-                return None;
+                return false;
             }
             inner = self.available.wait(inner).expect("frame mailbox poisoned");
         }
     }
 
-    /// Take the queued frame without blocking, or `None` if the slot is
-    /// empty. Ignores shutdown. The self-drive render loop (Phase 4) polls
-    /// this each vsync; until then it is exercised only by tests, hence the
-    /// allow.
-    #[allow(dead_code)]
+    /// Take the newest publication without blocking, or `None` if the slot
+    /// is empty. Ignores shutdown.
+    ///
+    /// With `metrics`, it sets `FrameTimings::swapped_after_acquire` when
+    /// the frame taken is not the one [`Self::wait_for_publication`]
+    /// reported: a newer publication displaced it while the render thread
+    /// acquired.
     pub fn take_latest(&self) -> Option<FrameSnapshot> {
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
-        inner.slot.take()
+        Self::take_locked(&mut inner)
+    }
+
+    /// Take the newest publication once no reconfiguring rider rides it
+    /// (V1-D12).
+    ///
+    /// `Ok(Some(snapshot))` is the newest publication, and it carries no
+    /// present-mode or resize rider, so it renders into the surface
+    /// configuration the held drawable came from: that is the loop's
+    /// surface-generation check. `Err(riders)`: the newest publication
+    /// carries riders published during the last configure or acquire. They
+    /// are moved off it, as [`Self::take_surface_riders`] does, and it stays
+    /// pending: apply them, acquire again, and call this again. `Ok(None)`:
+    /// nothing is pending. A take marks `swapped_after_acquire` as
+    /// [`Self::take_latest`] does, against the frame
+    /// [`Self::wait_for_publication`] reported.
+    pub fn take_latest_settled(&self) -> Result<Option<FrameSnapshot>, SurfaceRiders> {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        if let Some(pending) = inner.slot.as_mut()
+            && SurfaceRiders::ride(pending)
+        {
+            return Err(SurfaceRiders::take_from(pending));
+        }
+        Ok(Self::take_locked(&mut inner))
+    }
+
+    /// Take the slot under the caller's lock, marking the swap (`metrics`).
+    fn take_locked(inner: &mut Inner) -> Option<FrameSnapshot> {
+        #[cfg(feature = "metrics")]
+        let awaited = inner.awaited_frame_id.take();
+        #[cfg_attr(not(feature = "metrics"), allow(unused_mut))]
+        let mut taken = inner.slot.take();
+        #[cfg(feature = "metrics")]
+        if let (Some(snapshot), Some(awaited)) = (taken.as_mut(), awaited) {
+            snapshot.timings.swapped_after_acquire = snapshot.frame_id != awaited;
+        }
+        taken
+    }
+
+    /// Move the pending publication's surface riders off it (V1-D12).
+    ///
+    /// The render thread applies them (present mode, resize) before it
+    /// acquires. Empty riders when nothing is pending.
+    ///
+    /// Moved, not copied: the composite never applies a taken rider again,
+    /// which would configure twice and drop the new drawable, and a
+    /// publication that displaces this one folds nothing already applied.
+    /// A rider published after this call rides the newer snapshot.
+    pub fn take_surface_riders(&self) -> SurfaceRiders {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        inner
+            .slot
+            .as_mut()
+            .map_or_else(SurfaceRiders::default, SurfaceRiders::take_from)
     }
 
     /// Request shutdown and wake any parked consumer so it observes the
@@ -564,70 +696,6 @@ mod tests {
     }
 
     #[test]
-    fn blocked_consumer_wakes_on_publish() {
-        let mailbox = Arc::new(FrameMailbox::new());
-        let consumer = Arc::clone(&mailbox);
-
-        // Channel lets the consumer report what it received back to the
-        // test thread without a shared mutex.
-        let (tx, rx) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let received = consumer.wait_for_snapshot();
-            tx.send(received.map(|s| s.frame_id)).unwrap();
-        });
-
-        // The consumer should still be parked (nothing published yet).
-        assert!(
-            rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "consumer must block while the slot is empty",
-        );
-
-        publish(&mailbox, snapshot(42));
-        let got = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("consumer must wake and report after publish");
-        assert_eq!(got, Some(42));
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn shutdown_wakes_blocked_consumer_with_none() {
-        let mailbox = Arc::new(FrameMailbox::new());
-        let consumer = Arc::clone(&mailbox);
-
-        let (tx, rx) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let received = consumer.wait_for_snapshot();
-            tx.send(received.map(|s| s.frame_id)).unwrap();
-        });
-
-        assert!(
-            rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "consumer must block before shutdown",
-        );
-
-        mailbox.shutdown();
-        let got = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("shutdown must wake the parked consumer");
-        assert_eq!(
-            got, None,
-            "a shutdown wake must return None so the loop exits"
-        );
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn wait_after_shutdown_returns_none_immediately() {
-        let mailbox = FrameMailbox::new();
-        mailbox.shutdown();
-        assert!(
-            mailbox.wait_for_snapshot().is_none(),
-            "wait must return None once shutdown is latched",
-        );
-    }
-
-    #[test]
     #[cfg(feature = "metrics")]
     fn publish_after_shutdown_is_rejected_without_entering_delivery_population() {
         let mailbox = FrameMailbox::new();
@@ -650,7 +718,7 @@ mod tests {
         assert_eq!(rejected.present_mode, Some(PresentMode::Immediate));
         assert_eq!(rejected.force_full_damage, Some(FullDamageReason::Surface));
         assert_eq!(rejected.published_at, Some(published_at));
-        assert!(mailbox.wait_for_snapshot().is_none());
+        assert!(!mailbox.wait_for_publication());
         let metrics = collector.collect_present_submission_metrics();
         assert_eq!(metrics.published_frame_count, 0);
         assert_eq!(metrics.published_frame_id_span, 0);
@@ -658,24 +726,6 @@ mod tests {
         assert_eq!(metrics.present_submission_count, 0);
         assert_eq!(metrics.present_submission_failure_count, 0);
         assert_eq!(metrics.inflight_frame_count, 0);
-    }
-
-    #[test]
-    fn pending_frame_is_drained_before_shutdown_none() {
-        // A frame published before shutdown is still delivered: the take
-        // branch is checked before the shutdown branch in the wait loop.
-        let mailbox = FrameMailbox::new();
-        publish(&mailbox, snapshot(9));
-        mailbox.shutdown();
-        assert_eq!(
-            mailbox.wait_for_snapshot().map(|s| s.frame_id),
-            Some(9),
-            "a queued frame must drain even after shutdown is requested",
-        );
-        assert!(
-            mailbox.wait_for_snapshot().is_none(),
-            "once drained, shutdown takes over and returns None",
-        );
     }
 
     #[test]
@@ -830,5 +880,238 @@ mod tests {
         let mut shell = snapshot(1);
         shell.timings = kui_frame::timings::FrameTimings::new(1);
         mailbox.recycle_shell(shell);
+    }
+
+    #[test]
+    fn wait_for_publication_reports_a_pending_frame_without_taking_it() {
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(3));
+        assert!(mailbox.wait_for_publication());
+        assert!(
+            mailbox.wait_for_publication(),
+            "waiting does not consume the publication"
+        );
+        assert_eq!(mailbox.take_latest().map(|s| s.frame_id), Some(3));
+    }
+
+    #[test]
+    fn a_blocked_waiter_wakes_on_publish() {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let consumer = Arc::clone(&mailbox);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            tx.send(consumer.wait_for_publication()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the waiter must block while the slot is empty",
+        );
+        publish(&mailbox, snapshot(42));
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("the waiter wakes after publish")
+        );
+        handle.join().unwrap();
+        assert_eq!(
+            mailbox.take_latest().map(|s| s.frame_id),
+            Some(42),
+            "the woken waiter did not take the frame"
+        );
+    }
+
+    #[test]
+    fn shutdown_wakes_a_blocked_waiter_with_false() {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let consumer = Arc::clone(&mailbox);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            tx.send(consumer.wait_for_publication()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        mailbox.shutdown();
+        assert!(
+            !rx.recv_timeout(Duration::from_secs(5))
+                .expect("shutdown must wake the parked waiter"),
+            "a shutdown wake with an empty slot returns false so the loop exits"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn wait_after_shutdown_returns_false_immediately() {
+        let mailbox = FrameMailbox::new();
+        mailbox.shutdown();
+        assert!(!mailbox.wait_for_publication());
+    }
+
+    #[test]
+    fn a_frame_pending_at_shutdown_is_reported_before_false() {
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(9));
+        mailbox.shutdown();
+        assert!(
+            mailbox.wait_for_publication(),
+            "a queued frame drains even after shutdown is requested"
+        );
+        assert_eq!(mailbox.take_latest().map(|s| s.frame_id), Some(9));
+        assert!(
+            !mailbox.wait_for_publication(),
+            "once drained, shutdown takes over"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_frame_published_between_wait_and_take_is_marked_swapped() {
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(1));
+        assert!(mailbox.wait_for_publication());
+        // The render thread acquires here; the UI thread publishes meanwhile.
+        publish(&mailbox, snapshot(2));
+        let taken = mailbox.take_latest().expect("frame 2");
+        assert_eq!(taken.frame_id, 2);
+        assert!(taken.timings.swapped_after_acquire);
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_awaited_frame_is_not_marked_swapped() {
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(1));
+        assert!(mailbox.wait_for_publication());
+        assert!(
+            !mailbox
+                .take_latest()
+                .expect("frame 1")
+                .timings
+                .swapped_after_acquire
+        );
+        publish(&mailbox, snapshot(2));
+        assert!(
+            !mailbox
+                .take_latest()
+                .expect("frame 2")
+                .timings
+                .swapped_after_acquire,
+            "a take with no wait before it compares against nothing"
+        );
+    }
+
+    #[test]
+    fn taken_surface_riders_are_not_delivered_again() {
+        let mailbox = FrameMailbox::new();
+        let mut first = snapshot(1);
+        first.viewport = Size::new(320.0, 240.0);
+        first.pending_geometry = Some(test_geometry(320, 240));
+        first.present_mode = Some(PresentMode::Fifo);
+        publish(&mailbox, first);
+
+        let riders = mailbox.take_surface_riders();
+        assert_eq!(riders.pending_geometry, Some(test_geometry(320, 240)));
+        assert_eq!(riders.present_mode, Some(PresentMode::Fifo));
+        assert_eq!(riders.viewport, Size::new(320.0, 240.0));
+        let again = mailbox.take_surface_riders();
+        assert!(
+            again.pending_geometry.is_none() && again.present_mode.is_none(),
+            "riders are moved out, so a second take finds none"
+        );
+        let taken = mailbox.take_latest().expect("frame 1");
+        assert_eq!(
+            taken.pending_geometry, None,
+            "the composite never re-applies a taken rider"
+        );
+        assert_eq!(taken.present_mode, None);
+    }
+
+    #[test]
+    fn forced_full_damage_stays_unless_a_taken_resize_subsumes_it() {
+        let mut mode_change = snapshot(1);
+        mode_change.present_mode = Some(PresentMode::Fifo);
+        mode_change.force_full_damage = Some(FullDamageReason::InitialFrame);
+        let riders = SurfaceRiders::take_from(&mut mode_change);
+        assert_eq!(riders.present_mode, Some(PresentMode::Fifo));
+        assert_eq!(
+            mode_change.force_full_damage,
+            Some(FullDamageReason::InitialFrame),
+            "forced full damage does not reconfigure, so it stays on the snapshot"
+        );
+
+        let mut resize = snapshot(2);
+        resize.pending_geometry = Some(test_geometry(320, 240));
+        resize.force_full_damage = Some(FullDamageReason::InitialFrame);
+        let riders = SurfaceRiders::take_from(&mut resize);
+        assert_eq!(riders.pending_geometry, Some(test_geometry(320, 240)));
+        assert_eq!(
+            resize.force_full_damage, None,
+            "the resize forces full damage for its viewport and subsumes it, as in V0"
+        );
+    }
+
+    #[test]
+    fn a_publication_displacing_taken_riders_folds_nothing_stale() {
+        let mailbox = FrameMailbox::new();
+        let mut first = snapshot(1);
+        first.pending_geometry = Some(test_geometry(320, 240));
+        publish(&mailbox, first);
+        assert!(mailbox.take_surface_riders().pending_geometry.is_some());
+        // The UI thread publishes while the render thread configures.
+        let displaced = publish(&mailbox, snapshot(2)).expect("frame 1 was pending");
+        assert_eq!(displaced.frame_id, 1);
+        let taken = mailbox.take_latest().expect("frame 2");
+        assert_eq!(taken.frame_id, 2);
+        assert_eq!(
+            taken.pending_geometry, None,
+            "the resize already applied is not folded into frame 2"
+        );
+        // A rider published after the take still arrives.
+        let mut third = snapshot(3);
+        third.pending_geometry = Some(test_geometry(640, 480));
+        publish(&mailbox, third);
+        assert_eq!(
+            mailbox.take_surface_riders().pending_geometry,
+            Some(test_geometry(640, 480))
+        );
+    }
+
+    #[test]
+    fn a_settled_take_hands_back_late_riders_and_keeps_the_frame_pending() {
+        let mailbox = FrameMailbox::new();
+        let mut late = snapshot(2);
+        late.pending_geometry = Some(test_geometry(640, 480));
+        publish(&mailbox, late);
+        // A resize published during the configure or the acquire: the take
+        // hands it back instead of the frame.
+        let riders = mailbox
+            .take_latest_settled()
+            .expect_err("a resize rides frame 2");
+        assert_eq!(riders.pending_geometry, Some(test_geometry(640, 480)));
+        let taken = mailbox
+            .take_latest_settled()
+            .expect("its riders were moved off")
+            .expect("frame 2 stayed pending");
+        assert_eq!(taken.frame_id, 2);
+        assert_eq!(taken.pending_geometry, None, "never applied twice");
+        assert!(matches!(mailbox.take_latest_settled(), Ok(None)));
+    }
+
+    #[test]
+    fn a_settled_take_hands_back_a_late_present_mode_rider() {
+        // PF-6: a present-mode change reconfigures the surface too, so a
+        // publication carrying only that rider is not settled either.
+        let mailbox = FrameMailbox::new();
+        let mut late = snapshot(2);
+        late.present_mode = Some(PresentMode::Immediate);
+        publish(&mailbox, late);
+        let riders = mailbox
+            .take_latest_settled()
+            .expect_err("a present mode rides frame 2");
+        assert_eq!(riders.present_mode, Some(PresentMode::Immediate));
+        assert_eq!(riders.pending_geometry, None);
+        let taken = mailbox
+            .take_latest_settled()
+            .expect("its rider was moved off")
+            .expect("frame 2 stayed pending");
+        assert_eq!(taken.frame_id, 2);
+        assert_eq!(taken.present_mode, None, "never applied twice");
     }
 }

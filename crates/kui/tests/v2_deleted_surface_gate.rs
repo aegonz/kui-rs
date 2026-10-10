@@ -255,6 +255,27 @@ const DELETED: &[(&str, &str)] = &[
         "take_layout_dirty_ids",
         "K1-6: retained reconciler layout scratch",
     ),
+    // present-path plan (V1-D12, MR-05)
+    (
+        "wait_for_snapshot",
+        "present-path dequeue-before-acquire render loop",
+    ),
+    // present-path review PF-14 (decision 11): presented feedback is stored
+    // on the wake slot and read every iteration; it raises no wake.
+    (
+        "WakeReason::PRESENTED",
+        "present-path: presented feedback raises no wake",
+    ),
+    (
+        "const PRESENTED",
+        "present-path: presented feedback raises no wake",
+    ),
+    // present-path review PF-1: every slice names its capture, and the one
+    // recorder method that dropped the slice token is gone.
+    (
+        "with_repaint_boundary_with_delta",
+        "present-path: use with_repaint_boundary_slice",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

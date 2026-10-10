@@ -23,8 +23,13 @@
 //! - an idle window disarms the deadline it armed, also one it re-armed
 //!   while an earlier deadline came due, so after its last frame only the
 //!   link's idle-stop ticks wake it;
+//! - a presented frame costs the window task no wake: the render thread
+//!   stores its presented feedback, and the loop feeds it to the scheduler
+//!   on its next iteration, whatever woke it (present-path decision 11);
 //! - occlusion stops frames and the link, and exposure produces one frame;
 //! - `FrameIntervalChanged` reaches the link and the next frame's period;
+//! - a published frame carries the render-stage budget r(T) of its own
+//!   refresh period (present-path V1-D18, native-rate amendment);
 //! - a transient present skip re-produces (`RETRY`);
 //! - a lane request signals only on its clear-to-pending edge, so a notify
 //!   storm costs one demand wake per slot, none while occluded, and the
@@ -46,7 +51,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use kui::app::testing::{LoopHarness, LoopHarnessConfig, ProbeState, ProducedFrame};
+use kui::app::testing::{
+    LoopHarness, LoopHarnessConfig, PresentedFrame, ProbeState, ProducedFrame,
+};
 use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{
     AnyView, Empty, EventTimestamp, InputEvent, InteractionModifiers, LayoutModifiers, RectView,
@@ -62,12 +69,23 @@ use kui::{Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
     Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick,
-    MIN_STAGE_COST_SAMPLES, ManualClock, SystemClock,
+    MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock,
 };
 
 const PERIOD: Duration = Duration::from_millis(8);
 const REFRESH: Duration = Duration::from_micros(8_333);
 const SETTLE: Duration = Duration::from_secs(5);
+/// Long enough, once the render thread has stored a frame's presented
+/// feedback, for the loop to handle a wake if the store raised one. The
+/// tests wait for the store itself (`LoopHarness::feedback_stored`), but
+/// nothing can report that no wake is coming, so this wait is wall-clock.
+///
+/// A build that raises no such wake passes however long the loop takes: the
+/// pause only gives a wake that should not exist the time to be counted.
+/// Nothing else in these tests waits by the wall clock for the render
+/// thread: a baseline is taken once it has caught up with the loop
+/// ([`Manual::presented_count`]).
+const FEEDBACK_PAUSE: Duration = Duration::from_millis(5);
 
 fn size() -> Size {
     Size::new(400.0, 300.0)
@@ -316,6 +334,38 @@ impl Manual {
     fn parked_after(&self, parks: u64) -> ProbeState {
         self.harness
             .wait_until(SETTLE, |state| state.parks > parks && state.parked)
+    }
+
+    /// How many frames the presenter has received, once the render thread
+    /// has caught up with the loop: the newest frame the loop published has
+    /// reached the presenter, and the presented feedback of every frame it
+    /// received is stored (PF-21). The loop is parked and the test holds
+    /// the clock, so nothing publishes meanwhile.
+    ///
+    /// Every baseline of presented frames is taken here. The render thread
+    /// presents on its own schedule, so the newest publication may still be
+    /// on its way when the loop has parked: counted before it arrives, it
+    /// shows up after the baseline as one frame too many.
+    fn presented_count(&self) -> usize {
+        self.harness.presented_through_published(SETTLE).len()
+    }
+
+    /// Wait until the presenter has received exactly `count` frames and the
+    /// render thread has stored the last one's presented feedback, then for
+    /// the loop to handle a wake if that store raised one
+    /// ([`FEEDBACK_PAUSE`]).
+    fn wait_presented(&self, count: usize) -> Vec<PresentedFrame> {
+        let frames = self
+            .harness
+            .presented_until(SETTLE, |frames| frames.len() >= count);
+        assert_eq!(
+            frames.len(),
+            count,
+            "each published frame reaches the presenter once: {frames:?}"
+        );
+        self.harness.feedback_stored(SETTLE);
+        std::thread::sleep(FEEDBACK_PAUSE);
+        frames
     }
 
     /// Move the clock to exactly the deadline the loop armed on its link,
@@ -826,7 +876,7 @@ fn a_registration_deadline_inside_a_free_slot_fires_in_that_slot() {
         !run.link.lock().running,
         "an idle window stops its link after 2 idle slots"
     );
-    let presented = run.harness.presented_until(SETTLE, |_| true).len();
+    let presented = run.presented_count();
     let before = run.harness.probe();
     let slot = 7_u32;
     let begin = run.base + PERIOD * slot;
@@ -1085,11 +1135,222 @@ fn a_state_write_produces_through_the_state_wake() {
     run.harness.shutdown();
 }
 
+/// PF-21: a baseline of presented frames counts a publication that is still
+/// on its way to the presenter. The render thread is held inside its present
+/// here, as a descheduled one is, while the loop publishes a frame and
+/// parks. A baseline that only gave the render thread some time (20 ms)
+/// returned without that frame; released later, it arrived after the
+/// baseline, and a test that then waited for "one more frame" saw two.
+#[test]
+fn a_presented_baseline_counts_a_frame_still_on_its_way_to_the_presenter() {
+    let mut run = Manual::start(Box::new(empty));
+    // Slot 2's tick. Slot 1 is taken: at PERIOD the cold seed puts the latch
+    // at the tick, so the mount's content frame is produced there.
+    run.steps(16);
+    let before = run.presented_count();
+    let hold = run.harness.hold_presents();
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(401, 300, 1.0),
+    }); // renders at once in slot 2
+    let state = run.harness.probe();
+    let frame = *state.frames.last().expect("a frame");
+    assert_eq!(
+        (frame.at, frame.kind, frame.published),
+        (run.now(), FrameKind::Resize, true),
+        "the resize publishes a frame: {:?}",
+        state.frames
+    );
+    assert_eq!(
+        run.harness.presented_until(Duration::ZERO, |_| true).len(),
+        before,
+        "the held presenter has not received it"
+    );
+    // Long after a baseline that does not wait for the frame has returned.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(hold);
+    });
+    assert_eq!(
+        run.presented_count(),
+        before + 1,
+        "the baseline waits for the published frame"
+    );
+    release.join().expect("the release thread");
+    let presented = run.harness.presented_until(Duration::ZERO, |_| true);
+    assert_eq!(
+        presented.last().map(|frame| frame.frame_id),
+        state.published_through,
+        "the last frame the presenter received is the newest the loop published"
+    );
+    run.harness.shutdown();
+}
+
+/// PF-14 (present-path decision 11): the render thread stores each presented
+/// frame's feedback on the wake slot without a wake. A steady animation
+/// therefore wakes the window task once per slot, on its link tick, and never
+/// for a presented frame. The feedback alone does not advance the loop; the
+/// next iteration, whatever woke it, feeds it to the scheduler.
+#[test]
+fn a_presented_frame_costs_the_window_task_no_wake() {
+    const FRAMES: usize = 12;
+    let mut run = Manual::start(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let _animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    // Slots 1 and 2: the startup demand is spent, and the animation holds
+    // each slot at its tick.
+    run.steps(16);
+    let base = run.presented_count();
+    let before = run.harness.settle(SETTLE);
+    let mut quiet = before.clone();
+    let mut last = None;
+    for n in 1..=FRAMES {
+        run.steps(8); // the slot's tick produces its frame, and the loop waits
+        quiet = run.harness.probe();
+        last = run.wait_presented(base + n).last().copied();
+    }
+    let last = last.expect("the animation presented frames");
+    let state = run.harness.probe();
+    let wakes = state.wakes - before.wakes;
+    let ticks = state.link_ticks - before.link_ticks;
+    let deadlines = state.deadlines - before.deadlines;
+    let fed = state.presented_feedback - before.presented_feedback;
+    eprintln!(
+        "{FRAMES} presented animation frames: {wakes} wakes ({ticks} link, {deadlines} deadline), \
+         {} wakes besides ticks and deadlines, {fed} presented feedback fed to the scheduler, \
+         {} iterations after the last frame was presented",
+        wakes.saturating_sub(ticks + deadlines),
+        state.iterations - quiet.iterations
+    );
+    assert_eq!(ticks, FRAMES as u64, "one link tick per slot");
+    assert_eq!(
+        published(&state).len() - published(&before).len(),
+        FRAMES,
+        "one published frame per slot"
+    );
+    assert!(
+        wakes <= ticks + deadlines,
+        "{wakes} wakes for {ticks} link ticks and {deadlines} deadlines: a presented frame woke \
+         the window task"
+    );
+    assert_eq!(
+        state.iterations, quiet.iterations,
+        "presented feedback alone does not advance the loop"
+    );
+    // Each frame's feedback is fed once, on an iteration something else
+    // woke. That is the next tick's, or the second iteration of the frame's
+    // own tick (the loop iterates once more after a `Produce`) when the
+    // render thread has stored it by then. The two threads race for that,
+    // so the frame before the first tick and the last frame may each fall
+    // on either side of the count.
+    let frames = FRAMES as u64;
+    assert!(
+        (frames - 1..=frames + 1).contains(&fed),
+        "each presented frame's feedback is fed once: {fed} for {FRAMES} frames"
+    );
+    // Any iteration takes what is still stored: an event with no demand
+    // produces nothing.
+    run.send(WindowEvent::FrameIntervalChanged { interval: PERIOD });
+    let state = run.harness.probe();
+    assert_eq!(
+        state.presented_through,
+        Some(last.frame_id),
+        "the next iteration feeds the stored feedback to the scheduler"
+    );
+    assert_eq!(
+        state.frames.len(),
+        quiet.frames.len(),
+        "presented feedback is not demand"
+    );
+    run.harness.shutdown();
+}
+
+/// PF-14: the last frame of an animation leaves no wake behind. Its
+/// presented feedback is stored, not signalled, so after the animation ends
+/// only the link's idle-stop ticks wake the window.
+#[test]
+fn the_last_frame_of_an_animation_leaves_no_wake_behind() {
+    const FRAMES: u32 = 4;
+    let mut run = Manual::start(Box::new(empty));
+    let fired = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&fired);
+    let parks = run.harness.probe().parks;
+    let animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                if count.fetch_add(1, Ordering::SeqCst) + 1 == FRAMES {
+                    ControlFlow::Break
+                } else {
+                    ControlFlow::Continue
+                }
+            });
+    run.parked_after(parks);
+    // Tick by tick until one firing is left.
+    let mut slots = 0;
+    while fired.load(Ordering::SeqCst) < FRAMES - 1 {
+        assert!(slots < 8, "the animation fires once per slot");
+        run.steps(8);
+        slots += 1;
+    }
+    let base = run.presented_count();
+    let before = run.harness.settle(SETTLE);
+    run.steps(8); // the last firing: its `Break` ends the animation
+    assert_eq!(fired.load(Ordering::SeqCst), FRAMES);
+    assert!(!animation.is_active(), "its Break pauses it");
+    let last = run.harness.probe();
+    assert!(
+        last.frames.last().is_some_and(|frame| frame.published),
+        "the last firing publishes its frame"
+    );
+    run.wait_presented(base + 1);
+    // Period by period until the link stops, then ten more.
+    let mut periods = 0;
+    while run.link.lock().running {
+        assert!(
+            periods < 4,
+            "the link still runs {periods} periods after the last frame"
+        );
+        run.steps(8);
+        periods += 1;
+    }
+    run.steps(8 * 10);
+    let state = run.harness.settle(SETTLE);
+    let wakes = state.wakes - before.wakes;
+    let ticks = state.link_ticks - before.link_ticks;
+    let deadlines = state.deadlines - before.deadlines;
+    eprintln!(
+        "the last animation frame and {} periods after it: {wakes} wakes ({ticks} link, \
+         {deadlines} deadline), {} wakes besides ticks and deadlines",
+        periods + 10,
+        wakes.saturating_sub(ticks + deadlines)
+    );
+    assert_eq!(
+        state.frames.len(),
+        last.frames.len(),
+        "an ended animation produces nothing"
+    );
+    assert_eq!(deadlines, 0, "a deadline woke the idle window");
+    assert_eq!(
+        wakes, ticks,
+        "0 wakes for the last frame and after it besides the link's ticks: its presented \
+         feedback must not wake the window"
+    );
+    run.harness.shutdown();
+}
+
 /// A frame the link tick produces leaves behind the deadline the loop armed
 /// as that tick's backup (the slot start plus the tick grace). Once nothing
 /// is pending the loop disarms it: after the last frame only the link's
 /// idle-stop ticks wake the window, never that stale deadline, and nothing
-/// wakes it once the link stops.
+/// wakes it once the link stops. The harness presenter returns a
+/// present-return instant, so the render thread stores presented feedback for
+/// that last frame as production does: it wakes nothing either (PF-14).
 #[test]
 fn an_idle_window_takes_no_wake_after_its_last_frame() {
     let resize = |width| WindowEvent::Resized {
@@ -1462,11 +1723,40 @@ fn a_frame_interval_change_reaches_the_link_and_the_next_frame() {
     run.harness.shutdown();
 }
 
+/// V1-D18, native-rate amendment (ADR-046 decisions 28-34): a published
+/// frame carries the render-stage budget r(T) of its own refresh period,
+/// which bounds boundary population on the render thread.
+#[test]
+fn a_published_frame_carries_the_render_budget_of_its_refresh_period() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    // 240 Hz: a shorter period, so r(T) is below the 120 Hz default.
+    let period = Duration::from_nanos(4_166_666);
+    let budget = StageBudgets::for_period(period).render;
+    assert!(budget < Duration::from_millis(2), "{budget:?}");
+    run.send(WindowEvent::FrameIntervalChanged { interval: period });
+    let at = run.now();
+    run.send(pointer(at, 1));
+    let presented = run.harness.presented_until(SETTLE, |frames| {
+        frames
+            .last()
+            .is_some_and(|frame| frame.render_budget == budget)
+    });
+    assert_eq!(
+        presented.last().map(|frame| frame.render_budget),
+        Some(budget),
+        "the frame's budget follows its period: {presented:?}"
+    );
+    run.harness.shutdown();
+}
+
 #[test]
 fn a_transient_present_skip_re_produces() {
     let mut run = Manual::start(Box::new(empty));
     run.steps(40);
-    let presented = run.harness.presented_until(SETTLE, |_| true).len();
+    // Also so that the present skipped below is the pointer frame's, not
+    // one of a frame still on its way.
+    let presented = run.presented_count();
     let before = run.harness.probe().frames.len();
     run.harness.skip_presents(1);
     let at = run.now();

@@ -591,7 +591,11 @@ fn validate_app_baseline_identity(
 
 /// Exact publication-to-terminal conservation and latency coverage. The
 /// dedicated runner has a no-loss contract: every published frame must
-/// terminate as a returned submission with one latency sample.
+/// terminate as a returned submission with one latency sample. An
+/// empty-damage skip (KUI v2 V1-D14) counts in
+/// `present_submission_failure_count` with the surface failures, so it
+/// breaks this contract too: a windowed scene must change on every frame it
+/// publishes.
 fn validate_windowed_delivery(delivery: &DeliverySection, frames: u64, label: &str) -> Result<()> {
     if delivery.sampler_missed_submission_count != 0 {
         bail!(

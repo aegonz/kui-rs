@@ -25,7 +25,7 @@ use crate::render::{BoundarySlice, GroupEffect, Primitive};
 
 use super::UnifiedRenderer;
 use super::boundary_cache::CacheVersion;
-use super::support::DrawBatch;
+use super::support::{DrawBatch, physical_clip};
 
 impl UnifiedRenderer {
     /// Tessellate all primitives in order.
@@ -36,7 +36,8 @@ impl UnifiedRenderer {
     /// each top-level slice that is fully cacheable, the renderer either:
     /// 1. replays a prior frame's tessellation from
     ///    [`Self::boundary_geometry_cache`] when `cache_hit` is true and a
-    ///    cache entry exists with matching [`CacheVersion`], or
+    ///    cache entry exists with matching [`CacheVersion`] that was
+    ///    populated from the slice's capture, or
     /// 2. tessellates the slice normally and snapshots the resulting
     ///    vertex/index/batch contribution into the cache for next frame.
     ///
@@ -334,14 +335,9 @@ impl UnifiedRenderer {
         batches: &mut Vec<DrawBatch>,
         cache_version: CacheVersion,
     ) {
-        let child_clip = group.clip.map_or(clip_rect, |rect| {
-            [
-                rect.left() * scale_factor,
-                rect.top() * scale_factor,
-                rect.right() * scale_factor,
-                rect.bottom() * scale_factor,
-            ]
-        });
+        let child_clip = group
+            .clip
+            .map_or(clip_rect, |rect| physical_clip(rect, scale_factor));
         self.tessellate_primitives(
             &group.primitives,
             white_uv,

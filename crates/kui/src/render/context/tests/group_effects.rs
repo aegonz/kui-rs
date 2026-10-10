@@ -1,5 +1,6 @@
 use super::super::*;
 use crate::interaction::ElementId;
+use crate::render::BoundaryCaptureId;
 
 #[test]
 fn with_blur_wraps_subtree_in_group_with_blur_effect() {
@@ -81,7 +82,7 @@ fn with_blur_skips_wrap_when_no_primitives_emitted() {
 fn with_repaint_boundary_records_slice_for_emitted_primitives() {
     let mut ctx = RenderContext::new();
     let boundary = ElementId::from_raw(1);
-    ctx.with_repaint_boundary(boundary, false, |inner| {
+    ctx.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
         inner.fill_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::RED);
         inner.fill_rect(Rect::from_xywh(20.0, 0.0, 10.0, 10.0), Color::BLUE);
     });
@@ -99,7 +100,7 @@ fn with_repaint_boundary_records_slice_for_emitted_primitives() {
 fn with_repaint_boundary_skips_slice_when_no_primitives_emitted() {
     let mut ctx = RenderContext::new();
     let boundary = ElementId::from_raw(2);
-    ctx.with_repaint_boundary(boundary, true, |_| {
+    ctx.with_repaint_boundary(boundary, BoundaryCaptureId::next(), true, |_| {
         // No primitives emitted.
     });
 
@@ -119,15 +120,27 @@ fn with_repaint_boundary_slice_token_mints_for_root_and_clipped_recordings() {
     let root_boundary = ElementId::from_raw(30);
     let clipped_boundary = ElementId::from_raw(31);
 
-    let ((), root_token) = ctx.with_repaint_boundary_slice(root_boundary, false, None, |inner| {
-        inner.fill_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::RED);
-    });
+    let ((), root_token) = ctx.with_repaint_boundary_slice(
+        root_boundary,
+        BoundaryCaptureId::next(),
+        false,
+        None,
+        |inner| {
+            inner.fill_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::RED);
+        },
+    );
     let root_token = root_token.expect("root-level recording must mint a token");
 
     let clipped_token = ctx.with_clip(Rect::from_xywh(0.0, 0.0, 50.0, 50.0), |inside| {
-        let ((), token) = inside.with_repaint_boundary_slice(clipped_boundary, false, None, |i| {
-            i.fill_rect(Rect::from_xywh(5.0, 5.0, 10.0, 10.0), Color::BLUE);
-        });
+        let ((), token) = inside.with_repaint_boundary_slice(
+            clipped_boundary,
+            BoundaryCaptureId::next(),
+            false,
+            None,
+            |i| {
+                i.fill_rect(Rect::from_xywh(5.0, 5.0, 10.0, 10.0), Color::BLUE);
+            },
+        );
         token
     });
     let clipped_token =
@@ -163,15 +176,48 @@ fn with_repaint_boundary_slice_token_mints_for_root_and_clipped_recordings() {
     );
 }
 
+/// PF-1: a recorded slice carries the capture id it was recorded with,
+/// also after `pop_clip` has wrapped it in its clipped group and remapped
+/// its range.
+#[test]
+fn a_recorded_slice_keeps_its_capture_id_through_a_clip_drain() {
+    let mut ctx = RenderContext::new();
+    let (root_capture, clipped_capture) = (BoundaryCaptureId::next(), BoundaryCaptureId::next());
+    let (root_boundary, clipped_boundary) = (ElementId::new(), ElementId::new());
+
+    ctx.with_repaint_boundary(root_boundary, root_capture, false, |inner| {
+        inner.fill_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::RED);
+    });
+    ctx.with_clip(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), |inside| {
+        inside.fill_rect(Rect::from_xywh(0.0, 20.0, 10.0, 10.0), Color::GREEN);
+        inside.with_repaint_boundary(clipped_boundary, clipped_capture, true, |inner| {
+            inner.fill_rect(Rect::from_xywh(0.0, 40.0, 10.0, 10.0), Color::BLUE);
+        });
+    });
+
+    let recorded: Vec<_> = ctx
+        .boundary_slices()
+        .iter()
+        .map(|slice| (slice.boundary_id, slice.capture_id, slice.cache_hit))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (root_boundary, root_capture, false),
+            (clipped_boundary, clipped_capture, true),
+        ]
+    );
+}
+
 #[test]
 fn nested_with_repaint_boundary_only_records_outer_slice() {
     let mut ctx = RenderContext::new();
     let outer = ElementId::from_raw(10);
     let inner = ElementId::from_raw(11);
 
-    ctx.with_repaint_boundary(outer, false, |inner_ctx| {
+    ctx.with_repaint_boundary(outer, BoundaryCaptureId::next(), false, |inner_ctx| {
         inner_ctx.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::RED);
-        inner_ctx.with_repaint_boundary(inner, false, |deeper| {
+        inner_ctx.with_repaint_boundary(inner, BoundaryCaptureId::next(), false, |deeper| {
             deeper.fill_rect(Rect::from_xywh(10.0, 0.0, 5.0, 5.0), Color::BLUE);
         });
         inner_ctx.fill_rect(Rect::from_xywh(20.0, 0.0, 5.0, 5.0), Color::WHITE);
@@ -190,11 +236,11 @@ fn sibling_repaint_boundaries_produce_independent_slices() {
     let first = ElementId::from_raw(20);
     let second = ElementId::from_raw(21);
 
-    ctx.with_repaint_boundary(first, false, |inner| {
+    ctx.with_repaint_boundary(first, BoundaryCaptureId::next(), false, |inner| {
         inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::RED);
     });
     ctx.fill_rect(Rect::from_xywh(50.0, 0.0, 5.0, 5.0), Color::GREEN);
-    ctx.with_repaint_boundary(second, true, |inner| {
+    ctx.with_repaint_boundary(second, BoundaryCaptureId::next(), true, |inner| {
         inner.fill_rect(Rect::from_xywh(100.0, 0.0, 5.0, 5.0), Color::BLUE);
     });
 
@@ -221,7 +267,7 @@ fn boundary_inside_with_blur_emits_no_slice() {
     let boundary = ElementId::from_raw(30);
 
     ctx.with_blur(8.0, |inside_blur| {
-        inside_blur.with_repaint_boundary(boundary, false, |inner| {
+        inside_blur.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
             inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::RED);
         });
     });
@@ -238,7 +284,7 @@ fn boundary_inside_compositing_group_emits_no_slice() {
     let boundary = ElementId::from_raw(31);
 
     ctx.with_compositing_group(|inside| {
-        inside.with_repaint_boundary(boundary, false, |inner| {
+        inside.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
             inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::BLUE);
         });
     });
@@ -265,7 +311,7 @@ fn boundary_inside_with_clip_emits_preserved_remapped_slice() {
     let clip = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
 
     ctx.with_clip(clip, |inside_clip| {
-        inside_clip.with_repaint_boundary(boundary, false, |inner| {
+        inside_clip.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
             inner.fill_rect(Rect::from_xywh(10.0, 10.0, 5.0, 5.0), Color::RED);
             inner.fill_rect(Rect::from_xywh(20.0, 10.0, 5.0, 5.0), Color::BLUE);
         });
@@ -308,13 +354,13 @@ fn pop_clip_preserves_multiple_sibling_slices_and_wraps_gaps() {
 
     ctx.with_clip(clip, |inside| {
         inside.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::WHITE);
-        inside.with_repaint_boundary(cell_a, false, |inner| {
+        inside.with_repaint_boundary(cell_a, BoundaryCaptureId::next(), false, |inner| {
             inner.fill_rect(Rect::from_xywh(10.0, 0.0, 5.0, 5.0), Color::RED);
             inner.fill_rect(Rect::from_xywh(20.0, 0.0, 5.0, 5.0), Color::RED);
         });
         inside.fill_rect(Rect::from_xywh(30.0, 0.0, 5.0, 5.0), Color::WHITE);
         inside.fill_rect(Rect::from_xywh(40.0, 0.0, 5.0, 5.0), Color::WHITE);
-        inside.with_repaint_boundary(cell_b, false, |inner| {
+        inside.with_repaint_boundary(cell_b, BoundaryCaptureId::next(), false, |inner| {
             inner.fill_rect(Rect::from_xywh(50.0, 0.0, 5.0, 5.0), Color::BLUE);
         });
         inside.fill_rect(Rect::from_xywh(60.0, 0.0, 5.0, 5.0), Color::WHITE);
@@ -358,7 +404,7 @@ fn nested_clips_move_a_preserved_slice_wrapper_verbatim() {
     ctx.with_clip(outer_clip, |outer| {
         outer.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::WHITE);
         outer.with_clip(inner_clip, |inside| {
-            inside.with_repaint_boundary(boundary, false, |inner| {
+            inside.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
                 inner.fill_rect(Rect::from_xywh(12.0, 12.0, 5.0, 5.0), Color::RED);
             });
         });
@@ -409,7 +455,7 @@ fn boundary_outside_clip_after_pop_still_emits_valid_slice() {
         inside_clip.fill_rect(Rect::from_xywh(20.0, 10.0, 5.0, 5.0), Color::BLUE);
     });
     // Post-pop_clip: primitives vec has length 1 (the clipped_group).
-    ctx.with_repaint_boundary(boundary, false, |inner| {
+    ctx.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
         inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::GREEN);
     });
 
@@ -434,7 +480,7 @@ fn boundary_inside_record_to_buffer_emits_no_slice() {
     let boundary = ElementId::from_raw(32);
 
     let _drained = ctx.record_to_buffer(|inside| {
-        inside.with_repaint_boundary(boundary, false, |inner| {
+        inside.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
             inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::WHITE);
         });
     });
@@ -452,7 +498,7 @@ fn group_record_depth_restores_after_helper_returns() {
     ctx.with_blur(8.0, |inside| {
         inside.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::RED);
     });
-    ctx.with_repaint_boundary(boundary, false, |inner| {
+    ctx.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
         inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::BLUE);
     });
 
@@ -465,7 +511,7 @@ fn group_record_depth_restores_after_helper_returns() {
 fn clear_resets_boundary_slices_and_nesting_flag() {
     let mut ctx = RenderContext::new();
     let boundary = ElementId::from_raw(30);
-    ctx.with_repaint_boundary(boundary, false, |inner| {
+    ctx.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inner| {
         inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::RED);
     });
     assert_eq!(ctx.boundary_slices().len(), 1);
@@ -476,7 +522,7 @@ fn clear_resets_boundary_slices_and_nesting_flag() {
 
     // After clear, a fresh boundary recording still produces a top-
     // level slice (proving the nesting flag was reset).
-    ctx.with_repaint_boundary(boundary, true, |inner| {
+    ctx.with_repaint_boundary(boundary, BoundaryCaptureId::next(), true, |inner| {
         inner.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::RED);
     });
     assert_eq!(ctx.boundary_slices().len(), 1);
@@ -565,7 +611,7 @@ impl DrainHelper {
     /// compile.
     fn run_with_nested_boundary(self, ctx: &mut RenderContext, boundary: ElementId) {
         let inner = |c: &mut RenderContext| {
-            c.with_repaint_boundary(boundary, false, |inside| {
+            c.with_repaint_boundary(boundary, BoundaryCaptureId::next(), false, |inside| {
                 inside.fill_rect(Rect::from_xywh(0.0, 0.0, 5.0, 5.0), Color::RED);
             });
         };

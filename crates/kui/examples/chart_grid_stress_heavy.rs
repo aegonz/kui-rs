@@ -69,7 +69,7 @@ use std::time::Duration;
 
 use kui::interaction::ElementId;
 use kui::layout::{Point, Rect, Size};
-use kui::render::RenderContext;
+use kui::render::{BoundaryCaptureId, RenderContext};
 use kui::state::Observable;
 use kui::{
     App, CanvasView, Color, DashPattern, Reactive, ReactiveContext, Stroke, WindowInstancePolicy,
@@ -212,8 +212,11 @@ fn main() {
     // cell's current quantized phase against its last-rendered value.
     // NaN sentinel for the first-draw priming pass (NaN never equals
     // itself), so the first frame always reports `cache_hit = false`.
-    let cell_last_phase: Arc<Mutex<Vec<f32>>> =
-        Arc::new(Mutex::new(vec![f32::NAN; scene.cols * scene.rows]));
+    let cell_last_phase: Arc<Mutex<Vec<CellCapture>>> = Arc::new(Mutex::new(
+        (0..scene.cols * scene.rows)
+            .map(|_| CellCapture::unseen())
+            .collect(),
+    ));
 
     App::new()
         .window_scene("chart-stress-heavy", WindowInstancePolicy::Singleton, {
@@ -265,7 +268,7 @@ fn draw_scene(
     size: Size,
     phase: f32,
     scene: SceneConfig,
-    cell_last_phase: &Arc<Mutex<Vec<f32>>>,
+    cell_last_phase: &Arc<Mutex<Vec<CellCapture>>>,
 ) {
     let banner_visible = scene.scroll;
     let chart_area_height = if banner_visible {
@@ -449,6 +452,42 @@ fn draw_chart_grid(ctx: &mut RenderContext, size: Size, phase: f32, cols: usize,
     }
 }
 
+/// What a boundary-wrapped cell was last drawn with.
+///
+/// `phase` decides `cache_hit`: a cell drawn again with the phase it was
+/// last drawn with emits the same primitives. `capture_id` names that
+/// drawing for the renderer ([`BoundaryCaptureId`]): a new id each time the
+/// cell's primitives change, the same id for as long as they repeat.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CellCapture {
+    phase: f32,
+    capture_id: BoundaryCaptureId,
+}
+
+impl CellCapture {
+    /// A cell that has not been drawn: NaN never compares equal, so its
+    /// first draw is a cache miss and takes its own capture id.
+    fn unseen() -> Self {
+        Self {
+            phase: f32::NAN,
+            capture_id: BoundaryCaptureId::next(),
+        }
+    }
+
+    /// Record a draw at `phase`. Returns whether it repeats the last draw
+    /// (`cache_hit`) and the id of the capture it shows.
+    fn draw(&mut self, phase: f32) -> (bool, BoundaryCaptureId) {
+        let cache_hit = self.phase == phase;
+        if !cache_hit {
+            *self = Self {
+                phase,
+                capture_id: BoundaryCaptureId::next(),
+            };
+        }
+        (cache_hit, self.capture_id)
+    }
+}
+
 /// Boundary-wrapped chart grid for Phase 2 cache verification at the
 /// heavy primitive count.
 ///
@@ -478,7 +517,7 @@ fn draw_chart_grid_with_boundaries(
     cols: usize,
     rows: usize,
     mode: BoundaryMode,
-    cell_last_phase: &Arc<Mutex<Vec<f32>>>,
+    cell_last_phase: &Arc<Mutex<Vec<CellCapture>>>,
 ) {
     debug_assert!(matches!(
         mode,
@@ -498,7 +537,7 @@ fn draw_chart_grid_with_boundaries(
     let needed = cols * rows;
     if last_phase.len() != needed {
         last_phase.clear();
-        last_phase.resize(needed, f32::NAN);
+        last_phase.resize_with(needed, CellCapture::unseen);
     }
 
     for row in 0..rows {
@@ -507,22 +546,19 @@ fn draw_chart_grid_with_boundaries(
             let cell_phase = phase + cell_index as f32 * 0.03;
             let cell = CellLayout::new(col, row, cell_w, cell_h, cell_phase);
 
-            let cache_hit = match mode {
-                BoundaryMode::Cached => {
-                    // Exact-equality compare is intentional: the
-                    // renderer demands byte-identical primitives
-                    // between snapshot and replay, and any phase drift
-                    // would change the tessellated output.
-                    let hit = last_phase[cell_index] == cell_phase;
-                    last_phase[cell_index] = cell_phase;
-                    hit
-                }
-                BoundaryMode::Snapshot => false,
+            let (cache_hit, capture_id) = match mode {
+                // Exact-equality compare is intentional: the renderer
+                // demands byte-identical primitives between snapshot
+                // and replay, and any phase drift would change the
+                // tessellated output.
+                BoundaryMode::Cached => last_phase[cell_index].draw(cell_phase),
+                // Every frame is its own capture.
+                BoundaryMode::Snapshot => (false, BoundaryCaptureId::next()),
                 BoundaryMode::Off => unreachable!(),
             };
 
             let boundary_id = ElementId::from_raw(BOUNDARY_ID_BASE + cell_index as u64);
-            ctx.with_repaint_boundary(boundary_id, cache_hit, |inner| {
+            ctx.with_repaint_boundary(boundary_id, capture_id, cache_hit, |inner| {
                 draw_one_cell(inner, cell, grid_stroke, grid_dash, wick_stroke, ma_stroke);
             });
         }
@@ -1024,7 +1060,7 @@ mod tests {
         assert_eq!(first.len(), 4);
         // All four cells received finite phases (NaN sentinel
         // overwritten on first draw).
-        assert!(first.iter().all(|p| p.is_finite()));
+        assert!(first.iter().all(|cell| cell.phase.is_finite()));
 
         let mut ctx2 = RenderContext::new();
         draw_chart_grid_with_boundaries(

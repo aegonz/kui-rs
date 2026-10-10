@@ -217,6 +217,33 @@ impl BoundaryBufferSet {
         self.index_allocator.clear();
     }
 
+    /// Leave every allocator without a free byte and every buffer unable
+    /// to grow, as when the retained working set has reached
+    /// [`MAX_CAPACITY_BYTES`]: the next allocation finds the buffers
+    /// exhausted. The GPU buffers stay as small as they are.
+    #[cfg(test)]
+    pub(super) fn fill_for_test(&mut self) {
+        fn fill(allocator: &mut SlotAllocator) {
+            loop {
+                let free = allocator.largest_free();
+                if free == 0 || allocator.allocate(free).is_none() {
+                    break;
+                }
+            }
+        }
+        for pipeline in [
+            &mut self.unified,
+            &mut self.rounded_rect,
+            &mut self.line_aa,
+            &mut self.path_aa,
+        ] {
+            fill(&mut pipeline.allocator);
+            pipeline.capacity_bytes = MAX_CAPACITY_BYTES;
+        }
+        fill(&mut self.index_allocator);
+        self.index_capacity_bytes = MAX_CAPACITY_BYTES;
+    }
+
     pub(super) fn pipeline(&self, pipeline: GeometryPipeline) -> &PipelineBuffer {
         match pipeline {
             GeometryPipeline::Unified => &self.unified,

@@ -3,9 +3,18 @@
 //! [`LoopHarness`] runs a real `WindowTask` (its `FrameStep`, `WakeSlot`,
 //! `FrameScheduler` and event channel) with no winit window and no GPU. A
 //! null host takes the winit calls, and a counting presenter stands in for
-//! the compositor on a real render thread. The caller supplies the clock, the
-//! wake slot and the link, so a test can script both (`ManualClock` and its
-//! own `LinkControl`) or use the process link thread.
+//! the compositor on a real render thread. Each present it counts returns a
+//! present-return instant, as the compositor's does, so the render thread
+//! reports presented feedback and a render cost the way production does. The
+//! caller supplies the clock, the wake slot and the link, so a test can
+//! script both (`ManualClock` and its own `LinkControl`) or use the process
+//! link thread.
+//!
+//! The render thread presents on its own schedule. A test that counts
+//! presented frames takes its baseline with
+//! [`LoopHarness::presented_through_published`], which waits for the newest
+//! published frame to reach the presenter, and can stop the render thread
+//! inside a present with [`LoopHarness::hold_presents`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +29,7 @@ use winit::window::{CursorGrabMode, CursorIcon};
 use crate::event::{
     ControlChannelsTx, WindowEvent, WindowEventTx, create_control_channels, create_window_channel,
 };
-use crate::graphics::{SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus};
+use crate::graphics::{SkipReason, SurfaceFrameOutcome};
 use crate::layout::Size;
 use crate::render::FrameSnapshot;
 use crate::scheduler::SchedulerBinding;
@@ -54,6 +63,9 @@ pub struct PresentedFrame {
     pub frame_id: u64,
     /// The snapshot's logical viewport.
     pub viewport: Size,
+    /// The snapshot's render-stage budget r(T)
+    /// (`FrameSnapshot::render_budget`).
+    pub render_budget: Duration,
 }
 
 /// What the loop has reported so far.
@@ -76,6 +88,14 @@ pub struct ProbeState {
     pub deadlines: u64,
     /// Wakes that carried a render-thread retry request.
     pub retries: u64,
+    /// Presented feedback the loop fed to its scheduler. The render thread
+    /// stores the feedback without a wake, so this never adds to `wakes`.
+    pub presented_feedback: u64,
+    /// The frame id of the newest presented feedback the loop has fed to
+    /// its scheduler.
+    pub presented_through: Option<u64>,
+    /// The frame id of the newest frame the loop published.
+    pub published_through: Option<u64>,
     /// Whether the loop is in its wait now.
     pub parked: bool,
     /// Every step, in order.
@@ -108,9 +128,29 @@ impl LoopProbe {
         state.retries += u64::from(retry);
     }
 
-    pub(crate) fn produced(&self, frame: ProducedFrame) {
-        self.state.lock().frames.push(frame);
+    pub(crate) fn presented(&self, frame_id: u64) {
+        let mut state = self.state.lock();
+        state.presented_feedback += 1;
+        state.presented_through = Some(frame_id);
+        drop(state);
         self.changed.notify_all();
+    }
+
+    /// Report a step. `published` is the frame id of the snapshot it
+    /// published, `None` for a clean step.
+    pub(crate) fn produced(&self, frame: ProducedFrame, published: Option<u64>) {
+        let mut state = self.state.lock();
+        state.frames.push(frame);
+        if published.is_some() {
+            state.published_through = published;
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// The frame id of the newest frame the loop published.
+    fn published_through(&self) -> Option<u64> {
+        self.state.lock().published_through
     }
 
     pub(crate) fn park(&self, pending_unarmed: bool) {
@@ -182,6 +222,7 @@ pub struct LoopHarness {
     probe: Arc<LoopProbe>,
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
     transient_skips: Arc<AtomicU32>,
+    present_gate: Arc<PresentGate>,
     shutdown: CancellationToken,
     join: Option<tokio::task::JoinHandle<()>>,
     _control: ControlChannelsTx,
@@ -204,6 +245,7 @@ impl LoopHarness {
         let (control, _control_rx) = create_control_channels();
         let presented = Arc::new(Mutex::new(Vec::new()));
         let transient_skips = Arc::new(AtomicU32::new(0));
+        let present_gate = Arc::new(PresentGate::default());
         let id = WindowId::next();
         let session_id = WindowSessionId::next();
         #[cfg(feature = "metrics")]
@@ -220,6 +262,7 @@ impl LoopHarness {
             CountingPresenter {
                 presented: Arc::clone(&presented),
                 transient_skips: Arc::clone(&transient_skips),
+                gate: Arc::clone(&present_gate),
             },
             id,
             Arc::clone(&config.wake),
@@ -255,6 +298,7 @@ impl LoopHarness {
             probe,
             presented,
             transient_skips,
+            present_gate,
             shutdown,
             join: Some(join),
             _control: control,
@@ -283,6 +327,18 @@ impl LoopHarness {
     /// re-produce (`WakeReason::RETRY`).
     pub fn skip_presents(&self, count: u32) {
         self.transient_skips.store(count, Ordering::SeqCst);
+    }
+
+    /// Stop the render thread inside its next present, until the returned
+    /// hold is dropped: the frame it took stays unpresented, and a frame
+    /// published meanwhile stays pending. This is what a descheduled render
+    /// thread looks like to the loop and to a test.
+    ///
+    /// [`Self::shutdown`] and [`Self::close`] join the render thread, so
+    /// they release a hold that is still alive.
+    pub fn hold_presents(&self) -> PresentHold {
+        self.present_gate.set_held(true);
+        PresentHold(Arc::clone(&self.present_gate))
     }
 
     /// Deliver a link tick, as the link thread would.
@@ -355,9 +411,68 @@ impl LoopHarness {
         }
     }
 
+    /// Wait until the render thread has caught up with the loop, and return
+    /// the frames the presenter has received by then: the newest frame the
+    /// loop published is among them, and the render thread has stored
+    /// presented feedback for each ([`Self::feedback_stored`]).
+    ///
+    /// A baseline count of presented frames is taken here. The render
+    /// thread presents on its own schedule, so the loop's newest
+    /// publication may still be on its way when the loop has parked.
+    /// Counted before it arrives, that frame shows up after the baseline,
+    /// as one more than the test then expects (review PF-21).
+    ///
+    /// The caller keeps the loop from publishing meanwhile: a parked loop,
+    /// under a clock the test holds. Panics after `timeout`, which is also
+    /// what happens when the newest published frame is one the presenter
+    /// skipped ([`Self::skip_presents`]): it never arrives.
+    pub fn presented_through_published(&self, timeout: Duration) -> Vec<PresentedFrame> {
+        let end = Instant::now() + timeout;
+        loop {
+            let published = self.probe.published_through();
+            let frames = self.presented.lock().clone();
+            let newest = frames.last().map(|frame| frame.frame_id);
+            let arrived = published.is_none_or(|id| newest.is_some_and(|newest| newest >= id));
+            let stored = self.wake.presented_stores();
+            if arrived && stored >= frames.len() as u64 {
+                return frames;
+            }
+            assert!(
+                Instant::now() < end,
+                "the render thread did not catch up with the loop within {timeout:?}: the loop \
+                 published through frame {published:?}, the presenter received {} frames, the \
+                 newest {newest:?}, and presented feedback was stored {stored} times",
+                frames.len()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until the render thread has stored presented feedback for every
+    /// frame the presenter has received. It stores after the present
+    /// returns, so a frame is in [`Self::presented_until`] first. Panics
+    /// after `timeout`.
+    pub fn feedback_stored(&self, timeout: Duration) {
+        let end = Instant::now() + timeout;
+        loop {
+            let presented = self.presented.lock().len() as u64;
+            let stored = self.wake.presented_stores();
+            if stored >= presented {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "the render thread stored presented feedback for {stored} of {presented} \
+                 presented frames within {timeout:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Stop the loop and join it (the render thread joins inside).
     pub fn shutdown(mut self) {
         self.shutdown.cancel();
+        self.present_gate.set_held(false);
         if let Some(join) = self.join.take() {
             self.runtime.block_on(join).expect("window task");
         }
@@ -383,6 +498,7 @@ impl LoopHarness {
     /// window closes, and join the loop without cancelling it.
     pub fn close(mut self) {
         self.events = None;
+        self.present_gate.set_held(false);
         if let Some(join) = self.join.take() {
             self.runtime.block_on(join).expect("window task");
         }
@@ -392,6 +508,46 @@ impl LoopHarness {
 impl Drop for LoopHarness {
     fn drop(&mut self) {
         self.shutdown.cancel();
+        // The window task joins the render thread when it ends, and the
+        // runtime's drop waits for the worker it ends on: a present still
+        // held would keep both waiting.
+        self.present_gate.set_held(false);
+    }
+}
+
+/// Where the counting presenter waits while a test holds it
+/// ([`LoopHarness::hold_presents`]).
+#[derive(Default)]
+struct PresentGate {
+    held: Mutex<bool>,
+    released: Condvar,
+}
+
+impl PresentGate {
+    fn set_held(&self, held: bool) {
+        *self.held.lock() = held;
+        if !held {
+            self.released.notify_all();
+        }
+    }
+
+    /// Return once no test holds the presenter.
+    fn pass(&self) {
+        let mut held = self.held.lock();
+        while *held {
+            self.released.wait(&mut held);
+        }
+    }
+}
+
+/// Keeps the harness's render thread inside a present until dropped
+/// ([`LoopHarness::hold_presents`]).
+#[must_use = "dropping the hold lets the presents through"]
+pub struct PresentHold(Arc<PresentGate>);
+
+impl Drop for PresentHold {
+    fn drop(&mut self) {
+        self.0.set_held(false);
     }
 }
 
@@ -413,10 +569,13 @@ struct CountingPresenter {
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
     /// Presents still to skip transiently ([`LoopHarness::skip_presents`]).
     transient_skips: Arc<AtomicU32>,
+    /// Where a present waits while a test holds the presenter.
+    gate: Arc<PresentGate>,
 }
 
 impl PresentFrame for CountingPresenter {
     fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+        self.gate.pass();
         let skip = self
             .transient_skips
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -429,7 +588,12 @@ impl PresentFrame for CountingPresenter {
         self.presented.lock().push(PresentedFrame {
             frame_id: snapshot.frame_id,
             viewport: snapshot.viewport,
+            render_budget: snapshot.render_budget,
         });
-        SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted)
+        // A present-return instant, as `Queue::present` gives the
+        // compositor: without one the render thread reports no presented
+        // feedback, and the loop tests could not see what that feedback
+        // costs the window task.
+        SurfaceFrameOutcome::submitted_at(Instant::now())
     }
 }

@@ -8,8 +8,7 @@
 //! reshaping the payload.
 
 use std::sync::Arc;
-#[cfg(feature = "metrics")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "metrics")]
 use kui_frame::timings::FrameTimings;
@@ -21,6 +20,11 @@ use crate::layout::Size;
 
 use super::layer::Layer;
 use super::{BoundarySlice, Primitive, PrimitiveId};
+
+/// The render-stage budget r at the 120 Hz reference period (ADR-047:
+/// 2.0 ms at steady p99): a snapshot's `render_budget` until the window
+/// task sets the frame's own.
+pub(crate) const DEFAULT_RENDER_BUDGET: Duration = Duration::from_millis(2);
 
 /// Window geometry queued to apply on the frame it rides with.
 ///
@@ -89,6 +93,23 @@ pub struct FrameSnapshot {
     /// if any (a window crossing onto a monitor with different VRR /
     /// ProMotion capabilities). `None` leaves the surface's mode unchanged.
     pub present_mode: Option<PresentMode>,
+    /// The render-stage budget r(T) of this frame's refresh period, which
+    /// bounds optional render-thread work such as boundary population
+    /// (V1-D18). The window task sets it at publish; it is frame content,
+    /// not a rider.
+    pub render_budget: Duration,
+    /// When this frame's render stage began: the instant the render thread
+    /// took the snapshot, after any rider configure and the acquire wait.
+    /// `render_budget` runs from it (PF-15), as the frame's render cost
+    /// does. The render thread sets it at the take; it is `None` on a
+    /// snapshot no render thread has taken, and a renderer that is handed
+    /// `None` runs the budget from its own frame start.
+    ///
+    /// A frame taken with a rider still on it (after the late-rider rounds)
+    /// configures and acquires again inside its present. That wait follows
+    /// this instant, so it counts against the budget: such a frame defers
+    /// the optional work.
+    pub render_started_at: Option<Instant>,
     /// Monotonic timestamp captured immediately before the producer publishes
     /// this snapshot into the render-thread mailbox.
     ///
@@ -113,7 +134,8 @@ impl FrameSnapshot {
     /// Build a snapshot carrying only the recorded-output fields, with the
     /// window-level fields (`frame_id`, `viewport`, `scale_factor`,
     /// `pending_geometry`, `force_full_damage`, `present_mode`,
-    /// `published_at`, `timings`) at defaults. The producing container fills the
+    /// `render_budget`, `render_started_at`, `published_at`, `timings`) at
+    /// defaults. The producing container fills the
     /// recorded output; the window task and render-thread producer overwrite
     /// the window-level fields they own.
     #[inline]
@@ -134,6 +156,8 @@ impl FrameSnapshot {
             pending_geometry: None,
             force_full_damage: None,
             present_mode: None,
+            render_budget: DEFAULT_RENDER_BUDGET,
+            render_started_at: None,
             #[cfg(feature = "metrics")]
             published_at: None,
             #[cfg(feature = "metrics")]
@@ -172,6 +196,8 @@ impl FrameSnapshot {
         self.pending_geometry = None;
         self.force_full_damage = None;
         self.present_mode = None;
+        self.render_budget = DEFAULT_RENDER_BUDGET;
+        self.render_started_at = None;
         #[cfg(feature = "metrics")]
         {
             self.published_at = None;
@@ -183,8 +209,6 @@ impl FrameSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "metrics")]
-    use std::time::Instant;
 
     #[test]
     fn frame_snapshot_is_send() {
@@ -224,5 +248,38 @@ mod tests {
             FrameTimings::default(),
             "a recycled shell must not attribute a prior frame's stamps"
         );
+    }
+
+    /// `kui-frame` keeps the 120 Hz budgets private and scales them by the
+    /// period. The default here must be its render budget at the reference
+    /// period, or a snapshot the window task has not stamped would bound
+    /// population by a different r than a stamped 120 Hz frame.
+    #[test]
+    fn the_default_render_budget_is_the_stage_budget_at_the_reference_period() {
+        assert_eq!(
+            DEFAULT_RENDER_BUDGET,
+            kui_frame::StageBudgets::for_period(kui_frame::REFERENCE_PERIOD).render
+        );
+    }
+
+    /// PF-15: the render thread stamps the take on the snapshot it presents.
+    /// A shell that comes back through the pool must not carry the instant
+    /// into a frame nobody has taken yet.
+    #[test]
+    fn a_snapshot_has_no_render_stage_start_until_it_is_taken_and_a_reused_shell_clears_it() {
+        let mut snapshot = FrameSnapshot::from_recording(vec![], vec![], vec![], None);
+        assert_eq!(snapshot.render_started_at, None);
+        snapshot.render_started_at = Some(Instant::now());
+        snapshot.reuse_taking_recording(&mut vec![], &mut vec![], &mut vec![], None);
+        assert_eq!(snapshot.render_started_at, None);
+    }
+
+    #[test]
+    fn a_snapshot_starts_at_the_120_hz_render_budget_and_a_reused_shell_resets_it() {
+        let mut snapshot = FrameSnapshot::from_recording(vec![], vec![], vec![], None);
+        assert_eq!(snapshot.render_budget, DEFAULT_RENDER_BUDGET);
+        snapshot.render_budget = std::time::Duration::from_nanos(728_204);
+        snapshot.reuse_taking_recording(&mut vec![], &mut vec![], &mut vec![], None);
+        assert_eq!(snapshot.render_budget, DEFAULT_RENDER_BUDGET);
     }
 }

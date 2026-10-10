@@ -1,16 +1,18 @@
 use super::{AtlasGlyph, Buffer, CacheKey, RasterizedGlyph, Size};
 
-/// Per-frame uniform override for a [`DrawBatch::BoundaryGeometry`]
-/// batch whose cached vertex bytes encode the captured-frame world
-/// position but need to draw at the current frame's position
-/// (translate-only animated boundary, pre-promotion).
+/// Per-frame uniform override for a boundary-slice batch whose vertex
+/// bytes encode the captured-frame world position but need to draw at
+/// the current frame's position (translate-only animated boundary,
+/// pre-promotion). The batch is a [`DrawBatch::BoundaryGeometry`] replay
+/// of retained geometry, or the [`DrawBatch::Geometry`] of a slice drawn
+/// uncached from the same captured-frame bytes.
 ///
 /// Built by [`super::UnifiedRenderer::get_or_create_boundary_uniform_override`]
 /// during the main pass's batch-emission phase; consumed by
-/// [`super::UnifiedRenderer::dispatch_boundary_geometry`] when the
-/// matching `DrawBatch::BoundaryGeometry` carries
-/// `uniform_override = Some(index)`. Two bind groups because the
-/// line-AA pipeline uses a different uniform struct
+/// [`super::UnifiedRenderer::dispatch_boundary_geometry`] and
+/// [`super::UnifiedRenderer::dispatch_geometry`] when the matching
+/// batch carries `uniform_override = Some(index)`. Two bind groups
+/// because the line-AA pipeline uses a different uniform struct
 /// (`LineAAUniforms`) with the origin_offset packed into the unused
 /// `viewport_size.zw` lanes.
 #[derive(Debug)]
@@ -38,6 +40,31 @@ pub(super) enum ClipScissor {
     Unclipped,
     Clipped(ScissorRect),
     Culled,
+}
+
+/// A recorded clip rect (logical pixels) in the tessellators'
+/// physical-pixel `[left, top, right, bottom]` encoding.
+///
+/// In that encoding a negative bottom means "no clip"
+/// ([`UnifiedVertex::NO_CLIP`](super::super::types::UnifiedVertex::NO_CLIP)),
+/// and a clip that ends above the top edge of the surface has a negative
+/// bottom too. Scaled as it was recorded, such a clip read as no clip at
+/// all. What it should have hidden was drawn in full wherever it reached
+/// into the surface, and a boundary entry populated under it passed for
+/// one that holds its whole capture and covers every clip (PF-17).
+///
+/// The bottom of such a clip is raised to the surface's top edge. The clip
+/// still holds no pixel of the surface, so [`ScissorRect::from_clip`] culls
+/// what is drawn under it; and it is a clip to everything that compares
+/// clips, with the left, top and right edges it had.
+#[inline]
+pub(super) fn physical_clip(clip: crate::layout::Rect, scale_factor: f32) -> [f32; 4] {
+    [
+        clip.left() * scale_factor,
+        clip.top() * scale_factor,
+        clip.right() * scale_factor,
+        (clip.bottom() * scale_factor).max(0.0),
+    ]
 }
 
 /// One unit of GPU work emitted by the tessellator, in primitive order.
@@ -115,11 +142,22 @@ pub(super) enum DrawBatch {
     /// `no_depth` overrides `is_opaque`: the dispatcher binds the
     /// depth-noop variant (`Always` compare, no depth write).
     /// Surrounding (non-boundary) batches set `no_depth = false`.
+    ///
+    /// `uniform_override` has the meaning it has on
+    /// [`Self::BoundaryGeometry`]: an index into
+    /// `UnifiedRenderer::scratch_boundary_uniform_overrides` whose
+    /// `origin_offset` moves the vertices at draw time. It is set for a
+    /// boundary slice that is drawn uncached under a translate-only
+    /// `replay_delta` (its population is deferred, or lands this
+    /// frame): the just-tessellated bytes sit at the captured-frame
+    /// position, exactly like the retained bytes a replay offsets.
+    /// `None` binds the frame-global uniform.
     Geometry {
         pipeline: GeometryPipeline,
         scissor: Option<ScissorRect>,
         is_opaque: bool,
         no_depth: bool,
+        uniform_override: Option<u32>,
         start_index: u32,
         end_index: u32,
     },
@@ -358,6 +396,7 @@ impl DrawBatch {
             viewport,
             is_opaque,
             /*no_depth=*/ false,
+            /*uniform_override=*/ None,
             start_index,
             end_index,
         );
@@ -371,6 +410,10 @@ impl DrawBatch {
     /// batches carry the legacy `depth = 0.0` placeholders and must
     /// dispatch through the no-depth variant. Regular callers should
     /// use [`Self::push`].
+    ///
+    /// `uniform_override` tags the batch with a boundary slice's
+    /// `origin_offset` uniform (see [`Self::Geometry`]); every other
+    /// caller passes `None`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_with_depth_mode(
         batches: &mut Vec<Self>,
@@ -379,6 +422,7 @@ impl DrawBatch {
         viewport: Size,
         is_opaque: bool,
         no_depth: bool,
+        uniform_override: Option<u32>,
         start_index: u32,
         end_index: u32,
     ) {
@@ -393,17 +437,20 @@ impl DrawBatch {
         };
 
         // Coalesce contiguous geometry batches that share the same
-        // (pipeline, scissor, opacity, no_depth). All four are
-        // load-bearing dispatch keys (B.5.3 / C.1.2.5: opaque + depth
-        // variants are physically distinct `RenderPipeline`s with
-        // different blend / depth-write / depth-compare). Two
-        // adjacent primitives that disagree on any of the four must
-        // therefore stay in separate batches.
+        // (pipeline, scissor, opacity, no_depth, uniform_override).
+        // All five are load-bearing dispatch keys (B.5.3 / C.1.2.5:
+        // opaque + depth variants are physically distinct
+        // `RenderPipeline`s with different blend / depth-write /
+        // depth-compare; the uniform override is the bind group that
+        // positions the vertices). Two adjacent primitives that
+        // disagree on any of the five must therefore stay in separate
+        // batches.
         if let Some(Self::Geometry {
             pipeline: last_pipeline,
             scissor: last_scissor,
             is_opaque: last_opaque,
             no_depth: last_no_depth,
+            uniform_override: last_uniform_override,
             end_index: last_end,
             ..
         }) = batches.last_mut()
@@ -411,6 +458,7 @@ impl DrawBatch {
             && *last_scissor == scissor
             && *last_opaque == is_opaque
             && *last_no_depth == no_depth
+            && *last_uniform_override == uniform_override
             && *last_end == start_index
         {
             *last_end = end_index;
@@ -422,6 +470,7 @@ impl DrawBatch {
             scissor,
             is_opaque,
             no_depth,
+            uniform_override,
             start_index,
             end_index,
         });

@@ -154,6 +154,12 @@ pub enum LatencyProfile {
     LowLatency120Hz,
 }
 
+/// Swapchain frame latency under Immediate (V1-D13). It becomes 1 if the
+/// owner's acquire-wait reading at latency 1 on RS-01 shows p99 ≤ 0.2 ms
+/// (docs/perf/v2-v1-present-path-owner-runs.md, reading (a)); until then a
+/// second drawable guards against stalls.
+const IMMEDIATE_FRAME_LATENCY: u32 = 2;
+
 impl LatencyProfile {
     /// Whether this profile should prefer low-latency present modes.
     pub const fn low_latency_present_mode(self) -> bool {
@@ -173,6 +179,24 @@ impl LatencyProfile {
         match self {
             Self::Balanced => std::time::Duration::from_micros(16_666),
             Self::LowLatency120Hz => std::time::Duration::from_micros(8_333),
+        }
+    }
+
+    /// `desired_maximum_frame_latency` for a surface presenting in `mode`
+    /// (V1-D13, ADR-047 rule 4).
+    ///
+    /// Vsync modes run at latency 1: the render thread acquires before it
+    /// takes the newest publication, so one queued frame is enough and a
+    /// second only adds a refresh of content age (MR-05). Immediate keeps
+    /// 2 until the owner's acquire-wait reading (V1-D13).
+    pub const fn frame_latency(self, mode: wgpu::PresentMode) -> u32 {
+        match mode {
+            wgpu::PresentMode::Fifo
+            | wgpu::PresentMode::FifoRelaxed
+            | wgpu::PresentMode::AutoVsync => 1,
+            wgpu::PresentMode::Immediate
+            | wgpu::PresentMode::AutoNoVsync
+            | wgpu::PresentMode::Mailbox => IMMEDIATE_FRAME_LATENCY,
         }
     }
 }
@@ -1226,5 +1250,25 @@ mod tests {
         assert!(!options.resizable);
         assert_eq!(options.latency_profile, LatencyProfile::LowLatency120Hz);
         assert_eq!(payload, Some(serde_json::json!({ "tab": "orders" })));
+    }
+
+    #[test]
+    fn frame_latency_is_one_under_vsync_and_two_under_immediate_until_the_owner_reading() {
+        for profile in [LatencyProfile::Balanced, LatencyProfile::LowLatency120Hz] {
+            for mode in [
+                wgpu::PresentMode::Fifo,
+                wgpu::PresentMode::FifoRelaxed,
+                wgpu::PresentMode::AutoVsync,
+            ] {
+                assert_eq!(profile.frame_latency(mode), 1, "{profile:?} {mode:?}");
+            }
+            for mode in [
+                wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::AutoNoVsync,
+                wgpu::PresentMode::Mailbox,
+            ] {
+                assert_eq!(profile.frame_latency(mode), 2, "{profile:?} {mode:?}");
+            }
+        }
     }
 }

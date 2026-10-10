@@ -984,7 +984,9 @@ impl MetricsCollector {
         }
     }
 
-    /// Record one dequeued snapshot that failed before `Queue::present`.
+    /// Record one dequeued snapshot that did not reach `Queue::present`:
+    /// a surface failure, or (V1-D14) an empty-damage skip. Counting both
+    /// here keeps every publication terminal.
     #[inline]
     pub fn record_present_submission_failure(&self) {
         let _write = PresentSubmissionWriteGuard::acquire(
@@ -1259,7 +1261,10 @@ impl MetricsCollector {
     ) {
     }
 
-    /// Record one failed present submission (no-op without `metrics`).
+    /// Record one dequeued snapshot that did not reach `Queue::present`
+    /// (no-op without `metrics`): a surface failure, or (V1-D14) an
+    /// empty-damage skip. Counting both here keeps every publication
+    /// terminal.
     #[inline]
     pub fn record_present_submission_failure(&self) {}
 

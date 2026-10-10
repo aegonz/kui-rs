@@ -2,20 +2,29 @@
 //!
 //! The UI (tokio) thread produces [`FrameSnapshot`]s and hands them off via a
 //! latest-wins [`FrameMailbox`] without blocking on the GPU. This dedicated
-//! `std::thread` parks on the mailbox, then for each snapshot applies any
-//! render-thread surface mutations that ride the frame (present mode, resize,
-//! forced full damage), composites, and runs the post-present damage
-//! lifecycle. Parking on the mailbox means zero CPU between frames; the loop
-//! exits cleanly when the mailbox is shut down.
+//! `std::thread` runs at user-interactive QoS and, per publication, waits,
+//! applies pending surface riders (present mode, resize), acquires a
+//! drawable, applies any rider that arrived meanwhile and acquires again,
+//! takes the newest snapshot, applies its forced full damage, diffs damage,
+//! and renders and presents unless the damage is empty (V1-D12, V1-D14).
+//! For each present whose call returned it stores the frame's render cost
+//! and its presented feedback on the window's wake slot, for the
+//! FrameScheduler; neither store wakes the window task. Waiting on the
+//! mailbox means zero CPU between frames; the loop exits cleanly when the
+//! mailbox is shut down.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use wgpu::PresentMode;
+
+use crate::damage::FullDamageReason;
 use crate::graphics::{Compositor, SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus};
+use crate::layout::Size;
 use crate::render::FrameSnapshot;
 
-use super::frame_mailbox::FrameMailbox;
+use super::frame_mailbox::{FrameMailbox, SurfaceRiders};
 use super::wake::{WakeReason, WakeSlot};
 
 /// Where this window's render thread commits finished FrameTimings records
@@ -53,6 +62,24 @@ pub struct RenderThread {
     timings: RenderTimings,
 }
 
+/// Spawn a render thread named `name` that runs `body` at user-interactive
+/// QoS (V1-D16, ADR-047 rule 6).
+///
+/// The class is set from inside the new thread, before `body` runs, because
+/// macOS applies it to the calling thread only. A platform without QoS
+/// classes keeps its default scheduling and logs at debug.
+fn spawn_render_thread(
+    name: String,
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name).spawn(move || {
+        if let Err(error) = kui_frame::qos::set_current_thread_user_interactive() {
+            tracing::debug!(%error, "render thread keeps its default QoS class");
+        }
+        body();
+    })
+}
+
 impl RenderThread {
     /// Spawn the render thread, moving `compositor` onto it.
     ///
@@ -85,12 +112,10 @@ impl RenderThread {
         let loop_timings = timings.clone();
         #[cfg(not(feature = "metrics"))]
         let loop_timings = timings;
-        let handle = std::thread::Builder::new()
-            .name(format!("kui-render-{window_id:?}"))
-            .spawn(move || {
-                render_loop(presenter, &consumer, &wake, &loop_timings);
-            })
-            .expect("spawn render thread");
+        let handle = spawn_render_thread(format!("kui-render-{window_id:?}"), move || {
+            render_loop(presenter, &consumer, &wake, &loop_timings);
+        })
+        .expect("spawn render thread");
         Self {
             mailbox,
             handle: Some(handle),
@@ -146,6 +171,10 @@ impl RenderThread {
     /// Idempotent across the join: if the thread already exited (e.g. it
     /// panicked), `join` returns its result and we log a panic but never
     /// re-panic or deadlock. A second call is a no-op (the handle is taken).
+    ///
+    /// A publication pending at shutdown is still presented before the
+    /// thread exits, and its presented feedback is still stored on the wake
+    /// slot. Nobody reads that feedback: the window task has left its loop.
     pub fn shutdown_and_join(&mut self) {
         self.mailbox.shutdown();
         if let Some(handle) = self.handle.take()
@@ -160,7 +189,7 @@ impl Drop for RenderThread {
     /// Safety net: if `WindowTask::run` exited without an explicit
     /// `shutdown_and_join` (e.g. a panic unwound through it), still wake and
     /// join the render thread so it never leaks or blocks forever in
-    /// `wait_for_snapshot`.
+    /// `wait_for_publication`.
     fn drop(&mut self) {
         self.shutdown_and_join();
     }
@@ -171,6 +200,23 @@ impl Drop for RenderThread {
 /// Production passes the [`Compositor`]; tests inject a scripted presenter
 /// so the loop's skip-recovery policy is testable without a GPU surface.
 pub(crate) trait PresentFrame {
+    /// Apply the pending publication's surface riders before the acquire.
+    ///
+    /// Present mode, then resize (V1-D12). A configure drops any held
+    /// drawable, so applying them after the acquire would waste it and
+    /// block again with the frame already chosen. Test presenters keep the
+    /// no-op.
+    fn apply_surface_riders(&mut self, _riders: SurfaceRiders) {}
+
+    /// Acquire the drawable for the next frame before the newest
+    /// publication is taken (V1-D12). Under Fifo this blocks until the
+    /// swapchain frees a drawable. A failed acquire is remembered and
+    /// decides the frame's outcome.
+    fn acquire(&mut self) {}
+
+    /// Release a drawable acquired for a publication that is gone.
+    fn release_acquired(&mut self) {}
+
     /// Present one dequeued snapshot, returning the surface frame status.
     ///
     /// Takes the snapshot mutably (audit C-017): the compositor's
@@ -190,17 +236,14 @@ pub(crate) trait PresentFrame {
     }
 }
 
-/// Monotonic time seam for render-thread latency accounting.
+/// Monotonic time seam for the render thread's render cost and, with
+/// `metrics`, its latency accounting.
 ///
 /// Production uses [`Instant::now`]; tests provide exact scripted instants so
-/// latency contracts never depend on sleeps or scheduler timing.
-#[cfg(feature = "metrics")]
+/// cost and latency contracts never depend on sleeps or scheduler timing.
 trait FrameClock {
-    fn now(&self) -> std::time::Instant;
+    fn now(&self) -> Instant;
 }
-
-#[cfg(not(feature = "metrics"))]
-trait FrameClock {}
 
 struct SystemFrameClock;
 
@@ -222,18 +265,80 @@ impl Drop for ActiveRenderThreadGuard<'_> {
     }
 }
 
-#[cfg(feature = "metrics")]
 impl FrameClock for SystemFrameClock {
     #[inline]
-    fn now(&self) -> std::time::Instant {
-        std::time::Instant::now()
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 }
 
-#[cfg(not(feature = "metrics"))]
-impl FrameClock for SystemFrameClock {}
+/// What [`present_one_frame`] and [`apply_riders`] drive. Production passes
+/// the [`Compositor`]; tests pass a recorder, so the rider order and a
+/// frame's call sequence are testable without a GPU surface.
+trait FrameTarget {
+    /// [`Compositor::reconfigure_present_mode`].
+    fn reconfigure_present_mode(&mut self, mode: PresentMode, viewport: Size);
+
+    /// [`Compositor::resize`].
+    fn resize(
+        &mut self,
+        physical_width: u32,
+        physical_height: u32,
+        logical_size: Size,
+        reason: FullDamageReason,
+    );
+
+    /// [`Compositor::mark_full_damage`].
+    fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason);
+
+    /// [`Compositor::composite`].
+    fn composite(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome;
+
+    /// [`Compositor::on_frame_submitted`].
+    fn on_frame_submitted(&mut self, status: SurfaceFrameStatus);
+}
+
+impl FrameTarget for Compositor {
+    fn reconfigure_present_mode(&mut self, mode: PresentMode, viewport: Size) {
+        Compositor::reconfigure_present_mode(self, mode, viewport);
+    }
+
+    fn resize(
+        &mut self,
+        physical_width: u32,
+        physical_height: u32,
+        logical_size: Size,
+        reason: FullDamageReason,
+    ) {
+        Compositor::resize(self, physical_width, physical_height, logical_size, reason);
+    }
+
+    fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason) {
+        Compositor::mark_full_damage(self, size, reason);
+    }
+
+    fn composite(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+        Compositor::composite(self, snapshot)
+    }
+
+    fn on_frame_submitted(&mut self, status: SurfaceFrameStatus) {
+        Compositor::on_frame_submitted(self, status);
+    }
+}
 
 impl PresentFrame for Compositor {
+    fn apply_surface_riders(&mut self, riders: SurfaceRiders) {
+        apply_riders(self, riders);
+    }
+
+    fn acquire(&mut self) {
+        Compositor::acquire(self);
+    }
+
+    fn release_acquired(&mut self) {
+        self.discard_acquired();
+    }
+
     fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
         present_one_frame(self, snapshot)
     }
@@ -252,20 +357,38 @@ impl PresentFrame for Compositor {
 /// Render-thread main loop: park for a snapshot, present it, repeat.
 ///
 /// With `metrics`, every publication receives exactly one terminal outcome:
-/// mailbox overwrite, returned present submission, or pre-submission surface
-/// failure. A returned [`wgpu::Queue::present`] call contributes a
+/// mailbox overwrite, returned present submission, pre-submission surface
+/// failure, or empty-damage skip (V1-D14). The last two share one count,
+/// `record_present_submission_failure`, and differ in the frame's
+/// `FrameOutcome`. A returned [`wgpu::Queue::present`] call contributes a
 /// publish-to-present-submission sample when its monotonic timestamp exists.
 /// This is only a scheduling boundary; WGPU exposes no portable compositor or
 /// display-completion callback, so KUI does not claim input-to-photon latency.
 ///
-/// In every build, each returned present submission records its dequeue →
-/// present-return time on `wake` ([`WakeSlot::note_render_cost`]): the stage
-/// cost `r` of the window's late-latch.
+/// In every build, each returned present submission records its render cost
+/// on `wake` ([`WakeSlot::note_render_cost`]): the stage cost `r` of the
+/// window's late latch, from the take to the present call's return. Three
+/// things are never in it. The rider configure and the acquire wait precede
+/// the take. The renderer's finalisation and the damage lifecycle follow
+/// the present call, so `r` ends at the instant the outcome carries, not
+/// when `present_frame` returns. And a frame taken with a rider still on it
+/// (below) configures and acquires again inside its present, so it records
+/// no cost at all. A returned present also stores `kui_frame::Presented` on
+/// `wake` (V1-D12): "presented" means the present call returned, a lower
+/// bound on when the frame is shown. Neither store wakes the window task,
+/// which reads the cost when it next publishes and the feedback at the top
+/// of its next iteration.
 ///
-/// Applies the render-thread surface mutations carried on each snapshot
-/// (present mode, resize, forced full damage) *before* compositing, in that
-/// order, so the frame is presented against the surface state it was recorded
-/// for. A `Skipped` status retains damage (via
+/// Each iteration waits for a publication, applies its pending surface
+/// riders (present mode, then resize), acquires a drawable, then takes the
+/// newest publication (V1-D12). A rider published during that configure or
+/// the acquire is applied before the take, and the drawable acquired
+/// again, so a publication that lands during the re-acquire is the one
+/// presented ([`select_after_acquire`]). After [`LATE_RIDER_ROUNDS`] such
+/// rounds, a rider still pending rides the newest snapshot: `present_frame`
+/// applies it, which drops the held drawable, and the composite re-acquires
+/// once. Forced full damage is applied before compositing. A `Skipped`
+/// status retains damage (via
 /// [`Compositor::on_frame_submitted`]); a *transient* skip (lost/outdated
 /// swap chain, acquire timeout, validation failure) additionally signals
 /// `WakeReason::RETRY` — the skipped frame was already consumed from the
@@ -279,8 +402,12 @@ impl PresentFrame for Compositor {
 /// Occlusion skips never signal — the UI thread stops producing while
 /// occluded, and the un-occlude event re-renders with full damage — and they
 /// also end the current failure episode, so a transient skip after
-/// visibility returns retries as a new episode. Exits when the mailbox is
-/// shut down ([`FrameMailbox::wait_for_snapshot`] returns `None`).
+/// visibility returns retries as a new episode. An empty-damage skip
+/// (V1-D14) rendered and presented nothing because nothing changed. It is
+/// not a failure: it never signals, it has no damage to retain, and it ends
+/// the current failure episode as a present would, because the screen is
+/// current. Exits when the mailbox is shut down
+/// ([`FrameMailbox::wait_for_publication`] returns `false`).
 fn render_loop(
     presenter: impl PresentFrame,
     mailbox: &FrameMailbox,
@@ -317,29 +444,98 @@ fn render_loop_with_clock(
     let mut gpu_frames: Vec<kui_frame::timings::GpuFrameTiming> = Vec::with_capacity(8);
     // One re-produce request per failure episode: set when a transient
     // skip signals the producer, cleared by the next returned present
-    // submission.
+    // submission, occlusion skip or empty-damage skip.
     let mut retry_requested = false;
-    while let Some(mut snapshot) = mailbox.wait_for_snapshot() {
-        // A frame was dequeued from the mailbox — the UI thread parked it
-        // here. Everything below is the GPU present path for this frame.
+    // V1-D12 (MR-05): wait for a publication, apply its surface riders,
+    // acquire a drawable, and only then take the newest publication. The
+    // riders go first because a configure drops any held drawable: applied
+    // after the acquire, they would waste it and block again with the
+    // frame already chosen. Under Fifo the acquire blocks until the
+    // swapchain frees a drawable. A publication that lands meanwhile
+    // displaces the pending one in the mailbox, so the frame presented is
+    // the newest, not the one that woke this thread. A rider it carries (a
+    // late rider) is applied by `select_after_acquire`, which acquires
+    // again and selects again, so the frame presented is the newest after
+    // the last acquire. On a rider frame the configures count in
+    // `acquire_wait_ns` (dequeued→acquired). wgpu-hal checks occlusion
+    // before `nextDrawable`, so an occluded window never blocks here, and
+    // an idle window never reaches the acquire at all.
+    while mailbox.wait_for_publication() {
         #[cfg(feature = "metrics")]
         let render_thread_started_at = clock.now();
-        #[cfg(feature = "metrics")]
-        snapshot.timings.set_stamp(
-            kui_frame::timings::FrameStage::Dequeued,
-            render_thread_started_at,
-        );
         #[cfg(not(feature = "metrics"))]
-        let _ = (clock, metrics, timings);
-        // Stage cost `r` for the window's late-latch (every build, so pacing
-        // never depends on `metrics`): dequeue → present return.
-        let dequeued_at = Instant::now();
+        let _ = timings;
+        presenter.apply_surface_riders(mailbox.take_surface_riders());
+        presenter.acquire();
+        // Only this thread takes from the mailbox, so the publication
+        // `wait_for_publication` reported is still there. Stay correct
+        // regardless: with nothing pending, the drawable was released, so
+        // wait again.
+        let Some(mut snapshot) = select_after_acquire(&mut presenter, mailbox) else {
+            continue;
+        };
+        // The take. Stage cost `r` for the window's late latch starts
+        // here, in every build so that pacing never depends on `metrics`.
+        // The rider configure and the acquire wait above are not in it: the
+        // wait is swapchain backpressure, not render work. The same sample
+        // is the `TakeLatest` stamp, and the start of the frame's render
+        // stage: the snapshot carries it to the renderer, whose render
+        // budget r(T) runs from it (PF-15).
+        let taken_at = clock.now();
+        snapshot.render_started_at = Some(taken_at);
+        // `Dequeued` is this thread's wake for the slot, not for the frame
+        // taken. On a frame taken in place of the one it woke for
+        // (`swapped_after_acquire`) the wake precedes the frame's own
+        // `Published` stamp, so its `handoff_ns` reads 0, and `render_cpu_ns`
+        // and the render-thread latency recorded below start before it was
+        // published. The stamp stays at the wake because `acquire_wait_ns`
+        // (dequeued→acquired) is measured from it: moved to the take, the
+        // frames with the longest acquire waits would report none (PF-4).
+        #[cfg(feature = "metrics")]
+        {
+            snapshot.timings.set_stamp(
+                kui_frame::timings::FrameStage::Dequeued,
+                render_thread_started_at,
+            );
+            snapshot
+                .timings
+                .set_stamp(kui_frame::timings::FrameStage::TakeLatest, taken_at);
+        }
+        // A rider still on the snapshot survived the late-rider rounds:
+        // `present_frame` applies it, which configures the surface and
+        // drops the held drawable, and the composite acquires again. That
+        // is a configure and swapchain backpressure inside the present, so
+        // this frame's time is not a render cost (PF-3).
+        let rider_left = SurfaceRiders::ride(&snapshot);
         let outcome = presenter.present_frame(&mut snapshot);
 
         match outcome.status() {
             SurfaceFrameStatus::Submitted => {
                 retry_requested = false;
-                wake.note_render_cost(dequeued_at.elapsed());
+                let present_returned_at = outcome.present_returned_at();
+                if !rider_left {
+                    // `r` ends when the present call returned, the instant
+                    // the outcome already carries: `present_frame` returns
+                    // later, after the renderer's finalisation and the
+                    // damage lifecycle, which are not on the frame's path
+                    // to the screen. Only a scripted presenter gives no
+                    // instant.
+                    let rendered_at = present_returned_at.unwrap_or_else(|| clock.now());
+                    wake.note_render_cost(rendered_at.saturating_duration_since(taken_at));
+                }
+                // V1-D12, ADR-047 rule 4: store this frame's presented
+                // feedback for the FrameScheduler on the window's WakeSlot.
+                // The window task feeds it to the scheduler on its next
+                // iteration; the store raises no wake. `exact: false`: the
+                // instant is the present call's return, a lower bound on
+                // when the frame is shown, until owner decision 7.
+                if let Some(at) = present_returned_at {
+                    wake.presented(kui_frame::Presented {
+                        frame_id: snapshot.frame_id,
+                        at,
+                        exact: false,
+                    });
+                }
                 #[cfg(feature = "metrics")]
                 {
                     let (publish_latency, render_latency) = outcome
@@ -375,6 +571,16 @@ fn render_loop_with_clock(
                 // path, so it ends the current failure episode: a transient
                 // failure after visibility returns must retry as a NEW
                 // episode rather than be swallowed by a stale latch.
+                retry_requested = false;
+            }
+            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage) => {
+                // V1-D14: nothing changed, so nothing was rendered or
+                // presented. The publication is still terminal: it counts
+                // with the pre-present outcomes. No retry is owed, and the
+                // failure episode ends as a present would end it, because
+                // the screen is current.
+                #[cfg(feature = "metrics")]
+                metrics.record_present_submission_failure();
                 retry_requested = false;
             }
         }
@@ -432,6 +638,7 @@ fn commit_render_timings(
         SurfaceFrameStatus::Submitted => FrameOutcome::Submitted,
         SurfaceFrameStatus::Skipped(SkipReason::Transient) => FrameOutcome::SkippedTransient,
         SurfaceFrameStatus::Skipped(SkipReason::Occluded) => FrameOutcome::SkippedOccluded,
+        SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage) => FrameOutcome::SkippedEmptyDamage,
     };
     if record.outcome == FrameOutcome::Submitted {
         record.set_presented_lower_bound();
@@ -470,46 +677,118 @@ fn amend_gpu_timings(
     scratch.clear();
 }
 
-/// Present a single dequeued [`FrameSnapshot`]: apply the surface
-/// mutations riding the frame (present mode / resize / forced full
-/// damage), composite, and run the post-present damage lifecycle.
-/// Returns the surface status so the loop can drive skip recovery.
-fn present_one_frame(
-    compositor: &mut Compositor,
-    snapshot: &mut FrameSnapshot,
-) -> SurfaceFrameOutcome {
-    if let Some(mode) = snapshot.present_mode {
-        compositor.reconfigure_present_mode(mode);
+/// How many late-rider rounds the loop runs before it takes the newest
+/// publication anyway (V1-D12).
+///
+/// A late rider is a present-mode or resize rider published during the
+/// configure or the acquire. Each round applies it, which drops the held
+/// drawable, acquires again and selects again, so a publication that lands
+/// during that re-acquire is the one presented. The bound keeps a stream of
+/// resizes, one per slot, from holding the thread in configure and acquire
+/// with nothing presented. Two rounds cover a rider during the acquire and
+/// another during the re-acquire it forces.
+const LATE_RIDER_ROUNDS: usize = 2;
+
+/// Select the publication to present, after the acquire (V1-D12).
+///
+/// Takes the newest publication once no reconfiguring rider rides it
+/// ([`FrameMailbox::take_latest_settled`]). A late rider is applied, the
+/// drawable acquired again, and the selection repeated, at most
+/// [`LATE_RIDER_ROUNDS`] times; after that the newest publication is taken
+/// with any rider still on it, which `present_one_frame` applies with one
+/// lazy re-acquire. Riders are moved, never applied twice, and every
+/// publication not taken is displaced in the mailbox and retired
+/// `Overwritten` there, so each keeps exactly one terminal outcome.
+/// `None` when nothing is pending; the held drawable is then released.
+fn select_after_acquire(
+    presenter: &mut impl PresentFrame,
+    mailbox: &FrameMailbox,
+) -> Option<FrameSnapshot> {
+    for _ in 0..LATE_RIDER_ROUNDS {
+        match mailbox.take_latest_settled() {
+            Ok(Some(snapshot)) => return Some(snapshot),
+            Ok(None) => {
+                presenter.release_acquired();
+                return None;
+            }
+            Err(riders) => {
+                presenter.apply_surface_riders(riders);
+                presenter.acquire();
+            }
+        }
     }
-    if let Some(pending) = snapshot.pending_geometry {
+    let taken = mailbox.take_latest();
+    if taken.is_none() {
+        presenter.release_acquired();
+    }
+    taken
+}
+
+/// Apply a publication's reconfiguring riders, in the V0 order.
+///
+/// The present mode, then the resize. Each drops a held drawable before
+/// `configure` and forces full damage, so the frame carrying it is never
+/// skipped as empty.
+fn apply_riders(target: &mut impl FrameTarget, riders: SurfaceRiders) {
+    if let Some(mode) = riders.present_mode {
+        target.reconfigure_present_mode(mode, riders.viewport);
+    }
+    if let Some(pending) = riders.pending_geometry {
         let (physical_width, physical_height) = pending.geometry.physical_size();
-        compositor.resize(
+        target.resize(
             physical_width,
             physical_height,
             pending.geometry.logical_size,
             pending.damage_reason,
         );
-    } else if let Some(reason) = snapshot.force_full_damage {
-        compositor.mark_full_damage(snapshot.viewport, reason);
+    }
+}
+
+/// Present a single taken [`FrameSnapshot`] and return its surface status.
+///
+/// Applies any rider still on it and its forced full damage, composites,
+/// and runs the post-present damage lifecycle; the loop drives skip
+/// recovery from the status.
+///
+/// The loop applied the riders pending before its acquire, and any late
+/// rider, and moved them off the publication
+/// ([`FrameMailbox::take_surface_riders`], [`select_after_acquire`]), so on
+/// the normal path none is left and the held drawable survives. A rider
+/// still here arrived after [`LATE_RIDER_ROUNDS`] late-rider rounds:
+/// applying it drops the held drawable, and the composite re-acquires once.
+/// A publication that lands during that re-acquire waits for the next
+/// iteration. Only a stream of riders reaches this: a resize or a
+/// present-mode change published during every configure-and-acquire round,
+/// the pre-acquire one included. Such a frame's time holds a configure and
+/// an acquire wait, so the loop records no render cost for it (PF-3).
+fn present_one_frame(
+    target: &mut impl FrameTarget,
+    snapshot: &mut FrameSnapshot,
+) -> SurfaceFrameOutcome {
+    apply_riders(target, SurfaceRiders::take_from(snapshot));
+    // `take_from` dropped forced full damage that a taken resize subsumes,
+    // here or before the acquire.
+    if let Some(reason) = snapshot.force_full_damage {
+        target.mark_full_damage(snapshot.viewport, reason);
     }
 
     // Damage diff + GPU submit + present, then the post-present damage
     // lifecycle (clear on present / retain on skip).
-    let outcome = compositor.composite(snapshot);
-    compositor.on_frame_submitted(outcome.status());
+    let outcome = target.composite(snapshot);
+    target.on_frame_submitted(outcome.status());
     outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "metrics")]
+    use crate::damage::FullDamageReason;
+    use crate::event::WindowGeometry;
+    use crate::render::PendingWindowGeometry;
     use std::collections::VecDeque;
-    #[cfg(feature = "metrics")]
     use std::sync::Mutex;
     use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
-    #[cfg(feature = "metrics")]
     use std::time::Instant;
 
     #[cfg(feature = "metrics")]
@@ -529,11 +808,42 @@ mod tests {
     #[cfg(feature = "metrics")]
     impl FrameClock for ScriptedClock {
         fn now(&self) -> Instant {
-            self.instants
-                .lock()
-                .expect("scripted clock poisoned")
-                .pop_front()
-                .expect("scripted clock exhausted")
+            let mut instants = self.instants.lock().expect("scripted clock poisoned");
+            if instants.len() > 1 {
+                instants.pop_front().expect("non-empty")
+            } else {
+                *instants
+                    .front()
+                    .expect("scripted clock needs at least one instant")
+            }
+        }
+    }
+
+    /// A clock that moves only when a test advances it, so a test knows
+    /// which presenter calls a measured span covered. The loop may read it
+    /// any number of times: reading never moves it.
+    struct SteppedClock {
+        now: Mutex<Instant>,
+    }
+
+    impl SteppedClock {
+        fn new() -> Self {
+            Self {
+                now: Mutex::new(Instant::now()),
+            }
+        }
+
+        /// Move the clock forward by `by`, and return the new instant.
+        fn advance(&self, by: Duration) -> Instant {
+            let mut now = self.now.lock().expect("stepped clock poisoned");
+            *now += by;
+            *now
+        }
+    }
+
+    impl FrameClock for SteppedClock {
+        fn now(&self) -> Instant {
+            *self.now.lock().expect("stepped clock poisoned")
         }
     }
 
@@ -698,6 +1008,27 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_damage_skip_ends_the_retry_episode() {
+        // V1-D14: an empty-damage skip means the screen is current, so it
+        // ends the failure episode as a present would. A transient skip
+        // after it is a NEW episode and must ping again. Without the reset
+        // that failure is never retried, and its content stays stale on an
+        // idle scene. The sequence arises once the acquire runs ahead of
+        // the take (V1-D12): a failed acquire on a clean frame earns a
+        // RETRY, and the retry frame has no damage.
+        let pings = retries_for_script(vec![
+            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 1
+            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage), // ends the episode
+            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 2 (new episode)
+            SurfaceFrameStatus::Submitted,
+        ]);
+        assert_eq!(
+            pings, 2,
+            "a transient skip after an empty-damage skip starts a new episode and must ping",
+        );
+    }
+
+    #[test]
     fn submitted_frames_never_ping() {
         let pings = retries_for_script(vec![
             SurfaceFrameStatus::Submitted,
@@ -804,6 +1135,7 @@ mod tests {
 
         let clock = ScriptedClock::new([
             published_at + Duration::from_millis(6),
+            published_at + Duration::from_millis(6),
             published_at + Duration::from_millis(10),
             published_at + Duration::from_millis(25),
         ]);
@@ -835,6 +1167,7 @@ mod tests {
         for status in [
             SurfaceFrameStatus::Skipped(SkipReason::Transient),
             SurfaceFrameStatus::Skipped(SkipReason::Occluded),
+            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage),
         ] {
             let published_at = Instant::now();
             let metrics = latency_metrics_for(
@@ -1324,9 +1657,9 @@ mod tests {
         mailbox.shutdown();
         release_tx.send(()).expect("render loop alive");
         assert_eq!(
-            dequeued_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("wait_for_snapshot drains the slot before it checks for shutdown"),
+            dequeued_rx.recv_timeout(Duration::from_secs(5)).expect(
+                "wait_for_publication reports the pending frame before it checks for shutdown"
+            ),
             2
         );
         release_tx.send(()).expect("render loop alive");
@@ -1443,7 +1776,1364 @@ mod tests {
         );
         assert!(
             wake.render_cost().is_some(),
-            "Dequeued→present return is measured in every build"
+            "take→present return is measured in every build"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn render_threads_run_at_user_interactive_qos() {
+        let (tx, rx) = std_mpsc::channel();
+        let handle = spawn_render_thread("kui-render-qos-test".to_owned(), move || {
+            tx.send(kui_frame::qos::current_thread_is_user_interactive())
+                .expect("test receiver alive");
+        })
+        .expect("spawn render thread");
+        handle.join().expect("render thread body");
+        assert!(
+            rx.recv().expect("qos reported"),
+            "V1-D16: the render thread runs at user-interactive QoS"
+        );
+    }
+
+    #[test]
+    fn an_empty_damage_skip_signals_no_retry() {
+        assert_eq!(
+            retries_for_script(vec![
+                SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage),
+                SurfaceFrameStatus::Submitted,
+            ]),
+            0,
+            "nothing changed, so no re-produce is owed"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn an_empty_damage_skip_commits_skipped_empty_damage() {
+        use crate::graphics::RenderStageStamps;
+        use kui_frame::timings::{
+            FrameOutcome, FrameStage, FrameTimings, PresentedSource, stamp_ns, timing_epoch,
+        };
+
+        let produced_at = timing_epoch() + Duration::from_secs(7);
+        let dequeued_at = produced_at + Duration::from_micros(300);
+        let diffed_at = dequeued_at + Duration::from_micros(80);
+        let timings = observed_timings();
+        // The frame's produce slot is demanded. Only its terminal outcome
+        // decides whether that slot closes missed or current.
+        let slot = timings.note_produced(produced_at);
+
+        let mailbox = FrameMailbox::new();
+        let collector = crate::metrics::MetricsCollector::new();
+        let mut frame = snapshot(8);
+        frame.timings = FrameTimings::new(8);
+        frame.timings.slot_index = slot;
+        mailbox.publish(frame, &collector).expect("mailbox is live");
+        mailbox.shutdown();
+
+        // As `Compositor::composite` builds it: the skip is decided after
+        // the damage diff, so it always carries that stamp.
+        let mut stamps = RenderStageStamps::new();
+        stamps.damage_diffed = Some(diffed_at);
+        render_loop_with_clock(
+            FixedOutcomePresenter(SurfaceFrameOutcome::skipped_with(
+                SkipReason::EmptyDamage,
+                stamps,
+            )),
+            &mailbox,
+            &WakeSlot::new(),
+            &ScriptedClock::new([dequeued_at]),
+            &collector,
+            &RenderTimings::observing(Arc::clone(&timings)),
+        );
+
+        assert_eq!(timings.ring().total_committed(), 1);
+        let mut records = Vec::new();
+        timings.ring().latest(1, &mut records);
+        let record = records[0];
+        assert_eq!(record.frame_id, 8);
+        assert_eq!(record.outcome, FrameOutcome::SkippedEmptyDamage);
+        assert_eq!(
+            record.stamp(FrameStage::DamageDiffed),
+            Some(stamp_ns(diffed_at))
+        );
+        assert_eq!(record.stamp(FrameStage::PresentCalled), None);
+        assert_eq!(record.presented_source, PresentedSource::None);
+        // Read after the slot has closed.
+        let counters = timings.link_slot_counters(produced_at + Duration::from_millis(50));
+        assert_eq!(counters.frames_presented, 0);
+        assert_eq!(counters.slots_presented, 0);
+        assert_eq!(
+            counters.slots_clean_skipped, 1,
+            "the screen already shows this frame, so its slot is current"
+        );
+        assert_eq!(
+            counters.slots_missed, 0,
+            "an empty-damage frame is not a missed refresh"
+        );
+    }
+
+    /// Presenter whose first `acquire` publishes `racer`, as a UI-thread
+    /// publish that lands while the render thread blocks in acquire. Each
+    /// present pops one scripted outcome and reports the presented frame id.
+    struct RacingPresenter {
+        mailbox: Arc<FrameMailbox>,
+        metrics: Arc<crate::metrics::MetricsCollector>,
+        timings: RenderTimings,
+        racer: Option<FrameSnapshot>,
+        script: std::vec::IntoIter<SurfaceFrameOutcome>,
+        presented_tx: std_mpsc::Sender<u64>,
+    }
+
+    /// Publish `frame` as the UI thread does: a displaced publication is
+    /// retired `Overwritten` and its shell recycled.
+    fn publish_as_ui_thread(
+        mailbox: &FrameMailbox,
+        metrics: &crate::metrics::MetricsCollector,
+        #[cfg_attr(not(feature = "metrics"), allow(unused_variables))] timings: &RenderTimings,
+        frame: FrameSnapshot,
+    ) {
+        if let Ok(Some(displaced)) = mailbox.publish(frame, metrics) {
+            #[cfg(feature = "metrics")]
+            let displaced = retire_displaced(timings, displaced);
+            mailbox.recycle_shell(displaced);
+        }
+    }
+
+    impl PresentFrame for RacingPresenter {
+        fn acquire(&mut self) {
+            if let Some(newer) = self.racer.take() {
+                publish_as_ui_thread(&self.mailbox, &self.metrics, &self.timings, newer);
+            }
+        }
+
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            let outcome = self.script.next().expect("present script exhausted");
+            self.presented_tx
+                .send(snapshot.frame_id)
+                .expect("test receiver alive");
+            outcome
+        }
+    }
+
+    #[test]
+    fn the_newest_publication_wins_a_race_with_acquire() {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        mailbox
+            .publish(snapshot(1), &metrics)
+            .expect("mailbox is live");
+        let (presented_tx, presented_rx) = std_mpsc::channel();
+        let presenter = RacingPresenter {
+            mailbox: Arc::clone(&mailbox),
+            metrics,
+            timings: RenderTimings::default(),
+            racer: Some(snapshot(2)),
+            script: vec![SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted)].into_iter(),
+            presented_tx,
+        };
+        let consumer = Arc::clone(&mailbox);
+        let handle = std::thread::spawn(move || {
+            render_loop(
+                presenter,
+                &consumer,
+                &WakeSlot::new(),
+                &RenderTimings::default(),
+            );
+        });
+        assert_eq!(
+            presented_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a frame is presented"),
+            2,
+            "V1-D12: the take follows the acquire, so the publication that landed during the acquire is presented"
+        );
+        mailbox.shutdown();
+        handle.join().expect("render loop exits");
+        assert!(
+            presented_rx.try_recv().is_err(),
+            "the displaced frame 1 is never presented"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn every_publication_gets_exactly_one_terminal_outcome() {
+        use kui_frame::timings::FrameOutcome;
+
+        let mailbox = Arc::new(FrameMailbox::new());
+        let collector = Arc::new(crate::metrics::MetricsCollector::new());
+        let timings = observed_timings();
+        let render_timings = RenderTimings::observing(Arc::clone(&timings));
+        mailbox
+            .publish(snapshot(1), &collector)
+            .expect("mailbox is live");
+        let (presented_tx, presented_rx) = std_mpsc::channel();
+        let presenter = RacingPresenter {
+            mailbox: Arc::clone(&mailbox),
+            metrics: Arc::clone(&collector),
+            timings: render_timings.clone(),
+            racer: Some(snapshot(2)),
+            script: vec![
+                SurfaceFrameOutcome::skipped(SkipReason::EmptyDamage),
+                SurfaceFrameOutcome::submitted_at(Instant::now()),
+            ]
+            .into_iter(),
+            presented_tx,
+        };
+        let loop_mailbox = Arc::clone(&mailbox);
+        let loop_collector = Arc::clone(&collector);
+        let handle = std::thread::spawn(move || {
+            render_loop_with_clock(
+                presenter,
+                &loop_mailbox,
+                &WakeSlot::new(),
+                &SystemFrameClock,
+                &loop_collector,
+                &render_timings,
+            );
+        });
+        assert_eq!(
+            presented_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame 2"),
+            2
+        );
+        mailbox
+            .publish(snapshot(3), &collector)
+            .expect("mailbox is live");
+        assert_eq!(
+            presented_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame 3"),
+            3
+        );
+        mailbox.shutdown();
+        handle.join().expect("render loop exits");
+
+        let mut records = Vec::new();
+        timings.ring().read_since(0, 0, &mut records);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.frame_id, record.outcome))
+                .collect::<Vec<_>>(),
+            [
+                (1, FrameOutcome::Overwritten),
+                (2, FrameOutcome::SkippedEmptyDamage),
+                (3, FrameOutcome::Submitted)
+            ]
+        );
+        assert!(
+            records[1].swapped_after_acquire,
+            "frame 2 displaced frame 1 while the render thread acquired"
+        );
+        assert!(!records[2].swapped_after_acquire);
+        let delivery = collector.collect_present_submission_metrics();
+        assert_eq!(delivery.published_frame_count, 3);
+        assert_eq!(
+            delivery.inflight_frame_count, 0,
+            "every publication reached exactly one terminal outcome"
+        );
+    }
+
+    /// One call the render loop made on [`RiderRacingPresenter`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PresenterCall {
+        /// `apply_surface_riders`, and whether the riders carried a resize
+        /// and a present mode.
+        ApplyRiders { resize: bool, mode: bool },
+        /// `acquire`: the first one, or a re-acquire after a late rider.
+        Acquire,
+        /// `present_frame` for `frame_id`, and whether a resize or a present
+        /// mode still rode the snapshot. That happens only after
+        /// [`LATE_RIDER_ROUNDS`] rounds; the compositor then applies it in
+        /// `present_one_frame` and re-acquires once.
+        Present {
+            frame_id: u64,
+            late_resize: bool,
+            late_mode: bool,
+        },
+    }
+
+    /// `apply_surface_riders` with a resize and no present mode.
+    const APPLY_RESIZE: PresenterCall = PresenterCall::ApplyRiders {
+        resize: true,
+        mode: false,
+    };
+
+    /// `present_frame` for `frame_id` with no rider left on the snapshot.
+    const fn present_settled(frame_id: u64) -> PresenterCall {
+        PresenterCall::Present {
+            frame_id,
+            late_resize: false,
+            late_mode: false,
+        }
+    }
+
+    /// Presenter that publishes a scripted racer from inside the n-th
+    /// `apply_surface_riders` and the n-th `acquire`, as UI-thread publishes
+    /// that land while the render thread configures the surface or waits
+    /// for a drawable. It reports every call in order, so a test sees each
+    /// re-acquire.
+    struct RiderRacingPresenter {
+        mailbox: Arc<FrameMailbox>,
+        metrics: Arc<crate::metrics::MetricsCollector>,
+        timings: RenderTimings,
+        /// Published from inside the n-th `apply_surface_riders`.
+        on_apply: VecDeque<Option<FrameSnapshot>>,
+        /// Published from inside the n-th `acquire`.
+        on_acquire: VecDeque<Option<FrameSnapshot>>,
+        calls_tx: std_mpsc::Sender<PresenterCall>,
+    }
+
+    impl RiderRacingPresenter {
+        fn record(&self, call: PresenterCall) {
+            self.calls_tx.send(call).expect("test receiver alive");
+        }
+
+        /// Publish `racer`, if any, as the UI thread would.
+        fn publish_racer(&self, racer: Option<FrameSnapshot>) {
+            if let Some(newer) = racer {
+                publish_as_ui_thread(&self.mailbox, &self.metrics, &self.timings, newer);
+            }
+        }
+    }
+
+    impl PresentFrame for RiderRacingPresenter {
+        fn apply_surface_riders(&mut self, riders: SurfaceRiders) {
+            self.record(PresenterCall::ApplyRiders {
+                resize: riders.pending_geometry.is_some(),
+                mode: riders.present_mode.is_some(),
+            });
+            let racer = self.on_apply.pop_front().flatten();
+            self.publish_racer(racer);
+        }
+
+        fn acquire(&mut self) {
+            self.record(PresenterCall::Acquire);
+            let racer = self.on_acquire.pop_front().flatten();
+            self.publish_racer(racer);
+        }
+
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            self.record(PresenterCall::Present {
+                frame_id: snapshot.frame_id,
+                late_resize: snapshot.pending_geometry.is_some(),
+                late_mode: snapshot.present_mode.is_some(),
+            });
+            SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted)
+        }
+    }
+
+    /// A resize rider for the rider-race tests.
+    fn resize_rider(width: u32) -> PendingWindowGeometry {
+        PendingWindowGeometry::new(
+            WindowGeometry::from_logical_pixels(width, 240, 1.0),
+            FullDamageReason::Resize,
+        )
+    }
+
+    /// A snapshot carrying a resize rider.
+    fn resizing(frame_id: u64) -> FrameSnapshot {
+        let mut frame = snapshot(frame_id);
+        frame.pending_geometry = Some(resize_rider(640));
+        frame
+    }
+
+    /// Publish frame 1 carrying a resize and run the loop until it presents
+    /// once, with `on_apply[n]` published from inside the n-th rider apply
+    /// and `on_acquire[n]` from inside the n-th acquire. Returns the
+    /// presenter's calls in order.
+    fn run_rider_race(
+        on_apply: Vec<Option<FrameSnapshot>>,
+        on_acquire: Vec<Option<FrameSnapshot>>,
+        metrics: &Arc<crate::metrics::MetricsCollector>,
+        timings: &RenderTimings,
+    ) -> Vec<PresenterCall> {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mut first = snapshot(1);
+        first.pending_geometry = Some(resize_rider(320));
+        mailbox.publish(first, metrics).expect("mailbox is live");
+        let (calls_tx, calls_rx) = std_mpsc::channel();
+        let presenter = RiderRacingPresenter {
+            mailbox: Arc::clone(&mailbox),
+            metrics: Arc::clone(metrics),
+            timings: timings.clone(),
+            on_apply: VecDeque::from(on_apply),
+            on_acquire: VecDeque::from(on_acquire),
+            calls_tx,
+        };
+        let loop_mailbox = Arc::clone(&mailbox);
+        let loop_metrics = Arc::clone(metrics);
+        let loop_timings = timings.clone();
+        let handle = std::thread::spawn(move || {
+            render_loop_with_clock(
+                presenter,
+                &loop_mailbox,
+                &WakeSlot::new(),
+                &SystemFrameClock,
+                &loop_metrics,
+                &loop_timings,
+            );
+        });
+        let mut calls = Vec::new();
+        loop {
+            let call = calls_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the loop presents a frame");
+            calls.push(call);
+            if matches!(call, PresenterCall::Present { .. }) {
+                break;
+            }
+        }
+        mailbox.shutdown();
+        handle.join().expect("render loop exits");
+        calls.extend(calls_rx.try_iter());
+        calls
+    }
+
+    #[test]
+    fn surface_riders_apply_before_the_acquire() {
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        // The racer carries no rider. The resize already applied is not
+        // folded into it, so nothing is applied again and the loop acquires
+        // once.
+        assert_eq!(
+            run_rider_race(
+                vec![Some(snapshot(2))],
+                Vec::new(),
+                &metrics,
+                &RenderTimings::default()
+            ),
+            [APPLY_RESIZE, PresenterCall::Acquire, present_settled(2),]
+        );
+        // The racer carries its own resize, published during the configure:
+        // a late rider. The take hands it back, the loop applies it and
+        // acquires again, and frame 2 then reaches `present_frame` with no
+        // rider left.
+        assert_eq!(
+            run_rider_race(
+                vec![Some(resizing(2))],
+                Vec::new(),
+                &metrics,
+                &RenderTimings::default()
+            ),
+            [
+                APPLY_RESIZE,
+                PresenterCall::Acquire,
+                APPLY_RESIZE,
+                PresenterCall::Acquire,
+                present_settled(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_publication_during_the_late_rider_re_acquire_is_the_one_presented() {
+        // Codex review C-5, second round: frame 2 lands during the acquire,
+        // carrying a resize. The loop applies it and acquires again; frame 3
+        // lands during that re-acquire. The loop selects again after the
+        // re-acquire, so frame 3 is presented, not the frame 2 it had in
+        // view before the re-acquire.
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        assert_eq!(
+            run_rider_race(
+                Vec::new(),
+                vec![Some(resizing(2)), Some(snapshot(3))],
+                &metrics,
+                &RenderTimings::default()
+            ),
+            [
+                APPLY_RESIZE,
+                PresenterCall::Acquire,
+                APPLY_RESIZE,
+                PresenterCall::Acquire,
+                present_settled(3),
+            ]
+        );
+    }
+
+    /// A snapshot carrying a present-mode rider.
+    fn mode_changing(frame_id: u64) -> FrameSnapshot {
+        let mut frame = snapshot(frame_id);
+        frame.present_mode = Some(wgpu::PresentMode::Immediate);
+        frame
+    }
+
+    #[test]
+    fn a_present_mode_published_during_the_acquire_is_applied_before_the_take() {
+        // PF-6: a present-mode change reconfigures the surface as a resize
+        // does, so it is a late rider too. Frame 2 lands during the acquire
+        // carrying only a present mode: the loop applies it and acquires
+        // again, and frame 2 reaches `present_frame` with no rider left.
+        // Taken with the mode still on it, the composite would reconfigure
+        // after the acquire and drop the drawable the loop waited for.
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        assert_eq!(
+            run_rider_race(
+                Vec::new(),
+                vec![Some(mode_changing(2))],
+                &metrics,
+                &RenderTimings::default()
+            ),
+            [
+                APPLY_RESIZE,
+                PresenterCall::Acquire,
+                PresenterCall::ApplyRiders {
+                    resize: false,
+                    mode: true
+                },
+                PresenterCall::Acquire,
+                present_settled(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn late_riders_are_bounded_so_a_resize_stream_still_presents() {
+        // A resize lands during every acquire: one more than the loop
+        // re-selects for. After `LATE_RIDER_ROUNDS` rounds the loop takes
+        // the newest frame with its rider still on it; the compositor
+        // applies that rider in `present_one_frame` and re-acquires once.
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        let newest = LATE_RIDER_ROUNDS as u64 + 2;
+        let on_acquire = (2..=newest)
+            .map(|frame_id| Some(resizing(frame_id)))
+            .collect();
+        let calls = run_rider_race(Vec::new(), on_acquire, &metrics, &RenderTimings::default());
+        let mut expected = vec![APPLY_RESIZE, PresenterCall::Acquire];
+        for _ in 0..LATE_RIDER_ROUNDS {
+            expected.extend([APPLY_RESIZE, PresenterCall::Acquire]);
+        }
+        expected.push(PresenterCall::Present {
+            frame_id: newest,
+            late_resize: true,
+            late_mode: false,
+        });
+        assert_eq!(calls, expected);
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_rider_race_keeps_one_terminal_outcome_per_publication() {
+        use kui_frame::timings::FrameOutcome;
+
+        for racer_resize in [false, true] {
+            let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+            let timings = observed_timings();
+            let racer = if racer_resize {
+                resizing(2)
+            } else {
+                snapshot(2)
+            };
+            run_rider_race(
+                vec![Some(racer)],
+                Vec::new(),
+                &metrics,
+                &RenderTimings::observing(Arc::clone(&timings)),
+            );
+            let mut records = Vec::new();
+            timings.ring().read_since(0, 0, &mut records);
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| (record.frame_id, record.outcome))
+                    .collect::<Vec<_>>(),
+                [(1, FrameOutcome::Overwritten), (2, FrameOutcome::Submitted)],
+                "racer_resize={racer_resize}"
+            );
+            let delivery = metrics.collect_present_submission_metrics();
+            assert_eq!(delivery.published_frame_count, 2);
+            assert_eq!(
+                delivery.inflight_frame_count, 0,
+                "racer_resize={racer_resize}: every publication reached one terminal outcome"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_late_rider_re_acquire_keeps_one_terminal_outcome_per_publication() {
+        use kui_frame::timings::FrameOutcome;
+
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        let timings = observed_timings();
+        run_rider_race(
+            Vec::new(),
+            vec![Some(resizing(2)), Some(snapshot(3))],
+            &metrics,
+            &RenderTimings::observing(Arc::clone(&timings)),
+        );
+        let mut records = Vec::new();
+        timings.ring().read_since(0, 0, &mut records);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.frame_id, record.outcome))
+                .collect::<Vec<_>>(),
+            [
+                (1, FrameOutcome::Overwritten),
+                (2, FrameOutcome::Overwritten),
+                (3, FrameOutcome::Submitted)
+            ]
+        );
+        assert!(
+            records[2].swapped_after_acquire,
+            "frame 3 displaced the awaited frame 1 while the render thread configured and acquired"
+        );
+        let delivery = metrics.collect_present_submission_metrics();
+        assert_eq!(delivery.published_frame_count, 3);
+        assert_eq!(
+            delivery.inflight_frame_count, 0,
+            "every publication reached one terminal outcome"
+        );
+    }
+
+    /// One call [`present_one_frame`] or [`apply_riders`] made on a
+    /// [`RecordingTarget`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum TargetCall {
+        PresentMode {
+            mode: PresentMode,
+            viewport: Size,
+        },
+        Resize {
+            physical: (u32, u32),
+            logical: Size,
+            reason: FullDamageReason,
+        },
+        FullDamage {
+            size: Size,
+            reason: FullDamageReason,
+        },
+        /// `composite`, and whether a reconfiguring rider was still on the
+        /// snapshot then.
+        Composite {
+            frame_id: u64,
+            rider_left: bool,
+        },
+        Submitted(SurfaceFrameStatus),
+    }
+
+    /// Stands in for the compositor behind [`FrameTarget`]: it records
+    /// every call in order, and its composite returns `status`.
+    struct RecordingTarget {
+        status: SurfaceFrameStatus,
+        calls: Vec<TargetCall>,
+    }
+
+    impl RecordingTarget {
+        const fn new(status: SurfaceFrameStatus) -> Self {
+            Self {
+                status,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl FrameTarget for RecordingTarget {
+        fn reconfigure_present_mode(&mut self, mode: PresentMode, viewport: Size) {
+            self.calls.push(TargetCall::PresentMode { mode, viewport });
+        }
+
+        fn resize(
+            &mut self,
+            physical_width: u32,
+            physical_height: u32,
+            logical_size: Size,
+            reason: FullDamageReason,
+        ) {
+            self.calls.push(TargetCall::Resize {
+                physical: (physical_width, physical_height),
+                logical: logical_size,
+                reason,
+            });
+        }
+
+        fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason) {
+            self.calls.push(TargetCall::FullDamage { size, reason });
+        }
+
+        fn composite(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            self.calls.push(TargetCall::Composite {
+                frame_id: snapshot.frame_id,
+                rider_left: SurfaceRiders::ride(snapshot),
+            });
+            SurfaceFrameOutcome::for_test(self.status)
+        }
+
+        fn on_frame_submitted(&mut self, status: SurfaceFrameStatus) {
+            self.calls.push(TargetCall::Submitted(status));
+        }
+    }
+
+    /// The `resize` call that applying `rider` makes.
+    fn resize_call(rider: PendingWindowGeometry) -> TargetCall {
+        TargetCall::Resize {
+            physical: rider.geometry.physical_size(),
+            logical: rider.geometry.logical_size,
+            reason: rider.damage_reason,
+        }
+    }
+
+    #[test]
+    fn riders_apply_the_present_mode_before_the_resize() {
+        // PF-6: the V0 order. Both configure the surface; the resize comes
+        // last so the surface ends at the new size in the new mode.
+        let mut target = RecordingTarget::new(SurfaceFrameStatus::Submitted);
+        let viewport = Size::new(320.0, 240.0);
+        apply_riders(
+            &mut target,
+            SurfaceRiders {
+                present_mode: Some(PresentMode::Fifo),
+                pending_geometry: Some(resize_rider(640)),
+                viewport,
+            },
+        );
+        assert_eq!(
+            target.calls,
+            [
+                TargetCall::PresentMode {
+                    mode: PresentMode::Fifo,
+                    viewport
+                },
+                resize_call(resize_rider(640)),
+            ]
+        );
+    }
+
+    #[test]
+    fn riders_that_carry_nothing_touch_nothing() {
+        let mut target = RecordingTarget::new(SurfaceFrameStatus::Submitted);
+        apply_riders(&mut target, SurfaceRiders::default());
+        assert_eq!(target.calls, []);
+    }
+
+    #[test]
+    fn a_rider_left_on_the_snapshot_is_applied_before_its_composite() {
+        // PF-6: after `LATE_RIDER_ROUNDS` rounds the newest frame is taken
+        // with its riders still on it. `present_one_frame` is then the only
+        // place that applies them: skipped, the surface would keep its old
+        // size and mode until the next rider.
+        let mut target = RecordingTarget::new(SurfaceFrameStatus::Submitted);
+        let mut frame = resizing(7);
+        frame.viewport = Size::new(320.0, 240.0);
+        frame.present_mode = Some(PresentMode::Immediate);
+        // The resize forces full damage for its viewport and subsumes this.
+        frame.force_full_damage = Some(FullDamageReason::InitialFrame);
+        let outcome = present_one_frame(&mut target, &mut frame);
+        assert_eq!(
+            target.calls,
+            [
+                TargetCall::PresentMode {
+                    mode: PresentMode::Immediate,
+                    viewport: Size::new(320.0, 240.0)
+                },
+                resize_call(resize_rider(640)),
+                TargetCall::Composite {
+                    frame_id: 7,
+                    rider_left: false
+                },
+                TargetCall::Submitted(SurfaceFrameStatus::Submitted),
+            ]
+        );
+        assert_eq!(outcome.status(), SurfaceFrameStatus::Submitted);
+    }
+
+    #[test]
+    fn forced_full_damage_is_marked_before_the_composite() {
+        let mut target = RecordingTarget::new(SurfaceFrameStatus::Submitted);
+        let mut frame = snapshot(8);
+        frame.viewport = Size::new(320.0, 240.0);
+        frame.force_full_damage = Some(FullDamageReason::Surface);
+        present_one_frame(&mut target, &mut frame);
+        assert_eq!(
+            target.calls,
+            [
+                TargetCall::FullDamage {
+                    size: Size::new(320.0, 240.0),
+                    reason: FullDamageReason::Surface
+                },
+                TargetCall::Composite {
+                    frame_id: 8,
+                    rider_left: false
+                },
+                TargetCall::Submitted(SurfaceFrameStatus::Submitted),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_damage_lifecycle_gets_the_composites_status() {
+        // A skipped composite must reach `on_frame_submitted` as a skip, so
+        // that its damage is retained for the next present.
+        let skipped = SurfaceFrameStatus::Skipped(SkipReason::Transient);
+        let mut target = RecordingTarget::new(skipped);
+        let outcome = present_one_frame(&mut target, &mut snapshot(9));
+        assert_eq!(
+            target.calls,
+            [
+                TargetCall::Composite {
+                    frame_id: 9,
+                    rider_left: false
+                },
+                TargetCall::Submitted(skipped),
+            ]
+        );
+        assert_eq!(outcome.status(), skipped);
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_swapped_frame_keeps_the_wake_for_the_slot_as_its_dequeued_stamp() {
+        use crate::graphics::RenderStageStamps;
+        use kui_frame::timings::{FrameStage, stamp_ns, timing_epoch};
+
+        // PF-4: the thread wakes for frame 1 and acquires; frame 2 is
+        // published during the acquire and is the one taken. `Dequeued`
+        // stays the wake for the slot, which precedes frame 2's `Published`:
+        // the acquire wait is measured from it, and moved to the take, the
+        // frames with the longest waits would report none.
+        let woke_at = timing_epoch() + Duration::from_secs(11);
+        let published_at = woke_at + Duration::from_micros(300);
+        let acquired_at = woke_at + Duration::from_micros(900);
+        let taken_at = acquired_at + Duration::from_micros(20);
+        let present_called_at = taken_at + Duration::from_micros(600);
+
+        let mailbox = Arc::new(FrameMailbox::new());
+        let collector = Arc::new(crate::metrics::MetricsCollector::new());
+        let timings = observed_timings();
+        let render_timings = RenderTimings::observing(Arc::clone(&timings));
+        let mut first = snapshot(1);
+        first.published_at = Some(
+            woke_at
+                .checked_sub(Duration::from_micros(100))
+                .expect("in range"),
+        );
+        mailbox.publish(first, &collector).expect("mailbox is live");
+        let mut racer = snapshot(2);
+        racer.published_at = Some(published_at);
+        racer.timings.set_stamp(FrameStage::Published, published_at);
+        let mut stamps = RenderStageStamps::new();
+        stamps.acquired = Some(acquired_at);
+        stamps.present_called = Some(present_called_at);
+        let (presented_tx, presented_rx) = std_mpsc::channel();
+        let presenter = RacingPresenter {
+            mailbox: Arc::clone(&mailbox),
+            metrics: Arc::clone(&collector),
+            timings: render_timings.clone(),
+            racer: Some(racer),
+            script: vec![SurfaceFrameOutcome::from_parts_for_test(
+                SurfaceFrameStatus::Submitted,
+                stamps,
+            )]
+            .into_iter(),
+            presented_tx,
+        };
+        let loop_mailbox = Arc::clone(&mailbox);
+        let loop_collector = Arc::clone(&collector);
+        let handle = std::thread::spawn(move || {
+            render_loop_with_clock(
+                presenter,
+                &loop_mailbox,
+                &WakeSlot::new(),
+                &ScriptedClock::new([woke_at, taken_at]),
+                &loop_collector,
+                &render_timings,
+            );
+        });
+        assert_eq!(
+            presented_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("frame 2 is presented"),
+            2
+        );
+        mailbox.shutdown();
+        handle.join().expect("render loop exits");
+
+        let mut records = Vec::new();
+        timings.ring().latest(1, &mut records);
+        let record = records[0];
+        assert_eq!(record.frame_id, 2);
+        assert!(record.swapped_after_acquire);
+        assert_eq!(
+            record.stamp(FrameStage::Dequeued),
+            Some(stamp_ns(woke_at)),
+            "the wake for the slot, before frame 2 existed"
+        );
+        assert_eq!(
+            record.stamp(FrameStage::Published),
+            Some(stamp_ns(published_at))
+        );
+        assert_eq!(
+            record.handoff_ns(),
+            Some(0),
+            "frame 2 never waited for the render thread to wake"
+        );
+        assert_eq!(
+            record.span_ns(FrameStage::Dequeued, FrameStage::Acquired),
+            Some(900_000),
+            "the acquire wait keeps the thread's whole wait"
+        );
+        assert_eq!(
+            record.render_cpu_ns(),
+            Some(1_520_000),
+            "wake to present call"
+        );
+        // The collector's render-thread time starts at the same wake, so on
+        // a swapped frame it exceeds publish → present.
+        let metrics = collector.collect();
+        assert_eq!(
+            metrics.render_thread_present_submission_total_time,
+            Duration::from_micros(1_520)
+        );
+        assert_eq!(
+            metrics.publish_to_present_submission_total_time,
+            Duration::from_micros(1_220)
+        );
+    }
+
+    /// Presenter that counts `release_acquired` calls and never presents.
+    struct ReleaseCountingPresenter {
+        released: usize,
+    }
+
+    impl PresentFrame for ReleaseCountingPresenter {
+        fn release_acquired(&mut self) {
+            self.released += 1;
+        }
+
+        fn present_frame(&mut self, _snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            unreachable!("nothing is pending, so nothing is presented")
+        }
+    }
+
+    #[test]
+    fn a_selection_with_nothing_pending_releases_the_drawable() {
+        // Only the render thread takes from the mailbox, so the loop never
+        // gets here. If it did, the drawable acquired for the publication
+        // that is gone must go back to the swapchain, not ride into the
+        // next frame's acquire.
+        let mut presenter = ReleaseCountingPresenter { released: 0 };
+        assert!(select_after_acquire(&mut presenter, &FrameMailbox::new()).is_none());
+        assert_eq!(presenter.released, 1);
+    }
+
+    /// How long each [`TimedPresenter`] call takes on its clock.
+    #[derive(Clone, Copy, Default)]
+    struct CallTimes {
+        /// Applying riders that carry a present mode or a resize: the
+        /// surface configure.
+        configure: Duration,
+        /// Each acquire: under Fifo, the wait for a free drawable.
+        acquire: Duration,
+        /// A frame's render: from `present_frame`'s entry (after any rider
+        /// left on the snapshot) to the present call's return.
+        render: Duration,
+        /// The same, for a frame that reached `present_frame` with a rider
+        /// still on it.
+        render_after_rider: Duration,
+        /// The work after the present call returned: renderer finalisation
+        /// and the damage lifecycle.
+        finalize: Duration,
+    }
+
+    /// Presenter on a [`SteppedClock`]. Each call advances the clock by its
+    /// [`CallTimes`], as the compositor's calls take real time, and a
+    /// present returns the instant its present call returned. A frame that
+    /// reaches `present_frame` with a rider still on it first pays the
+    /// configure and one more acquire there, as `present_one_frame` does.
+    ///
+    /// Racers are published from inside the n-th acquire and the n-th
+    /// present, and the last scripted present shuts the mailbox down, so the
+    /// loop runs to its end on the test's thread.
+    struct TimedPresenter<'a> {
+        clock: &'a SteppedClock,
+        mailbox: &'a FrameMailbox,
+        metrics: &'a crate::metrics::MetricsCollector,
+        times: CallTimes,
+        /// Published from inside the n-th `acquire`.
+        on_acquire: VecDeque<Option<FrameSnapshot>>,
+        /// Published from inside the n-th `present_frame`, once its present
+        /// call returned: the next iteration's publication.
+        on_present: VecDeque<Option<FrameSnapshot>>,
+        /// Presents left before the mailbox shuts down.
+        presents_left: usize,
+        /// Each present's frame id, and whether a rider still rode it.
+        presented: &'a Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl TimedPresenter<'_> {
+        fn publish_racer(&self, racer: Option<FrameSnapshot>) {
+            if let Some(newer) = racer {
+                publish_as_ui_thread(self.mailbox, self.metrics, &RenderTimings::default(), newer);
+            }
+        }
+    }
+
+    impl PresentFrame for TimedPresenter<'_> {
+        fn apply_surface_riders(&mut self, riders: SurfaceRiders) {
+            if riders.present_mode.is_some() || riders.pending_geometry.is_some() {
+                self.clock.advance(self.times.configure);
+            }
+        }
+
+        fn acquire(&mut self) {
+            self.clock.advance(self.times.acquire);
+            let racer = self.on_acquire.pop_front().flatten();
+            self.publish_racer(racer);
+        }
+
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            let rider_left = snapshot.present_mode.is_some() || snapshot.pending_geometry.is_some();
+            let render = if rider_left {
+                // `present_one_frame`: the rider's configure drops the held
+                // drawable, and the composite acquires again.
+                self.clock
+                    .advance(self.times.configure + self.times.acquire);
+                self.times.render_after_rider
+            } else {
+                self.times.render
+            };
+            let present_returned_at = self.clock.advance(render);
+            self.clock.advance(self.times.finalize);
+            self.presented
+                .lock()
+                .expect("presented log poisoned")
+                .push((snapshot.frame_id, rider_left));
+            let next = self.on_present.pop_front().flatten();
+            self.publish_racer(next);
+            self.presents_left -= 1;
+            if self.presents_left == 0 {
+                self.mailbox.shutdown();
+            }
+            SurfaceFrameOutcome::submitted_at(present_returned_at)
+        }
+    }
+
+    /// The scripted render time of a frame in the render-cost tests.
+    const RENDER: Duration = Duration::from_micros(300);
+
+    /// Run `frame` through the render loop on a stepped clock, with each
+    /// presenter call taking its [`CallTimes`], and return the render cost
+    /// the loop noted.
+    fn render_cost_of(frame: FrameSnapshot, times: CallTimes) -> Option<Duration> {
+        let clock = SteppedClock::new();
+        let mailbox = FrameMailbox::new();
+        let metrics = crate::metrics::MetricsCollector::new();
+        mailbox.publish(frame, &metrics).expect("mailbox is live");
+        let wake = WakeSlot::new();
+        let presented = Mutex::new(Vec::new());
+        render_loop_with_clock(
+            TimedPresenter {
+                clock: &clock,
+                mailbox: &mailbox,
+                metrics: &metrics,
+                times,
+                on_acquire: VecDeque::new(),
+                on_present: VecDeque::new(),
+                presents_left: 1,
+                presented: &presented,
+            },
+            &mailbox,
+            &wake,
+            &clock,
+            &metrics,
+            &RenderTimings::default(),
+        );
+        assert_eq!(
+            presented.lock().expect("presented log poisoned").len(),
+            1,
+            "the frame is presented once"
+        );
+        wake.render_cost()
+    }
+
+    #[test]
+    fn the_render_cost_excludes_the_acquire_wait() {
+        // The acquire wait is swapchain backpressure, not render work.
+        // Counted in `r`, it would pull the window's late latch forward by
+        // up to a refresh.
+        assert_eq!(
+            render_cost_of(
+                snapshot(1),
+                CallTimes {
+                    acquire: Duration::from_millis(50),
+                    render: RENDER,
+                    ..CallTimes::default()
+                }
+            ),
+            Some(RENDER),
+            "r starts at the take, after the acquire returned"
+        );
+    }
+
+    /// Presenter on a [`SteppedClock`] whose acquire takes `acquire`, and
+    /// that notes the render stage start each snapshot carries into its
+    /// present.
+    struct StageStartPresenter<'a> {
+        clock: &'a SteppedClock,
+        mailbox: &'a FrameMailbox,
+        acquire: Duration,
+        seen: &'a Mutex<Vec<Option<Instant>>>,
+    }
+
+    impl PresentFrame for StageStartPresenter<'_> {
+        fn acquire(&mut self) {
+            self.clock.advance(self.acquire);
+        }
+
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            self.seen
+                .lock()
+                .expect("stage start log poisoned")
+                .push(snapshot.render_started_at);
+            self.mailbox.shutdown();
+            SurfaceFrameOutcome::submitted_at(self.clock.advance(RENDER))
+        }
+    }
+
+    #[test]
+    fn the_take_is_the_render_stage_start_a_frame_carries_into_its_present() {
+        // PF-15: the frame's render budget r(T) runs from the take, the
+        // same instant its render cost starts at. The loop stamps it on
+        // the snapshot, and the compositor hands it to the renderer, whose
+        // population gate would otherwise start its clock at the encode
+        // and forgive the damage diff before it. The acquire wait precedes
+        // the take: it is swapchain backpressure, not render work.
+        let clock = SteppedClock::new();
+        let woke_at = clock.now();
+        let acquire = Duration::from_millis(50);
+        let mailbox = FrameMailbox::new();
+        let metrics = crate::metrics::MetricsCollector::new();
+        mailbox
+            .publish(snapshot(1), &metrics)
+            .expect("mailbox is live");
+        let seen = Mutex::new(Vec::new());
+        render_loop_with_clock(
+            StageStartPresenter {
+                clock: &clock,
+                mailbox: &mailbox,
+                acquire,
+                seen: &seen,
+            },
+            &mailbox,
+            &WakeSlot::new(),
+            &clock,
+            &metrics,
+            &RenderTimings::default(),
+        );
+        assert_eq!(
+            *seen.lock().expect("stage start log poisoned"),
+            vec![Some(woke_at + acquire)],
+            "the render stage starts at the take, after the acquire returned"
+        );
+    }
+
+    #[test]
+    fn the_render_cost_excludes_the_rider_configure() {
+        // The frame's resize is applied before the acquire, so the take, and
+        // with it `r`, follows the configure.
+        assert_eq!(
+            render_cost_of(
+                resizing(1),
+                CallTimes {
+                    configure: Duration::from_millis(4),
+                    render: RENDER,
+                    ..CallTimes::default()
+                }
+            ),
+            Some(RENDER),
+            "r starts at the take, after the rider's configure"
+        );
+    }
+
+    #[test]
+    fn the_render_cost_ends_when_the_present_call_returns() {
+        // PF-14: `present_frame` returns after the renderer's finalisation
+        // and the damage lifecycle. That work is not on the path to the
+        // screen, so it is not in `r`: counted there it would pull the late
+        // latch earlier, onto older input.
+        assert_eq!(
+            render_cost_of(
+                snapshot(1),
+                CallTimes {
+                    render: RENDER,
+                    finalize: Duration::from_millis(5),
+                    ..CallTimes::default()
+                }
+            ),
+            Some(RENDER),
+            "r ends at the present call's return, not at present_frame's"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_still_carried_a_rider_notes_no_render_cost() {
+        // PF-3: after `LATE_RIDER_ROUNDS` late-rider rounds the newest frame
+        // is taken with its rider still on it, and `present_one_frame`
+        // configures the surface and acquires again inside `present_frame`.
+        // That is a configure and swapchain backpressure, not render work,
+        // so such a frame must leave `r` alone.
+        let clock = SteppedClock::new();
+        let mailbox = FrameMailbox::new();
+        let metrics = crate::metrics::MetricsCollector::new();
+        mailbox
+            .publish(snapshot(1), &metrics)
+            .expect("mailbox is live");
+        let wake = WakeSlot::new();
+        let presented = Mutex::new(Vec::new());
+        // Frame 1 is plain, and notes its cost. Frame 2, with a resize, is
+        // published during frame 1's present. A resize then lands during
+        // every acquire of the next iteration: one more than the loop
+        // re-selects for.
+        let newest = LATE_RIDER_ROUNDS as u64 + 3;
+        let mut on_acquire = VecDeque::from([None]);
+        on_acquire.extend((3..=newest).map(|frame_id| Some(resizing(frame_id))));
+        render_loop_with_clock(
+            TimedPresenter {
+                clock: &clock,
+                mailbox: &mailbox,
+                metrics: &metrics,
+                times: CallTimes {
+                    configure: Duration::from_millis(4),
+                    acquire: Duration::from_millis(8),
+                    render: RENDER,
+                    render_after_rider: Duration::from_micros(700),
+                    finalize: Duration::ZERO,
+                },
+                on_acquire,
+                on_present: VecDeque::from([Some(resizing(2))]),
+                presents_left: 2,
+                presented: &presented,
+            },
+            &mailbox,
+            &wake,
+            &clock,
+            &metrics,
+            &RenderTimings::default(),
+        );
+        assert_eq!(
+            *presented.lock().expect("presented log poisoned"),
+            [(1, false), (newest, true)],
+            "the second frame reached present_frame with its rider still on it"
+        );
+        assert_eq!(
+            wake.render_cost(),
+            Some(RENDER),
+            "the rider frame's configure and re-acquire never enter r: the last noted cost is \
+             frame 1's"
+        );
+    }
+
+    /// Presenter whose `acquire` reads the scripted clock, so a test can
+    /// tell on which side of the acquire the loop read it.
+    #[cfg(feature = "metrics")]
+    struct ClockedAcquirePresenter<'a> {
+        clock: &'a ScriptedClock,
+    }
+
+    #[cfg(feature = "metrics")]
+    impl PresentFrame for ClockedAcquirePresenter<'_> {
+        fn acquire(&mut self) {
+            let _acquire_returned_at = self.clock.now();
+        }
+
+        fn present_frame(&mut self, _snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted)
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_wake_and_the_take_are_stamped_on_either_side_of_the_acquire() {
+        use kui_frame::timings::{FrameStage, stamp_ns, timing_epoch};
+
+        // V1-D21: `Dequeued` is the wake, before the acquire; `TakeLatest`
+        // is the take, after it. The presenter's acquire reads the clock in
+        // between, so a stamp taken on the wrong side gets the wrong instant.
+        let woke_at = timing_epoch() + Duration::from_secs(9);
+        let acquire_returned_at = woke_at + Duration::from_micros(400);
+        let taken_at = acquire_returned_at + Duration::from_micros(20);
+        let mailbox = FrameMailbox::new();
+        let collector = crate::metrics::MetricsCollector::new();
+        mailbox
+            .publish(snapshot(1), &collector)
+            .expect("mailbox is live");
+        mailbox.shutdown();
+        let timings = observed_timings();
+        let clock = ScriptedClock::new([woke_at, acquire_returned_at, taken_at]);
+        render_loop_with_clock(
+            ClockedAcquirePresenter { clock: &clock },
+            &mailbox,
+            &WakeSlot::new(),
+            &clock,
+            &collector,
+            &RenderTimings::observing(Arc::clone(&timings)),
+        );
+
+        let mut records = Vec::new();
+        timings.ring().latest(1, &mut records);
+        assert_eq!(
+            records[0].stamp(FrameStage::Dequeued),
+            Some(stamp_ns(woke_at))
+        );
+        assert_eq!(
+            records[0].stamp(FrameStage::TakeLatest),
+            Some(stamp_ns(taken_at))
+        );
+    }
+
+    /// Run one published frame through `render_loop` with `outcome`, and
+    /// return the reasons the loop signalled and the presented feedback it
+    /// left in the window's wake slot.
+    fn presented_feedback_for(
+        frame_id: u64,
+        outcome: SurfaceFrameOutcome,
+    ) -> (WakeReason, Option<kui_frame::Presented>) {
+        let mailbox = Arc::new(FrameMailbox::new());
+        publish(&mailbox, snapshot(frame_id));
+        mailbox.shutdown();
+        let wake = WakeSlot::new();
+        let (presented_tx, _presented_rx) = std_mpsc::channel();
+        render_loop(
+            RacingPresenter {
+                mailbox: Arc::clone(&mailbox),
+                metrics: Arc::new(crate::metrics::MetricsCollector::new()),
+                timings: RenderTimings::default(),
+                racer: None,
+                script: vec![outcome].into_iter(),
+                presented_tx,
+            },
+            &mailbox,
+            &wake,
+            &RenderTimings::default(),
+        );
+        (wake.take(), wake.take_presented())
+    }
+
+    #[test]
+    fn only_a_returned_present_reports_presented_feedback() {
+        assert_eq!(
+            presented_feedback_for(4, SurfaceFrameOutcome::skipped(SkipReason::EmptyDamage)),
+            (WakeReason::NONE, None),
+            "an empty-damage frame presents nothing and reports nothing"
+        );
+        let presented_at = Instant::now();
+        assert_eq!(
+            presented_feedback_for(5, SurfaceFrameOutcome::submitted_at(presented_at)),
+            (
+                WakeReason::NONE,
+                Some(kui_frame::Presented {
+                    frame_id: 5,
+                    at: presented_at,
+                    exact: false,
+                })
+            ),
+            "a returned present stores its present-call lower bound (decision 7 pending) and \
+             signals nothing: the feedback costs the window task no wake (PF-14)"
         );
     }
 }

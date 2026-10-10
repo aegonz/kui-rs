@@ -56,6 +56,12 @@ impl PresentLog {
             FrameOutcome::SkippedOccluded => {
                 self.occluded_since.get_or_insert_with(Instant::now);
             }
+            FrameOutcome::SkippedEmptyDamage => {
+                // V1-D14: the frame's acquire succeeded (the window is
+                // visible) and nothing changed, so nothing was presented.
+                // It ends an occlusion run and adds no present stamp.
+                self.occluded_since = None;
+            }
             FrameOutcome::Pending | FrameOutcome::SkippedTransient | FrameOutcome::Overwritten => {}
         }
     }
@@ -127,5 +133,15 @@ mod tests {
         assert!(log.occluded_for(Duration::ZERO));
         log.observe(FrameOutcome::Submitted, 50);
         assert!(!log.occluded_for(Duration::ZERO));
+    }
+
+    #[test]
+    fn an_empty_damage_skip_ends_occlusion_without_a_present() {
+        let mut log = PresentLog::empty();
+        log.observe(FrameOutcome::SkippedOccluded, 0);
+        assert!(log.occluded_for(Duration::ZERO));
+        log.observe(FrameOutcome::SkippedEmptyDamage, 0);
+        assert!(!log.occluded_for(Duration::ZERO));
+        assert!(log.presented_ns().is_empty());
     }
 }

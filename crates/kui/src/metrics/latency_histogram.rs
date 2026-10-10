@@ -133,8 +133,9 @@ pub struct PresentSubmissionMetrics {
     pub mailbox_overwrite_count: u64,
     /// Dequeued snapshots for which `Queue::present` returned after scheduling.
     pub present_submission_count: u64,
-    /// Dequeued snapshots that could not reach `Queue::present` because surface
-    /// acquisition/reconfiguration reported a skip.
+    /// Dequeued snapshots that did not reach `Queue::present`: surface
+    /// acquisition or reconfiguration reported a skip, or (V1-D14) the frame's
+    /// damage was empty and nothing was rendered.
     pub present_submission_failure_count: u64,
     /// Successful submission outcomes carrying a valid monotonic latency stamp.
     pub publish_to_present_submission_sample_count: u64,

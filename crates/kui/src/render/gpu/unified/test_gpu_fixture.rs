@@ -35,6 +35,15 @@ pub(crate) struct TestGpuFixture {
 
 impl TestGpuFixture {
     pub(crate) fn try_new() -> Option<Self> {
+        Self::try_new_with_limits(wgpu::Limits::downlevel_webgl2_defaults())
+    }
+
+    /// A fixture whose device is given `required_limits`. [`Self::try_new`]
+    /// asks for the lowest limits there are; the live `GraphicsContext`
+    /// asks for `wgpu::Limits::default()`, and a test of something that
+    /// depends on a limit (the largest texture, say) wants that device too.
+    /// `None` also when the adapter cannot give these limits.
+    pub(crate) fn try_new_with_limits(required_limits: wgpu::Limits) -> Option<Self> {
         let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         instance_descriptor.backends = wgpu::Backends::all();
         let instance = wgpu::Instance::new(instance_descriptor);
@@ -58,7 +67,7 @@ impl TestGpuFixture {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kui boundary_raster_cache test fixture"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+            required_limits,
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::default(),

@@ -160,15 +160,28 @@ pub(super) struct ScratchTexturePool {
     /// Soft byte budget; when exceeded, releases drop the oldest free
     /// entries until back under budget.
     budget_bytes: u64,
+    /// See [`Self::max_dimension`].
+    max_dimension: u32,
 }
 
 impl ScratchTexturePool {
     pub(super) fn new(device: Arc<Device>) -> Self {
+        let max_dimension = MAX_DIMENSION.min(device.limits().max_texture_dimension_2d);
         Self {
             device,
             free: Vec::new(),
             budget_bytes: SOFT_BUDGET_MB * 1024 * 1024,
+            max_dimension,
         }
+    }
+
+    /// The largest side, in pixels, of a texture this pool can hold what
+    /// it was asked for in: the cap [`ScratchTextureKey::quantise`] clamps
+    /// a request to, or the device's own limit when that is lower. A
+    /// consumer that cannot use a texture smaller than its request (a
+    /// boundary's raster snapshot) asks here before it acquires one.
+    pub(super) fn max_dimension(&self) -> u32 {
+        self.max_dimension
     }
 
     /// Acquire a texture matching `key` from the pool, allocating a new
