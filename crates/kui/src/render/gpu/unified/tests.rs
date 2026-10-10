@@ -4308,20 +4308,24 @@ fn a_slice_s_tessellation_is_charged_to_the_frame_before_its_upload_is_gated() {
     );
 }
 
-/// What the gate learns from is what a population adds to its frame on the
-/// render thread: taking its blocks and listing its segments, while the
-/// slice is handled, and recording the copies that fill the blocks, once the
-/// frame's buffers are written. Dropping what was retained for the boundary
-/// before, ahead of the two, is no part of it: that frees an entry, and is
-/// not what retaining these segments costs. Nor is the fold of the body's
-/// paint bounds between the two. It measures the body's text, so it took
-/// 40 us for a label, and the gate learned that as the cost of retaining one
-/// segment.
+/// What the gate learns from is the retaining of a population's segments on
+/// the render thread: giving the slice batches of its own, taking its blocks
+/// and listing its segments, while the slice is handled, and recording the
+/// copies that fill the blocks, once the frame's buffers are written.
+/// Dropping what was retained for the boundary before, ahead of them, is no
+/// part of it: that frees an entry, and is not what retaining these segments
+/// costs. Nor is the fold of the body's paint bounds between them. It
+/// measures the body's text, so it took 40 us for a label, and the gate
+/// learned that as the cost of retaining one segment.
 ///
 /// The gate's clock is held still, and each of those pieces of work moves it
 /// on by a time of its own, so the sample says which of them it spans.
+///
+/// The second frame holds two boundaries, a rect each. The second one's rect
+/// coalesced into the batch of the first, so its population splits that
+/// batch, and its sample is the last the gate was handed.
 #[test]
-fn a_population_s_sample_is_its_preparation_and_the_recording_of_its_copies() {
+fn a_population_s_sample_is_its_split_its_preparation_and_the_recording_of_its_copies() {
     use std::time::{Duration, Instant};
 
     use population_gate::{Upload, Work};
@@ -4331,7 +4335,6 @@ fn a_population_s_sample_is_its_preparation_and_the_recording_of_its_copies() {
         return;
     };
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-    let (primitives, slice) = rect_boundary();
     let (texture, view) = scissor_test_target(&fixture, 200, 100);
     renderer.set_population_budget(Duration::MAX);
     renderer.population_gate.stop_clock(
@@ -4339,12 +4342,20 @@ fn a_population_s_sample_is_its_preparation_and_the_recording_of_its_copies() {
         &[
             (Work::Tessellation, Duration::from_micros(400)),
             (Work::Release, Duration::from_micros(70)),
+            (Work::Split, Duration::from_micros(9)),
             (Work::Preparation, Duration::from_micros(3)),
             (Work::PaintBounds, Duration::from_micros(40)),
             (Work::Copies, Duration::from_micros(2)),
         ],
     );
+    // One rect: one segment of 4 vertices and 6 indices.
+    let one_rect = Upload {
+        segments: 1,
+        bytes: 4 * std::mem::size_of::<UnifiedVertex>() + 6 * std::mem::size_of::<u32>(),
+    };
+    let sample = Some((one_rect, Duration::from_micros(9 + 3 + 2)));
 
+    let (primitives, slice) = rect_boundary();
     render_scissor_test_frame(
         &fixture,
         &mut renderer,
@@ -4355,15 +4366,40 @@ fn a_population_s_sample_is_its_preparation_and_the_recording_of_its_copies() {
         Size::new(200.0, 100.0),
     );
     assert_eq!(renderer.boundary_populations, 1);
-    // One rect: one segment of 4 vertices and 6 indices.
-    let one_rect = Upload {
-        segments: 1,
-        bytes: 4 * std::mem::size_of::<UnifiedVertex>() + 6 * std::mem::size_of::<u32>(),
-    };
     assert_eq!(
         renderer.population_gate.last_sample(),
-        Some((one_rect, Duration::from_micros(3 + 2))),
-        "the preparation and the copies, without the tessellation, the drop and the paint bounds"
+        sample,
+        "the split, the preparation and the copies, without the tessellation, the drop and the \
+         paint bounds"
+    );
+
+    let mut primitives = one_rect_body(0.0, crate::style::Color::RED);
+    primitives.extend(one_rect_body(100.0, crate::style::Color::RED));
+    let first = hit_slice_over(&primitives[..1]);
+    let second = crate::render::BoundarySlice {
+        start: 1,
+        end: 2,
+        ..hit_slice_over(&primitives)
+    };
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &primitives,
+        &[first, second],
+        Size::new(200.0, 100.0),
+    );
+    assert_eq!(renderer.boundary_populations, 3);
+    assert_eq!(
+        renderer.scratch_batches.len(),
+        2,
+        "the second boundary's rect was split from the batch of the first"
+    );
+    assert_eq!(
+        renderer.population_gate.last_sample(),
+        sample,
+        "the same of a population that split a batch"
     );
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

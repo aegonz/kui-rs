@@ -137,6 +137,9 @@ pub(super) enum Work {
     Tessellation,
     /// Dropping what was still retained for a boundary that is populated.
     Release,
+    /// Giving a populating slice batches of its own: the split of the
+    /// batch its first primitives coalesced into, where they did.
+    Split,
     /// Taking a population's blocks and listing its segments.
     Preparation,
     /// Folding the paint bounds of a population's body.
@@ -147,9 +150,10 @@ pub(super) enum Work {
 
 #[cfg(test)]
 impl Work {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Tessellation,
         Self::Release,
+        Self::Split,
         Self::Preparation,
         Self::PaintBounds,
         Self::Copies,

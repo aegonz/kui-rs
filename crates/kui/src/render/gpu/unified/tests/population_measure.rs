@@ -462,7 +462,13 @@ fn preparation_measure() {
 }
 
 /// A populating frame and the first hit after it, with 200 kB of unrelated
-/// content before the slice and 200 kB after it in the frame's own buffers.
+/// content before the slice and 200 kB after it in the frame's own buffers,
+/// and what the gate was told the population took.
+///
+/// The last body stands behind a boundary of one primitive, a copy of its
+/// own first one, which is populated in the same frame. The body's first
+/// primitives coalesce into that boundary's batch, so its population splits
+/// the batch: one batch is inserted ahead of the slice's other 3,167.
 #[test]
 #[ignore = "population measurement: run by hand"]
 fn surrounded_measure() {
@@ -472,7 +478,11 @@ fn surrounded_measure() {
     let fixture = fixture();
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
     let target = scissor_test_target(&fixture, 1200, 800);
-    for (kind, n) in [("rects", 1), ("chart", 3_840)] {
+    for (kind, n, splits) in [
+        ("rects", 1, false),
+        ("chart", 3_840, false),
+        ("chart", 3_840, true),
+    ] {
         let context = |after: bool| {
             (0..1_191)
                 .map(|i| {
@@ -488,41 +498,71 @@ fn surrounded_measure() {
                 })
                 .collect::<Vec<_>>()
         };
+        let body = body_of(kind, n);
         let mut primitives = context(false);
-        primitives.extend(body_of(kind, n));
+        if splits {
+            primitives.push(body[0].clone());
+        }
+        let start = primitives.len();
+        primitives.extend(body);
         primitives.extend(context(true));
         let mut populate = Vec::new();
         let mut first_hit = Vec::new();
+        let mut gate_sample = Vec::new();
         for sample in 0..30 {
-            let slice = BoundarySlice {
+            let slice_of = |start: usize, end: usize| BoundarySlice {
                 boundary_id: ElementId::next_unique(),
                 capture_id: BoundaryCaptureId::next(),
-                start: 1_191,
-                end: 1_191 + n,
+                start,
+                end,
                 cache_hit: true,
                 replay_delta: None,
             };
-            let slice = std::slice::from_ref(&slice);
+            let mut slices = Vec::new();
+            if splits {
+                slices.push(slice_of(start - 1, start));
+            }
+            let subject = slice_of(start, start + n);
+            slices.push(subject);
+            let slice = slices.as_slice();
             renderer.set_population_budget(Duration::ZERO);
             time_frame(&fixture, &mut renderer, &target, &primitives, slice);
+            let uncached_batches = renderer.scratch_batches.len();
             renderer.set_population_budget(Duration::MAX);
             let populating = time_frame(&fixture, &mut renderer, &target, &primitives, slice);
             assert!(
                 renderer
                     .boundary_geometry_cache
-                    .contains_key(&slice[0].boundary_id)
+                    .contains_key(&subject.boundary_id)
             );
+            assert_eq!(
+                renderer.scratch_batches.len(),
+                uncached_batches + usize::from(splits),
+                "{kind} n={n}: the population splits a batch only behind the other boundary"
+            );
+            let (_, sampled) = renderer
+                .population_gate
+                .last_sample()
+                .expect("the frame populated");
             let hit = time_frame(&fixture, &mut renderer, &target, &primitives, slice);
             if sample >= 5 {
                 populate.push(populating.render);
                 first_hit.push(hit.render);
+                gate_sample.push(sampled);
             }
         }
         println!(
-            "surrounded {kind} n={n}: 200088 bytes (1191 translucent rects) before and after; microseconds"
+            "surrounded {kind} n={n}{}: 200088 bytes (1191 translucent rects) before and after; \
+             microseconds",
+            if splits {
+                ", behind a boundary of its own first primitive"
+            } else {
+                ""
+            }
         );
         println!("  frame, populating {}", summary(&mut populate));
         println!("  frame, first hit  {}", summary(&mut first_hit));
+        println!("  gate sample       {}", summary(&mut gate_sample));
     }
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
