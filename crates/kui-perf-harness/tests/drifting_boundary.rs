@@ -485,3 +485,63 @@ fn a_boundary_that_slides_into_the_window_brings_its_children_with_it() {
         );
     }
 }
+
+/// A boundary that stands between other content of its frame: a square
+/// before it and one after it, in the vertex buffer the boundary's own
+/// squares go to. The frame that retains the boundary's geometry copies it
+/// out of that buffer, from where the slice stands in it, and from the next
+/// frame on the square after the boundary follows the first one directly.
+/// Each frame is compared with the same row drawn with no boundary in it:
+/// the frame that populates, the replays, and the frames composited from
+/// the boundary's raster snapshot.
+#[test]
+fn a_boundary_between_other_content_is_retained_from_its_place_in_the_frame() {
+    const WINDOW: (f32, f32) = (300.0, 100.0);
+
+    let mut bare = kui_test::Harness::builder()
+        .size(WINDOW.0, WINDOW.1)
+        .build(|| {
+            Box::new(HStack::new((
+                RectView::filled(Color::BLUE).size(20.0, 40.0),
+                red_and_blue_row(),
+                RectView::filled(Color::RED).size(20.0, 40.0),
+            )))
+        });
+    bare.pump_until_idle();
+    let want = bare.render_to_image();
+    assert_eq!(
+        red_and_blue_pixels(want.as_raw()),
+        (40 * 40 + 20 * 40, 40 * 40 + 20 * 40)
+    );
+
+    let mut bounded = kui_test::Harness::builder()
+        .size(WINDOW.0, WINDOW.1)
+        .build(|| {
+            Box::new(HStack::new((
+                RectView::filled(Color::BLUE).size(20.0, 40.0),
+                red_and_blue_row().repaint_boundary(),
+                RectView::filled(Color::RED).size(20.0, 40.0),
+            )))
+        });
+    bounded.pump_until_idle();
+    let mut capture = None;
+    for frame in 0..6 {
+        let (primitives, _, slices) = bounded.render_owned_recording();
+        let [slice] = slices.as_slice() else {
+            panic!("frame {frame}: one boundary, one slice: {slices:?}");
+        };
+        assert_eq!(*capture.get_or_insert(slice.capture_id), slice.capture_id);
+        assert!(
+            0 < slice.start && slice.end < primitives.len(),
+            "frame {frame}: the frame draws before the slice and after it: {slice:?} of {}",
+            primitives.len()
+        );
+        let image = bounded.render_to_image();
+        assert!(
+            image.as_raw() == want.as_raw(),
+            "frame {frame}: {:?} red and blue pixels, {:?} with no boundary",
+            red_and_blue_pixels(image.as_raw()),
+            red_and_blue_pixels(want.as_raw())
+        );
+    }
+}
