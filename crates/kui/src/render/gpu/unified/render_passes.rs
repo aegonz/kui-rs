@@ -701,6 +701,11 @@ impl UnifiedRenderer {
     /// commands, and a buffer that was replaced is written in full). And
     /// it runs before anything draws from the blocks: the raster capture
     /// passes and the main pass follow in the same encoder.
+    ///
+    /// A population is complete here, so this is where the gate learns
+    /// what one took: the time its blocks and segments took to prepare,
+    /// which came with the copies, and the time these commands take to
+    /// record. A population whose copies no encoder takes is no sample.
     pub(super) fn encode_population_copies(&mut self, encoder: &mut CommandEncoder) {
         let frame_vertices = GeometryPipeline::ALL.map(|pipeline| match pipeline {
             GeometryPipeline::Unified => &self.vertex_buffer,
@@ -709,12 +714,23 @@ impl UnifiedRenderer {
             GeometryPipeline::PathAA => &self.path_aa_vertex_buffer,
         });
         for copy in &self.scratch_population_copies {
+            let record_started = self.population_gate.now();
             self.boundary_buffers.copy_into_blocks(
                 encoder,
                 copy,
                 frame_vertices,
                 &self.index_buffer,
             );
+            #[cfg(test)]
+            self.population_gate
+                .worked(super::population_gate::Work::Copies);
+            if let Some((upload, prepared)) = copy.sample {
+                let recorded = self
+                    .population_gate
+                    .now()
+                    .saturating_duration_since(record_started);
+                self.population_gate.record(upload, prepared + recorded);
+            }
             if let Some(entry) = self.boundary_geometry_cache.get_mut(&copy.boundary_id) {
                 entry.copies_pending = false;
             }

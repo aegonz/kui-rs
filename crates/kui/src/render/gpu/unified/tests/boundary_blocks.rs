@@ -903,13 +903,13 @@ fn a_buffer_that_grows_part_way_through_a_population_keeps_every_block() {
 }
 
 /// A population a buffer had to grow for is retained like any other, and is
-/// no sample of what an upload costs: it also paid for a new buffer and a
-/// copy of the old one into it, which the next population of its size does
-/// not. The fixed rate starts so high here that any measured population of
-/// one rect lowers it by the full step, one eighth.
+/// no sample of what one costs: it also paid for a new buffer and a copy of
+/// the old one into it, which the next population of its size does not. The
+/// gate here is one the next sample teaches: any measured population of one
+/// rect lowers its fixed rate by the full step, one eighth.
 #[test]
 fn a_population_a_buffer_grew_for_teaches_the_gate_nothing() {
-    use population_gate::{PopulationGate, UploadCost};
+    use population_gate::UploadCost;
 
     /// Room for the vertices of one rect (144 bytes), not for those of two.
     const CAPACITY: usize = 256;
@@ -918,11 +918,7 @@ fn a_population_a_buffer_grew_for_teaches_the_gate_nothing() {
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
     renderer.boundary_buffers =
         boundary_buffers::BoundaryBufferSet::with_initial_capacity(&fixture.device, CAPACITY);
-    let cost = UploadCost {
-        fixed_ns: 1e12,
-        segment_ns: 1.0,
-        byte_ns: 1.0,
-    };
+    let cost = A_QUARTER_OF_AN_HOUR;
     let sampled = UploadCost {
         fixed_ns: cost.fixed_ns * 0.875,
         ..cost
@@ -931,7 +927,7 @@ fn a_population_a_buffer_grew_for_teaches_the_gate_nothing() {
     // what the gate estimates with afterwards, and the unified buffer's
     // capacity.
     let mut populate = |x: f32| {
-        renderer.population_gate = PopulationGate::new(Duration::MAX, cost);
+        renderer.population_gate = a_gate_the_next_sample_teaches(Duration::MAX);
         let body = one_rect_body(x, Color::RED);
         let slice = hit_slice_over(&body);
         let populations = renderer.boundary_populations;
