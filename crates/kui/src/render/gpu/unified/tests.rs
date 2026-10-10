@@ -6247,6 +6247,104 @@ fn a_raster_composite_job_does_not_outlive_a_frame_without_a_main_pass() {
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+// ---------- A raster capture job goes with the entry it copied ----------
+
+/// A capture job copies the segments of the entry whose hit queued it, and
+/// the capture pass draws them from the boundary buffers at the start of
+/// the frame's main pass. An entry dropped before then takes the job with
+/// it, and the capture id cannot tell that it went: a second slice of the
+/// same capture, in the same frame and under a clip the entry does not
+/// cover (PF-17), drops the entry and populates the boundary again, in
+/// other blocks under the same id. The job would draw the segments of the
+/// entry that went from the blocks of the one that came and mark that one
+/// promoted: a picture of the narrow body, stretched from the next frame on
+/// over the bounds of the wide one.
+#[test]
+fn a_raster_capture_job_does_not_outlive_the_entry_it_copied() {
+    use crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD;
+    use crate::render::primitives::GroupPrimitive;
+    use crate::render::{BoundaryCaptureId, BoundarySlice};
+    use crate::style::Color;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(std::time::Duration::MAX);
+    let id = crate::interaction::ElementId::next_unique();
+    let capture_id = BoundaryCaptureId::next();
+    // The boundary's slice as it is recorded under a clip around its red
+    // square, and under one around both squares: the primitives that reach
+    // into the clip, inside a group that carries it.
+    let red = one_rect_body(0.0, Color::RED);
+    let mut both = red.clone();
+    both.extend(one_rect_body(100.0, Color::BLUE));
+    let narrow = Primitive::Group(GroupPrimitive::with_primitives(red).clip(CLIP_OVER_RED));
+    let wide = Primitive::Group(GroupPrimitive::with_primitives(both).clip(CLIP_OVER_BOTH));
+    let slice_at = |index: usize| BoundarySlice {
+        boundary_id: id,
+        capture_id,
+        start: index,
+        end: index + 1,
+        cache_hit: true,
+        replay_delta: None,
+    };
+
+    // The population under the narrow clip, then the hits up to one short
+    // of the promotion threshold.
+    let narrow_frame = [narrow.clone()];
+    for _ in 0..PROMOTION_THRESHOLD {
+        let rgba = render_drift_frame(&fixture, &mut renderer, &narrow_frame, &[slice_at(0)]);
+        assert_eq!(body_spots(&rgba), (Paint::Red, Paint::Neither));
+    }
+    assert_eq!(
+        renderer.boundary_geometry_cache[&id].consecutive_cache_hits,
+        PROMOTION_THRESHOLD - 1
+    );
+
+    // A frame with two slices of the capture. The hit under the narrow clip
+    // reaches the threshold and queues the capture job. The slice under the
+    // wide clip finds the entry does not cover it: the entry is dropped and
+    // the boundary populated again.
+    let both_frame = [narrow, wide.clone()];
+    let rgba = render_drift_frame(
+        &fixture,
+        &mut renderer,
+        &both_frame,
+        &[slice_at(0), slice_at(1)],
+    );
+    assert_eq!(body_spots(&rgba), (Paint::Red, Paint::Blue));
+    assert_eq!(
+        renderer.boundary_populations, 2,
+        "populated again under the wide clip"
+    );
+    let entry = &renderer.boundary_geometry_cache[&id];
+    assert_eq!(entry.consecutive_cache_hits, 0, "populated this frame");
+    assert!(
+        !entry.raster_promoted && !renderer.boundary_raster_cache.contains(id),
+        "no snapshot was made from the segments of the entry before this one"
+    );
+
+    // The wide body is replayed, promoted by hits of its own, and
+    // composited from a snapshot of its own.
+    let wide_frame = [wide];
+    for frame in 0..=u64::from(PROMOTION_THRESHOLD) {
+        let rgba = render_drift_frame(&fixture, &mut renderer, &wide_frame, &[slice_at(0)]);
+        assert_eq!(
+            body_spots(&rgba),
+            (Paint::Red, Paint::Blue),
+            "frame {frame} under the wide clip"
+        );
+    }
+    assert!(
+        renderer.boundary_raster_cache.contains(id),
+        "promoted: the last frame was composited"
+    );
+    assert_eq!(renderer.boundary_populations, 2);
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
 // ---------- PF-25: exhausting the boundary buffers drops the raster snapshots too ----------
 
 /// PF-25: when a population finds the boundary buffers exhausted, every
