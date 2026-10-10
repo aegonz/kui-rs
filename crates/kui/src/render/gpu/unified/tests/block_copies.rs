@@ -10,6 +10,7 @@ use super::boundary_blocks::{
     render_frame_without_finalize,
 };
 use super::*;
+use crate::interaction::ElementId;
 use crate::layout::Transform2D;
 use crate::render::primitives::GroupPrimitive;
 use crate::render::{BoundaryCaptureId, BoundarySlice};
@@ -445,6 +446,113 @@ fn a_population_no_encoder_took_is_gone_when_the_next_frame_begins() {
     );
     assert_eq!(renderer.boundary_buffers.block_copies, 4);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+// ---------- A queued copy and the entry it fills ----------
+
+/// The ways a queued copy can be left without the entry that waits for it,
+/// each as what is done to the entry of a boundary whose copy is queued.
+const ENTRIES_LOST_TO_THEIR_COPY: [(&str, fn(&mut UnifiedRenderer, ElementId)); 3] = [
+    ("the entry is gone", |renderer, id| {
+        let entry = renderer
+            .boundary_geometry_cache
+            .remove(&id)
+            .expect("populated");
+        renderer.boundary_buffers.free_blocks(&entry.blocks);
+    }),
+    ("the entry has its bytes", |renderer, id| {
+        let entry = renderer
+            .boundary_geometry_cache
+            .get_mut(&id)
+            .expect("populated");
+        entry.copies_pending = false;
+    }),
+    ("the entry is of other blocks", |renderer, id| {
+        let entry = renderer
+            .boundary_geometry_cache
+            .get_mut(&id)
+            .expect("populated");
+        renderer.boundary_buffers.free_blocks(&entry.blocks);
+        entry.blocks = boundary_buffers::BoundaryBlocks::EMPTY;
+    }),
+];
+
+/// A renderer with the copy of one population queued, a sample for a gate
+/// the next sample teaches, and `lose` done to the population's entry.
+fn renderer_with_a_copy_without_its_entry(
+    fixture: &test_gpu_fixture::TestGpuFixture,
+    lose: fn(&mut UnifiedRenderer, ElementId),
+) -> UnifiedRenderer {
+    let (mut renderer, _errors) = renderer_with_error_counter(fixture);
+    renderer.population_gate = a_gate_the_next_sample_teaches(Duration::MAX);
+    let body = one_rect_body(0.0, Color::RED);
+    let slice = hit_slice_over(&body);
+    let (width, height) = DRIFT_VIEWPORT;
+    assert!(offer_boundary_to_a_frame_left_open(
+        &mut renderer,
+        &slice,
+        &body,
+        Size::new(width as f32, height as f32),
+    ));
+    assert_eq!(renderer.scratch_population_copies.len(), 1);
+    assert!(renderer.scratch_population_copies[0].sample.is_some());
+    lose(&mut renderer, slice.boundary_id);
+    renderer
+}
+
+/// A queued copy fills the blocks of an entry that waits for it: whatever
+/// drops such an entry takes its copies out of the queue. A copy left without
+/// that entry names blocks the allocators hold again, or have given to
+/// another population, so it is a bug to be told about, not a copy to record.
+#[test]
+#[cfg(debug_assertions)]
+fn a_queued_copy_without_the_entry_that_waits_for_it_is_reported() {
+    let Some(fixture) = gpu() else { return };
+    for (case, lose) in ENTRIES_LOST_TO_THEIR_COPY {
+        let mut renderer = renderer_with_a_copy_without_its_entry(&fixture, lose);
+        let mut encoder = fixture
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.encode_population_copies(&mut encoder);
+        }));
+        let Err(panic) = outcome else {
+            panic!("{case}: the copy is not recorded in silence");
+        };
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("an entry that waits for it"),
+            "{case}: the panic names the broken rule: {message}"
+        );
+        assert_eq!(renderer.boundary_buffers.block_copies, 0, "{case}");
+    }
+}
+
+/// Where that assertion is compiled out, such a copy is left out: nothing is
+/// written into blocks that are not its entry's, and the gate learns nothing
+/// from a population that retained nothing.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_queued_copy_without_the_entry_that_waits_for_it_is_left_out() {
+    let Some(fixture) = gpu() else { return };
+    for (case, lose) in ENTRIES_LOST_TO_THEIR_COPY {
+        let mut renderer = renderer_with_a_copy_without_its_entry(&fixture, lose);
+        let mut encoder = fixture
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.encode_population_copies(&mut encoder);
+        assert_eq!(renderer.boundary_buffers.block_copies, 0, "{case}");
+        assert_eq!(
+            renderer.population_gate.cost(),
+            A_QUARTER_OF_AN_HOUR,
+            "{case}: no sample"
+        );
+        assert!(renderer.scratch_population_copies.is_empty(), "{case}");
+    }
 }
 
 // ---------- A frame the device rejects ----------

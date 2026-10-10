@@ -759,6 +759,13 @@ impl UnifiedRenderer {
     /// what one took: the time its blocks and segments took to prepare,
     /// which came with the copies, and the time these commands take to
     /// record. A population whose copies no encoder takes is no sample.
+    ///
+    /// Every queued copy fills the blocks of an entry that waits for it:
+    /// whatever drops such an entry takes its copies out of the queue
+    /// ([`Self::drop_boundary_entry`]). A copy without that entry names
+    /// blocks the allocators hold again, or have given to another
+    /// population, so it is a bug, and it is left out: nothing is written
+    /// into those blocks, and the gate learns nothing from it.
     pub(super) fn encode_population_copies(&mut self, encoder: &mut CommandEncoder) {
         let frame_vertices = GeometryPipeline::ALL.map(|pipeline| match pipeline {
             GeometryPipeline::Unified => &self.vertex_buffer,
@@ -767,6 +774,17 @@ impl UnifiedRenderer {
             GeometryPipeline::PathAA => &self.path_aa_vertex_buffer,
         });
         for copy in &self.scratch_population_copies {
+            let entry = self
+                .boundary_geometry_cache
+                .get_mut(&copy.boundary_id)
+                .filter(|entry| entry.copies_pending && entry.blocks == copy.blocks);
+            debug_assert!(
+                entry.is_some(),
+                "a queued copy fills the blocks of an entry that waits for it: {:?}",
+                copy.boundary_id
+            );
+            let Some(entry) = entry else { continue };
+            entry.copies_pending = false;
             let record_started = self.population_gate.now();
             self.boundary_buffers.copy_into_blocks(
                 encoder,
@@ -783,9 +801,6 @@ impl UnifiedRenderer {
                     .now()
                     .saturating_duration_since(record_started);
                 self.population_gate.record(upload, prepared + recorded);
-            }
-            if let Some(entry) = self.boundary_geometry_cache.get_mut(&copy.boundary_id) {
-                entry.copies_pending = false;
             }
         }
         self.scratch_population_copies.clear();
