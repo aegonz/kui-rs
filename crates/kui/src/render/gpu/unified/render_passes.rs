@@ -937,10 +937,6 @@ impl UnifiedRenderer {
         // the boundary buffers' allocators can reuse them.
         let current = self.frame_counter;
         self.population_gate.end_frame();
-        // The frame is submitted: bytes written from here on land after
-        // its batches have drawn, also in the blocks an exhaustion in it
-        // returned.
-        self.boundary_populations_closed = false;
         let stale_ids: Vec<crate::interaction::ElementId> = self
             .boundary_geometry_cache
             .iter()
@@ -2045,6 +2041,14 @@ impl UnifiedRenderer {
         // the compositor handed one over (PF-15), else this frame's own
         // start, which is the only case that reads the clock here.
         self.population_gate.begin_frame(std::time::Instant::now);
+        // Populations are open again, if the frame before this one closed
+        // them by exhausting the boundary buffers. That frame is
+        // submitted (a renderer's frames cannot share a submission: each
+        // rewrites the dynamic vertex buffers from offset zero), so bytes
+        // written from here on land after its batches have drawn. This
+        // does not wait for `finalize_frame`: a caller that only renders
+        // never calls it.
+        self.boundary_populations_closed = false;
         // F3: snapshot the font-db version once per frame. Every
         // TextBufferCache key this frame (atlas preparation AND text
         // tessellation, including boundary-slice and blur-scratch

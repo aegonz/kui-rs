@@ -714,9 +714,10 @@ impl UnifiedRenderer {
     /// in the frame draw from, with the bytes they hold when the frame
     /// is submitted. A population later in the frame would be handed
     /// those ranges and queue its own bytes into them, and the earlier
-    /// slice would show that geometry. So populations stay closed until
-    /// [`Self::finalize_frame`]: each later slice of the frame is drawn
-    /// from the frame's own buffers and populates in the next frame.
+    /// slice would show that geometry. So populations stay closed for
+    /// the rest of the frame: each later slice of it is drawn from the
+    /// frame's own buffers, and populates in the next frame, which opens
+    /// them again as it begins.
     fn clear_boundary_cache_on_exhaustion(&mut self) {
         tracing::warn!(
             "kui boundary buffers exhausted at max capacity; dropping all cache \

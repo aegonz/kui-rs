@@ -741,7 +741,7 @@ pub struct UnifiedRenderer {
     /// boundary that is captured again does not allocate one.
     boundary_segment_lists: boundary_cache::SegmentListPool,
     /// Set from the moment a frame finds the boundary buffers exhausted
-    /// until [`Self::finalize_frame`]: that frame retains nothing more.
+    /// until the next frame begins: that frame retains nothing more.
     /// The exhaustion returned every block to its allocator, those the
     /// frame's earlier batches replay from included, and a population
     /// would write its own geometry into them before those batches draw.
