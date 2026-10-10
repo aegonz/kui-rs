@@ -7228,3 +7228,4 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
 
 mod block_copies;
 mod boundary_blocks;
+mod population_measure;
