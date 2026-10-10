@@ -66,7 +66,9 @@ impl UnifiedRenderer {
     /// the upload holds, and costs only the upload: the slice is drawn
     /// either way (PF-12). A population that does not fit is deferred,
     /// never forced: a later frame with slack populates the slice, and
-    /// until then every frame tessellates it again.
+    /// until then every frame tessellates it again. Nor does a frame
+    /// populate anything once it has found the boundary buffers
+    /// exhausted ([`Self::clear_boundary_cache_on_exhaustion`]).
     ///
     /// Every path that draws a slice applies its translate-only
     /// `replay_delta`, because a cache-hit slice's primitives sit where
@@ -351,6 +353,15 @@ impl UnifiedRenderer {
         // has not seen the tessellation (PF-20).
         #[cfg(test)]
         self.population_gate.slice_tessellated();
+
+        // A frame that found the boundary buffers exhausted retains
+        // nothing more: the blocks a population would be given are the
+        // ones its earlier batches still draw from
+        // ([`Self::clear_boundary_cache_on_exhaustion`]). The batches
+        // above have drawn the slice, and the next frame populates it.
+        if self.boundary_populations_closed {
+            return true;
+        }
 
         // MR-07 (V1-D18): retaining the geometry is an upload, and the
         // tessellation says exactly what it holds. When the upload would
@@ -690,12 +701,14 @@ impl UnifiedRenderer {
     /// raster snapshots made from the dropped entries go with them
     /// (PF-25).
     ///
-    /// Known imperfection (pre-existing): a boundary snapshotted
-    /// *later this same frame* can be handed a just-cleared range and
-    /// overwrite bytes an earlier-emitted batch still references —
-    /// bounded to the rare frame that exhausts `MAX_CAPACITY_BYTES`.
-    /// Deferring the clear to frame end would close it; revisit if the
-    /// exhaustion warn ever fires in practice.
+    /// The frame retains nothing more after this. The ranges the clear
+    /// returns are the ones the batches of the slices replayed earlier
+    /// in the frame draw from, with the bytes they hold when the frame
+    /// is submitted. A population later in the frame would be handed
+    /// those ranges and queue its own bytes into them, and the earlier
+    /// slice would show that geometry. So populations stay closed until
+    /// [`Self::finalize_frame`]: each later slice of the frame is drawn
+    /// from the frame's own buffers and populates in the next frame.
     fn clear_boundary_cache_on_exhaustion(&mut self) {
         tracing::warn!(
             "kui boundary buffers exhausted at max capacity; dropping all cache \
@@ -714,6 +727,7 @@ impl UnifiedRenderer {
         // frame has already emitted holds its own reference to the
         // snapshot's bind group, so it still draws.
         self.drop_all_boundary_entries();
+        self.boundary_populations_closed = true;
     }
 }
 

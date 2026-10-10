@@ -937,6 +937,10 @@ impl UnifiedRenderer {
         // the boundary buffers' allocators can reuse them.
         let current = self.frame_counter;
         self.population_gate.end_frame();
+        // The frame is submitted: bytes written from here on land after
+        // its batches have drawn, also in the blocks an exhaustion in it
+        // returned.
+        self.boundary_populations_closed = false;
         let stale_ids: Vec<crate::interaction::ElementId> = self
             .boundary_geometry_cache
             .iter()
