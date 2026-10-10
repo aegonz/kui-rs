@@ -6,9 +6,9 @@
 //! renderer applies that delta on every path that draws the slice:
 //!
 //! - the replay of retained geometry (a small boundary, once populated);
-//! - the uncached draw of a boundary whose population is deferred past the
-//!   frame budget (V1-D18): one whose upload never fits it, such as a
-//!   boundary of thousands of retained segments, on every frame;
+//! - the uncached draw of a boundary whose population is deferred (V1-D18):
+//!   one offered to a frame with too little of its render budget left to
+//!   retain it;
 //! - the uncached draw of a boundary whose body is not geometry-cacheable.
 //!
 //! The scenes render offscreen through `kui_test::Harness`.
@@ -94,10 +94,12 @@ fn a_small_animated_boundary_follows_its_translate() {
     assert_follows_its_translate(Arc::new(AnimatedBoundaryScene::new()));
 }
 
-/// About 3,840 primitives in more than 3,000 retained segments: uploading
-/// them never fits the budget, so every frame draws the boundary uncached.
+/// About 3,840 primitives in more than 3,000 retained segments, of three
+/// pipelines. A frame with room in its render budget retains them and the
+/// drifted frame replays them; a frame without draws the boundary uncached.
+/// The pixels are the same either way.
 #[test]
-fn a_boundary_too_large_to_populate_follows_its_translate() {
+fn a_boundary_of_thousands_of_segments_follows_its_translate() {
     assert_follows_its_translate(Arc::new(AnimatedBoundaryHeavyScene::new()));
 }
 
