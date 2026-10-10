@@ -6683,3 +6683,7 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
     assert_eq!(renderer.boundary_populations, 1);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+// Ignored headless measurements for the K4a block-population work.
+#[path = "k4a_measure.rs"]
+mod k4a_measure;
