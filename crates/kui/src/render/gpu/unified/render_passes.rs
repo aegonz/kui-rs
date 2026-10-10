@@ -957,7 +957,9 @@ impl UnifiedRenderer {
 
     /// Drop one boundary's retained geometry: its blocks go back to the
     /// boundary buffers' allocators, and its segment list is kept for a
-    /// population that follows.
+    /// population that follows. What was made from the entry goes with
+    /// it: the boundary's raster snapshot, and a capture job the frame
+    /// has queued for one.
     ///
     /// Every drop of a single entry comes through here: a hit of another
     /// capture or under a wider clip, an entry no slice of the frame
@@ -974,6 +976,15 @@ impl UnifiedRenderer {
         // entry to flip `raster_promoted` against), and the
         // snapshot's bytes are pure leak.
         self.boundary_raster_cache.remove(id);
+        // A capture job copied the entry's segments, which draw from the
+        // blocks just returned. The capture pass knows a job's entry by
+        // its capture id, and the entry that takes this one's place in
+        // the same frame can be of the same capture: a second slice of
+        // it under a clip this entry did not cover (PF-17). Left queued,
+        // the job would draw the old segments from the new entry's blocks
+        // and mark that entry promoted.
+        self.scratch_boundary_raster_capture_jobs
+            .retain(|job| job.boundary_id != id);
     }
 
     /// Drop every boundary's retained geometry at once, and the raster
