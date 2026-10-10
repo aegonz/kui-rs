@@ -437,10 +437,18 @@ impl UnifiedRenderer {
         ) {
             #[cfg(test)]
             self.population_gate.worked(Work::Preparation);
-            let prepared = self
-                .population_gate
-                .now()
-                .saturating_duration_since(prepare_started);
+            // Only a population that fitted the boundary buffers as they
+            // were is a sample of what one costs. One a buffer had to grow
+            // for also paid for the new buffer and the copy of the old one
+            // into it, which the next population of its size does not: the
+            // clock is not read for it again.
+            let sample = (!allocation.grown).then(|| {
+                let prepared = self
+                    .population_gate
+                    .now()
+                    .saturating_duration_since(prepare_started);
+                (upload, prepared)
+            });
             debug_assert_eq!(
                 (upload.segments, upload.bytes),
                 (segments.len(), allocation.blocks.bytes()),
@@ -487,12 +495,7 @@ impl UnifiedRenderer {
                 blocks: allocation.blocks,
                 vertex_source: pre.vertex_byte_offsets(),
                 index_source: pre.index_len * std::mem::size_of::<u32>(),
-                // Only a population that fitted the boundary buffers as
-                // they were is a sample of what one costs. One a buffer
-                // had to grow for also paid for the new buffer and the
-                // copy of the old one into it, which the next population
-                // of its size does not.
-                sample: (!allocation.grown).then_some((upload, prepared)),
+                sample,
             });
             #[cfg(test)]
             {

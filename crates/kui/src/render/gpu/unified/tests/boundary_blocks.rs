@@ -963,6 +963,61 @@ fn a_population_a_buffer_grew_for_teaches_the_gate_nothing() {
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+/// The gate's clock is read around a population's work only for what the
+/// gate learns from it. A population a buffer grew for is no sample, and
+/// that is known once its blocks are taken: the clock was read to gate it
+/// and before its blocks were taken, and it is not read for it again. A
+/// sample reads it three times more: once its blocks and segments are there,
+/// and on either side of the recording of its copies.
+#[test]
+fn the_clock_is_read_around_a_population_s_work_only_for_a_sample() {
+    /// Room for the vertices of one rect (144 bytes), not for those of two.
+    const CAPACITY: usize = 256;
+
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.boundary_buffers =
+        boundary_buffers::BoundaryBufferSet::with_initial_capacity(&fixture.device, CAPACITY);
+    renderer.set_population_budget(Duration::MAX);
+    // Populate a boundary of one rect at `x`: how many times the gate's
+    // clock was read for it, and the unified buffer's capacity.
+    let mut populate = |x: f32| {
+        let body = one_rect_body(x, Color::RED);
+        let slice = hit_slice_over(&body);
+        let (populations, reads) = (
+            renderer.boundary_populations,
+            renderer.population_gate.clock_reads(),
+        );
+        assert!(offer_boundary(
+            &mut renderer,
+            &slice,
+            &body,
+            Size::new(200.0, 100.0)
+        ));
+        assert_eq!(renderer.boundary_populations, populations + 1, "retained");
+        (
+            renderer.population_gate.clock_reads() - reads,
+            renderer.boundary_buffers.unified.capacity_bytes,
+        )
+    };
+
+    assert_eq!(
+        populate(0.0),
+        (5, CAPACITY),
+        "a sample: gated, and timed around its preparation and its copies"
+    );
+    let (reads, capacity) = populate(100.0);
+    assert!(
+        capacity > CAPACITY,
+        "the unified buffer grew for the second rect"
+    );
+    assert_eq!(
+        reads, 2,
+        "no sample: gated, and timed no further than the taking of its blocks"
+    );
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
 // ---------- A cacheable body tessellates to geometry batches only ----------
 
 /// Only plain geometry is retained (`slice_is_cacheable`), and that
