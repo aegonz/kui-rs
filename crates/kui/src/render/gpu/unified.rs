@@ -758,6 +758,16 @@ pub struct UnifiedRenderer {
     /// draw from them, so they go back to their allocators when the next
     /// frame begins.
     retired_boundary_blocks: Vec<boundary_buffers::BoundaryBlocks>,
+    /// How many GPU errors had gone uncaptured when this renderer's last
+    /// frame began. A count that has moved when the next one begins says
+    /// that a frame's encoder may not have run
+    /// ([`Self::drop_boundary_entries_after_a_gpu_error`]).
+    seen_gpu_errors: u64,
+    /// The counter a test's device reports its uncaptured errors to, which
+    /// the renderer reads in place of the process's
+    /// ([`Self::uncaptured_gpu_errors`]).
+    #[cfg(test)]
+    gpu_errors_for_test: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Monotonic frame counter used for cache-entry GC. Bumped once per
     /// completed `render()` call.
     frame_counter: u64,

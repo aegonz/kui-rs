@@ -188,6 +188,9 @@ impl UnifiedRenderer {
             boundary_populations_closed: false,
             scratch_population_copies: Vec::new(),
             retired_boundary_blocks: Vec::with_capacity(Self::RETIRED_BLOCKS_RESERVED),
+            seen_gpu_errors: 0,
+            #[cfg(test)]
+            gpu_errors_for_test: None,
             frame_counter: 0,
             population_gate: super::population_gate::PopulationGate::default(),
             #[cfg(test)]

@@ -469,7 +469,11 @@ impl UnifiedRenderer {
     /// `encoder` must be submitted before this renderer renders again, and
     /// not dropped: besides the frame's draws it carries the copies that
     /// fill the geometry the frame retained for its repaint boundaries,
-    /// which later frames draw from.
+    /// which later frames draw from. An encoder the device rejects carries
+    /// them nowhere either. The renderer notices that through the error
+    /// handler `GraphicsContext` installs on its device, and its next
+    /// frame retains the geometry again; on a device with another handler
+    /// a rejected encoder is as a dropped one.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -687,6 +691,55 @@ impl UnifiedRenderer {
     fn drop_populations_without_copies(&mut self) {
         while let Some(copy) = self.scratch_population_copies.pop() {
             self.drop_boundary_entry(copy.boundary_id);
+        }
+    }
+
+    /// Drop everything retained for boundaries when a GPU error has gone
+    /// uncaptured since the frame before this one began.
+    ///
+    /// A device that finds one command of an encoder invalid runs none of
+    /// them: the whole command buffer is left out of its submission. The
+    /// error goes to the handler `GraphicsContext` installs on its device,
+    /// which counts it, logs it and lets the app carry on. The copies that
+    /// fill the blocks of that frame's populations were commands of the
+    /// encoder, and so were its raster capture passes. The entries then
+    /// name blocks that hold what they held before, the geometry of
+    /// whatever boundary had them last, and the snapshots are textures
+    /// nothing was drawn into; either would be shown on every frame until
+    /// its boundary is captured again.
+    ///
+    /// The encoder is the caller's, so the renderer cannot ask whether it
+    /// ran. The count is what it can read, and the device reports the
+    /// error while the encoder is finished and submitted: before the next
+    /// frame begins. An error of any other kind moves the count as well,
+    /// and so does one on another renderer's frame. The entries are
+    /// dropped then too: their boundaries are tessellated by this frame
+    /// and populate again, which costs a population each and never a
+    /// wrong pixel.
+    fn drop_boundary_entries_after_a_gpu_error(&mut self) {
+        let errors = self.uncaptured_gpu_errors();
+        if errors != self.seen_gpu_errors {
+            self.seen_gpu_errors = errors;
+            self.drop_all_boundary_entries();
+        }
+    }
+
+    /// How many GPU errors have gone uncaptured: the count of the handler
+    /// `GraphicsContext` installs, which is the process's.
+    ///
+    /// A test reads the counter of its own device's handler instead, when
+    /// it has given the renderer one, and no count otherwise: the tests
+    /// share their process with one that provokes an error on purpose.
+    fn uncaptured_gpu_errors(&self) -> u64 {
+        #[cfg(test)]
+        {
+            self.gpu_errors_for_test.as_ref().map_or(0, |errors| {
+                errors.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        }
+        #[cfg(not(test))]
+        {
+            crate::graphics::gpu_uncaptured_error_count()
         }
     }
 
@@ -2178,6 +2231,9 @@ impl UnifiedRenderer {
         // population no encoder took, and its entry names blocks that
         // hold nothing.
         self.drop_populations_without_copies();
+        // So does the entry of a population whose encoder the device
+        // rejected, though its copies were recorded.
+        self.drop_boundary_entries_after_a_gpu_error();
         // F3: snapshot the font-db version once per frame. Every
         // TextBufferCache key this frame (atlas preparation AND text
         // tessellation, including boundary-slice and blur-scratch

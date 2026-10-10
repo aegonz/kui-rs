@@ -447,6 +447,106 @@ fn a_population_no_encoder_took_is_gone_when_the_next_frame_begins() {
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+// ---------- A frame the device rejects ----------
+
+/// One frame of `primitives` into a [`DRIFT_VIEWPORT`] target of its own,
+/// submitted and finalized as the surface does, with a command in its
+/// encoder that the device rejects: a copy of two bytes, where a copy is a
+/// multiple of four. One such command is enough for the device to run
+/// nothing the encoder holds.
+fn render_frame_the_device_rejects(
+    fixture: &test_gpu_fixture::TestGpuFixture,
+    renderer: &mut UnifiedRenderer,
+    primitives: &[Primitive],
+    slices: &[BoundarySlice],
+) {
+    let (width, height) = DRIFT_VIEWPORT;
+    let (texture, view) = scissor_test_target(fixture, width, height);
+    let mut encoder = fixture
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kui rejected frame test encoder"),
+        });
+    renderer.render(
+        &mut encoder,
+        &view,
+        &texture,
+        primitives,
+        Size::new(width as f32, height as f32),
+        1.0,
+        None,
+        slices,
+    );
+    let [from, to] = ["from", "to"].map(|label| {
+        fixture.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: 8,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    encoder.copy_buffer_to_buffer(&from, 0, &to, 0, 2);
+    fixture.queue.submit(std::iter::once(encoder.finish()));
+    let _ = fixture.device.poll(wgpu::PollType::wait_indefinitely());
+    renderer.finalize_frame();
+}
+
+/// A device that finds one command of a frame's encoder invalid runs none of
+/// them, and says so to its error handler, which logs and carries on. The
+/// copies that fill the blocks of that frame's populations are among the
+/// commands that never ran: the entries name blocks that hold what they held
+/// before. The next frame must not replay them.
+///
+/// The blocks here held a blue square, whose entry is gone, and the rejected
+/// frame populates a red one into them. Replayed, that entry draws the blue
+/// square.
+#[test]
+fn a_population_of_a_frame_the_device_rejected_is_not_replayed() {
+    let Some(fixture) = gpu() else { return };
+    let red = one_rect_body(0.0, Color::RED);
+    // Ahead of the renderer under test: the device reports to the handler
+    // installed last, and that has to be this renderer's.
+    let want = reference(&fixture, &red);
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+
+    // The blue square is populated, and its entry goes with a frame that
+    // does not draw it: its blocks are free, with its bytes still in them.
+    let blue = one_rect_body(0.0, Color::BLUE);
+    let gone = hit_slice(0..1);
+    render_drift_frame(&fixture, &mut renderer, &blue, &[gone]);
+    let blocks = renderer.boundary_geometry_cache[&gone.boundary_id].blocks;
+    render_drift_frame(&fixture, &mut renderer, &[], &[]);
+    assert_eq!(allocated(&renderer), [0; 5]);
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    let slice = hit_slice(0..1);
+    render_frame_the_device_rejects(&fixture, &mut renderer, &red, &[slice]);
+    assert!(
+        errors.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "the device rejected the frame"
+    );
+    assert_eq!(renderer.boundary_populations, 2);
+    assert_eq!(
+        renderer.boundary_geometry_cache[&slice.boundary_id].blocks, blocks,
+        "the red square was populated into the blocks the blue one had"
+    );
+
+    for frame in ["the frame after", "its replay"] {
+        let got = render_drift_frame(&fixture, &mut renderer, &red, &[slice]);
+        assert_same_frame(&got, &want, frame);
+    }
+    assert_eq!(
+        renderer.boundary_populations, 3,
+        "populated again by a frame the device ran"
+    );
+    assert_eq!(
+        transient_and_retained_batches(&renderer),
+        (0, 1),
+        "and replayed by the one after it"
+    );
+}
+
 // ---------- An entry dropped in the frame that replayed it ----------
 
 /// A frame can replay an entry and then drop it: a first slice of the
