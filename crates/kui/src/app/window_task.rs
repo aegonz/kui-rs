@@ -762,10 +762,15 @@ impl WindowTask {
                 reasons.contains(WakeReason::RETRY),
             );
         }
+        // A lane is not in this list. A request resumes a parked destructor
+        // chain where it is made (`SchedulerBinding::signal`), once, and the
+        // frame it leads to resets the chain. Resumed here as well, a request
+        // whose thread was descheduled between its resume and its wake was
+        // granted its passes twice, and a destructor's own request reset its
+        // own limit an iteration later.
         if reasons.contains(WakeReason::LINK)
             || reasons.contains(WakeReason::DEADLINE)
             || reasons.contains(WakeReason::RETRY)
-            || !reasons.lanes().is_empty()
         {
             self.step.container.scheduler().resume_reclaim();
         }

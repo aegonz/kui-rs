@@ -482,6 +482,9 @@ impl LoopHarness {
     /// and wait for its captured values to finish dropping.
     pub fn abort(mut self) {
         let join = self.join.take().expect("window task");
+        // The task's drop joins the render thread: a present a test still
+        // holds would keep it, and so this join, waiting.
+        self.present_gate.set_held(false);
         join.abort();
         let error = self.runtime.block_on(join).expect_err("task was aborted");
         assert!(error.is_cancelled(), "window task did not abort: {error}");
@@ -490,6 +493,8 @@ impl LoopHarness {
     /// Join a task intentionally made to panic by a test, including teardown.
     pub fn join_panicked(mut self) {
         let join = self.join.take().expect("window task");
+        // As in `abort`: the unwinding task joins the render thread.
+        self.present_gate.set_held(false);
         let error = self.runtime.block_on(join).expect_err("task panicked");
         assert!(error.is_panic(), "window task did not panic: {error}");
     }
