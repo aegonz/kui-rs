@@ -163,24 +163,27 @@ impl PopulationGate {
     pub(super) const DEFAULT_BUDGET: Duration =
         crate::render::frame_snapshot::DEFAULT_RENDER_BUDGET;
     /// The cost assumed before the gate has learned from a population:
-    /// about twice what one was measured to add to its frame on the render
-    /// thread, in a renderer that had populated before (optimized build,
-    /// offscreen Metal device, Apple M4 Pro with little else running).
-    /// Overestimating only leaves a slice uncached, while underestimating
-    /// admits a population that overruns the budget. [`Self::record`]
-    /// corrects each rate from the populations that measure it.
+    /// twice the upper end of what one was measured to add to its frame on
+    /// the render thread, in a renderer that had populated before
+    /// (optimized build, offscreen Metal device, Apple M4 Pro with little
+    /// else running). Overestimating only leaves a slice uncached, while
+    /// underestimating admits a population that overruns the budget.
+    /// [`Self::record`] corrects each rate from the populations that
+    /// measure it.
     ///
-    /// Measured: a population of one segment, 0.3 to 0.5 µs, whether it
-    /// holds 168 bytes or 4 MB; each further segment, about 2.5 ns, one
-    /// entry of the segment list. The 3,840 primitives of the
+    /// Measured: a population of one segment, 0.2 to 0.5 µs, from 168
+    /// bytes to 1 MB; each further segment, 1.5 to 2.5 ns, one entry of
+    /// the segment list. The 3,840 primitives of the
     /// `animated_boundary_heavy` scene alternate between three pipelines
-    /// and retain 3,168 segments, in 6 to 7 µs. With every core of the
-    /// machine busy the same populations measured about three times as
-    /// much: over the seed, and within what a learned rate may reach.
+    /// and retain 3,168 segments, in 5 to 7 µs. Behind the tessellation of
+    /// 4 MB of text, which leaves the caches cold, one segment measured up
+    /// to 1.6 µs, and with every core of the machine busy up to 4.5 µs,
+    /// where the scene measured 19 µs: over the seed, and what the learned
+    /// rates are for.
     ///
     /// There is no rate for the bytes. Recording the copies takes 0.1 to
     /// 0.2 µs whatever they hold, and the copying is the GPU's: a command
-    /// buffer of that scene's four copies, 3.6 MB, was finished 20 to 70 µs
+    /// buffer of that scene's four copies, 3.6 MB, was finished 20 to 80 µs
     /// later than one that copies four bytes, out of a GPU budget of 2.5 ms
     /// at 120 Hz, and no difference showed in a whole frame. That time is
     /// not the render thread's, so r(T) does not bound it.
@@ -191,12 +194,12 @@ impl PopulationGate {
     /// How many populations a gate is handed before it learns from one.
     ///
     /// A renderer's first populations run code and touch buffers that
-    /// nothing has warmed: the first of one segment measured 29 µs and the
-    /// third 1 µs, where the thirtieth measured 0.2 µs. They are admitted
-    /// on the seed like any other, and none is a sample of what the next
-    /// one costs. The count is the renderer's own: nothing shared between
-    /// renderers is read on the frame path, and a second window's renderer
-    /// sets its own first populations aside.
+    /// nothing has warmed: the first of one segment measured 3 to 138 µs
+    /// and the third about 1 µs, where the thirtieth measured 0.2 µs. They
+    /// are admitted on the seed like any other, and none is a sample of
+    /// what the next one costs. The count is the renderer's own: nothing
+    /// shared between renderers is read on the frame path, and a second
+    /// window's renderer sets its own first populations aside.
     const COLD_POPULATIONS: u32 = 30;
     /// How many times its seed a learned rate may reach (PF-19).
     ///
@@ -213,11 +216,11 @@ impl PopulationGate {
     /// What it costs: where a population truly costs more than four times
     /// the seed, about eight times what was measured, the gate
     /// underestimates it and admits an overrun of the difference. A
-    /// renderer's first population is one: about 28 µs over.
+    /// renderer's first population is one: up to 0.13 ms over.
     const CEILING_OVER_SEED: f64 = 4.0;
     /// How many times a learned rate fits into its seed at the least
-    /// (PF-19): a rate never falls below an eighth of its seed, about a
-    /// quarter of what was measured. Samples that measured nothing would
+    /// (PF-19): a rate never falls below an eighth of its seed, a quarter
+    /// to a half of what was measured. Samples that measured nothing would
     /// otherwise take a rate towards zero, and an estimate of nothing fits
     /// every budget.
     const SEED_OVER_FLOOR: f64 = 8.0;
