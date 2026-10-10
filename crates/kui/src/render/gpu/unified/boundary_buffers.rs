@@ -29,10 +29,13 @@
 //!   handled by `boundary_cache::CacheVersion`), so this module
 //!   exposes a `clear_all()` reset that drops every slot.
 
+use std::time::Duration;
+
 use wgpu::CommandEncoder;
 
 use crate::interaction::ElementId;
 
+use super::population_gate::Upload;
 use super::slot_allocator::{SlotAllocator, SlotRange};
 use super::support::GeometryPipeline;
 use super::{Buffer, BufferUsages, Device, Queue};
@@ -147,6 +150,12 @@ impl BoundaryBlocks {
         i32::try_from(base).expect("a boundary block's base vertex fits a draw's i32")
     }
 
+    /// How many bytes the blocks hold between them.
+    pub(super) fn bytes(&self) -> usize {
+        let vertex: usize = self.vertex.iter().map(|block| block.len()).sum();
+        vertex + self.index.len()
+    }
+
     /// The place in the index buffer of the first index of the block.
     pub(super) fn first_index(&self) -> u32 {
         let index_size = std::mem::size_of::<u32>();
@@ -184,6 +193,11 @@ pub(super) struct PopulationCopy {
     /// Where the slice's indices begin in the frame's index buffer, in
     /// bytes.
     pub(super) index_source: usize,
+    /// What the population gate is told once the copies are recorded:
+    /// what the population retains, and how long its blocks and segments
+    /// took to prepare. The time the copies take to record is added to
+    /// that. `None` for a population that is no sample of what one costs.
+    pub(super) sample: Option<(Upload, Duration)>,
 }
 
 /// The blocks [`BoundaryBufferSet::allocate_blocks`] took for one
@@ -848,6 +862,7 @@ mod tests {
             blocks,
             vertex_source: [36, 0, 44, 0],
             index_source: 8,
+            sample: None,
         };
         let mut encoder = fx
             .device

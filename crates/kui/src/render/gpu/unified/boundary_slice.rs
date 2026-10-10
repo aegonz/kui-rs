@@ -27,6 +27,8 @@ use super::boundary_buffers::{BlockAllocation, PopulationCopy};
 use super::boundary_cache::{
     BoundaryGeometryCache, CacheVersion, CachedSegment, SnapshotState, slice_is_cacheable,
 };
+#[cfg(test)]
+use super::population_gate::Work;
 use super::population_gate::{Population, Upload};
 use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect, physical_clip};
 use super::{UnifiedRenderer, min_max_index};
@@ -363,7 +365,7 @@ impl UnifiedRenderer {
         // clock moves it on at this point, so a clock read above this line
         // has not seen the tessellation (PF-20).
         #[cfg(test)]
-        self.population_gate.slice_tessellated();
+        self.population_gate.worked(Work::Tessellation);
 
         // A frame that found the boundary buffers exhausted retains
         // nothing more: the blocks a population would be given are the
@@ -380,14 +382,14 @@ impl UnifiedRenderer {
             return true;
         }
 
-        // MR-07 (V1-D18): retaining the geometry is an upload, and the
-        // tessellation says exactly what it holds. When the upload would
+        // MR-07 (V1-D18): retaining the geometry costs the frame time, and
+        // the tessellation says exactly what is retained. When that would
         // push this frame past its render budget, the slice stays
         // uncached: the batches above have drawn it, and a later frame
         // with slack populates it. A population that never fits is never
         // forced (ADR-046:368). The frame's clock is read after the
         // tessellation, so that is charged to the frame, not to the
-        // upload: the frame spends it either way (PF-12).
+        // population: the frame spends it either way (PF-12).
         let upload = upload_of_slice(
             &pre,
             vertex_bytes(
@@ -399,13 +401,12 @@ impl UnifiedRenderer {
             indices,
             batches,
         );
-        let upload_started = self.population_gate.now();
-        let elapsed = self.population_gate.elapsed(upload_started);
+        let gated_at = self.population_gate.now();
+        let elapsed = self.population_gate.elapsed(gated_at);
         if self.population_gate.admit(upload, elapsed) == Population::Defer {
             return true;
         }
 
-        split_batch_at_slice_start(batches, &pre);
         // Whatever is still retained for this boundary goes first: an
         // entry of another cache version, which was neither replayed nor
         // found stale above. Its blocks and its segment list are there
@@ -415,6 +416,16 @@ impl UnifiedRenderer {
         // this frame draws from that entry: an entry is replayed only
         // under the frame's own cache version.
         self.drop_boundary_entry_mid_frame(slice.boundary_id);
+        #[cfg(test)]
+        self.population_gate.worked(Work::Release);
+        // What the gate learns from starts here: giving the slice batches
+        // of its own, taking its blocks and listing its segments. The
+        // drop above is no part of it, and the fold of the paint bounds
+        // below is not either: neither is what retaining these segments
+        // costs. The copies that fill the blocks are timed where they
+        // are recorded ([`Self::encode_population_copies`]).
+        let prepare_started = self.population_gate.now();
+        split_batch_at_slice_start(batches, &pre);
         if let Some((allocation, segments)) = self.snapshot_boundary_to_gpu(
             &pre,
             vertices,
@@ -424,6 +435,17 @@ impl UnifiedRenderer {
             indices,
             batches,
         ) {
+            #[cfg(test)]
+            self.population_gate.worked(Work::Preparation);
+            let prepared = self
+                .population_gate
+                .now()
+                .saturating_duration_since(prepare_started);
+            debug_assert_eq!(
+                (upload.segments, upload.bytes),
+                (segments.len(), allocation.blocks.bytes()),
+                "the gate was asked about exactly what the population retains (PF-12)"
+            );
             // Text-aware fold (audit E10): the cached segments embed
             // glyph vertices, so the future raster snapshot must be sized
             // to include them. These are the bounds where the body's
@@ -431,6 +453,8 @@ impl UnifiedRenderer {
             // by its next hit.
             let captured_paint_bounds =
                 super::paint_bounds_of_primitives(body, Some(&self.text_measurer()));
+            #[cfg(test)]
+            self.population_gate.worked(Work::PaintBounds);
             self.boundary_geometry_cache.insert(
                 slice.boundary_id,
                 BoundaryGeometryCache {
@@ -463,19 +487,13 @@ impl UnifiedRenderer {
                 blocks: allocation.blocks,
                 vertex_source: pre.vertex_byte_offsets(),
                 index_source: pre.index_len * std::mem::size_of::<u32>(),
+                // Only a population that fitted the boundary buffers as
+                // they were is a sample of what one costs. One a buffer
+                // had to grow for also paid for the new buffer and the
+                // copy of the old one into it, which the next population
+                // of its size does not.
+                sample: (!allocation.grown).then_some((upload, prepared)),
             });
-            // Only an upload that was retained is a sample of what one
-            // costs, and only one that fitted the boundary buffers as
-            // they were. One a buffer had to grow for also paid for the
-            // new buffer and the copy of the old one into it, which the
-            // next upload of its size does not.
-            if !allocation.grown {
-                let took = self
-                    .population_gate
-                    .now()
-                    .saturating_duration_since(upload_started);
-                self.population_gate.record(upload, took);
-            }
             #[cfg(test)]
             {
                 self.boundary_populations += 1;

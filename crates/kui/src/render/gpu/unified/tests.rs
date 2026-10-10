@@ -2698,22 +2698,55 @@ fn retained_upload(
     )
 }
 
-/// PF-12: 4,000 rects are one retained segment, and uploading it takes
-/// about 0.1 ms. The per-primitive seed put them at 16 ms, so nothing over
-/// 500 primitives was populated at 120 Hz (250 at 240 Hz): a large static
-/// boundary was tessellated again on every frame.
+/// The render-stage budgets r(T) of ADR-047 rule R1 at the two refresh rates
+/// the population tests run at: 2 ms at 120 Hz and 0.73 ms at 240 Hz.
+fn render_budgets() -> [(&'static str, std::time::Duration); 2] {
+    let at = |period_ns| {
+        kui_frame::StageBudgets::for_period(std::time::Duration::from_nanos(period_ns)).render
+    };
+    [("120 Hz", at(8_333_333)), ("240 Hz", at(4_166_666))]
+}
+
+/// Rates so high, a quarter of an hour for a population and for each further
+/// segment of it, that whatever a population is measured at lowers each rate
+/// it samples by the full step, one eighth.
+const A_QUARTER_OF_AN_HOUR: population_gate::UploadCost = population_gate::UploadCost {
+    fixed_ns: 1e12,
+    segment_ns: 1e12,
+};
+
+/// A gate of `budget` that the next sample teaches: at
+/// [`A_QUARTER_OF_AN_HOUR`], past the populations a gate learns nothing
+/// from, and with one sample far below its rates taken already, since a rate
+/// follows the median of its last three.
+fn a_gate_the_next_sample_teaches(budget: std::time::Duration) -> population_gate::PopulationGate {
+    use population_gate::{PopulationGate, Upload};
+
+    let mut gate = PopulationGate::new(budget, A_QUARTER_OF_AN_HOUR).warmed();
+    let two_segments = Upload {
+        segments: 2,
+        bytes: 0,
+    };
+    gate.record(two_segments, std::time::Duration::ZERO);
+    assert_eq!(
+        gate.cost(),
+        A_QUARTER_OF_AN_HOUR,
+        "one sample alone moves no rate"
+    );
+    gate
+}
+
+/// PF-12: 4,000 rects are one retained segment, and a population costs by
+/// its segments. A seed that costed it by its primitives put them at 16 ms,
+/// so nothing over 500 primitives was populated at 120 Hz (250 at 240 Hz): a
+/// large static boundary was tessellated again on every frame.
 #[test]
 fn four_thousand_rects_populate_at_both_refresh_rates() {
-    use std::time::Duration;
-
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
         eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
         return;
     };
-    for (rate, budget) in [
-        ("120 Hz", Duration::from_millis(2)),
-        ("240 Hz", Duration::from_millis(1)),
-    ] {
+    for (rate, budget) in render_budgets() {
         // A renderer as a window gets it: the seed cost model.
         let (mut renderer, errors) = renderer_with_error_counter(&fixture);
         renderer.begin_render_stage(budget, None);
@@ -2736,66 +2769,197 @@ fn four_thousand_rects_populate_at_both_refresh_rates() {
     }
 }
 
-/// PF-12: the 3,840 primitives of the `animated_boundary_heavy` scene retain
-/// more than 3,000 segments, and their population measured 16.4 ms. It is
-/// deferred at any refresh rate, and the frame draws the slice uncached.
-/// A model that costs a population by its primitives or by its bytes
-/// admits those 16 ms once it has learned from a body in one pipeline.
+/// What the frame that draws the heavy chart scene uncached had spent when
+/// it was done, as measured: 0.63 ms, more than it has spent when the
+/// scene's slice is gated.
+const THE_HEAVY_CHART_SCENE_DRAWN: std::time::Duration = std::time::Duration::from_micros(630);
+
+/// The 3,840 primitives of the `animated_boundary_heavy` scene retain more
+/// than 3,000 segments in four blocks, and listing them costs the frame
+/// microseconds. The frame that first offers the scene retains it, at 120 Hz
+/// and at 240 Hz, although it is the frame that tessellated it too.
+///
+/// The gate's clock is held still, and the tessellation moves it on by what
+/// the test says it took. A frame that has all but the population's estimate
+/// behind it still retains the scene, and one a nanosecond further on leaves
+/// it uncached.
 #[test]
-fn the_heavy_chart_scene_is_deferred_at_both_refresh_rates() {
-    use std::time::Duration;
+fn the_heavy_chart_scene_populates_at_both_refresh_rates() {
+    use std::time::{Duration, Instant};
+
+    use population_gate::{Upload, Work};
 
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
         eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
         return;
     };
     let primitives = heavy_chart_scene_body(3_840);
-    for (rate, budget) in [
-        ("120 Hz", Duration::from_millis(2)),
-        ("240 Hz", Duration::from_millis(1)),
-    ] {
+    let frame_started = Instant::now() + Duration::from_hours(1);
+    for (rate, budget) in render_budgets() {
+        // A renderer as a window gets it: the seed cost model.
         let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-        renderer.begin_render_stage(budget, None);
-        let slice = hit_slice_over(&primitives);
-        for frame in 0..3 {
+        renderer.set_population_budget(budget);
+        // Offer a boundary of the scene to a frame that takes `tessellation`
+        // over it: what the boundary retains, if it was populated.
+        let retained_after = |renderer: &mut UnifiedRenderer, tessellation: Duration| {
+            let slice = hit_slice_over(&primitives);
+            renderer
+                .population_gate
+                .stop_clock(frame_started, &[(Work::Tessellation, tessellation)]);
+            renderer.population_gate.begin_frame(|| frame_started);
             assert!(
-                offer_boundary_outside_a_frame(&mut renderer, &slice, &primitives, CHART_VIEWPORT),
-                "{rate}, frame {frame}: the call drew the slice"
+                offer_boundary(renderer, &slice, &primitives, CHART_VIEWPORT),
+                "{rate}: the call drew the slice"
             );
-            assert!(
-                !renderer
-                    .boundary_geometry_cache
-                    .contains_key(&slice.boundary_id),
-                "{rate}, frame {frame}: the population does not fit {budget:?}"
-            );
-        }
+            renderer.population_gate.end_frame();
+            renderer
+                .boundary_geometry_cache
+                .contains_key(&slice.boundary_id)
+                .then(|| retained_upload(renderer, slice.boundary_id))
+        };
 
-        // Only the budget keeps it out.
-        renderer.set_population_budget(Duration::MAX);
-        assert!(offer_boundary_outside_a_frame(
-            &mut renderer,
-            &slice,
-            &primitives,
-            CHART_VIEWPORT
-        ));
-        let (segments, _bytes) = retained_upload(&renderer, slice.boundary_id);
+        let Some((segments, bytes)) = retained_after(&mut renderer, THE_HEAVY_CHART_SCENE_DRAWN)
+        else {
+            panic!("{rate}: the scene fits {budget:?} in the frame that tessellates it");
+        };
         assert!(
             segments > 3_000,
             "{rate}: the scene retains {segments} segments"
+        );
+
+        let estimate = renderer
+            .population_gate
+            .estimate(Upload { segments, bytes });
+        assert!(
+            retained_after(&mut renderer, budget - estimate).is_some(),
+            "{rate}: the estimate of {estimate:?} is what the frame had left"
+        );
+        assert!(
+            retained_after(&mut renderer, budget - estimate + Duration::from_nanos(1)).is_none(),
+            "{rate}: the frame had a nanosecond less than the estimate of {estimate:?} left"
         );
         assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
 
-/// PF-12: the gate is asked about exactly what the population would upload,
-/// the segments and the bytes its tessellation produced. A cost model with
-/// one rate set makes the estimate that count, so a budget one nanosecond
-/// short of it defers and the budget itself admits.
+/// The heavy chart scene from its first frame to its replay, at the 120 Hz
+/// budget and on the gate's stopped clock: every frame that tessellates the
+/// scene takes 0.63 ms over it.
+///
+/// - The first frame reaches the renderer with its render stage's budget
+///   spent, and the second with a nanosecond less left than the population
+///   is estimated at. Each draws the scene uncached and populates nothing: a
+///   population is not admitted into a frame it does not fit.
+/// - The third frame has its whole budget, and retains the scene.
+/// - Every frame after it replays what was retained: it tessellates nothing
+///   (the frame's four vertex vectors stay empty) and populates nothing.
 #[test]
-fn a_population_is_gated_on_exactly_the_segments_and_bytes_it_retains() {
+fn the_heavy_chart_scene_is_retained_by_the_first_frame_it_fits_and_replayed_after() {
+    use std::time::{Duration, Instant};
+
+    use population_gate::{Upload, Work};
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    // A renderer as a window gets it: the seed cost model.
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let (texture, view) = scissor_test_target(&fixture, 1200, 800);
+    let primitives = heavy_chart_scene_body(3_840);
+    let slice = hit_slice_over(&primitives);
+    let (_, budget) = render_budgets()[0];
+    // What the scene retains (`the_heavy_chart_scene_populates_at_both_refresh_rates`).
+    let scene = Upload {
+        segments: 3_168,
+        bytes: 3_643_392,
+    };
+    let estimate = renderer.population_gate.estimate(scene);
+    let room = budget
+        .checked_sub(THE_HEAVY_CHART_SCENE_DRAWN + estimate)
+        .expect("the population fits the frame that tessellates the scene");
+    // What each frame's render stage had spent before the renderer began.
+    let spent_before = [
+        budget,
+        room + Duration::from_nanos(1),
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::ZERO,
+    ];
+    let first_frame = Instant::now() + Duration::from_hours(1);
+
+    for (frame, spent) in (1..).zip(spent_before) {
+        let encode_started = first_frame + Duration::from_secs(frame);
+        renderer.population_gate.stop_clock(
+            encode_started,
+            &[(Work::Tessellation, THE_HEAVY_CHART_SCENE_DRAWN)],
+        );
+        renderer.begin_render_stage(budget, Some(encode_started - spent));
+        render_scissor_test_frame(
+            &fixture,
+            &mut renderer,
+            &texture,
+            &view,
+            &primitives,
+            std::slice::from_ref(&slice),
+            CHART_VIEWPORT,
+        );
+        let tessellated = !(renderer.scratch_vertices.is_empty()
+            && renderer.scratch_rounded_rect_vertices.is_empty()
+            && renderer.scratch_line_aa_vertices.is_empty()
+            && renderer.scratch_path_aa_vertices.is_empty());
+        let retained = renderer
+            .boundary_geometry_cache
+            .contains_key(&slice.boundary_id);
+        match frame {
+            1 | 2 => {
+                assert!(tessellated, "frame {frame}: the scene is drawn uncached");
+                assert_eq!(
+                    (retained, renderer.boundary_populations),
+                    (false, 0),
+                    "frame {frame}: {spent:?} of {budget:?} were spent, and the population \
+                     does not fit the rest"
+                );
+            }
+            3 => {
+                assert!(
+                    tessellated,
+                    "frame 3: the frame that populates draws the scene"
+                );
+                assert_eq!(
+                    (retained, renderer.boundary_populations),
+                    (true, 1),
+                    "frame 3: the first frame the population fits retains the scene"
+                );
+                assert_eq!(
+                    retained_upload(&renderer, slice.boundary_id),
+                    (scene.segments, scene.bytes)
+                );
+            }
+            _ => {
+                assert!(!tessellated, "frame {frame}: a replay tessellates nothing");
+                assert_eq!(
+                    (retained, renderer.boundary_populations),
+                    (true, 1),
+                    "frame {frame}: the scene is replayed, not populated again"
+                );
+            }
+        }
+    }
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// PF-12: the gate is asked about exactly what the population retains, the
+/// segments and the bytes its tessellation produced. A cost model with only
+/// the segment rate set makes the estimate that count, so a budget one
+/// nanosecond short of it defers and the budget itself admits. The bytes are
+/// no part of the estimate, and the gate is handed their count all the same:
+/// it is the count of what the entry's blocks hold.
+#[test]
+fn a_population_is_gated_on_exactly_the_segments_it_retains() {
     use std::time::Duration;
 
-    use population_gate::{PopulationGate, UploadCost};
+    use population_gate::{PopulationGate, Upload, UploadCost};
 
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
         eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
@@ -2805,7 +2969,6 @@ fn a_population_is_gated_on_exactly_the_segments_and_bytes_it_retains() {
     let free = UploadCost {
         fixed_ns: 0.0,
         segment_ns: 0.0,
-        byte_ns: 0.0,
     };
     // 64 primitives of a chart: lines, rects and a path, in runs.
     let primitives = heavy_chart_scene_body(64);
@@ -2824,65 +2987,65 @@ fn a_population_is_gated_on_exactly_the_segments_and_bytes_it_retains() {
         segments > 10 && bytes > 10_000,
         "{segments} segments, {bytes} bytes: enough of both to tell them apart"
     );
+    assert_eq!(
+        renderer
+            .population_gate
+            .last_sample()
+            .map(|(upload, _took)| upload),
+        Some(Upload { segments, bytes }),
+        "the gate was told what the entry holds"
+    );
 
     let per_segment = UploadCost {
-        // The fixed term covers the first segment.
         segment_ns: 1_000.0,
         ..free
     };
-    let per_byte = UploadCost {
-        byte_ns: 1.0,
-        ..free
-    };
-    for (what, cost, estimate) in [
-        (
-            "segments",
-            per_segment,
-            Duration::from_micros(segments as u64 - 1),
-        ),
-        ("bytes", per_byte, Duration::from_nanos(bytes as u64)),
-    ] {
-        let short = estimate - Duration::from_nanos(1);
-        renderer.population_gate = PopulationGate::new(short, cost);
-        let slice = hit_slice_over(&primitives);
-        assert!(offer_boundary_outside_a_frame(
-            &mut renderer,
-            &slice,
-            &primitives,
-            CHART_VIEWPORT
-        ));
-        assert!(
-            !renderer
-                .boundary_geometry_cache
-                .contains_key(&slice.boundary_id),
-            "{what}: {short:?} is short of the upload's {estimate:?}"
-        );
+    // The fixed term covers the first segment.
+    let estimate = Duration::from_micros(segments as u64 - 1);
+    let short = estimate - Duration::from_nanos(1);
+    renderer.population_gate = PopulationGate::new(short, per_segment);
+    let slice = hit_slice_over(&primitives);
+    assert!(offer_boundary_outside_a_frame(
+        &mut renderer,
+        &slice,
+        &primitives,
+        CHART_VIEWPORT
+    ));
+    assert!(
+        !renderer
+            .boundary_geometry_cache
+            .contains_key(&slice.boundary_id),
+        "{short:?} is short of the estimate of {estimate:?}"
+    );
 
-        renderer.population_gate = PopulationGate::new(estimate, cost);
-        assert!(offer_boundary_outside_a_frame(
-            &mut renderer,
-            &slice,
-            &primitives,
-            CHART_VIEWPORT
-        ));
-        assert!(
-            renderer
-                .boundary_geometry_cache
-                .contains_key(&slice.boundary_id),
-            "{what}: the upload's {estimate:?} fit a budget of exactly that"
-        );
-    }
+    renderer.population_gate = PopulationGate::new(estimate, per_segment);
+    assert!(offer_boundary_outside_a_frame(
+        &mut renderer,
+        &slice,
+        &primitives,
+        CHART_VIEWPORT
+    ));
+    assert!(
+        renderer
+            .boundary_geometry_cache
+            .contains_key(&slice.boundary_id),
+        "the estimate of {estimate:?} fits a budget of exactly that"
+    );
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// V1-D18, PF-12: the gate's cost model learns from every admitted
-/// population, and each one is a sample of the term its upload is made of:
-/// one rect of the fixed term, a chart's runs of the segment rate, 4,000
-/// rects in one segment of the byte rate. Each rate under test starts so
-/// high that any measured upload lowers it by the full step, one eighth.
-/// A replay costs no population, so it teaches nothing.
+/// V1-D18: the gate's cost model learns from the populations it admits, and
+/// each term of the estimate takes its share of what one took. One rect, or
+/// 4,000 of them in one segment, is the fixed term alone; a chart's runs are
+/// the fixed term and their further segments. Every rate starts so high that
+/// whatever a population is measured at lowers the rates it samples by the
+/// full step, one eighth.
+///
+/// The first population of a gate moves nothing: a rate follows the median
+/// of its last three measurements. A replay costs no population, so it
+/// teaches nothing.
 #[test]
-fn an_admitted_population_teaches_the_term_its_upload_measures() {
+fn an_admitted_population_teaches_each_term_its_share() {
     use std::time::Duration;
 
     use population_gate::{PopulationGate, UploadCost};
@@ -2892,70 +3055,49 @@ fn an_admitted_population_teaches_the_term_its_upload_measures() {
         return;
     };
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-    // A quarter of an hour, in nanoseconds.
-    let high = 1e12;
+    let before = A_QUARTER_OF_AN_HOUR;
+    let the_fixed_term = UploadCost {
+        fixed_ns: before.fixed_ns * 0.875,
+        ..before
+    };
+    let both = UploadCost {
+        segment_ns: before.segment_ns * 0.875,
+        ..the_fixed_term
+    };
     let one_rect = rect_boundary().0;
-    let chart = heavy_chart_scene_body(64);
     let rects =
         drifting_rects_boundary(crate::interaction::ElementId::next_unique(), 4_000, None).0;
-    let cases: [(&str, &[Primitive], UploadCost, UploadCost); 3] = [
-        (
-            "one rect",
-            &one_rect,
-            UploadCost {
-                fixed_ns: high,
-                segment_ns: 1.0,
-                byte_ns: 1.0,
-            },
-            UploadCost {
-                fixed_ns: high * 0.875,
-                segment_ns: 1.0,
-                byte_ns: 1.0,
-            },
-        ),
-        (
-            "a chart's runs",
-            &chart,
-            UploadCost {
-                fixed_ns: 1.0,
-                segment_ns: high,
-                byte_ns: 1.0,
-            },
-            UploadCost {
-                fixed_ns: 1.0,
-                segment_ns: high * 0.875,
-                byte_ns: 1.0,
-            },
-        ),
-        (
-            "4,000 rects",
-            &rects,
-            UploadCost {
-                fixed_ns: 1.0,
-                segment_ns: 1.0,
-                byte_ns: high,
-            },
-            UploadCost {
-                fixed_ns: 1.0,
-                segment_ns: 1.0,
-                byte_ns: high * 0.875,
-            },
-        ),
+    let chart = heavy_chart_scene_body(64);
+    let cases: [(&str, &[Primitive], UploadCost); 3] = [
+        ("one rect", &one_rect, the_fixed_term),
+        ("4,000 rects", &rects, the_fixed_term),
+        ("a chart's runs", &chart, both),
     ];
-    for (what, primitives, before, after) in cases {
-        renderer.population_gate = PopulationGate::new(Duration::MAX, before);
-        let slice = hit_slice_over(primitives);
-        assert!(offer_boundary_outside_a_frame(
-            &mut renderer,
-            &slice,
-            primitives,
-            CHART_VIEWPORT
-        ));
-        assert!(
-            renderer
-                .boundary_geometry_cache
-                .contains_key(&slice.boundary_id)
+    for (what, primitives, after) in cases {
+        renderer.population_gate = PopulationGate::new(Duration::MAX, before).warmed();
+        // Populate a boundary of its own with `primitives`.
+        let populate = |renderer: &mut UnifiedRenderer| {
+            let slice = hit_slice_over(primitives);
+            assert!(offer_boundary_outside_a_frame(
+                renderer,
+                &slice,
+                primitives,
+                CHART_VIEWPORT
+            ));
+            assert!(
+                renderer
+                    .boundary_geometry_cache
+                    .contains_key(&slice.boundary_id)
+            );
+            slice
+        };
+        populate(&mut renderer);
+        assert_eq!(
+            renderer.population_gate.cost(),
+            before,
+            "{what}: one population alone moves no rate"
         );
+        let slice = populate(&mut renderer);
         assert_eq!(renderer.population_gate.cost(), after, "{what}");
 
         assert!(
@@ -2971,15 +3113,13 @@ fn an_admitted_population_teaches_the_term_its_upload_measures() {
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// PF-12: a deferred population uploaded nothing, so there is no cost to
-/// learn: recording it would teach the gate that an upload is free. The
+/// PF-12: a deferred population retained nothing, so there is no cost to
+/// learn: recording it would teach the gate that a population is free. The
 /// slice is still drawn, by the call that deferred it and from the
-/// tessellation the upload would have copied.
+/// tessellation the population would have retained.
 #[test]
 fn a_deferred_population_is_drawn_and_teaches_the_gate_nothing() {
     use std::time::Duration;
-
-    use population_gate::{PopulationGate, UploadCost};
 
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
         eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
@@ -2988,12 +3128,7 @@ fn a_deferred_population_is_drawn_and_teaches_the_gate_nothing() {
     let (mut renderer, _errors) = renderer_with_error_counter(&fixture);
     // Nothing fits a zero budget. The clock is stopped (no frame), so the
     // deferral does not depend on how long the call took.
-    let cost = UploadCost {
-        fixed_ns: 1_000.0,
-        segment_ns: 1_000.0,
-        byte_ns: 1.0,
-    };
-    renderer.population_gate = PopulationGate::new(Duration::ZERO, cost);
+    renderer.population_gate = a_gate_the_next_sample_teaches(Duration::ZERO);
     let (primitives, slice) = rect_boundary();
 
     for frame in 1..=2 {
@@ -3010,7 +3145,7 @@ fn a_deferred_population_is_drawn_and_teaches_the_gate_nothing() {
         );
         assert_eq!(
             renderer.population_gate.cost(),
-            cost,
+            A_QUARTER_OF_AN_HOUR,
             "frame {frame}: a deferred population is not a sample"
         );
     }
@@ -3031,8 +3166,7 @@ fn an_empty_boundary_body_is_not_a_population() {
         return;
     };
     let (mut renderer, _errors) = renderer_with_error_counter(&fixture);
-    let seed = population_gate::PopulationGate::SEED;
-    renderer.population_gate = population_gate::PopulationGate::new(Duration::MAX, seed);
+    renderer.population_gate = a_gate_the_next_sample_teaches(Duration::MAX);
     let viewport = Size::new(200.0, 100.0);
     let wrapper = Primitive::Group(
         GroupPrimitive::with_primitives(Vec::new())
@@ -3065,7 +3199,7 @@ fn an_empty_boundary_body_is_not_a_population() {
         );
         assert_eq!(
             renderer.population_gate.cost(),
-            seed,
+            A_QUARTER_OF_AN_HOUR,
             "{frame}: nothing was learned"
         );
     }
@@ -3073,10 +3207,10 @@ fn an_empty_boundary_body_is_not_a_population() {
 
 /// PF-26: a body that tessellates to nothing (here a text run with no
 /// content) is a population of no segments. Its entry is kept, so every
-/// later hit replays nothing instead of tessellating the body again. The
-/// call wrote nothing to the retained buffers, so it is not a sample of what
-/// a population costs: recorded, each such boundary lowered the gate's fixed
-/// term by an eighth.
+/// later hit replays nothing instead of tessellating the body again.
+/// Nothing is written to the boundary buffers for it, so it is not a sample
+/// of what a population costs: recorded, each such boundary lowered the
+/// gate's fixed term by an eighth.
 #[test]
 fn a_body_that_tessellates_to_nothing_keeps_its_entry_and_teaches_nothing() {
     use std::time::Duration;
@@ -3086,8 +3220,7 @@ fn a_body_that_tessellates_to_nothing_keeps_its_entry_and_teaches_nothing() {
         return;
     };
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-    let seed = population_gate::PopulationGate::SEED;
-    renderer.population_gate = population_gate::PopulationGate::new(Duration::MAX, seed);
+    renderer.population_gate = a_gate_the_next_sample_teaches(Duration::MAX);
     let primitives = vec![Primitive::text(
         "",
         crate::layout::Point::new(10.0, 10.0),
@@ -3112,7 +3245,7 @@ fn a_body_that_tessellates_to_nothing_keeps_its_entry_and_teaches_nothing() {
         );
         assert_eq!(
             renderer.population_gate.cost(),
-            seed,
+            A_QUARTER_OF_AN_HOUR,
             "frame {frame}: an upload of nothing is not a sample"
         );
     }
@@ -3139,7 +3272,6 @@ fn boundary_population_is_charged_the_time_the_frame_already_spent() {
         population_gate::UploadCost {
             fixed_ns: 1_000.0,
             segment_ns: 0.0,
-            byte_ns: 0.0,
         },
     );
     let (primitives, slice) = rect_boundary();
@@ -3284,13 +3416,12 @@ fn the_renderer_bounds_boundary_population_by_the_budget_it_is_given() {
     let (mut renderer, _errors) = renderer_with_error_counter(&fixture);
     let (primitives, slice) = rect_boundary();
     let viewport = Size::new(200.0, 100.0);
-    // One rect is one segment: the seed's fixed term, and its few bytes.
+    // One rect is one segment: the seed's fixed term.
     let seed = population_gate::PopulationGate::SEED;
     let fixed = Duration::from_nanos(seed.fixed_ns as u64);
-    let with_bytes = fixed + Duration::from_micros(1);
-    assert!(with_bytes < population_gate::PopulationGate::DEFAULT_BUDGET);
+    assert!(fixed < population_gate::PopulationGate::DEFAULT_BUDGET);
 
-    renderer.begin_render_stage(fixed, None);
+    renderer.begin_render_stage(fixed - Duration::from_nanos(1), None);
     assert!(offer_boundary_outside_a_frame(
         &mut renderer,
         &slice,
@@ -3301,10 +3432,10 @@ fn the_renderer_bounds_boundary_population_by_the_budget_it_is_given() {
         !renderer
             .boundary_geometry_cache
             .contains_key(&slice.boundary_id),
-        "the upload's estimate does not fit a budget just below it"
+        "the population's estimate does not fit a budget a nanosecond below it"
     );
 
-    renderer.begin_render_stage(with_bytes, None);
+    renderer.begin_render_stage(fixed, None);
     assert!(offer_boundary_outside_a_frame(
         &mut renderer,
         &slice,
@@ -4055,7 +4186,6 @@ fn a_population_is_charged_what_an_earlier_one_spent_in_the_same_frame() {
         population_gate::UploadCost {
             fixed_ns: 0.0,
             segment_ns: 0.0,
-            byte_ns: 0.0,
         },
     );
     let viewport = Size::new(200.0, 100.0);
@@ -4129,7 +4259,7 @@ fn a_population_is_charged_what_an_earlier_one_spent_in_the_same_frame() {
 fn a_slice_s_tessellation_is_charged_to_the_frame_before_its_upload_is_gated() {
     use std::time::{Duration, Instant};
 
-    use population_gate::{PopulationGate, UploadCost};
+    use population_gate::{PopulationGate, UploadCost, Work};
 
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
         eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
@@ -4141,7 +4271,6 @@ fn a_slice_s_tessellation_is_charged_to_the_frame_before_its_upload_is_gated() {
     let free = UploadCost {
         fixed_ns: 0.0,
         segment_ns: 0.0,
-        byte_ns: 0.0,
     };
     let tessellation = Duration::from_millis(1);
     let frame_started = Instant::now() + Duration::from_hours(1);
@@ -4154,7 +4283,7 @@ fn a_slice_s_tessellation_is_charged_to_the_frame_before_its_upload_is_gated() {
         renderer.population_gate = PopulationGate::new(budget, free);
         renderer
             .population_gate
-            .stop_clock(frame_started, tessellation);
+            .stop_clock(frame_started, &[(Work::Tessellation, tessellation)]);
         renderer.population_gate.begin_frame(|| frame_started);
         assert!(offer_boundary(renderer, &slice, &primitives, viewport));
         renderer.population_gate.end_frame();
@@ -4171,6 +4300,118 @@ fn a_slice_s_tessellation_is_charged_to_the_frame_before_its_upload_is_gated() {
         retained_in_a_frame_of(&mut renderer, tessellation),
         "the tessellation is all the frame had spent"
     );
+}
+
+/// What the gate learns from is what a population adds to its frame on the
+/// render thread: taking its blocks and listing its segments, while the
+/// slice is handled, and recording the copies that fill the blocks, once the
+/// frame's buffers are written. Dropping what was retained for the boundary
+/// before, ahead of the two, is no part of it: that frees an entry, and is
+/// not what retaining these segments costs. Nor is the fold of the body's
+/// paint bounds between the two. It measures the body's text, so it took
+/// 40 us for a label, and the gate learned that as the cost of retaining one
+/// segment.
+///
+/// The gate's clock is held still, and each of those pieces of work moves it
+/// on by a time of its own, so the sample says which of them it spans.
+#[test]
+fn a_population_s_sample_is_its_preparation_and_the_recording_of_its_copies() {
+    use std::time::{Duration, Instant};
+
+    use population_gate::{Upload, Work};
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let (primitives, slice) = rect_boundary();
+    let (texture, view) = scissor_test_target(&fixture, 200, 100);
+    renderer.set_population_budget(Duration::MAX);
+    renderer.population_gate.stop_clock(
+        Instant::now() + Duration::from_hours(1),
+        &[
+            (Work::Tessellation, Duration::from_micros(400)),
+            (Work::Release, Duration::from_micros(70)),
+            (Work::Preparation, Duration::from_micros(3)),
+            (Work::PaintBounds, Duration::from_micros(40)),
+            (Work::Copies, Duration::from_micros(2)),
+        ],
+    );
+
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &primitives,
+        std::slice::from_ref(&slice),
+        Size::new(200.0, 100.0),
+    );
+    assert_eq!(renderer.boundary_populations, 1);
+    // One rect: one segment of 4 vertices and 6 indices.
+    let one_rect = Upload {
+        segments: 1,
+        bytes: 4 * std::mem::size_of::<UnifiedVertex>() + 6 * std::mem::size_of::<u32>(),
+    };
+    assert_eq!(
+        renderer.population_gate.last_sample(),
+        Some((one_rect, Duration::from_micros(3 + 2))),
+        "the preparation and the copies, without the tessellation, the drop and the paint bounds"
+    );
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// A population is a sample once its copies are recorded, and not before:
+/// the gate is told what the whole of it took. A frame that returns before
+/// its main pass records none, and drops what it populated, so it teaches
+/// the gate nothing.
+#[test]
+fn a_population_whose_copies_are_never_recorded_is_no_sample() {
+    use std::time::Duration;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let (primitives, slice) = rect_boundary();
+    let (texture, view) = scissor_test_target(&fixture, 200, 100);
+    renderer.set_population_budget(Duration::MAX);
+
+    // A viewport without height: the slice is tessellated and populated,
+    // and the frame ends there.
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &primitives,
+        std::slice::from_ref(&slice),
+        Size::new(200.0, 0.0),
+    );
+    assert_eq!(renderer.boundary_populations, 1, "the frame populated");
+    assert_eq!(
+        renderer.population_gate.last_sample(),
+        None,
+        "its copies were never recorded"
+    );
+
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &primitives,
+        std::slice::from_ref(&slice),
+        Size::new(200.0, 100.0),
+    );
+    assert_eq!(renderer.boundary_populations, 2);
+    assert!(
+        renderer.population_gate.last_sample().is_some(),
+        "the frame that recorded the copies is the sample"
+    );
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 // ---------- PF-11: a frame that draws nothing leaves no uniform override behind ----------
@@ -6987,7 +7228,3 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
 
 mod block_copies;
 mod boundary_blocks;
-
-// Ignored headless measurements for the K4a block-population work.
-#[path = "k4a_measure.rs"]
-mod k4a_measure;
