@@ -450,9 +450,11 @@ fn a_population_no_encoder_took_is_gone_when_the_next_frame_begins() {
 
 // ---------- A queued copy and the entry it fills ----------
 
-/// The ways a queued copy can be left without the entry that waits for it,
-/// each as what is done to the entry of a boundary whose copy is queued.
-const ENTRIES_LOST_TO_THEIR_COPY: [(&str, fn(&mut UnifiedRenderer, ElementId)); 3] = [
+/// What is done to the entry of a boundary whose copy is queued.
+type LoseEntry = fn(&mut UnifiedRenderer, ElementId);
+
+/// The ways a queued copy can be left without the entry that waits for it.
+const ENTRIES_LOST_TO_THEIR_COPY: [(&str, LoseEntry); 3] = [
     ("the entry is gone", |renderer, id| {
         let entry = renderer
             .boundary_geometry_cache
