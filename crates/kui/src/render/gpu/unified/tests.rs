@@ -1341,6 +1341,11 @@ fn clip_wrapped_boundary_slice_replays_retained_geometry_with_clip_scissor() {
 /// against the global counter would race with it under the parallel
 /// test runner. The handler shape matches the production v0.22.5
 /// log-and-degrade handler: count, log, continue.
+///
+/// The renderer reads that counter where a window's reads the process-wide
+/// one: an error the device reports makes its next frame drop what it
+/// retained. A device has one handler, so the renderer built here last is
+/// the one whose counter the device's errors reach.
 fn renderer_with_error_counter(
     fixture: &test_gpu_fixture::TestGpuFixture,
 ) -> (UnifiedRenderer, Arc<std::sync::atomic::AtomicU64>) {
@@ -1353,13 +1358,14 @@ fn renderer_with_error_counter(
             eprintln!("uncaptured wgpu error: {error}");
         }));
     let text_system = Arc::new(Mutex::new(TextSystem::new()));
-    let renderer = UnifiedRenderer::new(
+    let mut renderer = UnifiedRenderer::new(
         Arc::clone(&fixture.device),
         Arc::clone(&fixture.queue),
         TextureFormat::Rgba8UnormSrgb,
         text_system,
         &crate::render::ShaderRegistry::new(),
     );
+    renderer.gpu_errors_for_test = Some(Arc::clone(&errors));
     (renderer, errors)
 }
 
