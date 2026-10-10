@@ -426,6 +426,8 @@ impl UnifiedRenderer {
         // are recorded ([`Self::encode_population_copies`]).
         let prepare_started = self.population_gate.now();
         split_batch_at_slice_start(batches, &pre);
+        #[cfg(test)]
+        self.population_gate.worked(Work::Split);
         if let Some((allocation, segments)) = self.snapshot_boundary_to_gpu(
             &pre,
             vertices,
