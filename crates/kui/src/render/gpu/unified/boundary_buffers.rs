@@ -153,6 +153,19 @@ impl BoundaryBlocks {
     }
 }
 
+/// The blocks [`BoundaryBufferSet::allocate_blocks`] took for one
+/// population.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BlockAllocation {
+    pub(super) blocks: BoundaryBlocks,
+    /// Whether a buffer had to grow for one of the blocks. Growth keeps
+    /// every slot where it was (audit E8), so the blocks are used like any
+    /// others. What it says is that taking them paid for a new buffer and
+    /// a copy of the old one into it, once: no measure of what a
+    /// population of this size costs.
+    pub(super) grown: bool,
+}
+
 impl BoundaryBufferSet {
     pub(super) fn new(device: &Device) -> Self {
         Self::with_initial_capacity(device, INITIAL_CAPACITY_BYTES)
@@ -213,15 +226,17 @@ impl BoundaryBufferSet {
     /// before it writes a byte, so an exhausted one has written nothing.
     /// A buffer may grow for any of the blocks; growth keeps every slot,
     /// the earlier blocks of this call included, where it was
-    /// ([`Self::allocate_vertex`]).
+    /// ([`Self::allocate_vertex`]), and the allocation says that one did
+    /// ([`BlockAllocation::grown`]).
     pub(super) fn allocate_blocks(
         &mut self,
         device: &Device,
         queue: &Queue,
         vertex_bytes: [usize; GeometryPipeline::ALL.len()],
         index_bytes: usize,
-    ) -> Option<BoundaryBlocks> {
+    ) -> Option<BlockAllocation> {
         let mut blocks = BoundaryBlocks::EMPTY;
+        let mut grown = false;
         for pipeline in GeometryPipeline::ALL {
             let size_bytes = vertex_bytes[pipeline.slot()];
             if size_bytes == 0 {
@@ -232,6 +247,7 @@ impl BoundaryBufferSet {
                 return None;
             };
             blocks.vertex[pipeline.slot()] = allocation.range;
+            grown |= allocation.grown;
         }
         if index_bytes > 0 {
             let Some(allocation) = self.allocate_index(device, queue, index_bytes) else {
@@ -239,8 +255,9 @@ impl BoundaryBufferSet {
                 return None;
             };
             blocks.index = allocation.range;
+            grown |= allocation.grown;
         }
-        Some(blocks)
+        Some(BlockAllocation { blocks, grown })
     }
 
     /// Return the blocks of one population to their allocators: up to
@@ -557,14 +574,13 @@ fn fill_allocator_for_test(allocator: &mut SlotAllocator) {
 /// Result of a successful vertex slot allocation. `grown == true`
 /// means the underlying buffer was resized to satisfy the request.
 /// Growth preserves contents and offsets of every live slot (audit
-/// E8), so callers may use the new range like any other — the flag is
-/// informational (telemetry / capacity tuning).
+/// E8), so callers may use the new range like any other — the flag
+/// says what the allocation cost, not what it returned.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VertexAllocation {
     pub(super) range: SlotRange,
-    /// Read by the growth-contract tests; production treats grown and
-    /// non-grown allocations identically since growth preserves slots.
-    #[allow(dead_code, reason = "informational; asserted by growth-contract tests")]
+    /// Whether the buffer grew for this slot: a population's blocks
+    /// report it ([`BlockAllocation::grown`]).
     pub(super) grown: bool,
 }
 
@@ -572,9 +588,8 @@ pub(super) struct VertexAllocation {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct IndexAllocation {
     pub(super) range: SlotRange,
-    /// Read by the growth-contract tests; production treats grown and
-    /// non-grown allocations identically since growth preserves slots.
-    #[allow(dead_code, reason = "informational; asserted by growth-contract tests")]
+    /// Whether the buffer grew for this slot: a population's blocks
+    /// report it ([`BlockAllocation::grown`]).
     pub(super) grown: bool,
 }
 
@@ -735,11 +750,13 @@ mod tests {
         // Something retained before it, so that no block starts at zero.
         let before = set
             .allocate_blocks(&fx.device, &fx.queue, [36, 100, 44, 32], 24)
-            .expect("fits");
+            .expect("fits")
+            .blocks;
 
         let blocks = set
             .allocate_blocks(&fx.device, &fx.queue, [144, 0, 88, 0], 48)
-            .expect("fits");
+            .expect("fits")
+            .blocks;
         assert_eq!(set.slot_allocations, 5 + 3);
         assert_eq!(
             blocks.vertex.map(SlotRange::len),
@@ -823,7 +840,8 @@ mod tests {
         let mut set = BoundaryBufferSet::with_initial_capacity(&fx.device, 256);
         let first = set
             .allocate_blocks(&fx.device, &fx.queue, [144, 0, 176, 0], 96)
-            .expect("fits");
+            .expect("fits")
+            .blocks;
         let payload: Vec<u8> = (0..176_u32).map(|i| (i * 5 % 251) as u8).collect();
         let vertices: [&[u8]; 4] = [&[7; 144], &[], &payload, &[]];
         set.write_blocks(&fx.queue, &first, vertices, &[9; 96]);
@@ -832,7 +850,8 @@ mod tests {
         // nor the line buffer one of 176.
         let second = set
             .allocate_blocks(&fx.device, &fx.queue, [144, 0, 176, 0], 96)
-            .expect("growth makes room below MAX_CAPACITY_BYTES");
+            .expect("growth makes room below MAX_CAPACITY_BYTES")
+            .blocks;
         assert!(set.unified.capacity_bytes > 256 && set.line_aa.capacity_bytes > 256);
         assert_eq!(set.index_capacity_bytes, 256, "the indices fit");
         for (block, other) in second.vertex.iter().zip(&first.vertex) {
@@ -850,6 +869,55 @@ mod tests {
             payload,
             "the first population's bytes survive the growth"
         );
+    }
+
+    /// A population is told when a buffer grew for one of its blocks,
+    /// whichever buffer that was, and that none did when they all fitted.
+    #[test]
+    fn a_population_s_blocks_say_whether_a_buffer_grew_for_them() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        // What the second population takes, in buffers of 256 bytes of
+        // which the first left 112, 156, 124 and 128 free for vertices and
+        // 136 for indices. Where the unified buffer grows, the blocks taken
+        // after it fit theirs.
+        for (grows, vertex_bytes, index_bytes) in [
+            ("no buffer", [36, 100, 44, 32], 24),
+            ("the unified buffer", [144, 0, 0, 32], 24),
+            ("the path buffer", [36, 0, 0, 160], 24),
+            ("the index buffer", [36, 0, 0, 0], 144),
+        ] {
+            let mut set = BoundaryBufferSet::with_initial_capacity(&fx.device, 256);
+            let first = set
+                .allocate_blocks(&fx.device, &fx.queue, [144, 100, 132, 128], 120)
+                .expect("fits");
+            assert!(!first.grown, "{grows}: the first population fits");
+
+            let second = set
+                .allocate_blocks(&fx.device, &fx.queue, vertex_bytes, index_bytes)
+                .expect("growth makes room below MAX_CAPACITY_BYTES");
+            assert_eq!(second.grown, grows != "no buffer", "{grows}");
+            let capacities = [
+                set.unified.capacity_bytes,
+                set.rounded_rect.capacity_bytes,
+                set.line_aa.capacity_bytes,
+                set.path_aa.capacity_bytes,
+                set.index_capacity_bytes,
+            ];
+            let grew = |name: &str| if grows == name { 512 } else { 256 };
+            assert_eq!(
+                capacities,
+                [
+                    grew("the unified buffer"),
+                    256,
+                    256,
+                    grew("the path buffer"),
+                    grew("the index buffer"),
+                ],
+                "{grows}"
+            );
+        }
     }
 
     #[test]

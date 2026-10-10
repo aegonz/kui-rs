@@ -23,7 +23,7 @@ use crate::layout::Size;
 use super::super::types::{LineAAVertex, PathAAVertex, RoundedRectVertex, UnifiedVertex};
 use crate::render::{BoundarySlice, Primitive};
 
-use super::boundary_buffers::BoundaryBlocks;
+use super::boundary_buffers::BlockAllocation;
 use super::boundary_cache::{
     BoundaryGeometryCache, CacheVersion, CachedSegment, SnapshotState, slice_is_cacheable,
 };
@@ -398,7 +398,7 @@ impl UnifiedRenderer {
         // this frame draws from that entry: an entry is replayed only
         // under the frame's own cache version.
         self.drop_boundary_entry(slice.boundary_id);
-        if let Some((blocks, segments)) = self.snapshot_boundary_to_gpu(
+        if let Some((allocation, segments)) = self.snapshot_boundary_to_gpu(
             &pre,
             vertices,
             rounded_rect_vertices,
@@ -423,7 +423,7 @@ impl UnifiedRenderer {
                     // and what the tessellation above scissored every
                     // segment to (PF-17).
                     populated_clip: effective_clip,
-                    blocks,
+                    blocks: allocation.blocks,
                     segments,
                     last_used_frame: self.frame_counter,
                     // ADR-002: a fresh snapshot resets the
@@ -437,12 +437,17 @@ impl UnifiedRenderer {
                 },
             );
             // Only an upload that was retained is a sample of what one
-            // costs.
-            let took = self
-                .population_gate
-                .now()
-                .saturating_duration_since(upload_started);
-            self.population_gate.record(upload, took);
+            // costs, and only one that fitted the boundary buffers as
+            // they were. One a buffer had to grow for also paid for the
+            // new buffer and the copy of the old one into it, which the
+            // next upload of its size does not.
+            if !allocation.grown {
+                let took = self
+                    .population_gate
+                    .now()
+                    .saturating_duration_since(upload_started);
+                self.population_gate.record(upload, took);
+            }
             #[cfg(test)]
             {
                 self.boundary_populations += 1;
@@ -581,10 +586,12 @@ impl UnifiedRenderer {
     /// most, however many segments it draws with, and none for a pipeline
     /// the slice appended nothing to. Each of the slice's batches becomes
     /// a segment that draws its run of the index block with its
-    /// pipeline's base vertex ([`BoundaryBlocks::base_vertex`]).
+    /// pipeline's base vertex
+    /// ([`BoundaryBlocks::base_vertex`](super::boundary_buffers::BoundaryBlocks::base_vertex)).
     ///
-    /// Returns the blocks, which the entry owns from here on, and the
-    /// segments, in a list of an entry dropped before when one is kept.
+    /// Returns the blocks, which the entry owns from here on, with
+    /// whether a buffer had to grow for them, and the segments, in a list
+    /// of an entry dropped before when one is kept.
     ///
     /// Returns `None` only when the boundary buffers are exhausted —
     /// an allocation failed even after contents-preserving growth
@@ -604,7 +611,7 @@ impl UnifiedRenderer {
         path_aa_vertices: &[PathAAVertex],
         indices: &[u32],
         batches: &[DrawBatch],
-    ) -> Option<(BoundaryBlocks, Vec<CachedSegment>)> {
+    ) -> Option<(BlockAllocation, Vec<CachedSegment>)> {
         let vertex_tails = vertex_tails(
             pre,
             vertices,
@@ -613,7 +620,7 @@ impl UnifiedRenderer {
             path_aa_vertices,
         );
         let index_tail: &[u8] = bytemuck::cast_slice(&indices[pre.index_len..]);
-        let Some(blocks) = self.boundary_buffers.allocate_blocks(
+        let Some(allocation) = self.boundary_buffers.allocate_blocks(
             &self.device,
             &self.queue,
             vertex_tails.map(<[u8]>::len),
@@ -622,6 +629,7 @@ impl UnifiedRenderer {
             self.clear_boundary_cache_on_exhaustion();
             return None;
         };
+        let blocks = allocation.blocks;
         self.boundary_buffers
             .write_blocks(&self.queue, &blocks, vertex_tails, index_tail);
 
@@ -689,7 +697,7 @@ impl UnifiedRenderer {
             });
         }
 
-        Some((blocks, segments))
+        Some((allocation, segments))
     }
 
     /// Drop the entire boundary cache after slot-space exhaustion

@@ -825,6 +825,71 @@ fn a_buffer_that_grows_part_way_through_a_population_keeps_every_block() {
     }
 }
 
+/// A population a buffer had to grow for is retained like any other, and is
+/// no sample of what an upload costs: it also paid for a new buffer and a
+/// copy of the old one into it, which the next population of its size does
+/// not. The fixed rate starts so high here that any measured population of
+/// one rect lowers it by the full step, one eighth.
+#[test]
+fn a_population_a_buffer_grew_for_teaches_the_gate_nothing() {
+    use population_gate::{PopulationGate, UploadCost};
+
+    /// Room for the vertices of one rect (144 bytes), not for those of two.
+    const CAPACITY: usize = 256;
+
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.boundary_buffers =
+        boundary_buffers::BoundaryBufferSet::with_initial_capacity(&fixture.device, CAPACITY);
+    let cost = UploadCost {
+        fixed_ns: 1e12,
+        segment_ns: 1.0,
+        byte_ns: 1.0,
+    };
+    let sampled = UploadCost {
+        fixed_ns: cost.fixed_ns * 0.875,
+        ..cost
+    };
+    // Populate a boundary of one rect at `x`, with the gate at `cost`:
+    // what the gate estimates with afterwards, and the unified buffer's
+    // capacity.
+    let mut populate = |x: f32| {
+        renderer.population_gate = PopulationGate::new(Duration::MAX, cost);
+        let body = one_rect_body(x, Color::RED);
+        let slice = hit_slice_over(&body);
+        let populations = renderer.boundary_populations;
+        assert!(offer_boundary(
+            &mut renderer,
+            &slice,
+            &body,
+            Size::new(200.0, 100.0)
+        ));
+        assert_eq!(renderer.boundary_populations, populations + 1, "retained");
+        (
+            renderer.population_gate.cost(),
+            renderer.boundary_buffers.unified.capacity_bytes,
+        )
+    };
+
+    assert_eq!(
+        populate(0.0),
+        (sampled, CAPACITY),
+        "a population that fits the buffers is a sample"
+    );
+    let (learned, capacity) = populate(100.0);
+    assert!(
+        capacity > CAPACITY,
+        "the unified buffer grew for the second rect"
+    );
+    assert_eq!(learned, cost, "a population a buffer grew for is no sample");
+    assert_eq!(
+        populate(50.0),
+        (sampled, capacity),
+        "the next one fits the grown buffer: a sample again"
+    );
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
 // ---------- A cacheable body tessellates to geometry batches only ----------
 
 /// Only plain geometry is retained (`slice_is_cacheable`), and that

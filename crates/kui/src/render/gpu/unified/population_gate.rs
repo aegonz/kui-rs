@@ -288,11 +288,12 @@ impl PopulationGate {
     /// One sample moves a rate a quarter of the way to what it measured,
     /// and counts for no more than twice the rate and no less than half of
     /// it: a rate rises by a quarter at most and falls by an eighth at
-    /// most. An upload that ran while its thread was descheduled, or that
-    /// had to grow a buffer, takes milliseconds; at face value it would put
-    /// every later estimate over the budget, and a gate that admits nothing
-    /// measures nothing. Underestimating is the costlier error, so a rate
-    /// falls more slowly than it rises.
+    /// most. An upload that ran while its thread was descheduled takes
+    /// milliseconds; at face value it would put every later estimate over
+    /// the budget, and a gate that admits nothing measures nothing. (One
+    /// that had to grow a boundary buffer takes as long, and the renderer
+    /// does not record it.) Underestimating is the costlier error, so a
+    /// rate falls more slowly than it rises.
     ///
     /// A slow sample is not set aside, though: an upload that truly costs
     /// more than its estimate has to raise the rate, or the same overrun is
