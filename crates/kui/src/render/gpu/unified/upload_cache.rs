@@ -52,8 +52,8 @@ pub(super) enum UploadDelta {
     /// Bytes are identical — skip the `write_buffer` call entirely.
     Skip,
     /// Nothing of the payload is known to be in the buffer: the buffer was
-    /// replaced, or the payload differs from the last one in its first
-    /// word. Upload the full slice.
+    /// replaced, or the payload is of another length than the last one and
+    /// differs from it within its first word. Upload the full slice.
     Full,
     /// The buffer holds the payload up to `offset`; upload `len` bytes
     /// from there. For a payload as long as the last one that is the

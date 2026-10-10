@@ -282,10 +282,7 @@ fn every_pipeline_has_a_slot_of_its_own_and_the_stride_of_its_vertices() {
 /// A population takes one slot in the vertex buffer of each pipeline its
 /// slice appended to, and one in the index buffer, and the frame's encoder
 /// fills each with one copy from the frame's own buffers: five slots and
-/// five copies at the most, however many segments it retains. A chart
-/// alternates pipelines, so its 3,840 primitives are 3,168 segments: with a
-/// slot and a queue write for each segment's vertices and again for its
-/// indices, that population took 15 ms.
+/// five copies at the most, however many segments it retains.
 #[test]
 fn a_population_takes_one_block_per_pipeline_and_one_for_its_indices() {
     let Some(fixture) = gpu() else { return };
