@@ -6472,23 +6472,29 @@ fn a_cache_version_drift_frees_full_buffers_for_the_next_population() {
 // ---------- PF-24: a raster capture job goes with the frame that queued it ----------
 
 /// PF-24: capture jobs are rendered at the start of the main pass. A frame
-/// that holds one and then has no main pass (here: a viewport without
-/// height) must drop it. Left over, it runs in a later frame, where the
-/// capture-id guard does not tell it from a job of that frame: the entry it
-/// copied its segments from can be gone and populated again under the same
-/// capture id, as after the cache-version drift below. The job would then
-/// snapshot blocks that are free or reused, at the old viewport's scale, and
-/// mark the entry populated this frame as promoted.
+/// that holds one and then has no main pass must drop it, whichever way it
+/// ends: with nothing to draw, or with a viewport without height. Left over,
+/// it runs in a later frame, where the capture-id guard does not tell it
+/// from a job of that frame: the entry it copied its segments from can be
+/// gone and populated again under the same capture id, as after the
+/// cache-version drift below. The job would then snapshot blocks that are
+/// free or reused, at the old viewport's scale, and mark the entry populated
+/// this frame as promoted.
 ///
-/// `render` cannot queue one in such a frame today. A job is queued by a hit
-/// of an entry of the frame's cache version, and an entry of the version
-/// of a viewport without height is never kept: the frame that populated it
-/// had no main pass either, so nothing filled its blocks. So the job is
-/// queued here by the hit that reaches the threshold, offered by hand ahead
-/// of the frame; the test pins what the discard is for. That frame draws
-/// the body with no slice around it: a slice would be populated and dropped
-/// again with the frame, and an entry that is dropped takes the boundary's
-/// job with it whatever the frame does with the rest.
+/// The first frame holds nothing to draw, at the viewport the boundary was
+/// populated under. Its entry stays, and nothing else that drops a job runs:
+/// only the frame's own discard takes this one.
+///
+/// The second frame's viewport has no height. `render` cannot queue a job in
+/// such a frame today. A job is queued by a hit of an entry of the frame's
+/// cache version, and an entry of the version of a viewport without height
+/// is never kept: the frame that populated it had no main pass either, so
+/// nothing filled its blocks. So the job is queued here by a hit at the
+/// threshold, offered by hand ahead of the frame; the test pins what the
+/// discard is for. That frame draws the body with no slice around it: a
+/// slice would be populated and dropped again with the frame, and an entry
+/// that is dropped takes the boundary's job with it whatever the frame does
+/// with the rest.
 #[test]
 fn a_raster_capture_job_does_not_outlive_a_frame_without_a_main_pass() {
     use crate::render::BoundaryCaptureId;
@@ -6511,44 +6517,57 @@ fn a_raster_capture_job_does_not_outlive_a_frame_without_a_main_pass() {
         let rgba = render_drift_frame(&fixture, &mut renderer, &body, &[slice]);
         assert_eq!(body_spots(&rgba), (Paint::Red, Paint::Neither));
     }
-    // The hit that reaches it queues the capture job.
     let (width, height) = DRIFT_VIEWPORT;
-    assert!(offer_boundary(
-        &mut renderer,
-        &slice,
-        &body,
-        Size::new(width as f32, height as f32)
-    ));
-    let entry = &renderer.boundary_geometry_cache[&id];
-    assert_eq!(
-        entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
-        "the boundary reached the threshold, which queues a capture job"
-    );
-    assert_eq!(renderer.scratch_boundary_raster_capture_jobs.len(), 1);
-
-    // A frame without a main pass: its viewport has no height.
+    let viewport = Size::new(width as f32, height as f32);
     let (texture, view) = scissor_test_target(&fixture, width, height);
-    render_scissor_test_frame(
-        &fixture,
-        &mut renderer,
-        &texture,
-        &view,
-        &body,
-        &[],
-        Size::new(width as f32, 0.0),
-    );
-    assert!(
-        !renderer.boundary_geometry_cache.contains_key(&id),
-        "another cache version: the entry the job copied is gone"
-    );
-    assert!(
-        renderer.scratch_boundary_raster_capture_jobs.is_empty(),
-        "the job went with the frame that could not render it"
-    );
-    assert!(
-        !renderer.boundary_raster_cache.contains(id),
-        "no main pass rendered that job"
-    );
+    // The frames without a main pass: what each holds, its viewport, and
+    // whether the boundary's entry is of its cache version.
+    let frames: [(&str, &[Primitive], Size, bool); 2] = [
+        ("a frame with nothing to draw", &[], viewport, true),
+        (
+            "a frame whose viewport has no height",
+            &body,
+            Size::new(width as f32, 0.0),
+            false,
+        ),
+    ];
+    for (frame, primitives, frame_viewport, entry_stays) in frames {
+        // A hit at the threshold queues the capture job.
+        assert!(offer_boundary(&mut renderer, &slice, &body, viewport));
+        let entry = &renderer.boundary_geometry_cache[&id];
+        assert_eq!(
+            entry.consecutive_cache_hits, PROMOTION_THRESHOLD,
+            "{frame}: the boundary is at the threshold, which queues a capture job"
+        );
+        assert_eq!(
+            renderer.scratch_boundary_raster_capture_jobs.len(),
+            1,
+            "{frame}"
+        );
+
+        render_scissor_test_frame(
+            &fixture,
+            &mut renderer,
+            &texture,
+            &view,
+            primitives,
+            &[],
+            frame_viewport,
+        );
+        assert_eq!(
+            renderer.boundary_geometry_cache.contains_key(&id),
+            entry_stays,
+            "{frame}: the entry the job copied stays under its own cache version only"
+        );
+        assert!(
+            renderer.scratch_boundary_raster_capture_jobs.is_empty(),
+            "{frame}: the job went with the frame that could not render it"
+        );
+        assert!(
+            !renderer.boundary_raster_cache.contains(id),
+            "{frame}: no main pass rendered that job"
+        );
+    }
 
     // A frame with a viewport: another cache version, so the boundary is
     // populated again, under the same capture id.
