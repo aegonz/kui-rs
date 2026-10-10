@@ -2,8 +2,9 @@
 //!
 //! Populating a `RepaintBoundary`'s retained geometry is an upload: the
 //! slice's tessellated vertices and indices are copied into retained GPU
-//! slots, one pair of slots per segment. One first cache-hit frame measured
-//! 15.98 ms of encode and 11.05 ms of GPU. When the upload would push the
+//! slots, one for each pipeline it draws with and one for its indices. One
+//! first cache-hit frame measured 15.98 ms of encode and 11.05 ms of GPU,
+//! with a pair of slots for every segment. When the upload would push the
 //! frame past its render budget, the slice is drawn uncached this frame and
 //! populates on the first later frame with slack. A population that does
 //! not fit is never forced. The slice renders uncached until a frame has
@@ -46,9 +47,8 @@ pub(super) enum Population {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Upload {
     /// Retained segments: one for each run of the slice's primitives that
-    /// share a pipeline and a scissor. Each takes a slot in the pipeline's
-    /// vertex buffer and one in the index buffer, and a queue write to
-    /// each.
+    /// share a pipeline and a scissor. Each is one entry of the segment
+    /// list; their vertices and indices share the population's slots.
     pub(super) segments: usize,
     /// Vertex and index bytes copied.
     pub(super) bytes: usize,

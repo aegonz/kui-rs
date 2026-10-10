@@ -500,9 +500,8 @@ impl super::UnifiedRenderer {
                     continue;
                 };
                 pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-                let first_index = (segment.index_slot.start / std::mem::size_of::<u32>()) as u32;
                 pass.draw_indexed(
-                    first_index..first_index + segment.index_count,
+                    segment.first_index..segment.first_index + segment.index_count,
                     segment.base_vertex,
                     0..1,
                 );

@@ -3,7 +3,7 @@
 
 use super::*;
 
-// ---------- PF-12 measurement (scratch; not committed) ----------
+// ---------- PF-12 measurement ----------
 
 fn k4a_pf12_body(kind: &str, n: usize) -> Vec<Primitive> {
     use crate::layout::{Point, Rect};
@@ -353,10 +353,7 @@ fn k4a_pf12_measure() {
                 }
             }
 
-            println!(
-                "n = {n:>5} ({vertex_count} vertices, {segment_count} retained segments: one \
-                 slot allocation and two queue writes each)"
-            );
+            println!("n = {n:>5} ({vertex_count} vertices, {segment_count} retained segments)");
             println!(
                 "  population alone      {}",
                 k4a_pf12_summary(&mut population)
@@ -444,25 +441,21 @@ fn k4a_snapshot_measure() {
             let pre = boundary_cache::SnapshotState {
                 batch_len: 0,
                 index_len: 0,
-                vertex_bytes: 0,
+                vertex_counts: [0; 4],
             };
             let mut times = Vec::new();
             let mut count = 0;
             for sample in 0..30 {
                 let started = Instant::now();
-                let segments = renderer
+                let (blocks, segments) = renderer
                     .snapshot_boundary_to_gpu(
                         &pre, &vertices, &rounded, &lines, &paths, &indices, &batches,
                     )
                     .expect("snapshot fits");
                 let took = started.elapsed();
                 count = segments.len();
-                for segment in segments {
-                    renderer
-                        .boundary_buffers
-                        .free_vertex(segment.pipeline, segment.vertex_slot);
-                    renderer.boundary_buffers.free_index(segment.index_slot);
-                }
+                renderer.boundary_buffers.free_blocks(&blocks);
+                renderer.boundary_segment_lists.give(segments);
                 fixture.queue.submit(std::iter::empty());
                 let _ = fixture.device.poll(wgpu::PollType::wait_indefinitely());
                 if sample >= 5 {

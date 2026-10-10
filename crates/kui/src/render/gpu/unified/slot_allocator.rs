@@ -27,6 +27,10 @@ pub(super) struct SlotRange {
 }
 
 impl SlotRange {
+    /// The range that holds nothing: what an allocation of no bytes
+    /// returns, and what freeing does nothing with.
+    pub(super) const EMPTY: Self = Self::new(0, 0);
+
     pub(super) const fn new(start: usize, end: usize) -> Self {
         Self { start, end }
     }

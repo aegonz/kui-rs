@@ -2,11 +2,12 @@
 //!
 //! Phase 2 introduced this cache as a CPU-side store of tessellated
 //! vertex/index data per `RepaintBoundary`. Phase 4 promotes that
-//! store to GPU-resident buffers: each cached segment now records a
-//! slot handle into the boundary vertex/index buffers, and replay
-//! emits a [`DrawBatch::BoundaryGeometry`](super::support::DrawBatch::BoundaryGeometry)
+//! store to GPU-resident buffers: each entry owns the blocks of the
+//! boundary vertex/index buffers its geometry lies in, each cached
+//! segment records where in them it draws from, and replay emits a
+//! [`DrawBatch::BoundaryGeometry`](super::support::DrawBatch::BoundaryGeometry)
 //! that the draw loop fulfils by binding the boundary buffers and
-//! issuing a `draw_indexed` against the retained slot — no CPU
+//! issuing a `draw_indexed` against the retained bytes — no CPU
 //! tessellation, no `extend_from_slice`, no upload.
 //!
 //! An entry belongs to one capture of its boundary: it records the
@@ -37,7 +38,7 @@ use crate::interaction::ElementId;
 use crate::layout::{Rect, Size};
 use crate::render::{BoundaryCaptureId, Primitive};
 
-use super::slot_allocator::SlotRange;
+use super::boundary_buffers::BoundaryBlocks;
 use super::support::{GeometryPipeline, ScissorRect};
 
 /// Cache key information that must match between snapshot and replay.
@@ -74,10 +75,9 @@ impl CacheVersion {
 
 /// One cached draw batch represented as GPU-resident geometry.
 ///
-/// All vertex and index data lives in the per-pipeline boundary
-/// vertex / index buffers; the segment stores only slot handles plus
-/// the metadata needed to issue a `draw_indexed` call against those
-/// retained bytes.
+/// All vertex and index data lives in the blocks of the segment's entry
+/// ([`BoundaryGeometryCache::blocks`]); the segment stores only what a
+/// `draw_indexed` call against those retained bytes takes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CachedSegment {
     pub(super) pipeline: GeometryPipeline,
@@ -89,20 +89,18 @@ pub(super) struct CachedSegment {
     /// classifier against a primitive list that may no longer be
     /// available to the replay path.
     pub(super) is_opaque: bool,
-    /// Byte range in the pipeline's boundary vertex buffer holding
-    /// this segment's vertices. `vertex_slot.start` is guaranteed to
-    /// be a multiple of the pipeline's vertex stride.
-    pub(super) vertex_slot: SlotRange,
-    /// Byte range in the boundary index buffer holding this segment's
-    /// indices. Indices are stored zero-based relative to the
-    /// segment's vertex slot (re-mapped at snapshot time), so the
-    /// draw call uses `base_vertex = vertex_slot.start / stride` to
-    /// reach the slot.
-    pub(super) index_slot: SlotRange,
-    /// Number of indices this segment draws (`index_slot.len() / 4`).
+    /// The segment's first index in the boundary index buffer: where the
+    /// entry's index block begins, plus where the segment's indices began
+    /// among those of its slice.
+    pub(super) first_index: u32,
+    /// Number of indices this segment draws.
     pub(super) index_count: u32,
-    /// Base-vertex offset (in vertices) for the `draw_indexed` call.
-    /// Equals `vertex_slot.start / pipeline_vertex_stride`.
+    /// Base-vertex offset (in vertices) for the `draw_indexed` call: what
+    /// takes the segment's indices, which are those of the frame that
+    /// populated the entry, to its vertices in the pipeline's block. The
+    /// same for every segment of a pipeline, and negative when the block
+    /// begins before the slice's vertices did in that frame
+    /// ([`BoundaryBlocks::base_vertex`]).
     pub(super) base_vertex: i32,
 }
 
@@ -133,6 +131,10 @@ pub(super) struct BoundaryGeometryCache {
     /// id cannot tell: a capture stays valid, with the same id, while the
     /// clip around it narrows and widens again (PF-17).
     pub(super) populated_clip: [f32; 4],
+    /// The slots in the boundary buffers that hold the geometry `segments`
+    /// draw: at most four vertex blocks and one index block. The entry
+    /// owns them, and whatever drops it returns them.
+    pub(super) blocks: BoundaryBlocks,
     pub(super) segments: Vec<CachedSegment>,
     pub(super) last_used_frame: u64,
     /// Consecutive cache-hit frames this boundary has accumulated.
@@ -180,6 +182,7 @@ impl BoundaryGeometryCache {
             version,
             capture_id: BoundaryCaptureId::next(),
             populated_clip: super::super::types::UnifiedVertex::NO_CLIP,
+            blocks: BoundaryBlocks::EMPTY,
             segments: Vec::new(),
             last_used_frame: frame_counter,
             consecutive_cache_hits: 0,
@@ -193,6 +196,80 @@ impl BoundaryGeometryCache {
 /// Cache table keyed by [`ElementId`] (the `RepaintBoundary` owner id).
 pub(super) type BoundaryCacheMap = HashMap<ElementId, BoundaryGeometryCache>;
 
+/// The segment lists of entries that were dropped, kept for the
+/// populations that follow.
+///
+/// A boundary that is captured again loses its entry and is populated
+/// again, usually with as many segments as before. The list of the entry
+/// that went serves the population that follows, so a re-capture does not
+/// allocate one: the heavy chart scene's holds 3,168 segments. Every way
+/// an entry is dropped gives its list here. Only a population with no
+/// list to take allocates: the first ones of a renderer, and those of
+/// more boundaries at once than the lists kept.
+#[derive(Debug)]
+pub(super) struct SegmentListPool {
+    /// Empty lists with their capacity, [`Self::KEPT`] at most.
+    lists: Vec<Vec<CachedSegment>>,
+}
+
+impl SegmentListPool {
+    /// How many lists are kept. One more than that replaces the smallest
+    /// when it is larger, and is freed otherwise.
+    pub(super) const KEPT: usize = 8;
+
+    pub(super) fn new() -> Self {
+        Self {
+            lists: Vec::with_capacity(Self::KEPT),
+        }
+    }
+
+    /// An empty list for a population of `segments` segments: the smallest
+    /// kept one that holds them, so that a large list is left for a large
+    /// population. With none that large, the largest is grown; with none
+    /// at all, a new one is allocated. A population of no segments takes
+    /// none.
+    pub(super) fn take(&mut self, segments: usize) -> Vec<CachedSegment> {
+        if segments == 0 {
+            return Vec::new();
+        }
+        let capacities = || self.lists.iter().map(Vec::capacity).enumerate();
+        let fitting = capacities()
+            .filter(|&(_, capacity)| capacity >= segments)
+            .min_by_key(|&(_, capacity)| capacity);
+        let Some((index, _)) =
+            fitting.or_else(|| capacities().max_by_key(|&(_, capacity)| capacity))
+        else {
+            return Vec::with_capacity(segments);
+        };
+        let mut list = self.lists.swap_remove(index);
+        list.reserve(segments);
+        list
+    }
+
+    /// Keep the list of an entry that was dropped.
+    pub(super) fn give(&mut self, mut list: Vec<CachedSegment>) {
+        list.clear();
+        if list.capacity() == 0 {
+            return;
+        }
+        if self.lists.len() < Self::KEPT {
+            self.lists.push(list);
+            return;
+        }
+        if let Some(smallest) = self.lists.iter_mut().min_by_key(|kept| kept.capacity())
+            && smallest.capacity() < list.capacity()
+        {
+            *smallest = list;
+        }
+    }
+
+    /// The capacities of the lists kept.
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> Vec<usize> {
+        self.lists.iter().map(Vec::capacity).collect()
+    }
+}
+
 /// Pre-tessellation snapshot of the live `batches` and `indices` Vec
 /// lengths. Taken just before a boundary slice is tessellated; the
 /// post-tessellation `batches[pre.batch_len..]` range identifies which
@@ -205,14 +282,27 @@ pub(super) type BoundaryCacheMap = HashMap<ElementId, BoundaryGeometryCache>;
 /// splits the batch there, so that the slice's whole geometry lies in
 /// `batches[pre.batch_len..]` (PF-9).
 ///
-/// `vertex_bytes` is what the four per-pipeline vertex buffers held, in
-/// bytes. With `index_len` it measures what the slice appended, which is
-/// what a population of it uploads (PF-12).
+/// `vertex_counts` are the vertices each per-pipeline vertex buffer held,
+/// at the pipeline's [`GeometryPipeline::slot`]. With `index_len` they say
+/// what the slice appended, which is what a population of it retains: the
+/// tail of each buffer from there on (PF-12). The slice's indices count
+/// from them, so they are also what takes a retained index to its vertex
+/// ([`BoundaryBlocks::base_vertex`]).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SnapshotState {
     pub(super) batch_len: usize,
     pub(super) index_len: usize,
-    pub(super) vertex_bytes: usize,
+    pub(super) vertex_counts: [usize; GeometryPipeline::ALL.len()],
+}
+
+impl SnapshotState {
+    /// What the four per-pipeline vertex buffers held, in bytes.
+    pub(super) fn vertex_bytes(&self) -> usize {
+        GeometryPipeline::ALL
+            .iter()
+            .map(|pipeline| self.vertex_counts[pipeline.slot()] * pipeline.vertex_stride())
+            .sum()
+    }
 }
 
 /// Decide whether a primitive's tessellation is safe to retain across
@@ -361,24 +451,123 @@ mod tests {
     }
 
     #[test]
-    fn cached_segment_carries_slot_metadata() {
-        // Smoke test the Phase 4 layout: every required slot field is
+    fn cached_segment_carries_draw_metadata() {
+        // Smoke test the Phase 4 layout: every field a draw takes is
         // exposed and Copy-able for cheap snapshots into draw lists.
         let segment = CachedSegment {
             pipeline: GeometryPipeline::Unified,
             scissor: None,
             is_opaque: false,
-            vertex_slot: SlotRange::new(0, 64),
-            index_slot: SlotRange::new(0, 24),
+            first_index: 12,
             index_count: 6,
-            base_vertex: 0,
+            base_vertex: -4,
         };
         let copy = segment;
         assert_eq!(copy.pipeline, segment.pipeline);
         assert_eq!(copy.is_opaque, segment.is_opaque);
-        assert_eq!(copy.vertex_slot, segment.vertex_slot);
-        assert_eq!(copy.index_slot, segment.index_slot);
+        assert_eq!(copy.first_index, segment.first_index);
         assert_eq!(copy.index_count, segment.index_count);
         assert_eq!(copy.base_vertex, segment.base_vertex);
+    }
+
+    #[test]
+    fn a_snapshot_state_counts_its_vertex_bytes_by_pipeline() {
+        let state = SnapshotState {
+            batch_len: 0,
+            index_len: 0,
+            vertex_counts: [1, 2, 3, 4],
+        };
+        assert_eq!(state.vertex_bytes(), 36 + 2 * 100 + 3 * 44 + 4 * 32);
+    }
+
+    /// A list with room for `capacity` segments and one segment in it.
+    fn used_list(capacity: usize) -> Vec<CachedSegment> {
+        let mut list = Vec::with_capacity(capacity);
+        list.push(CachedSegment {
+            pipeline: GeometryPipeline::Unified,
+            scissor: None,
+            is_opaque: true,
+            first_index: 0,
+            index_count: 6,
+            base_vertex: 0,
+        });
+        list
+    }
+
+    #[test]
+    fn a_dropped_entry_s_segment_list_serves_the_next_population() {
+        let mut pool = SegmentListPool::new();
+        let list = used_list(207);
+        let capacity = list.capacity();
+        pool.give(list);
+
+        let before = crate::alloc_counter::thread_snapshot();
+        let taken = pool.take(207);
+        let allocated = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert!(taken.is_empty(), "the list is handed out empty");
+        assert_eq!(taken.capacity(), capacity);
+        assert!(allocated.is_zero(), "taking it allocated: {allocated:?}");
+        assert!(pool.capacities().is_empty(), "a list is handed out once");
+    }
+
+    #[test]
+    fn a_population_takes_the_smallest_list_that_holds_it() {
+        let mut pool = SegmentListPool::new();
+        for capacity in [3_168, 4, 207] {
+            pool.give(used_list(capacity));
+        }
+        // The small population leaves the large lists for large ones.
+        assert!((4..207).contains(&pool.take(2).capacity()));
+        assert!((207..3_168).contains(&pool.take(100).capacity()));
+        assert!(pool.take(3_000).capacity() >= 3_168);
+        assert!(pool.capacities().is_empty());
+    }
+
+    #[test]
+    fn a_population_larger_than_every_kept_list_grows_the_largest() {
+        let mut pool = SegmentListPool::new();
+        for capacity in [4, 64] {
+            pool.give(used_list(capacity));
+        }
+        assert!(pool.take(500).capacity() >= 500);
+        assert_eq!(pool.capacities().len(), 1, "the small list stays");
+        assert!(pool.capacities()[0] < 64);
+        assert!(pool.take(1).capacity() >= 4);
+        // With no list kept, a new one is allocated.
+        assert!(pool.capacities().is_empty());
+        assert!(pool.take(9).capacity() >= 9);
+    }
+
+    #[test]
+    fn a_population_of_no_segments_takes_no_list() {
+        let mut pool = SegmentListPool::new();
+        pool.give(used_list(16));
+        assert_eq!(pool.take(0).capacity(), 0);
+        assert_eq!(pool.capacities().len(), 1);
+        // And a list that never held anything is not kept.
+        pool.give(Vec::new());
+        assert_eq!(pool.capacities().len(), 1);
+    }
+
+    #[test]
+    fn the_pool_keeps_a_bounded_number_of_lists_and_prefers_the_large_ones() {
+        let mut pool = SegmentListPool::new();
+        for capacity in 1..=SegmentListPool::KEPT {
+            pool.give(used_list(capacity * 10));
+        }
+        assert_eq!(pool.capacities().len(), SegmentListPool::KEPT);
+        let smallest = |pool: &SegmentListPool| pool.capacities().into_iter().min().unwrap();
+        let kept_smallest = smallest(&pool);
+
+        // A list smaller than every kept one is freed.
+        pool.give(used_list(1));
+        assert_eq!(pool.capacities().len(), SegmentListPool::KEPT);
+        assert_eq!(smallest(&pool), kept_smallest);
+
+        // A larger one takes the place of the smallest.
+        pool.give(used_list(3_168));
+        assert_eq!(pool.capacities().len(), SegmentListPool::KEPT);
+        assert!(smallest(&pool) > kept_smallest);
+        assert!(pool.capacities().into_iter().max().unwrap() >= 3_168);
     }
 }

@@ -23,7 +23,7 @@ use crate::layout::Size;
 use super::super::types::{LineAAVertex, PathAAVertex, RoundedRectVertex, UnifiedVertex};
 use crate::render::{BoundarySlice, Primitive};
 
-use super::boundary_buffers;
+use super::boundary_buffers::BoundaryBlocks;
 use super::boundary_cache::{
     BoundaryGeometryCache, CacheVersion, CachedSegment, SnapshotState, slice_is_cacheable,
 };
@@ -255,7 +255,7 @@ impl UnifiedRenderer {
                         pipeline: segment.pipeline,
                         scissor,
                         is_opaque: segment.is_opaque,
-                        first_index: (segment.index_slot.start / std::mem::size_of::<u32>()) as u32,
+                        first_index: segment.first_index,
                         index_count: segment.index_count,
                         base_vertex: segment.base_vertex,
                         uniform_override,
@@ -279,9 +279,9 @@ impl UnifiedRenderer {
 
         // Tessellate the slice. That draws it this frame, whether its
         // geometry is then retained or not, and it is what a population
-        // uploads: the slice's vertex / index data is mirrored into the
-        // boundary GPU slot allocator so the next cache-hit frame can
-        // replay it.
+        // uploads: the slice's vertex / index data is mirrored into
+        // blocks of the boundary GPU buffers so the next cache-hit frame
+        // can replay it.
         //
         // Phase C.1.2.5: the boundary's primitives are tessellated
         // through the legacy `tessellate_one_primitive` path, which
@@ -321,7 +321,7 @@ impl UnifiedRenderer {
         let pre = SnapshotState {
             batch_len: batches.len(),
             index_len: indices.len(),
-            vertex_bytes: vertex_bytes(
+            vertex_counts: vertex_counts(
                 vertices,
                 rounded_rect_vertices,
                 line_aa_vertices,
@@ -378,7 +378,16 @@ impl UnifiedRenderer {
         }
 
         split_batch_at_slice_start(batches, &pre);
-        if let Some(segments) = self.snapshot_boundary_to_gpu(
+        // Whatever is still retained for this boundary goes first: an
+        // entry of another cache version, which was neither replayed nor
+        // found stale above. Its blocks and its segment list are there
+        // for the population that replaces it, and the raster snapshot
+        // made from it is stale either way: the boundary is populated
+        // again, or the exhaustion below drops every snapshot. Nothing in
+        // this frame draws from that entry: an entry is replayed only
+        // under the frame's own cache version.
+        self.drop_boundary_entry(slice.boundary_id);
+        if let Some((blocks, segments)) = self.snapshot_boundary_to_gpu(
             &pre,
             vertices,
             rounded_rect_vertices,
@@ -387,24 +396,6 @@ impl UnifiedRenderer {
             indices,
             batches,
         ) {
-            // Free the previous cache entry's slots before overwriting
-            // — otherwise the allocator considers them occupied
-            // forever and the buffer leaks. Success may have involved
-            // contents-preserving growth (audit E8), which keeps every
-            // live slot at its unchanged offset, so the old entry's
-            // offsets are still valid for `free_*` calls either way.
-            if let Some(old_entry) = self.boundary_geometry_cache.remove(&slice.boundary_id) {
-                for segment in &old_entry.segments {
-                    self.boundary_buffers
-                        .free_vertex(segment.pipeline, segment.vertex_slot);
-                    self.boundary_buffers.free_index(segment.index_slot);
-                }
-            }
-            // Snapshot path repopulates the cache — the boundary
-            // changed (cache miss), so any previously-promoted raster
-            // snapshot is now stale. Drop both the rebuilt cache
-            // entry's counter and the matching raster snapshot.
-            self.boundary_raster_cache.remove(slice.boundary_id);
             // Text-aware fold (audit E10): the cached segments embed
             // glyph vertices, so the future raster snapshot must be sized
             // to include them. These are the bounds where the body's
@@ -421,6 +412,7 @@ impl UnifiedRenderer {
                     // and what the tessellation above scissored every
                     // segment to (PF-17).
                     populated_clip: effective_clip,
+                    blocks,
                     segments,
                     last_used_frame: self.frame_counter,
                     // ADR-002: a fresh snapshot resets the
@@ -448,9 +440,9 @@ impl UnifiedRenderer {
         // Snapshot may fail only on true exhaustion — an allocation
         // failed even after contents-preserving growth, i.e. at
         // MAX_CAPACITY_BYTES (audit E8: growth itself no longer
-        // invalidates anything). The boundary is still drawn correctly
-        // this frame via the Geometry batches pushed by
-        // `tessellate_one_primitive`. Next frame retries.
+        // invalidates anything). Nothing was written then. The boundary
+        // is still drawn correctly this frame via the Geometry batches
+        // pushed by `tessellate_one_primitive`. Next frame retries.
         true
     }
 
@@ -566,18 +558,31 @@ impl UnifiedRenderer {
             .expect("boundary uniform override count fits in u32")
     }
 
-    /// Mirror the vertex / index data produced for this boundary slice
-    /// (lying in the per-pipeline scratch Vecs at offsets past `pre`)
-    /// into per-pipeline retained boundary GPU slots, so subsequent
-    /// cache-hit frames can replay against the slot ranges without
-    /// re-running CPU tessellation.
+    /// Retain the geometry a boundary slice appended to the frame (what
+    /// lies in the per-pipeline scratch Vecs and in `indices` past `pre`)
+    /// in blocks of the boundary GPU buffers, so subsequent cache-hit
+    /// frames can replay it without re-running CPU tessellation.
+    ///
+    /// The bytes go in as the tessellation left them: the tail of each
+    /// pipeline's vertices into a block of that pipeline's buffer, the
+    /// slice's indices into one block of the index buffer. So a
+    /// population takes five slots and makes five queue writes at the
+    /// most, however many segments it draws with, and none for a pipeline
+    /// the slice appended nothing to. Each of the slice's batches becomes
+    /// a segment that draws its run of the index block with its
+    /// pipeline's base vertex ([`BoundaryBlocks::base_vertex`]).
+    ///
+    /// Returns the blocks, which the entry owns from here on, and the
+    /// segments, in a list of an entry dropped before when one is kept.
     ///
     /// Returns `None` only when the boundary buffers are exhausted —
     /// an allocation failed even after contents-preserving growth
-    /// (audit E8: growth itself no longer invalidates anything). In
-    /// that case the whole boundary cache is dropped to reclaim slot
-    /// space and the boundary falls back to dynamic tessellation;
-    /// re-snapshot happens on a later frame.
+    /// (audit E8: growth itself no longer invalidates anything). All the
+    /// blocks are taken before the first byte is written, so nothing was
+    /// written, and the blocks taken before the one that failed are back
+    /// with their allocators. In that case the whole boundary cache is
+    /// dropped to reclaim slot space and the boundary falls back to
+    /// dynamic tessellation; re-snapshot happens on a later frame.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn snapshot_boundary_to_gpu(
         &mut self,
@@ -588,139 +593,92 @@ impl UnifiedRenderer {
         path_aa_vertices: &[PathAAVertex],
         indices: &[u32],
         batches: &[DrawBatch],
-    ) -> Option<Vec<CachedSegment>> {
-        let mut segments = Vec::with_capacity(batches.len().saturating_sub(pre.batch_len));
-        let mut allocations: Vec<(
-            GeometryPipeline,
-            boundary_buffers::VertexAllocation,
-            boundary_buffers::IndexAllocation,
-        )> = Vec::new();
-        let vertex_buffers = BoundaryVertexBuffers {
-            unified: vertices,
-            rounded_rect: rounded_rect_vertices,
-            line_aa: line_aa_vertices,
-            path_aa: path_aa_vertices,
-        };
-
-        for batch in &batches[pre.batch_len..] {
-            match self.try_snapshot_boundary_batch(batch, indices, &vertex_buffers) {
-                BatchSnapshotResult::Skip => {}
-                BatchSnapshotResult::Snapshot {
-                    segment,
-                    allocation,
-                } => {
-                    segments.push(segment);
-                    allocations.push(allocation);
-                }
-                BatchSnapshotResult::Exhausted => {
-                    self.clear_boundary_cache_on_exhaustion(&allocations);
-                    return None;
-                }
-            }
-        }
-
-        Some(segments)
-    }
-
-    /// Tessellate one [`DrawBatch::Geometry`] into the boundary
-    /// vertex / index buffers, returning [`BatchSnapshotResult::Skip`]
-    /// for non-geometry batches or out-of-range indices,
-    /// [`BatchSnapshotResult::Snapshot`] for the success path
-    /// (including contents-preserving growth — audit E8), or
-    /// [`BatchSnapshotResult::Exhausted`] when an allocation failed
-    /// outright at `MAX_CAPACITY_BYTES`.
-    fn try_snapshot_boundary_batch(
-        &mut self,
-        batch: &DrawBatch,
-        indices: &[u32],
-        vertices: &BoundaryVertexBuffers<'_>,
-    ) -> BatchSnapshotResult {
-        let DrawBatch::Geometry {
-            pipeline,
-            scissor,
-            is_opaque,
-            // The cached BoundaryGeometry replays bind a `no_depth`
-            // variant via `fill_main_pass` rather than through
-            // `DrawBatch::Geometry`'s field; here, we're capturing the
-            // snapshot vertices into the GPU slot allocator. The
-            // `no_depth` flag the snapshot-path Geometry batches arrived
-            // with is already `true` (set by `try_handle_boundary_slice`
-            // via `std::mem::replace` BEFORE the tessellate loop), but
-            // the cache entry only needs `is_opaque` carried through —
-            // future replays decide variant via `fill_main_pass`.
-            no_depth: _,
-            // The override positions this frame's draw of a drifted
-            // slice. The retained bytes stay at the captured position,
-            // and each replay binds the override for its own delta.
-            uniform_override: _,
-            start_index,
-            end_index,
-        } = *batch
-        else {
-            return BatchSnapshotResult::Skip;
-        };
-        let start = start_index as usize;
-        let end = end_index as usize;
-        if end <= start || end > indices.len() {
-            return BatchSnapshotResult::Skip;
-        }
-        let batch_indices = &indices[start..end];
-        let Some((min_idx, max_idx)) = min_max_index(batch_indices) else {
-            return BatchSnapshotResult::Skip;
-        };
-        let min_idx = min_idx as usize;
-        let max_idx = max_idx as usize;
-        let Some((vertex_bytes, stride)) = vertices.bytes_for(pipeline, min_idx, max_idx) else {
-            return BatchSnapshotResult::Skip;
-        };
-
-        // Growth is contents-preserving (audit E8): a `grown`
-        // allocation is as usable as any other — live slots and the
-        // batches already emitted against them stay valid.
-        let Some(vertex_alloc) = self.boundary_buffers.allocate_vertex(
+    ) -> Option<(BoundaryBlocks, Vec<CachedSegment>)> {
+        let vertex_tails = vertex_tails(
+            pre,
+            vertices,
+            rounded_rect_vertices,
+            line_aa_vertices,
+            path_aa_vertices,
+        );
+        let index_tail: &[u8] = bytemuck::cast_slice(&indices[pre.index_len..]);
+        let Some(blocks) = self.boundary_buffers.allocate_blocks(
             &self.device,
             &self.queue,
-            pipeline,
-            vertex_bytes.len(),
+            vertex_tails.map(<[u8]>::len),
+            index_tail.len(),
         ) else {
-            return BatchSnapshotResult::Exhausted;
+            self.clear_boundary_cache_on_exhaustion();
+            return None;
         };
-        let index_bytes_len = std::mem::size_of_val(batch_indices);
-        let Some(index_alloc) =
-            self.boundary_buffers
-                .allocate_index(&self.device, &self.queue, index_bytes_len)
-        else {
-            self.boundary_buffers
-                .free_vertex(pipeline, vertex_alloc.range);
-            return BatchSnapshotResult::Exhausted;
-        };
-
-        // Upload vertices to the slot.
         self.boundary_buffers
-            .write_vertex(&self.queue, pipeline, vertex_alloc.range, vertex_bytes);
+            .write_blocks(&self.queue, &blocks, vertex_tails, index_tail);
 
-        // Build remapped index bytes: indices in the cached slot are
-        // relative to the slot's vertex_base = 0; the draw call uses
-        // base_vertex to reach the slot.
-        let min_u32 = u32::try_from(min_idx).unwrap_or(u32::MAX);
-        let remapped: Vec<u32> = batch_indices.iter().map(|i| i - min_u32).collect();
-        let remapped_bytes: &[u8] = bytemuck::cast_slice(&remapped);
-        self.boundary_buffers
-            .write_index(&self.queue, index_alloc.range, remapped_bytes);
-
-        let base_vertex = i32::try_from(vertex_alloc.range.start / stride).unwrap_or(0);
-        BatchSnapshotResult::Snapshot {
-            segment: CachedSegment {
+        let slice_batches = &batches[pre.batch_len..];
+        let mut segments = self.boundary_segment_lists.take(slice_batches.len());
+        let base_vertices = GeometryPipeline::ALL
+            .map(|pipeline| blocks.base_vertex(pipeline, pre.vertex_counts[pipeline.slot()]));
+        // The slice's first index sits at the start of the index block.
+        let block_first_index = blocks.first_index();
+        let slice_first_index = pre.index_len as u32;
+        for batch in slice_batches {
+            let DrawBatch::Geometry {
                 pipeline,
                 scissor,
                 is_opaque,
-                vertex_slot: vertex_alloc.range,
-                index_slot: index_alloc.range,
-                index_count: batch_indices.len() as u32,
-                base_vertex,
-            },
-            allocation: (pipeline, vertex_alloc, index_alloc),
+                // The cached BoundaryGeometry replays bind a `no_depth`
+                // variant via `fill_main_pass` rather than through
+                // `DrawBatch::Geometry`'s field. The `no_depth` flag the
+                // snapshot-path Geometry batches arrived with is already
+                // `true` (set by `try_handle_boundary_slice` via
+                // `std::mem::replace` BEFORE the tessellate loop), but
+                // the cache entry only needs `is_opaque` carried through —
+                // future replays decide variant via `fill_main_pass`.
+                no_depth: _,
+                // The override positions this frame's draw of a drifted
+                // slice. The retained bytes stay at the captured position,
+                // and each replay binds the override for its own delta.
+                uniform_override: _,
+                start_index,
+                end_index,
+            } = *batch
+            else {
+                // Only plain geometry is retained (`slice_is_cacheable`:
+                // rects, circles, lines, paths, shadows, text, images),
+                // and each of those reaches the batch list through
+                // `DrawBatch::push_with_depth_mode` alone. A batch of
+                // another kind is a draw the replay cannot make.
+                debug_assert!(
+                    false,
+                    "a cacheable body tessellates to geometry batches only: {batch:?}"
+                );
+                continue;
+            };
+            debug_assert!(
+                slice_first_index <= start_index
+                    && start_index < end_index
+                    && end_index as usize <= indices.len(),
+                "a slice's batch draws a run of the slice's own indices: {batch:?}"
+            );
+            debug_assert!(
+                segment_indices_stay_in_their_block(
+                    &indices[start_index as usize..end_index as usize],
+                    pre.vertex_counts[pipeline.slot()],
+                    vertex_tails[pipeline.slot()].len() / pipeline.vertex_stride(),
+                ),
+                "a slice's indices name the vertices it appended to its pipeline: {batch:?}"
+            );
+            segments.push(CachedSegment {
+                pipeline,
+                scissor,
+                is_opaque,
+                first_index: block_first_index + (start_index - slice_first_index),
+                index_count: end_index - start_index,
+                base_vertex: base_vertices[pipeline.slot()],
+            });
         }
+
+        Some((blocks, segments))
     }
 
     /// Drop the entire boundary cache after slot-space exhaustion
@@ -738,22 +696,13 @@ impl UnifiedRenderer {
     /// bounded to the rare frame that exhausts `MAX_CAPACITY_BYTES`.
     /// Deferring the clear to frame end would close it; revisit if the
     /// exhaustion warn ever fires in practice.
-    fn clear_boundary_cache_on_exhaustion(
-        &mut self,
-        _staged_allocations: &[(
-            GeometryPipeline,
-            boundary_buffers::VertexAllocation,
-            boundary_buffers::IndexAllocation,
-        )],
-    ) {
+    fn clear_boundary_cache_on_exhaustion(&mut self) {
         tracing::warn!(
             "kui boundary buffers exhausted at max capacity; dropping all cache \
              entries to reclaim slot space (existing slots stayed valid this \
              frame). consider raising MAX_CAPACITY_BYTES if this fires often."
         );
-        self.boundary_geometry_cache.clear();
-        self.boundary_buffers.clear_all();
-        // Allocator ranges were returned to the free list; buffers and
+        // Allocator ranges are returned to the free list; buffers and
         // their contents are untouched.
         //
         // PF-25: the raster snapshots go with the entries they were made
@@ -764,8 +713,57 @@ impl UnifiedRenderer {
         // texture until the snapshot budget evicted it. A composite this
         // frame has already emitted holds its own reference to the
         // snapshot's bind group, so it still draws.
-        self.boundary_raster_cache.clear();
+        self.drop_all_boundary_entries();
     }
+}
+
+/// Vertices in a frame's four per-pipeline vertex buffers, each at its
+/// pipeline's [`GeometryPipeline::slot`].
+fn vertex_counts(
+    unified: &[UnifiedVertex],
+    rounded_rect: &[RoundedRectVertex],
+    line_aa: &[LineAAVertex],
+    path_aa: &[PathAAVertex],
+) -> [usize; GeometryPipeline::ALL.len()] {
+    let mut counts = [0; GeometryPipeline::ALL.len()];
+    counts[GeometryPipeline::Unified.slot()] = unified.len();
+    counts[GeometryPipeline::RoundedRect.slot()] = rounded_rect.len();
+    counts[GeometryPipeline::LineAA.slot()] = line_aa.len();
+    counts[GeometryPipeline::PathAA.slot()] = path_aa.len();
+    counts
+}
+
+/// The bytes of the vertices a slice appended to each of a frame's four
+/// per-pipeline vertex buffers since `pre`, each at its pipeline's
+/// [`GeometryPipeline::slot`].
+fn vertex_tails<'a>(
+    pre: &SnapshotState,
+    unified: &'a [UnifiedVertex],
+    rounded_rect: &'a [RoundedRectVertex],
+    line_aa: &'a [LineAAVertex],
+    path_aa: &'a [PathAAVertex],
+) -> [&'a [u8]; GeometryPipeline::ALL.len()] {
+    let from = |pipeline: GeometryPipeline| pre.vertex_counts[pipeline.slot()];
+    let mut tails: [&[u8]; GeometryPipeline::ALL.len()] = [&[]; GeometryPipeline::ALL.len()];
+    tails[GeometryPipeline::Unified.slot()] =
+        bytemuck::cast_slice(&unified[from(GeometryPipeline::Unified)..]);
+    tails[GeometryPipeline::RoundedRect.slot()] =
+        bytemuck::cast_slice(&rounded_rect[from(GeometryPipeline::RoundedRect)..]);
+    tails[GeometryPipeline::LineAA.slot()] =
+        bytemuck::cast_slice(&line_aa[from(GeometryPipeline::LineAA)..]);
+    tails[GeometryPipeline::PathAA.slot()] =
+        bytemuck::cast_slice(&path_aa[from(GeometryPipeline::PathAA)..]);
+    tails
+}
+
+/// Whether every index of a segment names a vertex its slice appended to
+/// the segment's pipeline: one of the `appended` vertices from `pre_count`
+/// on. Those are the vertices in the pipeline's block, and the only ones
+/// the segment's base vertex takes an index to.
+fn segment_indices_stay_in_their_block(indices: &[u32], pre_count: usize, appended: usize) -> bool {
+    min_max_index(indices).is_some_and(|(min, max)| {
+        pre_count <= min as usize && (max as usize) < pre_count + appended
+    })
 }
 
 /// Bytes in a frame's four per-pipeline vertex buffers.
@@ -811,7 +809,7 @@ pub(super) fn upload_of_slice(
     let index_bytes = (indices.len() - pre.index_len) * std::mem::size_of::<u32>();
     Upload {
         segments: own_batches + usize::from(slice_extended_the_batch_before(batches, pre)),
-        bytes: vertex_bytes_now - pre.vertex_bytes + index_bytes,
+        bytes: vertex_bytes_now - pre.vertex_bytes() + index_bytes,
     }
 }
 
@@ -907,57 +905,6 @@ pub(super) fn clip_covers(populated: [f32; 4], current: [f32; 4]) -> bool {
         && populated[1] <= current[1]
         && populated[2] >= current[2]
         && populated[3] >= current[3]
-}
-
-/// Borrowed view over the per-pipeline tessellation vertex buffers a
-/// boundary snapshot may need to slice from. Bundled to keep
-/// [`UnifiedRenderer::try_snapshot_boundary_batch`]'s arg count under
-/// the clippy `too_many_arguments` cap.
-struct BoundaryVertexBuffers<'a> {
-    unified: &'a [UnifiedVertex],
-    rounded_rect: &'a [RoundedRectVertex],
-    line_aa: &'a [LineAAVertex],
-    path_aa: &'a [PathAAVertex],
-}
-
-impl BoundaryVertexBuffers<'_> {
-    /// Slice the right per-pipeline buffer to `min..=max`, returning
-    /// the raw bytes and the per-vertex stride. Returns `None` if
-    /// `max` is past the end of the selected buffer (caller should
-    /// skip the batch).
-    fn bytes_for(
-        &self,
-        pipeline: GeometryPipeline,
-        min_idx: usize,
-        max_idx: usize,
-    ) -> Option<(&[u8], usize)> {
-        match pipeline {
-            GeometryPipeline::Unified => (max_idx < self.unified.len()).then(|| {
-                (
-                    bytemuck::cast_slice(&self.unified[min_idx..=max_idx]),
-                    std::mem::size_of::<UnifiedVertex>(),
-                )
-            }),
-            GeometryPipeline::RoundedRect => (max_idx < self.rounded_rect.len()).then(|| {
-                (
-                    bytemuck::cast_slice(&self.rounded_rect[min_idx..=max_idx]),
-                    std::mem::size_of::<RoundedRectVertex>(),
-                )
-            }),
-            GeometryPipeline::LineAA => (max_idx < self.line_aa.len()).then(|| {
-                (
-                    bytemuck::cast_slice(&self.line_aa[min_idx..=max_idx]),
-                    std::mem::size_of::<LineAAVertex>(),
-                )
-            }),
-            GeometryPipeline::PathAA => (max_idx < self.path_aa.len()).then(|| {
-                (
-                    bytemuck::cast_slice(&self.path_aa[min_idx..=max_idx]),
-                    std::mem::size_of::<PathAAVertex>(),
-                )
-            }),
-        }
-    }
 }
 
 /// Outcome of the cache-hit bookkeeping pass.
@@ -1261,23 +1208,4 @@ impl super::UnifiedRenderer {
         );
         true
     }
-}
-
-/// Per-batch outcome from `try_snapshot_boundary_batch`: either the
-/// caller should skip and continue, accept a snapshotted segment plus
-/// its allocation record, or abort the whole snapshot and clear the
-/// cache because the boundary buffers are exhausted (allocation
-/// failed outright at max capacity — growth itself is
-/// contents-preserving and flows through `Snapshot`, audit E8).
-enum BatchSnapshotResult {
-    Skip,
-    Snapshot {
-        segment: CachedSegment,
-        allocation: (
-            GeometryPipeline,
-            boundary_buffers::VertexAllocation,
-            boundary_buffers::IndexAllocation,
-        ),
-    },
-    Exhausted,
 }

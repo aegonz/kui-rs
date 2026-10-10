@@ -2,10 +2,10 @@
 //! `RepaintBoundary` slices.
 //!
 //! Phase 4 GPU stable-slot allocator: each cache-miss snapshot writes
-//! the boundary's tessellated vertex + index data into a dedicated
-//! "boundary" buffer at a slot offset; subsequent cache hits emit
-//! draw calls directly against the retained GPU data — the CPU side
-//! never re-materializes the vertex bytes.
+//! the boundary's tessellated vertex + index data into dedicated
+//! "boundary" buffers; subsequent cache hits emit draw calls directly
+//! against the retained GPU data — the CPU side never re-materializes
+//! the vertex bytes.
 //!
 //! Architectural notes:
 //!
@@ -15,9 +15,13 @@
 //!   batch's [`BufferSource`](super::support::BufferSource).
 //! - One [`SlotAllocator`] per buffer manages byte ranges; allocations
 //!   grow the underlying buffer on demand (doubling).
-//! - Index buffer slot indices store *absolute* vertex offsets into
-//!   the boundary vertex buffer (no per-batch base offset needed at
-//!   draw time).
+//! - A population takes its slots as [`BoundaryBlocks`]: one in the
+//!   vertex buffer of each pipeline its slice appended to and one in the
+//!   index buffer, whatever the number of segments it draws with.
+//! - The index buffer holds a slice's indices as they were tessellated:
+//!   each is the place of a vertex in its pipeline's buffer of that
+//!   frame. The draw's `base_vertex` takes it to the vertex's place in
+//!   the block (see [`BoundaryBlocks::base_vertex`]).
 //! - Viewport or scale-factor changes invalidate the entire cache (UI
 //!   handled by `boundary_cache::CacheVersion`), so this module
 //!   exposes a `clear_all()` reset that drops every slot.
@@ -78,6 +82,75 @@ pub(super) struct BoundaryBufferSet {
     pub(super) index_buffer: Buffer,
     pub(super) index_capacity_bytes: usize,
     pub(super) index_allocator: SlotAllocator,
+
+    /// How many slots the allocators have handed out. The tests that say
+    /// what a population takes count them.
+    #[cfg(test)]
+    pub(super) slot_allocations: u64,
+    /// How many `Queue::write_buffer` calls have put bytes into a slot.
+    #[cfg(test)]
+    pub(super) slot_writes: u64,
+}
+
+/// The slots one population keeps its geometry in: a block in the vertex
+/// buffer of each pipeline its slice appended to, and one in the index
+/// buffer. A block holds a whole tail of the frame's geometry, the bytes
+/// as the tessellation left them: the vertices the slice appended to that
+/// pipeline's buffer, or the indices it appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BoundaryBlocks {
+    /// The block in each pipeline's vertex buffer, at the pipeline's
+    /// [`GeometryPipeline::slot`]. Empty for a pipeline the slice appended
+    /// nothing to: no slot is taken for it.
+    pub(super) vertex: [SlotRange; GeometryPipeline::ALL.len()],
+    /// The block in the index buffer.
+    pub(super) index: SlotRange,
+}
+
+impl BoundaryBlocks {
+    /// The blocks of a population that retains no geometry.
+    pub(super) const EMPTY: Self = Self {
+        vertex: [SlotRange::EMPTY; GeometryPipeline::ALL.len()],
+        index: SlotRange::EMPTY,
+    };
+
+    /// The `base_vertex` every segment of `pipeline` draws with.
+    ///
+    /// The indices in the index block are those of the frame that
+    /// populated it: each is the place of a vertex in the pipeline's
+    /// vertex buffer of that frame, where the slice's vertices began at
+    /// `pre_count`. In the boundary buffer they begin at the block, so
+    /// the vertex an index `i` names sits at `block start + (i -
+    /// pre_count)`, and the draw adds `block start - pre_count` to every
+    /// index. That is negative whenever the frame held more of the
+    /// pipeline's vertices before the slice than the boundary buffer
+    /// holds before the block.
+    ///
+    /// Panics when the offset does not fit the `i32` a draw takes: no
+    /// other value draws the segment's own vertices.
+    pub(super) fn base_vertex(&self, pipeline: GeometryPipeline, pre_count: usize) -> i32 {
+        let block_start = self.vertex[pipeline.slot()].start;
+        let stride = pipeline.vertex_stride();
+        debug_assert_eq!(
+            block_start % stride,
+            0,
+            "a {pipeline:?} block starts on a whole vertex"
+        );
+        let base = (block_start / stride) as i64 - pre_count as i64;
+        i32::try_from(base).expect("a boundary block's base vertex fits a draw's i32")
+    }
+
+    /// The place in the index buffer of the first index of the block.
+    pub(super) fn first_index(&self) -> u32 {
+        let index_size = std::mem::size_of::<u32>();
+        debug_assert_eq!(
+            self.index.start % index_size,
+            0,
+            "an index block starts on a whole index"
+        );
+        u32::try_from(self.index.start / index_size)
+            .expect("a boundary index block starts within a draw's u32")
+    }
 }
 
 impl BoundaryBufferSet {
@@ -122,6 +195,84 @@ impl BoundaryBufferSet {
             index_buffer,
             index_capacity_bytes: capacity_bytes,
             index_allocator: SlotAllocator::new(capacity_bytes),
+            #[cfg(test)]
+            slot_allocations: 0,
+            #[cfg(test)]
+            slot_writes: 0,
+        }
+    }
+
+    /// Take the blocks of one population: `vertex_bytes` in each
+    /// pipeline's vertex buffer (at the pipeline's
+    /// [`GeometryPipeline::slot`]) and `index_bytes` in the index buffer.
+    /// No slot is taken for a size of zero.
+    ///
+    /// All of them or none: `None` when a buffer is exhausted (growing it
+    /// would exceed [`MAX_CAPACITY_BYTES`]), with every block this call
+    /// had taken returned to its allocator. A population takes its blocks
+    /// before it writes a byte, so an exhausted one has written nothing.
+    /// A buffer may grow for any of the blocks; growth keeps every slot,
+    /// the earlier blocks of this call included, where it was
+    /// ([`Self::allocate_vertex`]).
+    pub(super) fn allocate_blocks(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        vertex_bytes: [usize; GeometryPipeline::ALL.len()],
+        index_bytes: usize,
+    ) -> Option<BoundaryBlocks> {
+        let mut blocks = BoundaryBlocks::EMPTY;
+        for pipeline in GeometryPipeline::ALL {
+            let size_bytes = vertex_bytes[pipeline.slot()];
+            if size_bytes == 0 {
+                continue;
+            }
+            let Some(allocation) = self.allocate_vertex(device, queue, pipeline, size_bytes) else {
+                self.free_blocks(&blocks);
+                return None;
+            };
+            blocks.vertex[pipeline.slot()] = allocation.range;
+        }
+        if index_bytes > 0 {
+            let Some(allocation) = self.allocate_index(device, queue, index_bytes) else {
+                self.free_blocks(&blocks);
+                return None;
+            };
+            blocks.index = allocation.range;
+        }
+        Some(blocks)
+    }
+
+    /// Return the blocks of one population to their allocators: up to
+    /// five slots.
+    pub(super) fn free_blocks(&mut self, blocks: &BoundaryBlocks) {
+        for pipeline in GeometryPipeline::ALL {
+            self.free_vertex(pipeline, blocks.vertex[pipeline.slot()]);
+        }
+        self.free_index(blocks.index);
+    }
+
+    /// Put a population's bytes into its blocks: `vertex_bytes` of each
+    /// pipeline into its vertex block, `index_bytes` into the index
+    /// block, each as long as its block. One queue write for each block
+    /// that holds something.
+    ///
+    /// This is the only place bytes enter a block.
+    pub(super) fn write_blocks(
+        &mut self,
+        queue: &Queue,
+        blocks: &BoundaryBlocks,
+        vertex_bytes: [&[u8]; GeometryPipeline::ALL.len()],
+        index_bytes: &[u8],
+    ) {
+        for pipeline in GeometryPipeline::ALL {
+            let block = blocks.vertex[pipeline.slot()];
+            if !block.is_empty() {
+                self.write_vertex(queue, pipeline, block, vertex_bytes[pipeline.slot()]);
+            }
+        }
+        if !blocks.index.is_empty() {
+            self.write_index(queue, blocks.index, index_bytes);
         }
     }
 
@@ -131,7 +282,7 @@ impl BoundaryBufferSet {
     /// into the replacement buffer at the same offsets and the
     /// allocator's capacity is extended in place (audit E8), so
     /// already-emitted draws against existing slots stay valid.
-    pub(super) fn allocate_vertex(
+    fn allocate_vertex(
         &mut self,
         device: &Device,
         queue: &Queue,
@@ -139,58 +290,66 @@ impl BoundaryBufferSet {
         size_bytes: usize,
     ) -> Option<VertexAllocation> {
         let buf = self.pipeline_mut(pipeline);
-        if let Some(range) = buf.allocator.allocate(size_bytes) {
-            return Some(VertexAllocation {
+        let allocation = if let Some(range) = buf.allocator.allocate(size_bytes) {
+            Some(VertexAllocation {
                 range,
                 grown: false,
-            });
-        }
-        if Self::try_grow_pipeline(device, queue, buf, size_bytes, pipeline) {
+            })
+        } else if Self::try_grow_pipeline(device, queue, buf, size_bytes, pipeline) {
             buf.allocator
                 .allocate(size_bytes)
                 .map(|range| VertexAllocation { range, grown: true })
         } else {
             None
+        };
+        #[cfg(test)]
+        {
+            self.slot_allocations += u64::from(allocation.is_some());
         }
+        allocation
     }
 
     /// Allocate an index slot in the shared index buffer. Same
     /// contents-preserving growth contract as [`Self::allocate_vertex`].
-    pub(super) fn allocate_index(
+    fn allocate_index(
         &mut self,
         device: &Device,
         queue: &Queue,
         size_bytes: usize,
     ) -> Option<IndexAllocation> {
-        if let Some(range) = self.index_allocator.allocate(size_bytes) {
-            return Some(IndexAllocation {
+        let allocation = if let Some(range) = self.index_allocator.allocate(size_bytes) {
+            Some(IndexAllocation {
                 range,
                 grown: false,
-            });
-        }
-        if Self::try_grow_index(device, queue, self, size_bytes) {
+            })
+        } else if Self::try_grow_index(device, queue, self, size_bytes) {
             self.index_allocator
                 .allocate(size_bytes)
                 .map(|range| IndexAllocation { range, grown: true })
         } else {
             None
+        };
+        #[cfg(test)]
+        {
+            self.slot_allocations += u64::from(allocation.is_some());
         }
+        allocation
     }
 
     /// Return a previously-allocated vertex slot.
-    pub(super) fn free_vertex(&mut self, pipeline: GeometryPipeline, range: SlotRange) {
+    fn free_vertex(&mut self, pipeline: GeometryPipeline, range: SlotRange) {
         self.pipeline_mut(pipeline).allocator.free(range);
     }
 
     /// Return a previously-allocated index slot.
-    pub(super) fn free_index(&mut self, range: SlotRange) {
+    fn free_index(&mut self, range: SlotRange) {
         self.index_allocator.free(range);
     }
 
     /// Upload vertex bytes at the slot's offset. The caller is
     /// responsible for ensuring `bytes.len() == range.len()`.
-    pub(super) fn write_vertex(
-        &self,
+    fn write_vertex(
+        &mut self,
         queue: &Queue,
         pipeline: GeometryPipeline,
         range: SlotRange,
@@ -198,12 +357,20 @@ impl BoundaryBufferSet {
     ) {
         debug_assert_eq!(bytes.len(), range.len());
         queue.write_buffer(&self.pipeline(pipeline).buffer, range.start as u64, bytes);
+        #[cfg(test)]
+        {
+            self.slot_writes += 1;
+        }
     }
 
     /// Upload index bytes at the slot's offset.
-    pub(super) fn write_index(&self, queue: &Queue, range: SlotRange, bytes: &[u8]) {
+    fn write_index(&mut self, queue: &Queue, range: SlotRange, bytes: &[u8]) {
         debug_assert_eq!(bytes.len(), range.len());
         queue.write_buffer(&self.index_buffer, range.start as u64, bytes);
+        #[cfg(test)]
+        {
+            self.slot_writes += 1;
+        }
     }
 
     /// Drop every slot and return all bytes to the free list. Used
@@ -223,24 +390,25 @@ impl BoundaryBufferSet {
     /// exhausted. The GPU buffers stay as small as they are.
     #[cfg(test)]
     pub(super) fn fill_for_test(&mut self) {
-        fn fill(allocator: &mut SlotAllocator) {
-            loop {
-                let free = allocator.largest_free();
-                if free == 0 || allocator.allocate(free).is_none() {
-                    break;
-                }
-            }
+        for pipeline in GeometryPipeline::ALL {
+            self.fill_vertex_for_test(pipeline);
         }
-        for pipeline in [
-            &mut self.unified,
-            &mut self.rounded_rect,
-            &mut self.line_aa,
-            &mut self.path_aa,
-        ] {
-            fill(&mut pipeline.allocator);
-            pipeline.capacity_bytes = MAX_CAPACITY_BYTES;
-        }
-        fill(&mut self.index_allocator);
+        self.fill_index_for_test();
+    }
+
+    /// [`Self::fill_for_test`] for one pipeline's vertex buffer: the others
+    /// keep the room they have.
+    #[cfg(test)]
+    pub(super) fn fill_vertex_for_test(&mut self, pipeline: GeometryPipeline) {
+        let buffer = self.pipeline_mut(pipeline);
+        fill_allocator_for_test(&mut buffer.allocator);
+        buffer.capacity_bytes = MAX_CAPACITY_BYTES;
+    }
+
+    /// [`Self::fill_for_test`] for the index buffer alone.
+    #[cfg(test)]
+    pub(super) fn fill_index_for_test(&mut self) {
+        fill_allocator_for_test(&mut self.index_allocator);
         self.index_capacity_bytes = MAX_CAPACITY_BYTES;
     }
 
@@ -372,6 +540,17 @@ impl BoundaryBufferSet {
              raising INITIAL_CAPACITY_BYTES if this fires often"
         );
         true
+    }
+}
+
+/// Take every free byte of `allocator`.
+#[cfg(test)]
+fn fill_allocator_for_test(allocator: &mut SlotAllocator) {
+    loop {
+        let free = allocator.largest_free();
+        if free == 0 || allocator.allocate(free).is_none() {
+            break;
+        }
     }
 }
 
@@ -530,6 +709,182 @@ mod tests {
             bytes, payload,
             "old slot contents must survive index buffer growth"
         );
+    }
+
+    /// The bytes allocated in the four vertex buffers and the index
+    /// buffer.
+    fn allocated(set: &BoundaryBufferSet) -> [usize; 5] {
+        [
+            set.unified.allocator.allocated(),
+            set.rounded_rect.allocator.allocated(),
+            set.line_aa.allocator.allocated(),
+            set.path_aa.allocator.allocated(),
+            set.index_allocator.allocated(),
+        ]
+    }
+
+    /// A population's blocks: a slot for each pipeline it has vertices
+    /// for and one for its indices, each of the size asked for, and none
+    /// where it has nothing.
+    #[test]
+    fn a_population_s_blocks_are_one_slot_per_pipeline_with_bytes_and_one_for_the_indices() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut set = BoundaryBufferSet::with_initial_capacity(&fx.device, 1024);
+        // Something retained before it, so that no block starts at zero.
+        let before = set
+            .allocate_blocks(&fx.device, &fx.queue, [36, 100, 44, 32], 24)
+            .expect("fits");
+
+        let blocks = set
+            .allocate_blocks(&fx.device, &fx.queue, [144, 0, 88, 0], 48)
+            .expect("fits");
+        assert_eq!(set.slot_allocations, 5 + 3);
+        assert_eq!(
+            blocks.vertex.map(SlotRange::len),
+            [144, 0, 88, 0],
+            "each block as long as its bytes"
+        );
+        assert_eq!(blocks.index.len(), 48);
+        assert_eq!(
+            blocks.vertex[GeometryPipeline::Unified.slot()].start,
+            36,
+            "after the block before it"
+        );
+        assert_eq!(blocks.vertex[GeometryPipeline::LineAA.slot()].start, 44);
+        assert_eq!(blocks.index.start, 24);
+        assert_eq!(allocated(&set), [36 + 144, 100, 44 + 88, 32, 24 + 48]);
+
+        // Each block is written once; a pipeline with no block is not.
+        let vertices: [&[u8]; 4] = [&[1; 144], &[], &[2; 88], &[]];
+        set.write_blocks(&fx.queue, &blocks, vertices, &[3; 48]);
+        assert_eq!(set.slot_writes, 3);
+        assert_eq!(
+            read_back(
+                &fx,
+                &set.pipeline(GeometryPipeline::LineAA).buffer,
+                blocks.vertex[GeometryPipeline::LineAA.slot()],
+            ),
+            [2; 88]
+        );
+        assert_eq!(read_back(&fx, &set.index_buffer, blocks.index), [3; 48]);
+
+        // Freeing the blocks returns exactly their bytes.
+        set.free_blocks(&blocks);
+        assert_eq!(allocated(&set), [36, 100, 44, 32, 24]);
+        set.free_blocks(&before);
+        assert_eq!(allocated(&set), [0; 5]);
+    }
+
+    /// Blocks are taken all or none. When a buffer is exhausted after
+    /// some of a population's blocks were taken, those go back: nothing
+    /// names them, so left allocated they would be lost.
+    #[test]
+    fn blocks_taken_before_an_exhausted_buffer_are_returned() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        for exhausted in ["the path buffer", "the index buffer"] {
+            let mut set = BoundaryBufferSet::with_initial_capacity(&fx.device, 1024);
+            // Something retained before it: no allocator starts empty.
+            set.allocate_blocks(&fx.device, &fx.queue, [36, 100, 44, 32], 24)
+                .expect("fits");
+            let (taken_before_it, filled) = if exhausted == "the path buffer" {
+                set.fill_vertex_for_test(GeometryPipeline::PathAA);
+                (3, 3)
+            } else {
+                set.fill_index_for_test();
+                (4, 4)
+            };
+            let before = allocated(&set);
+            assert_eq!(before[filled], 1024, "{exhausted} is full");
+            let slots = set.slot_allocations;
+
+            let blocks = set.allocate_blocks(&fx.device, &fx.queue, [36, 100, 44, 32], 24);
+            assert_eq!(blocks, None, "{exhausted}");
+            assert_eq!(
+                set.slot_allocations - slots,
+                taken_before_it,
+                "{exhausted}: the blocks before it were taken"
+            );
+            assert_eq!(allocated(&set), before, "{exhausted}: and returned");
+        }
+    }
+
+    /// A buffer that grows for one of a population's blocks keeps the
+    /// blocks the population took before it, and those of the one
+    /// before, where they were.
+    #[test]
+    fn a_buffer_that_grows_for_a_block_keeps_the_blocks_taken_before() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut set = BoundaryBufferSet::with_initial_capacity(&fx.device, 256);
+        let first = set
+            .allocate_blocks(&fx.device, &fx.queue, [144, 0, 176, 0], 96)
+            .expect("fits");
+        let payload: Vec<u8> = (0..176_u32).map(|i| (i * 5 % 251) as u8).collect();
+        let vertices: [&[u8]; 4] = [&[7; 144], &[], &payload, &[]];
+        set.write_blocks(&fx.queue, &first, vertices, &[9; 96]);
+
+        // The unified buffer does not hold a second block of 144 bytes,
+        // nor the line buffer one of 176.
+        let second = set
+            .allocate_blocks(&fx.device, &fx.queue, [144, 0, 176, 0], 96)
+            .expect("growth makes room below MAX_CAPACITY_BYTES");
+        assert!(set.unified.capacity_bytes > 256 && set.line_aa.capacity_bytes > 256);
+        assert_eq!(set.index_capacity_bytes, 256, "the indices fit");
+        for (block, other) in second.vertex.iter().zip(&first.vertex) {
+            assert!(
+                block.is_empty() || block.start >= other.end,
+                "a block of the second population lies after the first's"
+            );
+        }
+        assert_eq!(
+            read_back(
+                &fx,
+                &set.pipeline(GeometryPipeline::LineAA).buffer,
+                first.vertex[GeometryPipeline::LineAA.slot()],
+            ),
+            payload,
+            "the first population's bytes survive the growth"
+        );
+    }
+
+    #[test]
+    fn a_block_s_base_vertex_is_its_start_less_the_vertices_before_the_slice() {
+        let mut blocks = BoundaryBlocks::EMPTY;
+        for pipeline in GeometryPipeline::ALL {
+            // Seven vertices into each buffer.
+            let start = 7 * pipeline.vertex_stride();
+            blocks.vertex[pipeline.slot()] = SlotRange::new(start, start + 4);
+        }
+        for pipeline in GeometryPipeline::ALL {
+            assert_eq!(blocks.base_vertex(pipeline, 0), 7, "{pipeline:?}");
+            assert_eq!(blocks.base_vertex(pipeline, 7), 0, "{pipeline:?}");
+            assert_eq!(blocks.base_vertex(pipeline, 19), -12, "{pipeline:?}");
+        }
+        // A pipeline with no block has nothing to draw; its base is
+        // still the one the rule gives.
+        assert_eq!(
+            BoundaryBlocks::EMPTY.base_vertex(GeometryPipeline::PathAA, 5),
+            -5
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fits a draw's i32")]
+    fn a_base_vertex_that_does_not_fit_a_draw_is_not_drawn_with_another() {
+        let _ = BoundaryBlocks::EMPTY.base_vertex(GeometryPipeline::Unified, (1 << 31) + 1);
+    }
+
+    #[test]
+    fn an_index_block_s_first_index_is_its_start_in_indices() {
+        let mut blocks = BoundaryBlocks::EMPTY;
+        assert_eq!(blocks.first_index(), 0);
+        blocks.index = SlotRange::new(96, 120);
+        assert_eq!(blocks.first_index(), 24);
     }
 
     /// Exhaustion (growth would exceed [`MAX_CAPACITY_BYTES`]) still
