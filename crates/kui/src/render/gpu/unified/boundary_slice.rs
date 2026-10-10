@@ -23,7 +23,7 @@ use crate::layout::Size;
 use super::super::types::{LineAAVertex, PathAAVertex, RoundedRectVertex, UnifiedVertex};
 use crate::render::{BoundarySlice, Primitive};
 
-use super::boundary_buffers::BlockAllocation;
+use super::boundary_buffers::{BlockAllocation, PopulationCopy};
 use super::boundary_cache::{
     BoundaryGeometryCache, CacheVersion, CachedSegment, SnapshotState, slice_is_cacheable,
 };
@@ -69,6 +69,13 @@ impl UnifiedRenderer {
     /// until then every frame tessellates it again. Nor does a frame
     /// populate anything once it has found the boundary buffers
     /// exhausted ([`Self::clear_boundary_cache_on_exhaustion`]).
+    ///
+    /// A population takes its blocks and queues the copies that fill
+    /// them; the bytes arrive when the frame's encoder runs
+    /// ([`Self::encode_population_copies`]). Until that encoder holds the
+    /// copies the entry is not replayed: a second slice of the boundary
+    /// in the same frame is tessellated here like the first, and
+    /// populates nothing.
     ///
     /// Every path that draws a slice applies its translate-only
     /// `replay_delta`, because a cache-hit slice's primitives sit where
@@ -138,11 +145,10 @@ impl UnifiedRenderer {
         // signalling that the slice is expected to be byte-identical
         // to the previous frame's emission. When `cache_hit=false`
         // the boundary's primitives are animated (or first-frame), in
-        // which case promoting to a GPU slot every frame is pure tax
-        // — the snapshot writes never amortize and we'd pay 6+ tiny
-        // `write_buffer` calls per slice. Returning `false` lets the
-        // outer tessellation loop drive the primitives through the
-        // dynamic vertex buffer at no cache cost.
+        // which case retaining them every frame is pure tax: the blocks
+        // and the copies into them never amortize. Returning `false`
+        // lets the outer tessellation loop drive the primitives through
+        // the dynamic vertex buffer at no cache cost.
         //
         // The first cache-hit frame after an animation settles will
         // see `cache_hit=true` here with no entry yet — that's where
@@ -173,6 +179,7 @@ impl UnifiedRenderer {
         let CacheHitDecision {
             handled,
             stale_entry,
+            copies_pending,
             demote_snapshot,
             enqueue_capture,
             emit_composite_for,
@@ -197,8 +204,10 @@ impl UnifiedRenderer {
             // it, are not this slice's. Drop both now, whether or not this
             // frame has the budget to populate again: a deferred slice is
             // drawn uncached from its own primitives, never from the stale
-            // entry.
-            self.drop_boundary_entry(slice.boundary_id);
+            // entry. An earlier slice of this frame may have replayed the
+            // entry: its batches draw from the blocks until the frame is
+            // submitted, so the blocks are kept that long.
+            self.drop_boundary_entry_mid_frame(slice.boundary_id);
         }
         if demote_snapshot {
             self.boundary_raster_cache.remove(slice.boundary_id);
@@ -267,9 +276,11 @@ impl UnifiedRenderer {
             return true;
         }
         // The producer reports a hit, but there is no entry to replay:
-        // none yet, one of another cache version, or one of another
-        // capture or of a narrower clip (dropped above). Fall through to
-        // populate.
+        // none yet, one of another cache version, one of another capture
+        // or of a narrower clip (dropped above), or one this frame
+        // populated, whose blocks hold nothing before the frame's encoder
+        // runs. Fall through to tessellate, and to populate unless the
+        // entry is there already.
 
         // PF-12: a body with nothing in it (a wrapper clip around no
         // content) has nothing to retain and nothing to draw, so it is
@@ -359,7 +370,13 @@ impl UnifiedRenderer {
         // ones its earlier batches still draw from
         // ([`Self::clear_boundary_cache_on_exhaustion`]). The batches
         // above have drawn the slice, and the next frame populates it.
-        if self.boundary_populations_closed {
+        //
+        // Nor is a boundary populated twice in a frame. An earlier slice
+        // of this frame retained this capture, under a clip that covers
+        // this one's, and its copies are queued: the batches above have
+        // drawn this slice, and the next frame replays the entry for
+        // both.
+        if self.boundary_populations_closed || copies_pending {
             return true;
         }
 
@@ -397,7 +414,7 @@ impl UnifiedRenderer {
         // again, or the exhaustion below drops every snapshot. Nothing in
         // this frame draws from that entry: an entry is replayed only
         // under the frame's own cache version.
-        self.drop_boundary_entry(slice.boundary_id);
+        self.drop_boundary_entry_mid_frame(slice.boundary_id);
         if let Some((allocation, segments)) = self.snapshot_boundary_to_gpu(
             &pre,
             vertices,
@@ -424,6 +441,7 @@ impl UnifiedRenderer {
                     // segment to (PF-17).
                     populated_clip: effective_clip,
                     blocks: allocation.blocks,
+                    copies_pending: true,
                     segments,
                     last_used_frame: self.frame_counter,
                     // ADR-002: a fresh snapshot resets the
@@ -436,6 +454,16 @@ impl UnifiedRenderer {
                     captured_paint_bounds,
                 },
             );
+            // The slice's bytes are in the frame's own buffers once those
+            // are written, from where the slice began in each. The frame
+            // copies them into the blocks then, ahead of everything that
+            // draws.
+            self.scratch_population_copies.push(PopulationCopy {
+                boundary_id: slice.boundary_id,
+                blocks: allocation.blocks,
+                vertex_source: pre.vertex_byte_offsets(),
+                index_source: pre.index_len * std::mem::size_of::<u32>(),
+            });
             // Only an upload that was retained is a sample of what one
             // costs, and only one that fitted the boundary buffers as
             // they were. One a buffer had to grow for also paid for the
@@ -456,7 +484,7 @@ impl UnifiedRenderer {
         // Snapshot may fail only on true exhaustion — an allocation
         // failed even after contents-preserving growth, i.e. at
         // MAX_CAPACITY_BYTES (audit E8: growth itself no longer
-        // invalidates anything). Nothing was written then. The boundary
+        // invalidates anything). Nothing was queued then. The boundary
         // is still drawn correctly this frame via the Geometry batches
         // pushed by `tessellate_one_primitive`. Next frame retries.
         true
@@ -579,15 +607,19 @@ impl UnifiedRenderer {
     /// in blocks of the boundary GPU buffers, so subsequent cache-hit
     /// frames can replay it without re-running CPU tessellation.
     ///
-    /// The bytes go in as the tessellation left them: the tail of each
-    /// pipeline's vertices into a block of that pipeline's buffer, the
-    /// slice's indices into one block of the index buffer. So a
-    /// population takes five slots and makes five queue writes at the
-    /// most, however many segments it draws with, and none for a pipeline
-    /// the slice appended nothing to. Each of the slice's batches becomes
-    /// a segment that draws its run of the index block with its
-    /// pipeline's base vertex
+    /// The blocks are as long as what the tessellation left: one for the
+    /// tail of each pipeline's vertices in that pipeline's buffer, one
+    /// for the slice's indices in the index buffer. So a population takes
+    /// five slots at the most, however many segments it draws with, and
+    /// none for a pipeline the slice appended nothing to. Each of the
+    /// slice's batches becomes a segment that draws its run of the index
+    /// block with its pipeline's base vertex
     /// ([`BoundaryBlocks::base_vertex`](super::boundary_buffers::BoundaryBlocks::base_vertex)).
+    ///
+    /// No byte is moved here. The caller queues the copies that fill the
+    /// blocks from the frame's own buffers
+    /// ([`PopulationCopy`]), and the segments draw nothing before those
+    /// have run.
     ///
     /// Returns the blocks, which the entry owns from here on, with
     /// whether a buffer had to grow for them, and the segments, in a list
@@ -595,12 +627,11 @@ impl UnifiedRenderer {
     ///
     /// Returns `None` only when the boundary buffers are exhausted —
     /// an allocation failed even after contents-preserving growth
-    /// (audit E8: growth itself no longer invalidates anything). All the
-    /// blocks are taken before the first byte is written, so nothing was
-    /// written, and the blocks taken before the one that failed are back
-    /// with their allocators. In that case the whole boundary cache is
-    /// dropped to reclaim slot space and the boundary falls back to
-    /// dynamic tessellation; re-snapshot happens on a later frame.
+    /// (audit E8: growth itself no longer invalidates anything). The
+    /// blocks taken before the one that failed are back with their
+    /// allocators. In that case the whole boundary cache is dropped to
+    /// reclaim slot space and the boundary falls back to dynamic
+    /// tessellation; re-snapshot happens on a later frame.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn snapshot_boundary_to_gpu(
         &mut self,
@@ -630,8 +661,6 @@ impl UnifiedRenderer {
             return None;
         };
         let blocks = allocation.blocks;
-        self.boundary_buffers
-            .write_blocks(&self.queue, &blocks, vertex_tails, index_tail);
 
         let slice_batches = &batches[pre.batch_len..];
         let mut segments = self.boundary_segment_lists.take(slice_batches.len());
@@ -713,11 +742,16 @@ impl UnifiedRenderer {
     /// returns are the ones the batches of the slices replayed earlier
     /// in the frame draw from, with the bytes they hold when the frame
     /// is submitted. A population later in the frame would be handed
-    /// those ranges and queue its own bytes into them, and the earlier
-    /// slice would show that geometry. So populations stay closed for
-    /// the rest of the frame: each later slice of it is drawn from the
-    /// frame's own buffers, and populates in the next frame, which opens
-    /// them again as it begins.
+    /// those ranges and copy its own bytes into them ahead of the
+    /// frame's draws, and the earlier slice would show that geometry. So
+    /// populations stay closed for the rest of the frame: each later
+    /// slice of it is drawn from the frame's own buffers, and populates
+    /// in the next frame, which opens them again as it begins.
+    ///
+    /// The entries populated earlier in this frame go with the others,
+    /// and the copies queued for them with their blocks: their slices
+    /// were drawn from the frame's own buffers, and nothing replayed
+    /// them.
     fn clear_boundary_cache_on_exhaustion(&mut self) {
         tracing::warn!(
             "kui boundary buffers exhausted at max capacity; dropping all cache \
@@ -947,6 +981,12 @@ pub(super) struct CacheHitDecision {
     /// an ancestor clip that did not cover the slice's (PF-17). The caller
     /// drops it; nothing of it is replayed.
     stale_entry: bool,
+    /// An entry was found that holds what the slice shows, but this frame
+    /// populated it and its blocks hold nothing yet
+    /// ([`BoundaryGeometryCache::copies_pending`]). It is not replayed
+    /// and not populated again: the slice is drawn from the frame's own
+    /// buffers.
+    copies_pending: bool,
     /// The slice shows another body of the capture than the one the
     /// boundary's raster snapshot was made from: the caller drops the
     /// snapshot.
@@ -1042,6 +1082,7 @@ impl super::UnifiedRenderer {
         let mut decision = CacheHitDecision {
             handled: false,
             stale_entry: false,
+            copies_pending: false,
             demote_snapshot: false,
             enqueue_capture: None,
             emit_composite_for: None,
@@ -1063,6 +1104,10 @@ impl super::UnifiedRenderer {
             || !clip_covers(entry.populated_clip, effective_clip)
         {
             decision.stale_entry = true;
+            return decision;
+        }
+        if entry.copies_pending {
+            decision.copies_pending = true;
             return decision;
         }
         decision.handled = true;

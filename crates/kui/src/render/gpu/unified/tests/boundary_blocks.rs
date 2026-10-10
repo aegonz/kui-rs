@@ -14,7 +14,7 @@ use crate::style::{Color, Stroke};
 /// index buffer.
 const BUFFERS: [&str; 5] = ["unified", "rounded rect", "line", "path", "index"];
 
-fn gpu() -> Option<test_gpu_fixture::TestGpuFixture> {
+pub(super) fn gpu() -> Option<test_gpu_fixture::TestGpuFixture> {
     let fixture = test_gpu_fixture::TestGpuFixture::try_new();
     if fixture.is_none() {
         eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
@@ -28,7 +28,7 @@ type PrimitiveAt = fn(f32, f32) -> Primitive;
 
 /// A red rect 20 px wide from `x` and 12 px high from `y`: one primitive of
 /// the unified pipeline.
-fn rect_at(x: f32, y: f32) -> Primitive {
+pub(super) fn rect_at(x: f32, y: f32) -> Primitive {
     Primitive::filled_rect(Rect::from_xywh(x, y, 20.0, 12.0), Color::RED)
 }
 
@@ -54,7 +54,7 @@ fn line_at(x: f32, y: f32) -> Primitive {
 
 /// A red stroke of two segments, 20 px wide from `x` and 12 px high from
 /// `y`: one primitive of the path pipeline.
-fn path_at(x: f32, y: f32) -> Primitive {
+pub(super) fn path_at(x: f32, y: f32) -> Primitive {
     Primitive::Path(
         PathPrimitive::new(vec![
             PathCommand::MoveTo(Point::new(x, y)),
@@ -67,7 +67,7 @@ fn path_at(x: f32, y: f32) -> Primitive {
 
 /// A rect, a line and a path in a column from `x`: one primitive in each of
 /// the unified, line and path pipelines, in the top 60 px of the frame.
-fn rect_line_path(x: f32) -> Vec<Primitive> {
+pub(super) fn rect_line_path(x: f32) -> Vec<Primitive> {
     vec![rect_at(x, 10.0), line_at(x, 28.0), path_at(x, 46.0)]
 }
 
@@ -101,7 +101,7 @@ fn candles(count: usize) -> Vec<Primitive> {
 }
 
 /// A cache-hit slice of a boundary of its own, over `range` of the stream.
-fn hit_slice(range: std::ops::Range<usize>) -> BoundarySlice {
+pub(super) fn hit_slice(range: std::ops::Range<usize>) -> BoundarySlice {
     BoundarySlice {
         boundary_id: ElementId::next_unique(),
         capture_id: BoundaryCaptureId::next(),
@@ -114,7 +114,10 @@ fn hit_slice(range: std::ops::Range<usize>) -> BoundarySlice {
 
 /// What a frame of `primitives` must look like: drawn by a renderer of its
 /// own, with no boundary annotation at all.
-fn reference(fixture: &test_gpu_fixture::TestGpuFixture, primitives: &[Primitive]) -> Vec<u8> {
+pub(super) fn reference(
+    fixture: &test_gpu_fixture::TestGpuFixture,
+    primitives: &[Primitive],
+) -> Vec<u8> {
     let (mut renderer, errors) = renderer_with_error_counter(fixture);
     let rgba = render_drift_frame(fixture, &mut renderer, primitives, &[]);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -125,14 +128,14 @@ fn reference(fixture: &test_gpu_fixture::TestGpuFixture, primitives: &[Primitive
     rgba
 }
 
-fn assert_same_frame(got: &[u8], want: &[u8], context: &str) {
+pub(super) fn assert_same_frame(got: &[u8], want: &[u8], context: &str) {
     if let Some(difference) = frame_difference(got, want) {
         panic!("{context}: {difference}");
     }
 }
 
 /// The bytes allocated in each of [`BUFFERS`].
-fn allocated(renderer: &UnifiedRenderer) -> [usize; 5] {
+pub(super) fn allocated(renderer: &UnifiedRenderer) -> [usize; 5] {
     let buffers = &renderer.boundary_buffers;
     [
         buffers.unified.allocator.allocated(),
@@ -143,16 +146,16 @@ fn allocated(renderer: &UnifiedRenderer) -> [usize; 5] {
     ]
 }
 
-/// The slots taken and the queue writes made since `since`.
-fn slots_and_writes_since(renderer: &UnifiedRenderer, since: (u64, u64)) -> (u64, u64) {
-    let now = slots_and_writes(renderer);
+/// The slots taken and the copies recorded into blocks since `since`.
+fn slots_and_copies_since(renderer: &UnifiedRenderer, since: (u64, u64)) -> (u64, u64) {
+    let now = slots_and_copies(renderer);
     (now.0 - since.0, now.1 - since.1)
 }
 
-fn slots_and_writes(renderer: &UnifiedRenderer) -> (u64, u64) {
+fn slots_and_copies(renderer: &UnifiedRenderer) -> (u64, u64) {
     (
         renderer.boundary_buffers.slot_allocations,
-        renderer.boundary_buffers.slot_writes,
+        renderer.boundary_buffers.block_copies,
     )
 }
 
@@ -243,14 +246,15 @@ fn every_pipeline_has_a_slot_of_its_own_and_the_stride_of_its_vertices() {
     );
 }
 
-// ---------- What a population takes and writes ----------
+// ---------- What a population takes and copies ----------
 
 /// A population takes one slot in the vertex buffer of each pipeline its
-/// slice appended to, and one in the index buffer, and writes each once:
-/// five slots and five writes at the most, however many segments it
-/// retains. A chart alternates pipelines, so its 3,840 primitives are 3,168
-/// segments: with a slot and a write for each segment's vertices and again
-/// for its indices, that population takes 15 ms.
+/// slice appended to, and one in the index buffer, and the frame's encoder
+/// fills each with one copy from the frame's own buffers: five slots and
+/// five copies at the most, however many segments it retains. A chart
+/// alternates pipelines, so its 3,840 primitives are 3,168 segments: with a
+/// slot and a queue write for each segment's vertices and again for its
+/// indices, that population took 15 ms.
 #[test]
 fn a_population_takes_one_block_per_pipeline_and_one_for_its_indices() {
     let Some(fixture) = gpu() else { return };
@@ -273,7 +277,7 @@ fn a_population_takes_one_block_per_pipeline_and_one_for_its_indices() {
         let slice = hit_slice_over(&body);
         let (texture, view) = scissor_test_target(&fixture, 1200, 800);
         let frame = |renderer: &mut UnifiedRenderer| {
-            let before = slots_and_writes(renderer);
+            let before = slots_and_copies(renderer);
             render_scissor_test_frame(
                 &fixture,
                 renderer,
@@ -283,7 +287,7 @@ fn a_population_takes_one_block_per_pipeline_and_one_for_its_indices() {
                 std::slice::from_ref(&slice),
                 CHART_VIEWPORT,
             );
-            slots_and_writes_since(renderer, before)
+            slots_and_copies_since(renderer, before)
         };
 
         let populating = frame(&mut renderer);
@@ -297,7 +301,7 @@ fn a_population_takes_one_block_per_pipeline_and_one_for_its_indices() {
         assert_eq!(
             populating,
             (pipelines + 1, pipelines + 1),
-            "{what}: a slot and a write for each pipeline, and one of each for the indices"
+            "{what}: a slot and a copy for each pipeline, and one of each for the indices"
         );
         assert!(populating.0 <= 5 && populating.1 <= 5, "{what}");
         let taken = blocks_of(&renderer, slice.boundary_id)
@@ -309,7 +313,7 @@ fn a_population_takes_one_block_per_pipeline_and_one_for_its_indices() {
         assert_eq!(
             frame(&mut renderer),
             (0, 0),
-            "{what}: a replay takes nothing and writes nothing"
+            "{what}: a replay takes nothing and copies nothing"
         );
         assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
@@ -351,6 +355,9 @@ fn every_way_an_entry_is_dropped_returns_all_its_blocks() {
                 "{route}: each entry holds a block in the {buffer} buffer"
             );
         }
+        // The frame that populated both ends here. What follows is a
+        // later frame, which has drawn from neither entry.
+        renderer.finalize_frame();
 
         let (left, subject_retained) = match route {
             "dropped by id" => {
@@ -358,9 +365,7 @@ fn every_way_an_entry_is_dropped_returns_all_its_blocks() {
                 (with_one, false)
             }
             "left out of a frame" => {
-                // The frame that populated both ends; the next one shows
-                // only the boundary that stays.
-                renderer.finalize_frame();
+                // The next frame shows only the boundary that stays.
                 assert!(offer_boundary(&mut renderer, &kept, &kept_body, viewport));
                 renderer.finalize_frame();
                 (with_one, false)
@@ -549,14 +554,14 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
 /// must not allocate its segment list: the list of the entry that went is
 /// kept for it. Each real way an entry goes is followed by a population of
 /// the same body here, and the list it ends up with must have the capacity
-/// it had, with less heap allocated by the whole call than one such list
-/// takes. (The capacity alone would also be that of a new list of the same
-/// length, and its address that of a list freed and allocated again.)
+/// it had, with nothing allocated on the heap by the whole call. (The
+/// capacity alone would also be that of a new list of the same length, and
+/// its address that of a list freed and allocated again.)
 ///
 /// The call is the tessellation and the population. Lines and rects
-/// tessellate without allocating, so what is left is what the three queue
-/// writes allocate inside wgpu: a dozen small allocations, a few
-/// kilobytes of them against the list's 108.
+/// tessellate without allocating, and the population takes its blocks from
+/// allocators that hold them and queues its copies in a list the renderer
+/// keeps: after the first population there is nothing left to allocate.
 #[test]
 fn a_recapture_allocates_no_segment_list() {
     let Some(fixture) = gpu() else { return };
@@ -653,12 +658,11 @@ fn a_recapture_allocates_no_segment_list() {
             capacity,
             "{route}: the list the population was given"
         );
-        assert!(
-            allocated.alloc_bytes < list_bytes,
-            "{route}: the population allocated {} bytes in {} allocations, and its segment \
-             list takes {list_bytes}",
-            allocated.alloc_bytes,
-            allocated.allocs,
+        assert_eq!(
+            (allocated.allocs, allocated.alloc_bytes),
+            (0, 0),
+            "{route}: allocations and bytes allocated by the population, whose segment list \
+             takes {list_bytes} bytes"
         );
     }
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -666,14 +670,14 @@ fn a_recapture_allocates_no_segment_list() {
 
 // ---------- Exhaustion part-way through a population ----------
 
-/// A population takes all its blocks before it writes a byte. When a buffer
-/// is exhausted after some of the blocks were taken, those go back, nothing
-/// is written, and the slice is drawn from the frame's own buffers. The
+/// A population takes all its blocks before a copy into them is queued. When
+/// a buffer is exhausted after some of the blocks were taken, those go back,
+/// nothing is copied, and the slice is drawn from the frame's own buffers. The
 /// whole cache is then dropped to reclaim room, as on any exhaustion: the
 /// boundary replayed earlier in the frame still draws from its blocks,
 /// which no later population of the frame was given.
 #[test]
-fn a_population_that_finds_a_buffer_exhausted_part_way_writes_nothing() {
+fn a_population_that_finds_a_buffer_exhausted_part_way_copies_nothing() {
     let Some(fixture) = gpu() else { return };
     for (exhausted, blocks_taken) in [("the path buffer", 2), ("the index buffer", 3)] {
         let (mut renderer, errors) = renderer_with_error_counter(&fixture);
@@ -693,13 +697,13 @@ fn a_population_that_finds_a_buffer_exhausted_part_way_writes_nothing() {
         } else {
             renderer.boundary_buffers.fill_index_for_test();
         }
-        let before = slots_and_writes(&renderer);
+        let before = slots_and_copies(&renderer);
         let got = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
         assert_same_frame(&got, &want, &format!("{exhausted}: the exhausted frame"));
         assert_eq!(
-            slots_and_writes_since(&renderer, before),
+            slots_and_copies_since(&renderer, before),
             (blocks_taken, 0),
-            "{exhausted}: the blocks before it were taken, and nothing was written"
+            "{exhausted}: the blocks before it were taken, and nothing was copied"
         );
         assert!(renderer.boundary_geometry_cache.is_empty(), "{exhausted}");
         assert_eq!(allocated(&renderer), [0; 5], "{exhausted}");
@@ -747,13 +751,13 @@ fn a_frame_that_found_a_buffer_exhausted_populates_nothing_more() {
     renderer
         .boundary_buffers
         .fill_vertex_for_test(GeometryPipeline::PathAA);
-    let before = slots_and_writes(&renderer);
+    let before = slots_and_copies(&renderer);
     let got = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
     assert_same_frame(&got, &want, "the exhausted frame");
     assert_eq!(
-        slots_and_writes_since(&renderer, before),
+        slots_and_copies_since(&renderer, before),
         (2, 0),
-        "the slice after the exhausted one took no block and wrote nothing"
+        "the slice after the exhausted one took no block and copied nothing"
     );
     assert!(renderer.boundary_geometry_cache.is_empty());
     assert_eq!(allocated(&renderer), [0; 5]);
@@ -775,7 +779,7 @@ fn a_frame_that_found_a_buffer_exhausted_populates_nothing_more() {
 /// One frame of `primitives` into a [`DRIFT_VIEWPORT`] target of its own,
 /// submitted and not finalized: what a caller that only renders does, as
 /// the pixel harness of kui-test.
-fn render_frame_without_finalize(
+pub(super) fn render_frame_without_finalize(
     fixture: &test_gpu_fixture::TestGpuFixture,
     renderer: &mut UnifiedRenderer,
     primitives: &[Primitive],

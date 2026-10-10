@@ -135,7 +135,22 @@ pub(super) struct BoundaryGeometryCache {
     /// draw: at most four vertex blocks and one index block. The entry
     /// owns them, and whatever drops it returns them.
     pub(super) blocks: BoundaryBlocks,
+    /// Set from the population until the frame's encoder holds the copies
+    /// that fill `blocks`
+    /// ([`PopulationCopy`](super::boundary_buffers::PopulationCopy)): the
+    /// blocks hold nothing yet. Nothing draws from them meanwhile. A
+    /// second slice of the boundary in the frame that populated it is
+    /// drawn from the frame's own buffers, as the first was, and it
+    /// neither counts as a hit nor queues a raster capture. Whatever
+    /// drops the entry meanwhile drops its copies, and may return its
+    /// blocks at once.
+    pub(super) copies_pending: bool,
     pub(super) segments: Vec<CachedSegment>,
+    /// The frame that last used the entry: the one that populated it, or
+    /// the last whose slice replayed it or was culled over it. An entry
+    /// dropped in the frame it was replayed in keeps its blocks until
+    /// that frame is submitted
+    /// ([`UnifiedRenderer::drop_boundary_entry_mid_frame`](super::UnifiedRenderer::drop_boundary_entry_mid_frame)).
     pub(super) last_used_frame: u64,
     /// Consecutive cache-hit frames this boundary has accumulated.
     /// Saturates at `Layer::raster_cache_state::PROMOTION_THRESHOLD`.
@@ -183,6 +198,7 @@ impl BoundaryGeometryCache {
             capture_id: BoundaryCaptureId::next(),
             populated_clip: super::super::types::UnifiedVertex::NO_CLIP,
             blocks: BoundaryBlocks::EMPTY,
+            copies_pending: false,
             segments: Vec::new(),
             last_used_frame: frame_counter,
             consecutive_cache_hits: 0,
@@ -296,12 +312,17 @@ pub(super) struct SnapshotState {
 }
 
 impl SnapshotState {
+    /// What each per-pipeline vertex buffer held, in bytes, at the
+    /// pipeline's [`GeometryPipeline::slot`]: where the slice's vertices
+    /// begin in it.
+    pub(super) fn vertex_byte_offsets(&self) -> [usize; GeometryPipeline::ALL.len()] {
+        GeometryPipeline::ALL
+            .map(|pipeline| self.vertex_counts[pipeline.slot()] * pipeline.vertex_stride())
+    }
+
     /// What the four per-pipeline vertex buffers held, in bytes.
     pub(super) fn vertex_bytes(&self) -> usize {
-        GeometryPipeline::ALL
-            .iter()
-            .map(|pipeline| self.vertex_counts[pipeline.slot()] * pipeline.vertex_stride())
-            .sum()
+        self.vertex_byte_offsets().iter().sum()
     }
 }
 

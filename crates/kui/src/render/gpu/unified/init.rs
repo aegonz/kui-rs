@@ -40,6 +40,11 @@ impl UnifiedRenderer {
     /// capacity.
     const SCRATCH_SHRINK_WINDOW_FRAMES: u32 = 60;
     const STATIC_GRAPHIC_CACHE_CAPACITY: usize = 256;
+    /// Room reserved for the blocks of entries a frame drops after it has
+    /// replayed them: one for each boundary that has two slices in the
+    /// frame, the second of which finds the first one's entry stale. A
+    /// frame with more of them grows the list once.
+    const RETIRED_BLOCKS_RESERVED: usize = 8;
 
     /// Create a new unified renderer.
     #[allow(
@@ -181,6 +186,8 @@ impl UnifiedRenderer {
             boundary_geometry_cache: BoundaryCacheMap::default(),
             boundary_segment_lists: super::boundary_cache::SegmentListPool::new(),
             boundary_populations_closed: false,
+            scratch_population_copies: Vec::new(),
+            retired_boundary_blocks: Vec::with_capacity(Self::RETIRED_BLOCKS_RESERVED),
             frame_counter: 0,
             population_gate: super::population_gate::PopulationGate::default(),
             #[cfg(test)]
