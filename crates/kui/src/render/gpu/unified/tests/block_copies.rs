@@ -657,3 +657,89 @@ fn a_boundary_captured_again_every_frame_holds_two_copies_at_most_without_finali
     assert_eq!(renderer.boundary_populations, 6);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+// ---------- The copies come before the raster capture passes ----------
+
+/// A raster capture pass draws from the boundary buffers, and the capture
+/// passes are the first thing a frame's main passes run. The frame's copies
+/// are recorded ahead of them, so that what a capture pass draws from a
+/// block the frame populated is that population's bytes, not what the block
+/// held before.
+///
+/// `render` queues no job that draws from such a block today. A job is
+/// queued by a hit that replays its entry, an entry is not replayed in the
+/// frame that populated it, and a population takes the job its boundary had
+/// queued with it. So the job is queued here by hand: it stands under a
+/// boundary the frame only replays, and it draws the segment of a boundary
+/// that is gone, from the blocks the frame's population is given. The test
+/// pins the order the copies are recorded in.
+///
+/// Those blocks held a blue square, and the population puts a red one of
+/// the same shape there. The snapshot the job made is composited in the
+/// next frame where the green square stands, and shows which of the two the
+/// capture pass drew.
+#[test]
+fn a_raster_capture_pass_draws_what_the_frame_s_copies_put_in_the_blocks() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+    let blue = one_rect_body(0.0, Color::BLUE);
+    let gone = hit_slice(0..1);
+    let green = one_rect_body(100.0, Color::GREEN);
+    let replayed = hit_slice(0..1);
+
+    // The blue square is populated. The next frame draws the green one
+    // and not the blue: the blue square's entry goes when that frame ends,
+    // and its blocks are free with its bytes still in them.
+    render_drift_frame(&fixture, &mut renderer, &blue, &[gone]);
+    let entry = &renderer.boundary_geometry_cache[&gone.boundary_id];
+    let blocks = entry.blocks;
+    let job = boundary_raster_cache::RasterCaptureJob {
+        boundary_id: replayed.boundary_id,
+        capture_id: replayed.capture_id,
+        segments: entry.segments.clone(),
+        capture_bounds: entry.paint_bounds.expect("a rect has paint bounds"),
+        scale_factor: 1.0,
+    };
+    render_drift_frame(&fixture, &mut renderer, &green, &[replayed]);
+    assert!(
+        !renderer
+            .boundary_geometry_cache
+            .contains_key(&gone.boundary_id),
+        "the blue square's entry went with the frame that did not draw it"
+    );
+    assert_eq!(
+        allocated(&renderer),
+        [144, 0, 0, 0, 24],
+        "the green square's blocks alone"
+    );
+
+    // The frame the job waits for replays the green square and populates
+    // a red one where the blue one was.
+    renderer.scratch_boundary_raster_capture_jobs.push(job);
+    let mut primitives = green;
+    primitives.extend(one_rect_body(0.0, Color::RED));
+    let populated = hit_slice(1..2);
+    let slices = [replayed, populated];
+    let rgba = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
+    assert_eq!(body_spots(&rgba), (Paint::Red, Paint::Neither));
+    assert_eq!(
+        renderer.boundary_geometry_cache[&populated.boundary_id].blocks, blocks,
+        "the red square was populated into the blocks the job draws from"
+    );
+    assert!(
+        renderer
+            .boundary_raster_cache
+            .contains(replayed.boundary_id),
+        "the capture pass ran the job"
+    );
+
+    // The green square's boundary is composited from that snapshot.
+    let rgba = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
+    assert_eq!(
+        body_spots(&rgba),
+        (Paint::Red, Paint::Red),
+        "the capture pass drew the red square the frame's copies had put in the blocks"
+    );
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
