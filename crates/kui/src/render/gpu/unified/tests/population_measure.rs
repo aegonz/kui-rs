@@ -412,6 +412,17 @@ fn preparation_measure() {
                     .expect("the blocks fit");
                 let preparation = started.elapsed();
                 count = segments.len();
+                // The entry that waits for the copy: none is recorded
+                // without one.
+                let mut entry = boundary_cache::BoundaryGeometryCache::new(
+                    cache_version,
+                    renderer.frame_counter,
+                );
+                entry.blocks = allocation.blocks;
+                entry.copies_pending = true;
+                renderer
+                    .boundary_geometry_cache
+                    .insert(slice.boundary_id, entry);
                 renderer
                     .scratch_population_copies
                     .push(boundary_buffers::PopulationCopy {
@@ -429,6 +440,7 @@ fn preparation_measure() {
                 let recording = started.elapsed();
                 fixture.queue.submit(std::iter::once(encoder.finish()));
                 let _ = fixture.device.poll(wgpu::PollType::wait_indefinitely());
+                renderer.boundary_geometry_cache.remove(&slice.boundary_id);
                 renderer.boundary_buffers.free_blocks(&allocation.blocks);
                 renderer.boundary_segment_lists.give(segments);
                 if sample >= 5 {
