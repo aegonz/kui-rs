@@ -609,7 +609,7 @@ mod tests {
     }
 
     /// The scene's 3,168 segments are one list of that many entries. At the
-    /// seed they are estimated at 16.8 us, where they measured 6 to 7 us:
+    /// seed they are estimated at 16.8 us, where they measured 5 to 7 us:
     /// the frame that tessellates the scene retains it, at either refresh
     /// rate. Only a frame with less of its budget left than the estimate
     /// leaves it uncached.
@@ -982,7 +982,7 @@ mod tests {
 
     /// PF-19: the floors are no way round the budget. With every rate at
     /// its floor the heavy chart scene is still estimated at 2.1 us (0.125
-    /// us, and 3,167 further segments at 0.625 ns), a third of what it
+    /// us, and 3,167 further segments at 0.625 ns), under half of what it
     /// measured. A frame with less of its budget left than that does not
     /// populate it, at either refresh rate and however often it is offered.
     #[test]
@@ -1024,8 +1024,8 @@ mod tests {
 
     /// PF-19, what the ceilings leave open and what they cost. With every
     /// rate at its ceiling (4 us and 20 ns) 4,000 rects are estimated at
-    /// 4 us and the heavy chart scene at 67 us, where they measured 0.3 us
-    /// and 6 to 7 us. Both still fit either budget after their
+    /// 4 us and the heavy chart scene at 67 us, where they measured 0.2 to
+    /// 0.6 us and 5 to 7 us. Both still fit either budget after their
     /// tessellation, so the gate cannot close on them. What it costs is a
     /// frame near the end of its budget: at 240 Hz the scene is deferred in
     /// one that has spent 0.67 ms, which the seed's estimate populates it
@@ -1104,11 +1104,11 @@ mod tests {
     // ---------- A renderer's first populations are no samples ----------
 
     /// A renderer's first populations run code and touch buffers that
-    /// nothing has warmed: the first measured 29 us where the thirtieth
-    /// measured 0.2 us. The gate learns from none of the first thirty, and
-    /// keeps none of them among the measurements a rate follows: the
-    /// thirty-first is a first sample, which alone moves nothing, and the
-    /// thirty-second moves the rate.
+    /// nothing has warmed: the first measured 3 to 138 us where the
+    /// thirtieth measured 0.2 us. The gate learns from none of the first
+    /// thirty, and keeps none of them among the measurements a rate
+    /// follows: the thirty-first is a first sample, which alone moves
+    /// nothing, and the thirty-second moves the rate.
     #[test]
     fn the_first_thirty_populations_teach_nothing() {
         let mut gate = PopulationGate::new(budget_at_120_hz(), COST);
