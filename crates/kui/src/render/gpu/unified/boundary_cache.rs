@@ -218,10 +218,10 @@ pub(super) type BoundaryCacheMap = HashMap<ElementId, BoundaryGeometryCache>;
 /// A boundary that is captured again loses its entry and is populated
 /// again, usually with as many segments as before. The list of the entry
 /// that went serves the population that follows, so a re-capture does not
-/// allocate one: the heavy chart scene's holds 3,168 segments. Every way
-/// an entry is dropped gives its list here. Only a population with no
-/// list to take allocates: the first ones of a renderer, and those of
-/// more boundaries at once than the lists kept.
+/// allocate one. Every way an entry is dropped gives its list here. A
+/// population that no kept list holds grows one or allocates: the first
+/// ones of a renderer, those of more boundaries at once than the lists
+/// kept, and one of more segments than any list kept has room for.
 #[derive(Debug)]
 pub(super) struct SegmentListPool {
     /// Empty lists with their capacity, [`Self::KEPT`] at most.
@@ -290,7 +290,9 @@ impl SegmentListPool {
 /// lengths. Taken just before a boundary slice is tessellated; the
 /// post-tessellation `batches[pre.batch_len..]` range identifies which
 /// batches the slice produced for GPU-slot promotion, and each batch's
-/// `start_index..end_index` gives the vertex range the snapshot reads.
+/// `start_index..end_index` gives the run of the slice's indices that its
+/// segment draws. The vertices the slice appended are the tail of each
+/// pipeline's Vec past `vertex_counts`.
 ///
 /// `index_len` is the slice's first index. A slice whose first primitives
 /// coalesced into the batch before it extended that batch past

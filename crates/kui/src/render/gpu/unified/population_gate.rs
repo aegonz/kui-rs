@@ -51,6 +51,9 @@ pub(super) struct Upload {
     /// Vertex and index bytes the population's blocks hold. They are no
     /// part of the estimate: the copies that fill the blocks are recorded
     /// in the same time whatever they hold, and the GPU carries them out.
+    /// The count is read only where the gate is checked to have been asked
+    /// about exactly what was retained: by a debug assertion of the
+    /// population, and by tests.
     pub(super) bytes: usize,
 }
 
@@ -170,23 +173,47 @@ impl PopulationGate {
     pub(super) const DEFAULT_BUDGET: Duration =
         crate::render::frame_snapshot::DEFAULT_RENDER_BUDGET;
     /// The cost assumed before the gate has learned from a population:
-    /// twice the upper end of what one was measured to add to its frame on
+    /// twice the upper end of what retaining one was measured to take on
     /// the render thread, in a renderer that had populated before
     /// (optimized build, offscreen Metal device, Apple M4 Pro with little
-    /// else running). Overestimating only leaves a slice uncached, while
-    /// underestimating admits a population that overruns the budget.
-    /// [`Self::record`] corrects each rate from the populations that
-    /// measure it.
+    /// else running). That is the work [`Self::record`] is handed the time
+    /// of: giving the slice batches of its own, taking its blocks, listing
+    /// its segments and recording its copies. Overestimating only leaves a
+    /// slice uncached, while underestimating admits a population that
+    /// overruns the budget. [`Self::record`] corrects each rate from the
+    /// populations that measure it. The factor of two is the seed's alone:
+    /// a learned rate is the median of what those populations measured,
+    /// with no margin over it.
+    ///
+    /// It is not all a populating frame does and an uncached one does not.
+    /// The frame also folds the paint bounds of the body it retains and
+    /// keeps the entry, which grows with the body's primitives and not
+    /// with its segments. A populating frame measured longer than an
+    /// uncached one by about 4 ns for each rect, 3 ns for each chart
+    /// primitive and 25 to 29 ns for each text run: by 17 µs for 4,000
+    /// rects, 12 µs for the heavy chart scene below and 99 µs for 4,000
+    /// text runs, where the populations themselves measured under 5 µs. The
+    /// estimate has no term for that and no sample holds it, so a
+    /// population admitted with exactly its estimate left takes its frame
+    /// past the budget by that much. What one population spent there is
+    /// spent when the next is gated, so a frame overruns by one body's
+    /// share at the most.
     ///
     /// Measured: a population of one segment, 0.2 to 0.5 µs, from 168
     /// bytes to 1 MB; each further segment, 1.5 to 2.5 ns, one entry of
     /// the segment list. The 3,840 primitives of the
     /// `animated_boundary_heavy` scene alternate between three pipelines
-    /// and retain 3,168 segments, in 5 to 7 µs. Behind the tessellation of
-    /// 4 MB of text, which leaves the caches cold, one segment measured up
-    /// to 1.6 µs, and with every core of the machine busy up to 4.5 µs,
-    /// where the scene measured 19 µs: over the seed, and what the learned
-    /// rates are for.
+    /// and retain 3,168 segments, in 5 to 7 µs. Behind a boundary whose
+    /// batch its first primitives coalesced into, the scene's population
+    /// splits that batch, which moves its other 3,167 batches up by one:
+    /// 8.5 to 9 µs, about 1 ns more for each segment, and about half of
+    /// what the seed puts the scene at. Behind the tessellation of 4 MB of
+    /// text, which leaves the caches cold, one segment measured up to
+    /// 1.6 µs, and with every core of the machine busy up to 4.5 µs, where
+    /// the scene measured 19 µs: over the seed, and what the learned rates
+    /// are for. A renderer's first population of one segment measured 3 to
+    /// 138 µs and its third about 1 µs, where the thirtieth measured
+    /// 0.2 µs ([`Self::COLD_POPULATIONS`]).
     ///
     /// There is no rate for the bytes. Recording the copies takes 0.1 to
     /// 0.2 µs whatever they hold, and the copying is the GPU's: a command
@@ -201,12 +228,12 @@ impl PopulationGate {
     /// How many populations a gate is handed before it learns from one.
     ///
     /// A renderer's first populations run code and touch buffers that
-    /// nothing has warmed: the first of one segment measured 3 to 138 µs
-    /// and the third about 1 µs, where the thirtieth measured 0.2 µs. They
-    /// are admitted on the seed like any other, and none is a sample of
-    /// what the next one costs. The count is the renderer's own: nothing
-    /// shared between renderers is read on the frame path, and a second
-    /// window's renderer sets its own first populations aside.
+    /// nothing has warmed, and take many times what a later one does
+    /// ([`Self::SEED`] has the measurements). They are admitted on the
+    /// seed like any other, and none is a sample of what the next one
+    /// costs. The count is the renderer's own: nothing shared between
+    /// renderers is read on the frame path, and a second window's renderer
+    /// sets its own first populations aside.
     const COLD_POPULATIONS: u32 = 30;
     /// How many times its seed a learned rate may reach (PF-19).
     ///
@@ -223,7 +250,9 @@ impl PopulationGate {
     /// What it costs: where a population truly costs more than four times
     /// the seed, about eight times what was measured, the gate
     /// underestimates it and admits an overrun of the difference. A
-    /// renderer's first population is one: up to 0.13 ms over.
+    /// renderer's first population is one. The fold of the body's paint
+    /// bounds, which no rate estimates, comes on top of either
+    /// ([`Self::SEED`]).
     const CEILING_OVER_SEED: f64 = 4.0;
     /// How many times a learned rate fits into its seed at the least
     /// (PF-19): a rate never falls below an eighth of its seed, a quarter
@@ -376,8 +405,9 @@ impl PopulationGate {
         }
     }
 
-    /// Learn from an admitted `upload` that took `took`: the taking of its
-    /// blocks, the listing of its segments and the recording of its copies.
+    /// Learn from an admitted `upload` that took `took`: the giving of its
+    /// slice batches of its own, the taking of its blocks, the listing of
+    /// its segments and the recording of its copies.
     ///
     /// Each term of the estimate takes its share of `took`: a term that
     /// made up a third of the estimate is taken to have cost a third of
@@ -388,14 +418,16 @@ impl PopulationGate {
     /// of one segment says nothing about what a further segment costs, and
     /// leaves that rate alone.
     ///
-    /// A rate follows the median of its last three measurements, so one
-    /// that is far from the others moves nothing. A population that ran
-    /// while its thread was descheduled takes milliseconds; at face value
-    /// it would raise every later estimate with no cost behind it. Two in a
-    /// row do count, and for the population after them too, whose last
-    /// three still hold both: a population that truly costs more than its
-    /// estimate has to raise the rate, or the same overrun is admitted
-    /// again.
+    /// A rate follows the median of its last three measurements: one
+    /// population moves it towards the middle one of the three, so a
+    /// measurement far from the other two is never what the rate moves to.
+    /// A population that ran while its thread was descheduled takes
+    /// milliseconds; at face value it would raise every later estimate
+    /// with no cost behind it. Among populations that took what they were
+    /// estimated at, one such moves nothing. Two of the last three are the
+    /// median themselves, in a row or not, and do raise the rate: a
+    /// population that truly costs more than its estimate has to, or the
+    /// same overrun is admitted again.
     ///
     /// One population moves a rate a quarter of the way to that median,
     /// which counts for no more than twice the rate and no less than half
@@ -629,10 +661,10 @@ mod tests {
     }
 
     /// The scene's 3,168 segments are one list of that many entries. At the
-    /// seed they are estimated at 16.8 us, where they measured 5 to 7 us:
-    /// the frame that tessellates the scene retains it, at either refresh
-    /// rate. Only a frame with less of its budget left than the estimate
-    /// leaves it uncached.
+    /// seed they are estimated at 16.8 us, over twice what they measured
+    /// ([`PopulationGate::SEED`]): the frame that tessellates the scene
+    /// retains it, at either refresh rate. Only a frame with less of its
+    /// budget left than the estimate leaves it uncached.
     #[test]
     fn the_heavy_chart_scene_fits_both_budgets_at_the_seed() {
         let mut gate = PopulationGate::default();
@@ -885,13 +917,15 @@ mod tests {
     /// reached the gate.
     const REACHED: Duration = Duration::from_micros(250);
 
-    /// PF-19, the review's sequence: at the seed and the 120 Hz budget, 21
+    /// PF-19, the review's sequence: at the seed and the 120 Hz budget,
     /// one-rect populations, each admitted 250 us into its frame and each
     /// stalled. With nothing to bound it, every stall after the first
     /// raises the fixed term by a quarter, and a run long enough takes it
-    /// past the whole budget (the 20 us it was seeded at then got there in
-    /// those 21). From then on nothing is admitted, so nothing can teach
-    /// the rate down, and no boundary is retained again in that process.
+    /// past the whole budget. From then on nothing is admitted, so nothing
+    /// can teach the rate down, and no boundary is retained again in that
+    /// process. The fixed term stops at four times its seed instead: 21
+    /// stalls take it there, and after a hundred more one rect is still
+    /// admitted.
     #[test]
     fn stalled_populations_do_not_close_the_gate() {
         let mut gate = PopulationGate::default().warmed();
@@ -1044,12 +1078,12 @@ mod tests {
 
     /// PF-19, what the ceilings leave open and what they cost. With every
     /// rate at its ceiling (4 us and 20 ns) 4,000 rects are estimated at
-    /// 4 us and the heavy chart scene at 67 us, where they measured 0.2 to
-    /// 0.6 us and 5 to 7 us. Both still fit either budget after their
-    /// tessellation, so the gate cannot close on them. What it costs is a
-    /// frame near the end of its budget: at 240 Hz the scene is deferred in
-    /// one that has spent 0.67 ms, which the seed's estimate populates it
-    /// in.
+    /// 4 us and the heavy chart scene at 67 us, several times what they
+    /// measured ([`PopulationGate::SEED`]). Both still fit either budget
+    /// after their tessellation, so the gate cannot close on them. What it
+    /// costs is a frame near the end of its budget: at 240 Hz the scene is
+    /// deferred in one that has spent 0.67 ms, which the seed's estimate
+    /// populates it in.
     #[test]
     fn at_every_ceiling_the_heavy_chart_scene_still_populates_at_both_refresh_rates() {
         let mut gate = PopulationGate::default().warmed();
@@ -1124,8 +1158,8 @@ mod tests {
     // ---------- A renderer's first populations are no samples ----------
 
     /// A renderer's first populations run code and touch buffers that
-    /// nothing has warmed: the first measured 3 to 138 us where the
-    /// thirtieth measured 0.2 us. The gate learns from none of the first
+    /// nothing has warmed, and take many times what a later one does
+    /// ([`PopulationGate::SEED`]). The gate learns from none of the first
     /// thirty, and keeps none of them among the measurements a rate
     /// follows: the thirty-first is a first sample, which alone moves
     /// nothing, and the thirty-second moves the rate.

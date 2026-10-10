@@ -1,15 +1,16 @@
 //! What a boundary population costs, measured on a headless device. Every
 //! test here is ignored: they print timings and assert nothing about them.
-//! Run them by hand on an optimized build, one at a time:
+//! Run them by hand on an optimized build, one at a time, each by its own
+//! name:
 //!
 //! ```text
 //! cargo test --offline --locked -p kui --lib --features testing,metrics \
-//!     --profile bench population_measure -- --ignored --nocapture --test-threads=1
+//!     --profile bench population_measure::cold_start_measure -- --ignored --nocapture
 //! ```
 //!
 //! The seed of the population gate's estimate is derived from what
-//! `frames_measure` prints as "gate sample" and from `cold_start_measure`
-//! ([`population_gate::PopulationGate::SEED`]).
+//! `frames_measure` and `surrounded_measure` print as "gate sample" and
+//! from `cold_start_measure` ([`population_gate::PopulationGate::SEED`]).
 #![allow(clippy::too_many_lines)]
 
 use std::time::{Duration, Instant};
@@ -340,9 +341,11 @@ fn frames_measure() {
     }
 }
 
-/// The two halves of what the gate learns from, each alone: taking a
+/// Two parts of what the gate learns from, each alone: taking a
 /// population's blocks and listing its segments, and recording the copies
-/// that fill the blocks.
+/// that fill the blocks. The third, the split of a batch the slice's first
+/// primitives coalesced into, shows in the last row of
+/// `surrounded_measure`.
 #[test]
 #[ignore = "population measurement: run by hand"]
 fn preparation_measure() {
@@ -572,7 +575,8 @@ fn surrounded_measure() {
 /// and one frame that draws the body with no slice before the first
 /// population, as the frame before a boundary's first cache hit does.
 ///
-/// Run this test alone for the first populations of a process.
+/// What it prints first are the first populations of a process only where
+/// no other test ran in that process before it: name this test alone.
 #[test]
 #[ignore = "population measurement: run by hand"]
 fn cold_start_measure() {
