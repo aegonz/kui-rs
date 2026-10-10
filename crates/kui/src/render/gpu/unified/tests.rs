@@ -4249,6 +4249,9 @@ enum TableBody {
     /// A rect, a line and a path: retained geometry in three pipelines,
     /// each with a vertex buffer and a base vertex of its own.
     ThreePipelines,
+    /// A rect, a line, a path and a rect with rounded corners: retained
+    /// geometry in every pipeline.
+    EveryPipeline,
     /// One clip group and nothing else, with content that overflows the
     /// clip on three sides (PF-8).
     LoneClipGroup,
@@ -4293,6 +4296,17 @@ impl TableBody {
         match self {
             Self::Plain => vec![red(10.0, 10.0, 30.0, 20.0), blue(10.0, 40.0, 30.0, 20.0)],
             Self::ThreePipelines => three_pipelines(),
+            Self::EveryPipeline => {
+                let mut body = three_pipelines();
+                body.push(Primitive::Rect(
+                    crate::render::primitives::RectPrimitive::new(Rect::from_xywh(
+                        10.0, 68.0, 30.0, 10.0,
+                    ))
+                    .fill(Color::BLUE)
+                    .corner_radii(crate::layout::CornerRadii::all(3.0)),
+                ));
+                body
+            }
             Self::ThreePipelinesInAClip => vec![Primitive::Group(
                 GroupPrimitive::with_primitives(three_pipelines())
                     .clip(Rect::from_xywh(18.0, 16.0, 16.0, 42.0)),
@@ -4475,7 +4489,7 @@ fn check_table_row(
     // a body with a group in it is never retained, and a lone clip group
     // only while it has not drifted.
     let retainable = match body {
-        TableBody::Plain | TableBody::ThreePipelines => true,
+        TableBody::Plain | TableBody::ThreePipelines | TableBody::EveryPipeline => true,
         TableBody::LoneClipGroup | TableBody::ThreePipelinesInAClip => delta.is_none(),
         TableBody::WithGroup => false,
     };
@@ -4618,6 +4632,40 @@ fn every_path_that_draws_a_slice_in_three_pipelines_shows_the_same_pixels() {
         }
     }
     assert_eq!(rows, 8);
+    assert!(
+        failures.is_empty(),
+        "the path table found {} problems:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The path table for a body in every pipeline: the three of the table
+/// above and the rounded rect pipeline, whose vertices are the largest and
+/// whose block is the fourth a population can own.
+#[test]
+fn every_path_that_draws_a_slice_in_every_pipeline_shows_the_same_pixels() {
+    use crate::layout::Transform2D;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let mut failures = Vec::new();
+    let mut rows = 0;
+    for delta in [None, Some(Transform2D::translate(60.0, 20.0))] {
+        for adjacent in [false, true] {
+            rows += 1;
+            check_table_row(
+                &fixture,
+                TableBody::EveryPipeline,
+                delta,
+                adjacent,
+                &mut failures,
+            );
+        }
+    }
+    assert_eq!(rows, 4);
     assert!(
         failures.is_empty(),
         "the path table found {} problems:\n{}",
