@@ -13,9 +13,12 @@
 //!
 //! The scenes render offscreen through `kui_test::Harness`, which cannot set
 //! a frame's render budget. Whether a boundary here is populated or deferred
-//! is the renderer's to decide, on the wall clock, and these tests check the
-//! pixels, which are the same either way. The deferred draw is pinned where
-//! the budget can be set, in the renderer's own tests:
+//! is the renderer's to decide, on the wall clock, so no frame of these tests
+//! is known to take one path. They check what every path must show: where
+//! the boundary's edges are, how much of it is painted, and for the heavy
+//! scene the whole frame, against its chart drawn with no boundary. The
+//! deferred draw is pinned where the budget can be set, in the renderer's
+//! own tests:
 //! `a_deferred_drifting_boundary_is_drawn_at_its_current_position`, and the
 //! deferred frames of `every_path_that_draws_a_boundary_slice_shows_the_same_pixels`
 //! and of its tables for three and for four pipelines.
@@ -41,6 +44,7 @@ use kui::{Reactive, ReactiveContext};
 use kui_perf_harness::Scene;
 use kui_perf_harness::scenes::animated_boundary::AnimatedBoundaryScene;
 use kui_perf_harness::scenes::animated_boundary_heavy::AnimatedBoundaryHeavyScene;
+use kui_perf_harness::scenes::chart_grid_stress::draw_chart_grid_pub;
 use kui_perf_harness::scenes::helpers::{AnimatedTranslate, triangle_wave};
 
 /// The tick at which the scenes' triangle wave has moved the boundary by
@@ -102,13 +106,134 @@ fn a_small_animated_boundary_follows_its_translate() {
 }
 
 /// About 3,840 primitives in more than 3,000 retained segments, of three
-/// pipelines. A frame with room in its render budget retains them and the
-/// drifted frame replays them; a frame without draws the boundary uncached.
-/// The pixels are the same either way, and the test cannot tell which path
-/// drew them.
+/// pipelines. A frame with room in its render budget retains them, the
+/// frames after it replay them, and from the fourth replay on the boundary is
+/// composited from its raster snapshot; a frame without room draws it
+/// uncached. Which frame retains them is decided on the wall clock, so the
+/// settled frame and the drifted one are not always drawn by the same path.
+/// The boundary's left edge is the same on each of them.
 #[test]
 fn a_boundary_of_thousands_of_segments_follows_its_translate() {
     assert_follows_its_translate(Arc::new(AnimatedBoundaryHeavyScene::new()));
+}
+
+/// The chart of [`AnimatedBoundaryHeavyScene`] under the same translate, with
+/// no boundary around it.
+struct BareHeavyChartScene {
+    tick: Observable<u64>,
+    inner: CanvasView,
+}
+
+impl BareHeavyChartScene {
+    fn new() -> Self {
+        Self {
+            tick: Observable::new(0),
+            inner: CanvasView::new(|ctx, size| draw_chart_grid_pub(ctx, size, 0.0)),
+        }
+    }
+}
+
+impl Scene for BareHeavyChartScene {
+    fn name(&self) -> &'static str {
+        "bare_heavy_chart"
+    }
+
+    fn size(&self) -> (f32, f32) {
+        AnimatedBoundaryHeavyScene::new().size()
+    }
+
+    fn root_blueprint(&self) -> Box<dyn AnyView> {
+        let tick = self.tick.clone();
+        let inner = self.inner.clone();
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            let tx = triangle_wave(ctx.read(&tick), 200, 100.0);
+            AnimatedTranslate {
+                translate: (tx, 0.0),
+                child: inner.clone(),
+            }
+        }))
+    }
+
+    fn tick(&self, frame: u64) {
+        self.tick.set(frame);
+    }
+}
+
+/// How many pixels of two RGBA images of one size differ, and how many of
+/// those by more than one step of a channel.
+fn pixels_apart(got: &[u8], want: &[u8]) -> (usize, usize) {
+    assert_eq!(got.len(), want.len(), "the frames are of one size");
+    let apart = |beyond: u8| {
+        got.chunks_exact(4)
+            .zip(want.chunks_exact(4))
+            .filter(|(got, want)| got.iter().zip(*want).any(|(g, w)| g.abs_diff(*w) > beyond))
+            .count()
+    };
+    (apart(0), apart(1))
+}
+
+/// Every frame of the heavy scene shows its chart as a frame with no
+/// boundary draws it, whichever path drew the boundary: uncached, from its
+/// retained geometry, or from its raster snapshot. No frame is known to take
+/// one of them here, so every frame is held to the same picture: six at
+/// rest, which reach the snapshot when the first one populates, then the
+/// chart moved by [`DRIFT_PX`], by one pixel more, and back.
+///
+/// The chart's paint bounds lie between pixels: its gridlines are one pixel
+/// wide along whole coordinates. A snapshot drawn from those bounds as they
+/// are shows the chart half a pixel off and blurred, in every frame from the
+/// fifth on: almost half the frame's pixels differ, by up to 217 of 255.
+///
+/// The frames are compared to within one step of a channel, and all but one
+/// pixel in a hundred exactly. Two draws of the chart's antialiased edges do
+/// not always round a channel the same way. Measured in three runs, of the
+/// frame's 960,000 pixels: 31 to 45 were one step off while the boundary
+/// drew its geometry, 177 to 921 while it was composited from its snapshot,
+/// and none was off by more.
+#[test]
+fn a_boundary_of_thousands_of_segments_shows_its_chart_as_drawn_with_no_boundary() {
+    let build = |scene: Arc<dyn Scene>| {
+        let (width, height) = scene.size();
+        let factory = Arc::clone(&scene);
+        let mut harness = kui_test::Harness::builder()
+            .size(width, height)
+            .scale_factor(scene.scale_factor())
+            .build(move || factory.root_blueprint());
+        harness.pump_until_idle();
+        (scene, harness)
+    };
+    let (bare, mut bare_harness) = build(Arc::new(BareHeavyChartScene::new()));
+    let (bounded, mut bounded_harness) = build(Arc::new(AnimatedBoundaryHeavyScene::new()));
+
+    let ticks = [0, 0, 0, 0, 0, 0, DRIFT_TICK, DRIFT_TICK, DRIFT_TICK + 1, 0];
+    let mut edges = Vec::with_capacity(ticks.len());
+    let mut failures = Vec::new();
+    for (frame, tick) in ticks.into_iter().enumerate() {
+        if frame > 0 {
+            for (scene, harness) in [(&bare, &mut bare_harness), (&bounded, &mut bounded_harness)] {
+                scene.tick(tick);
+                harness.pump_until_idle();
+            }
+        }
+        let want = bare_harness.render_to_image();
+        let got = bounded_harness.render_to_image();
+        edges.push(left_edge(want.as_raw(), want.width(), want.height()));
+        let (apart, beyond_a_step) = pixels_apart(got.as_raw(), want.as_raw());
+        let pixels = want.as_raw().len() / 4;
+        if beyond_a_step > 0 || apart > pixels / 100 {
+            failures.push(format!(
+                "frame {frame} at tick {tick}: {apart} of {pixels} pixels differ from the chart \
+                 with no boundary, {beyond_a_step} of them by more than a step"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert!(edges[0].is_some(), "the chart paints something");
+    assert_eq!(
+        edges[6],
+        edges[0].map(|x| x + DRIFT_PX),
+        "the chart with no boundary moved too: {edges:?}"
+    );
 }
 
 /// A boundary whose body holds a clip group, which the renderer never
