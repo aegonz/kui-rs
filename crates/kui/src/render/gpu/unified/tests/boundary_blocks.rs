@@ -114,13 +114,17 @@ pub(super) fn hit_slice(range: std::ops::Range<usize>) -> BoundarySlice {
 
 /// What a frame of `primitives` must look like: drawn by a renderer of its
 /// own, with no boundary annotation at all.
+///
+/// That renderer leaves the device's error handler alone. A device has one
+/// handler, and a test that counts the device's errors has installed its
+/// own: an error of the reference frame is counted there, and so is every
+/// error of the frames the test draws after it.
 pub(super) fn reference(
     fixture: &test_gpu_fixture::TestGpuFixture,
     primitives: &[Primitive],
 ) -> Vec<u8> {
-    let (mut renderer, errors) = renderer_with_error_counter(fixture);
+    let mut renderer = reference_renderer(fixture);
     let rgba = render_drift_frame(fixture, &mut renderer, primitives, &[]);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(
         rgba.chunks_exact(4).any(|pixel| pixel[3] != 0),
         "the reference frame paints something"

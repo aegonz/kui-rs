@@ -614,11 +614,9 @@ fn render_frame_the_device_rejects(
 fn a_population_of_a_frame_the_device_rejected_is_not_replayed() {
     let Some(fixture) = gpu() else { return };
     let red = one_rect_body(0.0, Color::RED);
-    // Ahead of the renderer under test: the device reports to the handler
-    // installed last, and that has to be this renderer's.
-    let want = reference(&fixture, &red);
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
     renderer.set_population_budget(Duration::MAX);
+    let want = reference(&fixture, &red);
 
     // The blue square is populated, and its entry goes with a frame that
     // does not draw it: its blocks are free, with its bytes still in them.
