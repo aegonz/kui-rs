@@ -543,10 +543,17 @@ fn surrounded_measure() {
                 uncached_batches + usize::from(splits),
                 "{kind} n={n}: the population splits a batch only behind the other boundary"
             );
-            let (_, sampled) = renderer
+            let (upload, sampled) = renderer
                 .population_gate
                 .last_sample()
                 .expect("the frame populated");
+            assert_eq!(
+                upload.segments,
+                renderer.boundary_geometry_cache[&subject.boundary_id]
+                    .segments
+                    .len(),
+                "{kind} n={n}: the sample is the subject's, the frame's last population"
+            );
             let hit = time_frame(&fixture, &mut renderer, &target, &primitives, slice);
             if sample >= 5 {
                 populate.push(populating.render);
