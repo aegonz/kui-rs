@@ -80,15 +80,15 @@ pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
     /// time the boundary emits a `RasterCacheComposite`. Drives LRU
     /// eviction when the cache exceeds its byte budget.
     pub(super) last_used_frame: u64,
-    /// The boundary's paint bounds where it was captured: the region
-    /// the texture holds, in the coordinates of the retained vertices
-    /// it was rendered from ([`RasterCaptureJob::capture_bounds`]).
-    /// This is not the composite quad's `dest_rect`. The composite
-    /// path reads the live `paint_bounds` of the
-    /// `BoundaryGeometryCache` entry, which is where the boundary is
-    /// now. The entry's `captured_paint_bounds` are these bounds for
-    /// as long as the snapshot is composited: a hit whose body sits
-    /// elsewhere demotes it. Kept here for diagnostics.
+    /// The boundary's paint bounds where it was captured, in the
+    /// coordinates of the retained vertices the texture was rendered
+    /// from ([`RasterCaptureJob::capture_bounds`]): the texture holds
+    /// the whole physical pixels they reach. This is not the composite
+    /// quad's `dest_rect`. The composite path goes by the bounds of the
+    /// `BoundaryGeometryCache` entry: its `paint_bounds` are where the
+    /// boundary is now, and its `captured_paint_bounds` are these
+    /// bounds for as long as the snapshot is composited, since a hit
+    /// whose body sits elsewhere demotes it. Kept here for diagnostics.
     #[allow(dead_code)]
     pub(super) paint_bounds: Rect,
 }
@@ -249,11 +249,12 @@ impl<H> Default for BoundaryRasterCache<H> {
 ///
 /// The capture pass renders the boundary's retained tessellation
 /// (the `segments` from its `BoundaryGeometryCache`) into a scratch
-/// texture sized to `capture_bounds × scale_factor`. The vertex
-/// shaders translate their world-space vertex positions by
-/// `-capture_bounds.origin * scale_factor` (via the new `origin_offset`
-/// uniform lane — see ADR-002) so the boundary's geometry lands at
-/// (0, 0) in the scratch.
+/// texture that holds the whole physical pixels `capture_bounds` reach
+/// ([`snapshot_size`]). The vertex shaders translate their world-space
+/// vertex positions by the first of those pixels ([`snapshot_origin`],
+/// via the `origin_offset` uniform lane — see ADR-002), so that pixel
+/// lands at (0, 0) in the scratch and every texel is one pixel of the
+/// frame the body was captured in.
 #[derive(Debug, Clone)]
 pub(super) struct RasterCaptureJob {
     /// Element id of the `RepaintBoundary` being snapshotted. Matches
@@ -280,12 +281,72 @@ pub(super) struct RasterCaptureJob {
     pub(super) scale_factor: f32,
 }
 
+/// The physical pixel the snapshot of a boundary whose paint bounds are
+/// `capture_bounds` begins at, in the frame the body was captured in: the
+/// pixel that holds the bounds' top-left corner.
+///
+/// A snapshot holds whole pixels of that frame. The capture pass draws the
+/// retained geometry moved by a whole number of pixels, so it samples the
+/// geometry where the frame's own pixels do, and the composite puts each
+/// texel back on one pixel. Drawn from the bounds as they are, a body whose
+/// bounds lie between pixels (a stroke one pixel wide along a whole
+/// coordinate has them) is rasterised on another grid than the frame's, and
+/// the composite, which samples between texels, shows every pixel mixed
+/// with its neighbour.
+pub(super) fn snapshot_origin(capture_bounds: Rect, scale_factor: f32) -> [f32; 2] {
+    [
+        (capture_bounds.left() * scale_factor).floor(),
+        (capture_bounds.top() * scale_factor).floor(),
+    ]
+}
+
 /// The size, in physical pixels, of the snapshot of a boundary whose paint
 /// bounds are `capture_bounds`: what the capture pass draws into, and what
-/// the composite samples.
+/// the composite samples. It is every pixel the bounds reach, from
+/// [`snapshot_origin`] to the pixel that holds their bottom-right corner.
 pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u32) {
-    let side = |logical: f32| (logical * scale_factor).ceil().max(1.0) as u32;
-    (side(capture_bounds.width()), side(capture_bounds.height()))
+    let [left, top] = snapshot_origin(capture_bounds, scale_factor);
+    let side = |from: f32, to: f32| ((to * scale_factor).ceil() - from).max(1.0) as u32;
+    (
+        side(left, capture_bounds.right()),
+        side(top, capture_bounds.bottom()),
+    )
+}
+
+/// The physical pixel a promoted boundary's snapshot is composited from, or
+/// `None` in a frame that cannot show it.
+///
+/// `captured` are the paint bounds of the body where it was captured, which
+/// the snapshot was made over, and `now` the same bounds where the boundary
+/// stands, `replay_delta` away. A texel is a pixel of the frame only when
+/// that move is a whole number of physical pixels on both axes. After any
+/// other move the composite would sample between texels: a picture of the
+/// body softened and placed on the pixel grid, where its geometry is drawn
+/// at the place it has moved to. The caller replays the retained geometry in
+/// such a frame, and composites the snapshot again in the next one that
+/// stands on whole pixels.
+///
+/// The snapshot goes [`snapshot_origin`] moved by that number of pixels. The
+/// number is read off the two bounds and rounded: neither needs to lie on
+/// the pixel grid, and the sum that moved one of them is not exact, so the
+/// corner of `now` can fall in another pixel than the snapshot's first one
+/// moved.
+pub(super) fn composite_origin(
+    captured: Rect,
+    now: Rect,
+    replay_delta: Option<crate::layout::Transform2D>,
+    scale_factor: f32,
+) -> Option<[f32; 2]> {
+    let whole = |logical: f32| (logical * scale_factor).fract() == 0.0;
+    if replay_delta.is_some_and(|delta| !(whole(delta.tx()) && whole(delta.ty()))) {
+        return None;
+    }
+    let [left, top] = snapshot_origin(captured, scale_factor);
+    let moved = |from: f32, to: f32| ((to - from) * scale_factor).round();
+    Some([
+        left + moved(captured.left(), now.left()),
+        top + moved(captured.top(), now.top()),
+    ])
 }
 
 /// Whether a snapshot of `capture_bounds` fits a scratch texture, whose
@@ -323,9 +384,9 @@ impl super::UnifiedRenderer {
     /// Run the boundary raster capture pass for all jobs enqueued
     /// during tessellation. Each job:
     ///
-    /// 1. Acquires a scratch texture sized to the boundary's
-    ///    capture-space paint bounds × scale_factor (quantised by
-    ///    `ScratchTexturePool`).
+    /// 1. Acquires a scratch texture that holds the whole physical
+    ///    pixels of the boundary's capture-space paint bounds
+    ///    ([`snapshot_size`], quantised by `ScratchTexturePool`).
     /// 2. Renders the boundary's retained `CachedSegment` geometry
     ///    into the scratch in a single offscreen pass using the
     ///    capture-pass uniform bind groups (origin_offset set to
@@ -392,12 +453,11 @@ impl super::UnifiedRenderer {
         // origin_offset translates retained world-space pixel coords
         // into scratch-local pixel coords. The retained vertices sit
         // where the boundary was captured, so that is the origin
-        // (PF-18).
+        // (PF-18): the first whole pixel of those bounds, which keeps
+        // the scratch on the frame's pixel grid.
         let pseudo_viewport = [scratch.key.width as f32, scratch.key.height as f32];
-        let origin_offset = [
-            -job.capture_bounds.left() * job.scale_factor,
-            -job.capture_bounds.top() * job.scale_factor,
-        ];
+        let [left, top] = snapshot_origin(job.capture_bounds, job.scale_factor);
+        let origin_offset = [-left, -top];
         let uniforms = self.build_capture_pass_uniform_bind_groups(pseudo_viewport, origin_offset);
 
         // Phase B.5: shape pipelines declare a depth-stencil state, so
@@ -733,6 +793,121 @@ mod tests {
             paint_bounds: Rect::from_xywh(0.0, 0.0, 250.0, 120.0),
         };
         assert_eq!(snap.byte_size(), 256 * 128 * 4);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_pixel_tests {
+    //! A snapshot holds whole physical pixels of the frame its body was
+    //! captured in, and is composited only a whole number of them away.
+
+    use super::*;
+    use crate::layout::Transform2D;
+
+    /// Bounds on the pixel grid are the snapshot's pixels as they are.
+    #[test]
+    fn bounds_on_whole_pixels_are_the_snapshot_s_pixels() {
+        let bounds = Rect::from_xywh(10.0, 5.0, 40.0, 30.0);
+        assert_eq!(snapshot_origin(bounds, 1.0), [10.0, 5.0]);
+        assert_eq!(snapshot_size(bounds, 1.0), (40, 30));
+        assert_eq!(snapshot_origin(bounds, 2.0), [20.0, 10.0]);
+        assert_eq!(snapshot_size(bounds, 2.0), (80, 60));
+    }
+
+    /// Bounds between pixels reach the pixel either side: the snapshot
+    /// begins at the pixel that holds their first corner and ends with the
+    /// one that holds their last. Their own length rounded up is one pixel
+    /// short of that whenever both corners lie inside a pixel.
+    #[test]
+    fn bounds_between_pixels_take_every_pixel_they_reach() {
+        // A stroke one pixel wide down x = 6: half a pixel either side.
+        let stroke = Rect::from_xywh(5.5, 0.0, 1.0, 20.0);
+        assert_eq!(snapshot_origin(stroke, 1.0), [5.0, 0.0]);
+        assert_eq!(snapshot_size(stroke, 1.0), (2, 20));
+
+        let quarter = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
+        assert_eq!(snapshot_origin(quarter, 1.0), [60.0, 10.0]);
+        assert_eq!(snapshot_size(quarter, 1.0), (21, 13));
+        // At one and a half physical pixels: 90.375 to 120.375, and
+        // 15.375 to 33.375.
+        assert_eq!(snapshot_origin(quarter, 1.5), [90.0, 15.0]);
+        assert_eq!(snapshot_size(quarter, 1.5), (31, 19));
+
+        let left_of_the_origin = Rect::from_xywh(-3.5, -0.25, 2.0, 0.5);
+        assert_eq!(snapshot_origin(left_of_the_origin, 1.0), [-4.0, -1.0]);
+        assert_eq!(snapshot_size(left_of_the_origin, 1.0), (3, 2));
+    }
+
+    /// Bounds with no extent still get a texture of one pixel.
+    #[test]
+    fn a_snapshot_is_never_smaller_than_a_pixel() {
+        let point = Rect::from_xywh(7.0, 3.0, 0.0, 0.0);
+        assert_eq!(snapshot_size(point, 1.0), (1, 1));
+    }
+
+    /// A snapshot is composited from its own first pixel where the body was
+    /// captured, and that pixel moved by the body's move while the move is
+    /// a whole number of physical pixels.
+    #[test]
+    fn a_snapshot_is_composited_a_whole_number_of_pixels_from_its_capture() {
+        let captured = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
+        assert_eq!(
+            composite_origin(captured, captured, None, 1.0),
+            Some([60.0, 10.0])
+        );
+        let moved = |dx: f32, dy: f32, scale: f32| {
+            composite_origin(
+                captured,
+                captured.translate(dx, dy),
+                Some(Transform2D::translate(dx, dy)),
+                scale,
+            )
+        };
+        assert_eq!(moved(30.0, 7.0, 1.0), Some([90.0, 17.0]));
+        assert_eq!(moved(-70.0, -20.0, 1.0), Some([-10.0, -10.0]));
+        // Half a logical pixel is a whole physical one at scale two, where
+        // the snapshot begins at (120, 20).
+        assert_eq!(moved(30.5, 0.0, 2.0), Some([181.0, 20.0]));
+    }
+
+    /// Any other move leaves no texel on a pixel, on either axis.
+    #[test]
+    fn a_snapshot_is_not_composited_between_pixels() {
+        let captured = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
+        let moved = |dx: f32, dy: f32, scale: f32| {
+            composite_origin(
+                captured,
+                captured.translate(dx, dy),
+                Some(Transform2D::translate(dx, dy)),
+                scale,
+            )
+        };
+        assert_eq!(moved(30.5, 7.0, 1.0), None);
+        assert_eq!(moved(30.0, 7.25, 1.0), None);
+        assert_eq!(moved(30.25, 0.0, 2.0), None);
+        assert_eq!(moved(f32::NAN, 0.0, 1.0), None);
+    }
+
+    /// The bounds where the body stands are a rounded sum, so their corner
+    /// can cross into the next pixel when the captured corner lies just
+    /// short of one. The snapshot still goes a whole number of pixels from
+    /// its own first one: placed by that corner, it would sit one pixel off
+    /// and every pixel would show its neighbour's texel.
+    #[test]
+    fn a_snapshot_keeps_its_pixels_when_the_moved_corner_rounds_into_the_next() {
+        let just_short_of_six = 5.999_999_5_f32;
+        let captured = Rect::from_xywh(just_short_of_six, 0.0, 10.0, 10.0);
+        let now = captured.translate(50.0, 0.0);
+        assert_eq!(snapshot_origin(captured, 1.0), [5.0, 0.0]);
+        assert_eq!(
+            snapshot_origin(now, 1.0),
+            [56.0, 0.0],
+            "the sum rounds the corner up into pixel 56"
+        );
+        assert_eq!(
+            composite_origin(captured, now, Some(Transform2D::translate(50.0, 0.0)), 1.0),
+            Some([55.0, 0.0])
+        );
     }
 }
 
