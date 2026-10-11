@@ -725,7 +725,10 @@ impl UnifiedRenderer {
     }
 
     /// How many GPU errors have gone uncaptured: the count of the handler
-    /// `GraphicsContext` installs, which is the process's.
+    /// `GraphicsContext` installs, which is the process's. That count is
+    /// all the renderer hears of a rejected encoder: on a device whose
+    /// handler was replaced it does not move, and what the encoder was to
+    /// fill is replayed as if it had run.
     ///
     /// A test reads the counter of its own device's handler instead, when
     /// it has given the renderer one, and no count otherwise: the tests
