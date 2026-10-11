@@ -1060,12 +1060,14 @@ fn a_population_a_buffer_grew_for_teaches_the_gate_nothing() {
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// The gate's clock is read around a population's work only for what the
-/// gate learns from it. A population a buffer grew for is no sample, and
-/// that is known once its blocks are taken: the clock was read to gate it
-/// and before its blocks were taken, and it is not read for it again. A
-/// sample reads it three times more: once its blocks and segments are there,
-/// and on either side of the recording of its copies.
+/// The gate's clock is read around a population's work only for a
+/// population the gate is handed. One a buffer grew for is not handed over,
+/// and that is known once its blocks are taken: the clock was read to gate
+/// it and before its blocks were taken, and it is not read for it again. One
+/// that is handed over reads it three times more: once its blocks and
+/// segments are there, and on either side of the recording of its copies.
+/// The gate learns from fewer than it is handed: the first population here
+/// is a renderer's first, which teaches it nothing.
 #[test]
 fn the_clock_is_read_around_a_population_s_work_only_for_a_sample() {
     /// Room for the vertices of one rect (144 bytes), not for those of two.
@@ -1101,7 +1103,7 @@ fn the_clock_is_read_around_a_population_s_work_only_for_a_sample() {
     assert_eq!(
         populate(0.0),
         (5, CAPACITY),
-        "a sample: gated, and timed around its preparation and its copies"
+        "handed to the gate: gated, and timed around its preparation and its copies"
     );
     let (reads, capacity) = populate(100.0);
     assert!(
@@ -1110,7 +1112,7 @@ fn the_clock_is_read_around_a_population_s_work_only_for_a_sample() {
     );
     assert_eq!(
         reads, 2,
-        "no sample: gated, and timed no further than the taking of its blocks"
+        "not handed to the gate: gated, and timed no further than the taking of its blocks"
     );
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
