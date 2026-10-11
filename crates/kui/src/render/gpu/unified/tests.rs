@@ -4774,8 +4774,7 @@ impl TableSnapshot {
                 None => primitive.clone(),
             })
             .collect();
-        let (mut renderer, _errors) = renderer_with_error_counter(fixture);
-        render_drift_frame(fixture, &mut renderer, &moved, &[])
+        render_drift_frame(fixture, &mut reference_renderer(fixture), &moved, &[])
     }
 }
 
