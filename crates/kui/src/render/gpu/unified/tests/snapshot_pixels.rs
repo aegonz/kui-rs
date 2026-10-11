@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use super::boundary_blocks::{assert_same_frame, gpu, hit_slice, reference};
+use super::boundary_blocks::{
+    assert_same_frame, frame_difference_beyond_a_step, gpu, hit_slice, reference,
+};
 use super::*;
 use crate::layout::{Point, Rect, Transform2D};
 use crate::style::{Color, Stroke};
@@ -73,17 +75,22 @@ fn composited_and_replayed_batches(renderer: &UnifiedRenderer) -> (usize, usize)
 /// snapshot is composited; by half a pixel more, where no texel is a pixel
 /// and its geometry is replayed; and on to whole pixels again, where the
 /// snapshot the third replay made is composited once more.
+///
+/// The frames are compared exactly, but for the composited ones of the body
+/// with a line: its antialiased pixels may be a step of a channel away
+/// ([`frame_difference_beyond_a_step`]). Sampled between texels they are
+/// more than a hundred steps away.
 #[test]
 fn a_snapshot_is_composited_only_where_its_texels_are_the_frame_s_pixels() {
     type Body = fn(f32, f32) -> Vec<Primitive>;
 
     let Some(fixture) = gpu() else { return };
-    let bodies: [(&str, Body, usize); 2] = [
-        ("opaque rects", rects_between_pixels, 1),
-        ("rects and a line", rects_and_a_line_between_pixels, 2),
+    let bodies: [(&str, Body, usize, bool); 2] = [
+        ("opaque rects", rects_between_pixels, 1, false),
+        ("rects and a line", rects_and_a_line_between_pixels, 2, true),
     ];
     let mut failures = Vec::new();
-    for (what, body, segments) in bodies {
+    for (what, body, segments, antialiased) in bodies {
         let (mut renderer, errors) = renderer_with_error_counter(&fixture);
         renderer.set_population_budget(Duration::MAX);
         let primitives = body(0.0, 0.0);
@@ -100,10 +107,15 @@ fn a_snapshot_is_composited_only_where_its_texels_are_the_frame_s_pixels() {
                 None => slice,
             };
             let got = render_drift_frame(&fixture, renderer, &primitives, &[slice]);
-            if let Some(difference) = frame_difference(&got, &want) {
+            let drawn = composited_and_replayed_batches(renderer);
+            let difference = if antialiased && drawn.0 > 0 {
+                frame_difference_beyond_a_step(&got, &want)
+            } else {
+                frame_difference(&got, &want)
+            };
+            if let Some(difference) = difference {
                 failures.push(format!("{what}, {frame}: {difference}"));
             }
-            let drawn = composited_and_replayed_batches(renderer);
             if drawn != batches {
                 failures.push(format!(
                     "{what}, {frame}: {drawn:?} batches composite a snapshot and replay \
