@@ -506,9 +506,14 @@ fn renderer_with_a_copy_without_its_entry(
 /// drops such an entry takes its copies out of the queue. A copy left without
 /// that entry names blocks the allocators hold again, or have given to
 /// another population, so it is a bug to be told about, not a copy to record.
+///
+/// A build with debug assertions panics on it. A build without them leaves
+/// the copy out: nothing is written into blocks that are not its entry's,
+/// and the gate learns nothing from a population that retained nothing. The
+/// test profile keeps the assertions, so that half runs under a profile
+/// that drops them (`--profile bench`).
 #[test]
-#[cfg(debug_assertions)]
-fn a_queued_copy_without_the_entry_that_waits_for_it_is_reported() {
+fn a_queued_copy_without_the_entry_that_waits_for_it_is_reported_or_left_out() {
     let Some(fixture) = gpu() else { return };
     for (case, lose) in ENTRIES_LOST_TO_THEIR_COPY {
         let mut renderer = renderer_with_a_copy_without_its_entry(&fixture, lose);
@@ -518,42 +523,29 @@ fn a_queued_copy_without_the_entry_that_waits_for_it_is_reported() {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             renderer.encode_population_copies(&mut encoder);
         }));
-        let Err(panic) = outcome else {
-            panic!("{case}: the copy is not recorded in silence");
-        };
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        assert!(
-            message.contains("an entry that waits for it"),
-            "{case}: the panic names the broken rule: {message}"
-        );
-        assert_eq!(renderer.boundary_buffers.block_copies, 0, "{case}");
-    }
-}
-
-/// Where that assertion is compiled out, such a copy is left out: nothing is
-/// written into blocks that are not its entry's, and the gate learns nothing
-/// from a population that retained nothing.
-#[test]
-#[cfg(not(debug_assertions))]
-fn a_queued_copy_without_the_entry_that_waits_for_it_is_left_out() {
-    let Some(fixture) = gpu() else { return };
-    for (case, lose) in ENTRIES_LOST_TO_THEIR_COPY {
-        let mut renderer = renderer_with_a_copy_without_its_entry(&fixture, lose);
-        let mut encoder = fixture
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        renderer.encode_population_copies(&mut encoder);
+        if cfg!(debug_assertions) {
+            let Err(panic) = outcome else {
+                panic!("{case}: the copy is not recorded in silence");
+            };
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("an entry that waits for it"),
+                "{case}: the panic names the broken rule: {message}"
+            );
+        } else {
+            assert!(outcome.is_ok(), "{case}: the copy is left out");
+            assert!(renderer.scratch_population_copies.is_empty(), "{case}");
+        }
         assert_eq!(renderer.boundary_buffers.block_copies, 0, "{case}");
         assert_eq!(
             renderer.population_gate.cost(),
             A_QUARTER_OF_AN_HOUR,
             "{case}: no sample"
         );
-        assert!(renderer.scratch_population_copies.is_empty(), "{case}");
     }
 }
 
