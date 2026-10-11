@@ -788,8 +788,8 @@ impl UnifiedRenderer {
             );
             let Some(entry) = entry else { continue };
             entry.copies_pending = false;
-            // The recording is timed for a population the gate learns
-            // from, and the clock is read for no other.
+            // The recording is timed for a population the gate is handed,
+            // and the clock is read for no other.
             let sample = copy
                 .sample
                 .map(|sample| (sample, self.population_gate.now()));

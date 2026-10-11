@@ -186,12 +186,12 @@ impl PopulationGate {
     /// slice uncached, while underestimating admits a population that
     /// overruns the budget. [`Self::record`] corrects each rate from the
     /// populations that measure it. The factor of two is the seed's alone:
-    /// a learned rate is the median of what those populations measured,
-    /// with no margin over it.
+    /// a learned rate follows the median of what those populations
+    /// measured, with no margin over it.
     ///
     /// It is not all a populating frame does and an uncached one does not.
-    /// The frame also folds the paint bounds of the body it retains and
-    /// keeps the entry, which grows with the body's primitives and not
+    /// The frame also keeps the entry and folds the paint bounds of the
+    /// body it retains; the fold grows with the body's primitives and not
     /// with its segments. A populating frame measured longer than an
     /// uncached one by about 4 ns for each rect, 3 ns for each chart
     /// primitive and 25 to 29 ns for each text run: by 17 µs for 4,000
@@ -665,10 +665,10 @@ mod tests {
     }
 
     /// The scene's 3,168 segments are one list of that many entries. At the
-    /// seed they are estimated at 16.8 us, over twice what they measured
-    /// ([`PopulationGate::SEED`]): the frame that tessellates the scene
-    /// retains it, at either refresh rate. Only a frame with less of its
-    /// budget left than the estimate leaves it uncached.
+    /// seed they are estimated at 16.8 us, about twice what they measured,
+    /// or more ([`PopulationGate::SEED`]): the frame that tessellates the
+    /// scene retains it, at either refresh rate. Only a frame with less of
+    /// its budget left than the estimate leaves it uncached.
     #[test]
     fn the_heavy_chart_scene_fits_both_budgets_at_the_seed() {
         let mut gate = PopulationGate::default();
