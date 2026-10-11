@@ -141,7 +141,11 @@ pub(super) enum Work {
     /// Dropping what was still retained for a boundary that is populated.
     Release,
     /// Giving a populating slice batches of its own: the split of the
-    /// batch its first primitives coalesced into, where they did.
+    /// batch its first primitives coalesced into, where they did. It is the
+    /// first work a sample holds, and the clock moves on for it before the
+    /// split is made: a sample whose clock starts after the split does not
+    /// hold its time. [`Self::Copies`], the last, moves the clock after the
+    /// recording.
     Split,
     /// Taking a population's blocks and listing its segments.
     Preparation,
