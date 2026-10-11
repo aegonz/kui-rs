@@ -138,11 +138,21 @@ pub(super) fn assert_same_frame(got: &[u8], want: &[u8], context: &str) {
     }
 }
 
-/// [`assert_same_frame`] for a frame composited from a raster snapshot. The
-/// body is blended into the snapshot and the snapshot onto the frame, so an
-/// antialiased edge may come out one step of a channel away from the body
-/// blended onto the frame at once.
-fn assert_same_frame_within_a_step(got: &[u8], want: &[u8], context: &str) {
+/// [`frame_difference`] for a frame composited from a raster snapshot of a
+/// body with antialiased pixels: the pixels that are more than one step of a
+/// channel from `want`.
+///
+/// The capture pass draws the retained vertices with the frame's pipelines,
+/// a whole number of pixels from where the frame draws them, but through a
+/// viewport of its own, and the coverage of an antialiased pixel can round
+/// to the next step there. That is as far as the cause is known. What was
+/// measured, on the four-pipeline body of the base vertex test below, in 60
+/// processes of 12 renderers each: one pixel, (70, 58) at the lower end of
+/// the path's stroke, had green and blue 21 in the frame and in the snapshot
+/// in 55 processes, 21 in the frame and 22 in the snapshot in 3, and 22 in
+/// both in 2. Every renderer of a process drew it the same way, and no other
+/// pixel differed. A body of opaque pixels of one colour is compared exactly.
+pub(super) fn frame_difference_beyond_a_step(got: &[u8], want: &[u8]) -> Option<String> {
     assert_eq!(got.len(), want.len(), "the frames are of one size");
     let width = DRIFT_VIEWPORT.0 as usize;
     let differing: Vec<usize> = got
@@ -156,16 +166,20 @@ fn assert_same_frame_within_a_step(got: &[u8], want: &[u8], context: &str) {
         })
         .map(|(index, _)| index)
         .collect();
-    if let Some(&first) = differing.first() {
-        panic!(
-            "{context}: {} pixels differ by more than a step, the first at ({}, {}): got {:?}, \
-             want {:?}",
-            differing.len(),
-            first % width,
-            first / width,
-            &got[first * 4..first * 4 + 4],
-            &want[first * 4..first * 4 + 4],
-        );
+    let first = *differing.first()?;
+    Some(format!(
+        "{} pixels differ by more than a step, the first at ({}, {}): got {:?}, want {:?}",
+        differing.len(),
+        first % width,
+        first / width,
+        &got[first * 4..first * 4 + 4],
+        &want[first * 4..first * 4 + 4],
+    ))
+}
+
+fn assert_same_frame_within_a_step(got: &[u8], want: &[u8], context: &str) {
+    if let Some(difference) = frame_difference_beyond_a_step(got, want) {
+        panic!("{context}: {difference}");
     }
 }
 
@@ -521,9 +535,11 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
             let start = primitives.len();
             // The subject stands on an opaque backing that reaches past
             // all of it. A snapshot is cut to its body's paint bounds, and
-            // a stroke or an antialiased edge paints a little outside
-            // those of its primitive. The backing shares the rect's
-            // segment.
+            // those leave out what a primitive paints outside its own: a
+            // path's are the box of its points, without its stroke, and an
+            // antialiased edge fades a pixel past them. Composited, a body
+            // that ended in the path would lose that part of the stroke.
+            // The backing shares the rect's segment.
             primitives.push(Primitive::filled_rect(
                 Rect::from_xywh(52.0, 4.0, 36.0, 76.0),
                 Color::rgb(0x20, 0x20, 0x20),
