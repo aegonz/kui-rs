@@ -6624,8 +6624,7 @@ fn a_raster_composite_job_does_not_outlive_a_frame_without_a_main_pass() {
     let mut batches = Vec::new();
     assert!(renderer.emit_raster_cache_composite(
         &slice,
-        crate::layout::Rect::from_xywh(0.0, 0.0, 40.0, 40.0),
-        1.0,
+        [0.0, 0.0],
         UnifiedVertex::NO_CLIP,
         Size::new(width as f32, height as f32),
         &mut batches,
@@ -7305,3 +7304,4 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
 mod block_copies;
 mod boundary_blocks;
 mod population_measure;
+mod snapshot_pixels;

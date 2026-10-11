@@ -184,7 +184,7 @@ impl UnifiedRenderer {
             copies_pending,
             demote_snapshot,
             enqueue_capture,
-            emit_composite_for,
+            emit_composite_at,
         } = self.handle_cache_hit_bookkeeping(slice, body, effective_clip, cache_version);
 
         if stale_entry {
@@ -217,15 +217,8 @@ impl UnifiedRenderer {
         if let Some(job) = enqueue_capture {
             self.scratch_boundary_raster_capture_jobs.push(job);
         }
-        if let Some(paint_bounds) = emit_composite_for
-            && self.emit_raster_cache_composite(
-                slice,
-                paint_bounds,
-                scale_factor,
-                effective_clip,
-                viewport,
-                batches,
-            )
+        if let Some(origin_px) = emit_composite_at
+            && self.emit_raster_cache_composite(slice, origin_px, effective_clip, viewport, batches)
         {
             return true;
         }
@@ -245,8 +238,9 @@ impl UnifiedRenderer {
             let uniform_override = slice
                 .replay_delta
                 .map(|delta| self.boundary_replay_uniform_override(delta, scale_factor, viewport));
-            // Promoted-but-snapshot-missing falls through to the
-            // BoundaryGeometry emission path below.
+            // A promoted boundary whose snapshot is missing, or one that
+            // stands between pixels of where its snapshot was captured,
+            // is drawn from its retained geometry like any other hit.
             if let Some(entry) = self.boundary_geometry_cache.get(&slice.boundary_id) {
                 for segment in &entry.segments {
                     // audit C-020 regression: honor BOTH the
@@ -1017,9 +1011,12 @@ pub(super) struct CacheHitDecision {
     /// Boundary just reached `PROMOTION_THRESHOLD` consecutive cache
     /// hits. Capture job to enqueue.
     enqueue_capture: Option<super::boundary_raster_cache::RasterCaptureJob>,
-    /// Boundary is already promoted AND the snapshot is present in
-    /// `boundary_raster_cache`. Emit a composite for `paint_bounds`.
-    emit_composite_for: Option<crate::layout::Rect>,
+    /// Boundary is already promoted, the snapshot is present in
+    /// `boundary_raster_cache`, and the boundary stands a whole number of
+    /// physical pixels from where it was captured. Emit a composite of the
+    /// snapshot from this physical pixel
+    /// ([`composite_origin`](super::boundary_raster_cache::composite_origin)).
+    emit_composite_at: Option<[f32; 2]>,
 }
 
 /// Note the paint bounds of the body a cache-hit slice shows on its
@@ -1042,10 +1039,10 @@ pub(super) struct CacheHitDecision {
 ///   a slice recorded under a clip holds the primitives that reach into
 ///   it, and no others. A snapshot is a picture of the entry's geometry
 ///   over the bounds of the body of the hit that made it, and the
-///   composite stretches it over the current bounds: over this body's it
-///   would show another part of the capture, or the right part at the
-///   wrong size. The count of hits starts over and `raster_promoted` is
-///   cleared. Returns `true` iff the boundary was promoted.
+///   composite puts it where the current bounds begin: over this body's
+///   it would show another part of the capture, or the right part cut to
+///   the wrong size. The count of hits starts over and `raster_promoted`
+///   is cleared. Returns `true` iff the boundary was promoted.
 ///
 /// Bodies are told apart by where they sit, not by how large they are. A
 /// change of the current bounds that kept their size used to pass for a
@@ -1108,7 +1105,7 @@ impl super::UnifiedRenderer {
             copies_pending: false,
             demote_snapshot: false,
             enqueue_capture: None,
-            emit_composite_for: None,
+            emit_composite_at: None,
         };
 
         let snapshot_present = self.boundary_raster_cache.contains(slice.boundary_id);
@@ -1151,16 +1148,31 @@ impl super::UnifiedRenderer {
         // Wave 1 Phase 6: when the producer pushed primitives unchanged
         // and annotated the slice with a translate-only `replay_delta`,
         // the boundary now stands that far from them. The bounds moved
-        // by the delta become `entry.paint_bounds`, the composite quad's
-        // `dest_rect`, and land the snapshot at the current world
-        // position.
+        // by the delta become `entry.paint_bounds`, which is where the
+        // composite lands the snapshot.
         let captured_bounds = super::paint_bounds_of_primitives(body, Some(&text_measurer));
         if apply_paint_bounds_drift(entry, captured_bounds, slice.replay_delta) {
             decision.demote_snapshot = true;
         }
 
+        let scale_factor = f32::from_bits(cache_version.scale_factor_bits);
         if entry.raster_promoted && snapshot_present {
-            decision.emit_composite_for = entry.paint_bounds;
+            // The snapshot holds whole pixels of the frame its body was
+            // captured in, and is composited only where each of its texels
+            // is a pixel of this frame: a whole number of physical pixels
+            // from there. A hit that stands anywhere else replays the
+            // retained geometry, which draws the body where it is.
+            decision.emit_composite_at =
+                captured_bounds
+                    .zip(entry.paint_bounds)
+                    .and_then(|(captured, now)| {
+                        super::boundary_raster_cache::composite_origin(
+                            captured,
+                            now,
+                            slice.replay_delta,
+                            scale_factor,
+                        )
+                    });
         } else if entry.consecutive_cache_hits
             == crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD
             && !entry.raster_promoted
@@ -1173,27 +1185,27 @@ impl super::UnifiedRenderer {
             // nothing else bounds what a boundary's paint bounds can be.
             && super::boundary_raster_cache::snapshot_fits(
                 capture_bounds,
-                f32::from_bits(cache_version.scale_factor_bits),
+                scale_factor,
                 max_snapshot_side,
             )
         {
             // PF-18: the capture pass draws the entry's retained vertices,
             // and those sit where the boundary was captured.
-            // `entry.paint_bounds` is where the boundary is now, the
-            // composite's destination. As the capture's origin it rendered
-            // the snapshot `replay_delta` away from the content whenever a
+            // `entry.paint_bounds` is where the boundary is now, which the
+            // composite goes by. As the capture's origin it rendered the
+            // snapshot `replay_delta` away from the content whenever a
             // boundary reached the threshold after it had moved: nothing
             // of it when it had moved by more than its size, a shifted
             // part otherwise. The two rects differ by that translation
             // alone (the drift above just set `entry.paint_bounds` to the
-            // moved one), so the snapshot is as large as the composite's
-            // destination.
+            // moved one), and the composite puts the snapshot's pixels as
+            // far from where they were captured.
             decision.enqueue_capture = Some(super::boundary_raster_cache::RasterCaptureJob {
                 boundary_id: slice.boundary_id,
                 capture_id: slice.capture_id,
                 segments: entry.segments.clone(),
                 capture_bounds,
-                scale_factor: f32::from_bits(cache_version.scale_factor_bits),
+                scale_factor,
             });
         }
 
@@ -1205,11 +1217,16 @@ impl super::UnifiedRenderer {
     /// Returns `true` if the composite was emitted, `false` if the
     /// snapshot was unexpectedly missing (caller should fall back to
     /// the per-segment emission).
+    ///
+    /// The snapshot's used texels go on as many physical pixels of the
+    /// frame, from `origin_px` on: a whole pixel, which the caller has
+    /// from
+    /// [`composite_origin`](super::boundary_raster_cache::composite_origin).
+    /// The snapshot is never stretched, and each pixel shows one texel.
     pub(super) fn emit_raster_cache_composite(
         &mut self,
         slice: &crate::render::BoundarySlice,
-        paint_bounds: crate::layout::Rect,
-        scale_factor: f32,
+        origin_px: [f32; 2],
         clip_rect: [f32; 4],
         viewport: crate::layout::Size,
         batches: &mut Vec<DrawBatch>,
@@ -1234,10 +1251,10 @@ impl super::UnifiedRenderer {
         let (texture_bind_group, used_size, snapshot_size) = snapshot_info;
 
         let dest_rect_px = [
-            paint_bounds.left() * scale_factor,
-            paint_bounds.top() * scale_factor,
-            paint_bounds.right() * scale_factor,
-            paint_bounds.bottom() * scale_factor,
+            origin_px[0],
+            origin_px[1],
+            origin_px[0] + used_size.0 as f32,
+            origin_px[1] + used_size.1 as f32,
         ];
 
         // Pre-build the per-frame composite uniform bind group (was
