@@ -166,6 +166,19 @@ pub(super) struct BoundaryGeometryCache {
     /// the snapshot leaves it set: the boundary replays its retained
     /// geometry from then on, and no new snapshot of it is captured.
     pub(super) raster_promoted: bool,
+    /// Set by the hit that reached the promotion threshold when a raster
+    /// snapshot of the body would be longer on a side than a scratch
+    /// texture can be
+    /// ([`snapshot_fits`](super::boundary_raster_cache::snapshot_fits)).
+    /// The boundary is not promoted, and the hits after it replay its
+    /// retained geometry without measuring the body again: that walks
+    /// every command of every stroked path in it
+    /// ([`snapshot_bounds`](super::boundary_raster_cache::snapshot_bounds)).
+    /// Cleared, with `consecutive_cache_hits`, by a hit that shows another
+    /// body. Nothing else changes the answer while the entry lives: the
+    /// scale is part of `version`, and a renderer's scratch textures keep
+    /// their limit.
+    pub(super) too_large_for_a_snapshot: bool,
     /// Where the boundary's body is now, in logical pixels: the paint
     /// bounds of the last slice the entry answered, moved by that slice's
     /// `replay_delta`. A promoted boundary's snapshot is composited as far
@@ -212,6 +225,7 @@ impl BoundaryGeometryCache {
             last_used_frame: frame_counter,
             consecutive_cache_hits: 0,
             raster_promoted: false,
+            too_large_for_a_snapshot: false,
             paint_bounds: None,
             captured_paint_bounds: None,
         }

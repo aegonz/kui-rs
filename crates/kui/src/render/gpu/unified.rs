@@ -781,6 +781,12 @@ pub struct UnifiedRenderer {
     /// that say "composited, not captured again" count them.
     #[cfg(test)]
     boundary_raster_captures: u64,
+    /// How many times a cache hit measured what a boundary's body draws,
+    /// for a raster snapshot of it
+    /// ([`snapshot_bounds`](boundary_raster_cache::snapshot_bounds)). The
+    /// tests that say "measured once" count them.
+    #[cfg(test)]
+    boundary_snapshot_measures: u64,
     /// Main-pass GPU timer (`gpu-timing`). Inert until a surface frame
     /// calls `begin_gpu_timing_frame`.
     #[cfg(feature = "gpu-timing")]

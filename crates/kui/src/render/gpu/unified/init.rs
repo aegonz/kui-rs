@@ -197,6 +197,8 @@ impl UnifiedRenderer {
             boundary_populations: 0,
             #[cfg(test)]
             boundary_raster_captures: 0,
+            #[cfg(test)]
+            boundary_snapshot_measures: 0,
             #[cfg(feature = "gpu-timing")]
             gpu_pass_timer,
             upload_cache: upload_cache::UploadCache::default(),

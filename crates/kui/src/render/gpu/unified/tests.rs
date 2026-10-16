@@ -6125,6 +6125,102 @@ fn a_boundary_too_large_for_a_snapshot_is_not_promoted() {
     }
 }
 
+/// Whether a boundary's snapshot fits a scratch texture is found once, by
+/// the hit that reaches the promotion threshold. A boundary whose snapshot
+/// does not fit replays its retained geometry from then on, and the hits
+/// after it do not measure its body again. What a body draws past its paint
+/// bounds is the stroke of its paths, and measuring that walks every
+/// command of every stroked path in the body
+/// ([`snapshot_bounds`](super::boundary_raster_cache::snapshot_bounds)).
+///
+/// One body is a path stroked one pixel wide with a miter join, whose paint
+/// bounds (its points') give a snapshot as wide as a scratch texture, and
+/// whose stroke, which a miter carries up to `miter_limit` stroke widths
+/// from a point, does not fit: it is measured once. The other is a rect one
+/// pixel wider than a snapshot can be, which is not measured at all: what a
+/// body draws is never smaller than its paint bounds.
+#[test]
+fn a_boundary_too_large_for_a_snapshot_is_measured_once() {
+    use super::boundary_raster_cache::{GEOMETRY_REACH_PX, snapshot_bounds, snapshot_fits};
+    use crate::layout::{Point, Rect};
+    use crate::render::BoundaryCaptureId;
+    use crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD;
+    use crate::render::primitives::{PathCommand, PathPrimitive};
+    use crate::style::{Color, Stroke};
+
+    type Body = fn(f32) -> Vec<Primitive>;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    // Each body begins at x = 20, and `fitting` is the length of one whose
+    // snapshot is as wide as a scratch texture: at one physical pixel to the
+    // logical one it runs from pixel 18 to the reach past its right edge.
+    let stroked_path: Body = |fitting| {
+        vec![Primitive::Path(
+            PathPrimitive::new(vec![
+                PathCommand::MoveTo(Point::new(20.0, 10.0)),
+                PathCommand::LineTo(Point::new(20.0 + fitting, 10.0)),
+                PathCommand::LineTo(Point::new(20.0 + fitting, 20.0)),
+            ])
+            .stroke(Stroke::new(Color::RED, 1.0)),
+        )]
+    };
+    let wide_rect: Body = |fitting| {
+        vec![Primitive::filled_rect(
+            Rect::from_xywh(20.0, 10.0, fitting + 1.0, 10.0),
+            Color::RED,
+        )]
+    };
+    for (label, body, measures) in [
+        ("a path whose stroke does not fit", stroked_path, 1),
+        ("a rect whose paint bounds do not fit", wide_rect, 0),
+    ] {
+        let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+        renderer.set_population_budget(std::time::Duration::MAX);
+        let limit = renderer.scratch_textures.max_dimension();
+        let body = body(limit as f32 - 2.0 * GEOMETRY_REACH_PX);
+        let paint_bounds =
+            super::paint_bounds_of_primitives(&body, None).expect("the body has bounds");
+        assert_eq!(
+            (
+                snapshot_fits(paint_bounds, 1.0, limit),
+                snapshot_fits(snapshot_bounds(&body, paint_bounds), 1.0, limit),
+            ),
+            (measures == 1, false),
+            "{label}: whether its paint bounds and what it draws fit a snapshot"
+        );
+
+        let id = crate::interaction::ElementId::next_unique();
+        let slice = hit_of_capture(id, BoundaryCaptureId::next(), body.len());
+        // The population, the hits up to the threshold, and ten past it.
+        for frame in 0..=u64::from(PROMOTION_THRESHOLD) + 10 {
+            render_drift_frame(&fixture, &mut renderer, &body, &[slice]);
+            let measured = if frame < u64::from(PROMOTION_THRESHOLD) {
+                0
+            } else {
+                measures
+            };
+            assert_eq!(
+                renderer.boundary_snapshot_measures, measured,
+                "{label}, frame {frame}"
+            );
+        }
+        assert!(
+            !renderer.boundary_geometry_cache[&id].raster_promoted,
+            "{label}"
+        );
+        assert_eq!(renderer.boundary_raster_captures, 0, "{label}");
+        assert_eq!(renderer.boundary_populations, 1, "{label}");
+        assert_eq!(
+            errors.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "{label}"
+        );
+    }
+}
+
 // ---------- PF-18: a raster capture renders in the retained vertices' coordinates ----------
 
 /// The pixels a [`DRIFT_VIEWPORT`] frame paints red: how many there are,
