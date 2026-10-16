@@ -326,6 +326,75 @@ fn rebuild_clears_hover_when_rows_change() {
 }
 
 #[test]
+fn every_change_is_content_and_only_a_row_change_resets_hover() {
+    fn outcome(
+        element: &mut MenuViewElement,
+        ctx: &mut BuildContext,
+        row: MenuItem,
+    ) -> RebuildOutcome {
+        MenuView::new(vec![row]).rebuild_outcome(element, ctx)
+    }
+    let env = Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let row = || MenuItem::new("copy", "Copy");
+    let with_icon = || row().icon(crate::composites::MenuIcon::new(|| crate::component::Empty));
+    let with_hint = |key| {
+        row().shortcut(Shortcut::logical(
+            Key::Character(key),
+            Modifiers::primary_shortcut(),
+        ))
+    };
+    let mut element = MenuView::new(vec![row()]).build(&mut ctx);
+    element.hovered_index = Some(0);
+
+    assert_eq!(
+        outcome(&mut element, &mut ctx, row()),
+        RebuildOutcome::NoChange
+    );
+    assert_eq!(
+        outcome(&mut element, &mut ctx, with_icon()),
+        RebuildOutcome::ContentChanged,
+        "the icon column appears"
+    );
+    assert_eq!(
+        outcome(&mut element, &mut ctx, with_icon()),
+        RebuildOutcome::NoChange
+    );
+    assert_eq!(
+        outcome(&mut element, &mut ctx, row()),
+        RebuildOutcome::ContentChanged,
+        "the icon column disappears"
+    );
+    assert_eq!(
+        outcome(&mut element, &mut ctx, with_hint('c')),
+        RebuildOutcome::ContentChanged,
+        "a hint appears"
+    );
+    assert_eq!(
+        outcome(&mut element, &mut ctx, with_hint('x')),
+        RebuildOutcome::ContentChanged,
+        "a hint changes"
+    );
+    assert_eq!(
+        outcome(&mut element, &mut ctx, with_hint('x')),
+        RebuildOutcome::NoChange
+    );
+    assert_eq!(
+        element.hovered_index,
+        Some(0),
+        "an icon or a hint is not a change of the row set"
+    );
+
+    assert_eq!(
+        outcome(&mut element, &mut ctx, MenuItem::new("copy", "Duplicate")),
+        RebuildOutcome::ContentChanged,
+        "a row that changed is content, whatever its hint was"
+    );
+    assert_eq!(element.hovered_index, None);
+}
+
+#[test]
 fn submenu_rows_are_interactive_but_have_no_inline_children() {
     let env = Environment::new();
     let _harness = crate::test_redraw::test_redraw_harness();

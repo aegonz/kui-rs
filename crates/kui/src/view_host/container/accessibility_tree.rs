@@ -410,7 +410,12 @@ impl ViewContainer {
                 return EventOutcome::ignored();
             }
             let outcome = element.perform_accessibility_action(request);
-            super::event_dispatch::route_source_invalidation(element, &outcome, &dirty_registry);
+            let invalidate_captures = super::event_dispatch::route_source_invalidation(
+                element,
+                &outcome,
+                &dirty_registry,
+            );
+            self.invalidate_event_boundaries(invalidate_captures, &path);
             outcome
         };
         if outcome.is_handled() {

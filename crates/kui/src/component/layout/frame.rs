@@ -367,7 +367,7 @@ impl<V: View> View for Frame<V> {
             // Type mismatch - unmount old, build new
             let old = std::mem::replace(
                 &mut element.child,
-                crate::component::ElementNode::from_view(&self.child, ctx),
+                Reconciler::build_settled(&self.child, ctx),
             );
             element.retained.retain_or_unmount(
                 old,
@@ -810,22 +810,17 @@ fn update_dimension_field(
     id: ElementId,
 ) -> bool {
     match (field.as_mut(), old.finite(), new.finite()) {
-        (Some(field), Some(_), Some(new_value)) => field.set_target(
+        (Some(field), Some(_), Some(new_value)) => field.set_target_attaching(
             new_value,
             transaction.effective_animation(AnimationChannel::Layout),
+            scheduler,
+            registry.map(|registry| (registry, id)),
+            crate::frame::Lane::Layout,
+            crate::frame::Activity::Essential,
         ),
         (_, _, Some(new_value)) => {
-            let mut fresh = AnimatedField::new(new_value);
-            if let Some(scheduler) = scheduler {
-                let subscriber = registry.map(|r| (Arc::clone(r), id));
-                fresh.attach_explicit(
-                    scheduler,
-                    subscriber,
-                    crate::frame::Lane::Layout,
-                    crate::frame::Activity::Essential,
-                );
-            }
-            *field = Some(fresh);
+            // An element holds its scheduler from its mount to its unmount.
+            *field = Some(AnimatedField::new(new_value).owner_mounted(scheduler.is_some()));
             true
         }
         _ => field.take().is_some(),
@@ -837,14 +832,14 @@ impl Lifecycle for FrameElement {
         // Width / height animations are layout-affecting: the
         // controller's registration fires on the Layout lane.
         if let Some(field) = self.animated_width.as_mut() {
-            field.attach(
+            field.attach_if_pending(
                 ctx,
                 crate::frame::Lane::Layout,
                 crate::frame::Activity::Essential,
             );
         }
         if let Some(field) = self.animated_height.as_mut() {
-            field.attach(
+            field.attach_if_pending(
                 ctx,
                 crate::frame::Lane::Layout,
                 crate::frame::Activity::Essential,
@@ -916,6 +911,28 @@ mod tests {
     use crate::environment::Environment;
     use crate::lifecycle::MountContext;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn mounting_a_fixed_frame_allocates_no_animation_state() {
+        use crate::alloc_counter::AllocSnapshot;
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut ctx = h.build_context(&env);
+        let mut frame = Frame::new(Empty).width(20.0).height(30.0).build(&mut ctx);
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), h.scheduler.clone())
+            .with_dirty_registry(h.registry.clone());
+        mount.set_current_element_id(Some(frame.id));
+        let before = AllocSnapshot::current_thread();
+        Lifecycle::on_mount(&mut frame, &mut mount);
+        let delta = AllocSnapshot::current_thread().delta_since(before);
+        eprintln!(
+            "Frame mount: {} allocations, {} bytes",
+            delta.allocs, delta.alloc_bytes
+        );
+        assert!(!frame.animated_width.as_ref().unwrap().is_attached());
+        assert!(!frame.animated_height.as_ref().unwrap().is_attached());
+        assert_eq!(delta.allocs, 0);
+    }
 
     #[derive(Clone, Copy)]
     struct ProposalProbe {
@@ -1092,6 +1109,34 @@ mod tests {
         // Layout lane.
         assert_eq!(scheduler.registration_stats().firing(), 1);
         assert_eq!(scheduler.registration_stats().layout, 1);
+    }
+
+    // A width that appears while the frame is on screen is laid out with it.
+    // A later animated change that nothing can run lands at once: held for a
+    // replay, it would restart from a width the screen has already left.
+    #[tokio::test]
+    async fn a_width_that_appears_on_a_mounted_frame_holds_no_replay() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut ctx = h.build_context(&env);
+        let mut element = Frame::new(Empty).build(&mut ctx);
+        let mut mount_ctx =
+            MountContext::new(tokio::runtime::Handle::current(), h.scheduler.clone());
+        crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
+        Frame::new(Empty)
+            .width(40.0)
+            .rebuild(&mut element, &mut ctx);
+
+        element.scheduler = None;
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        Frame::new(Empty)
+            .width(80.0)
+            .rebuild(&mut element, &mut ctx);
+        let field = element.animated_width.as_ref().expect("field");
+        assert_eq!(field.value(), 80.0);
+        assert!(!field.is_animating());
     }
 
     fn mounted_animating_frame(

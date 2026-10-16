@@ -37,6 +37,14 @@ static LAYOUT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 /// counterpart of [`LAYOUT_CACHE_HITS`]; same always-on contract.
 static LAYOUT_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Misses recorded on this thread. The test harness runs each test on
+    /// its own thread, so a difference of this count holds only the layouts
+    /// the reading test ran itself, whatever the tests beside it lay out.
+    static THREAD_CACHE_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Read the current global hit count. Monotonically increasing across
 /// the process lifetime; useful for steady-state regression tests that
 /// compare a before/after delta.
@@ -51,6 +59,12 @@ pub fn cache_hit_count() -> u64 {
 #[must_use]
 pub fn cache_miss_count() -> u64 {
     LAYOUT_CACHE_MISSES.load(Ordering::Relaxed)
+}
+
+/// Misses recorded on the calling thread. See [`THREAD_CACHE_MISSES`].
+#[cfg(test)]
+pub(crate) fn thread_cache_miss_count() -> u64 {
+    THREAD_CACHE_MISSES.get()
 }
 
 /// Reset the global hit/miss counters. Test-only convenience for
@@ -84,6 +98,8 @@ pub fn record_cache_hit() {
 #[inline]
 pub fn record_cache_miss() {
     LAYOUT_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_CACHE_MISSES.set(THREAD_CACHE_MISSES.get() + 1);
     crate::metrics::metrics().inc_layout_cache_miss();
 }
 

@@ -197,7 +197,7 @@ impl Reconciler {
     #[inline]
     pub fn force_full_tree_reconcile(&mut self) {
         if let Some(root) = &mut self.root {
-            Self::mark_tree_dirty(root.root_mut());
+            Self::mark_tree_dirty_revoking_captures(root.root_mut());
             self.full_tree_description_forced = true;
         }
     }
@@ -209,6 +209,51 @@ impl Reconciler {
         }
         for child in element.children_mut() {
             Self::mark_tree_dirty(child.as_mut());
+        }
+    }
+
+    /// [`Self::mark_tree_dirty`] for a forced pass: every repaint boundary on
+    /// the way also loses its capture.
+    ///
+    /// A global description input can change what a subtree paints while every
+    /// authored view still compares equal, so a boundary cannot learn of it
+    /// from its child's rebuild. Nor can it rely on the forced pass reaching
+    /// it: a container that describes its children outside that pass (a
+    /// virtual grid reconciling retained cells while it lays out) rebuilds the
+    /// boundary under a context that does not say the pass was forced, and
+    /// that rebuild clears the mark set here. Revoking at the mark means no
+    /// capture taken before the change is replayed after it, whoever rebuilds
+    /// the boundary and whenever.
+    fn mark_tree_dirty_revoking_captures(element: &mut dyn AnyElement) {
+        crate::composites::RepaintBoundaryElement::revoke_capture_of(element);
+        if let Some(flags) = element.dirty_flags_mut() {
+            flags.mark_rebuild();
+        }
+        for child in element.children_mut() {
+            Self::mark_tree_dirty_revoking_captures(child.as_mut());
+        }
+    }
+
+    /// Clear the rebuild marks a subtree is born with.
+    ///
+    /// Every element is born marked for rebuild, which makes the pass that
+    /// mounts a root visit the whole tree once. A child a container builds
+    /// later owes no such visit, whether the container builds it from the
+    /// view it is being reconciled with (a list row, a slot whose view
+    /// switched its element type) or while it lays out (a virtual grid
+    /// realizing a cell): `build` wires the child's subscriptions and
+    /// describes it from the very view a rebuild would compare it with. The
+    /// container settles the fresh subtree instead. Marks left on it would
+    /// keep every ancestor marked until a later pass happened to walk that
+    /// path, and a repaint boundary above or inside would see pending
+    /// rebuild work each time it renders and never replay its capture.
+    pub(crate) fn settle_built_tree(element: &mut dyn AnyElement) {
+        if let Some(flags) = element.dirty_flags_mut() {
+            flags.clear_rebuild();
+            flags.set_descendant_dirty(false);
+        }
+        for child in element.children_mut() {
+            Self::settle_built_tree(child.as_mut());
         }
     }
 
@@ -486,17 +531,29 @@ impl Reconciler {
     /// [`Self::force_full_tree_reconcile`] blanket, scoped to a subscriber
     /// subtree.
     ///
-    /// Returns whether anything in this subtree was marked (an id from
-    /// `dirty_ids` was found on an element with dirty-flag tracking).
+    /// An element that keeps no dirty flags is found all the same: it is
+    /// rebuilt whenever a pass reaches it, and the aggregate set on its
+    /// ancestors here is what brings the pass to it. Its subtree is left
+    /// unmarked. The elements that keep no flags and mark themselves (a
+    /// scroll view or a virtual grid when a scroll run comes to rest, a
+    /// popup or a modal when its visibility is written) describe their
+    /// children from the view their parent hands them, not from the source
+    /// that marked them, so the dirty-skip below them discards nothing; and
+    /// a virtual grid's children are the cells it retains, which nothing
+    /// describes again until the grid windows them, so a mark set on them
+    /// here would stay and stop every boundary in a cell from replaying.
+    ///
+    /// Returns whether an id from `dirty_ids` was found in this subtree.
     /// The missed-id fallback in
     /// [`Self::mark_dirty_from_set_with_roots`] keys its index
     /// re-collect on this: `false` means every missed id is absent from
-    /// the tree (or un-markable), so rebuilding the index could not
-    /// serve it any better (audit G5).
+    /// the tree, so rebuilding the index could not serve it any better
+    /// (audit G5).
     fn mark_dirty_in_tree(element: &mut dyn AnyElement, dirty_ids: &FxHashSet<ElementId>) -> bool {
         // Check if this element is in the dirty set
         let id = element.element_id();
-        if dirty_ids.contains(&id) && element.dirty_flags_mut().is_some() {
+        let found = dirty_ids.contains(&id);
+        if found && element.dirty_flags_mut().is_some() {
             Self::mark_tree_dirty(element);
             return true;
         }
@@ -511,7 +568,7 @@ impl Reconciler {
             flags.mark_descendant_dirty();
         }
 
-        child_dirty
+        found || child_dirty
     }
 
     /// Apply pending paint-only dirty marks to the element tree without
@@ -602,20 +659,19 @@ impl Reconciler {
     ///
     /// Returns `(any_found, nodes_visited)`: the find/absent
     /// discrimination feeds the G5-style index-recollect decision, the
-    /// visit count feeds the I2 instrumentation.
+    /// visit count feeds the I2 instrumentation. An element that keeps no
+    /// dirty flags counts as found: it is painted whenever its parent
+    /// paints, and the aggregate set on its ancestors here is what a
+    /// repaint boundary above it reads before replaying a capture.
     fn mark_paint_only_in_tree(
         element: &mut dyn AnyElement,
         paint_ids: &FxHashSet<ElementId>,
     ) -> (bool, u64) {
         let id = element.element_id();
-        let self_dirty = if paint_ids.contains(&id)
-            && let Some(flags) = element.dirty_flags_mut()
-        {
+        let self_dirty = paint_ids.contains(&id);
+        if self_dirty && let Some(flags) = element.dirty_flags_mut() {
             flags.mark_paint();
-            true
-        } else {
-            false
-        };
+        }
 
         let mut child_dirty = false;
         let mut visited = 1u64;
@@ -1211,7 +1267,7 @@ impl Reconciler {
         if matched {
             return outcome;
         }
-        let old = std::mem::replace(child, view.build_any(ctx));
+        let old = std::mem::replace(child, Self::build_settled(view, ctx));
         retained.retain_or_unmount(
             old,
             child_bounds,
@@ -1219,6 +1275,14 @@ impl Reconciler {
             &ctx.lifecycle_context(),
         );
         RebuildOutcome::StructureChanged
+    }
+
+    /// Build a child from `view` for a parent that is being reconciled, and
+    /// settle it. See [`Self::settle_built_tree`].
+    pub(crate) fn build_settled(view: &dyn AnyView, ctx: &mut BuildContext) -> ElementNode {
+        let mut node = view.build_any(ctx);
+        Self::settle_built_tree(node.as_mut());
+        node
     }
 
     /// Reconcile a type-erased view, returning the rich

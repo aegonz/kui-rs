@@ -40,6 +40,14 @@ struct FanTree {
 /// wipe the build-time paint flags with the full clear so every test
 /// starts from a paint-clean tree.
 fn warmed_fan_tree(env: &Environment) -> FanTree {
+    warmed_fan_tree_with_flagless_leaf(env, None)
+}
+
+/// [`warmed_fan_tree`] whose leaf at `flagless` keeps no dirty flags.
+fn warmed_fan_tree_with_flagless_leaf(
+    env: &Environment,
+    flagless: Option<(usize, usize)>,
+) -> FanTree {
     let harness = crate::test_redraw::test_redraw_harness();
     let mut ctx = harness.build_context(env);
     let mut mount_ctx = test_mount_context();
@@ -51,14 +59,23 @@ fn warmed_fan_tree(env: &Environment) -> FanTree {
 
     let mids: Vec<Box<dyn AnyView>> = leaf_ids
         .iter()
-        .map(|ids| {
+        .enumerate()
+        .map(|(mid, ids)| {
             let leaves: Vec<Box<dyn AnyView>> = ids
                 .iter()
-                .map(|id| {
-                    Box::new(ReactiveView {
-                        value: 1,
-                        id: Some(*id),
-                    }) as Box<dyn AnyView>
+                .enumerate()
+                .map(|(leaf, id)| {
+                    if flagless == Some((mid, leaf)) {
+                        Box::new(FlaglessView {
+                            id: *id,
+                            rebuilds: Arc::default(),
+                        }) as Box<dyn AnyView>
+                    } else {
+                        Box::new(ReactiveView {
+                            value: 1,
+                            id: Some(*id),
+                        }) as Box<dyn AnyView>
+                    }
                 })
                 .collect();
             Box::new(VStack::new(leaves)) as Box<dyn AnyView>
@@ -134,6 +151,60 @@ fn paint_only_mark_visits_path_not_tree() {
         !root_flags.needs_rebuild && !root_flags.descendant_dirty,
         "paint-only mark must not touch the rebuild axis"
     );
+}
+
+// An element that keeps no dirty flags is painted whenever its parent paints,
+// so a paint mark on it has no flag to set. What the mark owes is the paint
+// aggregate on the path above the element: a repaint boundary there reads it
+// before it replays a capture. The mark is served by the cached path like any
+// other, and the scoped clear resets what it set.
+#[test]
+fn a_paint_mark_on_an_element_without_dirty_flags_aggregates_along_its_path() {
+    for stale_path in [false, true] {
+        let env = Environment::new();
+        let at = (FAN / 2, FAN / 2);
+        let FanTree {
+            mut reconciler,
+            leaf_ids,
+        } = warmed_fan_tree_with_flagless_leaf(&env, Some(at));
+        let target = leaf_ids[at.0][at.1];
+
+        reconciler.apply_paint_only(&set_of(leaf_ids[0][0]));
+        reconciler.clear_paint_flags_scoped();
+        if stale_path {
+            reconciler
+                .root_mut()
+                .unwrap()
+                .children_mut()
+                .swap(at.0, FAN - 1);
+        }
+
+        let index_rebuilds = reconciler.dirty_path_rebuild_invocations();
+        let before = reconciler.paint_mark_visits();
+        reconciler.apply_paint_only(&set_of(target));
+        let visits = reconciler.paint_mark_visits() - before;
+
+        let root = reconciler.root().unwrap();
+        assert!(
+            root.dirty_flags().descendant_needs_paint,
+            "stale path: {stale_path}"
+        );
+        let mid = if stale_path { FAN - 1 } else { at.0 };
+        assert!(root.children()[mid].dirty_flags().descendant_needs_paint);
+        if stale_path {
+            assert_eq!(
+                reconciler.dirty_path_rebuild_invocations() - index_rebuilds,
+                1,
+                "a live id behind a stale path re-collects the index once"
+            );
+        } else {
+            assert!(visits <= 16, "visited {visits} nodes of ~{TREE_NODES}");
+            assert_eq!(reconciler.dirty_path_rebuild_invocations(), index_rebuilds);
+        }
+
+        reconciler.clear_paint_flags_scoped();
+        assert_paint_clean(reconciler.root().unwrap(), "after the scoped clear");
+    }
 }
 
 #[test]

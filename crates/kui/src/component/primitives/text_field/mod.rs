@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::accessibility::AccessibilityRole;
 use crate::app::{ClipboardError, ClipboardService};
 use crate::component::context::LayoutCtx;
+use crate::component::dirty::DirtyFlags;
 use crate::component::traits::{
     Accessible, CommandProvider, Element, EventContext, EventHandler, EventOutcome, Focusable,
     InputEvent, Lifecycle,
@@ -149,7 +150,9 @@ impl EventHandler for TextFieldElement {
             // element only handles the press here.
             InputEvent::Keyboard { event, .. } => {
                 let result = self.handle_keyboard(event);
-                if result.needs_redraw() && !result.needs_layout() {
+                if result.needs_layout() {
+                    self.see_value_measured_by_event();
+                } else if result.needs_redraw() {
                     self.ensure_caret_visible(self.content_width_for_size(bounds.size));
                 }
                 result
@@ -157,7 +160,13 @@ impl EventHandler for TextFieldElement {
             InputEvent::ImeComposition {
                 preedit, cursor, ..
             } => self.handle_ime_composition(preedit.clone(), *cursor),
-            InputEvent::ImeCommit { text, .. } => self.handle_ime_commit(text),
+            InputEvent::ImeCommit { text, .. } => {
+                let result = self.handle_ime_commit(text);
+                if result.needs_layout() {
+                    self.see_value_measured_by_event();
+                }
+                result
+            }
             InputEvent::ImeEnabled { .. } => EventOutcome::ignored(),
             InputEvent::ImeDisabled { .. } => {
                 if self.clear_ime_composition() {
@@ -225,6 +234,11 @@ const BOOTSTRAP_EYE_SLASH_FILL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000
 /// Element backing [`TextField`].
 pub struct TextFieldElement {
     id: ElementId,
+    /// Lets a write to the value or to the focus state mark this field: the
+    /// reconcile that follows reaches it, the field is measured again and a
+    /// repaint boundary above it takes a new capture. A subscriber without
+    /// flags cannot be marked.
+    dirty: DirtyFlags,
     value: Binding<String>,
     value_dependency: DirectDependency,
     placeholder: String,
@@ -775,6 +789,15 @@ impl TextFieldElement {
         }
     }
 
+    /// Takes the bound value as the one this field has seen. An event whose
+    /// outcome asks for layout has the field measured by that layout, so the
+    /// reconcile woken by the write of the same event has no change to report
+    /// and the container does no tree-wide work for the edit a second time.
+    /// An edit that asks for no layout is left for that reconcile to report.
+    fn see_value_measured_by_event(&mut self) {
+        self.last_value = self.value.try_get().unwrap_or_default();
+    }
+
     fn set_ime_composition(&mut self, preedit: String, cursor: Option<(usize, usize)>) -> bool {
         let cursor = cursor.map(|(start, end)| {
             let len = preedit.len();
@@ -1244,6 +1267,14 @@ impl Element for TextFieldElement {
 
     fn element_id(&self) -> ElementId {
         self.id
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
     }
 
     fn ceilings_axis(&self, axis: Axis) -> bool {

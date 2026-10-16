@@ -72,6 +72,20 @@ fn poll_once<F: Future>(future: &mut F) -> Option<F::Output> {
     }
 }
 
+/// A targeted controller's registration marks the element its first run
+/// named. A later run that names none would leave that element unmarked at
+/// rest, so debug builds refuse it.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "names the element its first run named")]
+fn a_run_that_names_another_element_than_the_first_is_refused() {
+    let (binding, _) = make_scheduler();
+    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Ambient);
+    let element = ElementId::new();
+    drop(controller.animate_to_targeted(1.0, linear(Duration::from_millis(100)), element));
+    drop(controller.animate_to(0.0, linear(Duration::from_millis(100))));
+}
+
 #[test]
 fn animate_to_accepts_resolved_spec() {
     let (binding, t0) = make_scheduler();

@@ -445,13 +445,13 @@ pub(crate) fn keyed_tuple_reconcile(
                     ctx.transaction(),
                     &ctx.lifecycle_context(),
                 );
-                new_children.push(view.build_any(ctx));
+                new_children.push(Reconciler::build_settled(*view, ctx));
                 any_changed = true;
                 any_replaced = true;
                 outcome = RebuildOutcome::StructureChanged;
             }
         } else {
-            new_children.push(view.build_any(ctx));
+            new_children.push(Reconciler::build_settled(*view, ctx));
             any_changed = true;
             any_replaced = true;
             outcome = RebuildOutcome::StructureChanged;
@@ -492,6 +492,14 @@ pub(crate) fn keyed_tuple_reconcile(
         any_replaced,
         reordered,
         outcome,
+    }
+}
+
+/// Settle the children a tuple built again because its child count changed.
+/// See [`Reconciler::settle_built_tree`].
+fn settle_built(elements: &mut [ElementNode]) {
+    for element in elements {
+        Reconciler::settle_built_tree(element.as_mut());
     }
 }
 
@@ -554,6 +562,7 @@ impl<V: View> ViewTuple for (V,) {
                 );
             }
             *elements = self.build_all(ctx);
+            settle_built(elements);
             return RebuildResult::all_replaced();
         }
 
@@ -573,7 +582,7 @@ impl<V: View> ViewTuple for (V,) {
 
         if !type_matched {
             // Type mismatch - replace this child
-            let old = std::mem::replace(&mut elements[0], self.0.build_any(ctx));
+            let old = std::mem::replace(&mut elements[0], Reconciler::build_settled(&self.0, ctx));
             retained.retain_or_unmount(
                 old,
                 previous_bounds.first().copied().unwrap_or(Rect::ZERO),
@@ -630,6 +639,7 @@ macro_rules! impl_view_tuple {
                         );
                     }
                     *elements = self.build_all(ctx);
+                    settle_built(elements);
                     return RebuildResult::all_replaced();
                 }
 
@@ -671,7 +681,7 @@ macro_rules! impl_view_tuple {
                         // Type mismatch - replace this child
                         let old = std::mem::replace(
                             &mut elements[$idx],
-                            self.$idx.build_any(ctx)
+                            Reconciler::build_settled(&self.$idx, ctx)
                         );
                         retained.retain_or_unmount(
                             old,
@@ -750,6 +760,7 @@ impl ViewTuple for Vec<Box<dyn super::traits::AnyView>> {
                 );
             }
             *elements = self.build_all(ctx);
+            settle_built(elements);
             return RebuildResult::all_replaced();
         }
 
@@ -784,7 +795,7 @@ impl ViewTuple for Vec<Box<dyn super::traits::AnyView>> {
 
             if !type_matched {
                 // Type mismatch - replace this child
-                let old = std::mem::replace(element, view.build_any(ctx));
+                let old = std::mem::replace(element, Reconciler::build_settled(view.as_ref(), ctx));
                 retained.retain_or_unmount(
                     old,
                     previous_bounds.get(index).copied().unwrap_or(Rect::ZERO),

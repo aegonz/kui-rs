@@ -229,7 +229,10 @@ impl<Content: View> View for DynamicShaderEffect<Content> {
         let child_outcome = if matched {
             child_outcome
         } else {
-            let old = std::mem::replace(&mut element.child, self.content.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.child,
+                Reconciler::build_settled(&self.content, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds[0],

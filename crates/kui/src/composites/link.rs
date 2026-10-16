@@ -14,8 +14,8 @@
 //!
 //! # Visuals
 //!
-//! Defaults: accent-blue text with an underline. Override with [`Link::style`]
-//! or [`Link::color`].
+//! Defaults: accent-blue text with an underline. Override with [`Link::color`],
+//! [`Link::underline`] or [`Link::font_size`].
 
 use std::sync::Arc;
 
@@ -133,8 +133,6 @@ pub struct LinkElement {
     on_open: Option<OnOpenFn>,
     disabled: bool,
     focused: Binding<bool>,
-    focus_visible: Binding<bool>,
-    hovered: Binding<bool>,
     children: [ElementNode; 1],
     child_bounds: [Rect; 1],
     child_size: Size,
@@ -177,16 +175,12 @@ impl View for Link {
 
     fn build(&self, ctx: &mut BuildContext) -> Self::Element {
         let id = ElementId::new();
+        // The link paints its label only, with no focus ring and no hover
+        // state; its focus feeds the accessibility node.
         let InteractionBindings {
-            hovered: Some(hovered),
             focused: Some(focused),
-            focus_visible: Some(focus_visible),
             ..
-        } = InteractionBindings::builder(ctx, id)
-            .hovered()
-            .focused()
-            .focus_visible()
-            .build()
+        } = InteractionBindings::builder(ctx, id).focused().build()
         else {
             unreachable!("requested slots are always populated by the builder")
         };
@@ -198,8 +192,6 @@ impl View for Link {
             on_open: self.on_open.clone(),
             disabled: self.disabled,
             focused,
-            focus_visible,
-            hovered,
             children: [child],
             child_bounds: [Rect::ZERO],
             child_size: Size::ZERO,
@@ -385,28 +377,17 @@ impl Accessible for LinkElement {
 impl EventHandler for LinkElement {
     fn on_event(&mut self, event: &InputEvent, ctx: &EventContext, bounds: Rect) -> EventOutcome {
         match event {
-            InputEvent::FocusGained { visible, .. } => {
+            InputEvent::FocusGained { .. } => {
                 self.focused.set(true);
-                self.focus_visible.set(*visible);
                 EventOutcome::handled()
             }
             InputEvent::FocusLost { .. } => {
                 self.focused.set(false);
-                self.focus_visible.set(false);
                 EventOutcome::handled()
             }
-            InputEvent::FocusVisibilityChanged { visible, .. } => {
-                self.focus_visible.set(*visible);
-                EventOutcome::handled()
-            }
-            InputEvent::PointerEntered { .. } => {
-                self.hovered.set(true);
-                EventOutcome::handled()
-            }
-            InputEvent::MouseLeft { .. } => {
-                self.hovered.set(false);
-                EventOutcome::handled()
-            }
+            InputEvent::FocusVisibilityChanged { .. }
+            | InputEvent::PointerEntered { .. }
+            | InputEvent::MouseLeft { .. } => EventOutcome::handled(),
             _ if self.disabled => EventOutcome::ignored(),
             InputEvent::MouseButton {
                 button,

@@ -157,7 +157,7 @@ fn reconcile_child<V: View>(
         ctx.runtime_context()
             .expect("Toolbar reconcile_child requires runtime"),
     );
-    *element = ElementNode::from_view(view, ctx);
+    *element = Reconciler::build_settled(view, ctx);
     crate::component::RebuildOutcome::StructureChanged
 }
 

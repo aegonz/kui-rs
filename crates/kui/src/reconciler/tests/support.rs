@@ -287,6 +287,58 @@ impl Element for DirtyTrackingElement {
     }
 }
 
+/// A view whose element keeps no dirty flags and counts its rebuilds. Its one
+/// child keeps flags.
+pub(super) struct FlaglessView {
+    pub(super) id: ElementId,
+    pub(super) rebuilds: Arc<AtomicU32>,
+}
+
+pub(super) struct FlaglessElement {
+    id: ElementId,
+    child: [ElementNode; 1],
+}
+
+impl FlaglessView {
+    const CHILD: ReactiveView = ReactiveView { value: 1, id: None };
+}
+
+impl View for FlaglessView {
+    type Element = FlaglessElement;
+
+    fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+        FlaglessElement {
+            id: self.id,
+            child: [ElementNode::new(Self::CHILD.build(ctx))],
+        }
+    }
+
+    fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        self.rebuilds.fetch_add(1, Ordering::Relaxed);
+        Reconciler::reconcile_any(&Self::CHILD, element.child[0].as_mut(), ctx).0
+    }
+}
+
+impl Element for FlaglessElement {
+    fn layout(&mut self, _constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+        Size::ZERO
+    }
+
+    fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+    fn children(&self) -> &[ElementNode] {
+        &self.child
+    }
+
+    fn children_mut(&mut self) -> &mut [ElementNode] {
+        &mut self.child
+    }
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+}
+
 // --- Test fakes moved from dirty_propagation.rs (Reactive pair) ---
 pub(super) struct ReactiveElement {
     pub(super) id: ElementId,

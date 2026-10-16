@@ -375,3 +375,205 @@ fn on_change_does_not_fire_on_programmatic_set() {
 
     assert!(captured.lock().is_empty());
 }
+
+fn mounted_field(element: &dyn crate::component::AnyElement) -> Option<&TextFieldElement> {
+    element.as_any().downcast_ref().or_else(|| {
+        element
+            .children()
+            .iter()
+            .find_map(|child| mounted_field(child.as_ref()))
+    })
+}
+
+/// The field subscribes to its value so that a write from anywhere rebuilds
+/// it and measures it again: its size and its caret offsets follow the text.
+#[test]
+fn a_write_to_the_value_from_outside_rebuilds_the_field_and_measures_it_again() {
+    use crate::view_host::{ViewContainer, ViewFactory};
+
+    let value = test_binding("");
+    let described = value.clone();
+    let factory: ViewFactory =
+        Box::new(move || Box::new(crate::HStack::new((TextField::new(described),))));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut container = ViewContainer::new(
+        factory,
+        runtime.handle().clone(),
+        crate::app::wake::WakeSlot::new(),
+    );
+    container.resize(Size::new(300.0, 100.0));
+    container.rebuild();
+    container.layout();
+    let field = mounted_field(container.reconciler().root().unwrap()).unwrap();
+    assert_eq!(field.caret_offsets.len(), 1);
+    let full = container.full_relayout_passes();
+
+    value.set("abc".to_string());
+    container.rebuild();
+    container.layout();
+
+    let root = container.reconciler().root().unwrap();
+    let field = mounted_field(root).unwrap();
+    assert_eq!(field.last_value, "abc", "the write rebuilds the field");
+    assert_eq!(field.caret_offsets.len(), 4, "the field is measured again");
+    assert!(!root.any_dirty(), "the rebuild leaves the tree clean");
+    assert_eq!(
+        container.full_relayout_passes(),
+        full,
+        "a value is content: only the path to the field is laid out"
+    );
+}
+
+fn paints_text(primitives: &[Primitive], expected: &str) -> bool {
+    primitives.iter().any(|primitive| match primitive {
+        Primitive::Text(text) => &*text.content == expected,
+        Primitive::Group(group) => paints_text(&group.primitives, expected),
+        _ => false,
+    })
+}
+
+/// A capture taken before a write to the value does not show the value. The
+/// write marks the field, and with it every boundary above the field.
+#[test]
+fn a_write_to_the_value_from_outside_is_painted_inside_a_repaint_boundary() {
+    use crate::composites::RepaintBoundary;
+    use crate::view_host::{ViewContainer, ViewFactory};
+
+    let value = test_binding("before");
+    let described = value.clone();
+    let factory: ViewFactory = Box::new(move || {
+        Box::new(RepaintBoundary::new(crate::HStack::new((TextField::new(
+            described,
+        ),))))
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut container = ViewContainer::new(
+        factory,
+        runtime.handle().clone(),
+        crate::app::wake::WakeSlot::new(),
+    );
+    container.resize(Size::new(300.0, 100.0));
+    container.rebuild();
+    container.layout();
+    let capture = {
+        let recorded = container.render_recorded();
+        assert!(paints_text(recorded.primitives(), "before"));
+        recorded.boundary_slices()[0].capture_id
+    };
+
+    value.set("after".to_string());
+    container.rebuild();
+    container.layout();
+
+    let recorded = container.render_recorded();
+    assert!(
+        paints_text(recorded.primitives(), "after"),
+        "the frame after the write shows the written value"
+    );
+    assert_ne!(recorded.boundary_slices()[0].capture_id, capture);
+}
+
+/// A keystroke asks for layout through its own event outcome, and that
+/// layout measures the field. The reconcile its write wakes has nothing left
+/// to report. An edit that asks for no layout is reported by the reconcile,
+/// which is then the only thing that measures the field again.
+#[test]
+fn an_edit_that_asked_for_layout_is_not_reported_again_by_the_reconcile() {
+    use crate::accessibility::AccessibilityActionRequest;
+    use crate::component::traits::Accessible;
+
+    let binding = test_binding("");
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = _harness.build_context(&env);
+    let mut element = TextField::new(binding.clone()).build(&mut ctx);
+    focus(&element);
+    let bounds = Rect::from_xywh(0.0, 0.0, 100.0, 40.0);
+    let mut reported =
+        |element: &mut TextFieldElement| TextField::new(binding.clone()).rebuild(element, &mut ctx);
+
+    let typed = element.on_event(
+        &key_event(Key::Character('a'), Some("a")),
+        &EventContext::test_default(),
+        bounds,
+    );
+    assert!(typed.needs_layout());
+    assert!(!reported(&mut element), "a keystroke is not reported again");
+
+    let committed = element.on_event(&ime_commit("b"), &EventContext::test_default(), bounds);
+    assert!(committed.needs_layout());
+    assert!(
+        !reported(&mut element),
+        "an IME commit is not reported again"
+    );
+
+    binding.set("written from outside".to_string());
+    assert!(reported(&mut element), "a write from outside is reported");
+
+    let dictated = element
+        .perform_accessibility_action(&AccessibilityActionRequest::SetValue("said".to_string()));
+    assert_eq!(binding.unwrap_get(), "said");
+    assert!(!dictated.needs_layout());
+    assert!(
+        reported(&mut element),
+        "an edit that asked for no layout is reported"
+    );
+}
+
+/// A keystroke the reconcile does not report is still measured and painted:
+/// the layout its own event asked for measures the field, and the boundary
+/// above the field takes a new capture.
+#[test]
+fn a_typed_keystroke_is_measured_and_painted_inside_a_repaint_boundary() {
+    use crate::composites::RepaintBoundary;
+    use crate::view_host::{ViewContainer, ViewFactory};
+
+    let value = test_binding("");
+    let described = value.clone();
+    let focus = FocusState::new();
+    let described_focus = focus.clone();
+    let factory: ViewFactory = Box::new(move || {
+        Box::new(RepaintBoundary::new(crate::HStack::new((TextField::new(
+            described.clone(),
+        )
+        .focus_state(described_focus.clone()),))))
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut container = ViewContainer::new(
+        factory,
+        runtime.handle().clone(),
+        crate::app::wake::WakeSlot::new(),
+    );
+    container.resize(Size::new(300.0, 100.0));
+    container.rebuild();
+    container.layout();
+    focus.request_focus();
+    container.rebuild();
+    container.layout();
+    assert!(focus.is_focused());
+    let capture = container.render_recorded().boundary_slices()[0].capture_id;
+
+    let _ = container.handle_input_outcome(key_event(Key::Character('a'), Some("a")));
+    container.rebuild();
+    container.layout();
+
+    let root = container.reconciler().root().unwrap();
+    let field = mounted_field(root).unwrap();
+    assert_eq!(field.caret_offsets.len(), 2, "the field is measured again");
+    assert!(!root.any_dirty(), "the rebuild leaves the tree clean");
+    let recorded = container.render_recorded();
+    assert!(
+        paints_text(recorded.primitives(), "a"),
+        "the frame after the keystroke shows the typed value"
+    );
+    assert_ne!(recorded.boundary_slices()[0].capture_id, capture);
+}

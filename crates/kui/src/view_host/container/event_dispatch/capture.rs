@@ -52,7 +52,9 @@ impl ViewContainer {
                 .with_current_opt(Some(elem_id))
                 .with_session_requests(request_writer);
             let outcome = { elem.on_event(event, &target_ctx, bounds) };
-            super::route_source_invalidation(elem, &outcome, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(elem, &outcome, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, &capture_path);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
                 Some(elem_id),
@@ -192,7 +194,8 @@ impl ViewContainer {
         }
         let ctx = synthetic_target_ctx(Some(id), request_writer);
         let result = elem.on_event(event, &ctx, bounds);
-        super::route_source_invalidation(elem, &result, &dirty_registry);
+        let invalidate_captures = super::route_source_invalidation(elem, &result, &dirty_registry);
+        self.invalidate_event_boundaries(invalidate_captures, &path);
         #[cfg(any(test, feature = "test-introspection"))]
         self.record_dispatch(
             Some(id),
@@ -230,9 +233,13 @@ impl ViewContainer {
                     timestamp: EventTimestamp::now(),
                 };
                 let mouse_left_result = elem.on_event(&mouse_left, &ctx, bounds);
-                super::route_source_invalidation(elem, &mouse_left_result, &dirty_registry);
+                let first_invalidate_captures =
+                    super::route_source_invalidation(elem, &mouse_left_result, &dirty_registry);
                 let capture_lost_result = elem.on_event(&capture_lost, &ctx, bounds);
-                super::route_source_invalidation(elem, &capture_lost_result, &dirty_registry);
+                let invalidate_captures =
+                    super::route_source_invalidation(elem, &capture_lost_result, &dirty_registry)
+                        || first_invalidate_captures;
+                self.invalidate_event_boundaries(invalidate_captures, &path);
                 #[cfg(any(test, feature = "test-introspection"))]
                 {
                     self.record_dispatch(
@@ -356,7 +363,9 @@ impl ViewContainer {
                 timestamp: EventTimestamp::now(),
             };
             let result = elem.on_event(&event, &ctx, bounds);
-            super::route_source_invalidation(elem, &result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(elem, &result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, &path);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
                 Some(elem_id),
@@ -453,7 +462,11 @@ impl ViewContainer {
                             bounds,
                         )
                     };
-                    super::route_source_invalidation(elem, &result, &dirty_registry);
+                    let invalidate_captures =
+                        super::route_source_invalidation(elem, &result, &dirty_registry);
+                    if invalidate_captures && let Some(path) = self.hover.path() {
+                        self.invalidate_event_boundaries(true, path);
+                    }
                     #[cfg(any(test, feature = "test-introspection"))]
                     self.record_dispatch(
                         Some(elem_id),
@@ -532,7 +545,9 @@ impl ViewContainer {
                             bounds,
                         )
                     };
-                    super::route_source_invalidation(elem, &result, &dirty_registry);
+                    let invalidate_captures =
+                        super::route_source_invalidation(elem, &result, &dirty_registry);
+                    self.invalidate_event_boundaries(invalidate_captures, path.as_slice());
                     #[cfg(any(test, feature = "test-introspection"))]
                     self.record_dispatch(
                         Some(elem_id),

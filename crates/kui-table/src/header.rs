@@ -845,11 +845,16 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> HeaderElement<CellIn
         })
     }
 
+    /// The context the header describes its cells with while it lays out.
+    ///
+    /// A mounted header hands it the window's scheduler: a retained cell
+    /// whose content changes with an animation starts that animation from
+    /// this context, and without a scheduler the change would jump.
     fn layout_build_context<'a>(
         &self,
         environment: &'a kui::environment::Environment,
     ) -> BuildContext<'a> {
-        match (
+        let mut ctx = match (
             self.state_storage.as_ref(),
             self.dirty_registry.as_ref(),
             self.redraw_signal.as_ref(),
@@ -861,7 +866,11 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> HeaderElement<CellIn
                 signal.clone(),
             ),
             _ => BuildContext::new(environment),
+        };
+        if let Some(mount) = self.mount_ctx.as_ref() {
+            ctx.set_scheduler(Arc::clone(mount.scheduler()));
         }
+        ctx
     }
 
     fn reconcile(&mut self, ctx: &mut BuildContext) -> Result<RebuildOutcome, TableDataError> {

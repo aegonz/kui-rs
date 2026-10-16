@@ -97,12 +97,16 @@ pub trait View: Send + 'static {
     ///
     /// Wrapper and container Views MUST override this method with that
     /// rule (the audit G1 sweep did so for every in-tree
-    /// wrapper/container). The conservative default body exists only
-    /// for leaf compatibility: it calls [`Self::rebuild`] and maps the
-    /// bool as `true → StructureChanged`, `false → NoChange`, which is
-    /// safe for a childless View — over-reporting `StructureChanged`
-    /// only invalidates caches more aggressively than necessary, never
-    /// the reverse.
+    /// wrapper/container). The default calls [`Self::rebuild`] and maps
+    /// `false` to `NoChange`. A changed element that is childless both
+    /// before and after rebuild reports `ContentChanged`; its intrinsic
+    /// size is remeasured through the incremental layout owner. All
+    /// other changes conservatively report `StructureChanged`.
+    ///
+    /// An element with mutable layout traits consumed by its parent
+    /// (such as a divider's fill axis or an alignment guide) must
+    /// override this classification when those traits change. Retained
+    /// child elements must be exposed through [`Element::children`].
     ///
     /// A wrapper that skips the override decays every content tick
     /// that crosses it into a reported structure change: the
@@ -133,7 +137,14 @@ pub trait View: Send + 'static {
         element: &mut Self::Element,
         ctx: &mut BuildContext,
     ) -> RebuildOutcome {
-        RebuildOutcome::from_bool_conservative(self.rebuild(element, ctx))
+        let childless_before = element.children().is_empty();
+        if !self.rebuild(element, ctx) {
+            RebuildOutcome::NoChange
+        } else if childless_before && element.children().is_empty() {
+            RebuildOutcome::ContentChanged
+        } else {
+            RebuildOutcome::StructureChanged
+        }
     }
 
     /// Get the type ID for this view type.

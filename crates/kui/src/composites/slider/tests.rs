@@ -615,3 +615,31 @@ fn stepper_accessibility_role_and_value() {
     assert_eq!(node.value.as_deref(), Some("7"));
     assert_eq!(node.name.as_deref(), Some("Quantity"));
 }
+
+// The stepper paints its zone hovers from element state. Its focus cell guards
+// keyboard stepping and feeds the accessibility node, and nothing reads its
+// focus visibility: the stepper draws no focus ring.
+#[test]
+fn stepper_focus_writes_mark_rebuild_and_hover_writes_mark_paint() {
+    let env = Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let ctx = harness.build_context(&env);
+    let id = ElementId::new();
+    let (hovered_minus, hovered_plus, focused, focus_visible) =
+        super::helpers::create_stepper_bindings(&ctx, id);
+    let _ = harness.registry.drain_all();
+
+    for (cell, name) in [(focused, "focus"), (focus_visible, "focus visibility")] {
+        cell.set(true);
+        let (rebuild, paint) = harness.registry.drain_all();
+        assert!(rebuild.contains(&id), "{name}");
+        assert!(!paint.contains(&id), "nothing paints from {name}");
+    }
+
+    for (cell, name) in [(hovered_minus, "minus hover"), (hovered_plus, "plus hover")] {
+        cell.set(true);
+        let (rebuild, paint) = harness.registry.drain_all();
+        assert!(rebuild.contains(&id), "{name}");
+        assert!(paint.contains(&id), "{name}");
+    }
+}

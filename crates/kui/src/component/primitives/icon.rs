@@ -15,7 +15,9 @@ use crate::icon::{IconError, SymbolDocument, SymbolPalette};
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, Point, Rect, Size, Transform2D};
 use crate::lifecycle::{LifecycleContext, MountContext};
+use crate::reactive::DirtyRegistry;
 use crate::render::{PathCommand, Primitive, RenderContext, VectorSupersamplingPolicy};
+use crate::scheduler::SchedulerBinding;
 use crate::style::{Color, Stroke};
 
 /// Built-in symbol effect.
@@ -88,15 +90,28 @@ fn resolved_symbol_effect(
     }
 }
 
+/// Start, restart or clear the effect's opacity run. A mounted element
+/// passes the scheduler and subscriber it kept from mount, so an effect that
+/// appears on a rebuild gets its controller then; before mount the run is
+/// recorded and replayed at mount.
 fn configure_symbol_effect(
     opacity: &mut AnimatedField<f32>,
     effect: Option<&SymbolEffect>,
     animation: Option<ResolvedAnimationSpec>,
+    scheduler: Option<&Arc<SchedulerBinding>>,
+    subscriber: Option<(&Arc<DirtyRegistry>, ElementId)>,
 ) {
     match (effect, animation) {
         (Some(effect), Some(animation)) => {
             opacity.reset_to(effect.min_opacity());
-            opacity.set_target(1.0, Some(animation));
+            opacity.set_target_attaching(
+                1.0,
+                Some(animation),
+                scheduler,
+                subscriber,
+                crate::frame::Lane::Paint,
+                crate::frame::Activity::Essential,
+            );
         }
         _ => opacity.reset_to(1.0),
     }
@@ -220,6 +235,8 @@ impl View for SymbolView {
             &mut effect_opacity,
             self.effect.as_ref(),
             effect_animation.clone(),
+            None,
+            None,
         );
         SymbolElement {
             id: ElementId::new(),
@@ -234,6 +251,8 @@ impl View for SymbolView {
             crisp_edges: self.crisp_edges,
             effect_animation,
             effect_opacity,
+            scheduler: None,
+            dirty_registry: None,
         }
     }
 
@@ -255,14 +274,26 @@ impl View for SymbolView {
                 &mut element.effect_opacity,
                 self.effect.as_ref(),
                 effect_animation.clone(),
+                element.scheduler.as_ref(),
+                element
+                    .dirty_registry
+                    .as_ref()
+                    .map(|registry| (registry, element.id)),
             );
         }
 
         element.document = Arc::clone(&self.document);
-        element.animated_palette.set_target(
+        element.animated_palette.set_target_attaching(
             palette,
             ctx.transaction_ref()
                 .effective_animation(AnimationChannel::Color),
+            element.scheduler.as_ref(),
+            element
+                .dirty_registry
+                .as_ref()
+                .map(|registry| (registry, element.id)),
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
         );
         element.palette = palette;
         element.variant = self.variant.clone();
@@ -292,6 +323,10 @@ pub struct SymbolElement {
     crisp_edges: bool,
     effect_animation: Option<ResolvedAnimationSpec>,
     effect_opacity: AnimatedField<f32>,
+    /// Cached at [`Self::on_mount`] so `rebuild` can attach a field's
+    /// controller when the field's first animated change arrives.
+    scheduler: Option<Arc<SchedulerBinding>>,
+    dirty_registry: Option<Arc<DirtyRegistry>>,
 }
 
 impl Element for SymbolElement {
@@ -611,21 +646,26 @@ impl From<IconError> for std::io::Error {
 
 impl Lifecycle for SymbolElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
-        self.animated_palette.attach(
+        self.animated_palette.attach_if_pending(
             ctx,
             crate::frame::Lane::Paint,
             crate::frame::Activity::Essential,
         );
-        self.effect_opacity.attach(
+        // An effect configured before mount is pending here and starts now.
+        self.effect_opacity.attach_if_pending(
             ctx,
             crate::frame::Lane::Paint,
             crate::frame::Activity::Essential,
         );
+        self.scheduler = Some(Arc::clone(ctx.scheduler()));
+        self.dirty_registry = ctx.dirty_registry().cloned();
     }
 
     fn on_unmount(&mut self, _ctx: &LifecycleContext) {
         self.animated_palette.detach();
         self.effect_opacity.detach();
+        self.scheduler = None;
+        self.dirty_registry = None;
     }
 }
 #[cfg(test)]
@@ -949,6 +989,273 @@ mod tests {
             render_ctx.primitives(),
             [Primitive::StaticGraphic(_)]
         ));
+    }
+
+    /// A scheduler on a fixed clock, the registry it redraws through, and the
+    /// instant the clock starts at.
+    fn fixed_clock_scheduler() -> (Arc<SchedulerBinding>, Arc<DirtyRegistry>, Instant) {
+        use crate::animation::{AnimationClock, FakeAnimationClock};
+
+        let t0 = Instant::now();
+        let clock = Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>;
+        let scheduler = SchedulerBinding::new(clock, crate::app::wake::WakeSlot::new());
+        let registry = Arc::new(DirtyRegistry::with_redraw_signal(scheduler.redraw_signal()));
+        (scheduler, registry, t0)
+    }
+
+    fn mount(
+        symbol: &mut SymbolElement,
+        scheduler: &Arc<SchedulerBinding>,
+        registry: &Arc<DirtyRegistry>,
+    ) {
+        use crate::component::Lifecycle;
+
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone())
+            .with_dirty_registry(registry.clone());
+        mount.set_current_element_id(Some(symbol.id));
+        symbol.on_mount(&mut mount);
+    }
+
+    fn attached_fields(symbol: &SymbolElement) -> usize {
+        usize::from(symbol.animated_palette.is_attached())
+            + usize::from(symbol.effect_opacity.is_attached())
+    }
+
+    #[tokio::test]
+    async fn mounting_and_unmounting_symbols_without_an_effect_allocates_and_frees_nothing() {
+        use crate::alloc_counter::AllocSnapshot;
+        use crate::component::Lifecycle;
+
+        const SYMBOLS: usize = 16;
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let mut build_ctx = harness.build_context(&env);
+        let lifecycle = build_ctx.lifecycle_context();
+        let view = SymbolView::new(unit_symbol()).tint(Color::RED);
+        let mut symbols: Vec<_> = (0..SYMBOLS).map(|_| view.build(&mut build_ctx)).collect();
+        let mut mount =
+            MountContext::new(tokio::runtime::Handle::current(), harness.scheduler.clone())
+                .with_dirty_registry(harness.registry.clone());
+        let before = AllocSnapshot::current_thread();
+        for symbol in &mut symbols {
+            mount.set_current_element_id(Some(symbol.id));
+            symbol.on_mount(&mut mount);
+        }
+        let mounted = AllocSnapshot::current_thread().delta_since(before);
+        let controllers: usize = symbols.iter().map(attached_fields).sum();
+
+        let before = AllocSnapshot::current_thread();
+        for symbol in &mut symbols {
+            symbol.on_unmount(&lifecycle);
+        }
+        let unmounted = AllocSnapshot::current_thread().delta_since(before);
+        eprintln!(
+            "SymbolView without an effect: {} allocations and {} bytes to mount, {} frees to \
+             unmount, {controllers} controllers, for {SYMBOLS} symbols",
+            mounted.allocs, mounted.alloc_bytes, unmounted.deallocs
+        );
+        assert_eq!(controllers, 0);
+        assert_eq!(mounted.allocs, 0);
+        assert_eq!((unmounted.allocs, unmounted.deallocs), (0, 0));
+        assert_eq!(harness.scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_first_animated_tint_change_samples_like_an_eagerly_attached_field() {
+        use crate::component::Lifecycle;
+        use crate::frame::{Activity, Lane};
+
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let (scheduler, registry, t0) = fixed_clock_scheduler();
+        let mut build_ctx = harness.build_context(&env);
+        let document = unit_symbol();
+        let view = |tint| SymbolView::new(Arc::clone(&document)).tint(tint);
+        let palette = SymbolPalette::monochrome;
+        let mut symbol = view(Color::RED).build(&mut build_ctx);
+        mount(&mut symbol, &scheduler, &registry);
+        assert_eq!(attached_fields(&symbol), 0);
+        let mut eager = AnimatedField::new(palette(Color::RED));
+        eager.attach_explicit(&scheduler, None, Lane::Paint, Activity::Essential);
+
+        build_ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        let resolved = build_ctx
+            .transaction_ref()
+            .effective_animation(AnimationChannel::Color);
+        let created = AnimatedField::<SymbolPalette>::test_controller_creations();
+        view(Color::BLUE).rebuild(&mut symbol, &mut build_ctx);
+        eager.set_target(palette(Color::BLUE), resolved.clone());
+        assert_eq!(
+            AnimatedField::<SymbolPalette>::test_controller_creations(),
+            created + 1
+        );
+        assert!(!symbol.effect_opacity.is_attached());
+        assert_eq!(symbol.animated_palette.value(), palette(Color::RED));
+        assert_eq!(scheduler.registration_stats().firing(), 2);
+        assert_eq!(scheduler.registration_stats().layout, 0);
+        for ms in [0, 10, 30, 50] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(symbol.animated_palette.value(), eager.value(), "at {ms} ms");
+        }
+        assert_ne!(symbol.animated_palette.value(), palette(Color::RED));
+        assert_ne!(symbol.animated_palette.value(), palette(Color::BLUE));
+        assert!(registry.is_paint_only(symbol.id));
+
+        // A change in flight continues from the sampled palette.
+        view(Color::GREEN).rebuild(&mut symbol, &mut build_ctx);
+        eager.set_target(palette(Color::GREEN), resolved);
+        for ms in [50, 60, 90, 150, 200] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(symbol.animated_palette.value(), eager.value(), "at {ms} ms");
+        }
+        assert_eq!(symbol.animated_palette.value(), palette(Color::GREEN));
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+
+        // A field that came to rest animates again with the same controller.
+        view(Color::RED).rebuild(&mut symbol, &mut build_ctx);
+        assert_eq!(
+            AnimatedField::<SymbolPalette>::test_controller_creations(),
+            created + 1
+        );
+        assert_eq!(scheduler.registration_stats().firing(), 1);
+        symbol.on_unmount(&build_ctx.lifecycle_context());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tint_animated_before_mount_replays_at_mount() {
+        use crate::component::Lifecycle;
+
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let (scheduler, registry, t0) = fixed_clock_scheduler();
+        let mut build_ctx = harness.build_context(&env);
+        let document = unit_symbol();
+        let view = |tint| SymbolView::new(Arc::clone(&document)).tint(tint);
+        let palette = SymbolPalette::monochrome;
+        let mut symbol = view(Color::RED).build(&mut build_ctx);
+        build_ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        view(Color::BLUE).rebuild(&mut symbol, &mut build_ctx);
+        assert_eq!(attached_fields(&symbol), 0);
+        assert!(symbol.animated_palette.is_animating());
+
+        mount(&mut symbol, &scheduler, &registry);
+        assert!(symbol.animated_palette.is_attached());
+        assert_eq!(symbol.animated_palette.value(), palette(Color::RED));
+        assert_eq!(scheduler.registration_stats().firing(), 1);
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(50));
+        assert_ne!(symbol.animated_palette.value(), palette(Color::RED));
+        assert_ne!(symbol.animated_palette.value(), palette(Color::BLUE));
+        assert!(registry.is_paint_only(symbol.id));
+        scheduler.fire_at(t0 + Duration::from_millis(100));
+        assert_eq!(symbol.animated_palette.value(), palette(Color::BLUE));
+        symbol.on_unmount(&build_ctx.lifecycle_context());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tint_change_without_an_animation_builds_no_controller() {
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let (scheduler, registry, _t0) = fixed_clock_scheduler();
+        let mut build_ctx = harness.build_context(&env);
+        let document = unit_symbol();
+        let view = |tint| SymbolView::new(Arc::clone(&document)).tint(tint);
+        let mut symbol = view(Color::RED).build(&mut build_ctx);
+        mount(&mut symbol, &scheduler, &registry);
+
+        let created = AnimatedField::<SymbolPalette>::test_controller_creations();
+        assert!(view(Color::BLUE).rebuild(&mut symbol, &mut build_ctx));
+        assert_eq!(
+            symbol.animated_palette.value(),
+            SymbolPalette::monochrome(Color::BLUE)
+        );
+        assert_eq!(attached_fields(&symbol), 0);
+
+        // Nor does an animated rebuild that leaves the tint alone.
+        build_ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        assert!(!view(Color::BLUE).rebuild(&mut symbol, &mut build_ctx));
+        assert_eq!(attached_fields(&symbol), 0);
+        assert_eq!(
+            AnimatedField::<SymbolPalette>::test_controller_creations(),
+            created
+        );
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_effect_that_appears_on_a_rebuild_pulses_like_an_eagerly_attached_field() {
+        use crate::component::Lifecycle;
+        use crate::frame::{Activity, Lane};
+
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let (scheduler, registry, t0) = fixed_clock_scheduler();
+        let mut build_ctx = harness.build_context(&env);
+        let mut symbol = SymbolView::new(unit_symbol()).build(&mut build_ctx);
+        mount(&mut symbol, &scheduler, &registry);
+        assert_eq!(attached_fields(&symbol), 0);
+        let mut eager = AnimatedField::new(1.0_f32);
+        eager.attach_explicit(&scheduler, None, Lane::Paint, Activity::Essential);
+
+        let effect = SymbolEffect::Pulse {
+            min_opacity: 0.5,
+            animation: AnimationSpec::linear(Duration::from_millis(500))
+                .repeat_forever(true)
+                .expect("a finite tween can repeat forever"),
+        };
+        let resolved = resolved_symbol_effect(Some(&effect), &build_ctx);
+        assert!(resolved.is_some());
+        let created = AnimatedField::<f32>::test_controller_creations();
+        SymbolView::new(unit_symbol())
+            .symbol_effect(effect.clone())
+            .rebuild(&mut symbol, &mut build_ctx);
+        eager.reset_to(0.5);
+        eager.set_target(1.0, resolved);
+        assert_eq!(
+            AnimatedField::<f32>::test_controller_creations(),
+            created + 1
+        );
+        assert!(!symbol.animated_palette.is_attached());
+        assert_eq!(symbol.effect_opacity.value(), 0.5);
+        assert_eq!(scheduler.registration_stats().finite, 0);
+        assert_eq!(scheduler.registration_stats().layout, 0);
+        for ms in [0, 100, 250, 500, 750, 1000, 1100] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(symbol.effect_opacity.value(), eager.value(), "at {ms} ms");
+        }
+        assert!(symbol.effect_opacity.value() > 0.5 && symbol.effect_opacity.value() < 1.0);
+        assert!(registry.is_paint_only(symbol.id));
+
+        // Without its effect the symbol is opaque and at rest again.
+        SymbolView::new(unit_symbol()).rebuild(&mut symbol, &mut build_ctx);
+        assert_eq!(symbol.effect_opacity.value(), 1.0);
+        assert!(!symbol.effect_opacity.is_animating());
+        assert_eq!(
+            scheduler.registration_stats().firing(),
+            1,
+            "the eager field"
+        );
+
+        // The effect comes back on the controller the symbol already has.
+        SymbolView::new(unit_symbol())
+            .symbol_effect(effect)
+            .rebuild(&mut symbol, &mut build_ctx);
+        assert_eq!(
+            AnimatedField::<f32>::test_controller_creations(),
+            created + 1
+        );
+        assert!(symbol.effect_opacity.is_animating());
+        symbol.on_unmount(&build_ctx.lifecycle_context());
+        eager.detach();
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     /// The resolved controller drives the never-settling pulse and must mark

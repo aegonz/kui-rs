@@ -170,7 +170,7 @@ impl KeyedListElement {
                         ctx.transaction(),
                         &ctx.lifecycle_context(),
                     );
-                    elem = view.build_any(ctx);
+                    elem = Reconciler::build_settled(view.as_ref(), ctx);
                     outcome = RebuildOutcome::StructureChanged;
                     Rect::ZERO
                 };
@@ -182,7 +182,7 @@ impl KeyedListElement {
             } else {
                 // Fresh element for a new key — structural mutation.
                 metrics::metrics().inc_foreach_create();
-                let element = view.build_any(ctx);
+                let element = Reconciler::build_settled(view.as_ref(), ctx);
 
                 new_key_to_index.insert(key_hash, index);
                 new_children.push(element);

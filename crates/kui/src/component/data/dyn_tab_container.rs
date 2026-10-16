@@ -116,7 +116,10 @@ impl View for DynTabContainer {
             }
 
             element.content = if !self.tabs.is_empty() && self.selected < self.tabs.len() {
-                vec![self.tabs[self.selected].build_any(ctx)]
+                vec![Reconciler::build_settled(
+                    self.tabs[self.selected].as_ref(),
+                    ctx,
+                )]
             } else {
                 vec![]
             };
@@ -128,7 +131,10 @@ impl View for DynTabContainer {
             if !self.tabs.is_empty() && self.selected < self.tabs.len() {
                 if element.content.is_empty() {
                     // No content yet, build it
-                    element.content = vec![self.tabs[self.selected].build_any(ctx)];
+                    element.content = vec![Reconciler::build_settled(
+                        self.tabs[self.selected].as_ref(),
+                        ctx,
+                    )];
                     RebuildOutcome::StructureChanged
                 } else {
                     let (child_outcome, type_matched) = Reconciler::reconcile_any_with_outcome(
@@ -142,7 +148,7 @@ impl View for DynTabContainer {
                         // Type mismatch - unmount old, build new
                         let old = std::mem::replace(
                             &mut element.content[0],
-                            self.tabs[self.selected].build_any(ctx),
+                            Reconciler::build_settled(self.tabs[self.selected].as_ref(), ctx),
                         );
                         element.retained.retain_or_unmount(
                             old,

@@ -33,7 +33,13 @@ const RETIREMENT_LOG_CAPACITY: usize = 256;
 /// Reactive-scope state uses [`Never`](Self::Never): creation is not a read,
 /// and only explicit dependency leases are notified. Element-private
 /// implementation state uses [`Always`](Self::Always) because its owner is the
-/// direct consumer by construction.
+/// direct consumer by construction. Interaction state the owner paints from
+/// (hover, press, the focus ring) uses
+/// [`AlwaysWithPaint`](Self::AlwaysWithPaint): the view that describes the
+/// owner stays equal, so the rebuild a write asks for reports no change and
+/// only a paint mark tells a repaint boundary above the owner that its capture
+/// is out of date. Interaction state nothing paints from (keyboard focus, and
+/// the focus visibility of a control that draws no focus ring) uses `Always`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnerInvalidation {
     #[allow(
@@ -42,6 +48,7 @@ pub(crate) enum OwnerInvalidation {
     )]
     Never,
     Always,
+    AlwaysWithPaint,
 }
 
 pub(super) struct StateRuntime {
@@ -308,13 +315,14 @@ impl StateStorage {
     /// storage transaction.
     ///
     /// This intentionally narrow operation exists for interaction-state
-    /// bundles. Its inputs and values are built-in `usize`/`bool`, so no
-    /// application `Hash`, `Eq`, `Clone`, `Drop`, or initializer closure can
-    /// run while the storage write guard is held.
+    /// bundles. Its inputs and values are built-in `usize`/`bool` and the
+    /// framework's [`OwnerInvalidation`], so no application `Hash`, `Eq`,
+    /// `Clone`, `Drop`, or initializer closure can run while the storage write
+    /// guard is held. Each cell carries the policy requested with its slot.
     fn get_or_init_positional_bool_batch(
         &mut self,
         element_id: ElementId,
-        slots: &[usize],
+        slots: &[(usize, OwnerInvalidation)],
     ) -> SmallVec<[Signal<bool>; 8]> {
         if slots.is_empty() {
             return SmallVec::new();
@@ -322,12 +330,11 @@ impl StateStorage {
         let generation = self.owner_generation_or_insert(element_id);
 
         let mut signals = SmallVec::new();
-        for &slot in slots {
+        for &(slot, owner_invalidation) in slots {
             let key = StateKey::new(element_id, StateSlot::Positional(slot), generation);
             if let Some(existing) = self.values.get(&key) {
                 assert_eq!(
-                    existing.owner_invalidation,
-                    OwnerInvalidation::Always,
+                    existing.owner_invalidation, owner_invalidation,
                     "one state identity cannot change its owner invalidation policy"
                 );
                 existing
@@ -343,7 +350,7 @@ impl StateStorage {
                 key.clone(),
                 StateValue {
                     value: Box::new(false),
-                    owner_invalidation: OwnerInvalidation::Always,
+                    owner_invalidation,
                     runtime: Arc::clone(&runtime),
                 },
             );
@@ -413,7 +420,8 @@ impl StateStorage {
 
     /// Mark all elements that should rebuild when `key` changes:
     ///
-    /// - the owner only when the cell explicitly opted into owner invalidation;
+    /// - the owner only when the cell explicitly opted into owner invalidation,
+    ///   and for paint as well when the owner paints from the cell;
     /// - every exact subscriber route owned by a live dependency lease.
     fn mark_dirty_for(
         &self,
@@ -421,8 +429,12 @@ impl StateStorage {
         owner_invalidation: OwnerInvalidation,
         runtime: &StateRuntime,
     ) {
-        if owner_invalidation == OwnerInvalidation::Always {
-            self.dirty_registry.mark_dirty(key.element_id());
+        match owner_invalidation {
+            OwnerInvalidation::Never => {}
+            OwnerInvalidation::Always => self.dirty_registry.mark_dirty(key.element_id()),
+            OwnerInvalidation::AlwaysWithPaint => {
+                self.dirty_registry.mark_rebuild_and_paint(key.element_id())
+            }
         }
         runtime.notify();
     }
@@ -609,17 +621,18 @@ where
 
 /// Provision framework-owned positional `bool` state with one write-lock
 /// acquisition. The slot list is copied before locking, and the locked phase
-/// operates exclusively on built-in `usize`/`bool` values.
+/// operates exclusively on built-in `usize`/`bool` values and the framework's
+/// [`OwnerInvalidation`].
 pub(crate) fn get_or_init_positional_bool_batch(
     storage: &SharedStateStorage,
     element_id: ElementId,
-    slots: &[usize],
+    slots: &[(usize, OwnerInvalidation)],
 ) -> SmallVec<[Signal<bool>; 8]> {
     assert!(
         slots.len() <= 8,
         "interaction-state bool batch supports at most eight positional slots"
     );
-    let slots: SmallVec<[usize; 8]> = slots.iter().copied().collect();
+    let slots: SmallVec<[(usize, OwnerInvalidation); 8]> = slots.iter().copied().collect();
     storage
         .write()
         .get_or_init_positional_bool_batch(element_id, &slots)
@@ -1019,7 +1032,8 @@ mod tests {
         assert!(get_or_init_positional_bool_batch(&storage, empty_owner, &[]).is_empty());
         assert!(!storage.read().generations.contains_key(&empty_owner));
 
-        let first = get_or_init_positional_bool_batch(&storage, owner, &[2, 0, 6]);
+        let slots = [2, 0, 6].map(|slot| (slot, OwnerInvalidation::AlwaysWithPaint));
+        let first = get_or_init_positional_bool_batch(&storage, owner, &slots);
         assert_eq!(first.len(), 3);
         assert_eq!(first[0].key().slot(), StateSlot::Positional(2));
         assert_eq!(first[1].key().slot(), StateSlot::Positional(0));
@@ -1027,7 +1041,7 @@ mod tests {
         assert_eq!(storage.read().owned_keys[&owner].len(), 3);
 
         storage.write().set(first[0].key(), true);
-        let second = get_or_init_positional_bool_batch(&storage, owner, &[2, 0, 6]);
+        let second = get_or_init_positional_bool_batch(&storage, owner, &slots);
         assert_eq!(storage.read().owned_keys[&owner].len(), 3);
         for (first, second) in first.iter().zip(&second) {
             assert_eq!(first.key(), second.key());

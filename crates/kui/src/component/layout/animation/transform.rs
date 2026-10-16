@@ -71,9 +71,30 @@ impl<Content: View> View for TransformEffect<Content> {
             ctx,
         );
         let motion = tx.effective_animation(AnimationChannel::Motion);
-        let mut own_changed = element.offset.set_target(self.offset, motion.clone());
-        own_changed |= element.scale.set_target(self.scale, motion.clone());
-        own_changed |= element.rotation.set_target(self.rotation, motion);
+        let mut own_changed = element.offset.set_target_with_context(
+            self.offset,
+            motion.clone(),
+            ctx,
+            element.id,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        own_changed |= element.scale.set_target_with_context(
+            self.scale,
+            motion.clone(),
+            ctx,
+            element.id,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        own_changed |= element.rotation.set_target_with_context(
+            self.rotation,
+            motion,
+            ctx,
+            element.id,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
         element.dirty.clear_rebuild();
         let own = if own_changed {
             RebuildOutcome::ContentChanged

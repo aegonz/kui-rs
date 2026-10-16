@@ -275,7 +275,9 @@ impl ViewContainer {
                 continue;
             };
             let result = element.on_scroll_key(event, timestamp.instant, bounds);
-            super::route_source_invalidation(element, &result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(element, &result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, prefix);
             if result.is_handled() {
                 return result;
             }

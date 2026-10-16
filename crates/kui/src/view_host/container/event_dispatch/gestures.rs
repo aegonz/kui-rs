@@ -439,7 +439,9 @@ impl ViewContainer {
                 .with_current_opt(Some(elem_id))
                 .with_session_requests(request_writer);
             let result = { elem.on_gesture(gesture, &gesture_ctx, bounds) };
-            super::route_source_invalidation(elem, &result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(elem, &result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, &path);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
                 Some(elem_id),
@@ -479,7 +481,9 @@ impl ViewContainer {
                     .with_current_opt(Some(elem_id))
                     .with_session_requests(request_writer.clone());
                 let bubbled = { elem.on_gesture(gesture, &bubble_ctx, bounds) };
-                super::route_source_invalidation(elem, &bubbled, &dirty_registry);
+                let invalidate_captures =
+                    super::route_source_invalidation(elem, &bubbled, &dirty_registry);
+                self.invalidate_event_boundaries(invalidate_captures, &current_path);
                 #[cfg(any(test, feature = "test-introspection"))]
                 self.record_dispatch(
                     Some(elem_id),
@@ -569,7 +573,9 @@ impl ViewContainer {
                 .with_current_opt(Some(id))
                 .with_session_requests(request_writer.clone());
             let result = { elem.on_gesture(cancel, &ctx, bounds) };
-            super::route_source_invalidation(elem, &result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(elem, &result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, &path);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
                 Some(id),

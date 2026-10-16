@@ -372,7 +372,9 @@ fn layout_after_text_input_places_caret_at_current_character_index() {
         &EventContext::test_default(),
         Rect::from_xywh(0.0, 0.0, 160.0, 34.0),
     );
-    assert!(TextField::new(binding).rebuild(&mut element, &mut build_ctx));
+    // The keystroke asked for this layout itself, so the rebuild between the
+    // two reports nothing.
+    assert!(!TextField::new(binding).rebuild(&mut element, &mut build_ctx));
     let size = element.layout(
         BoxConstraints::tight(Size::new(160.0, 34.0)),
         &mut layout_ctx,

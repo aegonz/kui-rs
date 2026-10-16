@@ -160,7 +160,7 @@ impl<V: View> View for Padding<V> {
             // Type mismatch - unmount old, build new
             let old = std::mem::replace(
                 &mut element.child,
-                crate::component::ElementNode::from_view(&self.child, ctx),
+                Reconciler::build_settled(&self.child, ctx),
             );
             element.retained.retain_or_unmount(
                 old,

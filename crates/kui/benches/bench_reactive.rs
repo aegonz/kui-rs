@@ -175,8 +175,8 @@ fn bench_observable_set(c: &mut Criterion) {
     // B8 paint-only fast path. Same set + clear() shape as
     // `bound_one_subscriber`, but `reactive_text` registers its exact
     // dependency edge as `DirtyKind::Paint`, so every `obs.set` routes through
-    // `mark_paint_only` (rebuild-set subsumption read + paint-set
-    // insert) instead of `mark_dirty` (transaction capture +
+    // `mark_paint_only` (rebuild-set read guard for the wake edge +
+    // paint-set insert) instead of `mark_dirty` (transaction capture +
     // rebuild-set insert). Pinning both benches in the same group
     // lets baseline.json show the rebuild vs paint-only mark cost
     // side by side, and a future regression that makes Paint-kind

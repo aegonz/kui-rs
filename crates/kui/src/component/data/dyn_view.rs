@@ -82,7 +82,10 @@ impl View for DynView {
 
         if !type_matched {
             // Type changed - rebuild entirely
-            let old = std::mem::replace(&mut element.inner[0], self.inner.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.inner[0],
+                Reconciler::build_settled(self.inner.as_ref(), ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds,

@@ -112,7 +112,10 @@ impl<Content: View, Back: View> View for Background<Content, Back> {
         if bg_matched {
             outcome = outcome.merge(bg_outcome);
         } else {
-            let old = std::mem::replace(&mut element.children[0], self.background.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.children[0],
+                Reconciler::build_settled(&self.background, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds[0],
@@ -131,7 +134,10 @@ impl<Content: View, Back: View> View for Background<Content, Back> {
         if content_matched {
             outcome = outcome.merge(content_outcome);
         } else {
-            let old = std::mem::replace(&mut element.children[1], self.content.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.children[1],
+                Reconciler::build_settled(&self.content, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds[1],
@@ -359,7 +365,10 @@ impl<Content: View, Over: View> View for Overlay<Content, Over> {
         if content_matched {
             outcome = outcome.merge(content_outcome);
         } else {
-            let old = std::mem::replace(&mut element.children[0], self.content.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.children[0],
+                Reconciler::build_settled(&self.content, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds[0],
@@ -378,7 +387,10 @@ impl<Content: View, Over: View> View for Overlay<Content, Over> {
         if overlay_matched {
             outcome = outcome.merge(overlay_outcome);
         } else {
-            let old = std::mem::replace(&mut element.children[1], self.overlay.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.children[1],
+                Reconciler::build_settled(&self.overlay, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds[1],

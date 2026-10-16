@@ -26,6 +26,7 @@ use super::{
     AnyElement, ElementId, EventContext, EventOutcome, EventPhase, EventTimestamp, InputEvent,
     LatchedPath, Point, PointerGestureEvent, PointerSignalEvent, ViewContainer,
 };
+use crate::composites::RepaintBoundaryElement;
 use crate::event::{WheelSequenceEvent, WheelSequenceKind};
 use crate::interaction::SessionRouting;
 use crate::reactive::DirtyRegistry;
@@ -48,20 +49,64 @@ use crate::reactive::DirtyRegistry;
 ///
 /// See ADR-016 for the full PAINT-outcome contract.
 ///
-/// Both paths are idempotent.
+/// Both paths are idempotent. Returns whether retained captures along the
+/// delivery path must also be invalidated.
 #[inline]
 pub(super) fn route_source_invalidation(
     elem: &mut dyn AnyElement,
     outcome: &EventOutcome,
     dirty_registry: &DirtyRegistry,
-) {
+) -> bool {
     if outcome.needs_rebuild() {
         dirty_registry.mark_dirty(elem.element_id());
     }
-    if outcome.invalidation.needs_paint()
-        && let Some(d) = elem.dirty_flags_mut()
-    {
+    let needs_paint = outcome.invalidation.needs_paint();
+    if needs_paint && let Some(d) = elem.dirty_flags_mut() {
         d.mark_paint();
+    }
+    needs_paint
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Walks [`ViewContainer::invalidate_event_boundaries`] has made on
+    /// this thread.
+    static BOUNDARY_PATH_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The capture revocation one three-phase dispatch owes, settled in a
+/// single walk of its path.
+///
+/// A handler that asks for paint obliges the dispatch to revoke every
+/// boundary between the root and itself, so the deepest request covers all
+/// the others. The walk follows the frozen indices through the live tree,
+/// and a handler may reorder or replace its own children, after which the
+/// indices from its depth on lead elsewhere. The walk therefore runs before
+/// the bubble reaches the first handler above the deepest request, while
+/// the indices still lead to the elements that asked: a handler at or below
+/// that depth cannot change the part of the path the walk reads. The bubble
+/// only climbs from there, so every later request lies on the part already
+/// walked and the event costs one walk however many handlers ask.
+#[derive(Default)]
+struct OwedRevocation {
+    /// Deepest path depth whose handler asked for paint and that no walk
+    /// has reached.
+    owed: Option<usize>,
+    /// Depth the walk reached. A request at or above it is covered.
+    settled: Option<usize>,
+}
+
+impl OwedRevocation {
+    fn request(&mut self, depth: usize) {
+        if self.settled.is_none_or(|settled| depth > settled) {
+            self.owed = Some(self.owed.map_or(depth, |owed| owed.max(depth)));
+        }
+    }
+
+    /// Whether a handler at `depth` sits above a request still owed, and so
+    /// could move the elements that asked off the path.
+    fn owed_below(&self, depth: usize) -> bool {
+        self.owed.is_some_and(|owed| owed > depth)
     }
 }
 
@@ -133,6 +178,48 @@ pub(super) fn gesture_kind(gesture: &crate::gesture::Gesture) -> &'static str {
 }
 
 impl ViewContainer {
+    /// Only paint/layout outcomes walk the already resolved delivery path.
+    /// The id index can be stale when dispatch recovered via a tree walk;
+    /// reusing the actual path avoids another lookup, walk, or allocation.
+    ///
+    /// The walk revokes retained captures only, not the general paint
+    /// aggregate: event paint flags still use the conservative clear
+    /// described on `ViewContainer::scoped_paint_clear_ok`.
+    pub(super) fn invalidate_event_boundaries(&self, invalidate_captures: bool, path: &[usize]) {
+        if !invalidate_captures {
+            return;
+        }
+        #[cfg(test)]
+        BOUNDARY_PATH_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let Some(mut element) = self.reconciler.root() else {
+            return;
+        };
+        RepaintBoundaryElement::revoke_capture_of(element);
+        for &index in path {
+            let Some(child) = element.children().get(index) else {
+                return;
+            };
+            element = child.as_ref();
+            RepaintBoundaryElement::revoke_capture_of(element);
+        }
+    }
+
+    /// Revoke the captures around `source` for a route that reaches its
+    /// element by id and has no delivery path: a pointer session's
+    /// callbacks. The indexed path is walked as it stands. Where it no
+    /// longer leads to `source` the session could not resolve its holder
+    /// either, so no element under a capture was within the callback's
+    /// reach.
+    pub(super) fn invalidate_boundaries_around(
+        &self,
+        invalidate_captures: bool,
+        source: ElementId,
+    ) {
+        if invalidate_captures && let Some(path) = self.path_for_id(source) {
+            self.invalidate_event_boundaries(true, path);
+        }
+    }
+
     /// Resolve a latched `(element id, cached index path)` pair to the
     /// element's CURRENT path — the capture-channel discipline applied
     /// to stateful gesture latches (audit G2): the id is the only
@@ -232,8 +319,33 @@ impl ViewContainer {
     /// # Returns
     ///
     /// Combined EventOutcome from all phases.
-    #[allow(clippy::too_many_lines)] // three-phase walk + per-phase handler spans
     fn route_three_phase(&mut self, event: &InputEvent, path: &EventPath) -> EventOutcome {
+        let mut revocation = OwedRevocation::default();
+        let combined = self.deliver_three_phases(event, path, &mut revocation);
+        self.settle_revocation(&mut revocation, path);
+        combined
+    }
+
+    /// Revoke the captures from the root down to the deepest request still
+    /// owed. Nothing is owed, and nothing walked, when no handler asked for
+    /// paint.
+    fn settle_revocation(&self, revocation: &mut OwedRevocation, path: &EventPath) {
+        if let Some(depth) = revocation.owed.take() {
+            self.invalidate_event_boundaries(true, path.prefix(depth));
+            revocation.settled = Some(depth);
+        }
+    }
+
+    /// The three phases of [`Self::route_three_phase`]. Paint requests are
+    /// recorded in `revocation`; the caller settles what is still owed when
+    /// the phases return.
+    #[allow(clippy::too_many_lines)] // three-phase walk + per-phase handler spans
+    fn deliver_three_phases(
+        &mut self,
+        event: &InputEvent,
+        path: &EventPath,
+        revocation: &mut OwedRevocation,
+    ) -> EventOutcome {
         let dirty_registry = self.dirty_registry.clone();
         let request_writer = self.session_request_writer(true);
         let target_depth = path.depth();
@@ -255,7 +367,9 @@ impl ViewContainer {
                     .with_current_opt(current_id)
                     .with_session_requests(request_writer.clone());
                 let result = { elem.on_capture(event, &capture_ctx, frozen.bounds) };
-                route_source_invalidation(elem, &result, &dirty_registry);
+                if route_source_invalidation(elem, &result, &dirty_registry) {
+                    revocation.request(depth);
+                }
                 #[cfg(any(test, feature = "test-introspection"))]
                 self.record_dispatch(
                     current_id,
@@ -279,7 +393,9 @@ impl ViewContainer {
                     .with_current_opt(current_id)
                     .with_session_requests(request_writer.clone());
                 let outcome = { elem.on_event(event, &target_ctx, target_frozen.bounds) };
-                route_source_invalidation(elem, &outcome, &dirty_registry);
+                if route_source_invalidation(elem, &outcome, &dirty_registry) {
+                    revocation.request(target_depth);
+                }
                 #[cfg(any(test, feature = "test-introspection"))]
                 self.record_dispatch(
                     current_id,
@@ -300,13 +416,18 @@ impl ViewContainer {
         for depth in (0..target_depth).rev() {
             let frozen = path.node_at(depth);
             let prefix = path.prefix(depth);
+            if revocation.owed_below(depth) {
+                self.settle_revocation(revocation, path);
+            }
             if let Some((elem, _live_bounds)) = self.element_at_path_mut(prefix) {
                 let current_id = frozen.id;
                 let bubble_ctx = EventContext::new(EventPhase::Bubble, target_id)
                     .with_current_opt(current_id)
                     .with_session_requests(request_writer.clone());
                 let result = { elem.on_bubble(event, &bubble_ctx, frozen.bounds) };
-                route_source_invalidation(elem, &result, &dirty_registry);
+                if route_source_invalidation(elem, &result, &dirty_registry) {
+                    revocation.request(depth);
+                }
                 #[cfg(any(test, feature = "test-introspection"))]
                 self.record_dispatch(
                     current_id,
@@ -1015,5 +1136,449 @@ mod invalidation_tests {
 
         assert!(registry.is_dirty(source_id));
         assert!(!registry.is_dirty(unrelated));
+    }
+}
+
+#[cfg(test)]
+mod three_phase_revocation_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::component::{
+        AnyView, BuildContext, Element, ElementNode, Empty, EventHandler, LayoutCtx, View,
+        VisualModifiers,
+    };
+    use crate::layout::{BoxConstraints, Rect, Size};
+    use crate::reconciler::Reconciler;
+    use crate::render::{BoundaryCaptureId, Primitive, RenderContext};
+    use crate::style::Color;
+
+    const BEFORE: Color = Color::RED;
+    const AFTER: Color = Color::GREEN;
+
+    /// What a station does in each phase it is reached in.
+    #[derive(Clone, Copy, Default)]
+    struct Answers {
+        capture: bool,
+        target: bool,
+        bubble: bool,
+        /// In the bubble phase, exchange the two children and ask for
+        /// layout, the way a container that reorders in place does.
+        swap_children_on_bubble: bool,
+        /// A phase it answers also ends the dispatch there.
+        stops_propagation: bool,
+    }
+
+    /// Paints one rect in its current colour, then its children. A phase it
+    /// answers recolours it and asks for paint.
+    #[derive(Clone)]
+    struct Station<C> {
+        id: ElementId,
+        answers: Answers,
+        renders: Arc<AtomicUsize>,
+        child: C,
+    }
+
+    struct StationElement {
+        id: ElementId,
+        answers: Answers,
+        renders: Arc<AtomicUsize>,
+        colour: Color,
+        /// The station's child, then a filler it can be exchanged with.
+        children: Vec<ElementNode>,
+        bounds: Vec<Rect>,
+    }
+
+    impl<C: View> View for Station<C> {
+        type Element = StationElement;
+
+        fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+            StationElement {
+                id: self.id,
+                answers: self.answers,
+                renders: Arc::clone(&self.renders),
+                colour: BEFORE,
+                children: vec![self.child.build_any(ctx), Empty.build_any(ctx)],
+                bounds: vec![Rect::ZERO; 2],
+            }
+        }
+
+        // Reconciles the child as every wrapper does: the reconcile that
+        // mounts the tree is what settles the boundaries below, and a
+        // boundary no reconcile has reached never replays.
+        fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+            Reconciler::reconcile_any_with_outcome(&self.child, element.children[0].as_mut(), ctx)
+                .0
+                .any_change()
+        }
+    }
+
+    impl StationElement {
+        fn answer(&mut self, answers: bool) -> EventOutcome {
+            if answers {
+                self.colour = AFTER;
+                if self.answers.stops_propagation {
+                    EventOutcome::redraw().stop_propagation()
+                } else {
+                    EventOutcome::redraw()
+                }
+            } else {
+                EventOutcome::ignored()
+            }
+        }
+    }
+
+    impl Element for StationElement {
+        fn element_id(&self) -> ElementId {
+            self.id
+        }
+
+        fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+            for (child, bounds) in self.children.iter_mut().zip(&mut self.bounds) {
+                let size = ctx.layout_child(child, constraints, true);
+                *bounds = Rect::new(Point::ZERO, size);
+            }
+            constraints.constrain(Size::new(40.0, 40.0))
+        }
+
+        fn render(&self, ctx: &mut RenderContext, _: Size) {
+            self.renders.fetch_add(1, Ordering::Relaxed);
+            ctx.fill_rect(Rect::from_xywh(0.0, 0.0, 4.0, 4.0), self.colour);
+            for (child, bounds) in self.children.iter().zip(&self.bounds) {
+                child.render(ctx, bounds.size);
+            }
+        }
+
+        fn children(&self) -> &[ElementNode] {
+            &self.children
+        }
+
+        fn children_mut(&mut self) -> &mut [ElementNode] {
+            &mut self.children
+        }
+
+        fn cached_child_bounds(&self) -> &[Rect] {
+            &self.bounds
+        }
+
+        fn as_event_handler(&self) -> Option<&dyn EventHandler> {
+            Some(self)
+        }
+
+        fn as_event_handler_mut(&mut self) -> Option<&mut dyn EventHandler> {
+            Some(self)
+        }
+    }
+
+    impl EventHandler for StationElement {
+        fn on_capture(&mut self, _: &InputEvent, _: &EventContext, _: Rect) -> EventOutcome {
+            self.answer(self.answers.capture)
+        }
+
+        fn on_event(&mut self, _: &InputEvent, _: &EventContext, _: Rect) -> EventOutcome {
+            self.answer(self.answers.target)
+        }
+
+        fn on_bubble(&mut self, _: &InputEvent, _: &EventContext, _: Rect) -> EventOutcome {
+            if self.answers.swap_children_on_bubble {
+                self.children.swap(0, 1);
+                self.bounds.swap(0, 1);
+                return EventOutcome::layout();
+            }
+            self.answer(self.answers.bubble)
+        }
+    }
+
+    /// outer station / boundary / middle station / boundary / inner station:
+    /// the outer boundary holds the middle and inner stations' paint, the
+    /// inner boundary the inner station's.
+    struct Rig {
+        container: ViewContainer,
+        inner: ElementId,
+        /// Render counts of the outer, middle and inner station.
+        renders: [Arc<AtomicUsize>; 3],
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Rig {
+        fn new(outer: Answers, middle: Answers, inner: Answers) -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let renders: [Arc<AtomicUsize>; 3] = Default::default();
+            let inner_id = ElementId::new();
+            let view = Station {
+                id: ElementId::new(),
+                answers: outer,
+                renders: Arc::clone(&renders[0]),
+                child: Station {
+                    id: ElementId::new(),
+                    answers: middle,
+                    renders: Arc::clone(&renders[1]),
+                    child: Station {
+                        id: inner_id,
+                        answers: inner,
+                        renders: Arc::clone(&renders[2]),
+                        child: Empty,
+                    }
+                    .repaint_boundary(),
+                }
+                .repaint_boundary(),
+            };
+            let mut container = ViewContainer::new(
+                Box::new(move || Box::new(view.clone()) as Box<dyn AnyView>),
+                runtime.handle().clone(),
+                crate::app::wake::WakeSlot::new(),
+            );
+            container.resize(Size::new(80.0, 60.0));
+            container.rebuild();
+            container.layout();
+            let mut rig = Self {
+                container,
+                inner: inner_id,
+                renders,
+                _runtime: runtime,
+            };
+            let (first, colours) = rig.frame();
+            assert_eq!(colours, [BEFORE; 3]);
+            assert_eq!(rig.frame().0, first, "an untouched frame replays");
+            rig
+        }
+
+        /// Run the frame the container asks for: the outer boundary's
+        /// capture and the colour each station was recorded in, outermost
+        /// first.
+        fn frame(&mut self) -> (BoundaryCaptureId, Vec<Color>) {
+            if self.container.needs_rebuild() {
+                self.container.rebuild();
+            }
+            if self.container.needs_layout() {
+                self.container.layout();
+            }
+            let recording = self.container.render_recorded();
+            assert_eq!(recording.boundary_slices().len(), 1);
+            let colours = recording
+                .primitives()
+                .iter()
+                .map(|primitive| {
+                    let Primitive::Rect(rect) = primitive else {
+                        panic!("stations record rects only")
+                    };
+                    rect.fill
+                        .as_ref()
+                        .and_then(|paint| paint.as_solid())
+                        .expect("a solid fill")
+                })
+                .collect();
+            (recording.boundary_slices()[0].capture_id, colours)
+        }
+
+        fn render_counts(&self) -> [usize; 3] {
+            [0, 1, 2].map(|station| self.renders[station].load(Ordering::Relaxed))
+        }
+
+        /// Deliver one event to the inner station through all three phases
+        /// and return the boundary walks it cost.
+        fn dispatch_to_inner(&mut self) -> u64 {
+            let path = self
+                .container
+                .path_for_id(self.inner)
+                .expect("the inner station is indexed")
+                .to_vec();
+            let before = BOUNDARY_PATH_WALKS.get();
+            self.container.dispatch_three_phase_at(
+                &InputEvent::MouseMoved {
+                    x: 2.0,
+                    y: 2.0,
+                    timestamp: EventTimestamp::now(),
+                },
+                &path,
+                Some(self.inner),
+            );
+            BOUNDARY_PATH_WALKS.get() - before
+        }
+    }
+
+    #[test]
+    fn handlers_in_all_three_phases_asking_for_paint_cost_one_walk() {
+        let mut rig = Rig::new(
+            Answers {
+                capture: true,
+                ..Answers::default()
+            },
+            Answers {
+                bubble: true,
+                ..Answers::default()
+            },
+            Answers {
+                target: true,
+                ..Answers::default()
+            },
+        );
+        let (before, _) = rig.frame();
+
+        assert_eq!(rig.dispatch_to_inner(), 1);
+
+        let (after, colours) = rig.frame();
+        assert_ne!(after, before);
+        assert_eq!(colours, [AFTER; 3], "both boundaries captured again");
+    }
+
+    #[test]
+    fn capture_handlers_asking_for_paint_cost_one_walk() {
+        let capture = Answers {
+            capture: true,
+            ..Answers::default()
+        };
+        let mut rig = Rig::new(capture, capture, Answers::default());
+        let (before, _) = rig.frame();
+
+        assert_eq!(rig.dispatch_to_inner(), 1);
+
+        let (after, colours) = rig.frame();
+        assert_ne!(after, before);
+        assert_eq!(colours, [AFTER, AFTER, BEFORE]);
+    }
+
+    #[test]
+    fn an_event_that_asks_for_nothing_walks_nothing() {
+        let mut rig = Rig::new(Answers::default(), Answers::default(), Answers::default());
+        let (before, _) = rig.frame();
+
+        assert_eq!(rig.dispatch_to_inner(), 0);
+
+        assert_eq!(rig.frame().0, before);
+    }
+
+    #[test]
+    fn a_boundary_below_the_deepest_request_keeps_its_capture() {
+        let mut rig = Rig::new(
+            Answers::default(),
+            Answers {
+                bubble: true,
+                ..Answers::default()
+            },
+            Answers::default(),
+        );
+        let (before, _) = rig.frame();
+        let renders = rig.render_counts();
+
+        assert_eq!(rig.dispatch_to_inner(), 1);
+
+        let (after, colours) = rig.frame();
+        assert_ne!(after, before, "the outer boundary holds the middle station");
+        assert_eq!(colours, [BEFORE, AFTER, BEFORE]);
+        let now = rig.render_counts();
+        assert!(now[1] > renders[1]);
+        assert_eq!(
+            now[2], renders[2],
+            "the inner boundary replays: nothing it holds asked for paint"
+        );
+    }
+
+    // The outer station exchanges its children after the target asked for
+    // paint, so the frozen indices no longer lead to the two boundaries.
+    // Both sit under the same constraints as before and would replay.
+    #[test]
+    fn a_bubble_handler_that_reorders_its_children_cannot_hide_a_revoked_capture() {
+        let mut rig = Rig::new(
+            Answers {
+                swap_children_on_bubble: true,
+                ..Answers::default()
+            },
+            Answers::default(),
+            Answers {
+                target: true,
+                ..Answers::default()
+            },
+        );
+        let (before, _) = rig.frame();
+
+        assert_eq!(rig.dispatch_to_inner(), 1);
+
+        let (after, colours) = rig.frame();
+        assert_ne!(after, before);
+        assert_eq!(colours, [BEFORE, BEFORE, AFTER]);
+    }
+
+    // A handler that asks for paint and stops the dispatch ends it before
+    // the bubble climbs past the request, so no later handler is left to
+    // settle what is owed.
+    #[test]
+    fn a_target_that_asks_for_paint_and_stops_revokes_the_captures_above_it() {
+        let mut rig = Rig::new(
+            Answers::default(),
+            Answers::default(),
+            Answers {
+                target: true,
+                stops_propagation: true,
+                ..Answers::default()
+            },
+        );
+        let (before, _) = rig.frame();
+
+        let walks = rig.dispatch_to_inner();
+
+        let (after, colours) = rig.frame();
+        assert_ne!(after, before);
+        assert_eq!(colours, [BEFORE, BEFORE, AFTER], "both boundaries hold it");
+        assert_eq!(walks, 1);
+    }
+
+    #[test]
+    fn a_capture_handler_that_asks_for_paint_and_stops_revokes_the_captures_above_it() {
+        let mut rig = Rig::new(
+            Answers::default(),
+            Answers {
+                capture: true,
+                stops_propagation: true,
+                ..Answers::default()
+            },
+            Answers::default(),
+        );
+        let (before, _) = rig.frame();
+        let renders = rig.render_counts();
+
+        let walks = rig.dispatch_to_inner();
+
+        let (after, colours) = rig.frame();
+        assert_ne!(after, before, "the outer boundary holds the middle station");
+        assert_eq!(colours, [BEFORE, AFTER, BEFORE]);
+        assert_eq!(
+            rig.render_counts()[2],
+            renders[2],
+            "the event never reached the inner station, whose boundary replays"
+        );
+        assert_eq!(walks, 1);
+    }
+
+    #[test]
+    fn a_bubble_handler_that_asks_for_paint_and_stops_revokes_the_captures_above_it() {
+        let mut rig = Rig::new(
+            Answers {
+                bubble: true,
+                ..Answers::default()
+            },
+            Answers {
+                bubble: true,
+                stops_propagation: true,
+                ..Answers::default()
+            },
+            Answers::default(),
+        );
+        let (before, _) = rig.frame();
+
+        let walks = rig.dispatch_to_inner();
+
+        let (after, colours) = rig.frame();
+        assert_ne!(after, before, "the outer boundary holds the middle station");
+        assert_eq!(
+            colours,
+            [BEFORE, AFTER, BEFORE],
+            "the bubble ended at the middle station, below the outer one"
+        );
+        assert_eq!(walks, 1);
     }
 }

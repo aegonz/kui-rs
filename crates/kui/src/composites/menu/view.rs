@@ -12,7 +12,7 @@ use crate::accessibility::{
 };
 use crate::component::{
     Accessible, BuildContext, Element, EventContext, EventHandler, EventOutcome, Focusable,
-    InputEvent, View,
+    InputEvent, RebuildOutcome, View,
 };
 use crate::environment::KuiControlTheme;
 use crate::input::{Key, KeyboardEvent, NamedKey, Shortcut};
@@ -286,6 +286,17 @@ impl View for MenuView {
     }
 
     fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        self.rebuild_outcome(element, ctx).any_change()
+    }
+
+    /// Rows, style and the columns are content: the menu has no children,
+    /// so a change of the icon column or of a shortcut hint is a new width
+    /// for the menu itself.
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
         let style = self.resolve_style(ctx.control_theme(), &ctx.style_context());
         let new_rows = flatten_rows(&self.items);
         let rows_changed = !rows_equivalent(&element.rows, &new_rows);
@@ -295,6 +306,11 @@ impl View for MenuView {
             DisplayRow::Action { has_icon, .. } | DisplayRow::Submenu { has_icon, .. } => *has_icon,
             _ => false,
         });
+        // Equivalent rows can still differ in their hints: the hint is not
+        // part of what identifies a row for hover and focus.
+        let hints_changed =
+            !rows_changed && !shortcut_hints(&element.rows).eq(shortcut_hints(&new_rows));
+        let columns_changed = element.any_row_has_icon != any_icon || hints_changed;
 
         element.items = self.items.clone();
         element.rows = new_rows;
@@ -314,8 +330,20 @@ impl View for MenuView {
             element.focused_index = element.first_interactive_index();
         }
 
-        rows_changed || style_changed
+        if rows_changed || style_changed || columns_changed {
+            RebuildOutcome::ContentChanged
+        } else {
+            RebuildOutcome::NoChange
+        }
     }
+}
+
+/// The shortcut hint of each row, in row order.
+fn shortcut_hints(rows: &[DisplayRow]) -> impl Iterator<Item = Option<&Shortcut>> {
+    rows.iter().map(|row| match row {
+        DisplayRow::Action { shortcut, .. } => shortcut.as_ref(),
+        _ => None,
+    })
 }
 
 fn total_height_for_rows(rows: &[DisplayRow], sizing: &MenuSizing) -> f32 {

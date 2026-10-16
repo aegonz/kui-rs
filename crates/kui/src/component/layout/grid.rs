@@ -418,7 +418,7 @@ impl View for Grid {
                 &mut element.children,
                 self.items
                     .iter()
-                    .map(|item| item.view.build_any(ctx))
+                    .map(|item| Reconciler::build_settled(item.view.as_ref(), ctx))
                     .collect(),
             );
             let lifecycle_ctx = ctx.lifecycle_context();

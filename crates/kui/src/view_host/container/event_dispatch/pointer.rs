@@ -10,6 +10,7 @@ use super::super::{
     PointerGestureLatch, PointerSignalEvent, Rect, ViewContainer,
 };
 use super::synthetic_target_ctx;
+use crate::composites::RepaintBoundaryElement;
 use crate::event::{PointerMomentumEvent, PointerMomentumPhase, WheelSequenceId};
 use crate::interaction::{HoverPath, HoverTracker};
 use crate::view_host::container::hit_test::HitTestResult;
@@ -498,7 +499,9 @@ impl ViewContainer {
                 timestamp: EventTimestamp::now(),
             };
             let leave_result = { elem.on_event(&event, &ctx, bounds) };
-            super::route_source_invalidation(elem, &leave_result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(elem, &leave_result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, path.as_slice());
             result = result.or(leave_result);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
@@ -520,7 +523,9 @@ impl ViewContainer {
                 timestamp: EventTimestamp::now(),
             };
             let enter_result = { elem.on_event(&event, &ctx, bounds) };
-            super::route_source_invalidation(elem, &enter_result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(elem, &enter_result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, path.as_slice());
             result = result.or(enter_result);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
@@ -564,7 +569,8 @@ impl ViewContainer {
         let result = EventOutcome::ignored()
             .with_invalidation(invalidation)
             .with_layout_source(target);
-        super::route_source_invalidation(elem, &result, &dirty_registry);
+        let invalidate_captures = super::route_source_invalidation(elem, &result, &dirty_registry);
+        self.invalidate_event_boundaries(invalidate_captures, path.as_slice());
         #[cfg(any(test, feature = "test-introspection"))]
         self.record_dispatch(
             Some(target),
@@ -739,7 +745,9 @@ impl ViewContainer {
             let root_id = root.element_id();
             let ctx = synthetic_target_ctx(Some(root_id), request_writer);
             let outcome = { root.on_event(event, &ctx, root_bounds) };
-            super::route_source_invalidation(root, &outcome, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(root, &outcome, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, &[]);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
                 Some(root_id),
@@ -1192,7 +1200,8 @@ impl ViewContainer {
             return EventOutcome::ignored();
         };
         let result = elem.on_pointer_gesture(event, bounds);
-        super::route_source_invalidation(elem, &result, &dirty_registry);
+        let invalidate_captures = super::route_source_invalidation(elem, &result, &dirty_registry);
+        self.invalidate_event_boundaries(invalidate_captures, &path);
         #[cfg(any(test, feature = "test-introspection"))]
         self.record_dispatch(
             Some(id),
@@ -1362,7 +1371,8 @@ fn dispatch_bubble_along_path_with_policy(
     }
 
     let mut outcome = EventOutcome::ignored();
-    for &(elem_ptr, bounds, children_len_at_descent) in stack.iter().rev() {
+    let mut invalidate_ancestors = false;
+    for (depth, &(elem_ptr, bounds, children_len_at_descent)) in stack.iter().enumerate().rev() {
         // SAFETY: invariant (2). Leaf-to-root order means this fresh
         // `&mut` only invalidates already-dispatched descendant
         // pointers; invariant (3) rules out structural mutation of the
@@ -1377,8 +1387,22 @@ fn dispatch_bubble_along_path_with_policy(
             elem.element_id(),
         );
         let result = dispatch(elem, bounds);
+        invalidate_ancestors |= result.invalidation.needs_paint();
+        if invalidate_ancestors {
+            RepaintBoundaryElement::revoke_capture_of(elem);
+        }
         if stop_on_handled && result.is_handled() {
             outcome = result;
+            if invalidate_ancestors {
+                // Continue invalidation, not delivery, in the SAME reverse
+                // order. Reading an ancestor early could invalidate raw
+                // descendant pointers that still await dispatch.
+                for &(ancestor, _, _) in stack[..depth].iter().rev() {
+                    // SAFETY: only not-yet-visited ancestors remain, and a
+                    // handler can mutate its own children, never ancestors.
+                    RepaintBoundaryElement::revoke_capture_of(unsafe { &*ancestor });
+                }
+            }
             break;
         }
         if !stop_on_handled {
@@ -1460,6 +1484,10 @@ mod pointer_dispatch_aliasing {
         Ignore,
         /// Log the visit and consume the event (short-circuits the bubble).
         Handle,
+        /// Consume the event while requesting paint beneath a boundary.
+        HandlePaint,
+        /// Replace already-visited children and request paint while handling.
+        ReplaceOwnChildrenAndPaint,
         /// Log the visit, then REPLACE its own children: drops the old
         /// `Vec` (deallocating the just-dispatched child) and installs a
         /// fresh one. Legal under invariant (3) — and exactly the case
@@ -1511,7 +1539,12 @@ mod pointer_dispatch_aliasing {
             constraints.min
         }
 
-        fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+        fn render(&self, ctx: &mut RenderContext, size: Size) {
+            ctx.fill_rect(
+                Rect::from_xywh(0.0, 0.0, size.width, size.height),
+                crate::Color::RED,
+            );
+        }
 
         fn element_id(&self) -> ElementId {
             self.id
@@ -1544,7 +1577,8 @@ mod pointer_dispatch_aliasing {
             match self.behavior {
                 ProbeBehavior::Ignore => EventOutcome::ignored(),
                 ProbeBehavior::Handle => EventOutcome::handled(),
-                ProbeBehavior::ReplaceOwnChildren => {
+                ProbeBehavior::HandlePaint => EventOutcome::redraw(),
+                ProbeBehavior::ReplaceOwnChildren | ProbeBehavior::ReplaceOwnChildrenAndPaint => {
                     // Mutate the OWN subtree mid-bubble. The previous
                     // children Vec — holding the element the bubble just
                     // dispatched — is dropped and reallocated here; the
@@ -1554,7 +1588,11 @@ mod pointer_dispatch_aliasing {
                         &self.log,
                     ))];
                     self.child_bounds = vec![Rect::from_xywh(0.0, 0.0, 1.0, 1.0)];
-                    EventOutcome::ignored()
+                    if matches!(self.behavior, ProbeBehavior::ReplaceOwnChildrenAndPaint) {
+                        EventOutcome::redraw()
+                    } else {
+                        EventOutcome::ignored()
+                    }
                 }
             }
         }
@@ -1709,6 +1747,91 @@ mod pointer_dispatch_aliasing {
         );
     }
 
+    fn captured_boundary_id(
+        boundary: &crate::composites::RepaintBoundaryElement,
+    ) -> crate::render::BoundaryCaptureId {
+        let mut context = RenderContext::new();
+        Element::render(boundary, &mut context, Size::new(100.0, 100.0));
+        assert_eq!(context.boundary_slices().len(), 1);
+        context.boundary_slices()[0].capture_id
+    }
+
+    #[test]
+    fn handled_paint_busts_boundary_without_delivering_to_ancestors() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let leaf = ProbeElement::leaf(ProbeBehavior::Ignore, &log);
+        let leaf_id = leaf.id;
+        let mid = ProbeElement::parent(
+            ProbeBehavior::HandlePaint,
+            leaf,
+            Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+            &log,
+        );
+        let mid_id = mid.id;
+        let mut boundary =
+            crate::composites::RepaintBoundaryElement::for_test(ElementNode::new(mid));
+        let before = captured_boundary_id(&boundary);
+        let event = scroll_event();
+        let outcome = dispatch_bubble_along_path(
+            &mut boundary,
+            Rect::from_xywh(0.0, 0.0, 100.0, 100.0),
+            &[0, 0],
+            |element, bounds| element.on_pointer_signal(&event, bounds),
+        );
+        assert!(outcome.is_handled());
+        assert!(outcome.invalidation.needs_paint());
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![leaf_id, mid_id]
+        );
+        assert_ne!(captured_boundary_id(&boundary), before);
+    }
+
+    #[test]
+    fn handled_paint_after_child_replacement_never_revisits_dropped_child() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let leaf = ProbeElement::leaf(ProbeBehavior::Ignore, &log);
+        let leaf_id = leaf.id;
+        let mid = ProbeElement::parent(
+            ProbeBehavior::ReplaceOwnChildrenAndPaint,
+            leaf,
+            Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+            &log,
+        );
+        let mid_id = mid.id;
+        let mut boundary =
+            crate::composites::RepaintBoundaryElement::for_test(ElementNode::new(mid));
+        let before = captured_boundary_id(&boundary);
+        let event = scroll_event();
+        let outcome = dispatch_bubble_along_path(
+            &mut boundary,
+            Rect::from_xywh(0.0, 0.0, 100.0, 100.0),
+            &[0, 0],
+            |element, bounds| element.on_pointer_signal(&event, bounds),
+        );
+        assert!(outcome.is_handled());
+        assert!(outcome.invalidation.needs_paint());
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![leaf_id, mid_id]
+        );
+        assert_ne!(
+            Element::children(&boundary)[0].as_ref().children()[0]
+                .as_ref()
+                .element_id(),
+            leaf_id
+        );
+        assert_ne!(captured_boundary_id(&boundary), before);
+    }
+
     /// A stale path index stops the descent early; the bubble runs over
     /// the collected prefix only (the defensive `else break` arm).
     #[test]
@@ -1741,5 +1864,184 @@ mod pointer_dispatch_aliasing {
             vec![mid_id, root_id],
             "bubble covers only the successfully-descended prefix"
         );
+    }
+}
+
+#[cfg(test)]
+mod delivered_path_capture_revocation {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::component::{
+        BuildContext, Element, EventContext, EventHandler, LayoutCtx, View, VisualModifiers,
+    };
+    use crate::layout::{BoxConstraints, Size};
+    use crate::render::{BoundaryCaptureId, Primitive, RenderContext};
+    use crate::style::Color;
+
+    #[derive(Clone)]
+    struct PaintLeaf {
+        id: ElementId,
+        renders: Arc<AtomicUsize>,
+    }
+
+    struct PaintElement {
+        id: ElementId,
+        renders: Arc<AtomicUsize>,
+        colour: Color,
+    }
+
+    impl View for PaintLeaf {
+        type Element = PaintElement;
+
+        fn build(&self, _: &mut BuildContext) -> Self::Element {
+            PaintElement {
+                id: self.id,
+                renders: self.renders.clone(),
+                colour: Color::RED,
+            }
+        }
+
+        fn rebuild(&self, _: &mut Self::Element, _: &mut BuildContext) -> bool {
+            false
+        }
+    }
+
+    impl Element for PaintElement {
+        fn element_id(&self) -> ElementId {
+            self.id
+        }
+
+        fn layout(&mut self, constraints: BoxConstraints, _: &mut LayoutCtx) -> Size {
+            constraints.constrain(Size::new(40.0, 40.0))
+        }
+
+        fn render(&self, ctx: &mut RenderContext, size: Size) {
+            self.renders.fetch_add(1, Ordering::Relaxed);
+            ctx.fill_rect(Rect::new(Point::ZERO, size), self.colour);
+        }
+
+        fn as_event_handler(&self) -> Option<&dyn EventHandler> {
+            Some(self)
+        }
+        fn as_event_handler_mut(&mut self) -> Option<&mut dyn EventHandler> {
+            Some(self)
+        }
+    }
+
+    impl EventHandler for PaintElement {
+        fn on_pointer_gesture(&mut self, _: &PointerGestureEvent, _: Rect) -> EventOutcome {
+            self.colour = Color::GREEN;
+            EventOutcome::redraw()
+        }
+
+        fn on_event(&mut self, _: &InputEvent, _: &EventContext, _: Rect) -> EventOutcome {
+            self.colour = Color::GREEN;
+            EventOutcome::redraw()
+        }
+    }
+
+    fn capture(container: &mut ViewContainer) -> (BoundaryCaptureId, Color) {
+        let recording = container.render_recorded();
+        assert_eq!(recording.boundary_slices().len(), 1);
+        assert_eq!(recording.primitives().len(), 1);
+        let Primitive::Rect(rect) = &recording.primitives()[0] else {
+            panic!("paint rectangle")
+        };
+        (
+            recording.boundary_slices()[0].capture_id,
+            rect.fill
+                .as_ref()
+                .and_then(|paint| paint.as_solid())
+                .unwrap(),
+        )
+    }
+
+    fn fallback_paint_busts_capture(missing_index: bool, three_phase: bool) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let source = ElementId::new();
+        let renders = Arc::new(AtomicUsize::new(0));
+        let view = PaintLeaf {
+            id: source,
+            renders: renders.clone(),
+        };
+        let mut container = ViewContainer::new(
+            Box::new(move || Box::new(view.clone().repaint_boundary())),
+            runtime.handle().clone(),
+            crate::app::wake::WakeSlot::new(),
+        );
+        container.resize(Size::new(80.0, 60.0));
+        container.rebuild();
+        container.layout();
+        let before = capture(&mut container);
+        assert_eq!(before.1, Color::RED);
+        let renders_before = renders.load(Ordering::Relaxed);
+        if missing_index {
+            container.id_to_path.remove(&source);
+        } else {
+            // An indexed root path is valid, but resolves to the OverlayHost
+            // outside the boundary instead of this leaf.
+            container.id_to_path.insert(source, Arc::from([]));
+        }
+        let outcome = if three_phase {
+            container.dispatch_three_phase_at(
+                &InputEvent::MouseMoved {
+                    x: 10.0,
+                    y: 10.0,
+                    timestamp: EventTimestamp::now(),
+                },
+                &[],
+                Some(source),
+            )
+        } else {
+            container.dispatch_pointer_gesture_by_walk(
+                source,
+                &PointerGestureEvent::PanZoomCancel {
+                    x: 10.0,
+                    y: 10.0,
+                    timestamp: EventTimestamp::now(),
+                },
+            )
+        };
+        assert!(
+            outcome.invalidation.needs_paint(),
+            "fallback reached the source"
+        );
+        let after = capture(&mut container);
+        assert_ne!(
+            after.0, before.0,
+            "the delivered path must bust its boundary"
+        );
+        assert_eq!(
+            after.1,
+            Color::GREEN,
+            "the same frame records the new paint"
+        );
+        assert!(renders.load(Ordering::Relaxed) > renders_before);
+    }
+
+    #[test]
+    fn pointer_fallback_paint_with_missing_index_busts_boundary() {
+        fallback_paint_busts_capture(true, false);
+    }
+
+    #[test]
+    fn pointer_fallback_paint_with_stale_index_busts_boundary() {
+        fallback_paint_busts_capture(false, false);
+    }
+
+    #[test]
+    fn three_phase_fallback_paint_with_missing_index_busts_boundary() {
+        fallback_paint_busts_capture(true, true);
+    }
+
+    #[test]
+    fn three_phase_fallback_paint_with_stale_index_busts_boundary() {
+        fallback_paint_busts_capture(false, true);
     }
 }
