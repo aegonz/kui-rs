@@ -91,6 +91,13 @@ pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
     /// captured over. The composite puts it as many whole pixels from
     /// there as the body has moved since ([`composite_origin`]).
     pub(super) origin: [f32; 2],
+    /// Whether the snapshot holds a rounded rect's antialiased edge: the
+    /// body draws with [`GeometryPipeline::RoundedRect`], as a rounded rect
+    /// and a shadow do. That edge takes its width from how its distance to
+    /// the edge changes across the two-by-two quad its pixel is shaded in,
+    /// so the snapshot shows the frame's edge pixels only an even number of
+    /// physical pixels from where it was captured ([`composite_origin`]).
+    pub(super) rounded_rect_edges: bool,
     /// The bounds the snapshot was captured over, in the coordinates of
     /// the retained vertices the texture was rendered from
     /// ([`RasterCaptureJob::capture_bounds`]): what the body draws, short
@@ -408,22 +415,37 @@ pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u3
 /// read off the two bounds and rounded: neither needs to lie on the pixel
 /// grid, and the sum that moved one of them is not exact, so the corner of
 /// `now` can fall in another pixel than the snapshot's first one moved.
+///
+/// `even_moves_only` is the snapshot's
+/// [`rounded_rect_edges`](BoundaryRasterSnapshot::rounded_rect_edges). The
+/// GPU shades fragments in two-by-two quads that begin on the even pixels of
+/// the target, and the snapshot begins on an even pixel
+/// ([`snapshot_origin`]), so a rounded rect's edge in it is the frame's
+/// after a move by an even number of physical pixels on both axes. After an
+/// odd one its texels lie on other quads than the frame draws the body on,
+/// and its edge pixels are up to 27 levels of a channel off what the
+/// geometry draws there: the caller replays the geometry in such a frame.
 pub(super) fn composite_origin(
     origin: [f32; 2],
     captured: Rect,
     now: Rect,
     replay_delta: Option<crate::layout::Transform2D>,
     scale_factor: f32,
+    even_moves_only: bool,
 ) -> Option<[f32; 2]> {
     let whole = |logical: f32| (logical * scale_factor).fract() == 0.0;
     if replay_delta.is_some_and(|delta| !(whole(delta.tx()) && whole(delta.ty()))) {
         return None;
     }
-    let moved = |from: f32, to: f32| ((to - from) * scale_factor).round();
-    Some([
-        origin[0] + moved(captured.left(), now.left()),
-        origin[1] + moved(captured.top(), now.top()),
-    ])
+    let pixels = |from: f32, to: f32| ((to - from) * scale_factor).round();
+    let moved = [
+        pixels(captured.left(), now.left()),
+        pixels(captured.top(), now.top()),
+    ];
+    if even_moves_only && moved.iter().any(|axis| axis % 2.0 != 0.0) {
+        return None;
+    }
+    Some([origin[0] + moved[0], origin[1] + moved[1]])
 }
 
 /// Whether a snapshot of a body that draws within `capture_bounds` fits a
@@ -662,6 +684,10 @@ impl super::UnifiedRenderer {
             captured_frame: self.frame_counter,
             last_used_frame: self.frame_counter,
             origin,
+            rounded_rect_edges: job
+                .segments
+                .iter()
+                .any(|segment| segment.pipeline == GeometryPipeline::RoundedRect),
             paint_bounds: job.capture_bounds,
         };
         self.boundary_raster_cache.insert(job.boundary_id, snapshot);
@@ -874,6 +900,7 @@ mod tests {
             captured_frame: 0,
             last_used_frame: 0,
             origin: [-2.0, -2.0],
+            rounded_rect_edges: false,
             paint_bounds: Rect::from_xywh(0.0, 0.0, 246.0, 116.0),
         };
         assert_eq!(snap.byte_size(), 256 * 128 * 4);
@@ -1042,7 +1069,8 @@ mod snapshot_pixel_tests {
                 captured,
                 captured,
                 None,
-                1.0
+                1.0,
+                false
             ),
             Some([58.0, 8.0])
         );
@@ -1053,6 +1081,7 @@ mod snapshot_pixel_tests {
                 captured.translate(dx, dy),
                 Some(Transform2D::translate(dx, dy)),
                 scale,
+                false,
             )
         };
         assert_eq!(moved(30.0, 7.0, 1.0), Some([88.0, 15.0]));
@@ -1068,7 +1097,8 @@ mod snapshot_pixel_tests {
                 captured,
                 captured.translate(30.0, 7.0),
                 Some(Transform2D::translate(30.0, 7.0)),
-                1.0
+                1.0,
+                false
             ),
             Some([70.0, 2.0])
         );
@@ -1086,6 +1116,7 @@ mod snapshot_pixel_tests {
                 captured.translate(dx, dy),
                 Some(Transform2D::translate(dx, dy)),
                 scale,
+                false,
             )
         };
         assert_eq!(moved(30.5, 7.0, 1.0), None);
@@ -1121,10 +1152,42 @@ mod snapshot_pixel_tests {
                 captured,
                 now,
                 Some(Transform2D::translate(50.0, 0.0)),
-                1.0
+                1.0,
+                false
             ),
             Some([52.0, -2.0])
         );
+    }
+
+    /// A snapshot that holds a rounded rect's edge goes only an even number
+    /// of physical pixels from where it was captured, on both axes: after an
+    /// odd move its texels lie on other quads than the frame shades the edge
+    /// in.
+    #[test]
+    fn a_snapshot_of_a_rounded_rect_is_composited_only_after_an_even_move() {
+        let captured = Rect::from_xywh(20.0, 10.0, 20.0, 10.0);
+        let moved = |dx: f32, dy: f32, scale: f32| {
+            composite_origin(
+                snapshot_origin(captured, scale),
+                captured,
+                captured.translate(dx, dy),
+                Some(Transform2D::translate(dx, dy)),
+                scale,
+                true,
+            )
+        };
+        assert_eq!(moved(0.0, 0.0, 1.0), Some([18.0, 8.0]));
+        assert_eq!(moved(30.0, 8.0, 1.0), Some([48.0, 16.0]));
+        assert_eq!(moved(-30.0, -8.0, 1.0), Some([-12.0, 0.0]));
+        assert_eq!(moved(30.0, 7.0, 1.0), None);
+        assert_eq!(moved(31.0, 8.0, 1.0), None);
+        assert_eq!(moved(-31.0, -7.0, 1.0), None);
+        // Half a logical pixel is one physical pixel at scale two, where the
+        // snapshot begins at (38, 18).
+        assert_eq!(moved(0.5, 0.0, 2.0), None);
+        assert_eq!(moved(1.0, 0.5, 2.0), None);
+        assert_eq!(moved(1.0, 1.5, 2.0), None);
+        assert_eq!(moved(1.0, -1.0, 2.0), Some([40.0, 16.0]));
     }
 }
 
@@ -1499,6 +1562,7 @@ mod budget_tests {
             captured_frame: last_used_frame,
             last_used_frame,
             origin: [0.0, 0.0],
+            rounded_rect_edges: false,
             paint_bounds: crate::layout::Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
         }
     }
