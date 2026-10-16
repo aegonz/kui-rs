@@ -162,7 +162,9 @@ pub(super) struct BoundaryGeometryCache {
     /// dispatch emits `DrawBatch::RasterCacheComposite` (one quad)
     /// instead of N `BoundaryGeometry` draws when this is set.
     /// Cleared on demotion (cache miss / version mismatch / a hit that
-    /// shows another body of the capture / LRU eviction).
+    /// shows another body of the capture), and by the first hit after the
+    /// raster cache evicted the snapshot, which also starts the count of
+    /// hits over.
     pub(super) raster_promoted: bool,
     /// Where the boundary's body is now, in logical pixels: the paint
     /// bounds of the last slice the entry answered, moved by that slice's
