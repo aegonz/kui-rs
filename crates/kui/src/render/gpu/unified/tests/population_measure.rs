@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::interaction::ElementId;
+use crate::layout::Transform2D;
+use crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD;
 use crate::render::{BoundaryCaptureId, BoundarySlice};
 
 /// The bodies measured, and how many primitives of each.
@@ -123,6 +125,22 @@ fn time_frame(
     FrameTimes { render, submitted }
 }
 
+/// How many of the last frame's batches composite a raster snapshot, and how
+/// many draw from the boundary buffers.
+fn composited_and_replayed(renderer: &UnifiedRenderer) -> (usize, usize) {
+    let count = |wanted: fn(&DrawBatch) -> bool| {
+        renderer
+            .scratch_batches
+            .iter()
+            .filter(|batch| wanted(batch))
+            .count()
+    };
+    (
+        count(|batch| matches!(batch, DrawBatch::RasterCacheComposite { .. })),
+        count(|batch| matches!(batch, DrawBatch::BoundaryGeometry { .. })),
+    )
+}
+
 fn print_profile() {
     println!(
         "profile: {}",
@@ -135,10 +153,13 @@ fn print_profile() {
 }
 
 /// Whole frames with a boundary of each body in them: drawn with no slice,
-/// drawn uncached (its population deferred), populated, replayed for the
-/// first time and replayed after that; the call that tessellates and
-/// populates alone; what the gate was told each population took; and what
-/// the GPU took over a frame that populates against one that does not.
+/// drawn uncached (its population deferred), populated, and replayed from
+/// its retained geometry on the first hit; once promoted, composited from
+/// its raster snapshot in one draw, and replayed from its geometry again
+/// while it stands half a pixel off the grid, where no snapshot is
+/// composited. Also the call that tessellates and populates alone; what the
+/// gate was told each population took; and what the GPU took over a frame
+/// that populates against one that does not.
 #[test]
 #[ignore = "population measurement: run by hand"]
 fn frames_measure() {
@@ -298,25 +319,49 @@ fn frames_measure() {
                     first_hit.push(took.render);
                 }
             }
-            let replay_slice = slice_of(ElementId::next_unique());
-            time_frame(
-                &fixture,
-                &mut renderer,
-                &target,
-                &primitives,
-                std::slice::from_ref(&replay_slice),
-            );
-            let mut replay = Vec::with_capacity(SAMPLES);
-            for sample in 0..WARMUP + SAMPLES {
-                let took = time_frame(
+            // A boundary hit frame after frame: populated, its first hits
+            // replay the retained geometry, and the one that reaches the
+            // promotion threshold captures a raster snapshot. Every hit
+            // after that composites it, until the boundary stands between
+            // pixels.
+            let promoted_slice = slice_of(ElementId::next_unique());
+            for _ in 0..=PROMOTION_THRESHOLD {
+                time_frame(
                     &fixture,
                     &mut renderer,
                     &target,
                     &primitives,
-                    std::slice::from_ref(&replay_slice),
+                    std::slice::from_ref(&promoted_slice),
                 );
-                if sample >= WARMUP {
-                    replay.push(took.render);
+            }
+            let between_pixels = BoundarySlice {
+                replay_delta: Some(Transform2D::translate(0.5, 0.0)),
+                ..promoted_slice
+            };
+            let mut composited = Vec::with_capacity(SAMPLES);
+            let mut half_a_pixel_off = Vec::with_capacity(SAMPLES);
+            for (slice, composites, samples) in [
+                (promoted_slice, true, &mut composited),
+                (between_pixels, false, &mut half_a_pixel_off),
+            ] {
+                for sample in 0..WARMUP + SAMPLES {
+                    let took = time_frame(
+                        &fixture,
+                        &mut renderer,
+                        &target,
+                        &primitives,
+                        std::slice::from_ref(&slice),
+                    );
+                    let (snapshots, segments) = composited_and_replayed(&renderer);
+                    assert_eq!(
+                        (snapshots, segments > 0),
+                        if composites { (1, false) } else { (0, true) },
+                        "{kind} n={n}: {snapshots} batches composite a snapshot and \
+                         {segments} replay geometry"
+                    );
+                    if sample >= WARMUP {
+                        samples.push(took.render);
+                    }
                 }
             }
 
@@ -326,7 +371,8 @@ fn frames_measure() {
             println!("  frame, uncached slice {}", summary(&mut uncached));
             println!("  frame, populating     {}", summary(&mut populating));
             println!("  frame, first hit      {}", summary(&mut first_hit));
-            println!("  frame, replay         {}", summary(&mut replay));
+            println!("  frame, composited     {}", summary(&mut composited));
+            println!("  frame, half a px off  {}", summary(&mut half_a_pixel_off));
             println!("  gate sample           {}", summary(&mut gate_sample));
             println!(
                 "  gpu done, uncached    {}",
