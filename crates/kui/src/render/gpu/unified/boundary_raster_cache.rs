@@ -92,11 +92,13 @@ pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
     /// there as the body has moved since ([`composite_origin`]).
     pub(super) origin: [f32; 2],
     /// Whether the snapshot holds a rounded rect's antialiased edge: the
-    /// body draws with [`GeometryPipeline::RoundedRect`], as a rounded rect
-    /// and a shadow do. That edge takes its width from how its distance to
-    /// the edge changes across the two-by-two quad its pixel is shaded in,
-    /// so the snapshot shows the frame's edge pixels only an even number of
-    /// physical pixels from where it was captured ([`composite_origin`]).
+    /// body draws with [`GeometryPipeline::RoundedRect`], as a rect with
+    /// rounded corners, filled or stroked, an inset shadow and a drop shadow
+    /// with rounded corners or a spread do. That edge takes its width from
+    /// how its distance to the edge changes across the two-by-two quad its
+    /// pixel is shaded in, so the snapshot shows the frame's edge pixels
+    /// only an even number of physical pixels from where it was captured
+    /// ([`composite_origin`]).
     pub(super) rounded_rect_edges: bool,
     /// The bounds the snapshot was captured over, in the coordinates of
     /// the retained vertices the texture was rendered from
@@ -299,8 +301,9 @@ pub(super) struct RasterCaptureJob {
 /// primitives give, which stop at that outline.
 ///
 /// A rounded rect's quad reaches farthest, [`SDF_ROUNDED_RECT_PADDING`]
-/// past the rect, so that its antialiased edge is drawn whole; a shadow's
-/// is a rounded rect's. A line's antialiased edge reaches
+/// past the rect, so that its antialiased edge is drawn whole; an inset
+/// shadow's, and a drop shadow's with rounded corners or a spread, is a
+/// rounded rect's. A line's antialiased edge reaches
 /// [`LINE_AA_LUT_RANGE`] past its stroke, and the feather of a path, a
 /// circle or a sharp rect's stroke [`FEATHERING`] at most.
 pub(super) const GEOMETRY_REACH_PX: f32 = SDF_ROUNDED_RECT_PADDING
