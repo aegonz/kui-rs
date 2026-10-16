@@ -1108,10 +1108,10 @@ impl super::UnifiedRenderer {
             emit_composite_at: None,
         };
 
-        let snapshot_origin = self
+        let snapshot = self
             .boundary_raster_cache
             .get(slice.boundary_id)
-            .map(|snapshot| snapshot.origin);
+            .map(|snapshot| (snapshot.origin, snapshot.rounded_rect_edges));
         let max_snapshot_side = self.scratch_textures.max_dimension();
         // Built before the `&mut` cache-entry borrow below (the
         // measurer only clones the shared TextSystem Arc).
@@ -1167,13 +1167,14 @@ impl super::UnifiedRenderer {
         // every few frames.
         let scale_factor = f32::from_bits(cache_version.scale_factor_bits);
         if entry.raster_promoted
-            && let Some(origin) = snapshot_origin
+            && let Some((origin, rounded_rect_edges)) = snapshot
         {
             // The snapshot holds whole pixels of the frame its body was
             // captured in, and is composited only where each of its texels
             // is a pixel of this frame: a whole number of physical pixels
-            // from there. A hit that stands anywhere else replays the
-            // retained geometry, which draws the body where it is.
+            // from there, and an even number for a snapshot that holds a
+            // rounded rect's edge. A hit that stands anywhere else replays
+            // the retained geometry, which draws the body where it is.
             decision.emit_composite_at =
                 captured_bounds
                     .zip(entry.paint_bounds)
@@ -1184,6 +1185,7 @@ impl super::UnifiedRenderer {
                             now,
                             slice.replay_delta,
                             scale_factor,
+                            rounded_rect_edges,
                         )
                     });
         } else if entry.consecutive_cache_hits

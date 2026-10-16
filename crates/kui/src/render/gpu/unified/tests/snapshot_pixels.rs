@@ -309,10 +309,9 @@ fn line_on_a_whole_coordinate(dx: f32, dy: f32) -> Vec<Primitive> {
 /// with no boundary: the replays exactly, the composited frames within a
 /// step ([`frame_difference_beyond_a_step`]). The bodies move by an even
 /// number of physical pixels: a rounded rect's antialiased edge depends on
-/// which pixels the GPU shades together, in two-by-two quads, and a move by
-/// an odd number composites the snapshot over other quads than the frame
-/// draws the body in
-/// ([`a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on`]).
+/// which pixels the GPU shades together, in two-by-two quads, and its
+/// snapshot is composited only after an even move
+/// ([`a_snapshot_of_a_rounded_rect_is_composited_only_an_even_number_of_pixels_away`]).
 #[test]
 fn a_snapshot_holds_what_its_body_draws_past_its_paint_bounds() {
     type Body = fn(f32, f32) -> Vec<Primitive>;
@@ -450,6 +449,102 @@ fn a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on() {
             }
         }
         assert_eq!(renderer.boundary_populations, 1, "at {scale}x");
+        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A snapshot begins on an even pixel, as the quads the GPU shades in do, so
+/// a rounded rect's edge in it is the frame's wherever the snapshot is
+/// composited an even number of physical pixels from where it was captured.
+/// Composited an odd number away, on either axis, its texels lie on other
+/// quads than the frame draws the body on, and the edge pixels differ by up
+/// to 27 levels of a channel. A snapshot that holds a rounded rect is
+/// composited only after an even move, and any other whole move replays the
+/// retained geometry, which draws the edge as the frame does.
+///
+/// [`rounded_rect`] at one and at two physical pixels to the logical one,
+/// moved by even and by odd numbers of physical pixels. The replays are
+/// compared exactly, the composited frames within a step
+/// ([`frame_difference_beyond_a_step`]).
+#[test]
+fn a_snapshot_of_a_rounded_rect_is_composited_only_an_even_number_of_pixels_away() {
+    let Some(fixture) = gpu() else { return };
+    let (width, height) = DRIFT_VIEWPORT;
+    let frame = |renderer: &mut UnifiedRenderer,
+                 primitives: &[Primitive],
+                 slices: &[crate::render::BoundarySlice],
+                 scale: f32| {
+        let (texture, view) = scissor_test_target(&fixture, width, height);
+        render_scissor_test_frame_at_scale(
+            &fixture,
+            renderer,
+            &texture,
+            &view,
+            primitives,
+            slices,
+            Size::new(width as f32, height as f32),
+            scale,
+        );
+        read_target_rgba(&fixture, &texture, width, height)
+    };
+    let mut failures = Vec::new();
+    for scale in [1.0_f32, 2.0] {
+        let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+        renderer.set_population_budget(Duration::MAX);
+        let primitives = rounded_rect(0.0, 0.0);
+        let slice = hit_slice(0..primitives.len());
+        // Each move in physical pixels.
+        for (frame_name, moved_px, batches) in [
+            ("the populating frame", None, (0, 0)),
+            ("the first replay", None, (0, 1)),
+            ("the second replay", None, (0, 1)),
+            ("the third replay", None, (0, 1)),
+            ("composited where it was captured", None, (1, 0)),
+            (
+                "moved by an even number of pixels",
+                Some((60.0, 14.0)),
+                (1, 0),
+            ),
+            ("moved by an odd number down", Some((60.0, 15.0)), (0, 1)),
+            ("moved by an odd number across", Some((61.0, 14.0)), (0, 1)),
+            (
+                "moved by an odd number on both axes",
+                Some((61.0, 15.0)),
+                (0, 1),
+            ),
+            ("moved on by an even number", Some((62.0, 16.0)), (1, 0)),
+        ] {
+            let (dx, dy) = moved_px.map_or((0.0, 0.0), |(x, y): (f32, f32)| (x / scale, y / scale));
+            let want = frame(
+                &mut reference_renderer(&fixture),
+                &rounded_rect(dx, dy),
+                &[],
+                scale,
+            );
+            let slice = match moved_px {
+                Some(_) => drifted(slice, Transform2D::translate(dx, dy)),
+                None => slice,
+            };
+            let got = frame(&mut renderer, &primitives, &[slice], scale);
+            let drawn = composited_and_replayed_batches(&renderer);
+            let difference = if drawn.0 > 0 {
+                frame_difference_beyond_a_step(&got, &want)
+            } else {
+                frame_difference(&got, &want)
+            };
+            if let Some(difference) = difference {
+                failures.push(format!("at {scale}x, {frame_name}: {difference}"));
+            }
+            if drawn != batches {
+                failures.push(format!(
+                    "at {scale}x, {frame_name}: {drawn:?} batches composite a snapshot and \
+                     replay geometry, expected {batches:?}"
+                ));
+            }
+        }
+        assert_eq!(renderer.boundary_populations, 1, "at {scale}x");
+        assert_eq!(renderer.boundary_raster_captures, 1, "at {scale}x");
         assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
     assert!(failures.is_empty(), "{failures:#?}");
