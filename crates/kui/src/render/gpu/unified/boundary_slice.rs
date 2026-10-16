@@ -478,6 +478,7 @@ impl UnifiedRenderer {
                     // frames before re-promotion.
                     consecutive_cache_hits: 0,
                     raster_promoted: false,
+                    too_large_for_a_snapshot: false,
                     paint_bounds: captured_paint_bounds,
                     captured_paint_bounds,
                 },
@@ -1041,8 +1042,10 @@ pub(super) struct CacheHitDecision {
 ///   over the bounds of the body of the hit that made it, and the
 ///   composite puts it where the current bounds begin: over this body's
 ///   it would show another part of the capture, or the right part cut to
-///   the wrong size. The count of hits starts over and `raster_promoted`
-///   is cleared. Returns `true` iff the boundary was promoted.
+///   the wrong size. The count of hits starts over, and `raster_promoted`
+///   and `too_large_for_a_snapshot` are cleared: the hit that reaches the
+///   threshold again measures this body. Returns `true` iff the boundary
+///   was promoted.
 ///
 /// Bodies are told apart by where they sit, not by how large they are. A
 /// change of the current bounds that kept their size used to pass for a
@@ -1075,6 +1078,7 @@ fn apply_paint_bounds_drift(
     }
     let was_promoted = entry.raster_promoted;
     entry.raster_promoted = false;
+    entry.too_large_for_a_snapshot = false;
     entry.consecutive_cache_hits = 0;
     was_promoted
 }
@@ -1191,32 +1195,41 @@ impl super::UnifiedRenderer {
         } else if entry.consecutive_cache_hits
             == crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD
             && !entry.raster_promoted
+            && !entry.too_large_for_a_snapshot
             && let Some(paint_bounds) = captured_bounds
+        {
             // A boundary larger than a scratch texture can be is not
             // promoted: its snapshot would hold a part of it only (see
-            // `snapshot_fits`). It stays at the threshold and keeps
-            // replaying its retained geometry, at the cost of this
-            // compare on each hit. A capture is not cut to the window, so
-            // nothing else bounds what a boundary's paint bounds can be.
-            // What the body draws is never smaller than its paint bounds,
-            // so a body whose paint bounds do not fit is not walked for
-            // its strokes.
-            && super::boundary_raster_cache::snapshot_fits(
-                paint_bounds,
-                scale_factor,
-                max_snapshot_side,
-            )
+            // `snapshot_fits`). The hit that finds so marks the entry, and
+            // the boundary replays its retained geometry from then on with
+            // no measure of its body on each hit. A capture is not cut to
+            // the window, so nothing else bounds what a boundary's paint
+            // bounds can be.
+            //
             // The snapshot holds what the body draws, which reaches past
-            // its paint bounds where a path is stroked: a body that fits
-            // but whose strokes do not is walked for them on each hit.
-            && let capture_bounds =
-                super::boundary_raster_cache::snapshot_bounds(body, paint_bounds)
-            && super::boundary_raster_cache::snapshot_fits(
-                capture_bounds,
-                scale_factor,
-                max_snapshot_side,
-            )
-        {
+            // its paint bounds where a path is stroked, and is never
+            // smaller than them: a body whose paint bounds do not fit is
+            // not walked for its strokes.
+            let fits = |bounds| {
+                super::boundary_raster_cache::snapshot_fits(bounds, scale_factor, max_snapshot_side)
+            };
+            let drawn = if fits(paint_bounds) {
+                #[cfg(test)]
+                {
+                    self.boundary_snapshot_measures += 1;
+                }
+                Some(super::boundary_raster_cache::snapshot_bounds(
+                    body,
+                    paint_bounds,
+                ))
+                .filter(|&drawn| fits(drawn))
+            } else {
+                None
+            };
+            let Some(drawn) = drawn else {
+                entry.too_large_for_a_snapshot = true;
+                return decision;
+            };
             // PF-18: the capture pass draws the entry's retained vertices,
             // and those sit where the boundary was captured.
             // `entry.paint_bounds` is where the boundary is now, which the
@@ -1232,7 +1245,7 @@ impl super::UnifiedRenderer {
                 boundary_id: slice.boundary_id,
                 capture_id: slice.capture_id,
                 segments: entry.segments.clone(),
-                capture_bounds,
+                capture_bounds: drawn,
                 scale_factor,
             });
         }

@@ -1431,6 +1431,42 @@ mod boundary_cache_promotion_tests {
         assert_eq!(entry.paint_bounds, None);
     }
 
+    /// A boundary found too large for a snapshot is not measured again
+    /// while its body stays the one it was, moved or not. Another body is
+    /// measured when it reaches the threshold again: it may fit.
+    #[test]
+    fn another_body_is_measured_for_a_snapshot_again() {
+        let captured = Rect::from_xywh(0.0, 0.0, 5000.0, 40.0);
+        let mut entry = BoundaryGeometryCache::new(make_version(), 0);
+        entry.consecutive_cache_hits = PROMOTION_THRESHOLD;
+        entry.too_large_for_a_snapshot = true;
+        entry.captured_paint_bounds = Some(captured);
+        entry.paint_bounds = Some(captured);
+
+        let away = Some(Transform2D::translate(30.0, 0.0));
+        assert!(!apply_paint_bounds_drift_for_test(
+            &mut entry,
+            Some(captured),
+            away
+        ));
+        assert!(entry.too_large_for_a_snapshot, "the same body, moved");
+        assert!(!apply_paint_bounds_drift_for_test(
+            &mut entry,
+            Some(captured),
+            None
+        ));
+        assert!(entry.too_large_for_a_snapshot, "the same body, moved back");
+
+        let other = Rect::from_xywh(100.0, 0.0, 40.0, 40.0);
+        assert!(!apply_paint_bounds_drift_for_test(
+            &mut entry,
+            Some(other),
+            None
+        ));
+        assert!(!entry.too_large_for_a_snapshot, "another body");
+        assert_eq!(entry.consecutive_cache_hits, 0);
+    }
+
     /// Another body on an *unpromoted* boundary still resets the
     /// counter (so a churning boundary never reaches promotion) but
     /// does not request demotion (there's nothing to demote).
