@@ -27,6 +27,14 @@ fn rects_between_pixels(dx: f32, dy: f32) -> Vec<Primitive> {
     ]
 }
 
+/// [`rects_between_pixels`] three quarters of a pixel off the grid instead
+/// of a quarter. The red rect's bounds, 60.75 to 80.75, end in a pixel whose
+/// centre they hold, so it paints column 80: the pixels it paints run one
+/// past its left corner's pixel plus its width.
+fn rects_three_quarters_off_the_grid(dx: f32, dy: f32) -> Vec<Primitive> {
+    rects_between_pixels(dx + 0.5, dy + 0.5)
+}
+
 /// [`rects_between_pixels`] with a blue line one pixel wide down a whole
 /// coordinate of the red rect: the line's own bounds end half a pixel either
 /// side of it, and its two columns are antialiased against the red.
@@ -66,7 +74,10 @@ fn composited_and_replayed_batches(renderer: &UnifiedRenderer) -> (usize, usize)
 /// from those bounds as they are, the snapshot holds the body a quarter of a
 /// pixel from where the frame's pixels sample it, and the composite, which
 /// samples between texels, mixes each pixel with its neighbour: the blue
-/// column comes out as two columns of red and blue.
+/// column comes out as two columns of red and blue. One body lies three
+/// quarters of a pixel off: it paints the pixel that holds its bounds' far
+/// corner, which a snapshot only as long as the bounds, rounded up, leaves
+/// out.
 ///
 /// Every frame is compared with the same primitives drawn where the boundary
 /// stands, with no boundary at all. The boundary is populated, replayed
@@ -85,8 +96,14 @@ fn a_snapshot_is_composited_only_where_its_texels_are_the_frame_s_pixels() {
     type Body = fn(f32, f32) -> Vec<Primitive>;
 
     let Some(fixture) = gpu() else { return };
-    let bodies: [(&str, Body, usize, bool); 2] = [
+    let bodies: [(&str, Body, usize, bool); 3] = [
         ("opaque rects", rects_between_pixels, 1, false),
+        (
+            "opaque rects three quarters off",
+            rects_three_quarters_off_the_grid,
+            1,
+            false,
+        ),
         ("rects and a line", rects_and_a_line_between_pixels, 2, true),
     ];
     let mut failures = Vec::new();
