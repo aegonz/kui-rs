@@ -27,7 +27,11 @@
 //! Goldens are captured after the swash 0.2.10 bump. A fixture's
 //! `known_defects` lists the audit ids its `v2-baseline` golden encodes. The
 //! PR that fixes one of those defects re-baselines exactly those goldens,
-//! with the tiny-skia oracle as arbiter.
+//! with the tiny-skia oracle as arbiter. A golden of a frame composited from
+//! a boundary's raster snapshot is arbitrated by the same primitives drawn
+//! with no slice where the oracle lacks kui's own antialiasing (the line
+//! pipeline's fringe, which tiny-skia does not draw): a snapshot must show
+//! what the frame shows.
 
 use std::sync::{Arc, Mutex};
 
