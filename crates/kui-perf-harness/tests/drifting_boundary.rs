@@ -31,9 +31,11 @@ use kui::CanvasView;
 use kui::component::layout::HStack;
 use kui::component::primitives::RectView;
 use kui::component::{
-    AnyView, BuildContext, DirtyFlags, Element, ElementNode, LayoutCtx, View, VisualModifiers,
+    AnyView, BuildContext, DirtyFlags, Element, ElementNode, LayoutCtx, RebuildOutcome, View,
+    VisualModifiers,
 };
 use kui::composites::RepaintBoundary;
+use kui::environment::Environment;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size, Transform2D};
 use kui::reconciler::Reconciler;
@@ -424,15 +426,28 @@ impl<C: View> View for SlidBy<C> {
     }
 
     fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        self.rebuild_outcome(element, ctx).any_change()
+    }
+
+    /// A new source for `x` moves the child and leaves the tree's shape
+    /// alone: a content change, merged with the child's own outcome. `C`
+    /// fixes the child's element type, so the child slot always matches.
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
         element.dirty.clear_rebuild();
-        element.x = Arc::clone(&self.x);
-        let (child_changed, matched) =
-            Reconciler::reconcile_any(&self.child, element.child.as_mut(), ctx);
-        if !matched {
-            element.child = self.child.build_any(ctx);
-            return true;
-        }
-        child_changed
+        let own = if Arc::ptr_eq(&element.x, &self.x) {
+            RebuildOutcome::NoChange
+        } else {
+            element.x = Arc::clone(&self.x);
+            RebuildOutcome::ContentChanged
+        };
+        let (child_outcome, matched) =
+            Reconciler::reconcile_any_with_outcome(&self.child, element.child.as_mut(), ctx);
+        assert!(matched, "a slide's child keeps the element type of `C`");
+        own.merge(child_outcome)
     }
 }
 
@@ -619,4 +634,117 @@ fn a_boundary_that_slides_into_the_window_brings_its_children_with_it() {
             red_and_blue_pixels(want.as_raw())
         );
     }
+}
+
+/// What a rebuild of a [`SlidBy`] reports, from a fresh element, and whether
+/// it hands the element to the incremental relayout.
+fn rebuild_a_slide(first: &SlidBy<RectView>, second: &SlidBy<RectView>) -> (RebuildOutcome, bool) {
+    let env = Environment::new();
+    let fixture = kui::test_redraw::test_redraw_harness();
+    let mut ctx = fixture.build_context(&env);
+    let mut element = first.build_any(&mut ctx);
+    let (outcome, matched) =
+        Reconciler::reconcile_any_with_outcome(second, element.as_mut(), &mut ctx);
+    assert!(matched, "a slide keeps its element type");
+    (
+        outcome,
+        fixture.registry.is_layout_changed(element.element_id()),
+    )
+}
+
+/// A slide's rebuild classifies its own change and passes its child's
+/// through, as every wrapper does: a new source for its `x` is a content
+/// change, a child whose content changed is one too, and nothing new is
+/// none. A content change keeps the element tree's shape, so the frame
+/// keeps its topology-keyed caches and re-lays only the slide's path.
+#[test]
+fn a_rebuild_of_a_slide_reports_its_own_change_and_its_child_outcome() {
+    let x = Arc::new(AtomicI32::new(0));
+    let slide = |x: &Arc<AtomicI32>, color| SlidBy {
+        x: Arc::clone(x),
+        child: RectView::filled(color).size(40.0, 40.0),
+    };
+    let a_new_source = Arc::new(AtomicI32::new(0));
+    let mut failures = Vec::new();
+    for (label, second, want) in [
+        (
+            "a new source for x",
+            slide(&a_new_source, Color::RED),
+            (RebuildOutcome::ContentChanged, true),
+        ),
+        (
+            "a child whose color changed",
+            slide(&x, Color::BLUE),
+            (RebuildOutcome::ContentChanged, true),
+        ),
+        (
+            "nothing new",
+            slide(&x, Color::RED),
+            (RebuildOutcome::NoChange, false),
+        ),
+    ] {
+        let got = rebuild_a_slide(&slide(&x, Color::RED), &second);
+        if got != want {
+            failures.push(format!(
+                "{label}: (outcome, layout id recorded) is {got:?}, expected {want:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A slide whose parent gives it a new source for its `x` is a frame of
+/// the same tree: the frame repaints, keeps its structure and its layout
+/// owner's cache, and the clean boundary below the slide replays its
+/// capture under the move.
+#[test]
+fn a_slide_to_a_new_source_repaints_and_replays_the_boundary_below() {
+    let offset = Observable::new(0_i32);
+    let source = offset.clone();
+    let mut harness = kui_test::Harness::builder()
+        .size(300.0, 100.0)
+        .build(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                SlidBy {
+                    x: Arc::new(AtomicI32::new(ctx.read(&source))),
+                    child: red_and_blue_row().repaint_boundary(),
+                }
+            }))
+        });
+    harness.pump_until_idle();
+    let (_, _, first) = harness.render_owned_recording();
+    let [first] = first.as_slice() else {
+        panic!("one boundary, one slice: {first:?}");
+    };
+    let capture = first.capture_id;
+    let structural = harness.structural_version();
+    let full = harness.full_relayout_passes();
+    let content = harness.content_version();
+
+    offset.set(12);
+    harness.pump();
+    let (_, _, moved) = harness.render_owned_recording();
+    assert!(
+        harness.content_version() > content,
+        "the slide's frame must repaint"
+    );
+    assert_eq!(
+        harness.structural_version(),
+        structural,
+        "a slide must not change the tree's structure"
+    );
+    assert_eq!(
+        harness.full_relayout_passes(),
+        full,
+        "a slide must not discard the layout owner's cache"
+    );
+    assert!(
+        matches!(
+            moved.as_slice(),
+            [slice] if slice.cache_hit
+                && slice.capture_id == capture
+                && slice.replay_delta == Some(Transform2D::translate(12.0, 0.0))
+        ),
+        "the boundary replays its capture under the slide: {moved:?}"
+    );
 }
