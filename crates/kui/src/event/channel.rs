@@ -60,8 +60,8 @@
 //! floods do not starve rendering.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 
 use tokio::sync::Notify;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
@@ -69,6 +69,7 @@ use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use accesskit::ActionRequest;
 
 use super::AppCommand;
+use super::wake_queue::{HostReceiver, HostSender, HostWaker, host_channel};
 use crate::component::{InputEvent, PointerGestureEvent, PointerSignalEvent};
 use crate::environment::SystemColorScheme;
 use crate::layout::Size;
@@ -259,6 +260,16 @@ impl<T> BoundedEventSender<T> {
                 .lock()
                 .expect("bounded event queue mutex poisoned");
 
+            // The receiver's drop closes and empties the queue under this
+            // lock, so the check here orders admission against it: an event
+            // lands before the drop, which then drops it, or is refused.
+            // None is left queued after it.
+            if !self.inner.receiver_alive.load(Ordering::Acquire) {
+                return Err(TrySendError::Closed(
+                    event.take().expect("event should still be available"),
+                ));
+            }
+
             if queue.len() < self.inner.capacity {
                 queue.push_back(event.take().expect("event should still be available"));
                 Ok(queue.len())
@@ -329,9 +340,26 @@ impl<T> std::fmt::Debug for BoundedEventReceiver<T> {
 }
 
 impl<T> Drop for BoundedEventReceiver<T> {
+    /// Close the queue and drop every event it still holds.
+    ///
+    /// Nothing drains a queue after its receiver, but its senders keep it
+    /// alive. An event left in it would keep whatever it owns, such as a
+    /// command's reply sender, whose caller would then wait for a reply
+    /// that never comes. The events are dropped after the lock is released:
+    /// an event's drop runs code this queue does not control, such as
+    /// waking the caller that awaits its reply.
     fn drop(&mut self) {
-        self.inner.receiver_alive.store(false, Ordering::Release);
+        let queued = {
+            let mut queue = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.inner.receiver_alive.store(false, Ordering::Release);
+            std::mem::take(&mut *queue)
+        };
         self.inner.notify.notify_waiters();
+        drop(queued);
     }
 }
 
@@ -411,6 +439,13 @@ fn no_coalescing<T>(_event: &T) -> Option<QueueCoalesceKey> {
     None
 }
 
+/// A bounded queue with no coalescing (the host command queue).
+pub(crate) fn plain_channel<T>(
+    capacity: usize,
+) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
+    bounded_event_channel(capacity, no_coalescing)
+}
+
 fn eviction_index<T>(
     queue: &VecDeque<T>,
     event: &T,
@@ -478,12 +513,14 @@ pub(crate) enum AppControlEvent {
     Exiting,
 }
 
-/// Creates the control plane channels.
+/// Creates the control plane channels; command sends wake the host through `waker`.
 ///
 /// Returns the main thread and async runtime halves of the control channels.
-pub(crate) fn create_control_channels() -> (ControlChannelsTx, ControlChannelsRx) {
+pub(crate) fn create_control_channels(
+    waker: Arc<dyn HostWaker>,
+) -> (ControlChannelsTx, ControlChannelsRx) {
     let (control_tx, control_rx) = bounded_event_channel(CONTROL_CHANNEL_CAPACITY, no_coalescing);
-    let (command_tx, command_rx) = bounded_event_channel(COMMAND_CHANNEL_CAPACITY, no_coalescing);
+    let (command_tx, command_rx) = host_channel(COMMAND_CHANNEL_CAPACITY, waker);
 
     let tx = ControlChannelsTx {
         control_tx,
@@ -523,10 +560,10 @@ pub(crate) struct ControlChannelsRx {
 pub(crate) type AppControlEventTx = BoundedEventSender<AppControlEvent>;
 /// Receiver half for app-level control events.
 pub(crate) type AppControlEventRx = BoundedEventReceiver<AppControlEvent>;
-/// Sender half for app commands.
-pub(crate) type AppCommandTx = BoundedEventSender<AppCommand>;
-/// Receiver half for app commands.
-pub(crate) type AppCommandRx = BoundedEventReceiver<AppCommand>;
+/// Sender half for app commands; every send wakes the winit host (H01).
+pub(crate) type AppCommandTx = HostSender<AppCommand>;
+/// Receiver half for app commands (drained by the winit host).
+pub(crate) type AppCommandRx = HostReceiver<AppCommand>;
 
 // ============================================================================
 // Data Plane: Per-window communication
@@ -701,6 +738,18 @@ pub enum WindowEvent {
         /// displays where Immediate could tear.
         safe_for_immediate: bool,
     },
+
+    /// The OS Low Power Mode or Reduce Motion setting changed (V1-D17).
+    ///
+    /// The window task folds it into its `ActivityState`. Unchanged flags do
+    /// nothing; a change asks the scheduler for one produce attempt (clean
+    /// unless a registration fires or marks), so the new policy takes effect.
+    OsActivityChanged {
+        /// Low Power Mode is on.
+        low_power: bool,
+        /// Reduce Motion is on.
+        reduce_motion: bool,
+    },
 }
 
 /// Sender half of a per-window event channel.
@@ -738,7 +787,8 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::ThemeChanged { .. }
-        | WindowEvent::AccessibilityAction(_) => None,
+        | WindowEvent::AccessibilityAction(_)
+        | WindowEvent::OsActivityChanged { .. } => None,
     }
 }
 
@@ -1019,5 +1069,14 @@ mod tests {
             }),
         };
         assert_eq!(momentum.timestamp(), momentum_timestamp);
+    }
+
+    #[test]
+    fn os_activity_changes_are_never_coalesced() {
+        let event = WindowEvent::OsActivityChanged {
+            low_power: true,
+            reduce_motion: false,
+        };
+        assert!(window_event_coalesce_key(&event).is_none());
     }
 }

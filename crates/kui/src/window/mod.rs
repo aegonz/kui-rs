@@ -44,7 +44,7 @@ pub(crate) use focus::{clear_window_focus_state, set_current_window, set_focused
 pub(crate) use id::WindowId;
 #[cfg(any(test, feature = "testing"))]
 pub use injector::{InjectError, NativeResize, WindowInjector, window_injector};
-pub(crate) use manager::WindowManager;
+pub(crate) use manager::{WindowEntry, WindowManager};
 pub use placement::{
     WindowLogicalSize, WindowMonitorIdentity, WindowPhysicalPosition, WindowPhysicalSize,
     WindowPlacement, WindowPresentation,

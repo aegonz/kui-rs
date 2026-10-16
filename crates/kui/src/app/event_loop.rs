@@ -22,8 +22,9 @@
 //! ```
 
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::time::Duration;
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
 use rustc_hash::FxHashMap;
@@ -43,7 +44,7 @@ pub struct EnvEntry {
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{Ime, WindowEvent as WinitWindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
@@ -54,6 +55,7 @@ use crate::component::{
     EventTimestamp, InputEvent, PointerGestureEvent, PointerGesturePhase, PointerSignalEvent,
 };
 use crate::environment::{SystemColorScheme, ThemeMode};
+use crate::event::wake_queue::{HostClosed, HostWaker};
 use crate::event::{
     AppCommand, AppControlEvent, ControlChannelsTx, MOMENTUM_PHASE_HANDOFF_WINDOW,
     PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
@@ -65,14 +67,31 @@ use crate::input::{
 };
 use crate::layout::Size;
 use crate::lifecycle::RuntimeContext;
+use crate::platform::OsActivityCell;
 use crate::view_host::ViewContainer;
 use crate::window::{
-    DisplayInfo, OpenWindowResponse, SharedWindowSessionStore, WindowController, WindowError,
-    WindowHandle, WindowId, WindowInstancePolicy, WindowManager, WindowMonitorIdentity,
-    WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize, WindowPosition,
-    WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler, WindowSessionId,
-    WindowSessionState, clear_window_focus_state, set_current_window,
+    DisplayInfo, OpenWindowResponse, SharedWindowSessionStore, WindowController, WindowEntry,
+    WindowError, WindowHandle, WindowId, WindowInstancePolicy, WindowManager,
+    WindowMonitorIdentity, WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize,
+    WindowPosition, WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler,
+    WindowSessionId, WindowSessionState, clear_window_focus_state, set_current_window,
 };
+
+/// The user event that wakes the winit host (H01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostWake {
+    /// Host commands are queued; drain them.
+    Commands,
+    /// An OS notification may have changed the activity flags; read them
+    /// and fan out a change.
+    OsActivity,
+}
+
+impl HostWaker for EventLoopProxy<HostWake> {
+    fn wake(&self) -> Result<(), HostClosed> {
+        self.send_event(HostWake::Commands).map_err(|_| HostClosed)
+    }
+}
 
 /// Main event handler implementing winit's application handler trait.
 ///
@@ -145,6 +164,10 @@ pub struct AppHandler {
     /// Snapshot of user shader registrations sealed at `App::run()`. Each
     /// new window's renderer compiles a pipeline per registered shader.
     shader_registry: crate::render::ShaderRegistry,
+
+    /// The OS activity flags this host last read (V1-D17); a new window is
+    /// seeded from them.
+    os_activity: Arc<OsActivityCell>,
 }
 
 struct PendingWindowOpen {
@@ -164,6 +187,7 @@ pub(super) struct AppHandlerConfig {
     pub(super) session_observer: Option<WindowSessionChangeHandler>,
     pub(super) clipboard_override: Option<Arc<dyn crate::app::ClipboardService>>,
     pub(super) shader_registry: crate::render::ShaderRegistry,
+    pub(super) os_activity: Arc<OsActivityCell>,
 }
 
 #[derive(Clone)]
@@ -262,6 +286,7 @@ impl AppHandler {
             session_observer,
             clipboard_override,
             shader_registry,
+            os_activity,
         } = config;
         Self {
             graphics,
@@ -286,6 +311,7 @@ impl AppHandler {
             clipboard_override,
             session_observer,
             shader_registry,
+            os_activity,
         }
     }
 
@@ -363,7 +389,7 @@ impl AppHandler {
         // The window's one wake transport (KUI v2 V1): the scheduler binding,
         // the render thread and the link thread all signal it.
         let wake = WakeSlot::new();
-        let (period, vsync) = window_vsync(&window, &wake);
+        let (period, vsync) = window_vsync(&mut self.windows, id, &window, &wake);
         let (mut container, size) = self.build_view_container(
             ViewContainerInputs {
                 definition: &definition,
@@ -393,6 +419,10 @@ impl AppHandler {
                     .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
             }
         }
+
+        // Seed the window's OS activity flags; later changes arrive through
+        // HostWake::OsActivity.
+        self.seed_os_activity(id);
 
         let mut task = WindowTask::new(WindowTaskConfig {
             id,
@@ -845,18 +875,63 @@ fn animation_frame_interval_for_window(window: &Window) -> Option<std::time::Dur
         .and_then(frame_interval_from_millihertz)
 }
 
+/// Forward `interval` through `send` unless it is the one last delivered.
+///
+/// `Moved` fires for every step of a drag, and each `FrameIntervalChanged`
+/// costs the window task a scheduler period change and a wake of the link
+/// thread. Where the display link's period differs from the mode's
+/// whole-millihertz rate, a repeat would also overwrite the link's exact
+/// period until its next tick. A refused send (a full queue) is not
+/// recorded, so the next event tries again.
+fn forward_frame_interval(
+    last: &Cell<Option<Duration>>,
+    interval: Duration,
+    send: impl FnOnce(Duration) -> bool,
+) {
+    if last.get() != Some(interval) && send(interval) {
+        last.set(Some(interval));
+    }
+}
+
+/// Tell the window task its display's frame interval, if it changed.
+fn send_frame_interval_if_changed(entry: &WindowEntry) {
+    if let Some(interval) = animation_frame_interval_for_window(entry.window.as_ref()) {
+        forward_frame_interval(&entry.last_frame_interval, interval, |interval| {
+            entry
+                .event_tx
+                .send(WindowEvent::FrameIntervalChanged { interval })
+                .is_ok()
+        });
+    }
+}
+
 /// One refresh period for a new window (its frame scheduler owns it from
-/// here) and its V1 vsync source: the deadline grid, polled by the process
-/// link thread and ticking into `wake`. display-link-host swaps in the
-/// NSView link.
+/// here) and its V1 vsync source (V1-D05), ticking into `wake`.
+///
+/// The source is the NSView display link, then CVDisplayLink, then the
+/// deadline grid. It is built here, on the main thread, from the visible
+/// window's borrowed `WindowHandle`. A CV source comes with a display
+/// follower, which the window's entry keeps so that `window_event` moves
+/// its registration when the window changes display. The entry must
+/// already be in `windows`.
 fn window_vsync(
+    windows: &mut WindowManager,
+    id: WindowId,
     window: &Window,
     wake: &Arc<WakeSlot>,
 ) -> (std::time::Duration, Box<dyn kui_frame::VsyncSource>) {
     let period =
         animation_frame_interval_for_window(window).unwrap_or(kui_frame::vsync::DEFAULT_PERIOD);
     let sink: Arc<dyn kui_frame::LinkSink> = Arc::clone(wake) as Arc<dyn kui_frame::LinkSink>;
-    (period, Box::new(kui_frame::DeadlineGrid::new(period, sink)))
+    let super::vsync_select::WindowVsync {
+        source: vsync,
+        follower,
+    } = super::vsync_select::window_vsync_source(window, period, sink);
+    if let Some(entry) = windows.get_mut(id) {
+        entry.vsync_follower = follower;
+        entry.last_frame_interval.set(Some(period));
+    }
+    (period, vsync)
 }
 
 /// Log a `kui::display` event when the window's display capabilities have
@@ -900,7 +975,7 @@ fn frame_interval_from_millihertz(millihz: u32) -> Option<std::time::Duration> {
     }
 }
 
-impl ApplicationHandler for AppHandler {
+impl ApplicationHandler<HostWake> for AppHandler {
     /// Called when the application is resumed (or first started).
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.initialized {
@@ -910,6 +985,17 @@ impl ApplicationHandler for AppHandler {
                 self.create_window(event_loop, pending_window);
             }
             self.initialized = true;
+        }
+    }
+
+    /// A proxy wake: re-arm the latch, then drain (lost-wake safe, H01).
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostWake) {
+        match event {
+            HostWake::Commands => {
+                self.channels.command_rx.begin_drain();
+                self.drain_commands(event_loop);
+            }
+            HostWake::OsActivity => self.broadcast_os_activity(),
         }
     }
 
@@ -935,6 +1021,24 @@ impl ApplicationHandler for AppHandler {
             entry
                 .accessibility_adapter
                 .process_event(entry.window.as_ref(), &event);
+        }
+
+        // A CV-driven window follows its display. winit 0.30 reports a move
+        // as `Moved` (`windowDidMove:`, but not for a move that is part of a
+        // resize, hence `Resized`), a backing change as
+        // `ScaleFactorChanged`, and occlusion as `Occluded`;
+        // `windowDidChangeScreen:` reports nothing. `follow` re-reads the
+        // window's monitor and moves the registration only on a change.
+        if matches!(
+            event,
+            WinitWindowEvent::Moved(_)
+                | WinitWindowEvent::Resized(_)
+                | WinitWindowEvent::ScaleFactorChanged { .. }
+                | WinitWindowEvent::Occluded(_)
+        ) && let Some(entry) = self.windows.get(id)
+            && let Some(follower) = &entry.vsync_follower
+        {
+            follower.follow(entry.window.as_ref());
         }
 
         match event {
@@ -988,80 +1092,113 @@ impl ApplicationHandler for AppHandler {
     ///
     /// Handles app-level commands from the async runtime.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Process all pending commands non-blockingly
-        while let Ok(command) = self.channels.command_rx.try_recv() {
-            match command {
-                AppCommand::OpenWindow { request, response } => {
-                    let pending = PendingWindowOpen {
-                        request,
-                        response: Some(response),
-                    };
-                    if self.initialized {
-                        self.create_window(event_loop, pending);
-                    } else {
-                        self.pending_windows.push(pending);
-                    }
-                }
-
-                // Close a specific window
-                AppCommand::CloseWindow {
-                    session_id,
-                    response,
-                } => {
-                    let result = self.close_session(session_id);
-                    let should_exit = result.is_ok() && self.windows.is_empty();
-                    let _ = response.send(result);
-                    if should_exit {
-                        let _ = self.channels.control_tx.send(AppControlEvent::Exiting);
-                        event_loop.exit();
-                    }
-                }
-
-                AppCommand::FocusWindow {
-                    session_id,
-                    response,
-                } => {
-                    let result = self.focus_session(session_id);
-                    let _ = response.send(result);
-                }
-
-                AppCommand::RequestRedraw {
-                    session_id,
-                    response,
-                } => {
-                    let result = self.session_window_id(session_id).map(|id| {
-                        if let Some(entry) = self.windows.get(id) {
-                            entry.window.request_redraw();
-                        }
-                    });
-                    if let Some(response) = response {
-                        let _ = response.send(result);
-                    }
-                }
-
-                AppCommand::AccessibilityUpdate { session_id, update } => {
-                    if let Ok(id) = self.session_window_id(session_id)
-                        && let Some(entry) = self.windows.get_mut(id)
-                    {
-                        entry.accessibility_adapter.update_if_active(|| update);
-                    }
-                }
-
-                AppCommand::UpdateSessionState {
-                    session_id,
-                    active_scene_id,
-                } => {
-                    self.session_store
-                        .write()
-                        .update_active_scene(session_id, active_scene_id);
-                    self.notify_session_observer();
-                }
-            }
-        }
+        // Drain without re-arming; a pending wake then finds an empty queue.
+        self.drain_commands(event_loop);
     }
 }
 
 impl AppHandler {
+    /// Handle every queued host command.
+    fn drain_commands(&mut self, event_loop: &ActiveEventLoop) {
+        while let Some(command) = self.channels.command_rx.try_next() {
+            self.handle_command(event_loop, command);
+        }
+    }
+
+    /// Read the OS activity flags and send a change to every window.
+    ///
+    /// Runs once per `HostWake::OsActivity`, on the host thread. Each wake
+    /// follows its notification, and the wakes are handled in order, so the
+    /// last read is the newest state.
+    fn broadcast_os_activity(&self) {
+        let read = crate::platform::read_os_activity();
+        let Some(event) = os_activity_change(&self.os_activity, read) else {
+            return;
+        };
+        for entry in self.windows.entries() {
+            let _ = entry.event_tx.send(event.clone());
+        }
+    }
+
+    /// Send the latest OS activity flags to one window.
+    fn seed_os_activity(&self, id: WindowId) {
+        if let Some(entry) = self.windows.get(id) {
+            let _ = entry
+                .event_tx
+                .send(os_activity_event(self.os_activity.load()));
+        }
+    }
+
+    fn handle_command(&mut self, event_loop: &ActiveEventLoop, command: AppCommand) {
+        match command {
+            AppCommand::OpenWindow { request, response } => {
+                let pending = PendingWindowOpen {
+                    request,
+                    response: Some(response),
+                };
+                if self.initialized {
+                    self.create_window(event_loop, pending);
+                } else {
+                    self.pending_windows.push(pending);
+                }
+            }
+
+            // Close a specific window
+            AppCommand::CloseWindow {
+                session_id,
+                response,
+            } => {
+                let result = self.close_session(session_id);
+                let should_exit = result.is_ok() && self.windows.is_empty();
+                let _ = response.send(result);
+                if should_exit {
+                    let _ = self.channels.control_tx.send(AppControlEvent::Exiting);
+                    event_loop.exit();
+                }
+            }
+
+            AppCommand::FocusWindow {
+                session_id,
+                response,
+            } => {
+                let result = self.focus_session(session_id);
+                let _ = response.send(result);
+            }
+
+            AppCommand::RequestRedraw {
+                session_id,
+                response,
+            } => {
+                let result = self.session_window_id(session_id).map(|id| {
+                    if let Some(entry) = self.windows.get(id) {
+                        entry.window.request_redraw();
+                    }
+                });
+                if let Some(response) = response {
+                    let _ = response.send(result);
+                }
+            }
+
+            AppCommand::AccessibilityUpdate { session_id, update } => {
+                if let Ok(id) = self.session_window_id(session_id)
+                    && let Some(entry) = self.windows.get_mut(id)
+                {
+                    entry.accessibility_adapter.update_if_active(|| update);
+                }
+            }
+
+            AppCommand::UpdateSessionState {
+                session_id,
+                active_scene_id,
+            } => {
+                self.session_store
+                    .write()
+                    .update_active_scene(session_id, active_scene_id);
+                self.notify_session_observer();
+            }
+        }
+    }
+
     /// Window close requested (X button, Alt+F4, etc.). Removes the window
     /// from the manager (drops `event_tx`, closes the channel, prompting the
     /// `WindowTask` to exit) and signals the async runtime. Exits the event
@@ -1184,11 +1321,7 @@ impl AppHandler {
         // onto a monitor with a different refresh rate — re-seed the
         // animation frame-interval hint so timing-based components (text-field
         // blink, animations) pace correctly on the new display.
-        if let Some(interval) = animation_frame_interval_for_window(entry.window.as_ref()) {
-            let _ = entry
-                .event_tx
-                .send(WindowEvent::FrameIntervalChanged { interval });
-        }
+        send_frame_interval_if_changed(entry);
         if let Some(safe_for_immediate) =
             log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info)
         {
@@ -1256,14 +1389,10 @@ impl AppHandler {
         }
         self.notify_session_observer();
         // If the move took the window onto a monitor with a different
-        // refresh rate, the cached animation-frame interval is now stale.
-        // Re-derive and forward — `FrameIntervalChanged` coalesces on the
-        // queue so rapid drags collapse to a single update.
-        if let Some(interval) = animation_frame_interval_for_window(entry.window.as_ref()) {
-            let _ = entry
-                .event_tx
-                .send(WindowEvent::FrameIntervalChanged { interval });
-        }
+        // refresh rate, the window task's frame interval is now stale.
+        // `Moved` fires for every step of a drag; only a changed interval
+        // is forwarded.
+        send_frame_interval_if_changed(entry);
         // Forward display capability changes for adaptive present-mode.
         // `DisplayCapsChanged` coalesces on the queue so rapid drags across
         // monitors collapse to the final state. The `safe_for_immediate` flag
@@ -1620,6 +1749,25 @@ impl AppHandler {
     }
 }
 
+fn os_activity_event(activity: crate::platform::OsActivity) -> WindowEvent {
+    WindowEvent::OsActivityChanged {
+        low_power: activity.low_power,
+        reduce_motion: activity.reduce_motion,
+    }
+}
+
+/// Publish the host's `read` of the OS flags; the event to fan out, if any.
+///
+/// `None` when the read changed neither flag, so that no window task wakes
+/// for nothing: the display-options notification also fires for settings
+/// that are not Reduce Motion.
+fn os_activity_change(
+    cell: &OsActivityCell,
+    read: crate::platform::OsActivity,
+) -> Option<WindowEvent> {
+    (cell.replace(read) != read).then(|| os_activity_event(read))
+}
+
 fn respond_open(response: Option<OpenWindowResponse>, result: Result<WindowHandle, WindowError>) {
     if let Some(response) = response {
         let _ = response.send(result);
@@ -1967,6 +2115,121 @@ fn logical_scroll_delta(delta: winit::event::MouseScrollDelta, scale_factor: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_os_activity_event_carries_both_flags() {
+        for low_power in [false, true] {
+            for reduce_motion in [false, true] {
+                let event = os_activity_event(crate::platform::OsActivity {
+                    low_power,
+                    reduce_motion,
+                });
+                assert!(matches!(
+                    event,
+                    WindowEvent::OsActivityChanged {
+                        low_power: sent_low_power,
+                        reduce_motion: sent_reduce_motion,
+                    } if sent_low_power == low_power && sent_reduce_motion == reduce_motion
+                ));
+            }
+        }
+    }
+
+    /// The display-options notification also fires for settings that are
+    /// neither flag (increase contrast, reduce transparency).
+    #[test]
+    fn an_os_notification_that_changes_no_flag_reaches_no_window() {
+        for low_power in [false, true] {
+            for reduce_motion in [false, true] {
+                let held = crate::platform::OsActivity {
+                    low_power,
+                    reduce_motion,
+                };
+                let cell = OsActivityCell::default();
+                cell.store(held);
+                assert!(os_activity_change(&cell, held).is_none(), "{held:?}");
+                assert_eq!(cell.load(), held);
+            }
+        }
+    }
+
+    /// The flags that reach the windows are the host's own read, taken after
+    /// the notification, whatever was published before it.
+    #[test]
+    fn an_os_notification_fans_out_the_hosts_read_and_publishes_it() {
+        let cell = OsActivityCell::default();
+        cell.store(crate::platform::OsActivity {
+            low_power: true,
+            reduce_motion: false,
+        });
+        let read = crate::platform::OsActivity {
+            low_power: true,
+            reduce_motion: true,
+        };
+        assert!(matches!(
+            os_activity_change(&cell, read),
+            Some(WindowEvent::OsActivityChanged {
+                low_power: true,
+                reduce_motion: true,
+            })
+        ));
+        assert_eq!(cell.load(), read, "a later window is seeded with the read");
+    }
+
+    /// A drag sends one `Moved` per step, all on the same display.
+    #[test]
+    fn an_unchanged_frame_interval_is_not_sent_again() {
+        let panel = frame_interval_from_millihertz(120_000).expect("120 Hz");
+        let external = frame_interval_from_millihertz(75_000).expect("75 Hz");
+        let last = Cell::new(Some(panel));
+        let sent = RefCell::new(Vec::new());
+        let deliver = |interval| {
+            sent.borrow_mut().push(interval);
+            true
+        };
+
+        forward_frame_interval(&last, panel, deliver);
+        assert!(
+            sent.borrow().is_empty(),
+            "the window task was created with this interval"
+        );
+
+        forward_frame_interval(&last, external, deliver);
+        forward_frame_interval(&last, external, deliver);
+        forward_frame_interval(&last, external, deliver);
+        assert_eq!(*sent.borrow(), [external], "one send per display change");
+        assert_eq!(last.get(), Some(external));
+
+        forward_frame_interval(&last, panel, deliver);
+        assert_eq!(*sent.borrow(), [external, panel], "moving back is a change");
+    }
+
+    /// The window queue can be full. The interval must not be recorded as
+    /// delivered then, or no later event would send it.
+    #[test]
+    fn a_refused_frame_interval_is_sent_again_on_the_next_event() {
+        let panel = frame_interval_from_millihertz(120_000).expect("120 Hz");
+        let external = frame_interval_from_millihertz(75_000).expect("75 Hz");
+        let last = Cell::new(Some(panel));
+        let attempts = Cell::new(0_u32);
+
+        forward_frame_interval(&last, external, |_| {
+            attempts.set(attempts.get() + 1);
+            false
+        });
+        assert_eq!(last.get(), Some(panel), "a refused send is not recorded");
+
+        forward_frame_interval(&last, external, |_| {
+            attempts.set(attempts.get() + 1);
+            true
+        });
+        assert_eq!(attempts.get(), 2, "the next event tried again");
+        assert_eq!(last.get(), Some(external));
+
+        let unseeded = Cell::new(None);
+        forward_frame_interval(&unseeded, panel, |_| true);
+        assert_eq!(unseeded.get(), Some(panel), "an unknown interval is sent");
+    }
 
     #[test]
     fn pixel_scroll_delta_is_converted_to_logical_pixels() {

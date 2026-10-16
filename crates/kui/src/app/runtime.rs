@@ -121,7 +121,7 @@ impl AsyncRuntime {
     ///
     /// ```ignore
     /// let runtime = AsyncRuntime::new();
-    /// let (control_tx, control_rx) = create_control_channels();
+    /// let (control_tx, control_rx) = create_control_channels(Arc::new(event_loop.create_proxy()));
     /// runtime.spawn(control_rx);
     /// ```
     pub fn spawn(&self, mut channels: ControlChannelsRx) {

@@ -74,6 +74,10 @@
 pub mod channel;
 mod coalescing;
 pub mod dispatch_stage;
+#[cfg(feature = "testing")]
+pub mod wake_queue;
+#[cfg(not(feature = "testing"))]
+pub(crate) mod wake_queue;
 
 pub(crate) use channel::MOMENTUM_PHASE_HANDOFF_WINDOW;
 pub(crate) use channel::{
@@ -109,8 +113,9 @@ use accesskit::TreeUpdate;
 ///
 /// # Execution
 ///
-/// Commands are processed during the `about_to_wait` phase of the event
-/// loop, ensuring they don't interrupt event processing.
+/// Every send wakes the winit host (H01), which drains the queue in
+/// `user_event`. `about_to_wait` drains it too, so a command never waits
+/// for an unrelated OS event.
 ///
 /// # Example
 ///

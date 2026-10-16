@@ -4,6 +4,7 @@
 //! (`t1-cold`) and the headless GPU tier (`t2`) keep their subcommands but
 //! refuse to run, and `t1`/`t3` refuse scenes the registry does not build.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -84,9 +85,14 @@ enum Command {
         /// `low-latency` (Immediate on ProMotion) or `balanced` (Fifo).
         #[arg(long, default_value = "low-latency")]
         profile: String,
-        /// The panel's refresh rate (120 internal, 60 external).
+        /// The refresh rate of the display the window opens on (120 internal, 75 external on the owner's rig).
         #[arg(long, default_value_t = 120)]
         refresh_hz: u32,
+        /// The display-move runs: the refresh rate of the display the window
+        /// is dragged onto. The interval starts once its link has ticked at
+        /// this rate for 100 ms in a row, and the report is named after it.
+        #[arg(long)]
+        expect_move_to: Option<u32>,
         /// Override the script's spec duration.
         #[arg(long)]
         seconds: Option<u64>,
@@ -112,6 +118,15 @@ fn main() -> Result<()> {
         )
         .with_target(false)
         .with_writer(std::io::stderr)
+        // Colour only a terminal, and not one whose NO_COLOR is set to a
+        // non-empty value (https://no-color.org): a redirected run's `.out`
+        // file keeps each field as it prints (`kind=CvDisplayLink`), for
+        // the T3 checks, and `with_ansi` overrides the subscriber's own
+        // NO_COLOR check.
+        .with_ansi(
+            std::io::stderr().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+        )
         .init();
     match Cli::parse().command {
         Command::List => {
@@ -133,6 +148,7 @@ fn main() -> Result<()> {
             script,
             profile,
             refresh_hz,
+            expect_move_to,
             seconds,
             loaded_host,
             out_dir,
@@ -140,6 +156,7 @@ fn main() -> Result<()> {
             &script,
             &profile,
             refresh_hz,
+            expect_move_to,
             seconds,
             loaded_host,
             &out_dir,
@@ -269,10 +286,19 @@ fn t3(
     script: &str,
     profile: &str,
     refresh_hz: u32,
+    expect_move_to: Option<u32>,
     seconds: Option<u64>,
     loaded_host: bool,
     out_dir: &Path,
 ) -> Result<()> {
+    // Checked first: the CLI test runs this with a script the slim canary
+    // does not build, so a lost check ends in that refusal, not in a window.
+    if expect_move_to == Some(refresh_hz) {
+        bail!(
+            "--expect-move-to {refresh_hz} equals --refresh-hz: a move between displays of one \
+             rate cannot be seen in the link period"
+        );
+    }
     let script = T3Script::parse(script)
         .with_context(|| format!("unknown script `{script}`; see `kui-canary list`"))?;
     ensure_built(script.scene())
@@ -282,6 +308,7 @@ fn t3(
         script,
         profile: profile.profile(),
         refresh_hz,
+        expect_move_to,
         duration: seconds.map_or_else(|| script.default_duration(), Duration::from_secs),
         loaded_host,
         weights: ReplicaWeights::calibrated(),
@@ -289,8 +316,9 @@ fn t3(
     std::fs::create_dir_all(out_dir)?;
     let report = run_t3(&config)?;
     let loaded = if loaded_host { "-loaded" } else { "" };
+    let measured_hz = expect_move_to.unwrap_or(refresh_hz);
     let path = out_dir.join(format!(
-        "t3-{}-{}-{refresh_hz}hz{loaded}.json",
+        "t3-{}-{}-{measured_hz}hz{loaded}.json",
         script.label(),
         profile.name()
     ));

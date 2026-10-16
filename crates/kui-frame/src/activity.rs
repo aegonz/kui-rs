@@ -8,8 +8,10 @@ use crate::demand::Activity;
 /// The window's activity inputs, from the OS.
 ///
 /// `Default` is all `false`: a visible window that is not key, with no power
-/// or motion restriction (display-link-host starts each window there).
-/// [`ActivityState::ACTIVE`] is the key window.
+/// or motion restriction. [`ActivityState::ACTIVE`] is the key window, and
+/// kui's window task starts each window there. Low Power and Reduce Motion
+/// are seeded from the host's last read of the OS flags when the window is
+/// created, and focus, occlusion and later flag changes arrive as events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ActivityState {
     /// The window is the key window.

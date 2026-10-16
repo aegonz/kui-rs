@@ -70,7 +70,9 @@ mod render_thread;
 mod runtime;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub(crate) mod vsync_select;
 pub mod wake;
+mod window_activity;
 mod window_task;
 
 pub use clipboard::{
@@ -97,7 +99,7 @@ use crate::window::{
 };
 
 pub use event_loop::EnvEntry;
-use event_loop::{AppHandler, AppHandlerConfig};
+use event_loop::{AppHandler, AppHandlerConfig, HostWake};
 use runtime::AsyncRuntime;
 
 /// Closure that resolves into an [`EnvEntry`] once the tokio runtime exists.
@@ -476,9 +478,32 @@ impl App {
         let graphics =
             async_runtime.block_on(GraphicsContext::new(self.fonts, self.default_font_family));
 
+        // The host wakes on proxy user events (H01), so the event loop exists
+        // before the command channel that wakes it.
+        let event_loop = EventLoop::<HostWake>::with_user_event()
+            .build()
+            .expect("Failed to create event loop");
+        // One proxy serves both wakes. Each winit proxy, clones included,
+        // adds a run-loop source to the main run loop that is never removed.
+        let proxy = Arc::new(event_loop.create_proxy());
+
         // Create control plane channels (app-level events and commands)
         // Per-window channels are created when each window is created
-        let (control_tx, control_rx) = create_control_channels();
+        let (control_tx, control_rx) = create_control_channels(proxy.clone());
+
+        // Low Power and Reduce Motion (V1-D17): observe, then read once. An
+        // observer only wakes the host, which reads the flags on this thread
+        // and fans out a change (`AppHandler::broadcast_os_activity`).
+        let os_activity = Arc::new(crate::platform::OsActivityCell::default());
+        let _os_activity_observers = {
+            let proxy = Arc::clone(&proxy);
+            crate::platform::observe_os_activity(
+                &os_activity,
+                Arc::new(move || {
+                    let _ = proxy.send_event(HostWake::OsActivity);
+                }),
+            )
+        };
         let session_store = shared_window_session_store();
         let window_controller =
             WindowController::new(control_tx.command_tx.clone(), session_store.clone());
@@ -500,9 +525,6 @@ impl App {
         // This task will spawn per-window tasks as windows are created
         async_runtime.spawn(control_rx);
 
-        // Create winit event loop
-        let event_loop = EventLoop::new().expect("Failed to create event loop");
-
         // Wait mode: only wake on events (power efficient)
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
 
@@ -519,6 +541,7 @@ impl App {
             session_observer: self.window_session_observer,
             clipboard_override: self.clipboard_override,
             shader_registry: self.shader_registry,
+            os_activity,
         });
 
         // Enter event loop (blocks until exit)

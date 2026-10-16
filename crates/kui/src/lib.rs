@@ -156,6 +156,7 @@ pub mod layout;
 pub mod lifecycle;
 pub mod metrics;
 pub mod overlay;
+mod platform;
 pub mod profile;
 pub mod reactive;
 pub mod reconciler;

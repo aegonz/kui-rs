@@ -114,7 +114,9 @@ impl From<LatencyProfile> for ProfileName {
 pub struct WindowedExtras {
     /// The window's latency profile.
     pub latency_profile: ProfileName,
-    /// Panel refresh rate the owner declared for the run (120 internal, 60 external).
+    /// The refresh rate the owner declared for the display the run was
+    /// measured on: `--refresh-hz`, or `--expect-move-to` in a display-move
+    /// run (120 internal, 75 external on the owner's rig).
     pub declared_refresh_hz: u32,
     /// Measured interval length.
     pub duration_ms: u64,

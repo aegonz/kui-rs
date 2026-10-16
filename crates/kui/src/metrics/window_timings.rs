@@ -7,8 +7,9 @@
 //! [`WindowSessionId`] with [`window_timings`] and keep the `Arc`; the data
 //! outlives the window. Recording never allocates after construction.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::timings::{
@@ -32,6 +33,10 @@ pub struct WindowTimings {
     slots: Mutex<LinkSlotAccountant>,
     input_latency: Mutex<Box<InputLatencyHistograms>>,
     gpu_status: AtomicU8,
+    /// When the window's OS occlusion began, if it is occluded (T3 fail-fast).
+    occluded_since: Mutex<Option<Instant>>,
+    /// The last link tick's period in nanoseconds; 0 before the first tick.
+    link_period_ns: AtomicU64,
 }
 
 impl WindowTimings {
@@ -50,6 +55,8 @@ impl WindowTimings {
             slots: Mutex::new(LinkSlotAccountant::new(frame_interval)),
             input_latency: Mutex::new(Box::default()),
             gpu_status: AtomicU8::new(GpuTimingStatus::NotCompiled.as_u8()),
+            occluded_since: Mutex::new(None),
+            link_period_ns: AtomicU64::new(0),
         }
     }
 
@@ -126,6 +133,51 @@ impl WindowTimings {
             slots.note_demand(at, true);
         }
         slot
+    }
+
+    /// Recorder: a display-link tick began a refresh (window task, V1-D21).
+    #[doc(hidden)]
+    pub fn note_link_tick(&self, timestamp: Instant, period: Duration) {
+        let period_ns = u64::try_from(period.as_nanos()).unwrap_or(u64::MAX);
+        self.link_period_ns.store(period_ns, Ordering::Relaxed);
+        self.slots.lock().note_link_tick(timestamp, period);
+    }
+
+    /// Recorder: the window's OS occlusion changed at `at` (window task).
+    #[doc(hidden)]
+    pub fn note_occluded(&self, at: Instant, occluded: bool) {
+        let mut since = self.occluded_since.lock();
+        if occluded {
+            since.get_or_insert(at);
+        } else {
+            *since = None;
+        }
+    }
+
+    /// Whether the window has been occluded for at least `limit` at `now`.
+    ///
+    /// The T3 fail-fast reads it (MOD-14). An occluded V1 window produces
+    /// no frame, so no `SkippedOccluded` record reports the occlusion.
+    pub fn occluded_for(&self, now: Instant, limit: Duration) -> bool {
+        self.occluded_since
+            .lock()
+            .is_some_and(|since| now.saturating_duration_since(since) >= limit)
+    }
+
+    /// The period the window's last link tick reported.
+    ///
+    /// `None` before the first tick, and after a tick that reported no
+    /// period. Only a tick sets it. The slot grid's period is not the link's:
+    /// every produced frame anchors the grid on the scheduler's period, and
+    /// a move event sets that from the monitor's reported rate whether or
+    /// not the link followed the window.
+    ///
+    /// While the window has demand the link runs at its display's maximum
+    /// (ADR-047 O6), so a tick then reports that display's native period.
+    /// The canary's display-move runs wait on it.
+    pub fn link_period(&self) -> Option<Duration> {
+        NonZeroU64::new(self.link_period_ns.load(Ordering::Relaxed))
+            .map(|period_ns| Duration::from_nanos(period_ns.get()))
     }
 
     /// Recorder: commit a terminal frame record (render thread, or
@@ -402,6 +454,85 @@ mod tests {
         assert!(
             delta.is_zero(),
             "per-frame recording must not allocate: {delta:?}"
+        );
+    }
+
+    #[test]
+    fn occlusion_reads_after_the_limit_and_clears_on_reveal() {
+        let timings = window_timings_for_test();
+        let base = Instant::now();
+        let limit = Duration::from_secs(5);
+        assert!(!timings.occluded_for(base, limit));
+        timings.note_occluded(base, true);
+        timings.note_occluded(base + Duration::from_secs(1), true);
+        assert!(!timings.occluded_for(base + Duration::from_millis(4_999), limit));
+        assert!(
+            timings.occluded_for(base + limit, limit),
+            "measured from the first report"
+        );
+        timings.note_occluded(base + Duration::from_secs(6), false);
+        assert!(!timings.occluded_for(base + Duration::from_mins(1), limit));
+    }
+
+    #[test]
+    fn the_link_period_follows_the_last_link_tick() {
+        // The canary's display-move runs wait on it.
+        let timings = window_timings_for_test();
+        let base = timing_epoch() + Duration::from_secs(1);
+        assert_eq!(timings.link_period(), None, "the seed is not a tick");
+        timings.note_produced_in_slot(&frame_info(3, base), base, false);
+        assert_eq!(timings.link_period(), None, "nor is a produced frame");
+        timings.note_link_tick(
+            base + Duration::from_millis(10),
+            Duration::from_micros(8_333),
+        );
+        assert_eq!(timings.link_period(), Some(Duration::from_micros(8_333)));
+        timings.note_link_tick(
+            base + Duration::from_millis(18),
+            Duration::from_micros(13_338),
+        );
+        assert_eq!(timings.link_period(), Some(Duration::from_micros(13_338)));
+    }
+
+    /// A produce anchors the slot grid on the scheduler's period, which a
+    /// move event sets from the monitor whether or not the link followed.
+    #[test]
+    fn a_produced_frame_leaves_the_link_period_alone() {
+        let timings = window_timings_for_test();
+        let base = timing_epoch() + Duration::from_secs(1);
+        timings.note_produced_in_slot(&frame_info(3, base), base, false);
+        let ticked = Duration::from_micros(8_333);
+        timings.note_link_tick(base + Duration::from_millis(10), ticked);
+        let produced_at = base + Duration::from_millis(11);
+        timings.note_produced_in_slot(&frame_info(4, produced_at), produced_at, false);
+        assert_eq!(
+            timings.link_period(),
+            Some(ticked),
+            "the frame's 10 ms slot period is the scheduler's, not the link's"
+        );
+    }
+
+    #[test]
+    fn a_link_tick_rephases_the_slot_grid() {
+        let timings = window_timings_for_test();
+        let base = timing_epoch() + Duration::from_secs(1);
+        timings.note_produced_in_slot(&frame_info(40, base), base, false);
+        // 7 ms into the 10 ms slot 40: past half a slot, so the tick opens
+        // slot 41. Without it, 8 ms would still read as slot 40.
+        timings.note_link_tick(base + Duration::from_millis(7), Duration::from_millis(10));
+        assert_eq!(timings.note_produced(base + Duration::from_millis(8)), 41);
+    }
+
+    #[test]
+    fn a_tick_without_a_period_reports_no_link_period() {
+        let timings = window_timings_for_test();
+        let base = timing_epoch() + Duration::from_secs(1);
+        timings.note_link_tick(base, Duration::from_micros(8_333));
+        timings.note_link_tick(base + Duration::from_millis(8), Duration::ZERO);
+        assert_eq!(
+            timings.link_period(),
+            None,
+            "the slot grid's 120 Hz stand-in is not the link's period"
         );
     }
 }

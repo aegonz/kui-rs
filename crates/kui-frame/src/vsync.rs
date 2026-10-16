@@ -1,9 +1,12 @@
-//! Vsync sources: the BeginFrame trait and the deadline-grid fallback.
+//! Vsync sources: the BeginFrame trait, source selection ([`select_source`],
+//! [`fallback_after`]), the deadline-grid fallback, the native-rate follower
+//! ([`rate`]) and the macOS display links (`macos`).
 //!
 //! The grid (`next += T`) serves hidden windows, tests and platforms without
-//! a display link. It is passive: whoever drives it (loop-input's link
-//! thread) calls `poll` at its `next_deadline`. The macOS display links
-//! arrive in the display-link-host plan as `vsync::macos`.
+//! a display link. It is passive: whoever drives it (the process link
+//! thread, `link_thread`) calls `poll` at its `next_deadline`. The macOS
+//! display links are in `vsync::macos` (`ViewDisplayLink`, and the shared
+//! `CvDisplayLink` fallback); [`select_source`] picks one per window.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +37,12 @@ pub struct LinkTick {
 /// deadlock a source that joins its thread, and the link thread calls sinks
 /// with its registry locked, so a sink that calls its `LinkHandle` deadlocks
 /// (see the `link_thread` module doc).
+///
+/// A sink must tolerate a tick after its source was stopped, until the
+/// source is dropped and, for the view link, until the invalidation that
+/// its drop posts has run on its delivery run loop ([`VsyncSource::stop`]
+/// says which sources can deliver one). The source keeps the sink alive
+/// that long.
 pub trait LinkSink: Send + Sync {
     /// A vsync happened.
     fn tick(&self, tick: LinkTick);
@@ -47,8 +56,8 @@ pub trait LinkSink: Send + Sync {
 }
 
 /// Which kind of source drives a window. Exactly the three V1 sources, as
-/// display-link-host's `select_source` and `fallback_after` match them; a
-/// test's `ScriptedLink` reports `DeadlineGrid`.
+/// [`select_source`] and [`fallback_after`] match them; a test's
+/// `ScriptedLink` reports `DeadlineGrid`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VsyncKind {
     /// `NSView.displayLink` (macOS 14+), the primary source.
@@ -64,8 +73,14 @@ pub enum VsyncKind {
 pub trait VsyncSource: Send {
     /// Start delivering ticks. Idempotent.
     fn start(&mut self);
-    /// Stop delivering ticks. Idempotent; no tick is delivered after it
-    /// returns.
+    /// Stop delivering ticks. Idempotent.
+    ///
+    /// The grid and the CV link deliver no tick after it returns. A source
+    /// that ticks from an OS callback on another thread may only ask that
+    /// thread to pause (the view link does): a callback already in flight
+    /// or already due there can still tick the sink after `stop` returns,
+    /// and none does once the pause applies. Every source keeps its sink
+    /// alive until it is dropped, so a late tick always finds its sink.
     fn stop(&mut self);
     /// Whether ticks are being delivered.
     fn is_running(&self) -> bool;
@@ -202,6 +217,100 @@ impl VsyncSource for DeadlineGrid {
     fn set_period(&mut self, period: Duration) {
         // Inherent methods win path resolution, so this is not recursion.
         Self::set_period(self, period);
+    }
+}
+
+pub mod rate;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+/// Why a platform vsync source could not be created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// This platform or OS version has no such source.
+    Unsupported,
+    /// The source must be created on the main thread.
+    NotMainThread,
+    /// The OS refused to create or configure the source (its status code).
+    CreateFailed(i32),
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("vsync source unsupported on this platform or OS"),
+            Self::NotMainThread => f.write_str("vsync source must be created on the main thread"),
+            Self::CreateFailed(status) => write!(f, "vsync source creation failed ({status})"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+/// What the host knows when it picks a window's vsync source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VsyncCaps {
+    /// `NSView.displayLink` exists (macOS 14 or later).
+    pub view_link: bool,
+    /// CVDisplayLink exists (macOS).
+    pub cv_link: bool,
+    /// The window is on screen; hidden windows use the deadline grid.
+    pub visible: bool,
+    /// A devtools override (`KUI_FORCE_VSYNC`), tried first.
+    pub forced: Option<VsyncKind>,
+}
+
+impl VsyncCaps {
+    /// The running process's capabilities for a window that is `visible`.
+    pub fn detect(visible: bool) -> Self {
+        Self {
+            view_link: view_link_available(),
+            cv_link: cfg!(target_os = "macos"),
+            visible,
+            forced: None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn view_link_available() -> bool {
+    objc2_06::available!(macos = 14.0)
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn view_link_available() -> bool {
+    false
+}
+
+/// The preferred source for a window.
+///
+/// The NSView link on macOS 14+, then CVDisplayLink, then the deadline
+/// grid. A hidden window always gets the grid; a forced kind wins.
+pub fn select_source(caps: VsyncCaps) -> VsyncKind {
+    if let Some(kind) = caps.forced {
+        return kind;
+    }
+    if !caps.visible {
+        return VsyncKind::DeadlineGrid;
+    }
+    if caps.view_link {
+        VsyncKind::ViewDisplayLink
+    } else if caps.cv_link {
+        VsyncKind::CvDisplayLink
+    } else {
+        VsyncKind::DeadlineGrid
+    }
+}
+
+/// The source to try after `kind` fails to create.
+///
+/// `None` after the grid, which cannot fail.
+pub const fn fallback_after(kind: VsyncKind) -> Option<VsyncKind> {
+    match kind {
+        VsyncKind::ViewDisplayLink => Some(VsyncKind::CvDisplayLink),
+        VsyncKind::CvDisplayLink => Some(VsyncKind::DeadlineGrid),
+        VsyncKind::DeadlineGrid => None,
     }
 }
 
@@ -359,5 +468,119 @@ mod polled_grid_tests {
     #[test]
     fn the_default_link_sink_ignores_deadlines() {
         TickLog::default().deadline(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    const ALL: VsyncCaps = VsyncCaps {
+        view_link: true,
+        cv_link: true,
+        visible: true,
+        forced: None,
+    };
+
+    #[test]
+    fn a_visible_window_on_macos_14_gets_the_view_link() {
+        assert_eq!(select_source(ALL), VsyncKind::ViewDisplayLink);
+    }
+
+    #[test]
+    fn before_macos_14_the_cv_link_is_chosen() {
+        let caps = VsyncCaps {
+            view_link: false,
+            ..ALL
+        };
+        assert_eq!(select_source(caps), VsyncKind::CvDisplayLink);
+    }
+
+    #[test]
+    fn other_platforms_use_the_deadline_grid() {
+        let caps = VsyncCaps {
+            view_link: false,
+            cv_link: false,
+            ..ALL
+        };
+        assert_eq!(select_source(caps), VsyncKind::DeadlineGrid);
+    }
+
+    #[test]
+    fn a_hidden_window_uses_the_deadline_grid() {
+        let caps = VsyncCaps {
+            visible: false,
+            ..ALL
+        };
+        assert_eq!(select_source(caps), VsyncKind::DeadlineGrid);
+    }
+
+    #[test]
+    fn a_forced_kind_wins() {
+        let cv = VsyncCaps {
+            forced: Some(VsyncKind::CvDisplayLink),
+            ..ALL
+        };
+        assert_eq!(select_source(cv), VsyncKind::CvDisplayLink);
+        let grid = VsyncCaps {
+            forced: Some(VsyncKind::DeadlineGrid),
+            ..ALL
+        };
+        assert_eq!(select_source(grid), VsyncKind::DeadlineGrid);
+    }
+
+    /// The override is read before the window's visibility.
+    #[test]
+    fn a_forced_kind_wins_on_a_hidden_window() {
+        let caps = VsyncCaps {
+            visible: false,
+            forced: Some(VsyncKind::ViewDisplayLink),
+            ..ALL
+        };
+        assert_eq!(select_source(caps), VsyncKind::ViewDisplayLink);
+    }
+
+    #[test]
+    fn failures_fall_back_view_then_cv_then_grid() {
+        assert_eq!(
+            fallback_after(VsyncKind::ViewDisplayLink),
+            Some(VsyncKind::CvDisplayLink)
+        );
+        assert_eq!(
+            fallback_after(VsyncKind::CvDisplayLink),
+            Some(VsyncKind::DeadlineGrid)
+        );
+        assert_eq!(
+            fallback_after(VsyncKind::DeadlineGrid),
+            None,
+            "the grid cannot fail"
+        );
+    }
+
+    #[test]
+    fn detection_matches_the_platform() {
+        let caps = VsyncCaps::detect(true);
+        assert_eq!(caps.cv_link, cfg!(target_os = "macos"));
+        assert!(caps.visible);
+        assert_eq!(caps.forced, None);
+        assert!(
+            !VsyncCaps::detect(false).visible,
+            "a hidden window stays hidden"
+        );
+        // An independent reading of the OS version: `detect` asks objc2's
+        // `available!` (a sysctl), this asks Foundation.
+        #[cfg(target_os = "macos")]
+        {
+            let major = objc2_foundation_03::NSProcessInfo::processInfo()
+                .operatingSystemVersion()
+                .majorVersion;
+            assert_eq!(
+                caps.view_link,
+                major >= 14,
+                "NSView.displayLink needs macOS 14; this is {major}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(!caps.view_link);
     }
 }

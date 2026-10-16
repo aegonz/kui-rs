@@ -1,13 +1,15 @@
 //! Live-window devtools: the debug socket channel and the present-mode
-//! override.
+//! override. The feature also gates the vsync-source override, which lives
+//! with the source choice in `app::vsync_select`.
 //!
 //! The `devtools` cargo feature is the only compile-time gate. Nothing here
 //! checks `cfg(debug_assertions)`, and `kui-test` enables the feature for
 //! every build that depends on it, release builds of `kui-canary` included
-//! (the owner's present-mode A/B is measured on one). At run time the socket
-//! server starts only when `KUI_DEVTOOLS` is set, and the override applies
-//! only when `KUI_PRESENT_MODE_OVERRIDE` is set. Shipping apps leave the
-//! feature off.
+//! (the owner's present-mode and vsync-source A/Bs are measured on one). At
+//! run time the socket server starts only when `KUI_DEVTOOLS` is set, the
+//! present-mode override applies only when `KUI_PRESENT_MODE_OVERRIDE` is
+//! set, and the vsync-source override applies only when `KUI_FORCE_VSYNC`
+//! is set to view, cv or grid. Shipping apps leave the feature off.
 
 pub(crate) mod capture;
 mod command;

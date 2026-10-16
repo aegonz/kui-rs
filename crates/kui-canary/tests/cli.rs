@@ -104,6 +104,81 @@ fn t1_writes_a_report_that_check_accepts() {
     assert!(check.success());
 }
 
+/// A run whose stderr is redirected logs plain text, so a log line's fields
+/// read in the file as they print (the T3 schedule looks for
+/// `kind=CvDisplayLink` in a `.out` file).
+#[test]
+fn a_redirected_run_logs_no_terminal_escapes() {
+    let dir = scratch("cli-plain-log");
+    let output = canary()
+        .env("RUST_LOG", "info")
+        .env_remove("NO_COLOR")
+        .args(["t1", "--scene", "rs01", "--frames", "1", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("run t1");
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "terminal escapes in a redirected log: {stderr:?}"
+    );
+    // The offscreen harness logs its start at info level, which a release
+    // build compiles out.
+    if cfg!(debug_assertions) {
+        assert!(
+            stderr.contains("frames=1"),
+            "the run logged a field:\n{stderr}"
+        );
+    }
+}
+
+/// A run on a terminal logs in colour unless `NO_COLOR` is set to a
+/// non-empty value (<https://no-color.org>). `script` gives the run a
+/// terminal, and the coloured runs show that it is one.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_terminal_run_honours_no_color() {
+    // The offscreen harness logs its start at info level, which a release
+    // build compiles out, so a release run has no log to colour.
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let on_terminal = |name: &str, no_color: Option<&str>| {
+        let dir = scratch(name);
+        let mut script = Command::new("/usr/bin/script");
+        script
+            .args(["-q", "/dev/null", env!("CARGO_BIN_EXE_kui-canary")])
+            .args(["t1", "--scene", "rs01", "--frames", "1", "--out-dir"])
+            .arg(&dir)
+            .env("RUST_LOG", "info");
+        match no_color {
+            Some(value) => script.env("NO_COLOR", value),
+            None => script.env_remove("NO_COLOR"),
+        };
+        let output = script.output().expect("run t1 on a terminal");
+        // `script` relays the terminal, the run's stderr included, on its
+        // own stdout.
+        let log = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("frames"), "the run logged a field:\n{log}");
+        log
+    };
+    for (name, no_color) in [("cli-tty-log", None), ("cli-tty-empty-no-color", Some(""))] {
+        let log = on_terminal(name, no_color);
+        assert!(
+            log.contains('\u{1b}'),
+            "NO_COLOR={no_color:?}: a terminal run logs in colour: {log:?}"
+        );
+    }
+    let log = on_terminal("cli-tty-no-color", Some("1"));
+    assert!(
+        !log.contains('\u{1b}'),
+        "terminal escapes with NO_COLOR set: {log:?}"
+    );
+    assert!(log.contains("frames=1"), "the run logged a field:\n{log}");
+}
+
 #[test]
 fn t1_refuses_scenes_the_slim_canary_does_not_build() {
     let dir = scratch("cli-t1-unbuilt");
@@ -153,6 +228,26 @@ fn t3_refuses_a_script_on_an_unbuilt_scene_before_opening_a_window() {
         .expect("run t3");
     assert_refused(&output, "t3 table_wheel");
     assert!(is_empty(&dir), "a refused script wrote a report");
+}
+
+/// The script is one the slim canary does not build, so this run opens no
+/// window even if the rate check is lost: the script's refusal follows it.
+#[test]
+fn t3_refuses_a_display_move_between_equal_rates_before_opening_a_window() {
+    let dir = scratch("cli-t3-move");
+    let output = canary()
+        .args(["t3", "--script", "table_wheel"])
+        .args(["--refresh-hz", "75", "--expect-move-to", "75", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("run t3");
+    assert!(!output.status.success(), "a move between equal rates ran");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--expect-move-to 75 equals --refresh-hz"),
+        "the rate refusal is missing from:\n{stderr}"
+    );
+    assert!(is_empty(&dir), "a refused move wrote a report");
 }
 
 #[test]
