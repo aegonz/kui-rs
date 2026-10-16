@@ -1,5 +1,6 @@
-//! A promoted boundary's raster snapshot holds whole pixels of the frame, and
-//! is composited only where its texels are the frame's pixels.
+//! A promoted boundary's raster snapshot holds every whole pixel of the frame
+//! its body colours, and is composited only where its texels are the frame's
+//! pixels.
 
 use std::time::Duration;
 
@@ -7,7 +8,8 @@ use super::boundary_blocks::{
     assert_same_frame, frame_difference_beyond_a_step, gpu, hit_slice, reference,
 };
 use super::*;
-use crate::layout::{Point, Rect, Transform2D};
+use crate::layout::{CornerRadii, Point, Rect, Transform2D};
+use crate::render::primitives::{PathCommand, PathPrimitive, RectPrimitive};
 use crate::style::{Color, Stroke};
 
 /// A red rect whose bounds lie a quarter of a pixel off the pixel grid, with
@@ -67,8 +69,8 @@ fn composited_and_replayed_batches(renderer: &UnifiedRenderer) -> (usize, usize)
 /// A snapshot is a picture of a boundary's retained geometry, and the
 /// composite puts one texel of it on one pixel of the frame. That shows what
 /// the geometry draws only when the picture was drawn on the frame's own
-/// pixel grid and is put back on it: over the whole physical pixels the
-/// body's paint bounds reach, moved by a whole number of them.
+/// pixel grid and is put back on it: over every whole physical pixel the
+/// body colours, moved by a whole number of them.
 ///
 /// The bodies here have paint bounds a quarter of a pixel off the grid. Drawn
 /// from those bounds as they are, the snapshot holds the body a quarter of a
@@ -76,8 +78,13 @@ fn composited_and_replayed_batches(renderer: &UnifiedRenderer) -> (usize, usize)
 /// samples between texels, mixes each pixel with its neighbour: the blue
 /// column comes out as two columns of red and blue. One body lies three
 /// quarters of a pixel off: it paints the pixel that holds its bounds' far
-/// corner, which a snapshot only as long as the bounds, rounded up, leaves
-/// out.
+/// corner, one past its first pixel plus its length rounded up. The
+/// snapshot's margin for antialiased edges ([`GEOMETRY_REACH_PX`]) runs past
+/// that pixel, and no body colours the margin's last one, so a snapshot one
+/// pixel short there shows the same frame: the device-free tests of
+/// `snapshot_size` pin how long a snapshot is.
+///
+/// [`GEOMETRY_REACH_PX`]: super::super::boundary_raster_cache::GEOMETRY_REACH_PX
 ///
 /// Every frame is compared with the same primitives drawn where the boundary
 /// stands, with no boundary at all. The boundary is populated, replayed
@@ -252,4 +259,127 @@ fn at_scale_two_a_snapshot_is_composited_after_a_move_by_half_a_logical_pixel() 
     }
     assert_eq!(renderer.boundary_populations, 1);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// A red path of two segments, stroked 3 px wide, `(dx, dy)` from where the
+/// test captures it: a miter join at (40, 10), butt caps at (20, 10) and at
+/// (30, 22). The stroke reaches past the path's points on every side but the
+/// bottom, and the join's tip lies about 3.5 px from its point.
+fn stroked_path(dx: f32, dy: f32) -> Vec<Primitive> {
+    vec![Primitive::Path(
+        PathPrimitive::new(vec![
+            PathCommand::MoveTo(Point::new(20.0 + dx, 10.0 + dy)),
+            PathCommand::LineTo(Point::new(40.0 + dx, 10.0 + dy)),
+            PathCommand::LineTo(Point::new(30.0 + dx, 22.0 + dy)),
+        ])
+        .stroke(Stroke::new(Color::RED, 3.0)),
+    )]
+}
+
+/// A blue rect with rounded corners on whole coordinates: its antialiased
+/// edge colours the pixels just outside its bounds.
+fn rounded_rect(dx: f32, dy: f32) -> Vec<Primitive> {
+    vec![Primitive::Rect(
+        RectPrimitive::new(Rect::from_xywh(20.0 + dx, 10.0 + dy, 20.0, 10.0))
+            .fill(Color::BLUE)
+            .corner_radii(CornerRadii::all(3.0)),
+    )]
+}
+
+/// A blue line 2 px wide along a whole coordinate: its bounds end at its
+/// stroke's edges, and its antialiased edge colours the pixels past them.
+fn line_on_a_whole_coordinate(dx: f32, dy: f32) -> Vec<Primitive> {
+    vec![Primitive::line(
+        Point::new(20.0 + dx, 15.0 + dy),
+        Point::new(40.0 + dx, 15.0 + dy),
+        Stroke::new(Color::BLUE, 2.0),
+    )]
+}
+
+/// What a body draws reaches past its paint bounds: a path's are those of
+/// its points, and its stroke lies half its width to either side of them
+/// and farther at a miter join; and every pipeline that antialiases an edge
+/// colours pixels past the outline it draws. A snapshot of the paint bounds
+/// alone would leave all of that out of the composited frame: the stroke's
+/// ink past the points, and the edge pixels of the rounded rect and of the
+/// line.
+///
+/// Each body is a boundary of its own, at one and at two physical pixels to
+/// the logical one. Its frames are compared with the same primitives drawn
+/// with no boundary: the replays exactly, the composited frames within a
+/// step ([`frame_difference_beyond_a_step`]). The bodies are captured and
+/// moved on even physical pixels: a rounded rect's antialiased edge depends
+/// on which pixels the GPU shades together, in two by two quads, and an odd
+/// offset between the snapshot and the frame changes that.
+#[test]
+fn a_snapshot_holds_what_its_body_draws_past_its_paint_bounds() {
+    type Body = fn(f32, f32) -> Vec<Primitive>;
+
+    let Some(fixture) = gpu() else { return };
+    let (width, height) = DRIFT_VIEWPORT;
+    let frame = |renderer: &mut UnifiedRenderer,
+                 primitives: &[Primitive],
+                 slices: &[crate::render::BoundarySlice],
+                 scale: f32| {
+        let (texture, view) = scissor_test_target(&fixture, width, height);
+        render_scissor_test_frame_at_scale(
+            &fixture,
+            renderer,
+            &texture,
+            &view,
+            primitives,
+            slices,
+            Size::new(width as f32, height as f32),
+            scale,
+        );
+        read_target_rgba(&fixture, &texture, width, height)
+    };
+    let bodies: [(&str, Body); 3] = [
+        ("a stroked path", stroked_path),
+        ("a rounded rect", rounded_rect),
+        ("a line", line_on_a_whole_coordinate),
+    ];
+    let mut failures = Vec::new();
+    for scale in [1.0, 2.0] {
+        for (what, body) in bodies {
+            let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+            renderer.set_population_budget(Duration::MAX);
+            let primitives = body(0.0, 0.0);
+            let slice = hit_slice(0..primitives.len());
+            for (frame_name, delta, batches) in [
+                ("the populating frame", None, (0, 0)),
+                ("the first replay", None, (0, 1)),
+                ("the second replay", None, (0, 1)),
+                ("the third replay", None, (0, 1)),
+                ("composited where it was captured", None, (1, 0)),
+                ("moved by whole pixels", Some((30.0, 8.0)), (1, 0)),
+            ] {
+                let (dx, dy) = delta.unwrap_or_default();
+                let want = frame(&mut reference_renderer(&fixture), &body(dx, dy), &[], scale);
+                let slice = match delta {
+                    Some((dx, dy)) => drifted(slice, Transform2D::translate(dx, dy)),
+                    None => slice,
+                };
+                let got = frame(&mut renderer, &primitives, &[slice], scale);
+                let drawn = composited_and_replayed_batches(&renderer);
+                let difference = if drawn.0 > 0 {
+                    frame_difference_beyond_a_step(&got, &want)
+                } else {
+                    frame_difference(&got, &want)
+                };
+                if let Some(difference) = difference {
+                    failures.push(format!("{what} at {scale}x, {frame_name}: {difference}"));
+                }
+                if drawn != batches {
+                    failures.push(format!(
+                        "{what} at {scale}x, {frame_name}: {drawn:?} batches composite a \
+                         snapshot and replay geometry, expected {batches:?}"
+                    ));
+                }
+            }
+            assert_eq!(renderer.boundary_populations, 1, "{what} at {scale}x");
+            assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

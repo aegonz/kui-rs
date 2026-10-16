@@ -6010,9 +6010,12 @@ fn a_boundary_with_a_child_far_outside_the_window_is_drawn_right_at_rest() {
 /// the window's size does not bound a boundary's paint bounds.
 ///
 /// The body is a red square far off screen to the left and a blue one in
-/// view; the paint bounds span both. Run on a device with the limits the
-/// live `GraphicsContext` asks for, where the pool's cap is the lower one,
-/// and on the fixture's own, where the device's limit is.
+/// view; the paint bounds span both. A snapshot also holds the pixels the
+/// body's antialiased edges colour past them, `GEOMETRY_REACH_PX` on each
+/// side, so the largest body that fits is that much shorter than the
+/// texture. Run on a device with the limits the live `GraphicsContext`
+/// asks for, where the pool's cap is the lower one, and on the fixture's
+/// own, where the device's limit is.
 #[test]
 fn a_boundary_too_large_for_a_snapshot_is_not_promoted() {
     use crate::layout::Rect;
@@ -6036,9 +6039,9 @@ fn a_boundary_too_large_for_a_snapshot_is_not_promoted() {
             continue;
         };
         let device_limit = fixture.device.limits().max_texture_dimension_2d;
-        // How many times the largest snapshot side the paint bounds are
-        // long, and how many pixels more; and whether that is their width
-        // (the red square far to the left) or their height (far above).
+        // How long the body's snapshot is, as so many of the largest
+        // snapshot side and so many pixels more; and whether that is its
+        // width (the red square far to the left) or its height (far above).
         for (label, sides, wide, promoted) in [
             ("as wide as a snapshot can be", (1, 0), true, true),
             ("much wider than a snapshot can be", (3, 0), true, false),
@@ -6067,7 +6070,8 @@ fn a_boundary_too_large_for_a_snapshot_is_not_promoted() {
                 "{label}: the device has no texture of {limit} px"
             );
             // The blue square ends at x = 140 and at y = 40.
-            let long_side = (limit * sides.0 + sides.1) as f32;
+            let long_side = (limit * sides.0 + sides.1) as f32
+                - 2.0 * super::boundary_raster_cache::GEOMETRY_REACH_PX;
             let far = if wide {
                 Rect::from_xywh(140.0 - long_side, 0.0, 40.0, 40.0)
             } else {
@@ -6214,8 +6218,9 @@ fn a_boundary_promoted_while_displaced_is_composited_where_it_is() {
             .expect("the boundary was promoted");
         assert_eq!(
             snapshot.used_size,
-            (40, 40),
-            "{label}: the snapshot is as large as the boundary's paint bounds"
+            (44, 44),
+            "{label}: the snapshot is the boundary's paint bounds and the \
+             geometry's reach past them on each side"
         );
         assert_eq!(renderer.boundary_populations, 1, "{label}");
         assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -6223,11 +6228,12 @@ fn a_boundary_promoted_while_displaced_is_composited_where_it_is() {
 }
 
 /// PF-18 at two physical pixels to the logical one. The capture's origin
-/// and the snapshot's size are both the capture-space paint bounds in
-/// physical pixels, so every length doubles: the 40x40 rect makes an 80x80
-/// snapshot, and a move by `x` logical pixels is one by `2 * x` on the
-/// target. The rect is captured away from the origin, at (10, 5), so that
-/// the capture's origin has a scale to get wrong.
+/// and the snapshot's size are both taken from the capture-space paint
+/// bounds in physical pixels, so every length doubles: the 40x40 rect makes
+/// an 80x80 snapshot with the geometry's reach on each side, and a move by
+/// `x` logical pixels is one by `2 * x` on the target. The rect is captured
+/// away from the origin, at (10, 5), so that the capture's origin has a
+/// scale to get wrong.
 ///
 /// The third case moves the promoted boundary back to where it was
 /// captured, which its producer reports as a hit with no `replay_delta` at
@@ -6331,9 +6337,9 @@ fn a_boundary_promoted_while_displaced_is_composited_where_it_is_at_scale_two() 
             .expect("the boundary was promoted");
         assert_eq!(
             snapshot.used_size,
-            (80, 80),
-            "{label}: the snapshot is as large as the paint bounds in physical \
-             pixels"
+            (84, 84),
+            "{label}: the snapshot is the paint bounds in physical pixels and \
+             the geometry's reach past them on each side"
         );
         assert_eq!(renderer.boundary_populations, 1, "{label}");
         assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);

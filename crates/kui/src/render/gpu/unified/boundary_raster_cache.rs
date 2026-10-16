@@ -18,11 +18,17 @@ use std::sync::Arc;
 use wgpu::{BindGroup, CommandEncoder, Texture, TextureView};
 
 use crate::interaction::ElementId;
-use crate::layout::Rect;
+use crate::layout::{EdgeInsets, Rect};
 use crate::metrics::metrics;
+use crate::render::Primitive;
+use crate::render::primitives::PathPrimitive;
+use crate::style::{LineCap, LineJoin};
 
+use super::super::line_aa::LINE_AA_LUT_RANGE;
+use super::super::tessellation::FEATHERING;
 use super::boundary_cache::CachedSegment;
 use super::scratch_textures::ScratchTextureKey;
+use super::shapes::SDF_ROUNDED_RECT_PADDING;
 use super::support::{GeometryPipeline, ScissorRect};
 
 /// GPU resources backing one snapshot, split from the scalar
@@ -80,15 +86,15 @@ pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
     /// time the boundary emits a `RasterCacheComposite`. Drives LRU
     /// eviction when the cache exceeds its byte budget.
     pub(super) last_used_frame: u64,
-    /// The boundary's paint bounds where it was captured, in the
-    /// coordinates of the retained vertices the texture was rendered
-    /// from ([`RasterCaptureJob::capture_bounds`]): the texture holds
-    /// the whole physical pixels they reach. This is not the composite
-    /// quad's `dest_rect`. The composite path goes by the bounds of the
-    /// `BoundaryGeometryCache` entry: its `paint_bounds` are where the
-    /// boundary is now, and its `captured_paint_bounds` are these
-    /// bounds for as long as the snapshot is composited, since a hit
-    /// whose body sits elsewhere demotes it. Kept here for diagnostics.
+    /// The physical pixel of the frame the body was captured in that the
+    /// snapshot's first texel is: [`snapshot_origin`] of the bounds it was
+    /// captured over. The composite puts it as many whole pixels from
+    /// there as the body has moved since ([`composite_origin`]).
+    pub(super) origin: [f32; 2],
+    /// The bounds the snapshot was captured over, in the coordinates of
+    /// the retained vertices the texture was rendered from
+    /// ([`RasterCaptureJob::capture_bounds`]): what the body draws, short
+    /// of its antialiased edges. Kept here for diagnostics.
     #[allow(dead_code)]
     pub(super) paint_bounds: Rect,
 }
@@ -149,14 +155,14 @@ impl<H> BoundaryRasterCache<H> {
         self.entries.len()
     }
 
-    /// True iff a snapshot is present for `id`.
+    /// True iff a snapshot is present for `id`. Used by tests.
+    #[cfg(test)]
     pub(super) fn contains(&self, id: ElementId) -> bool {
         self.entries.contains_key(&id)
     }
 
     /// Retrieve a snapshot for read. Does NOT bump `last_used_frame`
     /// — callers that record a composite must use [`Self::touch`].
-    #[allow(dead_code)]
     pub(super) fn get(&self, id: ElementId) -> Option<&BoundaryRasterSnapshot<H>> {
         self.entries.get(&id)
     }
@@ -249,12 +255,12 @@ impl<H> Default for BoundaryRasterCache<H> {
 ///
 /// The capture pass renders the boundary's retained tessellation
 /// (the `segments` from its `BoundaryGeometryCache`) into a scratch
-/// texture that holds the whole physical pixels `capture_bounds` reach
-/// ([`snapshot_size`]). The vertex shaders translate their world-space
-/// vertex positions by the first of those pixels ([`snapshot_origin`],
-/// via the `origin_offset` uniform lane — see ADR-002), so that pixel
-/// lands at (0, 0) in the scratch and every texel is one pixel of the
-/// frame the body was captured in.
+/// texture that holds every whole physical pixel the body can colour
+/// ([`snapshot_size`] of `capture_bounds`). The vertex shaders translate
+/// their world-space vertex positions by the first of those pixels
+/// ([`snapshot_origin`], via the `origin_offset` uniform lane — see
+/// ADR-002), so that pixel lands at (0, 0) in the scratch and every
+/// texel is one pixel of the frame the body was captured in.
 #[derive(Debug, Clone)]
 pub(super) struct RasterCaptureJob {
     /// Element id of the `RepaintBoundary` being snapshotted. Matches
@@ -268,22 +274,78 @@ pub(super) struct RasterCaptureJob {
     /// from the cache because the capture pass needs `&self` while
     /// the cache is `&mut self`-borrowed.
     pub(super) segments: Vec<CachedSegment>,
-    /// The boundary's paint bounds where it was captured: the
-    /// coordinates of the retained vertices in `segments`, which is
-    /// what the capture pass draws. A boundary that has moved since its
-    /// capture is drawn somewhere else by now (its slices carry the
-    /// move as `replay_delta`, and the composite places the snapshot
-    /// there), but its vertices have not moved, so the capture's origin
-    /// does not move either (PF-18).
+    /// The bounds of what the boundary's body draws where it was
+    /// captured ([`snapshot_bounds`]): the coordinates of the retained
+    /// vertices in `segments`, which is what the capture pass draws. A
+    /// boundary that has moved since its capture is drawn somewhere else
+    /// by now (its slices carry the move as `replay_delta`, and the
+    /// composite places the snapshot there), but its vertices have not
+    /// moved, so the capture's origin does not move either (PF-18).
     pub(super) capture_bounds: Rect,
     /// Physical-pixel scale factor used for the snapshot size and the
     /// origin_offset multiplier.
     pub(super) scale_factor: f32,
 }
 
-/// The physical pixel the snapshot of a boundary whose paint bounds are
-/// `capture_bounds` begins at, in the frame the body was captured in: the
-/// pixel that holds the bounds' top-left corner.
+/// How far past the outline of what it draws a geometry pipeline draws, in
+/// physical pixels, at the most: what a body colours past the bounds its
+/// primitives give, which stop at that outline.
+///
+/// A rounded rect's quad reaches farthest, [`SDF_ROUNDED_RECT_PADDING`]
+/// past the rect, so that its antialiased edge is drawn whole; a shadow's
+/// is a rounded rect's. A line's antialiased edge reaches
+/// [`LINE_AA_LUT_RANGE`] past its stroke, and the feather of a path, a
+/// circle or a sharp rect's stroke [`FEATHERING`] at most.
+pub(super) const GEOMETRY_REACH_PX: f32 = SDF_ROUNDED_RECT_PADDING
+    .max(LINE_AA_LUT_RANGE)
+    .max(FEATHERING);
+
+/// The bounds of what `body` draws, in logical pixels, short of the
+/// antialiased edges: `paint_bounds`, the fold of its primitives' bounds,
+/// and the stroke of each of its paths past the path's points.
+///
+/// Every primitive's bounds take its stroke in but a path's, which are
+/// those of its points. A stroke draws half its width to either side of
+/// them, and farther at a join or a cap: lyon, which tessellates it, keeps
+/// a miter whose tip lies up to `miter_limit` stroke widths from its point
+/// and bevels or clips a longer one, and a square cap's corners lie √2 half
+/// widths from the end point. The antialiased edges past all of it are
+/// [`GEOMETRY_REACH_PX`], which the snapshot adds in physical pixels.
+pub(super) fn snapshot_bounds(body: &[Primitive], paint_bounds: Rect) -> Rect {
+    body.iter().fold(paint_bounds, |bounds, primitive| {
+        let Primitive::Path(path) = primitive else {
+            return bounds;
+        };
+        let reach = path_stroke_reach(path);
+        match path.world_bounds() {
+            Some(points) if reach > 0.0 => bounds.union(&points.outset(EdgeInsets::all(reach))),
+            _ => bounds,
+        }
+    })
+}
+
+/// How far from its points `path`'s stroke draws, in logical pixels: half
+/// its width, times what its joins and caps add (see [`snapshot_bounds`]).
+fn path_stroke_reach(path: &PathPrimitive) -> f32 {
+    let Some(stroke) = path.stroke.filter(|stroke| !stroke.is_none()) else {
+        return 0.0;
+    };
+    let join = match stroke.line_join {
+        LineJoin::Miter | LineJoin::MiterClip => 2.0 * stroke.miter_limit.max(1.0),
+        LineJoin::Round | LineJoin::Bevel => 1.0,
+    };
+    let cap = match stroke.line_cap {
+        LineCap::Square => std::f32::consts::SQRT_2,
+        LineCap::Butt | LineCap::Round => 1.0,
+    };
+    stroke.width / 2.0 * join.max(cap)
+}
+
+/// The physical pixel the snapshot of a boundary whose body draws within
+/// `capture_bounds` ([`snapshot_bounds`]) begins at, in the frame the body
+/// was captured in: the pixel that holds the corner of those bounds moved
+/// up and left by [`GEOMETRY_REACH_PX`], the first one the body's
+/// antialiased edges can colour.
 ///
 /// A snapshot holds whole pixels of that frame. The capture pass draws the
 /// retained geometry moved by a whole number of pixels, so it samples the
@@ -294,19 +356,20 @@ pub(super) struct RasterCaptureJob {
 /// the composite, which samples between texels, shows every pixel mixed
 /// with its neighbour.
 pub(super) fn snapshot_origin(capture_bounds: Rect, scale_factor: f32) -> [f32; 2] {
-    [
-        (capture_bounds.left() * scale_factor).floor(),
-        (capture_bounds.top() * scale_factor).floor(),
-    ]
+    let first = |from: f32| (from * scale_factor - GEOMETRY_REACH_PX).floor();
+    [first(capture_bounds.left()), first(capture_bounds.top())]
 }
 
-/// The size, in physical pixels, of the snapshot of a boundary whose paint
-/// bounds are `capture_bounds`: what the capture pass draws into, and what
-/// the composite samples. It is every pixel the bounds reach, from
-/// [`snapshot_origin`] to the pixel that holds their bottom-right corner.
+/// The size, in physical pixels, of the snapshot of a boundary whose body
+/// draws within `capture_bounds`: what the capture pass draws into, and
+/// what the composite samples. It is every pixel the body can colour, from
+/// [`snapshot_origin`] to the pixel that holds the bounds' bottom-right
+/// corner moved down and right by [`GEOMETRY_REACH_PX`].
 pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u32) {
     let [left, top] = snapshot_origin(capture_bounds, scale_factor);
-    let side = |from: f32, to: f32| ((to * scale_factor).ceil() - from).max(1.0) as u32;
+    let side = |from: f32, to: f32| {
+        ((to * scale_factor + GEOMETRY_REACH_PX).ceil() - from).max(1.0) as u32
+    };
     (
         side(left, capture_bounds.right()),
         side(top, capture_bounds.bottom()),
@@ -316,22 +379,23 @@ pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u3
 /// The physical pixel a promoted boundary's snapshot is composited from, or
 /// `None` in a frame that cannot show it.
 ///
-/// `captured` are the paint bounds of the body where it was captured, which
-/// the snapshot was made over, and `now` the same bounds where the boundary
-/// stands, `replay_delta` away. A texel is a pixel of the frame only when
-/// that move is a whole number of physical pixels on both axes. After any
-/// other move the composite would sample between texels: a picture of the
-/// body softened and placed on the pixel grid, where its geometry is drawn
-/// at the place it has moved to. The caller replays the retained geometry in
-/// such a frame, and composites the snapshot again in the next one that
-/// stands on whole pixels.
+/// `origin` is the snapshot's first pixel in the frame it was captured in
+/// ([`BoundaryRasterSnapshot::origin`]). `captured` are the paint bounds of
+/// the body where it was captured, and `now` the same bounds where the
+/// boundary stands, `replay_delta` away. A texel is a pixel of the frame
+/// only when that move is a whole number of physical pixels on both axes.
+/// After any other move the composite would sample between texels: a
+/// picture of the body softened and placed on the pixel grid, where its
+/// geometry is drawn at the place it has moved to. The caller replays the
+/// retained geometry in such a frame, and composites the snapshot again in
+/// the next one that stands on whole pixels.
 ///
-/// The snapshot goes [`snapshot_origin`] moved by that number of pixels. The
-/// number is read off the two bounds and rounded: neither needs to lie on
-/// the pixel grid, and the sum that moved one of them is not exact, so the
-/// corner of `now` can fall in another pixel than the snapshot's first one
-/// moved.
+/// The snapshot goes `origin` moved by that number of pixels. The number is
+/// read off the two bounds and rounded: neither needs to lie on the pixel
+/// grid, and the sum that moved one of them is not exact, so the corner of
+/// `now` can fall in another pixel than the snapshot's first one moved.
 pub(super) fn composite_origin(
+    origin: [f32; 2],
     captured: Rect,
     now: Rect,
     replay_delta: Option<crate::layout::Transform2D>,
@@ -341,22 +405,22 @@ pub(super) fn composite_origin(
     if replay_delta.is_some_and(|delta| !(whole(delta.tx()) && whole(delta.ty()))) {
         return None;
     }
-    let [left, top] = snapshot_origin(captured, scale_factor);
     let moved = |from: f32, to: f32| ((to - from) * scale_factor).round();
     Some([
-        left + moved(captured.left(), now.left()),
-        top + moved(captured.top(), now.top()),
+        origin[0] + moved(captured.left(), now.left()),
+        origin[1] + moved(captured.top(), now.top()),
     ])
 }
 
-/// Whether a snapshot of `capture_bounds` fits a scratch texture, whose
-/// sides are `max_dimension` at most (`ScratchTexturePool::max_dimension`).
+/// Whether a snapshot of a body that draws within `capture_bounds` fits a
+/// scratch texture, whose sides are `max_dimension` at most
+/// (`ScratchTexturePool::max_dimension`).
 ///
 /// A larger boundary must not be promoted. The pool clamps the texture it
 /// hands out, so the capture pass would draw only the part of the boundary
-/// that fits, and the composite, which maps the whole of the paint bounds
-/// onto texture coordinates, would run past the texture's edge and show
-/// its edge texels over the rest. On a device whose own limit is lower
+/// that fits, and the composite, which puts the snapshot's texels on as
+/// many pixels as the body can colour, would run past the texture's edge
+/// and show its edge texels over the rest. On a device whose own limit is lower
 /// than the pool's cap the texture could not be created at all, and wgpu
 /// would reject the frame's command buffer.
 pub(super) fn snapshot_fits(capture_bounds: Rect, scale_factor: f32, max_dimension: u32) -> bool {
@@ -384,8 +448,8 @@ impl super::UnifiedRenderer {
     /// Run the boundary raster capture pass for all jobs enqueued
     /// during tessellation. Each job:
     ///
-    /// 1. Acquires a scratch texture that holds the whole physical
-    ///    pixels of the boundary's capture-space paint bounds
+    /// 1. Acquires a scratch texture that holds every whole physical
+    ///    pixel the boundary's body colours where it was captured
     ///    ([`snapshot_size`], quantised by `ScratchTexturePool`).
     /// 2. Renders the boundary's retained `CachedSegment` geometry
     ///    into the scratch in a single offscreen pass using the
@@ -453,11 +517,11 @@ impl super::UnifiedRenderer {
         // origin_offset translates retained world-space pixel coords
         // into scratch-local pixel coords. The retained vertices sit
         // where the boundary was captured, so that is the origin
-        // (PF-18): the first whole pixel of those bounds, which keeps
-        // the scratch on the frame's pixel grid.
+        // (PF-18): the first whole pixel the body colours there, which
+        // keeps the scratch on the frame's pixel grid.
         let pseudo_viewport = [scratch.key.width as f32, scratch.key.height as f32];
-        let [left, top] = snapshot_origin(job.capture_bounds, job.scale_factor);
-        let origin_offset = [-left, -top];
+        let origin = snapshot_origin(job.capture_bounds, job.scale_factor);
+        let origin_offset = [-origin[0], -origin[1]];
         let uniforms = self.build_capture_pass_uniform_bind_groups(pseudo_viewport, origin_offset);
 
         // Phase B.5: shape pipelines declare a depth-stencil state, so
@@ -543,7 +607,7 @@ impl super::UnifiedRenderer {
                 // audit C-020 regression: `segment.scissor` is stored
                 // in main-viewport space (the wrapper-clip scissor a
                 // clip-preserved slice snapshots with), but this
-                // pass's attachment is the paint_bounds-sized scratch.
+                // pass's attachment is the snapshot-sized scratch.
                 // Replaying the raw value fails `set_scissor_rect`
                 // validation and wgpu rejects the frame's WHOLE
                 // command buffer at submit — nothing draws (black
@@ -583,6 +647,7 @@ impl super::UnifiedRenderer {
             used_size: (used_w, used_h),
             captured_frame: self.frame_counter,
             last_used_frame: self.frame_counter,
+            origin,
             paint_bounds: job.capture_bounds,
         };
         self.boundary_raster_cache.insert(job.boundary_id, snapshot);
@@ -790,7 +855,8 @@ mod tests {
             used_size: (250, 120),
             captured_frame: 0,
             last_used_frame: 0,
-            paint_bounds: Rect::from_xywh(0.0, 0.0, 250.0, 120.0),
+            origin: [-2.0, -2.0],
+            paint_bounds: Rect::from_xywh(0.0, 0.0, 246.0, 116.0),
         };
         assert_eq!(snap.byte_size(), 256 * 128 * 4);
     }
@@ -798,51 +864,150 @@ mod tests {
 
 #[cfg(test)]
 mod snapshot_pixel_tests {
-    //! A snapshot holds whole physical pixels of the frame its body was
-    //! captured in, and is composited only a whole number of them away.
+    //! A snapshot holds every whole physical pixel its body colours in the
+    //! frame it was captured in, and is composited only a whole number of
+    //! them away.
 
     use super::*;
-    use crate::layout::Transform2D;
+    use crate::layout::{Point, Transform2D};
+    use crate::render::primitives::PathCommand;
+    use crate::style::{Color, Stroke};
 
-    /// Bounds on the pixel grid are the snapshot's pixels as they are.
+    /// Bounds on the pixel grid are the snapshot's pixels as they are, with
+    /// the pixels an antialiased edge colours past them on every side.
     #[test]
-    fn bounds_on_whole_pixels_are_the_snapshot_s_pixels() {
+    fn bounds_on_whole_pixels_are_the_snapshot_s_pixels_and_their_edges() {
+        assert_eq!(
+            GEOMETRY_REACH_PX, 2.0,
+            "a rounded rect's quad reaches farthest"
+        );
         let bounds = Rect::from_xywh(10.0, 5.0, 40.0, 30.0);
-        assert_eq!(snapshot_origin(bounds, 1.0), [10.0, 5.0]);
-        assert_eq!(snapshot_size(bounds, 1.0), (40, 30));
-        assert_eq!(snapshot_origin(bounds, 2.0), [20.0, 10.0]);
-        assert_eq!(snapshot_size(bounds, 2.0), (80, 60));
+        assert_eq!(snapshot_origin(bounds, 1.0), [8.0, 3.0]);
+        assert_eq!(snapshot_size(bounds, 1.0), (44, 34));
+        assert_eq!(snapshot_origin(bounds, 2.0), [18.0, 8.0]);
+        assert_eq!(snapshot_size(bounds, 2.0), (84, 64));
     }
 
     /// Bounds between pixels reach the pixel either side: the snapshot
-    /// begins at the pixel that holds their first corner and ends with the
-    /// one that holds their last. Their own length rounded up is one pixel
-    /// short of that whenever both corners lie inside a pixel.
+    /// begins at the pixel that holds their first corner moved out by
+    /// [`GEOMETRY_REACH_PX`] and ends with the one that holds their last
+    /// moved out as far. Their own length and that reach rounded up is one
+    /// pixel short of that whenever both corners lie inside a pixel.
     #[test]
     fn bounds_between_pixels_take_every_pixel_they_reach() {
         // A stroke one pixel wide down x = 6: half a pixel either side.
         let stroke = Rect::from_xywh(5.5, 0.0, 1.0, 20.0);
-        assert_eq!(snapshot_origin(stroke, 1.0), [5.0, 0.0]);
-        assert_eq!(snapshot_size(stroke, 1.0), (2, 20));
+        assert_eq!(snapshot_origin(stroke, 1.0), [3.0, -2.0]);
+        assert_eq!(snapshot_size(stroke, 1.0), (6, 24));
 
         let quarter = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
-        assert_eq!(snapshot_origin(quarter, 1.0), [60.0, 10.0]);
-        assert_eq!(snapshot_size(quarter, 1.0), (21, 13));
+        assert_eq!(snapshot_origin(quarter, 1.0), [58.0, 8.0]);
+        assert_eq!(snapshot_size(quarter, 1.0), (25, 17));
         // At one and a half physical pixels: 90.375 to 120.375, and
         // 15.375 to 33.375.
-        assert_eq!(snapshot_origin(quarter, 1.5), [90.0, 15.0]);
-        assert_eq!(snapshot_size(quarter, 1.5), (31, 19));
+        assert_eq!(snapshot_origin(quarter, 1.5), [88.0, 13.0]);
+        assert_eq!(snapshot_size(quarter, 1.5), (35, 23));
 
         let left_of_the_origin = Rect::from_xywh(-3.5, -0.25, 2.0, 0.5);
-        assert_eq!(snapshot_origin(left_of_the_origin, 1.0), [-4.0, -1.0]);
-        assert_eq!(snapshot_size(left_of_the_origin, 1.0), (3, 2));
+        assert_eq!(snapshot_origin(left_of_the_origin, 1.0), [-6.0, -3.0]);
+        assert_eq!(snapshot_size(left_of_the_origin, 1.0), (7, 6));
     }
 
-    /// Bounds with no extent still get a texture of one pixel.
+    /// Bounds with no extent still hold the pixels an edge drawn there can
+    /// colour.
     #[test]
-    fn a_snapshot_is_never_smaller_than_a_pixel() {
+    fn a_snapshot_of_bounds_with_no_extent_holds_their_edges() {
         let point = Rect::from_xywh(7.0, 3.0, 0.0, 0.0);
-        assert_eq!(snapshot_size(point, 1.0), (1, 1));
+        assert_eq!(snapshot_origin(point, 1.0), [5.0, 1.0]);
+        assert_eq!(snapshot_size(point, 1.0), (4, 4));
+    }
+
+    /// A path's bounds are its points'. What it draws reaches half its
+    /// stroke's width past them with round joins and butt or round caps,
+    /// √2 half widths with a square cap, and `miter_limit` widths with a
+    /// miter join. Every other primitive's bounds take its stroke in.
+    #[test]
+    fn a_body_draws_past_its_paint_bounds_where_a_path_is_stroked() {
+        let points = Rect::from_xywh(20.0, 10.0, 20.0, 12.0);
+        let path = |stroke: Option<Stroke>| {
+            let path = PathPrimitive::new(vec![
+                PathCommand::MoveTo(Point::new(20.0, 10.0)),
+                PathCommand::LineTo(Point::new(40.0, 10.0)),
+                PathCommand::LineTo(Point::new(30.0, 22.0)),
+            ]);
+            match stroke {
+                Some(stroke) => path.stroke(stroke),
+                None => path.fill(Color::RED),
+            }
+        };
+        let reach = |stroke: Option<Stroke>| {
+            let path = path(stroke);
+            let body = [Primitive::Path(path.clone())];
+            let paint_bounds = body[0].bounds().expect("a path of points has bounds");
+            assert_eq!(paint_bounds, points);
+            let reach = path_stroke_reach(&path);
+            let drawn = snapshot_bounds(&body, paint_bounds);
+            let edges = |rect: Rect| [rect.left(), rect.top(), rect.right(), rect.bottom()];
+            let want = [-reach, -reach, reach, reach];
+            for ((drawn, points), want) in edges(drawn).into_iter().zip(edges(points)).zip(want) {
+                assert!(
+                    (drawn - points - want).abs() < 1e-4,
+                    "{drawn:?} lies {reach} px out from the points' bounds {points:?}"
+                );
+            }
+            reach
+        };
+        let stroke = Stroke::new(Color::RED, 3.0);
+        assert_eq!(reach(None), 0.0, "a fill draws within its points");
+        assert_eq!(
+            reach(Some(stroke)),
+            12.0,
+            "a miter join, limited to 4 widths"
+        );
+        assert_eq!(
+            reach(Some(Stroke {
+                line_join: LineJoin::MiterClip,
+                miter_limit: 2.0,
+                ..stroke
+            })),
+            6.0
+        );
+        assert_eq!(
+            reach(Some(Stroke {
+                line_join: LineJoin::Round,
+                line_cap: LineCap::Round,
+                ..stroke
+            })),
+            1.5
+        );
+        assert_eq!(
+            reach(Some(Stroke {
+                line_join: LineJoin::Bevel,
+                line_cap: LineCap::Square,
+                ..stroke
+            })),
+            1.5 * std::f32::consts::SQRT_2
+        );
+        assert_eq!(
+            reach(Some(Stroke {
+                color: Color::TRANSPARENT,
+                ..stroke
+            })),
+            0.0,
+            "a stroke that draws nothing"
+        );
+
+        let line = Primitive::line(
+            Point::new(20.0, 10.0),
+            Point::new(40.0, 10.0),
+            Stroke::new(Color::RED, 3.0),
+        );
+        let line_bounds = line.bounds().expect("a line has bounds");
+        assert_eq!(line_bounds, Rect::from_xywh(18.5, 8.5, 23.0, 3.0));
+        assert_eq!(
+            snapshot_bounds(std::slice::from_ref(&line), line_bounds),
+            line_bounds
+        );
     }
 
     /// A snapshot is composited from its own first pixel where the body was
@@ -852,22 +1017,41 @@ mod snapshot_pixel_tests {
     fn a_snapshot_is_composited_a_whole_number_of_pixels_from_its_capture() {
         let captured = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
         assert_eq!(
-            composite_origin(captured, captured, None, 1.0),
-            Some([60.0, 10.0])
+            composite_origin(
+                snapshot_origin(captured, 1.0),
+                captured,
+                captured,
+                None,
+                1.0
+            ),
+            Some([58.0, 8.0])
         );
         let moved = |dx: f32, dy: f32, scale: f32| {
             composite_origin(
+                snapshot_origin(captured, scale),
                 captured,
                 captured.translate(dx, dy),
                 Some(Transform2D::translate(dx, dy)),
                 scale,
             )
         };
-        assert_eq!(moved(30.0, 7.0, 1.0), Some([90.0, 17.0]));
-        assert_eq!(moved(-70.0, -20.0, 1.0), Some([-10.0, -10.0]));
+        assert_eq!(moved(30.0, 7.0, 1.0), Some([88.0, 15.0]));
+        assert_eq!(moved(-70.0, -20.0, 1.0), Some([-12.0, -12.0]));
         // Half a logical pixel is a whole physical one at scale two, where
-        // the snapshot begins at (120, 20).
-        assert_eq!(moved(30.5, 0.0, 2.0), Some([181.0, 20.0]));
+        // the snapshot begins at (118, 18).
+        assert_eq!(moved(30.5, 0.0, 2.0), Some([179.0, 18.0]));
+        // The snapshot's own first pixel is where it goes from, wherever
+        // that lies.
+        assert_eq!(
+            composite_origin(
+                [40.0, -5.0],
+                captured,
+                captured.translate(30.0, 7.0),
+                Some(Transform2D::translate(30.0, 7.0)),
+                1.0
+            ),
+            Some([70.0, 2.0])
+        );
     }
 
     /// Any other move leaves no texel on a pixel, on either axis.
@@ -876,6 +1060,7 @@ mod snapshot_pixel_tests {
         let captured = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
         let moved = |dx: f32, dy: f32, scale: f32| {
             composite_origin(
+                snapshot_origin(captured, scale),
                 captured,
                 captured.translate(dx, dy),
                 Some(Transform2D::translate(dx, dy)),
@@ -898,15 +1083,23 @@ mod snapshot_pixel_tests {
         let just_short_of_six = 5.999_999_5_f32;
         let captured = Rect::from_xywh(just_short_of_six, 0.0, 10.0, 10.0);
         let now = captured.translate(50.0, 0.0);
-        assert_eq!(snapshot_origin(captured, 1.0), [5.0, 0.0]);
+        let origin = snapshot_origin(captured, 1.0);
+        assert_eq!(origin, [3.0, -2.0]);
         assert_eq!(
             snapshot_origin(now, 1.0),
-            [56.0, 0.0],
-            "the sum rounds the corner up into pixel 56"
+            [54.0, -2.0],
+            "the sum rounds the corner up into pixel 56, so a snapshot of \
+             these bounds would begin at pixel 54"
         );
         assert_eq!(
-            composite_origin(captured, now, Some(Transform2D::translate(50.0, 0.0)), 1.0),
-            Some([55.0, 0.0])
+            composite_origin(
+                origin,
+                captured,
+                now,
+                Some(Transform2D::translate(50.0, 0.0)),
+                1.0
+            ),
+            Some([53.0, -2.0])
         );
     }
 }
@@ -1281,6 +1474,7 @@ mod budget_tests {
             used_size: (width, height),
             captured_frame: last_used_frame,
             last_used_frame,
+            origin: [0.0, 0.0],
             paint_bounds: crate::layout::Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
         }
     }

@@ -1108,7 +1108,10 @@ impl super::UnifiedRenderer {
             emit_composite_at: None,
         };
 
-        let snapshot_present = self.boundary_raster_cache.contains(slice.boundary_id);
+        let snapshot_origin = self
+            .boundary_raster_cache
+            .get(slice.boundary_id)
+            .map(|snapshot| snapshot.origin);
         let max_snapshot_side = self.scratch_textures.max_dimension();
         // Built before the `&mut` cache-entry borrow below (the
         // measurer only clones the shared TextSystem Arc).
@@ -1156,7 +1159,9 @@ impl super::UnifiedRenderer {
         }
 
         let scale_factor = f32::from_bits(cache_version.scale_factor_bits);
-        if entry.raster_promoted && snapshot_present {
+        if entry.raster_promoted
+            && let Some(origin) = snapshot_origin
+        {
             // The snapshot holds whole pixels of the frame its body was
             // captured in, and is composited only where each of its texels
             // is a pixel of this frame: a whole number of physical pixels
@@ -1167,6 +1172,7 @@ impl super::UnifiedRenderer {
                     .zip(entry.paint_bounds)
                     .and_then(|(captured, now)| {
                         super::boundary_raster_cache::composite_origin(
+                            origin,
                             captured,
                             now,
                             slice.replay_delta,
@@ -1176,13 +1182,26 @@ impl super::UnifiedRenderer {
         } else if entry.consecutive_cache_hits
             == crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD
             && !entry.raster_promoted
-            && let Some(capture_bounds) = captured_bounds
+            && let Some(paint_bounds) = captured_bounds
             // A boundary larger than a scratch texture can be is not
             // promoted: its snapshot would hold a part of it only (see
             // `snapshot_fits`). It stays at the threshold and keeps
             // replaying its retained geometry, at the cost of this
             // compare on each hit. A capture is not cut to the window, so
             // nothing else bounds what a boundary's paint bounds can be.
+            // What the body draws is never smaller than its paint bounds,
+            // so a body whose paint bounds do not fit is not walked for
+            // its strokes.
+            && super::boundary_raster_cache::snapshot_fits(
+                paint_bounds,
+                scale_factor,
+                max_snapshot_side,
+            )
+            // The snapshot holds what the body draws, which reaches past
+            // its paint bounds where a path is stroked: a body that fits
+            // but whose strokes do not is walked for them on each hit.
+            && let capture_bounds =
+                super::boundary_raster_cache::snapshot_bounds(body, paint_bounds)
             && super::boundary_raster_cache::snapshot_fits(
                 capture_bounds,
                 scale_factor,

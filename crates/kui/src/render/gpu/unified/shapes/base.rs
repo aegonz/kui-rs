@@ -94,8 +94,10 @@ impl VectorRasterizationPolicy {
 
 // Rounded-rect SDF coverage uses derivative-based AA in the shader. Keep the
 // quad padding wider than the common one-pixel geometry feather so low-density
-// displays do not clip the softened edge at diagonal corners.
-pub(super) const SDF_ROUNDED_RECT_PADDING: f32 = FEATHERING * 2.0;
+// displays do not clip the softened edge at diagonal corners. A raster
+// snapshot of a boundary takes it into account
+// (`boundary_raster_cache::GEOMETRY_REACH_PX`).
+pub(in super::super) const SDF_ROUNDED_RECT_PADDING: f32 = FEATHERING * 2.0;
 
 // PathAA: the mesh interior carries `signed_distance = -PATH_AA_PADDING` so
 // `smoothstep(-fwidth(d), fwidth(d), d)` saturates to 1.0 inside the path.
