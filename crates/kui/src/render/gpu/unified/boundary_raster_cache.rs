@@ -665,6 +665,10 @@ impl super::UnifiedRenderer {
             paint_bounds: job.capture_bounds,
         };
         self.boundary_raster_cache.insert(job.boundary_id, snapshot);
+        #[cfg(test)]
+        {
+            self.boundary_raster_captures += 1;
+        }
 
         // Mark the matching boundary cache entry as promoted so the
         // *next* cache-hit frame's emission swap engages.

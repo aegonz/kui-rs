@@ -157,14 +157,14 @@ pub(super) struct BoundaryGeometryCache {
     /// Reset to 0 on any cache miss / snapshot repopulation. See
     /// ADR-002.
     pub(super) consecutive_cache_hits: u8,
-    /// `true` iff the renderer's `boundary_raster_cache` holds a
-    /// snapshot texture for this boundary. The composite-side
-    /// dispatch emits `DrawBatch::RasterCacheComposite` (one quad)
-    /// instead of N `BoundaryGeometry` draws when this is set.
+    /// `true` once a raster snapshot of this boundary was captured. The
+    /// composite-side dispatch emits `DrawBatch::RasterCacheComposite`
+    /// (one quad) instead of N `BoundaryGeometry` draws when this is set
+    /// and the renderer's `boundary_raster_cache` holds the snapshot.
     /// Cleared on demotion (cache miss / version mismatch / a hit that
-    /// shows another body of the capture), and by the first hit after the
-    /// raster cache evicted the snapshot, which also starts the count of
-    /// hits over.
+    /// shows another body of the capture). The raster cache's eviction of
+    /// the snapshot leaves it set: the boundary replays its retained
+    /// geometry from then on, and no new snapshot of it is captured.
     pub(super) raster_promoted: bool,
     /// Where the boundary's body is now, in logical pixels: the paint
     /// bounds of the last slice the entry answered, moved by that slice's

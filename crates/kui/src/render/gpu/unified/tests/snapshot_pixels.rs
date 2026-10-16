@@ -455,19 +455,20 @@ fn a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The raster cache keeps snapshots within a byte budget and evicts the one
-/// least recently composited first. A boundary that stands between pixels
-/// composites nothing, so its snapshot is the first to go when another one
-/// is captured. The boundary's entry outlives it: once the boundary stands
-/// on whole pixels again it has no snapshot to composite, and its hits
-/// count up to a capture again, which composites the frames after it.
+/// The raster cache keeps its snapshots within a byte budget, and a capture
+/// that takes it past the budget evicts the snapshot composited least
+/// recently: among snapshots all composited in the capture's frame, any one
+/// of them, the new one too. The evicted boundary keeps its entry and
+/// replays its retained geometry from then on, and no new snapshot of it is
+/// captured while the entry lives. A new one would evict a snapshot that is
+/// composited on every frame, whose boundary would queue a capture in turn:
+/// a capture pass and a scratch texture every few frames for as long as the
+/// boundaries stay on screen.
 ///
-/// The budget holds one snapshot. Boundary A is promoted and composited,
-/// then parked half a pixel off the grid while boundary B, a square of the
-/// same size, is promoted: B's snapshot evicts A's. Then B goes, and A
-/// moves back onto the grid.
+/// The budget holds two snapshots, and three boundaries of one size are
+/// composited on every frame.
 #[test]
-fn a_boundary_whose_snapshot_was_evicted_is_captured_again() {
+fn a_boundary_whose_snapshot_was_evicted_replays_its_geometry() {
     use crate::render::layer::raster_cache_state::PROMOTION_THRESHOLD;
 
     let Some(fixture) = gpu() else { return };
@@ -477,54 +478,56 @@ fn a_boundary_whose_snapshot_was_evicted_is_captured_again() {
         |x: f32, color: Color| Primitive::filled_rect(Rect::from_xywh(x, 10.0, 20.0, 20.0), color);
     let a = hit_slice(0..1);
     let b = hit_slice(1..2);
-    let a_alone = [square(10.0, Color::RED)];
-    let both = [square(10.0, Color::RED), square(100.0, Color::BLUE)];
-    let frame = |renderer: &mut UnifiedRenderer,
-                 primitives: &[Primitive],
-                 slices: &[crate::render::BoundarySlice]| {
-        render_drift_frame(&fixture, renderer, primitives, slices);
-        composited_and_replayed_batches(renderer)
-    };
+    let c = hit_slice(2..3);
+    let two = [square(10.0, Color::RED), square(60.0, Color::GREEN)];
+    let three = [
+        square(10.0, Color::RED),
+        square(60.0, Color::GREEN),
+        square(110.0, Color::BLUE),
+    ];
 
-    // A is populated, hit three times (the third captures it) and
+    // A and B are populated, hit three times (the third captures them) and
     // composited.
     for _ in 0..=PROMOTION_THRESHOLD {
-        frame(&mut renderer, &a_alone, &[a]);
+        render_drift_frame(&fixture, &mut renderer, &two, &[a, b]);
     }
+    render_drift_frame(&fixture, &mut renderer, &two, &[a, b]);
     assert_eq!(
-        frame(&mut renderer, &a_alone, &[a]),
-        (1, 0),
-        "A is composited"
+        composited_and_replayed_batches(&renderer),
+        (2, 0),
+        "A and B are composited"
     );
-    let one_snapshot = renderer.boundary_raster_cache.total_bytes();
+    assert_eq!(renderer.boundary_raster_captures, 2);
+    let two_snapshots = renderer.boundary_raster_cache.total_bytes();
     renderer
         .boundary_raster_cache
-        .set_budget_bytes_for_test(one_snapshot);
+        .set_budget_bytes_for_test(two_snapshots);
 
-    // A parks half a pixel off the grid, and B is populated and promoted.
-    let a_between_pixels = drifted(a, Transform2D::translate(0.5, 0.0));
+    // C is populated and hit three times: the third captures it, and the
+    // budget keeps two of the three snapshots.
     for _ in 0..=PROMOTION_THRESHOLD {
-        frame(&mut renderer, &both, &[a_between_pixels, b]);
+        render_drift_frame(&fixture, &mut renderer, &three, &[a, b, c]);
     }
-    assert!(
-        renderer.boundary_raster_cache.contains(b.boundary_id)
-            && !renderer.boundary_raster_cache.contains(a.boundary_id),
-        "B's snapshot evicted A's"
-    );
+    assert_eq!(renderer.boundary_raster_captures, 3);
+    assert_eq!(renderer.boundary_raster_cache.len(), 2);
 
-    // B goes. A stands on whole pixels again: one hit finds its snapshot
-    // gone, three more capture it again, and the next is composited.
-    let a_on_the_grid = drifted(a, Transform2D::translate(1.0, 0.0));
+    let want = reference(&fixture, &three);
     let mut drawn = Vec::new();
-    for _ in 0..=PROMOTION_THRESHOLD + 1 {
-        drawn.push(frame(&mut renderer, &a_alone, &[a_on_the_grid]));
+    for frame in 0..16 {
+        let got = render_drift_frame(&fixture, &mut renderer, &three, &[a, b, c]);
+        assert_same_frame(&got, &want, &format!("frame {frame} after C's capture"));
+        drawn.push(composited_and_replayed_batches(&renderer));
     }
     assert_eq!(
         drawn,
-        [(0, 1), (0, 1), (0, 1), (0, 1), (1, 0)],
-        "the batches that composite A's snapshot and replay its geometry, \
+        [(2, 1); 16],
+        "two snapshots composited and the third boundary's geometry replayed, \
          frame by frame"
     );
-    assert_eq!(renderer.boundary_populations, 2);
+    assert_eq!(
+        renderer.boundary_raster_captures, 3,
+        "no new snapshot is captured"
+    );
+    assert_eq!(renderer.boundary_populations, 3);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

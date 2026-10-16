@@ -777,6 +777,10 @@ pub struct UnifiedRenderer {
     /// tests that say "replayed, not populated again" count them.
     #[cfg(test)]
     boundary_populations: u64,
+    /// How many raster snapshots this renderer has captured. The tests
+    /// that say "composited, not captured again" count them.
+    #[cfg(test)]
+    boundary_raster_captures: u64,
     /// Main-pass GPU timer (`gpu-timing`). Inert until a surface frame
     /// calls `begin_gpu_timing_frame`.
     #[cfg(feature = "gpu-timing")]

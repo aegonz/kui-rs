@@ -195,6 +195,8 @@ impl UnifiedRenderer {
             population_gate: super::population_gate::PopulationGate::default(),
             #[cfg(test)]
             boundary_populations: 0,
+            #[cfg(test)]
+            boundary_raster_captures: 0,
             #[cfg(feature = "gpu-timing")]
             gpu_pass_timer,
             upload_cache: upload_cache::UploadCache::default(),
