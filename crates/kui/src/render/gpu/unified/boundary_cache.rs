@@ -166,9 +166,10 @@ pub(super) struct BoundaryGeometryCache {
     pub(super) raster_promoted: bool,
     /// Where the boundary's body is now, in logical pixels: the paint
     /// bounds of the last slice the entry answered, moved by that slice's
-    /// `replay_delta`. A promoted boundary's snapshot is composited over
-    /// the physical pixels this rect reaches, in a frame where those are
-    /// whole pixels away from the ones it was captured over
+    /// `replay_delta`. A promoted boundary's snapshot is composited as far
+    /// from where it was captured as this rect stands from
+    /// `captured_paint_bounds`, in a frame where that is a whole number of
+    /// physical pixels
     /// ([`composite_origin`](super::boundary_raster_cache::composite_origin)).
     /// `None` while the body has no bounds that can be measured. The
     /// population sets it to where the body's primitives sit, and every
@@ -185,11 +186,14 @@ pub(super) struct BoundaryGeometryCache {
     /// these bounds change with them, also when the new body happens to be
     /// as large as the one before.
     ///
-    /// A raster snapshot is a picture of `segments` over the whole
-    /// physical pixels of the rect these bounds were at the hit that made
-    /// it, and the composite moves that picture as far as `paint_bounds`
-    /// stand from these. So a promoted boundary is composited only while
-    /// these are that rect: a hit with other bounds drops the snapshot.
+    /// A raster snapshot is a picture of `segments` over every whole
+    /// physical pixel they colour, which the hit that made it measured
+    /// from these bounds
+    /// ([`snapshot_bounds`](super::boundary_raster_cache::snapshot_bounds)),
+    /// and the composite moves that picture as far as `paint_bounds` stand
+    /// from these. So a promoted boundary is composited only while these
+    /// are the bounds they were at that hit: a hit with other bounds drops
+    /// the snapshot.
     pub(super) captured_paint_bounds: Option<Rect>,
 }
 

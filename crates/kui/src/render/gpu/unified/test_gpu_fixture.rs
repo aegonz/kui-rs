@@ -161,6 +161,7 @@ impl TestGpuFixture {
             used_size: (width, height),
             captured_frame: last_used_frame,
             last_used_frame,
+            origin: [0.0, 0.0],
             paint_bounds: Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
         }
     }

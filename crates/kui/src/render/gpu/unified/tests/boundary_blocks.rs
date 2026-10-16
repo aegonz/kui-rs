@@ -534,12 +534,11 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
             }
             let start = primitives.len();
             // The subject stands on an opaque backing that reaches past
-            // all of it. A snapshot is cut to its body's paint bounds, and
-            // those leave out what a primitive paints outside its own: a
-            // path's are the box of its points, without its stroke, and an
-            // antialiased edge fades a pixel past them. Composited, a body
-            // that ended in the path would lose that part of the stroke.
-            // The backing shares the rect's segment.
+            // all of it, so its snapshot draws every antialiased pixel over
+            // the opaque colour the frame draws it over, and holds no pixel
+            // that is partly transparent: the one-step tolerance of
+            // `frame_difference_beyond_a_step` was measured that way. The
+            // backing shares the rect's segment.
             primitives.push(Primitive::filled_rect(
                 Rect::from_xywh(52.0, 4.0, 36.0, 76.0),
                 Color::rgb(0x20, 0x20, 0x20),

@@ -9,6 +9,8 @@ mod base;
 mod paths_shadows;
 mod shape_primitives;
 
+pub(super) use base::SDF_ROUNDED_RECT_PADDING;
+
 // The integration tests under `shapes/tests/` rely on `super::super::*`
 // (via their `tests/support.rs` shim) to pick up the lyon types, the
 // unified renderer, the AA helpers, and the rendering aliases that the
@@ -17,8 +19,7 @@ mod shape_primitives;
 // working after the file split.
 #[cfg(test)]
 use base::{
-    AA_SCRATCH, PATH_AA_INSIDE_D, PATH_AA_OUTER_D, SDF_ROUNDED_RECT_PADDING,
-    VectorRasterizationPolicy, sample_paint_at_box,
+    AA_SCRATCH, PATH_AA_INSIDE_D, PATH_AA_OUTER_D, VectorRasterizationPolicy, sample_paint_at_box,
 };
 
 #[cfg(test)]

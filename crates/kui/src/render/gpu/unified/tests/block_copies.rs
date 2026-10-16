@@ -876,8 +876,11 @@ fn a_boundary_captured_again_every_frame_holds_two_copies_at_most_without_finali
 ///
 /// Those blocks held a blue square, and the population puts a red one of
 /// the same shape there. The snapshot the job made is composited in the
-/// next frame where the green square stands, and shows which of the two the
-/// capture pass drew.
+/// next frame, which draws the green square's boundary alone. A snapshot is
+/// composited from its own first pixel, moved as far as its boundary has
+/// moved since, and the green square's has not moved: so the composite
+/// stands where the red square was populated, and shows which of the two
+/// the capture pass drew.
 #[test]
 fn a_raster_capture_pass_draws_what_the_frame_s_copies_put_in_the_blocks() {
     let Some(fixture) = gpu() else { return };
@@ -934,11 +937,19 @@ fn a_raster_capture_pass_draws_what_the_frame_s_copies_put_in_the_blocks() {
         "the capture pass ran the job"
     );
 
-    // The green square's boundary is composited from that snapshot.
-    let rgba = render_drift_frame(&fixture, &mut renderer, &primitives, &slices);
+    // The green square's boundary is composited from that snapshot, and
+    // nothing else is drawn.
+    let rgba = render_drift_frame(&fixture, &mut renderer, &primitives[..1], &[replayed]);
+    assert!(
+        renderer
+            .scratch_batches
+            .iter()
+            .any(|batch| matches!(batch, DrawBatch::RasterCacheComposite { .. })),
+        "the green square's boundary is composited"
+    );
     assert_eq!(
         body_spots(&rgba),
-        (Paint::Red, Paint::Red),
+        (Paint::Red, Paint::Neither),
         "the capture pass drew the red square the frame's copies had put in the blocks"
     );
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
