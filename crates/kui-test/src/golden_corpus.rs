@@ -18,11 +18,11 @@
 //! promotion and static graphics. The corpus also has a GPU-16 fixture
 //! (adjacent cached boundary slices; fixed, so its goldens are a regression
 //! pin) and a GPU-23 fixture (a sharp stroked rect). The raster-promotion
-//! control is still correctly oriented for GPU-15, but its 1x golden also
-//! encodes GPU-25 (a promoted boundary's raster-cache composite misregisters
-//! when `paint_bounds × scale` is not whole device pixels). Text fixtures use
-//! the bundled Tuffy face, so glyph raster output does not depend on the
-//! host.
+//! goldens are a regression pin too: GPU-25 (a promoted boundary's
+//! raster-cache composite misregistered when `paint_bounds × scale` was not
+//! whole device pixels) is fixed, and `pixel_goldens.rs` holds the frame
+//! composited from the snapshot to the unsliced one. Text fixtures use the
+//! bundled Tuffy face, so glyph raster output does not depend on the host.
 //!
 //! Goldens are captured after the swash 0.2.10 bump. A fixture's
 //! `known_defects` lists the audit ids its `v2-baseline` golden encodes. The
@@ -207,9 +207,11 @@ fn raster_promotion_fixture() -> GoldenFixture {
         frames: 6,
         primitives,
         boundary_slices: vec![cached_slice(0, end)],
-        // The 48.5x60.5 paint bounds are fractional at 1x, so the composite
-        // misregisters (GPU-25); at 2x it stays within tolerance.
-        known_defects: &["GPU-25"],
+        // The 48.5x60.5 paint bounds are fractional at 1x, and the line's
+        // antialiased edge reaches past them at both scales. GPU-25 is
+        // fixed: the frame composited from the snapshot shows what the
+        // unsliced frame does (`pixel_goldens.rs`).
+        known_defects: NO_DEFECTS,
     }
 }
 

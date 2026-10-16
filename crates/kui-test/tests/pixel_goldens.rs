@@ -63,3 +63,35 @@ fn adjacent_cached_slices_show_what_the_same_primitives_show_unsliced() {
         );
     }
 }
+
+/// The arbiter for the `raster_promotion` goldens: a raster snapshot must
+/// not change what a frame shows. The fixture's boundary is populated, hit
+/// three times (the third hit captures its snapshot) and composited from the
+/// snapshot in the frames after that, the last of which is captured. That
+/// frame shows what the same primitives show with no slice at all, within
+/// one step of a channel at the line's antialiased pixels, at both scales.
+#[test]
+fn a_promoted_boundary_shows_what_the_same_primitives_show_unsliced() {
+    let fixture = asymmetric_corpus()
+        .into_iter()
+        .find(|fixture| fixture.id == "raster_promotion")
+        .expect("the corpus has the raster-promotion fixture");
+    assert!(
+        fixture.frames >= 5,
+        "the fixture reaches a composited frame"
+    );
+    for scale in GOLDEN_SCALES {
+        let composited = render_fixture(&mut golden_renderer(), &fixture, scale);
+        let unsliced = golden_renderer().render_to_image(
+            &fixture.primitives,
+            &[],
+            fixture.logical_size,
+            scale,
+        );
+        let diff = diff_images(&unsliced, &composited, 1);
+        assert_eq!(
+            diff.differing_pixels, 0,
+            "at {scale}x the composited frame differs from the unsliced one: {diff:?}"
+        );
+    }
+}
