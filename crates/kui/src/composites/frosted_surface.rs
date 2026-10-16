@@ -167,7 +167,10 @@ impl<Content: View> View for FrostedSurface<Content> {
         let child_outcome = if matched {
             content_outcome
         } else {
-            let old = std::mem::replace(&mut element.children[0], self.content.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.children[0],
+                Reconciler::build_settled(&self.content, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds[0],

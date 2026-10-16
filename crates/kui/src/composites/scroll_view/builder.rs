@@ -239,7 +239,7 @@ impl<V: View> View for ScrollView<V> {
                 ctx.runtime_context()
                     .expect("ScrollView rebuild requires runtime"),
             );
-            element.children[0] = self.content.build_any(ctx);
+            element.children[0] = Reconciler::build_settled(&self.content, ctx);
             RebuildOutcome::StructureChanged
         };
 

@@ -78,7 +78,10 @@ impl<V: View> View for ResponsiveFrame<V> {
             };
             own.merge(child_outcome)
         } else {
-            let old = std::mem::replace(&mut element.child, self.child.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.child,
+                Reconciler::build_settled(&self.child, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds,

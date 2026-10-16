@@ -145,7 +145,7 @@ impl<Content: View> View for PulseOpacity<Content> {
         let child_outcome = if matched {
             child_outcome
         } else {
-            element.children[0] = self.content.build_any(ctx);
+            element.children[0] = Reconciler::build_settled(&self.content, ctx);
             RebuildOutcome::StructureChanged
         };
         let next_params = PulseParams {
@@ -218,15 +218,15 @@ impl PulseOpacityElement {
     fn attach_controller(&mut self, ctx: &mut MountContext) {
         // ADR-047 O1: a decorative loop, so Ambient: about 30 fps, and paused
         // outside the key window.
-        let controller = AnimationController::new_targeted(
+        let controller = AnimationController::new(
             ctx.scheduler(),
             crate::frame::Lane::Paint,
             crate::frame::Activity::Ambient,
-            self.id,
         );
         controller.set_value(1.0);
 
-        // The targeted registration marks this element on the Paint lane.
+        // Every run starts through `animate_to_targeted`, so the controller's
+        // registration marks this element on the Paint lane.
         // It also marks the transition to rest, when no value listener runs.
         // The pulse only multiplies the child's rendered alpha in `render()`
         // — layout is a transparent passthrough
@@ -255,10 +255,10 @@ impl PulseOpacityElement {
         // endpoint semantics.
         if self.authored_animation.is_infinite() && !animation.is_infinite() {
             controller.set_value(0.0);
-            drop(controller.animate_to(1.0, animation));
+            drop(controller.animate_to_targeted(1.0, animation, self.id));
         } else {
             controller.set_value(1.0);
-            drop(controller.animate_to(0.0, animation));
+            drop(controller.animate_to_targeted(0.0, animation, self.id));
         }
     }
 }

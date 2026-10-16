@@ -236,3 +236,59 @@ fn cursor_style_is_default_when_disabled() {
     let element = build_link(Link::new("Docs").disabled(true));
     assert_eq!(Element::cursor_style(&element), Some(CursorStyle::Default));
 }
+
+// The link paints its label only: no focus ring and no hover state. Its focus
+// feeds the accessibility node, so a focus change marks it for rebuild, and
+// no focus or hover notification marks it for paint.
+#[test]
+fn focus_and_hover_notifications_mark_no_paint() {
+    let env = Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let mut element = Link::new("Docs").build(&mut ctx);
+    let id = Element::element_id(&element);
+    let _ = harness.registry.drain_all();
+    let bounds = Rect::from_xywh(0.0, 0.0, 80.0, 20.0);
+    let timestamp = EventTimestamp::now();
+
+    for (event, rebuilds, name) in [
+        (focus_gain(true), true, "focus gained"),
+        (
+            InputEvent::FocusVisibilityChanged {
+                reason: FocusReason::Pointer,
+                visible: false,
+                timestamp,
+            },
+            false,
+            "focus hidden",
+        ),
+        (
+            InputEvent::PointerEntered {
+                x: 5.0,
+                y: 5.0,
+                timestamp,
+            },
+            false,
+            "pointer entered",
+        ),
+        (InputEvent::MouseLeft { timestamp }, false, "pointer left"),
+        (
+            InputEvent::FocusLost {
+                reason: FocusReason::Pointer,
+                timestamp,
+            },
+            true,
+            "focus lost",
+        ),
+    ] {
+        let outcome =
+            AnyElement::on_event(&mut element, &event, &EventContext::test_default(), bounds);
+        assert_eq!(outcome, EventOutcome::handled(), "{name}");
+        let (rebuild, paint) = harness.registry.drain_all();
+        assert_eq!(rebuild.contains(&id), rebuilds, "{name}");
+        assert!(
+            !paint.contains(&id),
+            "{name}: the link paints nothing from it"
+        );
+    }
+}

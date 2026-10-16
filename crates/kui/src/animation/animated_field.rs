@@ -6,10 +6,12 @@
 //! do not each re-declare controller, tween, animation, and subscription
 //! state.
 //!
-//! Before [`Self::attach`], reads fall back to the tween's endpoints
-//! (`target() == value() == tween.end()`) and [`Self::set_target`]
+//! Before attachment, reads fall back to the inline target
+//! (`target() == value()`). Until its owner mounts, [`Self::set_target`]
 //! records the complete resolved specification for replay on attach. That
 //! keeps unmounted unit tests working without collapsing authored semantics.
+//! A mounted field without a controller has already shown its target, so an
+//! animated target it cannot run lands at once and nothing is replayed.
 
 use std::fmt;
 use std::sync::Arc;
@@ -18,11 +20,17 @@ use super::{
     Animatable, Animation, AnimationController, AnimationExt, ListenerHandle,
     ResolvedAnimationSpec, Tween,
 };
+use crate::component::BuildContext;
 use crate::frame::{Activity, Lane};
 use crate::interaction::ElementId;
 use crate::lifecycle::MountContext;
 use crate::reactive::DirtyRegistry;
 use crate::scheduler::SchedulerBinding;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CONTROLLER_CREATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Push-based animator over `T: Animatable + PartialEq`.
 ///
@@ -30,10 +38,16 @@ use crate::scheduler::SchedulerBinding;
 /// and listener-handle internals are not interesting at the
 /// element-debug level, and they're not `Debug` themselves anyway.
 pub(crate) struct AnimatedField<T: Animatable + PartialEq> {
-    tween: Arc<Tween<T>>,
+    // Settled fields need only their target. A requested animation or eager
+    // attachment creates the shared tween, which is then reused on retarget.
+    tween: Option<Arc<Tween<T>>>,
     target: T,
     last_animation: Option<ResolvedAnimationSpec>,
     pending_replay: bool,
+    /// Set from the owner's mount to its unmount. A mounted field without a
+    /// controller is on screen at its target, so it never holds a replay: one
+    /// started later would begin at a value the screen has already left.
+    mounted: bool,
     controller: Option<AnimationController>,
     animation: Option<Arc<dyn Animation<T>>>,
     /// Dropping the handle unregisters the value-change listener that
@@ -51,18 +65,42 @@ impl<T: Animatable + PartialEq + fmt::Debug> fmt::Debug for AnimatedField<T> {
 }
 
 impl<T: Animatable + PartialEq> AnimatedField<T> {
-    /// Construct a settled field. Both tween endpoints sit at `value`
-    /// so subsequent reads return `value` until the first
+    #[cfg(test)]
+    pub(crate) fn test_controller_creations() -> usize {
+        TEST_CONTROLLER_CREATIONS.with(std::cell::Cell::get)
+    }
+
+    /// Construct a settled field with an inline target at `value`, so
+    /// subsequent reads return `value` until the first
     /// [`Self::set_target`].
     pub fn new(value: T) -> Self {
         Self {
-            tween: Arc::new(Tween::new(value.clone(), value.clone())),
+            tween: None,
             target: value,
             last_animation: None,
             pending_replay: false,
+            mounted: false,
             controller: None,
             animation: None,
             _subscription: None,
+        }
+    }
+
+    /// Tell a field whether its owner is mounted. A field that its owner
+    /// creates on a rebuild, between the owner's mount and unmount, sees
+    /// neither, and is on screen at its target all the same.
+    #[must_use]
+    pub fn owner_mounted(mut self, mounted: bool) -> Self {
+        self.mounted = mounted;
+        self
+    }
+
+    /// Mount fields whose pre-mount or detached animation needs replay.
+    /// Settled fields attach on their first animated rebuild instead.
+    pub fn attach_if_pending(&mut self, ctx: &mut MountContext, lane: Lane, activity: Activity) {
+        self.mounted = true;
+        if self.pending_replay {
+            self.attach(ctx, lane, activity);
         }
     }
 
@@ -71,6 +109,7 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
     /// marks the current element on `lane` ([`MountContext::observe`]).
     /// Idempotent.
     pub fn attach(&mut self, ctx: &mut MountContext, lane: Lane, activity: Activity) {
+        self.mounted = true;
         if self.controller.is_some() {
             return;
         }
@@ -137,9 +176,13 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         lane: Lane,
         activity: Activity,
     ) {
+        #[cfg(test)]
+        TEST_CONTROLLER_CREATIONS.with(|count| count.set(count.get() + 1));
         let controller = AnimationController::new(scheduler, lane, activity);
-        let animation: Arc<dyn Animation<T>> =
-            Arc::clone(&self.tween).animate(controller.animation());
+        let tween = self
+            .tween
+            .get_or_insert_with(|| Arc::new(Tween::new(self.target.clone(), self.target.clone())));
+        let animation: Arc<dyn Animation<T>> = Arc::clone(tween).animate(controller.animation());
         self.controller = Some(controller);
         self.animation = Some(animation);
     }
@@ -148,6 +191,7 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
     /// the last sampled value as the next replay's begin. A completed field
     /// settles at its actual sampled value and will not replay on remount.
     pub fn detach(&mut self) {
+        self.mounted = false;
         let Some(controller) = self.controller.as_ref() else {
             self._subscription = None;
             self.animation = None;
@@ -164,10 +208,10 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         }
         self.animation = None;
         if was_active && self.last_animation.is_some() {
-            self.tween.retarget(current, self.target.clone());
+            self.retarget_tween(current, self.target.clone());
             self.pending_replay = true;
         } else {
-            self.tween.retarget(current.clone(), current.clone());
+            self.retarget_tween(current.clone(), current.clone());
             self.target = current;
             self.last_animation = None;
             self.pending_replay = false;
@@ -181,13 +225,13 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         self.controller.is_some()
     }
 
-    /// Current rendered value. Returns the tween's `end` (== target)
+    /// Current rendered value. Returns the inline target
     /// when no controller is attached.
     #[inline]
     pub fn value(&self) -> T {
         self.animation
             .as_ref()
-            .map_or_else(|| self.tween.end(), |a| a.value())
+            .map_or_else(|| self.target.clone(), |a| a.value())
     }
 
     /// Currently-armed target. Stable across in-flight progress.
@@ -212,7 +256,7 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
     /// field needs to be re-seeded outside the normal retarget flow
     /// (e.g. a layout pass discovering the first value).
     pub fn reset_to(&mut self, value: T) {
-        self.tween.retarget(value.clone(), value.clone());
+        self.retarget_tween(value.clone(), value.clone());
         self.target = value;
         self.last_animation = None;
         self.pending_replay = false;
@@ -221,10 +265,71 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         }
     }
 
+    fn retarget_tween(&mut self, begin: T, end: T) {
+        if let Some(tween) = &self.tween {
+            tween.retarget(begin, end);
+        }
+    }
+
+    /// [`Self::set_target`] for a rebuild through `ctx`: the scheduler and
+    /// dirty registry of [`Self::set_target_attaching`] are the context's.
+    /// The value listener marks `owner_id`, the element that owns the field,
+    /// whatever element `ctx` currently names.
+    pub fn set_target_with_context(
+        &mut self,
+        target: T,
+        animation: Option<ResolvedAnimationSpec>,
+        ctx: &BuildContext<'_>,
+        owner_id: ElementId,
+        lane: Lane,
+        activity: Activity,
+    ) -> bool {
+        self.set_target_attaching(
+            target,
+            animation,
+            ctx.scheduler(),
+            ctx.dirty_registry().map(|registry| (registry, owner_id)),
+            lane,
+            activity,
+        )
+    }
+
+    /// [`Self::set_target`] for a field that builds its controller on
+    /// demand: a field without one is attached to `scheduler` when, and only
+    /// when, this update starts motion, with a value listener that marks the
+    /// `subscriber` element on `lane`. Without a scheduler the update is
+    /// exactly `set_target`: recorded for replay before mount, landing at
+    /// once on a mounted field.
+    pub fn set_target_attaching(
+        &mut self,
+        target: T,
+        animation: Option<ResolvedAnimationSpec>,
+        scheduler: Option<&Arc<SchedulerBinding>>,
+        subscriber: Option<(&Arc<DirtyRegistry>, ElementId)>,
+        lane: Lane,
+        activity: Activity,
+    ) -> bool {
+        if self.controller.is_none()
+            && animation.is_some()
+            && (self.target != target || self.pending_replay)
+            && let Some(scheduler) = scheduler
+        {
+            let subscriber = subscriber.map(|(registry, id)| (Arc::clone(registry), id));
+            self.attach_explicit(scheduler, subscriber, lane, activity);
+        }
+        self.set_target(target, animation)
+    }
+
     /// Retarget toward `target`. `animation = None` snaps; `Some` preserves
-    /// and runs the complete resolved specification. Returns `true` when
+    /// and runs the complete resolved specification, or records it for
+    /// replay while the owner is not mounted. A mounted field without a
+    /// controller snaps whatever the animation. Returns `true` when
     /// the call actually changed something (target or active animation).
     pub fn set_target(&mut self, target: T, animation: Option<ResolvedAnimationSpec>) -> bool {
+        // Nothing can run the specification now, and the screen already
+        // shows the target this change replaces: a replay recorded here
+        // would later restart from that old value.
+        let animation = animation.filter(|_| self.controller.is_some() || !self.mounted);
         let target_changed = self.target != target;
         let animation_changed = self.last_animation != animation;
         let was_animating = self.is_animating();
@@ -238,20 +343,26 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         self.last_animation = animation.clone();
 
         if let Some(animation) = animation {
-            self.tween.retarget(current, target);
+            if let Some(tween) = &self.tween {
+                tween.retarget(current, target);
+            } else {
+                // The tween exists from the first animated target on; a
+                // settled field holds only its target. It keeps the value a
+                // replay begins at while unattached reads return the target.
+                self.tween = Some(Arc::new(Tween::new(current, target)));
+            }
             if let Some(controller) = &self.controller {
                 controller.set_value(0.0);
                 controller.animate_to(1.0, animation);
                 self.pending_replay = false;
             } else {
+                // Attachment runs the recorded specification between the
+                // tween's endpoints. Reads return the target until then.
                 self.pending_replay = true;
             }
-            // Unmounted path: the tween now carries the from/to endpoints and
-            // `pending_replay` preserves the resolved spec for attachment.
-            // Until then `value()` returns `tween.end()` (the target).
         } else {
             // Snap.
-            self.tween.retarget(target.clone(), target);
+            self.retarget_tween(target.clone(), target);
             self.pending_replay = false;
             if let Some(controller) = &self.controller {
                 controller.set_value(0.0);
@@ -290,6 +401,358 @@ mod tests {
     fn resolve(spec: &AnimationSpec) -> ResolvedAnimationSpec {
         spec.resolve(AnimationPolicy::Normal, AnimationChannel::Motion)
             .expect("normal policy preserves validated specs")
+    }
+
+    #[test]
+    fn field_storage_is_no_larger_than_with_a_mandatory_tween() {
+        use std::mem::size_of;
+
+        // The same members with a mandatory tween `Arc`, whose niche an
+        // enclosing `Option` can use. Leaves that may have no field store
+        // `Option<AnimatedField<_>>` inline, so its size counts too.
+        #[allow(dead_code)]
+        struct EagerLayout<T: super::Animatable + PartialEq> {
+            tween: Arc<super::Tween<T>>,
+            target: T,
+            last_animation: Option<ResolvedAnimationSpec>,
+            pending_replay: bool,
+            controller: Option<super::AnimationController>,
+            animation: Option<Arc<dyn super::Animation<T>>>,
+            subscription: Option<super::ListenerHandle>,
+        }
+
+        let sizes = [
+            (
+                "Color",
+                size_of::<AnimatedField<crate::Color>>(),
+                size_of::<EagerLayout<crate::Color>>(),
+            ),
+            (
+                "Option<Color>",
+                size_of::<Option<AnimatedField<crate::Color>>>(),
+                size_of::<Option<EagerLayout<crate::Color>>>(),
+            ),
+            (
+                "f32",
+                size_of::<AnimatedField<f32>>(),
+                size_of::<EagerLayout<f32>>(),
+            ),
+            (
+                "Option<f32>",
+                size_of::<Option<AnimatedField<f32>>>(),
+                size_of::<Option<EagerLayout<f32>>>(),
+            ),
+        ];
+        for (name, lazy, eager) in sizes {
+            eprintln!("field storage {name}: optional tween={lazy}, mandatory tween={eager}");
+        }
+        for (name, lazy, eager) in sizes {
+            assert!(
+                lazy <= eager,
+                "an optional tween grew {name} from {eager} to {lazy} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn building_a_settled_field_allocates_nothing() {
+        let before = crate::alloc_counter::AllocSnapshot::current_thread();
+        let field = AnimatedField::new(crate::Color::RED);
+        let delta = crate::alloc_counter::AllocSnapshot::current_thread().delta_since(before);
+        eprintln!(
+            "settled field build: {} allocations, {} bytes",
+            delta.allocs, delta.alloc_bytes
+        );
+        assert_eq!(delta.allocs, 0);
+        assert_eq!(field.value(), crate::Color::RED);
+    }
+
+    #[test]
+    fn snapping_and_resetting_allocate_nothing_even_for_nan() {
+        let before = crate::alloc_counter::AllocSnapshot::current_thread();
+        let mut field = AnimatedField::new(0.0_f32);
+        field.set_target(f32::NAN, None);
+        field.reset_to(f32::NAN);
+        let delta = crate::alloc_counter::AllocSnapshot::current_thread().delta_since(before);
+        assert_eq!(
+            delta.allocs, 0,
+            "snapping needs no shared tween, including NaN"
+        );
+        assert!(field.value().is_nan());
+        assert!(field.tween.is_none());
+        assert!(!field.is_attached());
+        assert!(!field.is_animating());
+    }
+
+    #[tokio::test]
+    async fn an_animated_target_set_before_mount_without_a_scheduler_replays_at_mount() {
+        use crate::component::BuildContext;
+        use crate::environment::Environment;
+        use crate::frame::{Activity, Lane};
+        use crate::lifecycle::MountContext;
+
+        let environment = Environment::new();
+        let ctx = BuildContext::new(&environment);
+        let (scheduler, t0) = make_scheduler();
+        let mut field = AnimatedField::new(0.0_f32);
+        let spec = Some(resolve(&AnimationSpec::linear(Duration::from_millis(100))));
+        assert!(field.set_target_with_context(
+            10.0,
+            spec,
+            &ctx,
+            ElementId::new(),
+            Lane::Paint,
+            Activity::Essential,
+        ));
+        assert!(!field.is_attached());
+        assert!(field.is_animating());
+        assert_eq!(field.value(), 10.0);
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
+        field.attach_if_pending(&mut mount, Lane::Paint, Activity::Essential);
+        assert!(field.is_attached());
+        assert_eq!(field.value(), 0.0);
+        pump(&scheduler, t0);
+        pump(&scheduler, t0 + Duration::from_millis(50));
+        assert!((field.value() - 5.0).abs() < 0.01);
+        field.detach();
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    /// A mounted field at `0.0` whose animated change to `10.0` arrived
+    /// through a context without a scheduler.
+    fn mounted_field_changed_without_a_scheduler(
+        scheduler: &Arc<SchedulerBinding>,
+        environment: &crate::environment::Environment,
+        owner_id: ElementId,
+    ) -> AnimatedField<f32> {
+        use crate::component::BuildContext;
+        use crate::frame::{Activity, Lane};
+        use crate::lifecycle::MountContext;
+
+        let mut field = AnimatedField::new(0.0_f32);
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
+        field.attach_if_pending(&mut mount, Lane::Paint, Activity::Essential);
+        assert!(!field.is_attached());
+
+        let without_scheduler = BuildContext::new(environment);
+        assert!(field.set_target_with_context(
+            10.0,
+            Some(resolve(&AnimationSpec::linear(Duration::from_millis(100)))),
+            &without_scheduler,
+            owner_id,
+            Lane::Paint,
+            Activity::Essential,
+        ));
+        assert!(!field.is_attached());
+        assert_eq!(field.value(), 10.0);
+        field
+    }
+
+    #[tokio::test]
+    async fn a_mounted_field_changed_without_a_scheduler_never_returns_toward_its_old_value() {
+        use crate::component::BuildContext;
+        use crate::environment::Environment;
+        use crate::frame::{Activity, Lane};
+
+        let environment = Environment::new();
+        let (scheduler, t0) = make_scheduler();
+        let owner_id = ElementId::new();
+        let mut field =
+            mounted_field_changed_without_a_scheduler(&scheduler, &environment, owner_id);
+
+        let mut with_scheduler = BuildContext::new(&environment);
+        with_scheduler.set_scheduler(scheduler.clone());
+        let created = AnimatedField::<f32>::test_controller_creations();
+        let changed = field.set_target_with_context(
+            10.0,
+            Some(resolve(&AnimationSpec::linear(Duration::from_millis(80)))),
+            &with_scheduler,
+            owner_id,
+            Lane::Paint,
+            Activity::Essential,
+        );
+        assert_eq!(field.value(), 10.0, "an unchanged target has no motion");
+        for ms in [0, 10, 40, 80, 100, 200] {
+            pump(&scheduler, t0 + Duration::from_millis(ms));
+            assert_eq!(field.value(), 10.0, "at {ms} ms");
+        }
+        assert!(!changed);
+        assert_eq!(AnimatedField::<f32>::test_controller_creations(), created);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_mounted_field_changed_without_a_scheduler_is_settled_across_a_remount() {
+        use crate::environment::Environment;
+        use crate::frame::{Activity, Lane};
+        use crate::lifecycle::MountContext;
+
+        let environment = Environment::new();
+        let (scheduler, t0) = make_scheduler();
+        let mut field =
+            mounted_field_changed_without_a_scheduler(&scheduler, &environment, ElementId::new());
+        assert!(
+            !field.is_animating(),
+            "a mounted field that shows its target has no motion left to run"
+        );
+
+        field.detach();
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
+        field.attach_if_pending(&mut mount, Lane::Paint, Activity::Essential);
+        assert!(!field.is_attached());
+        pump(&scheduler, t0);
+        assert_eq!(field.value(), 10.0);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_mounted_field_changed_without_a_scheduler_animates_next_from_the_value_it_shows() {
+        use crate::component::BuildContext;
+        use crate::environment::Environment;
+        use crate::frame::{Activity, Lane};
+
+        let environment = Environment::new();
+        let (scheduler, t0) = make_scheduler();
+        let owner_id = ElementId::new();
+        let mut field =
+            mounted_field_changed_without_a_scheduler(&scheduler, &environment, owner_id);
+        let mut shown = AnimatedField::new(10.0_f32);
+        shown.attach_explicit(&scheduler, None, Lane::Paint, Activity::Essential);
+
+        let mut with_scheduler = BuildContext::new(&environment);
+        with_scheduler.set_scheduler(scheduler.clone());
+        let spec = Some(resolve(&AnimationSpec::linear(Duration::from_millis(80))));
+        assert!(field.set_target_with_context(
+            20.0,
+            spec.clone(),
+            &with_scheduler,
+            owner_id,
+            Lane::Paint,
+            Activity::Essential,
+        ));
+        shown.set_target(20.0, spec);
+        assert_eq!(field.value(), 10.0);
+        for ms in [0, 10, 40, 80, 100] {
+            pump(&scheduler, t0 + Duration::from_millis(ms));
+            assert_eq!(field.value(), shown.value(), "at {ms} ms");
+        }
+        assert_eq!(field.value(), 20.0);
+        field.detach();
+        shown.detach();
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_field_changed_while_unmounted_replays_at_its_next_mount() {
+        use crate::component::BuildContext;
+        use crate::environment::Environment;
+        use crate::frame::{Activity, Lane};
+        use crate::lifecycle::MountContext;
+
+        let environment = Environment::new();
+        let (scheduler, t0) = make_scheduler();
+        let mut field = AnimatedField::new(0.0_f32);
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone());
+        field.attach_if_pending(&mut mount, Lane::Paint, Activity::Essential);
+        field.detach();
+
+        let without_scheduler = BuildContext::new(&environment);
+        assert!(field.set_target_with_context(
+            10.0,
+            Some(resolve(&AnimationSpec::linear(Duration::from_millis(100)))),
+            &without_scheduler,
+            ElementId::new(),
+            Lane::Paint,
+            Activity::Essential,
+        ));
+        assert!(field.is_animating());
+
+        field.attach_if_pending(&mut mount, Lane::Paint, Activity::Essential);
+        assert!(field.is_attached());
+        assert_eq!(field.value(), 0.0);
+        pump(&scheduler, t0);
+        pump(&scheduler, t0 + Duration::from_millis(50));
+        assert!((field.value() - 5.0).abs() < 0.01);
+        field.detach();
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[test]
+    fn a_spring_started_by_the_first_animated_change_matches_an_eagerly_attached_field() {
+        use crate::component::BuildContext;
+        use crate::environment::Environment;
+        use crate::frame::{Activity, Lane};
+
+        let environment = Environment::new();
+        let (scheduler, t0) = make_scheduler();
+        let mut ctx = BuildContext::new(&environment);
+        ctx.set_scheduler(scheduler.clone());
+        let mut eager = AnimatedField::new(0.0_f32);
+        eager.attach_explicit(&scheduler, None, Lane::Layout, Activity::Essential);
+        let mut lazy = AnimatedField::new(0.0_f32);
+        let owner_id = ElementId::new();
+        let spec = Some(resolve(&AnimationSpec::spring(
+            crate::animation::Spring::new(1.0, 100.0, 5.0).unwrap(),
+        )));
+        let before = AnimatedField::<f32>::test_controller_creations();
+        assert!(!lazy.set_target_with_context(
+            0.0,
+            spec.clone(),
+            &ctx,
+            owner_id,
+            Lane::Layout,
+            Activity::Essential
+        ));
+        assert_eq!(AnimatedField::<f32>::test_controller_creations(), before);
+        lazy.set_target_with_context(
+            10.0,
+            spec.clone(),
+            &ctx,
+            owner_id,
+            Lane::Layout,
+            Activity::Essential,
+        );
+        eager.set_target(10.0, spec.clone());
+        assert_eq!(
+            AnimatedField::<f32>::test_controller_creations(),
+            before + 1
+        );
+        for ms in [0, 8, 16, 32, 64] {
+            pump(&scheduler, t0 + Duration::from_millis(ms));
+            assert_eq!(lazy.value(), eager.value());
+            assert_eq!(
+                lazy.controller.as_ref().unwrap().velocity(),
+                eager.controller.as_ref().unwrap().velocity()
+            );
+        }
+        let sampled = lazy.value();
+        lazy.set_target_with_context(
+            -5.0,
+            spec.clone(),
+            &ctx,
+            owner_id,
+            Lane::Layout,
+            Activity::Essential,
+        );
+        eager.set_target(-5.0, spec);
+        assert_eq!(lazy.value(), sampled);
+        assert_eq!(lazy.value(), eager.value());
+        for ms in [64, 80, 120, 200, 500] {
+            pump(&scheduler, t0 + Duration::from_millis(ms));
+            assert_eq!(lazy.value(), eager.value());
+            assert_eq!(
+                lazy.controller.as_ref().unwrap().velocity(),
+                eager.controller.as_ref().unwrap().velocity()
+            );
+        }
+        assert_eq!(
+            AnimatedField::<f32>::test_controller_creations(),
+            before + 1
+        );
+        assert_eq!(scheduler.registration_stats().layout, 2);
+        lazy.detach();
+        eager.detach();
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     #[test]

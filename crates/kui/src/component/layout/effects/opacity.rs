@@ -55,10 +55,14 @@ impl<Content: View> View for Opacity<Content> {
         ctx: &mut BuildContext,
     ) -> crate::component::RebuildOutcome {
         use crate::component::RebuildOutcome;
-        let opacity_changed = element.opacity.set_target(
+        let opacity_changed = element.opacity.set_target_with_context(
             self.opacity,
             ctx.transaction_ref()
                 .effective_animation(AnimationChannel::Opacity),
+            ctx,
+            element.id,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
         );
         element.dirty.clear_rebuild();
         let own = if opacity_changed {
@@ -145,7 +149,7 @@ impl Element for OpacityElement {
 
 impl Lifecycle for OpacityElement {
     fn on_mount(&mut self, ctx: &mut MountContext) {
-        self.opacity.attach(
+        self.opacity.attach_if_pending(
             ctx,
             crate::frame::Lane::Paint,
             crate::frame::Activity::Essential,

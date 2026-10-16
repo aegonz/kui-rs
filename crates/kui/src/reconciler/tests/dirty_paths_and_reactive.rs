@@ -421,59 +421,69 @@ fn test_subscriptions_established_on_initial_build() {
     assert_eq!(elem.value, 100);
 }
 
+// An element that keeps no dirty flags has no flag for a mark to set, and
+// needs none: it is rebuilt whenever a pass reaches it. What the mark owes is
+// the aggregate on the path above the element, or its clean ancestors skip
+// the pass and the rebuild the mark asked for never runs. The subtree below
+// the element is left unmarked.
 #[test]
-fn test_element_without_dirty_flags_not_marked() {
-    // Test that elements with element_id but no dirty_flags_mut are not marked.
-    // This documents the requirement that both must be implemented.
-    let env = Environment::new();
-    let _harness = crate::test_redraw::test_redraw_harness();
-    let mut ctx = _harness.build_context(&env);
-    let mut mount_ctx = test_mount_context();
-    let mut reconciler = Reconciler::for_test_only();
+fn a_rebuild_mark_on_an_element_without_dirty_flags_reaches_it() {
+    use crate::component::VStack;
 
-    // Element with ID but no dirty flags
-    struct NoDirtyFlagsElement {
-        id: ElementId,
-    }
+    for stale_path in [false, true] {
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = harness.build_context(&env);
+        let mut mount_ctx = test_mount_context();
+        let mut reconciler = Reconciler::for_test_only();
 
-    impl Element for NoDirtyFlagsElement {
-        fn layout(&mut self, _constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
-            Size::ZERO
+        let id = ElementId::new();
+        let rebuilds = Arc::new(AtomicU32::new(0));
+        let view = VStack::new((
+            ReactiveView { value: 1, id: None },
+            FlaglessView {
+                id,
+                rebuilds: Arc::clone(&rebuilds),
+            },
+        ));
+        reconciler.reconcile(&view, &mut ctx, &mut mount_ctx);
+        reconciler.reconcile(&view, &mut ctx, &mut mount_ctx);
+        let settled = rebuilds.load(Ordering::Relaxed);
+        reconciler.reconcile(&view, &mut ctx, &mut mount_ctx);
+        assert_eq!(rebuilds.load(Ordering::Relaxed), settled, "a clean tree");
+
+        if stale_path {
+            // The index still points the id at child 1; it now lives at 0.
+            reconciler.root_mut().unwrap().children_mut().swap(0, 1);
         }
-        fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
-        fn element_id(&self) -> ElementId {
-            self.id
+        let mut marked = FxHashSet::default();
+        marked.insert(id);
+        let index_rebuilds = reconciler.dirty_path_rebuild_invocations();
+        reconciler.mark_dirty_from_set(&marked);
+        let root = reconciler.root().unwrap();
+        assert!(
+            root.dirty_flags().descendant_dirty,
+            "stale path: {stale_path}"
+        );
+        let target = &root.children()[usize::from(!stale_path)];
+        assert_eq!(target.element_id(), id);
+        assert!(
+            !target.children()[0].any_dirty(),
+            "stale path: {stale_path}"
+        );
+        if stale_path {
+            continue;
         }
-        // Note: dirty_flags_mut returns None (default impl)
+        assert_eq!(
+            reconciler.dirty_path_rebuild_invocations(),
+            index_rebuilds,
+            "the cached path serves the mark"
+        );
+
+        reconciler.reconcile(&view, &mut ctx, &mut mount_ctx);
+        assert_eq!(rebuilds.load(Ordering::Relaxed), settled + 1);
+        assert!(!reconciler.root().unwrap().any_dirty());
     }
-
-    struct NoDirtyFlagsView {
-        id: ElementId,
-    }
-
-    impl View for NoDirtyFlagsView {
-        type Element = NoDirtyFlagsElement;
-        fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
-            NoDirtyFlagsElement { id: self.id }
-        }
-        fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
-            false
-        }
-    }
-
-    let id = ElementId::new();
-    let view = NoDirtyFlagsView { id };
-    reconciler.reconcile(&view, &mut ctx, &mut mount_ctx);
-
-    // Try to mark dirty via registry mechanism
-    let mut dirty_set = FxHashSet::default();
-    dirty_set.insert(id);
-    reconciler.mark_dirty_from_set(&dirty_set);
-
-    // Element should NOT be marked dirty (no dirty_flags_mut)
-    // This is expected behavior - element_id alone isn't enough
-    let root = reconciler.root().unwrap();
-    assert!(!root.any_dirty());
 }
 
 // ========================================================================

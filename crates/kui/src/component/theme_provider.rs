@@ -87,7 +87,8 @@ impl<Content: View> View for ThemeProvider<Content> {
         let outcome = if matched {
             child_outcome
         } else {
-            let new_child = ctx.with_environment(&env, |ctx| self.content.build_any(ctx));
+            let new_child =
+                ctx.with_environment(&env, |ctx| Reconciler::build_settled(&self.content, ctx));
             let old = std::mem::replace(&mut element.child, new_child);
             element.retained.retain_or_unmount(
                 old,

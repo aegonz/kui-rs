@@ -152,7 +152,7 @@ where
                 .map_or(1.0, |a| a.value());
             let old_current = std::mem::replace(&mut element.current, {
                 let view = (self.build)();
-                view.build_any(ctx)
+                Reconciler::build_settled(&view, ctx)
             });
             let old_tween =
                 std::mem::replace(&mut element.current_tween, Arc::new(Tween::new(0.0, 1.0)));
@@ -252,11 +252,13 @@ where
             let (child_outcome, matched) =
                 Reconciler::reconcile_any_with_outcome(&view, element.current.as_mut(), ctx);
             if !matched {
-                // Dead code for any fixed `V` (the closure always returns
-                // the same view type, so the type-id check matches) —
-                // but if it ever fires, the replaced child must still go
-                // through the blessed deep teardown (audit A5/H9).
-                let mut old = std::mem::replace(&mut element.current, view.build_any(ctx));
+                // Reached when a type-erased parent hands this element an
+                // `AnimatedContent` with another view type under the same
+                // key: the element type depends on the key type only. The
+                // replaced child goes through the blessed deep teardown
+                // (audit A5/H9).
+                let mut old =
+                    std::mem::replace(&mut element.current, Reconciler::build_settled(&view, ctx));
                 let lifecycle_ctx = ctx.lifecycle_context();
                 Reconciler::unmount_tree_with_cleanup(
                     old.as_mut(),

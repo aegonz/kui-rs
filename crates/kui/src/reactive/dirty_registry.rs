@@ -141,9 +141,11 @@ pub struct DirtyRegistry {
     /// elements with `DirtyFlags::mark_paint()` (skipping rebuild + layout)
     /// and tags every ancestor with `descendant_needs_paint` so the paint
     /// walk can descend without the reconciler rebuilding clean subtrees.
-    /// If the same element id ends up in both sets in the same frame, the
-    /// rebuild set's mark dominates because `mark_rebuild` conservatively
-    /// implies paint.
+    /// An id in both sets in the same frame is served by both. A rebuild
+    /// mark paints the element itself but sets no paint aggregate on its
+    /// ancestors, so after a rebuild that reports no change the paint half
+    /// is what a repaint boundary above the element reads (see
+    /// [`Self::mark_rebuild_and_paint`]).
     paint_only: Arc<RwLock<DirtySet>>,
     /// Element ids whose semantic projection changed without requiring a
     /// declarative rebuild, layout, or repaint. This lane is consumed only by
@@ -240,6 +242,35 @@ impl DirtyRegistry {
         }
     }
 
+    /// Mark an element for rebuild and for paint in one step.
+    ///
+    /// For a source its owner paints from while the view that describes the
+    /// owner stays equal. The rebuild such a write asks for reports no change,
+    /// so nothing above the owner learns from it that the owner's paint
+    /// differs; the paint mark is what makes a repaint boundary above the
+    /// owner capture it again. Both lanes are written under both guards, so
+    /// the frame that drains one half drains the other.
+    #[inline]
+    pub(crate) fn mark_rebuild_and_paint(&self, id: ElementId) {
+        metrics().inc_dirty_mark();
+        metrics().inc_dirty_mark();
+        self.record_current_transaction(id);
+        let rebuild_was_clean = {
+            // Lock order: inner -> paint_only.
+            let mut inner = self.inner.write().unwrap();
+            let mut paint = self.paint_only.write().unwrap();
+            let was_clean = inner.is_empty();
+            inner.insert(id);
+            paint.insert(id);
+            was_clean
+        };
+        // The same edge as `mark_dirty`: a pending rebuild mark has already
+        // woken the host for the frame that will also drain this paint mark.
+        if rebuild_was_clean && let Some(signal) = &self.redraw_signal {
+            signal.wake();
+        }
+    }
+
     /// Atomically publish visual and semantic damage for one element.
     ///
     /// Direct consumers use this when one source write changes both the
@@ -262,8 +293,8 @@ impl DirtyRegistry {
             DirtyKind::Rebuild => {
                 self.record_current_transaction(id);
                 // Lock order: inner -> paint_only -> accessibility_only.
-                // A read guard is enough for paint: rebuild dominates an
-                // existing paint-only mark, but does not need to remove it.
+                // A read guard is enough for paint: a paint mark already
+                // pending for the id stays and is served beside this one.
                 let mut inner = self.inner.write().unwrap();
                 let _paint = self.paint_only.read().unwrap();
                 let mut accessibility = self.accessibility_only.write().unwrap();
@@ -273,14 +304,14 @@ impl DirtyRegistry {
                 visual_was_clean && inserted
             }
             DirtyKind::Paint => {
-                // Keep the rebuild set stable across the subsumption check and
-                // paint insert, then publish semantic damage before releasing
-                // either visual guard.
+                // Keep the rebuild set stable across the clean -> pending edge
+                // check and the paint insert, then publish semantic damage
+                // before releasing either visual guard.
                 let inner = self.inner.read().unwrap();
                 let mut paint = self.paint_only.write().unwrap();
                 let mut accessibility = self.accessibility_only.write().unwrap();
                 let visual_was_clean = inner.is_empty() && paint.is_empty();
-                let inserted = !inner.contains(&id) && paint.insert(id);
+                let inserted = paint.insert(id);
                 accessibility.insert(id);
                 visual_was_clean && inserted
             }
@@ -300,17 +331,11 @@ impl DirtyRegistry {
             // Lock order: inner → paint_only. Accessibility is deliberately
             // excluded from this wake edge because its later frame phase must
             // not suppress paint that arrives after paint processing. The
-            // inner READ guard is held across the
-            // paint insert (previously it was re-acquired around the paint
-            // write — a lock-order inversion against the combined drain, and
-            // a window where the subsumption check and the insert could see
-            // different rebuild-set states).
+            // inner READ guard is held across the paint insert, so the
+            // clean → pending edge below reads both lanes at one instant. A
+            // rebuild mark already pending for the id does not stand in for
+            // this one: it sets no paint aggregate above the element.
             let inner = self.inner.read().unwrap();
-            // If the id is already in the rebuild-dirty set, the paint-only
-            // mark is redundant — rebuild conservatively implies paint.
-            if inner.contains(&id) {
-                return;
-            }
             let mut paint = self.paint_only.write().unwrap();
             let was_clean = inner.is_empty() && paint.is_empty();
             let inserted = paint.insert(id);
@@ -1391,16 +1416,42 @@ mod tests {
         assert!(paint.contains(&id), "paint set should hold the id");
     }
 
+    // A rebuild mark sets no paint aggregate above the element, so a rebuild
+    // that reports no change leaves every repaint boundary above it replaying.
+    // A paint mark that arrives behind it is what such a boundary reads.
     #[test]
-    fn paint_only_mark_is_dropped_when_id_is_already_rebuild_dirty() {
-        // If the id is already in the rebuild set, the paint-only mark
-        // is redundant — rebuild conservatively implies paint.
+    fn a_paint_mark_behind_a_rebuild_mark_is_kept() {
         let registry = DirtyRegistry::new();
+        let plain = ElementId::new();
+        let semantic = ElementId::new();
+        registry.mark_dirty(plain);
+        registry.mark_dirty(semantic);
+
+        registry.mark_dirty_with_kind(plain, DirtyKind::Paint);
+        registry.mark_dirty_with_kind_and_accessibility(semantic, DirtyKind::Paint);
+
+        let (rebuild, paint) = registry.drain_all();
+        for (id, name) in [(plain, "paint"), (semantic, "paint and accessibility")] {
+            assert!(rebuild.contains(&id), "{name}");
+            assert!(paint.contains(&id), "{name}");
+        }
+        assert!(registry.is_accessibility_changed(semantic));
+    }
+
+    #[tokio::test]
+    async fn a_paint_mark_behind_a_rebuild_mark_does_not_wake_again() {
+        let (signal, rx) = test_redraw_signal();
+        let registry = DirtyRegistry::with_redraw_signal(signal);
         let id = ElementId::new();
         registry.mark_dirty(id);
+        assert!(!rx.take().is_empty());
+
         registry.mark_dirty_with_kind(id, DirtyKind::Paint);
-        let paint = registry.drain_paint_only();
-        assert!(paint.is_empty(), "paint mark should be subsumed by rebuild");
+        registry.mark_dirty_with_kind_and_accessibility(id, DirtyKind::Paint);
+        assert!(
+            rx.take().is_empty(),
+            "the rebuild mark has woken the frame that drains the paint mark"
+        );
     }
 
     #[test]

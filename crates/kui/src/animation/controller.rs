@@ -334,28 +334,41 @@ struct ControllerShared {
     /// (ADR-047 rule 2).
     lane: Lane,
     activity: Activity,
-    /// Optional element marked by the registration, including its one demand
-    /// when an Ambient registration enters its policy rest state.
-    target: Option<ElementId>,
+    /// The element named by the run that created the registration. Debug
+    /// builds keep it to check that every later run names the same one;
+    /// release builds do not carry it.
+    #[cfg(debug_assertions)]
+    marked: OnceLock<Option<ElementId>>,
 }
 
 impl ControllerShared {
     /// The controller's registration, created on first use. Never call it
     /// with the state lock held: `on_frame` takes the registry's lock and
     /// wakes the host.
-    fn registration(self: &Arc<Self>) -> &FrameRegistration {
+    ///
+    /// `target` is the element the registration marks on each firing and on
+    /// entry to an Ambient policy rest state. Only the call that creates the
+    /// registration uses it: the first run's target stays for the
+    /// controller's lifetime. The element is a run argument, not a field, so
+    /// the controllers that mark nothing (every `AnimatedField`) do not
+    /// carry it in their allocation.
+    fn registration(self: &Arc<Self>, target: Option<ElementId>) -> &FrameRegistration {
+        // A later run that named another element (or none) would be ignored
+        // without a trace, and the element it meant would never be marked.
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            *self.marked.get_or_init(|| target),
+            target,
+            "every run of a controller names the element its first run named"
+        );
         self.registration.get_or_init(|| {
             let weak = Arc::downgrade(self);
-            self.scheduler.on_frame(
-                self.lane,
-                self.activity,
-                self.target,
-                move |info: &FrameInfo| {
+            self.scheduler
+                .on_frame(self.lane, self.activity, target, move |info: &FrameInfo| {
                     weak.upgrade().map_or(ControlFlow::Break, |inner| {
                         tick_controller(&inner, info.target)
                     })
-                },
-            )
+                })
         })
     }
 
@@ -394,18 +407,6 @@ impl AnimationController {
         Self::with_bounds(scheduler, 0.0, 1.0, lane, activity)
     }
 
-    /// Build a normalized controller whose registration marks `target` on
-    /// each firing and on entry to an Ambient policy rest state. The element
-    /// can then paint its rest state without a value-change listener.
-    pub(crate) fn new_targeted(
-        scheduler: &Arc<SchedulerBinding>,
-        lane: Lane,
-        activity: Activity,
-        target: ElementId,
-    ) -> Self {
-        Self::with_bounds_and_target(scheduler, 0.0, 1.0, lane, activity, Some(target))
-    }
-
     /// Build a controller unbounded in both directions (`(-∞, +∞)`), for a
     /// physical quantity such as a scroll offset. This matches Flutter's
     /// `AnimationController.unbounded`. Drive it through
@@ -423,17 +424,6 @@ impl AnimationController {
         upper: f64,
         lane: Lane,
         activity: Activity,
-    ) -> Self {
-        Self::with_bounds_and_target(scheduler, lower, upper, lane, activity, None)
-    }
-
-    fn with_bounds_and_target(
-        scheduler: &Arc<SchedulerBinding>,
-        lower: f64,
-        upper: f64,
-        lane: Lane,
-        activity: Activity,
-        target: Option<ElementId>,
     ) -> Self {
         assert!(
             lower <= upper,
@@ -456,7 +446,8 @@ impl AnimationController {
             scheduler: Arc::clone(scheduler),
             lane,
             activity,
-            target,
+            #[cfg(debug_assertions)]
+            marked: OnceLock::new(),
         });
         Self { inner: shared }
     }
@@ -534,6 +525,30 @@ impl AnimationController {
 
     /// Compile and run a complete policy-resolved animation specification.
     pub fn animate_to(&self, target: f64, spec: ResolvedAnimationSpec) -> AnimationFuture {
+        self.animate_to_marking(target, spec, None)
+    }
+
+    /// [`Self::animate_to`] for a controller whose registration marks
+    /// `element` on each firing and on entry to an Ambient policy rest state.
+    /// The element can then paint its rest state without a value-change
+    /// listener. Start every run of such a controller through this method
+    /// with the same element: the registration is created by the first run
+    /// and keeps that run's element.
+    pub(crate) fn animate_to_targeted(
+        &self,
+        target: f64,
+        spec: ResolvedAnimationSpec,
+        element: ElementId,
+    ) -> AnimationFuture {
+        self.animate_to_marking(target, spec, Some(element))
+    }
+
+    fn animate_to_marking(
+        &self,
+        target: f64,
+        spec: ResolvedAnimationSpec,
+        element: Option<ElementId>,
+    ) -> AnimationFuture {
         let (current, velocity) = {
             let state = self.inner.state.lock();
             (state.value, state.velocity)
@@ -543,7 +558,7 @@ impl AnimationController {
         let terminal = timeline
             .terminal_status()
             .unwrap_or_else(|| terminal_status(initial));
-        self.install_simulation(Box::new(timeline), initial, terminal)
+        self.install_simulation(Box::new(timeline), initial, terminal, element)
     }
 
     /// Install an arbitrary [`Simulation`] and start ticking it. The
@@ -563,6 +578,7 @@ impl AnimationController {
             sample,
             initial,
             terminal_status(initial),
+            None,
         )
     }
 
@@ -629,9 +645,16 @@ impl AnimationController {
         simulation: Box<dyn Simulation>,
         initial_status: AnimationStatus,
         terminal_status: AnimationStatus,
+        element: Option<ElementId>,
     ) -> AnimationFuture {
         let sample = sample_simulation(simulation.as_ref(), Duration::ZERO);
-        self.install_sampled_simulation(simulation, sample, initial_status, terminal_status)
+        self.install_sampled_simulation(
+            simulation,
+            sample,
+            initial_status,
+            terminal_status,
+            element,
+        )
     }
 
     fn install_sampled_simulation(
@@ -640,6 +663,7 @@ impl AnimationController {
         initial_sample: SimulationSample,
         initial_status: AnimationStatus,
         terminal_status: AnimationStatus,
+        element: Option<ElementId>,
     ) -> AnimationFuture {
         let continuous = simulation.is_continuous();
         if initial_sample.finished {
@@ -661,7 +685,7 @@ impl AnimationController {
         }
 
         // Before the state lock: the first run creates the registration.
-        let registration = self.inner.registration();
+        let registration = self.inner.registration(element);
         let (tx, rx) = oneshot::channel();
         let status_notification = {
             let mut state = self.inner.state.lock();

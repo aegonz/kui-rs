@@ -389,7 +389,9 @@ impl ViewContainer {
             else {
                 continue;
             };
-            super::route_source_invalidation(element, &reveal.outcome, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(element, &reveal.outcome, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, prefix);
             target_bounds.origin.x += reveal.content_translation.x;
             target_bounds.origin.y += reveal.content_translation.y;
             self.apply_event_result(&reveal.outcome);
@@ -446,7 +448,9 @@ impl ViewContainer {
         {
             let ctx = synthetic_target_ctx(Some(target.element_id), request_writer);
             let result = { element.on_event(&event, &ctx, bounds) };
-            super::route_source_invalidation(element, &result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(element, &result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, &target.path);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
                 Some(target.element_id),
@@ -479,7 +483,9 @@ impl ViewContainer {
         {
             let ctx = synthetic_target_ctx(Some(target.element_id), request_writer);
             let result = { element.on_event(&event, &ctx, bounds) };
-            super::route_source_invalidation(element, &result, &dirty_registry);
+            let invalidate_captures =
+                super::route_source_invalidation(element, &result, &dirty_registry);
+            self.invalidate_event_boundaries(invalidate_captures, &target.path);
             #[cfg(any(test, feature = "test-introspection"))]
             self.record_dispatch(
                 Some(target.element_id),

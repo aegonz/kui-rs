@@ -253,17 +253,17 @@ impl Lifecycle for TransformEffectElement {
         // Transform effects (offset / scale / rotation) re-render the
         // child untouched and apply the transform on output — purely
         // render-time.
-        self.offset.attach(
+        self.offset.attach_if_pending(
             ctx,
             crate::frame::Lane::Paint,
             crate::frame::Activity::Essential,
         );
-        self.scale.attach(
+        self.scale.attach_if_pending(
             ctx,
             crate::frame::Lane::Paint,
             crate::frame::Activity::Essential,
         );
-        self.rotation.attach(
+        self.rotation.attach_if_pending(
             ctx,
             crate::frame::Lane::Paint,
             crate::frame::Activity::Essential,

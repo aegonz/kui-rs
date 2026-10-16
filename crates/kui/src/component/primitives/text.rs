@@ -281,10 +281,14 @@ impl View for TextView {
             || element.style != style
             || element.min_scale != min_scale;
 
-        element.animated_color.set_target(
+        element.animated_color.set_target_with_context(
             style.color,
             ctx.transaction_ref()
                 .effective_animation(AnimationChannel::Color),
+            ctx,
+            element.id,
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
         );
         element.content.clone_from(&self.content);
         element.style = style;
@@ -614,7 +618,7 @@ impl Lifecycle for TextElement {
     fn on_mount(&mut self, ctx: &mut crate::lifecycle::MountContext) {
         // Color transitions don't move geometry, so the controller is
         // render-only.
-        self.animated_color.attach(
+        self.animated_color.attach_if_pending(
             ctx,
             crate::frame::Lane::Paint,
             crate::frame::Activity::Essential,
@@ -631,6 +635,255 @@ mod tests {
     use crate::animation::Transaction;
     use crate::environment::Environment;
     use crate::layout::LayoutOwner;
+
+    #[tokio::test]
+    async fn text_builds_no_controller_at_mount_or_for_a_colour_change_without_animation() {
+        use crate::alloc_counter::AllocSnapshot;
+        use crate::lifecycle::MountContext;
+
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let mut ctx = h.build_context(&env);
+        let mut elements: Vec<_> = (0..34)
+            .map(|_| TextView::new("cell").build(&mut ctx))
+            .collect();
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), h.scheduler.clone())
+            .with_dirty_registry(h.registry.clone());
+        let before = AllocSnapshot::current_thread();
+        for element in &mut elements {
+            mount.set_current_element_id(Some(element.id));
+            Lifecycle::on_mount(element, &mut mount);
+        }
+        let delta = AllocSnapshot::current_thread().delta_since(before);
+        let controllers = elements
+            .iter()
+            .filter(|e| e.animated_color.is_attached())
+            .count();
+        eprintln!(
+            "Text mount: {} allocations, {} bytes, {controllers} controllers for 34 Text",
+            delta.allocs, delta.alloc_bytes
+        );
+        assert_eq!(controllers, 0);
+        assert_eq!(delta.allocs, 0);
+        for element in &mut elements {
+            TextView::new("cell")
+                .color(Color::RED)
+                .rebuild(element, &mut ctx);
+            assert!(!element.animated_color.is_attached());
+            assert_eq!(element.animated_color.value(), Color::RED);
+            Lifecycle::on_unmount(element, &ctx.lifecycle_context());
+        }
+        assert_eq!(h.scheduler.registration_stats().firing(), 0);
+    }
+
+    fn assert_text_colour_animation_marks_the_text(context_id: Option<ElementId>) {
+        use crate::animation::{AnimationClock, AnimationSpec, FakeAnimationClock};
+        use crate::lifecycle::MountContext;
+        use crate::scheduler::SchedulerBinding;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let t0 = Instant::now();
+        let scheduler = SchedulerBinding::new(
+            Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>,
+            crate::app::wake::WakeSlot::new(),
+        );
+        let mut ctx = h.build_context(&env);
+        ctx.set_scheduler(scheduler.clone());
+        let mut text = TextView::new("cell").color(Color::RED).build(&mut ctx);
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone())
+            .with_dirty_registry(h.registry.clone());
+        mount.set_current_element_id(Some(text.id));
+        Lifecycle::on_mount(&mut text, &mut mount);
+        assert!(!text.animated_color.is_attached());
+
+        // A wrapper that rebuilds its Text directly (Link, SelectableLabel)
+        // hands over a context naming the wrapper, and a context may name no
+        // element at all. The Text owns its colour subscription either way.
+        ctx.set_current_element(context_id);
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        let before = AnimatedField::<Color>::test_controller_creations();
+        TextView::new("cell")
+            .color(Color::BLUE)
+            .rebuild(&mut text, &mut ctx);
+        assert_eq!(ctx.current_element_id(), context_id);
+        assert_eq!(text.animated_color.value(), Color::RED);
+        assert_eq!(
+            AnimatedField::<Color>::test_controller_creations(),
+            before + 1
+        );
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(50));
+        assert_ne!(text.animated_color.value(), Color::RED);
+        assert_ne!(text.animated_color.value(), Color::BLUE);
+        assert!(
+            h.registry.is_paint_only(text.id),
+            "Text must own its paint subscription"
+        );
+        if let Some(parent_id) = context_id {
+            assert!(
+                !h.registry.is_paint_only(parent_id),
+                "parent must not own Text's subscription"
+            );
+        }
+
+        let sampled = text.animated_color.value();
+        TextView::new("cell")
+            .color(Color::GREEN)
+            .rebuild(&mut text, &mut ctx);
+        assert_eq!(text.animated_color.value(), sampled);
+        assert_eq!(
+            AnimatedField::<Color>::test_controller_creations(),
+            before + 1
+        );
+        h.registry.clear();
+        // A retargeted run samples zero elapsed on its first firing.
+        scheduler.fire_at(t0 + Duration::from_millis(60));
+        scheduler.fire_at(t0 + Duration::from_millis(70));
+        assert!(h.registry.is_paint_only(text.id));
+        if let Some(parent_id) = context_id {
+            assert!(!h.registry.is_paint_only(parent_id));
+        }
+        Lifecycle::on_unmount(&mut text, &ctx.lifecycle_context());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_text_colour_animation_marks_the_text_not_the_element_the_context_names() {
+        assert_text_colour_animation_marks_the_text(Some(ElementId::new()));
+    }
+
+    #[tokio::test]
+    async fn a_text_colour_animation_marks_the_text_when_the_context_names_no_element() {
+        assert_text_colour_animation_marks_the_text(None);
+    }
+
+    #[tokio::test]
+    async fn the_first_animated_colour_change_samples_like_an_eagerly_attached_field() {
+        use crate::animation::{AnimationClock, AnimationSpec, FakeAnimationClock};
+        use crate::frame::{Activity, Lane};
+        use crate::lifecycle::MountContext;
+        use crate::scheduler::SchedulerBinding;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let t0 = Instant::now();
+        let scheduler = SchedulerBinding::new(
+            Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>,
+            crate::app::wake::WakeSlot::new(),
+        );
+        let mut ctx = h.build_context(&env);
+        ctx.set_scheduler(scheduler.clone());
+        let mut text = TextView::new("cell").color(Color::RED).build(&mut ctx);
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone())
+            .with_dirty_registry(h.registry.clone());
+        mount.set_current_element_id(Some(text.id));
+        Lifecycle::on_mount(&mut text, &mut mount);
+        assert!(!text.animated_color.is_attached());
+        let mut eager = AnimatedField::new(Color::RED);
+        eager.attach_explicit(&scheduler, None, Lane::Paint, Activity::Essential);
+        ctx.set_current_element(Some(text.id));
+        let spec = crate::animation::AnimationSpec::linear(Duration::from_millis(100));
+        ctx.set_transaction(Transaction::animated(spec));
+        let resolved = ctx
+            .transaction_ref()
+            .effective_animation(AnimationChannel::Color);
+        let before_first = AnimatedField::<Color>::test_controller_creations();
+        TextView::new("cell")
+            .color(Color::BLUE)
+            .rebuild(&mut text, &mut ctx);
+        assert_eq!(
+            AnimatedField::<Color>::test_controller_creations(),
+            before_first + 1
+        );
+        eager.set_target(Color::BLUE, resolved.clone());
+        assert!(text.animated_color.is_attached());
+        assert_eq!(text.animated_color.value(), eager.value());
+        assert_eq!(scheduler.registration_stats().firing(), 2);
+        assert_eq!(scheduler.registration_stats().layout, 0);
+        assert_eq!(scheduler.registration_stats().ambient, 0);
+        for ms in [0, 10, 30, 50] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(text.animated_color.value(), eager.value());
+        }
+        assert!(h.registry.is_paint_only(text.id));
+        TextView::new("cell")
+            .color(Color::GREEN)
+            .rebuild(&mut text, &mut ctx);
+        eager.set_target(Color::GREEN, resolved);
+        for ms in [50, 60, 90, 150, 200] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(text.animated_color.value(), eager.value());
+        }
+        assert!(!text.animated_color.is_animating());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+        let attached = AnimatedField::<Color>::test_controller_creations();
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(80),
+        )));
+        TextView::new("cell")
+            .color(Color::RED)
+            .rebuild(&mut text, &mut ctx);
+        assert_eq!(
+            AnimatedField::<Color>::test_controller_creations(),
+            attached
+        );
+        assert_eq!(scheduler.registration_stats().firing(), 1);
+        Lifecycle::on_unmount(&mut text, &ctx.lifecycle_context());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_mounted_text_recoloured_without_a_scheduler_never_shows_its_old_colour_again() {
+        use crate::animation::{AnimationClock, AnimationSpec, FakeAnimationClock};
+        use crate::lifecycle::MountContext;
+        use crate::scheduler::SchedulerBinding;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let t0 = Instant::now();
+        let scheduler = SchedulerBinding::new(
+            Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>,
+            crate::app::wake::WakeSlot::new(),
+        );
+        // A build context may carry no scheduler: a grid's layout-time
+        // context before the grid is mounted, or a bare one like this.
+        let mut ctx = h.build_context(&env);
+        assert!(ctx.scheduler().is_none());
+        let mut text = TextView::new("cell").color(Color::RED).build(&mut ctx);
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone())
+            .with_dirty_registry(h.registry.clone());
+        mount.set_current_element_id(Some(text.id));
+        Lifecycle::on_mount(&mut text, &mut mount);
+
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        TextView::new("cell")
+            .color(Color::BLUE)
+            .rebuild(&mut text, &mut ctx);
+        assert_eq!(text.animated_color.value(), Color::BLUE);
+
+        ctx.set_scheduler(scheduler.clone());
+        TextView::new("cell")
+            .color(Color::BLUE)
+            .rebuild(&mut text, &mut ctx);
+        assert_eq!(text.animated_color.value(), Color::BLUE);
+        for ms in [0, 10, 50, 100, 150] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(text.animated_color.value(), Color::BLUE, "at {ms} ms");
+        }
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+        Lifecycle::on_unmount(&mut text, &ctx.lifecycle_context());
+    }
 
     #[test]
     fn test_text_view_new() {

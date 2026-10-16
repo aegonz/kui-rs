@@ -1,13 +1,14 @@
 use super::*;
 use crate::accessibility::AccessibilityAction;
 use crate::component::primitives::{Empty, TextView};
-use crate::component::{AnyElement, EventTimestamp, FocusReason, LayoutModifiers};
+use crate::component::{AnyElement, EventTimestamp, FocusReason, LayoutModifiers, RebuildOutcome};
 use crate::gesture::Gesture;
 use crate::input::{
     CursorStyle, Key, KeyboardEvent, Modifiers, MouseButton, NamedKey, PhysicalKey,
 };
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, LayoutOwner, Point as LayoutPoint, Size};
+use crate::reconciler::Reconciler;
 use crate::state::Binding;
 
 fn test_binding(initial: bool) -> Binding<bool> {
@@ -859,4 +860,184 @@ fn collapsed_caret_bounding_box_is_taller_than_wide() {
          (height={height:.2}, width={width:.2}, ratio={:.3})",
         height / width
     );
+}
+
+/// A child that counts its rebuilds and carries a field no view sets.
+struct Stateful;
+
+struct StatefulElement {
+    id: ElementId,
+    state: usize,
+    rebuilds: usize,
+}
+
+impl View for Stateful {
+    type Element = StatefulElement;
+
+    fn build(&self, _ctx: &mut BuildContext<'_>) -> Self::Element {
+        StatefulElement {
+            id: ElementId::new(),
+            state: 0,
+            rebuilds: 0,
+        }
+    }
+
+    fn rebuild(&self, element: &mut Self::Element, _ctx: &mut BuildContext<'_>) -> bool {
+        element.rebuilds += 1;
+        false
+    }
+}
+
+impl Element for StatefulElement {
+    fn layout(&mut self, _constraints: BoxConstraints, _ctx: &mut LayoutCtx<'_>) -> Size {
+        Size::ZERO
+    }
+
+    fn render(&self, _ctx: &mut crate::render::RenderContext, _size: Size) {}
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+}
+
+fn stateful(element: &mut DisclosureElement, child: usize) -> &mut StatefulElement {
+    element.children[child]
+        .as_any_mut()
+        .downcast_mut()
+        .expect("the child keeps its type")
+}
+
+#[test]
+fn equal_rebuild_keeps_header_and_body_identity_and_state() {
+    let expanded = test_binding(true);
+    let env = crate::environment::Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let view = || Disclosure::new(expanded.clone(), Stateful, Stateful);
+    let mut element = view().build(&mut ctx);
+    let ids: Vec<ElementId> = element.children.iter().map(|c| c.element_id()).collect();
+    stateful(&mut element, 0).state = 73;
+    stateful(&mut element, 1).state = 91;
+
+    assert_eq!(
+        view().rebuild_outcome(&mut element, &mut ctx),
+        RebuildOutcome::NoChange
+    );
+
+    assert_eq!(
+        element
+            .children
+            .iter()
+            .map(|c| c.element_id())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(stateful(&mut element, 0).state, 73);
+    assert_eq!(stateful(&mut element, 1).state, 91);
+    assert_eq!(stateful(&mut element, 0).rebuilds, 1);
+    assert_eq!(stateful(&mut element, 1).rebuilds, 1);
+}
+
+#[test]
+fn rebuild_outcome_separates_content_from_structure() {
+    let expanded = test_binding(false);
+    let env = crate::environment::Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let view = |header: &str, body: &str| {
+        Disclosure::new(expanded.clone(), TextView::new(header), TextView::new(body))
+    };
+    let mut element = view("a", "x").build(&mut ctx);
+    let mut outcome = |view: Disclosure<TextView, TextView>, element: &mut DisclosureElement| {
+        // A fresh description reaches the disclosure with its whole subtree
+        // marked.
+        Reconciler::mark_tree_dirty(element);
+        view.rebuild_outcome(element, &mut ctx)
+    };
+
+    assert_eq!(
+        outcome(view("a", "x"), &mut element),
+        RebuildOutcome::NoChange
+    );
+    assert_eq!(
+        outcome(view("b", "x"), &mut element),
+        RebuildOutcome::ContentChanged,
+        "header content"
+    );
+    assert_eq!(
+        outcome(view("b", "x").indicator(Indicator::Leading), &mut element),
+        RebuildOutcome::ContentChanged,
+        "indicator"
+    );
+    let style = DisclosureStyle {
+        caret_size: 9.0,
+        ..DisclosureStyle::default()
+    };
+    let restyled = |header: &str, body: &str| {
+        view(header, body)
+            .indicator(Indicator::Leading)
+            .style(style.clone())
+    };
+    assert_eq!(
+        outcome(restyled("b", "x"), &mut element),
+        RebuildOutcome::ContentChanged,
+        "style"
+    );
+    assert_eq!(
+        outcome(restyled("b", "x").disabled(true), &mut element),
+        RebuildOutcome::ContentChanged,
+        "disabled"
+    );
+    assert_eq!(
+        outcome(
+            restyled("b", "x").disabled(true).name("Section"),
+            &mut element
+        ),
+        RebuildOutcome::ContentChanged,
+        "name"
+    );
+    let settled = |header: &str, body: &str| restyled(header, body).disabled(true).name("Section");
+    assert_eq!(
+        outcome(settled("b", "x"), &mut element),
+        RebuildOutcome::NoChange
+    );
+
+    expanded.set(true);
+    assert_eq!(
+        outcome(settled("b", "x"), &mut element),
+        RebuildOutcome::StructureChanged,
+        "the body appears"
+    );
+    assert_eq!(element.children.len(), 2);
+    assert_eq!(
+        outcome(settled("b", "y"), &mut element),
+        RebuildOutcome::ContentChanged,
+        "body content"
+    );
+    expanded.set(false);
+    assert_eq!(
+        outcome(settled("b", "y"), &mut element),
+        RebuildOutcome::StructureChanged,
+        "the body disappears"
+    );
+    assert_eq!(element.children.len(), 1);
+}
+
+#[test]
+fn a_rebuild_with_clean_children_and_equal_fields_allocates_nothing() {
+    use crate::alloc_counter::AllocSnapshot;
+
+    let env = crate::environment::Environment::new();
+    let harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = harness.build_context(&env);
+    let view = Disclosure::new(test_binding(false), TextView::new("header"), Empty).name("Section");
+    let mut element = view.build(&mut ctx);
+    let _ = view.rebuild_outcome(&mut element, &mut ctx);
+
+    let before = AllocSnapshot::current_thread();
+    let outcome = view.rebuild_outcome(&mut element, &mut ctx);
+    let cost = AllocSnapshot::current_thread().delta_since(before);
+
+    assert_eq!(outcome, RebuildOutcome::NoChange);
+    assert_eq!(cost.allocs, 0);
 }

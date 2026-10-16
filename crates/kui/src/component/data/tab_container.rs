@@ -123,7 +123,7 @@ impl<T: View + Clone> View for TabContainer<T> {
             }
 
             element.content = if !self.tabs.is_empty() && self.selected < self.tabs.len() {
-                vec![self.tabs[self.selected].build_any(ctx)]
+                vec![Reconciler::build_settled(&self.tabs[self.selected], ctx)]
             } else {
                 vec![]
             };
@@ -135,7 +135,8 @@ impl<T: View + Clone> View for TabContainer<T> {
             if !self.tabs.is_empty() && self.selected < self.tabs.len() {
                 if element.content.is_empty() {
                     // No content yet, build it
-                    element.content = vec![self.tabs[self.selected].build_any(ctx)];
+                    element.content =
+                        vec![Reconciler::build_settled(&self.tabs[self.selected], ctx)];
                     RebuildOutcome::StructureChanged
                 } else {
                     let (child_outcome, type_matched) = Reconciler::reconcile_any_with_outcome(
@@ -149,7 +150,7 @@ impl<T: View + Clone> View for TabContainer<T> {
                         // Type mismatch - unmount old, build new
                         let old = std::mem::replace(
                             &mut element.content[0],
-                            self.tabs[self.selected].build_any(ctx),
+                            Reconciler::build_settled(&self.tabs[self.selected], ctx),
                         );
                         element.retained.retain_or_unmount(
                             old,

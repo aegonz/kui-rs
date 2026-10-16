@@ -25,14 +25,15 @@ use std::sync::Arc;
 use crate::accessibility::{AccessibilityNode, AccessibilityRole, AccessibilityState};
 use crate::component::primitives::TextView;
 use crate::component::{
-    Accessible, BuildContext, DirtyFlags, Element, ElementNode, EventContext, EventHandler,
-    EventOutcome, Focusable, InputEvent, Lifecycle, View,
+    Accessible, AnyView, BuildContext, DirtyFlags, Element, ElementNode, EventContext,
+    EventHandler, EventOutcome, Focusable, InputEvent, Lifecycle, RebuildOutcome, View,
 };
 use crate::input::{Key, KeyboardEvent, MouseButton, NamedKey};
 use crate::interaction::{ElementId, FocusBehavior};
 use crate::layout::{BoxConstraints, Flexibility, LayoutCtx, Point, Rect, Size};
 use crate::lifecycle::LifecycleContext;
 use crate::reactive::dependency::{DirectDependency, SubscriberTarget};
+use crate::reconciler::Reconciler;
 use crate::render::RenderContext;
 use crate::state::Binding;
 use crate::style::Color;
@@ -118,21 +119,13 @@ where
         self
     }
 
-    fn build_row_views(&self, current_selection: Option<usize>) -> Vec<ListRow<V>> {
-        self.items
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let view = (self.row_builder)(item);
-                let selected = current_selection == Some(idx);
-                ListRow {
-                    index: idx,
-                    selected,
-                    selection_color: self.selection_color,
-                    content: view,
-                }
-            })
-            .collect()
+    fn row_view(&self, index: usize, item: &T, current_selection: Option<usize>) -> ListRow<V> {
+        ListRow {
+            index,
+            selected: current_selection == Some(index),
+            selection_color: self.selection_color,
+            content: (self.row_builder)(item),
+        }
     }
 }
 
@@ -149,7 +142,7 @@ impl<V: View> View for ListRow<V> {
 
     fn build(&self, ctx: &mut BuildContext) -> Self::Element {
         let id = ElementId::new();
-        let child = ElementNode::new(self.content.build(ctx));
+        let child = self.content.build_any(ctx);
         ListRowElement {
             id,
             index: self.index,
@@ -163,25 +156,46 @@ impl<V: View> View for ListRow<V> {
     }
 
     fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
-        let child_changed = if let Some(typed) = element.children[0]
-            .as_element_mut()
-            .as_any_mut()
-            .downcast_mut::<V::Element>()
-        {
-            self.content.rebuild(typed, ctx)
-        } else {
-            element.children[0] = ElementNode::new(self.content.build(ctx));
-            true
-        };
-        let changed = child_changed
-            || element.index != self.index
+        self.rebuild_outcome(element, ctx).any_change()
+    }
+
+    /// The row's own fields are content. Its content is reconciled, so a
+    /// write below it leaves the row clean and the content keeps its identity;
+    /// a content of another element type is replaced, which is structural.
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
+        let own_changed = element.index != self.index
             || element.selected != self.selected
             || element.selection_color != self.selection_color;
         element.index = self.index;
         element.selected = self.selected;
         element.selection_color = self.selection_color;
+
+        let (content, matched) = Reconciler::reconcile_any_with_outcome(
+            &self.content,
+            element.children[0].as_mut(),
+            ctx,
+        );
+        let outcome = if matched {
+            let own = if own_changed {
+                RebuildOutcome::ContentChanged
+            } else {
+                RebuildOutcome::NoChange
+            };
+            own.merge(content)
+        } else {
+            let mut old = std::mem::replace(
+                &mut element.children[0],
+                Reconciler::build_settled(&self.content, ctx),
+            );
+            ctx.unmount_tree(old.as_mut());
+            RebuildOutcome::StructureChanged
+        };
         element.dirty.clear_rebuild();
-        changed
+        outcome
     }
 }
 
@@ -304,16 +318,16 @@ where
                 let (snapshot, dependency) = DirectDependency::subscribe(selection, target);
                 (snapshot.flatten(), Some(dependency))
             });
-        let rows = self.build_row_views(current);
-        let row_nodes: Vec<ElementNode> = rows
-            .into_iter()
-            .map(|row| ElementNode::new(row.build(ctx)))
-            .collect();
         ListElement {
             id,
             row_count: self.items.len(),
             spacing: self.spacing,
-            children: row_nodes,
+            children: self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| self.row_view(index, item, current).build_any(ctx))
+                .collect(),
             child_bounds: Vec::new(),
             child_sizes: Vec::new(),
             selection: self.selection.clone(),
@@ -326,6 +340,18 @@ where
     }
 
     fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        self.rebuild_outcome(element, ctx).any_change()
+    }
+
+    /// Spacing and the accessibility label are content; a row-count change
+    /// rebuilds every row and is structural. With the same count each row is
+    /// reconciled, so its outcome merges into the list's and a write below a
+    /// row leaves the list clean.
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
         let target =
             SubscriberTarget::for_element(element.id, ctx, crate::component::DirtyKind::Rebuild)
                 .with_accessibility();
@@ -335,47 +361,57 @@ where
             target,
         );
         let current = current.flatten().flatten();
-        let rows = self.build_row_views(current);
-        let row_count_changed = element.row_count != rows.len();
-        element.row_count = rows.len();
+        let label_changed = element.accessibility_label != self.accessibility_label;
+        let own_changed = element.spacing != self.spacing || label_changed;
+        element.row_count = self.items.len();
         element.spacing = self.spacing;
         element.selection = self.selection.clone();
         element.on_activate = self.on_activate.clone();
-        element.accessibility_label = self.accessibility_label.clone();
+        if label_changed {
+            element
+                .accessibility_label
+                .clone_from(&self.accessibility_label);
+        }
 
-        // Reconcile in-place: if counts and types match, rebuild each row;
-        // otherwise rebuild the lot.
-        let mut child_changed = false;
-        if element.children.len() == rows.len() {
-            for (slot, row) in element.children.iter_mut().zip(rows) {
-                if let Some(typed) = slot
-                    .as_element_mut()
-                    .as_any_mut()
-                    .downcast_mut::<ListRowElement>()
-                {
-                    let local = ListRow::<V>::rebuild(&row, typed, ctx);
-                    child_changed |= local;
-                } else {
-                    let mut old = std::mem::replace(slot, ElementNode::new(row.build(ctx)));
-                    ctx.unmount_tree(old.as_mut());
-                    child_changed = true;
+        let mut outcome = if own_changed {
+            RebuildOutcome::ContentChanged
+        } else {
+            RebuildOutcome::NoChange
+        };
+        if element.children.len() == self.items.len() {
+            for (index, (slot, item)) in element.children.iter_mut().zip(&self.items).enumerate() {
+                // Reconcile skips a clean row before it reads the row's view,
+                // so the skip is taken here and that view is never built: a
+                // write below one row describes that row alone.
+                if !slot.any_dirty() {
+                    crate::metrics::metrics().inc_dirty_skip();
+                    continue;
                 }
+                let row = self.row_view(index, item, current);
+                let (row_outcome, matched) =
+                    Reconciler::reconcile_any_with_outcome(&row, slot.as_mut(), ctx);
+                debug_assert!(matched, "every row view has the one row element type");
+                outcome = outcome.merge(row_outcome);
             }
         } else {
-            let new_children = rows
-                .into_iter()
-                .map(|r| ElementNode::new(r.build(ctx)))
+            let new_children = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    Reconciler::build_settled(&self.row_view(index, item, current), ctx)
+                })
                 .collect();
             ctx.unmount_trees(element.children.iter_mut().map(ElementNode::as_mut));
             element.children = new_children;
             element.child_bounds.clear();
             element.child_sizes.clear();
-            child_changed = true;
+            outcome = RebuildOutcome::StructureChanged;
         }
 
         element.dirty.clear_rebuild();
         dependency_update.commit(&mut element.selection_dependency);
-        row_count_changed | child_changed
+        outcome
     }
 }
 

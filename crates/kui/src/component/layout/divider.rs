@@ -11,7 +11,7 @@
 
 use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::dirty::DirtyFlags;
-use crate::component::traits::{Element, View};
+use crate::component::traits::{Element, RebuildOutcome, View};
 use crate::interaction::ElementId;
 use crate::layout::{Axis, BoxConstraints, Flexibility, Rect, Size};
 use crate::render::{BoxStyle, RenderContext};
@@ -113,6 +113,27 @@ impl View for Divider {
         element.inset = self.inset;
         element.dirty.clear_rebuild();
         changed
+    }
+
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
+        // The parent stack reads `wants_fill(axis)`, and reads it again
+        // after any change here: every ancestor on the reconciled path
+        // merges this outcome and is itself recorded as layout-changed, so
+        // the stack is laid out again even when its tight final proposal
+        // left this leaf a relayout boundary. An axis change is reported as
+        // structural, which also lays the whole tree out from an empty owner.
+        let axis_changed = element.axis != self.axis;
+        if !self.rebuild(element, ctx) {
+            RebuildOutcome::NoChange
+        } else if axis_changed {
+            RebuildOutcome::StructureChanged
+        } else {
+            RebuildOutcome::ContentChanged
+        }
     }
 }
 

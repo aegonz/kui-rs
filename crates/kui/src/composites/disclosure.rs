@@ -18,8 +18,8 @@ use crate::animation::{
 };
 use crate::component::interactive::InteractionBindings;
 use crate::component::{
-    Accessible, BuildContext, DirtyFlags, Element, ElementNode, EventContext, EventHandler,
-    EventOutcome, Focusable, InputEvent, LayoutCtx, Lifecycle, View,
+    Accessible, AnyView, BuildContext, DirtyFlags, Element, ElementNode, EventContext,
+    EventHandler, EventOutcome, Focusable, InputEvent, LayoutCtx, Lifecycle, RebuildOutcome, View,
 };
 use crate::gesture::Gesture;
 use crate::input::{CursorStyle, Key, KeyboardEvent, MouseButton, NamedKey};
@@ -27,6 +27,7 @@ use crate::interaction::{ElementId, FocusBehavior};
 use crate::layout::{BoxConstraints, Flexibility, Point, Rect, Size, Transform2D};
 use crate::lifecycle::{LifecycleContext, MountContext};
 use crate::reactive::dependency::{DirectDependency, SubscriberTarget};
+use crate::reconciler::Reconciler;
 use crate::render::RenderContext;
 use crate::state::Binding;
 use crate::style::{Color, LineCap, LineJoin, Stroke};
@@ -220,10 +221,10 @@ impl<H: View, B: View> View for Disclosure<H, B> {
             .with_accessibility();
         let (expanded, expanded_dependency) = DirectDependency::subscribe(&self.expanded, target);
         let expanded = expanded.unwrap_or(false);
-        let mut children = vec![ElementNode::new(self.header.build(ctx))];
+        let mut children = vec![self.header.build_any(ctx)];
         let mut child_bounds = vec![Rect::ZERO];
         if expanded {
-            children.push(ElementNode::new(self.body.build(ctx)));
+            children.push(self.body.build_any(ctx));
             child_bounds.push(Rect::ZERO);
         }
 
@@ -254,21 +255,19 @@ impl<H: View, B: View> View for Disclosure<H, B> {
     }
 
     fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
-        // Header always rebuilds in place (downcast to H::Element).
-        let header_changed = if let Some(h) = element.children[0]
-            .as_element_mut()
-            .as_any_mut()
-            .downcast_mut::<H::Element>()
-        {
-            self.header.rebuild(h, ctx)
-        } else {
-            let mut old = std::mem::replace(
-                &mut element.children[0],
-                ElementNode::new(self.header.build(ctx)),
-            );
-            ctx.unmount_tree(old.as_mut());
-            true
-        };
+        self.rebuild_outcome(element, ctx).any_change()
+    }
+
+    /// The disclosure's own fields are content; the body appearing or
+    /// disappearing is structural. The header and a body that stays are
+    /// reconciled, so their outcomes merge into the disclosure's and a write
+    /// below either leaves the disclosure clean.
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
+        let header = reconcile_child(&self.header, &mut element.children[0], ctx);
 
         // Capture the prior expansion state BEFORE `sync_body` mutates children
         // so we can detect external `set()` flips and retarget the caret.
@@ -281,11 +280,21 @@ impl<H: View, B: View> View for Disclosure<H, B> {
             .prepare_read_or_replace(&self.expanded, target);
         let expanded = expanded.unwrap_or(false);
 
+        let style_changed = element.style != self.style;
+        let name_changed = element.name != self.name;
+        let own_changed = element.disabled != self.disabled
+            || style_changed
+            || element.indicator != self.indicator
+            || name_changed;
         element.expanded = self.expanded.clone();
         element.disabled = self.disabled;
-        element.style = self.style.clone();
+        if style_changed {
+            element.style.clone_from(&self.style);
+        }
         element.indicator = self.indicator;
-        element.name = self.name.clone();
+        if name_changed {
+            element.name.clone_from(&self.name);
+        }
         element.on_toggle = self.on_toggle.clone();
         // Snapshot policy before `animate_caret` so the retarget honors it.
         element.policy = ctx.animation_policy();
@@ -299,7 +308,7 @@ impl<H: View, B: View> View for Disclosure<H, B> {
             element.dirty.mark_paint();
         }
 
-        let body_changed = element.sync_body(&self.body, expanded, ctx);
+        let body = element.sync_body(&self.body, expanded, ctx);
         if was_expanded != expanded {
             // External `set(...)` flipped the binding; the toggle path never
             // ran, so retarget the caret here (tweens when mounted, snaps when
@@ -308,41 +317,55 @@ impl<H: View, B: View> View for Disclosure<H, B> {
         }
         element.dirty.clear_rebuild();
         dependency_update.commit(&mut element.expanded_dependency);
-        header_changed || body_changed
+        let own = if own_changed {
+            RebuildOutcome::ContentChanged
+        } else {
+            RebuildOutcome::NoChange
+        };
+        own.merge(header).merge(body)
     }
 }
 
+/// Reconcile one child slot with its view. A child of another element type is
+/// unmounted and replaced, which is structural.
+fn reconcile_child(
+    view: &dyn AnyView,
+    slot: &mut ElementNode,
+    ctx: &mut BuildContext,
+) -> RebuildOutcome {
+    let (outcome, matched) = Reconciler::reconcile_any_with_outcome(view, slot.as_mut(), ctx);
+    if matched {
+        return outcome;
+    }
+    let mut old = std::mem::replace(slot, Reconciler::build_settled(view, ctx));
+    ctx.unmount_tree(old.as_mut());
+    RebuildOutcome::StructureChanged
+}
+
 impl DisclosureElement {
-    /// Reconcile body presence against `want`. Returns true on a change.
-    fn sync_body<B: View>(&mut self, body: &B, want: bool, ctx: &mut BuildContext) -> bool {
+    /// Reconcile body presence against `want`: structural when the body
+    /// appears or disappears, the body's own outcome while it stays.
+    fn sync_body<B: View>(
+        &mut self,
+        body: &B,
+        want: bool,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
         let have = self.children.len() > 1;
         match (have, want) {
             (false, true) => {
-                self.children.push(ElementNode::new(body.build(ctx)));
+                self.children.push(Reconciler::build_settled(body, ctx));
                 self.child_bounds.push(Rect::ZERO);
-                true
+                RebuildOutcome::StructureChanged
             }
             (true, false) => {
                 let mut removed = self.children.pop().expect("expanded body exists");
                 ctx.unmount_tree(removed.as_mut());
                 self.child_bounds.pop();
-                true
+                RebuildOutcome::StructureChanged
             }
-            (true, true) => {
-                if let Some(b) = self.children[1]
-                    .as_element_mut()
-                    .as_any_mut()
-                    .downcast_mut::<B::Element>()
-                {
-                    body.rebuild(b, ctx)
-                } else {
-                    let mut old =
-                        std::mem::replace(&mut self.children[1], ElementNode::new(body.build(ctx)));
-                    ctx.unmount_tree(old.as_mut());
-                    true
-                }
-            }
-            (false, false) => false,
+            (true, true) => reconcile_child(body, &mut self.children[1], ctx),
+            (false, false) => RebuildOutcome::NoChange,
         }
     }
 

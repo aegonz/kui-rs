@@ -51,7 +51,7 @@ use crate::component::{
     EventOutcome, InputEvent, LayoutCtx, View,
 };
 use crate::interaction::ElementId;
-use crate::layout::{BoxConstraints, Point, Rect, Size, Transform2D, Viewport};
+use crate::layout::{BoxConstraints, EdgeInsets, Point, Rect, Size, Transform2D, Viewport};
 use crate::reconciler::Reconciler;
 use crate::render::layer::Layer;
 use crate::render::{BoundaryCaptureId, Primitive, PrimitiveId, PropertyNodeRefs, RenderContext};
@@ -83,6 +83,7 @@ impl<Content: View> View for RepaintBoundary<Content> {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::needs_rebuild(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         }
     }
 
@@ -110,6 +111,11 @@ impl<Content: View> View for RepaintBoundary<Content> {
         // below), so the framework's `needs_paint` bit is redundant for
         // this element.
         element.dirty.clear_paint();
+        // Theme, environment, scale and size-class changes can affect render
+        // output even when all authored view values compare equal.
+        if ctx.full_tree_description_forced() {
+            element.invalidate_cache();
+        }
         let bounds = element.child_bounds[0];
         let (child_outcome, matched) =
             Reconciler::reconcile_any_with_outcome(&self.content, element.child.as_mut(), ctx);
@@ -123,13 +129,15 @@ impl<Content: View> View for RepaintBoundary<Content> {
             return child_outcome;
         }
 
-        // Unreachable for a fixed `Content` type: `element.child` was built
-        // by this same `Content`, so `reconcile_any` always matches on
-        // TypeId (there is no `impl View for Box<dyn AnyView>` that could
-        // smuggle a different concrete type through). The wholesale drop
+        // Reached when a type-erased parent (a boxed view, a Vec of boxed
+        // views) hands this element a boundary around another `Content`
+        // type: every boundary shares one element type. The wholesale drop
         // below skips deep teardown (audit A5 semantics); proper routing
         // through `unmount_tree_with_cleanup` is deferred to H9.
-        let old = std::mem::replace(&mut element.child, self.content.build_any(ctx));
+        let old = std::mem::replace(
+            &mut element.child,
+            Reconciler::build_settled(&self.content, ctx),
+        );
         let _ = old;
         let _ = bounds;
         element.invalidate_cache();
@@ -147,6 +155,31 @@ pub struct RepaintBoundaryElement {
     child_bounds: Vec<Rect>,
     dirty: DirtyFlags,
     cache: RefCell<RepaintCache>,
+    /// Most-recently-used first. A Frame measures loose then tight; a flexible
+    /// stack can use four proposals in one pass. Layout results must never be
+    /// compared with the render size (an ancestor may stretch the latter).
+    layout_memo: [Option<LayoutMemoEntry>; LAYOUT_MEMO_CAPACITY],
+}
+
+/// Proposals a boundary remembers, and so the most distinct proposals one
+/// layout pass may hand it while it still keeps its capture across a full
+/// relayout. Each level of flexible stack around a stretching frame
+/// multiplies the proposals that reach a boundary inside: one level hands it
+/// four per pass, two levels six, three levels nine. Ten keeps the capture
+/// of a boundary nested three deep, which covers a dashboard of nested
+/// splits. A boundary that sees more than this captures again on every full
+/// relayout, which is safe. A scan is at most this many compares of a few
+/// floats, and nothing is allocated.
+const LAYOUT_MEMO_CAPACITY: usize = 10;
+
+// `RepaintCache::captured_layout_slot` names a memo slot in one byte.
+const _: () = assert!(LAYOUT_MEMO_CAPACITY <= u8::MAX as usize);
+
+#[derive(Clone, Copy)]
+struct LayoutMemoEntry {
+    constraints: BoxConstraints,
+    safe_area_insets: EdgeInsets,
+    size: Size,
 }
 
 #[derive(Default)]
@@ -155,12 +188,19 @@ struct RepaintCache {
     /// The identity of the capture `primitives` holds: taken when they were
     /// captured, and put on every slice emitted from them, so that a
     /// consumer can tell this capture from the one before it (see
-    /// [`BoundaryCaptureId`]). `None` while the cache holds no capture.
+    /// [`BoundaryCaptureId`]). `None` while no capture may be replayed, even
+    /// if an event-invalidated payload still awaits retirement.
     capture_id: Option<BoundaryCaptureId>,
     /// Size the cache was produced at. A re-render at a different size
     /// invalidates the cache because primitives positioned against the
     /// boundary's bounds would no longer fit.
     cached_size: Option<Size>,
+    /// Memo slot whose descendant geometry this capture contains. The slot
+    /// follows its entry on MRU moves; eviction always invalidates the capture.
+    /// A known entry alone is insufficient: returning from B to A must not
+    /// replay B's geometry. Sharing the memo key avoids another float compare.
+    captured_layout_slot: Option<u8>,
+    layout_changed_since_capture: bool,
     /// Outer (parent) transform that was active at capture time.
     /// On replay, we compute `delta = current.then(&captured.inverse()?)`
     /// and apply it to each cached primitive so the boundary renders at
@@ -169,9 +209,9 @@ struct RepaintCache {
     captured_transform: Transform2D,
     /// Phase 3 layer-tree leaf for this boundary, retained across
     /// frames so cache-hit replays return `Arc::clone(&layer)` and the
-    /// `LayerTreeDiffer` can short-circuit via `Arc::ptr_eq`. Invalidated
-    /// together with `primitives`, `cached_size`, and `captured_clip` so
-    /// the cache-validity predicate observes one coherent capture.
+    /// `LayerTreeDiffer` can short-circuit via `Arc::ptr_eq`. Replaced together
+    /// with the primitive payload and metadata. The capture id gates replay
+    /// of this whole snapshot, including when an event revokes it lazily.
     layer: Option<Arc<Layer>>,
     /// Effective world-space clip active when `primitives` were captured.
     /// Captures made under a clip may have culled primitives outside it,
@@ -193,6 +233,28 @@ impl RepaintBoundaryElement {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
+        }
+    }
+
+    /// Revoke replay permission and nothing else. Event dispatch and a forced
+    /// full-tree pass call this on every boundary they reach, so neither walks
+    /// and drops the retained primitives: the old payload is retired on the
+    /// next capture (or unmount). Repeated revocations retain at most one old
+    /// capture, and layout never restores a revoked id.
+    fn invalidate_capture(&self) {
+        self.cache.borrow_mut().capture_id = None;
+    }
+
+    /// [`Self::invalidate_capture`] for a type-erased element: revokes the
+    /// capture when `element` is a repaint boundary and does nothing for any
+    /// other element. A walk that must revoke nested captures calls this on
+    /// every element it passes, because revoking only the nearest boundary
+    /// would leave the replay of the one around it stale.
+    #[inline]
+    pub(crate) fn revoke_capture_of(element: &dyn crate::component::AnyElement) {
+        if let Some(boundary) = element.as_any().downcast_ref::<Self>() {
+            boundary.invalidate_capture();
         }
     }
 
@@ -201,6 +263,8 @@ impl RepaintBoundaryElement {
         cache.primitives.clear();
         cache.capture_id = None;
         cache.cached_size = None;
+        cache.captured_layout_slot = None;
+        cache.layout_changed_since_capture = false;
         cache.captured_transform = Transform2D::IDENTITY;
         cache.layer = None;
         cache.captured_clip = None;
@@ -210,7 +274,8 @@ impl RepaintBoundaryElement {
     /// `current_clip`, and the boundary subtree has nothing paint-dirty.
     fn cache_is_valid(&self, size: Size, current_clip: Option<Rect>) -> bool {
         let cache = self.cache.borrow();
-        // A capture and its id are stored and dropped together.
+        // An event can revoke the id while retaining the old payload until
+        // recapture. Only a present id permits replay of those primitives.
         let size_matches = cache.cached_size == Some(size) && cache.capture_id.is_some();
         let paint_clean = !self.dirty.any_paint_dirty();
         let rebuild_clean = !self.dirty.any_rebuild_dirty();
@@ -223,30 +288,53 @@ impl RepaintBoundaryElement {
             // primitives that capture-time culling omitted.
             (Some(captured), Some(current)) => captured.contains_rect(&current),
         };
-        size_matches && paint_clean && rebuild_clean && clip_covered
+        size_matches
+            && !cache.layout_changed_since_capture
+            && paint_clean
+            && rebuild_clean
+            && clip_covered
     }
 }
 
 impl Element for RepaintBoundaryElement {
     fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
-        // Single-pass: lay out the child under the same constraints (the owner
-        // caches it), position it at the local origin filling our own size,
-        // and drop the primitive cache if the laid-out size changed (the
-        // cache's primitives are positioned against the boundary's bounds).
         let new_size = constraints.constrain(ctx.layout_child(&mut self.child, constraints, true));
         self.child_bounds[0] = Rect::new(Point::ZERO, new_size);
 
-        // Layout decides the geometry the cache was produced against.
-        // A size change drops the cache.
-        let mut cache = self.cache.borrow_mut();
-        if cache.cached_size != Some(new_size) {
-            cache.primitives.clear();
-            cache.capture_id = None;
-            cache.cached_size = None;
-            cache.captured_transform = Transform2D::IDENTITY;
-            cache.layer = None;
-            cache.captured_clip = None;
+        let safe_area_insets = ctx.safe_area_insets();
+        let found = self.layout_memo.iter().position(|entry| {
+            entry.is_some_and(|entry| {
+                entry.constraints == constraints && entry.safe_area_insets == safe_area_insets
+            })
+        });
+        // Unknown proposals also invalidate: descendants can reflow while the
+        // boundary's own size stays fixed. Insets are part of that proposal.
+        let unchanged = found.is_some_and(|index| {
+            self.layout_memo[index].is_some_and(|entry| entry.size == new_size)
+        });
+        if !unchanged {
+            self.invalidate_cache();
         }
+        // Do not invalidate merely for a known intermediate measure proposal:
+        // Frame/stack can return to the capture's final proposal later in this
+        // pass. The final call determines whether that capture can be replayed.
+        let cache = self.cache.get_mut();
+        cache.layout_changed_since_capture =
+            cache.captured_layout_slot != found.map(|index| index as u8);
+        let index = found.unwrap_or(self.layout_memo.len() - 1);
+        if let Some(slot) = &mut cache.captured_layout_slot {
+            if usize::from(*slot) == index {
+                *slot = 0;
+            } else if usize::from(*slot) < index {
+                *slot += 1;
+            }
+        }
+        self.layout_memo.copy_within(..index, 1);
+        self.layout_memo[0] = Some(LayoutMemoEntry {
+            constraints,
+            safe_area_insets,
+            size: new_size,
+        });
         new_size
     }
 
@@ -513,6 +601,8 @@ impl Element for RepaintBoundaryElement {
         cache.primitives = captured;
         cache.capture_id = Some(capture_id);
         cache.cached_size = Some(size);
+        cache.captured_layout_slot = self.layout_memo[0].map(|_| 0);
+        cache.layout_changed_since_capture = false;
         cache.captured_transform = captured_transform;
         cache.layer = Some(layer);
         cache.captured_clip = captured_clip;
@@ -717,12 +807,10 @@ fn build_picture_layer(
 impl EventHandler for RepaintBoundaryElement {
     fn on_event(&mut self, event: &InputEvent, ctx: &EventContext, bounds: Rect) -> EventOutcome {
         let outcome = self.child.on_event(event, ctx, bounds);
-        // Events that the child reported as paint-invalidating drop the
-        // cache eagerly — the next render must refill. Layout / rebuild
-        // are conservatively handled by `cache_is_valid` reading
-        // `any_paint_dirty` / `any_rebuild_dirty` on the boundary itself.
+        // `needs_paint` includes layout and rebuild invalidation. All three
+        // revoke replay, including an unattributed layout request.
         if outcome.invalidation.needs_paint() {
-            self.invalidate_cache();
+            self.invalidate_capture();
         }
         outcome
     }
@@ -761,6 +849,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         }
     }
 
@@ -890,6 +979,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
 
         // Frame 1: cache miss under translate(100, 0).
@@ -993,6 +1083,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
 
         let outer = Transform2D::translate(40.0, 70.0);
@@ -1058,6 +1149,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let size = Size::new(10.0, 10.0);
 
@@ -1153,6 +1245,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let size = Size::new(10.0, 10.0);
 
@@ -1251,6 +1344,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         }
     }
 
@@ -1306,6 +1400,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let size = Size::new(200.0, 40.0);
         let captured_clip = Rect::from_xywh(0.0, 0.0, 100.0, 40.0);
@@ -1400,6 +1495,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let size = Size::new(10.0, 10.0);
         let clip = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
@@ -1499,6 +1595,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let size = Size::new(10.0, 10.0);
 
@@ -1602,6 +1699,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let size = Size::new(10.0, 10.0);
 
@@ -1697,6 +1795,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let mut boundary_b = dyn_rect_boundary(&b_rect);
 
@@ -1834,6 +1933,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         }
     }
 
@@ -1976,6 +2076,7 @@ mod tests {
             child_bounds: vec![Rect::ZERO],
             dirty: DirtyFlags::default(),
             cache: RefCell::new(RepaintCache::default()),
+            layout_memo: [None; LAYOUT_MEMO_CAPACITY],
         };
         let size = Size::new(10.0, 10.0);
 
@@ -2344,3 +2445,7 @@ mod tests {
         assert_eq!(ctx.cull_stats().culled_elements, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "repaint_boundary/tests/layout_memo.rs"]
+mod layout_memo_tests;

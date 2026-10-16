@@ -392,7 +392,10 @@ impl<V: View> View for ContextMenu<V> {
         let child_outcome = if type_matched {
             child_outcome
         } else {
-            let old = std::mem::replace(&mut element.child, self.content.build_any(ctx));
+            let old = std::mem::replace(
+                &mut element.child,
+                Reconciler::build_settled(&self.content, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds,

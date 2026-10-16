@@ -408,6 +408,14 @@ impl<'a> BuildContext<'a> {
         }
     }
 
+    /// Whether this pass explicitly forces every retained description.
+    /// Unlike `rebuild_cause_for`, this constant-time query does not inspect
+    /// reactive ownership; environment-sensitive caches only need the flag.
+    #[inline]
+    pub const fn full_tree_description_forced(&self) -> bool {
+        self.full_tree_description_forced
+    }
+
     /// Install whether the reconciler force-marked every retained description
     /// before this pass. This distinguishes explicit whole-tree invalidation
     /// from ordinary element-local reactive work.

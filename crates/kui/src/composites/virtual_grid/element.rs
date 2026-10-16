@@ -2005,6 +2005,9 @@ impl VirtualGridElement {
     /// Build a [`BuildContext`] for layout-time cell construction, promoting to
     /// `with_state_support` when the parent supplied the plumbing (interactive
     /// cells require it).
+    ///
+    /// A mounted grid hands its cells the scheduler it was mounted with, so a
+    /// cell change reconciled here animates as it would in a host rebuild.
     fn layout_build_context<'a>(
         &self,
         env: &'a crate::environment::Environment,
@@ -2023,6 +2026,9 @@ impl VirtualGridElement {
             _ => BuildContext::new(env),
         };
         ctx.consume_reconcile_outcomes_in_layout();
+        if let Some(mount_ctx) = self.mount_ctx.as_ref() {
+            ctx.set_scheduler(Arc::clone(mount_ctx.scheduler()));
+        }
         ctx
     }
 
@@ -2200,6 +2206,7 @@ impl VirtualGridElement {
                         }
                     }
                     let mut fresh = view.build_any(ctx);
+                    Reconciler::settle_built_tree(fresh.as_mut());
                     if let Some(mount_ctx) = self.mount_ctx.as_mut() {
                         Reconciler::mount_tree(fresh.as_mut(), mount_ctx);
                     }
@@ -2214,6 +2221,7 @@ impl VirtualGridElement {
                 continue;
             };
             let mut node = view.build_any(ctx);
+            Reconciler::settle_built_tree(node.as_mut());
             if let Some(mount_ctx) = self.mount_ctx.as_mut() {
                 Reconciler::mount_tree(node.as_mut(), mount_ctx);
             }
@@ -2577,6 +2585,9 @@ impl VirtualGridElement {
                     );
                 }
                 let mut node = view.build_any(ctx);
+                // No reconcile reaches a retained cell until its content
+                // changes, so the marks it is born with are cleared here.
+                Reconciler::settle_built_tree(node.as_mut());
                 if let Some(mount_ctx) = self.mount_ctx.as_mut() {
                     // Built while live: the reconciler's mount walk already
                     // passed, so deep-mount the cell subtree now.
@@ -5783,6 +5794,105 @@ mod tests {
             unmounts.load(Ordering::SeqCst),
             mounts.load(Ordering::SeqCst),
         );
+    }
+
+    /// The colour of the first text primitive in paint order.
+    fn first_text_colour(primitives: &[crate::render::Primitive]) -> Option<crate::Color> {
+        primitives.iter().find_map(|primitive| match primitive {
+            crate::render::Primitive::Text(text) => Some(text.style.color),
+            crate::render::Primitive::Group(group) => first_text_colour(&group.primitives),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn an_animated_cell_change_reconciled_at_layout_time_animates() {
+        use std::time::Duration;
+
+        use crate::Color;
+        use crate::animation::{AnimationClock, FakeAnimationClock};
+        use crate::component::AnimationModifiers;
+        use crate::component::primitives::TextView;
+
+        let env = crate::environment::Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let runtime_ctx = RuntimeContext::new(runtime.handle().clone());
+        let t0 = Instant::now();
+        let scheduler = crate::scheduler::SchedulerBinding::new(
+            Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>,
+            crate::app::wake::WakeSlot::new(),
+        );
+        let recoloured = Arc::new(AtomicBool::new(false));
+        let recoloured_for_builder = Arc::clone(&recoloured);
+        let view = deterministic_grid(
+            AxisExtents::uniform(TableIndex::new(1), 20.0).expect("valid uniform test axis"),
+            AxisExtents::uniform(TableIndex::new(1), 50.0).expect("valid uniform test axis"),
+            move |_cell| {
+                let recoloured = recoloured_for_builder.load(Ordering::Relaxed);
+                let colour = if recoloured { Color::BLUE } else { Color::RED };
+                Some(Box::new(TextView::new("cell").color(colour).animation(
+                    AnimationSpec::linear(Duration::from_millis(100)),
+                    recoloured,
+                )) as Box<dyn AnyView>)
+            },
+        )
+        .cache_margin(0.0);
+        let mut build_ctx = harness.build_context(&env);
+        build_ctx.set_runtime_context(Some(runtime_ctx.clone()));
+        let mut element = View::build(&view, &mut build_ctx);
+        let size = Size::new(50.0, 20.0);
+        let constraints = BoxConstraints::tight(size);
+        let mut owner = crate::layout::LayoutOwner::new();
+        let transaction = crate::animation::Transaction::default();
+        let mut layout_ctx = LayoutCtx::new(
+            &mut owner,
+            &env,
+            &transaction,
+            t0,
+            None,
+            Some(&runtime_ctx),
+            Some(&harness.storage),
+            crate::layout::EdgeInsets::ZERO,
+        );
+        Element::layout(&mut element, constraints, &mut layout_ctx);
+        let mut mount_ctx =
+            MountContext::with_runtime_context(runtime_ctx.clone(), Arc::clone(&scheduler))
+                .with_dirty_registry(Arc::clone(&harness.registry));
+        Reconciler::mount_tree(&mut element, &mut mount_ctx);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+
+        // The update is reconciled by the next layout, through the context
+        // the grid builds for itself there.
+        recoloured.store(true, Ordering::Relaxed);
+        element
+            .apply_content_update(GridContentUpdate::new(1, GridChangeSet::reset()))
+            .expect("a newer revision is accepted");
+        Element::layout(&mut element, constraints, &mut layout_ctx);
+        assert_eq!(
+            scheduler.registration_stats().firing(),
+            1,
+            "the cell's colour change runs on the grid's scheduler"
+        );
+
+        let _ = harness.registry.drain_all();
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(50));
+        assert!(
+            !harness.registry.drain_paint_only().is_empty(),
+            "a tick marks the cell's text for paint"
+        );
+        let mut render_ctx = RenderContext::new();
+        Element::render(&element, &mut render_ctx, size);
+        let colour = first_text_colour(render_ctx.primitives()).expect("the cell paints its text");
+        assert_ne!(colour, Color::RED);
+        assert_ne!(colour, Color::BLUE);
+
+        Reconciler::unmount_tree_with_cleanup(&mut element, Some(&harness.storage), &runtime_ctx);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     #[test]

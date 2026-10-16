@@ -139,7 +139,7 @@ impl<V: View> View for Pressable<V> {
             // Type mismatch - unmount old, build new
             let old = std::mem::replace(
                 &mut element.child,
-                crate::component::ElementNode::from_view(&self.child, ctx),
+                Reconciler::build_settled(&self.child, ctx),
             );
             let bounds = Rect::from_xywh(
                 0.0,

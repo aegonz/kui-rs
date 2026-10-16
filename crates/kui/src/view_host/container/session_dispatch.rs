@@ -206,6 +206,7 @@ impl ViewContainer {
             session.handler.on_end(&mut ctx, reason);
             (ctx.invalidation(), ctx.layout_target())
         };
+        self.invalidate_boundaries_around(invalidation.needs_paint(), requester);
         self.interaction_state.invalidate_cursor();
         let outcome = EventOutcome::handled().with_invalidation(invalidation);
         let outcome = layout_target.map_or(outcome, |id| outcome.with_layout_target(id));
@@ -398,6 +399,7 @@ impl ViewContainer {
             session.handler.on_move(&mut ctx);
             (ctx.end_requested(), ctx.invalidation(), ctx.layout_target())
         };
+        self.invalidate_boundaries_around(move_invalidation.needs_paint(), holder);
         let move_outcome = move_target
             .map_or(
                 EventOutcome::handled().with_invalidation(move_invalidation),
@@ -435,6 +437,7 @@ impl ViewContainer {
             session.handler.on_end(&mut ctx, reason);
             (ctx.invalidation(), ctx.layout_target())
         };
+        self.invalidate_boundaries_around(invalidation.needs_paint(), holder);
         self.interaction_state.invalidate_cursor();
         let outcome = EventOutcome::handled().with_invalidation(invalidation);
         let outcome = layout_target.map_or(outcome, |id| outcome.with_layout_target(id));

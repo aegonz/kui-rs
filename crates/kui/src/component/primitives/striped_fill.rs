@@ -26,10 +26,11 @@
 //! This produces correct output at all angles without any rotation infrastructure
 //! beyond `Transform2D::rotate` (already in `kui::layout`).
 
-use crate::component::context::BuildContext;
+use crate::component::context::{BuildContext, LayoutCtx};
 use crate::component::primitives::CanvasView;
-use crate::component::traits::View;
-use crate::layout::Size;
+use crate::component::traits::{Element, RebuildOutcome, View};
+use crate::interaction::ElementId;
+use crate::layout::{BoxConstraints, Size};
 use crate::render::RenderContext;
 use crate::style::{Color, Stroke};
 
@@ -43,7 +44,7 @@ use crate::style::{Color, Stroke};
 ///     .stripe_width(1.0)
 ///     .gap_width(4.0)
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StripedFill {
     color: Color,
     angle_degrees: f32,
@@ -272,18 +273,54 @@ fn clip_line_to_rect(
 }
 
 impl View for StripedFill {
-    type Element = <CanvasView as View>::Element;
+    type Element = StripedFillElement;
 
     fn build(&self, ctx: &mut BuildContext) -> Self::Element {
-        self.clone().into_canvas().build(ctx)
+        StripedFillElement {
+            canvas: self.clone().into_canvas().build(ctx),
+            params: self.clone(),
+        }
     }
 
     fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
-        // Every rebuild constructs a fresh canvas with updated parameters so
-        // it's considered changed.  For the small-cell use-case (one per
-        // weekend cell) this is acceptable.  Callers that need strict cache
-        // equality can hold a `CanvasView` with a shared `Arc<DrawFn>` directly.
-        self.clone().into_canvas().rebuild(element, ctx)
+        self.rebuild_outcome(element, ctx).any_change()
+    }
+
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
+        if element.params == *self {
+            return RebuildOutcome::NoChange;
+        }
+        self.clone().into_canvas().rebuild(&mut element.canvas, ctx);
+        element.params = self.clone();
+        RebuildOutcome::ContentChanged
+    }
+}
+
+/// Retained canvas and parameters backing [`StripedFill`].
+pub struct StripedFillElement {
+    canvas: <CanvasView as View>::Element,
+    params: StripedFill,
+}
+
+impl Element for StripedFillElement {
+    fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+        self.canvas.layout(constraints, ctx)
+    }
+
+    fn render(&self, ctx: &mut RenderContext, size: Size) {
+        self.canvas.render(ctx, size);
+    }
+
+    fn element_id(&self) -> ElementId {
+        self.canvas.element_id()
+    }
+
+    fn participates_in_hit_testing(&self) -> bool {
+        self.canvas.participates_in_hit_testing()
     }
 }
 
@@ -293,6 +330,55 @@ mod tests {
     use crate::layout::Size;
     use crate::render::RenderContext;
     use crate::style::Color;
+
+    #[test]
+    fn equal_parameters_keep_element_and_report_no_change() {
+        use crate::component::{Element, RebuildOutcome};
+        let env = crate::environment::Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = harness.build_context(&env);
+        let view = StripedFill::new(Color::RED);
+        let mut element = view.build(&mut ctx);
+        let id = element.element_id();
+        assert_eq!(
+            view.clone().rebuild_outcome(&mut element, &mut ctx),
+            RebuildOutcome::NoChange
+        );
+        assert_eq!(element.element_id(), id);
+        assert!(element.children().is_empty());
+    }
+
+    #[test]
+    fn each_changed_parameter_is_content_and_updates_paint() {
+        use crate::component::{Element, RebuildOutcome};
+        let env = crate::environment::Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = harness.build_context(&env);
+        let original = StripedFill::new(Color::RED);
+        for changed in [
+            StripedFill::new(Color::BLUE),
+            original.clone().angle_degrees(20.0),
+            original.clone().stripe_width(3.0),
+            original.clone().gap_width(8.0),
+        ] {
+            let mut element = original.build(&mut ctx);
+            let id = element.element_id();
+            let mut before = RenderContext::new();
+            element.render(&mut before, Size::new(40.0, 40.0));
+            assert_eq!(
+                changed.rebuild_outcome(&mut element, &mut ctx),
+                RebuildOutcome::ContentChanged
+            );
+            assert_eq!(element.element_id(), id);
+            let mut after = RenderContext::new();
+            element.render(&mut after, Size::new(40.0, 40.0));
+            assert_ne!(before.primitives(), after.primitives());
+            assert_eq!(
+                changed.rebuild_outcome(&mut element, &mut ctx),
+                RebuildOutcome::NoChange
+            );
+        }
+    }
 
     /// Smoke test: builder methods are chainable and the view compiles.
     #[test]

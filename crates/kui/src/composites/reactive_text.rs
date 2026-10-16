@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn value_change_does_not_trigger_layout_or_spatial_rebuild() {
-        use crate::component::layout::cache::cache_miss_count;
+        use crate::component::layout::cache::thread_cache_miss_count;
         use crate::component::primitives::RectView;
         use crate::component::{HStack, VStack};
         use crate::layout::Size as LSize;
@@ -592,10 +592,9 @@ mod tests {
         container.rebuild();
         container.layout();
 
-        // Delta, not reset/read: `cache_miss_count` is a process-global
-        // counter shared with every other test in the binary, so absolute
-        // reads are flaky under the parallel test runner.
-        let miss0 = cache_miss_count();
+        // Misses of this thread only: the process-wide count also moves
+        // with every layout the tests on the other runner threads perform.
+        let miss0 = thread_cache_miss_count();
         let spatial0 = container.spatial_index_rebuild_invocations();
         let struct0 = container.reconciler().structural_version();
         price.set(101.0);
@@ -603,7 +602,7 @@ mod tests {
         container.layout();
 
         assert_eq!(
-            cache_miss_count() - miss0,
+            thread_cache_miss_count() - miss0,
             0,
             "value change must not re-measure any element"
         );

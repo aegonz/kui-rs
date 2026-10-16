@@ -171,16 +171,20 @@ fn static_boundary_sibling_keeps_hitting_while_live_sibling_churns() {
     h.pump_until_idle();
     let _ = h.render();
 
+    let (_, _, initial_slices) = h.render_owned_recording();
+    let initial_capture = initial_slices[0].capture_id;
+
     for frame in 1..=5 {
         live.set(frame);
         h.pump_until_idle();
         let _ = h.render();
         let (_prims, _ids, slices) = h.render_owned_recording();
-        assert!(
-            slices.iter().any(|s| s.cache_hit),
-            "frame {frame}: the static boundary sibling must hit its cache \
-             while the live sibling churns (paint marks must not leak to \
-             clean siblings); slices={slices:?}",
+        assert_eq!(slices.len(), 1);
+        assert_eq!(
+            slices[0].capture_id, initial_capture,
+            "frame {frame}: sibling churn must retain the original capture; \
+             cache_hit alone cannot distinguish the harness's second render \
+             of a newly captured id",
         );
     }
 }

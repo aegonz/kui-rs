@@ -252,10 +252,8 @@ pub struct RectElement {
     fixed_size: Option<Size>,
     shadows: Vec<Shadow>,
     backdrop_blur: f32,
-    /// Cached at [`Self::on_mount`] so `rebuild` can attach a
-    /// newly-constructed `AnimatedField` (when the fill or stroke
-    /// transitions from `None` → `Some(Solid)`) without re-entering
-    /// `MountContext`.
+    /// Cached at [`Self::on_mount`] so `rebuild` can attach a colour
+    /// field's controller when the field's first animated change arrives.
     scheduler: Option<Arc<SchedulerBinding>>,
     dirty_registry: Option<Arc<DirtyRegistry>>,
 }
@@ -464,23 +462,18 @@ fn update_color_field(
 ) {
     match (field.as_mut(), old, new) {
         (Some(field), Some(_), Some(new)) => {
-            field.set_target(
+            field.set_target_attaching(
                 new,
                 transaction.effective_animation(AnimationChannel::Color),
+                scheduler,
+                registry.map(|registry| (registry, id)),
+                crate::frame::Lane::Paint,
+                crate::frame::Activity::Essential,
             );
         }
         (_, _, Some(new)) => {
-            let mut fresh = AnimatedField::new(new);
-            if let Some(scheduler) = scheduler {
-                let subscriber = registry.map(|r| (Arc::clone(r), id));
-                fresh.attach_explicit(
-                    scheduler,
-                    subscriber,
-                    crate::frame::Lane::Paint,
-                    crate::frame::Activity::Essential,
-                );
-            }
-            *field = Some(fresh);
+            // An element holds its scheduler from its mount to its unmount.
+            *field = Some(AnimatedField::new(new).owner_mounted(scheduler.is_some()));
         }
         _ => {
             *field = None;
@@ -492,14 +485,14 @@ impl Lifecycle for RectElement {
     fn on_mount(&mut self, ctx: &mut crate::lifecycle::MountContext) {
         // Render-only — color animations don't move geometry.
         if let Some(field) = self.animated_fill.as_mut() {
-            field.attach(
+            field.attach_if_pending(
                 ctx,
                 crate::frame::Lane::Paint,
                 crate::frame::Activity::Essential,
             );
         }
         if let Some(field) = self.animated_stroke_color.as_mut() {
-            field.attach(
+            field.attach_if_pending(
                 ctx,
                 crate::frame::Lane::Paint,
                 crate::frame::Activity::Essential,
@@ -607,36 +600,273 @@ mod tests {
         assert_eq!(element.fill, Some(Paint::Solid(Color::RED)));
     }
 
+    /// A scheduler on a fixed clock, and the instant the clock starts at.
+    fn fixed_clock_scheduler() -> (Arc<SchedulerBinding>, std::time::Instant) {
+        use crate::animation::{AnimationClock, FakeAnimationClock};
+
+        let t0 = std::time::Instant::now();
+        let scheduler = SchedulerBinding::new(
+            Arc::new(FakeAnimationClock::new(t0)) as Arc<dyn AnimationClock>,
+            crate::app::wake::WakeSlot::new(),
+        );
+        (scheduler, t0)
+    }
+
+    fn mount(
+        rect: &mut RectElement,
+        scheduler: &Arc<SchedulerBinding>,
+        registry: &Arc<DirtyRegistry>,
+    ) {
+        let mut mount = MountContext::new(tokio::runtime::Handle::current(), scheduler.clone())
+            .with_dirty_registry(registry.clone());
+        mount.set_current_element_id(Some(rect.id));
+        Lifecycle::on_mount(rect, &mut mount);
+    }
+
+    fn fill_field(rect: &RectElement) -> &AnimatedField<Color> {
+        rect.animated_fill
+            .as_ref()
+            .expect("a solid fill has a field")
+    }
+
+    fn stroke_field(rect: &RectElement) -> &AnimatedField<Color> {
+        rect.animated_stroke_color
+            .as_ref()
+            .expect("a stroke has a field")
+    }
+
+    fn attached_fields(rect: &RectElement) -> usize {
+        [&rect.animated_fill, &rect.animated_stroke_color]
+            .into_iter()
+            .flatten()
+            .filter(|field| field.is_attached())
+            .count()
+    }
+
     #[tokio::test]
-    async fn optional_fill_field_animates_after_late_insert() {
+    async fn mounting_and_unmounting_painted_rects_allocates_and_frees_nothing() {
+        use crate::alloc_counter::AllocSnapshot;
+
+        const RECTS: usize = 16;
         let env = Environment::new();
-        let _harness = crate::test_redraw::test_redraw_harness();
-        let mut ctx = _harness.build_context(&env);
-        let mut element = RectView::new().build(&mut ctx);
         let h = crate::test_redraw::test_redraw_harness();
-        let mut mount_ctx = MountContext::new(tokio::runtime::Handle::current(), h.scheduler);
-        crate::component::AnyElement::on_mount(&mut element, &mut mount_ctx);
+        let mut ctx = h.build_context(&env);
+        let lifecycle = ctx.lifecycle_context();
+        let mut measured = Vec::new();
+        for (painted, view) in [
+            ("filled", RectView::filled(Color::RED)),
+            (
+                "filled and stroked",
+                RectView::filled(Color::RED).stroke(Stroke::new(Color::WHITE, 1.0)),
+            ),
+        ] {
+            let mut rects: Vec<_> = (0..RECTS).map(|_| view.build(&mut ctx)).collect();
+            let mut mount =
+                MountContext::new(tokio::runtime::Handle::current(), h.scheduler.clone())
+                    .with_dirty_registry(h.registry.clone());
+            let before = AllocSnapshot::current_thread();
+            for rect in &mut rects {
+                mount.set_current_element_id(Some(rect.id));
+                Lifecycle::on_mount(rect, &mut mount);
+            }
+            let mounted = AllocSnapshot::current_thread().delta_since(before);
+            let controllers: usize = rects.iter().map(attached_fields).sum();
 
-        // Mount completed with no fill, so no field is attached yet.
-        assert!(element.animated_fill.is_none());
+            let before = AllocSnapshot::current_thread();
+            for rect in &mut rects {
+                Lifecycle::on_unmount(rect, &lifecycle);
+            }
+            let unmounted = AllocSnapshot::current_thread().delta_since(before);
+            eprintln!(
+                "RectView, {painted}: {} allocations and {} bytes to mount, {} frees to \
+                 unmount, {controllers} controllers, for {RECTS} rects",
+                mounted.allocs, mounted.alloc_bytes, unmounted.deallocs
+            );
+            measured.push((painted, mounted, unmounted, controllers));
+        }
+        for (painted, mounted, unmounted, controllers) in measured {
+            assert_eq!(controllers, 0, "{painted}");
+            assert_eq!(mounted.allocs, 0, "{painted}");
+            assert_eq!((unmounted.allocs, unmounted.deallocs), (0, 0), "{painted}");
+        }
+        assert_eq!(h.scheduler.registration_stats().firing(), 0);
+    }
 
-        // First non-animated rebuild adds the field at the static color.
-        RectView::filled(Color::RED).rebuild(&mut element, &mut ctx);
-        assert!(element.animated_fill.is_some());
+    #[tokio::test]
+    async fn the_first_animated_fill_change_samples_like_an_eagerly_attached_field() {
+        use crate::frame::{Activity, Lane};
 
-        // Second rebuild is animated — the field's controller now drives
-        // a color tween.
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let (scheduler, t0) = fixed_clock_scheduler();
+        let mut ctx = h.build_context(&env);
+        let mut rect = RectView::filled(Color::RED).build(&mut ctx);
+        mount(&mut rect, &scheduler, &h.registry);
+        assert!(!fill_field(&rect).is_attached());
+        let mut eager = AnimatedField::new(Color::RED);
+        eager.attach_explicit(&scheduler, None, Lane::Paint, Activity::Essential);
+
         ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
             Duration::from_millis(100),
         )));
-        RectView::filled(Color::BLUE).rebuild(&mut element, &mut ctx);
-        assert!(
-            element
-                .animated_fill
-                .as_ref()
-                .expect("field")
-                .is_animating()
+        let resolved = ctx
+            .transaction_ref()
+            .effective_animation(AnimationChannel::Color);
+        let created = AnimatedField::<Color>::test_controller_creations();
+        RectView::filled(Color::BLUE).rebuild(&mut rect, &mut ctx);
+        eager.set_target(Color::BLUE, resolved.clone());
+        assert_eq!(
+            AnimatedField::<Color>::test_controller_creations(),
+            created + 1
         );
+        assert_eq!(fill_field(&rect).value(), Color::RED);
+        assert_eq!(scheduler.registration_stats().firing(), 2);
+        assert_eq!(scheduler.registration_stats().layout, 0);
+        for ms in [0, 10, 30, 50] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(fill_field(&rect).value(), eager.value(), "at {ms} ms");
+        }
+        assert_ne!(fill_field(&rect).value(), Color::RED);
+        assert_ne!(fill_field(&rect).value(), Color::BLUE);
+        assert!(h.registry.is_paint_only(rect.id));
+
+        // A change in flight continues from the sampled colour.
+        RectView::filled(Color::GREEN).rebuild(&mut rect, &mut ctx);
+        eager.set_target(Color::GREEN, resolved);
+        for ms in [50, 60, 90, 150, 200] {
+            scheduler.fire_at(t0 + Duration::from_millis(ms));
+            assert_eq!(fill_field(&rect).value(), eager.value(), "at {ms} ms");
+        }
+        assert_eq!(fill_field(&rect).value(), Color::GREEN);
+        assert!(!fill_field(&rect).is_animating());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+
+        // A field that came to rest animates again with the same controller.
+        RectView::filled(Color::RED).rebuild(&mut rect, &mut ctx);
+        assert_eq!(
+            AnimatedField::<Color>::test_controller_creations(),
+            created + 1
+        );
+        assert_eq!(scheduler.registration_stats().firing(), 1);
+        Lifecycle::on_unmount(&mut rect, &ctx.lifecycle_context());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_fill_change_without_an_animation_builds_no_controller() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let (scheduler, _t0) = fixed_clock_scheduler();
+        let mut ctx = h.build_context(&env);
+        let mut rect = RectView::filled(Color::RED).build(&mut ctx);
+        mount(&mut rect, &scheduler, &h.registry);
+
+        let created = AnimatedField::<Color>::test_controller_creations();
+        assert!(RectView::filled(Color::BLUE).rebuild(&mut rect, &mut ctx));
+        assert_eq!(fill_field(&rect).value(), Color::BLUE);
+        assert_eq!(attached_fields(&rect), 0);
+        assert_eq!(AnimatedField::<Color>::test_controller_creations(), created);
+
+        // Nor does an animated rebuild that leaves the colour alone.
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        assert!(!RectView::filled(Color::BLUE).rebuild(&mut rect, &mut ctx));
+        assert_eq!(attached_fields(&rect), 0);
+        assert_eq!(AnimatedField::<Color>::test_controller_creations(), created);
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_fill_that_appears_on_a_rebuild_is_settled_until_its_next_animated_change() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let (scheduler, t0) = fixed_clock_scheduler();
+        let mut ctx = h.build_context(&env);
+        let mut rect = RectView::new().build(&mut ctx);
+        mount(&mut rect, &scheduler, &h.registry);
+        assert!(rect.animated_fill.is_none());
+
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        let created = AnimatedField::<Color>::test_controller_creations();
+        RectView::filled(Color::RED).rebuild(&mut rect, &mut ctx);
+        assert_eq!(fill_field(&rect).value(), Color::RED);
+        assert_eq!(attached_fields(&rect), 0);
+        assert_eq!(AnimatedField::<Color>::test_controller_creations(), created);
+
+        RectView::filled(Color::BLUE).rebuild(&mut rect, &mut ctx);
+        assert_eq!(
+            AnimatedField::<Color>::test_controller_creations(),
+            created + 1
+        );
+        assert_eq!(fill_field(&rect).value(), Color::RED);
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(50));
+        assert_ne!(fill_field(&rect).value(), Color::RED);
+        assert_ne!(fill_field(&rect).value(), Color::BLUE);
+        assert!(h.registry.is_paint_only(rect.id));
+        Lifecycle::on_unmount(&mut rect, &ctx.lifecycle_context());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+    }
+
+    // A fill that appears while the rect is on screen is on screen with it,
+    // at its colour. A later animated change that nothing can run lands at
+    // once: held for a replay, it would restart from a colour the screen has
+    // already left.
+    #[tokio::test]
+    async fn a_fill_that_appears_on_a_mounted_rect_holds_no_replay() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let (scheduler, _t0) = fixed_clock_scheduler();
+        let mut ctx = h.build_context(&env);
+        let mut rect = RectView::new().build(&mut ctx);
+        mount(&mut rect, &scheduler, &h.registry);
+        RectView::filled(Color::RED).rebuild(&mut rect, &mut ctx);
+
+        rect.scheduler = None;
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        RectView::filled(Color::BLUE).rebuild(&mut rect, &mut ctx);
+        assert_eq!(fill_field(&rect).value(), Color::BLUE);
+        assert!(!fill_field(&rect).is_animating());
+    }
+
+    #[tokio::test]
+    async fn a_fill_and_a_stroke_animated_before_mount_replay_at_mount() {
+        let env = Environment::new();
+        let h = crate::test_redraw::test_redraw_harness();
+        let (scheduler, t0) = fixed_clock_scheduler();
+        let mut ctx = h.build_context(&env);
+        let view = |colour| RectView::filled(colour).stroke(Stroke::new(colour, 1.0));
+        let mut rect = view(Color::RED).build(&mut ctx);
+        ctx.set_transaction(Transaction::animated(AnimationSpec::linear(
+            Duration::from_millis(100),
+        )));
+        view(Color::BLUE).rebuild(&mut rect, &mut ctx);
+        assert_eq!(attached_fields(&rect), 0);
+        assert!(fill_field(&rect).is_animating());
+        assert!(stroke_field(&rect).is_animating());
+
+        mount(&mut rect, &scheduler, &h.registry);
+        assert_eq!(attached_fields(&rect), 2);
+        assert_eq!(scheduler.registration_stats().firing(), 2);
+        assert_eq!(fill_field(&rect).value(), Color::RED);
+        assert_eq!(stroke_field(&rect).value(), Color::RED);
+        scheduler.fire_at(t0);
+        scheduler.fire_at(t0 + Duration::from_millis(50));
+        for field in [fill_field(&rect), stroke_field(&rect)] {
+            assert_ne!(field.value(), Color::RED);
+            assert_ne!(field.value(), Color::BLUE);
+        }
+        assert!(h.registry.is_paint_only(rect.id));
+        scheduler.fire_at(t0 + Duration::from_millis(100));
+        assert_eq!(fill_field(&rect).value(), Color::BLUE);
+        assert_eq!(stroke_field(&rect).value(), Color::BLUE);
+        Lifecycle::on_unmount(&mut rect, &ctx.lifecycle_context());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
     }
 
     #[test]

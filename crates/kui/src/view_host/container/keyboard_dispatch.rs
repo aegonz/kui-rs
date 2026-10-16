@@ -102,7 +102,12 @@ impl ViewContainer {
             let context = CommandContext::new(CommandScope::Focused, Some(focused_id))
                 .with_current_opt(Some(element.element_id()));
             let outcome = element.on_command(&command, &context, bounds);
-            super::event_dispatch::route_source_invalidation(element, &outcome, &dirty_registry);
+            let invalidate_captures = super::event_dispatch::route_source_invalidation(
+                element,
+                &outcome,
+                &dirty_registry,
+            );
+            self.invalidate_event_boundaries(invalidate_captures, &path);
             outcome
         };
         // Mirror the keyboard path: handled commands apply their invalidation
@@ -143,7 +148,9 @@ impl ViewContainer {
         let context =
             CommandContext::new(scope, focused_id).with_current_opt(Some(element.element_id()));
         let outcome = element.on_command(&command, &context, bounds);
-        super::event_dispatch::route_source_invalidation(element, &outcome, &dirty_registry);
+        let invalidate_captures =
+            super::event_dispatch::route_source_invalidation(element, &outcome, &dirty_registry);
+        self.invalidate_event_boundaries(invalidate_captures, path);
         outcome
     }
 }

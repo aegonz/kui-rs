@@ -111,8 +111,12 @@ where
         let (state_storage, state_ref) = create_element_state(ctx, element_id);
 
         // Provision the hover/press pair with one storage write lock.
-        let signals =
-            crate::state::get_or_init_positional_bool_batch(&state_storage, element_id, &[0, 1]);
+        let painted = crate::state::OwnerInvalidation::AlwaysWithPaint;
+        let signals = crate::state::get_or_init_positional_bool_batch(
+            &state_storage,
+            element_id,
+            &[(0, painted), (1, painted)],
+        );
         let mut signals = signals.into_iter();
         let hovered = signals.next().expect("InteractionState hover slot");
         let pressed = signals.next().expect("InteractionState press slot");
@@ -169,7 +173,7 @@ where
         } else {
             let old = std::mem::replace(
                 &mut element.child,
-                crate::component::ElementNode::from_view(&child_view, ctx),
+                Reconciler::build_settled(&child_view, ctx),
             );
             let bounds = Rect::from_xywh(
                 0.0,

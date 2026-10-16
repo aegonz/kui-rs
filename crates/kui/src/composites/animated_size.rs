@@ -358,7 +358,7 @@ fn reconcile_child<Content: View>(
     if matched {
         return child_outcome;
     }
-    *element = view.build_any(ctx);
+    *element = Reconciler::build_settled(view, ctx);
     crate::component::RebuildOutcome::StructureChanged
 }
 

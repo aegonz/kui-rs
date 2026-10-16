@@ -230,9 +230,13 @@ fn mark_path_axis(
         if element.element_id() != target {
             return false;
         }
-        if element.dirty_flags_mut().is_none() {
-            return false;
-        }
+        // A target that keeps no dirty flags is still found: it is rebuilt
+        // whenever a pass reaches it and painted whenever its parent paints,
+        // so the mark it owes is the aggregate this function sets on the way
+        // back up. Reporting it missing would leave its clean ancestors to
+        // skip the rebuild and a repaint boundary above it to replay a
+        // capture taken before the mark.
+        let tracked = element.dirty_flags_mut().is_some();
         match axis {
             // The registry-marked element is an explicit subscriber
             // whose view re-runs with changed data — every child view
@@ -242,8 +246,10 @@ fn mark_path_axis(
             // discard the fresh views one level down and freeze the UI).
             // Subscriber-subtree-scoped form of
             // `force_full_tree_reconcile`; see
-            // `Reconciler::mark_dirty_in_tree`.
-            MarkAxis::Rebuild => super::Reconciler::mark_tree_dirty(element),
+            // `Reconciler::mark_dirty_in_tree`, which also says why the
+            // subtree of a target without flags is left unmarked.
+            MarkAxis::Rebuild if tracked => super::Reconciler::mark_tree_dirty(element),
+            MarkAxis::Rebuild => {}
             // Paint marks never re-run views — per-element stays exact.
             MarkAxis::Paint => {
                 if let Some(flags) = element.dirty_flags_mut() {

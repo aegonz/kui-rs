@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::component::BuildContext;
 use crate::interaction::ElementId;
-use crate::state::{Binding, get_or_init_positional_bool_batch};
+use crate::state::{Binding, OwnerInvalidation, get_or_init_positional_bool_batch};
 
 /// Shared boxed callback type for the `on_change(...)` builder hooks on
 /// [`Slider`], [`VerticalSlider`], and [`Stepper`].
@@ -49,8 +49,20 @@ pub(super) fn create_stepper_bindings(
         .state_storage()
         .expect("Stepper requires BuildContext::with_state_support");
     let state_ref = ctx.state_ref();
-    let mut signals =
-        get_or_init_positional_bool_batch(storage, element_id, &[0, 1, 2, 3]).into_iter();
+    // The stepper paints its zone hovers from these cells. Focus guards
+    // keyboard stepping and feeds the accessibility node, and the stepper
+    // draws no focus ring, so neither focus cell marks it for paint.
+    let mut signals = get_or_init_positional_bool_batch(
+        storage,
+        element_id,
+        &[
+            (0, OwnerInvalidation::AlwaysWithPaint),
+            (1, OwnerInvalidation::AlwaysWithPaint),
+            (2, OwnerInvalidation::Always),
+            (3, OwnerInvalidation::Always),
+        ],
+    )
+    .into_iter();
     let m = signals.next().expect("stepper minus-hover slot");
     let p = signals.next().expect("stepper plus-hover slot");
     let f = signals.next().expect("stepper focus slot");

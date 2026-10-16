@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::accessibility::AccessibilityRole;
 use crate::component::context::BuildContext;
+use crate::component::dirty::DirtyFlags;
 use crate::component::traits::View;
 use crate::environment::KuiControlTheme;
 use crate::interaction::ElementId;
@@ -329,6 +330,9 @@ impl View for TextField {
         let caret_index = grapheme_count(&current_value);
         let element = TextFieldElement {
             id: element_id,
+            // The build subscribes and reads the value, so the field is born
+            // with nothing left for a first visit to do.
+            dirty: DirtyFlags::new(),
             value: self.value.clone(),
             value_dependency,
             placeholder: self.placeholder.clone(),
@@ -444,6 +448,7 @@ impl View for TextField {
         element.last_value = current_value;
         element.clamp_caret_to_value();
         element.clamp_selection_to_value();
+        element.dirty.clear_rebuild();
 
         value_dependency_update.commit(&mut element.value_dependency);
         focus_dependency_update.commit(&mut element.focus_dependency);

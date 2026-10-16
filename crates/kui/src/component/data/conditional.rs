@@ -101,9 +101,9 @@ impl<T: View, E: View> View for If<T, E> {
 
             // Build new active element
             let new_el = if self.condition {
-                self.then_view.build_any(ctx)
+                Reconciler::build_settled(&self.then_view, ctx)
             } else {
-                self.else_view.build_any(ctx)
+                Reconciler::build_settled(&self.else_view, ctx)
             };
             element.active.push(new_el);
             element.condition = self.condition;
@@ -129,9 +129,9 @@ impl<T: View, E: View> View for If<T, E> {
                 } else {
                     // Type mismatch - replace the element
                     let new_el = if self.condition {
-                        self.then_view.build_any(ctx)
+                        Reconciler::build_settled(&self.then_view, ctx)
                     } else {
-                        self.else_view.build_any(ctx)
+                        Reconciler::build_settled(&self.else_view, ctx)
                     };
                     let old = std::mem::replace(active, new_el);
                     element.exiting.retain_or_unmount(
@@ -144,9 +144,9 @@ impl<T: View, E: View> View for If<T, E> {
             } else {
                 // No active element - build one
                 let new_el = if self.condition {
-                    self.then_view.build_any(ctx)
+                    Reconciler::build_settled(&self.then_view, ctx)
                 } else {
-                    self.else_view.build_any(ctx)
+                    Reconciler::build_settled(&self.else_view, ctx)
                 };
                 element.active.push(new_el);
             }

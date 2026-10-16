@@ -111,8 +111,10 @@ impl<V: View> View for KeyboardCommand<V> {
         let outcome = if type_matched {
             child_outcome
         } else {
-            let old =
-                std::mem::replace(&mut element.child, ElementNode::from_view(&self.child, ctx));
+            let old = std::mem::replace(
+                &mut element.child,
+                Reconciler::build_settled(&self.child, ctx),
+            );
             element.retained.retain_or_unmount(
                 old,
                 element.child_bounds,

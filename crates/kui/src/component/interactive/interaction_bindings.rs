@@ -28,7 +28,7 @@
 
 use crate::component::context::BuildContext;
 use crate::interaction::ElementId;
-use crate::state::Binding;
+use crate::state::{Binding, OwnerInvalidation};
 use smallvec::SmallVec;
 
 /// Canonical slot indices for interaction-state bindings.
@@ -61,6 +61,20 @@ impl InteractionSlot {
     #[inline]
     pub fn raw(self) -> u16 {
         self as u16
+    }
+
+    /// What a write to the slot marks on its owner. A control paints hover,
+    /// press and the focus ring from these cells while the view that
+    /// describes it stays equal, so a write marks paint as well. Focus only
+    /// guards keyboard activation and feeds the accessibility node, so a
+    /// focus write marks rebuild alone and leaves the repaint boundaries
+    /// above the owner replaying.
+    #[inline]
+    fn owner_invalidation(self) -> OwnerInvalidation {
+        match self {
+            Self::Focused => OwnerInvalidation::Always,
+            _ => OwnerInvalidation::AlwaysWithPaint,
+        }
     }
 }
 
@@ -231,9 +245,9 @@ impl InteractionBindingsBuilder<'_, '_> {
             .into_iter()
             .filter(|slot| self.slots.contains(*slot))
             .collect();
-        let positional_slots: SmallVec<[usize; 8]> = requested_slots
+        let positional_slots: SmallVec<[(usize, OwnerInvalidation); 8]> = requested_slots
             .iter()
-            .map(|slot| usize::from(slot.raw()))
+            .map(|slot| (usize::from(slot.raw()), slot.owner_invalidation()))
             .collect();
         let signals = crate::state::get_or_init_positional_bool_batch(
             storage,
@@ -320,6 +334,64 @@ mod tests {
 
         let second = InteractionBindings::builder(&ctx, id).hovered().build();
         assert_eq!(second.hovered.unwrap().get(), Some(true));
+    }
+
+    // The owner paints from the cell while its view stays equal, so the
+    // rebuild a write asks for reports no change. The paint mark is what
+    // tells a repaint boundary above the owner to capture it again.
+    #[test]
+    fn a_write_marks_the_owner_for_rebuild_and_for_paint() {
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let ctx = harness.build_context(&env);
+        let id = ElementId::new();
+        let hovered = InteractionBindings::builder(&ctx, id)
+            .hovered()
+            .build()
+            .hovered
+            .unwrap();
+        let _ = harness.registry.drain_all();
+
+        hovered.set(true);
+        let (rebuild, paint) = harness.registry.drain_all();
+        assert!(rebuild.contains(&id));
+        assert!(paint.contains(&id));
+
+        hovered.set(true);
+        let (rebuild, paint) = harness.registry.drain_all();
+        assert!(rebuild.is_empty() && paint.is_empty(), "an equal write");
+
+        harness.registry.mark_dirty(id);
+        hovered.set(false);
+        let (_, paint) = harness.registry.drain_all();
+        assert!(paint.contains(&id), "behind a pending rebuild mark");
+    }
+
+    // No control paints from `focused`: it guards keyboard activation and
+    // feeds the accessibility node, while the focus ring is painted from
+    // `focus_visible`. A focus write rebuilds the owner and leaves the
+    // repaint boundaries above it replaying.
+    #[test]
+    fn a_focus_write_marks_the_owner_for_rebuild_only() {
+        let env = Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let ctx = harness.build_context(&env);
+        let id = ElementId::new();
+        let bindings = InteractionBindings::builder(&ctx, id)
+            .focused()
+            .focus_visible()
+            .build();
+        let _ = harness.registry.drain_all();
+
+        bindings.focused.unwrap().set(true);
+        let (rebuild, paint) = harness.registry.drain_all();
+        assert!(rebuild.contains(&id));
+        assert!(!paint.contains(&id), "nothing paints from focus");
+
+        bindings.focus_visible.unwrap().set(true);
+        let (rebuild, paint) = harness.registry.drain_all();
+        assert!(rebuild.contains(&id));
+        assert!(paint.contains(&id), "the focus ring is painted");
     }
 
     #[test]

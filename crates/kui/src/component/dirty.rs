@@ -75,9 +75,11 @@
 ///   stroke colour). Skipping rebuild + layout drops the per-tick cost to
 ///   the paint cache invalidation alone.
 ///
-/// `Rebuild` is the maximum / dominating kind: if an element accumulates
-/// both a `Rebuild` mark and a `Paint` mark in the same frame, the
-/// `Rebuild` mark wins because it conservatively implies paint.
+/// An element that accumulates both a `Rebuild` mark and a `Paint` mark in
+/// the same frame is served by both. A rebuild paints the element itself but
+/// sets no paint aggregate on its ancestors, so after a rebuild that reports
+/// no change the `Paint` mark is what a repaint boundary above the element
+/// reads (see `DirtyRegistry::mark_rebuild_and_paint`).
 ///
 /// (`Layout` is reserved as a future variant in [[adr-008-unify-request-a-frame]]'s
 /// companion plan; for now the implemented fast path is `Paint` only.)
