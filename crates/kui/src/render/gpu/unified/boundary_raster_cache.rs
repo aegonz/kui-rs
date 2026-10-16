@@ -1191,6 +1191,17 @@ mod snapshot_pixel_tests {
         assert_eq!(moved(1.0, 0.5, 2.0), None);
         assert_eq!(moved(1.0, 1.5, 2.0), None);
         assert_eq!(moved(1.0, -1.0, 2.0), Some([40.0, 16.0]));
+        // The move is counted in physical pixels at every scale. At one and
+        // a half, two logical pixels are three physical ones and four are
+        // six; the snapshot begins at (28, 12).
+        assert_eq!(moved(2.0, 0.0, 1.5), None);
+        assert_eq!(moved(0.0, -2.0, 1.5), None);
+        assert_eq!(moved(4.0, -4.0, 1.5), Some([34.0, 6.0]));
+        // At three, an odd logical move is an odd physical one; the
+        // snapshot begins at (58, 28).
+        assert_eq!(moved(1.0, 0.0, 3.0), None);
+        assert_eq!(moved(2.0, -1.0, 3.0), None);
+        assert_eq!(moved(2.0, -2.0, 3.0), Some([64.0, 22.0]));
     }
 }
 
