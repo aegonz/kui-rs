@@ -7,12 +7,12 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::component::{AnyView, View};
 use crate::environment::{AnyThemeController, ThemeController};
+use crate::event::wake_queue::HostSendError;
 use crate::event::{AppCommand, AppCommandTx};
 use crate::scene::SceneId;
 use crate::view_host::ViewFactory;
@@ -712,8 +712,8 @@ impl WindowController {
 
     fn send_command(&self, command: AppCommand) -> Result<(), WindowError> {
         self.command_tx.send(command).map_err(|error| match error {
-            TrySendError::Full(_) => WindowError::CommandQueueFull,
-            TrySendError::Closed(_) => WindowError::CommandChannelClosed,
+            HostSendError::Full => WindowError::CommandQueueFull,
+            HostSendError::Closed => WindowError::CommandChannelClosed,
         })
     }
 }

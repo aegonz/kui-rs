@@ -1740,6 +1740,7 @@ dependencies = [
  "accesskit_winit",
  "arboard",
  "arc-swap",
+ "block2 0.6.2",
  "bytemuck",
  "cosmic-text",
  "criterion",
@@ -1751,8 +1752,11 @@ dependencies = [
  "lru",
  "lyon_tessellation",
  "objc2 0.5.2",
+ "objc2 0.6.4",
  "objc2-app-kit 0.2.2",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.2.2",
+ "objc2-foundation 0.3.2",
  "parking_lot",
  "pollster",
  "profiling",
@@ -1841,6 +1845,11 @@ version = "0.32.1"
 dependencies = [
  "kui-frame",
  "libc",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
  "serde",
 ]
 
@@ -2300,6 +2309,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
 ]
 
 [[package]]
@@ -2412,6 +2422,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags 2.11.1",
+ "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-core-foundation",
 ]

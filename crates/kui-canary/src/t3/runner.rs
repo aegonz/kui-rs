@@ -49,6 +49,14 @@ const CLIENT_APP_FONT: &str = "JetBrainsMono Nerd Font";
 
 const WARMUP: Duration = Duration::from_secs(1);
 const OCCLUSION_LIMIT: Duration = Duration::from_secs(5);
+/// How long a display-move run waits for the window to reach its
+/// destination display, from the end of the warm-up.
+const MOVE_LIMIT: Duration = Duration::from_secs(10);
+/// How long the window's link must keep ticking at the destination's period
+/// before a display-move run measures: six ticks at 60 Hz, so a link that
+/// reported the destination's frame time once and went back to its old
+/// cadence has overwritten that reading by then.
+const MOVE_HOLD: Duration = Duration::from_millis(100);
 const SESSION_WAIT: Duration = Duration::from_secs(20);
 const IDLE_BEFORE_TRIAL: Duration = Duration::from_secs(10);
 const PRIMARY_KIND: &str = "canary_primary";
@@ -61,8 +69,12 @@ pub struct T3Config {
     pub script: T3Script,
     /// LowLatency120Hz (Immediate on ProMotion) or Balanced (Fifo).
     pub profile: LatencyProfile,
-    /// The panel's refresh rate as the owner declares it (120 internal, 60 external).
+    /// The refresh rate of the display the window opens on, as the owner declares it (120 internal, 75 external on the owner's rig).
     pub refresh_hz: u32,
+    /// The display-move runs: the refresh rate of the display the owner
+    /// drags the window onto. The measured interval starts once the
+    /// window's link has ticked at that rate for 100 ms in a row.
+    pub expect_move_to: Option<u32>,
     /// Measured interval after a 1 s warm-up.
     pub duration: Duration,
     /// Run the 2x-cores loaded-host spinners.
@@ -309,6 +321,22 @@ fn measure(
         .loaded_host
         .then(|| LoadedHost::start(default_threads()));
     let loaded_threads = load.as_ref().map_or(0, LoadedHost::threads);
+    // The display-move runs: measure only on the destination.
+    // The stimuli already run, so the link ticks while the owner drags.
+    if let Some(hz) = inputs.config.expect_move_to {
+        let moved = wait_for_move(&primary_timings, hz, MOVE_LIMIT, Instant::now, || {
+            windows_open(&inputs.app_exited, primary_id, secondary_id)
+        });
+        if let Err(error) = moved {
+            stop.store(true, Ordering::Release);
+            for worker in workers {
+                let _ = worker.join();
+            }
+            let _ = script.join();
+            drop(load);
+            return Err(error);
+        }
+    }
     let (present_baseline, baseline_metrics) = aligned_baseline();
     let mut sampler = MetricsSampler::starting_at(baseline_metrics);
     let started = Instant::now();
@@ -327,7 +355,8 @@ fn measure(
             }
             log.poll(&primary_timings);
             sampler.poll()?;
-            Ok(log.occluded_for(OCCLUSION_LIMIT))
+            Ok(log.occluded_for(OCCLUSION_LIMIT)
+                || primary_timings.occluded_for(Instant::now(), OCCLUSION_LIMIT))
         },
     );
     // One instant ends the interval, before the stimuli stop: the rates'
@@ -395,6 +424,71 @@ fn run_interval(
         }
         if started.elapsed() >= duration {
             return Ok(IntervalEnd::Elapsed);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Wait until the primary window's link has ticked at `hz`'s period, within
+/// 1%, for [`MOVE_HOLD`] in a row: the window reached the destination
+/// display of a display-move run, and its link runs at that display's rate.
+///
+/// A CV window's registration follows it onto the destination's link, and
+/// a view link re-requests the destination's maximum (O6), so either link
+/// then ticks at that display's period. One reading proves nothing: a view
+/// link's first tick on a new display reports that display's frame time
+/// whether or not its re-request takes effect. A link that kept the old
+/// display's range ticks at its old cadence from the next callback on
+/// (60 Hz for the 75 Hz display's range on the 120 Hz panel), which ends
+/// the hold, and the run fails with that rate. A link that stays on the old
+/// display fails with the old display's rate. A reading that matches when
+/// `limit` runs out still gets its hold.
+///
+/// Only a tick's own period counts ([`WindowTimings::link_period`]). A
+/// produced frame's does not: every move event sets the scheduler's period
+/// from the destination monitor, whether or not the link followed.
+///
+/// The hold and `limit` are measured on `now`'s clock ([`Instant::now`] in a
+/// run), read once per poll, after `open`.
+fn wait_for_move(
+    timings: &WindowTimings,
+    hz: u32,
+    limit: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut open: impl FnMut() -> bool,
+) -> Result<()> {
+    let target = Duration::from_secs(1) / hz.max(1);
+    let deadline = now() + limit;
+    let mut matched_since = None;
+    loop {
+        if !open() {
+            bail!("the window closed before it reached the {hz} Hz display");
+        }
+        let at = now();
+        let period = timings.link_period();
+        if period.is_some_and(|period| period.abs_diff(target) <= target / 100) {
+            let since = *matched_since.get_or_insert(at);
+            if at.duration_since(since) >= MOVE_HOLD {
+                return Ok(());
+            }
+        } else {
+            matched_since = None;
+            if at >= deadline {
+                let kept = period.map_or_else(
+                    || "its link has not ticked".to_owned(),
+                    |period| {
+                        format!(
+                            "its link last ticked at {:.1} Hz",
+                            1.0 / period.as_secs_f64()
+                        )
+                    },
+                );
+                bail!(
+                    "the window did not reach a {hz} Hz display within {} s: {kept}. \
+                     Drag it onto that display within the first 5 s of the run",
+                    limit.as_secs()
+                );
+            }
         }
         thread::sleep(Duration::from_millis(1));
     }
@@ -739,7 +833,7 @@ fn build_report(
     };
     let extras = WindowedExtras {
         latency_profile: ProfileName::from(config.profile),
-        declared_refresh_hz: config.refresh_hz,
+        declared_refresh_hz: config.expect_move_to.unwrap_or(config.refresh_hz),
         duration_ms: millis(outcome.duration),
         loaded_host_threads: outcome.loaded_threads,
         presented_per_s_milli: per_second_milli(slots.frames_presented, outcome.duration),
@@ -768,6 +862,8 @@ fn build_report(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     fn config(script: T3Script) -> T3Config {
@@ -775,10 +871,198 @@ mod tests {
             script,
             profile: LatencyProfile::LowLatency120Hz,
             refresh_hz: 120,
+            expect_move_to: None,
             duration: Duration::from_secs(1),
             loaded_host: false,
             weights: ReplicaWeights::default(),
         }
+    }
+
+    /// The scheduler's frame for `slot`, which began at `begin` and lasts `period`.
+    fn frame_info(slot: u64, begin: Instant, period: Duration) -> kui_frame::FrameInfo {
+        kui_frame::FrameInfo {
+            slot: kui_frame::SlotIndex(slot),
+            begin,
+            now: begin,
+            target: begin + period,
+            deadline: begin + period,
+            period,
+            kind: kui_frame::FrameKind::Content,
+        }
+    }
+
+    /// A hub whose link ticks at `period`, with one frame produced on it.
+    fn linked_hub(period: Duration) -> Arc<WindowTimings> {
+        let hub = Arc::new(WindowTimings::new(WindowSessionId::next(), period, 8));
+        let begin = Instant::now();
+        hub.note_produced_in_slot(&frame_info(0, begin, period), begin, false);
+        hub.note_link_tick(begin, period);
+        hub
+    }
+
+    /// The clock a display-move test passes to [`wait_for_move`]: each
+    /// reading is [`SteppedClock::STEP`] after the last. Its time moves only
+    /// with the polls, so a test thread that is descheduled between polls
+    /// (other builds share the machine) cannot complete a hold before the
+    /// test changes the link's period.
+    struct SteppedClock(Cell<Instant>);
+
+    impl SteppedClock {
+        const STEP: Duration = Duration::from_millis(10);
+
+        fn new() -> Self {
+            Self(Cell::new(Instant::now()))
+        }
+
+        /// Move one step on and read the clock.
+        fn read(&self) -> Instant {
+            let at = self.0.get() + Self::STEP;
+            self.0.set(at);
+            at
+        }
+
+        /// The latest reading.
+        fn last(&self) -> Instant {
+            self.0.get()
+        }
+    }
+
+    /// [`wait_for_move`] to a 120 Hz display, on a [`SteppedClock`].
+    fn wait_stepped(
+        hub: &WindowTimings,
+        limit: Duration,
+        open: impl FnMut() -> bool,
+    ) -> Result<()> {
+        let clock = SteppedClock::new();
+        wait_for_move(hub, 120, limit, || clock.read(), open)
+    }
+
+    #[test]
+    fn a_display_move_run_starts_once_the_link_ticks_at_the_destination() {
+        let hub = linked_hub(Duration::from_nanos(16_666_667));
+        hub.note_link_tick(Instant::now(), Duration::from_nanos(8_333_333));
+        let clock = SteppedClock::new();
+        let ticked = clock.last();
+        let limit = Duration::from_millis(500);
+        wait_for_move(&hub, 120, limit, || clock.read(), || true).expect("moved");
+        let held = clock.last() - ticked;
+        assert!(held >= MOVE_HOLD, "the period held first: {held:?}");
+        assert!(held < limit, "the run started once it held: {held:?}");
+    }
+
+    /// The hold restarts with each run of matching readings: a link that
+    /// left the destination's period and came back holds it anew.
+    #[test]
+    fn a_display_move_run_holds_the_period_from_its_latest_return() {
+        let hub = linked_hub(Duration::from_nanos(16_666_667));
+        hub.note_link_tick(Instant::now(), Duration::from_nanos(8_333_333));
+        let clock = SteppedClock::new();
+        let started = clock.last();
+        let mut polls = 0;
+        let mut returned = None;
+        wait_for_move(
+            &hub,
+            120,
+            Duration::from_secs(5),
+            || clock.read(),
+            || {
+                polls += 1;
+                if polls == 3 {
+                    hub.note_link_tick(Instant::now(), Duration::from_nanos(16_666_667));
+                }
+                if returned.is_none() && clock.last() - started >= MOVE_HOLD * 3 / 2 {
+                    hub.note_link_tick(Instant::now(), Duration::from_nanos(8_333_333));
+                    returned = Some(clock.last());
+                }
+                true
+            },
+        )
+        .expect("moved");
+        let returned = returned.expect("the link came back to the destination's period");
+        assert!(
+            clock.last() - returned >= MOVE_HOLD,
+            "the hold counted from the link's first visit"
+        );
+    }
+
+    /// A move that completes as the limit runs out is not failed for it.
+    #[test]
+    fn a_display_move_run_lets_a_match_at_the_limit_finish_its_hold() {
+        let hub = linked_hub(Duration::from_nanos(8_333_333));
+        wait_stepped(&hub, Duration::ZERO, || true).expect("moved");
+    }
+
+    /// A view link's first tick on a faster display reports that display's
+    /// frame time whether or not its re-request takes effect. A link that
+    /// kept the old display's range ticks at its old cadence from the next
+    /// callback on (60 Hz for the 75 Hz display's range on the 120 Hz
+    /// panel), and the run must fail with that rate.
+    #[test]
+    fn a_display_move_run_fails_when_the_link_falls_back_after_one_tick() {
+        let hub = linked_hub(Duration::from_nanos(16_666_667));
+        hub.note_link_tick(Instant::now(), Duration::from_nanos(8_333_333));
+        let mut polls = 0;
+        let error = wait_stepped(&hub, Duration::from_millis(300), || {
+            polls += 1;
+            if polls == 3 {
+                hub.note_link_tick(Instant::now(), Duration::from_nanos(16_666_667));
+            }
+            true
+        })
+        .expect_err("the link fell back to its old cadence");
+        let text = error.to_string();
+        assert!(text.contains("did not reach a 120 Hz display"), "{text}");
+        assert!(text.contains("60.0 Hz"), "{text}");
+    }
+
+    #[test]
+    fn a_display_move_run_fails_when_the_window_stays_on_its_display() {
+        let hub = linked_hub(Duration::from_nanos(16_666_667));
+        let error = wait_stepped(&hub, Duration::from_millis(20), || true).expect_err("no move");
+        let text = error.to_string();
+        assert!(text.contains("did not reach a 120 Hz display"), "{text}");
+        assert!(text.contains("60.0 Hz"), "{text}");
+    }
+
+    /// A move onto another display sets the scheduler's period from the
+    /// monitor, so a frame produced before the next tick carries the
+    /// destination's period while the link still ticks on the old display.
+    #[test]
+    fn a_display_move_run_does_not_take_a_produced_frames_period_for_the_links() {
+        let old = Duration::from_nanos(16_666_667);
+        let hub = linked_hub(old);
+        let produced_at = Instant::now();
+        hub.note_produced_in_slot(
+            &frame_info(1, produced_at, Duration::from_nanos(8_333_333)),
+            produced_at,
+            false,
+        );
+        let error = wait_stepped(&hub, Duration::from_millis(20), || true)
+            .expect_err("the link still ticks on the old display");
+        let text = error.to_string();
+        assert!(text.contains("did not reach a 120 Hz display"), "{text}");
+        assert!(text.contains("60.0 Hz"), "{text}");
+    }
+
+    /// Neither the hub's seed nor a produced frame is a link tick.
+    #[test]
+    fn a_display_move_run_does_not_start_before_the_link_ticks() {
+        let destination = Duration::from_nanos(8_333_333);
+        let hub = WindowTimings::new(WindowSessionId::next(), destination, 8);
+        let begin = Instant::now();
+        hub.note_produced_in_slot(&frame_info(0, begin, destination), begin, false);
+        let error =
+            wait_stepped(&hub, Duration::from_millis(20), || true).expect_err("no link tick yet");
+        let text = error.to_string();
+        assert!(text.contains("did not reach a 120 Hz display"), "{text}");
+        assert!(text.contains("its link has not ticked"), "{text}");
+    }
+
+    #[test]
+    fn a_display_move_run_stops_when_the_window_closes() {
+        let hub = linked_hub(Duration::from_nanos(16_666_667));
+        let error = wait_stepped(&hub, Duration::from_secs(10), || false).expect_err("closed");
+        assert!(error.to_string().contains("closed before"), "{error}");
     }
 
     #[test]

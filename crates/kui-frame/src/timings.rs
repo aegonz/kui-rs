@@ -217,9 +217,8 @@ pub struct FrameTimings {
     pub frame_id: u64,
     /// The scheduler's `SlotIndex` of the slot this frame was produced for.
     pub slot_index: u64,
-    /// The frame's link slot start, V(k), as a stamp (`0` = none). With the
-    /// V1 deadline grid this is the grid tick; display-link-host makes it the
-    /// display link's timestamp.
+    /// The frame's link slot start, V(k), as a stamp (`0` = none): the
+    /// display link's timestamp, or the grid tick for a grid-driven window.
     pub link_timestamp: u64,
     /// The frame's link target, V(k+1), as a stamp (`0` = none).
     pub link_target: u64,

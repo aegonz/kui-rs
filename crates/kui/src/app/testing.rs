@@ -217,6 +217,7 @@ pub struct LoopHarness {
     runtime: tokio::runtime::Runtime,
     /// `None` once [`Self::close`] dropped it.
     events: Option<WindowEventTx>,
+    session_id: WindowSessionId,
     wake: Arc<WakeSlot>,
     scheduler: Arc<SchedulerBinding>,
     probe: Arc<LoopProbe>,
@@ -244,7 +245,8 @@ impl LoopHarness {
             ViewContainer::new(view, runtime.handle().clone(), Arc::clone(&config.wake));
         let scheduler = Arc::clone(container.scheduler());
         let (events, event_rx) = create_window_channel();
-        let (control, _control_rx) = create_control_channels();
+        let (control, _control_rx) =
+            create_control_channels(Arc::new(crate::event::wake_queue::NoHost));
         let presented = Arc::new(Mutex::new(Vec::new()));
         let transient_skips = Arc::new(AtomicU32::new(0));
         let present_gate = Arc::new(PresentGate::default());
@@ -301,6 +303,7 @@ impl LoopHarness {
         Self {
             runtime,
             events: Some(events),
+            session_id,
             wake: config.wake,
             scheduler,
             probe,
@@ -344,6 +347,12 @@ impl LoopHarness {
     /// loop.
     pub fn scheduler(&self) -> &Arc<SchedulerBinding> {
         &self.scheduler
+    }
+
+    /// The window's session id: the key of its `metrics` hub
+    /// (`kui::metrics::window_timings`) while the loop runs.
+    pub const fn session_id(&self) -> WindowSessionId {
+        self.session_id
     }
 
     /// Skip the next `count` presents transiently, as a lost or outdated

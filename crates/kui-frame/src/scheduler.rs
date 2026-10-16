@@ -1159,6 +1159,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_after_the_link_stopped_does_not_restart_it() {
+        // A source that ticks from an OS callback can deliver a tick after
+        // the host stopped it (`VsyncSource::stop`). Only demand asks for
+        // the link: the late tick must not, and it must leave nothing to
+        // produce or to wait for.
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        for n in 1..=3 {
+            s.observe(tick(v + T * n));
+        }
+        assert!(!s.wants_link(), "2 idle slots stop the link");
+        for n in 4..=5 {
+            s.observe(tick(v + T * n));
+            assert!(!s.wants_link(), "tick {n} restarted the stopped link");
+            assert_eq!(s.step(v + T * n), Decision::Idle);
+        }
+        // Demand still restarts it, as it does with no late tick.
+        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        assert!(s.wants_link());
+    }
+
+    #[test]
     fn a_period_change_on_a_stopped_link_keeps_the_produced_slot() {
         // A caret blinks on a stopped link (WaitUntil registrations do not
         // restart it), so its frames take extrapolated slots. A new period

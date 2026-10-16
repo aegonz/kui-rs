@@ -34,7 +34,10 @@
 //! - a lane request signals only on its clear-to-pending edge, so a notify
 //!   storm costs one demand wake per slot, none while occluded, and the
 //!   registry's pending request is demand on the next wake of any kind;
-//! - window focus reaches the frame step's activity;
+//! - window focus reaches the frame step's activity, and so do the OS flags
+//!   (Low Power, Reduce Motion; V1-D17);
+//! - with `metrics`, every link tick the loop takes and every occlusion
+//!   change reaches the window's hub (V1-D21);
 //! - an overrunning loop (every step longer than its slot) still sees
 //!   shutdown and a closed event channel.
 //!
@@ -1884,6 +1887,142 @@ fn window_focus_reaches_the_frame_step() {
         "the frame step fires under the window's activity: an ambient pulse pauses outside the key window"
     );
     assert!(key_again >= 4, "focus resumes the pulse: {key_again}");
+}
+
+/// An Ambient Paint registration that logs the loop's clock at each firing
+/// and keeps running (`Continue`), so only the activity policy paces it.
+fn ambient_registration(run: &Manual) -> (FrameRegistration, Arc<Mutex<Vec<Instant>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (sink, clock) = (Arc::clone(&log), Arc::clone(&run.clock));
+    let parks = run.harness.probe().parks;
+    let registration =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Ambient, None, move |_| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(clock.now());
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    (registration, log)
+}
+
+/// How often the registration behind `log` fires while `run` steps `ms`.
+fn firings_over(run: &mut Manual, log: &Mutex<Vec<Instant>>, ms: u32) -> usize {
+    let count = || log.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let before = count();
+    run.steps(ms);
+    count() - before
+}
+
+/// V1-D17: Low Power and Reduce Motion reach the frame step as
+/// `OsActivityChanged`, with no other demand. Low Power halves an ambient
+/// registration's rate and Reduce Motion pauses it (ADR-047 O1, ADR-046
+/// decision 20(b)); clearing both restores the rate.
+#[test]
+fn the_os_activity_flags_reach_the_frame_step() {
+    const WINDOW_MS: u32 = 720;
+    let os = |low_power, reduce_motion| WindowEvent::OsActivityChanged {
+        low_power,
+        reduce_motion,
+    };
+    let mut run = Manual::start(Box::new(empty));
+    let (_registration, log) = ambient_registration(&run);
+    let full = firings_over(&mut run, &log, WINDOW_MS);
+    run.send(os(true, false));
+    let low_power = firings_over(&mut run, &log, WINDOW_MS);
+    run.send(os(true, true));
+    let reduced = firings_over(&mut run, &log, WINDOW_MS);
+    run.send(os(false, false));
+    let restored = firings_over(&mut run, &log, WINDOW_MS);
+    run.harness.shutdown();
+    eprintln!(
+        "ambient firings over {WINDOW_MS} ms: {full}, Low Power {low_power}, \
+         Reduce Motion {reduced}, restored {restored}"
+    );
+    assert!(
+        full >= 12,
+        "an ambient registration runs in the key window: {full}"
+    );
+    assert!(
+        low_power >= 6 && low_power * 3 <= full * 2,
+        "Low Power halves the ambient rate: {low_power} of {full}"
+    );
+    assert_eq!(reduced, 0, "Reduce Motion pauses an ambient registration");
+    assert!(restored >= 12, "clearing the flags restores it: {restored}");
+}
+
+/// The window's `metrics` hub.
+#[cfg(feature = "metrics")]
+fn hub(run: &Manual) -> Arc<kui::metrics::WindowTimings> {
+    kui::metrics::window_timings(run.harness.session_id())
+        .expect("the window task registers its hub")
+}
+
+/// V1-D21: every link tick the loop takes reaches the link-slot accountant,
+/// also one that produces no frame. An idle window's next produce would
+/// otherwise be the first to carry a new display's period. The hub's one
+/// link-tick recorder feeds the accountant and keeps the tick's period,
+/// which `link_period` reads back here.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_link_tick_without_a_produce_reaches_the_metrics_hub() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let hub = hub(&run);
+    assert_eq!(hub.link_period(), Some(PERIOD), "the startup ticks' period");
+    let frames = run.harness.probe().frames.len();
+    let moved = Duration::from_micros(13_338);
+    let at = run.now();
+    run.harness.tick(LinkTick {
+        timestamp: at,
+        target: at + moved,
+        period: moved,
+    });
+    let state = run.harness.settle(SETTLE);
+    assert_eq!(
+        state.frames.len(),
+        frames,
+        "an idle window produces nothing for a tick: {:?}",
+        &state.frames[frames..]
+    );
+    assert_eq!(
+        hub.link_period(),
+        Some(moved),
+        "the tick, not a produce, carried the period"
+    );
+    run.harness.shutdown();
+}
+
+/// The window task reports OS occlusion to its hub on the loop's clock,
+/// because an occluded window produces no frame that could (the canary's
+/// T3 fail-fast reads it).
+#[cfg(feature = "metrics")]
+#[test]
+fn occlusion_reaches_the_metrics_hub() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8);
+    let hub = hub(&run);
+    let limit = Duration::from_secs(5);
+    let occluded_at = run.now();
+    assert!(!hub.occluded_for(occluded_at + limit, limit), "visible");
+    run.send(WindowEvent::Occluded { occluded: true });
+    run.steps(40);
+    assert!(
+        !hub.occluded_for(occluded_at + limit - Duration::from_millis(1), limit),
+        "not yet for the whole limit"
+    );
+    assert!(
+        hub.occluded_for(occluded_at + limit, limit),
+        "measured from the event, on the loop's clock"
+    );
+    run.send(WindowEvent::Occluded { occluded: false });
+    assert!(
+        !hub.occluded_for(occluded_at + Duration::from_mins(1), limit),
+        "exposure clears it"
+    );
+    run.harness.shutdown();
 }
 
 /// Every sample reads 12 ms after the previous one, so every frame step

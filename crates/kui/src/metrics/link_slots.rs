@@ -34,8 +34,9 @@ use serde::Serialize;
 /// later slot is still attributed to its frame's produce slot.
 pub const SLOT_CLOSE_LAG: u64 = 2;
 
-/// Grid period used when a caller supplies a zero period: kui-frame's
-/// 120 Hz default, so the accountant and the scheduler share one value.
+/// Grid period used when a caller supplies a period below kui-frame's
+/// `MIN_PERIOD` (1 ms): kui-frame's 120 Hz default, so the accountant and
+/// the scheduler share one floor and one fallback.
 pub const DEFAULT_SLOT_PERIOD: Duration = kui_frame::vsync::DEFAULT_PERIOD;
 
 const OPEN_SLOTS: usize = SLOT_CLOSE_LAG as usize + 1;
@@ -100,8 +101,8 @@ pub struct LinkSlotAccountant {
 }
 
 impl LinkSlotAccountant {
-    /// An accountant with a `period` grid. A zero period falls back to
-    /// [`DEFAULT_SLOT_PERIOD`].
+    /// An accountant with a `period` grid. A period below kui-frame's
+    /// `MIN_PERIOD` (1 ms) falls back to [`DEFAULT_SLOT_PERIOD`].
     pub fn new(period: Duration) -> Self {
         Self {
             period: sanitize_period(period),
@@ -217,6 +218,33 @@ impl LinkSlotAccountant {
         self.anchor = Some((begin, index));
     }
 
+    /// A display-link tick at `timestamp` began a refresh of `period` (V1-D21).
+    ///
+    /// Between produces, the grid re-phases on the link's own ticks instead
+    /// of extrapolating from the last [`Self::anchor`]. The scheduler's
+    /// numbering is kept: before the first anchor a tick does nothing, and a
+    /// tick in the second half of an extrapolated slot starts the next one,
+    /// so tick jitter opens exactly one slot per tick.
+    pub fn note_link_tick(&mut self, timestamp: Instant, period: Duration) {
+        if !self.linked {
+            return;
+        }
+        let Some((anchor_at, _)) = self.anchor else {
+            return;
+        };
+        let grid_index = self.slot_of(timestamp);
+        let slot_ns = self.period.as_nanos();
+        let offset = timestamp.saturating_duration_since(anchor_at).as_nanos() % slot_ns;
+        let index = if offset * 2 >= slot_ns {
+            grid_index + 1
+        } else {
+            grid_index
+        };
+        self.advance_to(index);
+        self.period = sanitize_period(period);
+        self.anchor = Some((timestamp, index));
+    }
+
     /// Close every slot that ended at least [`SLOT_CLOSE_LAG`] slots before
     /// `now`, and return the counters.
     pub fn counters_at(&mut self, now: Instant) -> LinkSlotCounters {
@@ -297,12 +325,9 @@ const fn slot_position(index: u64) -> usize {
     (index % OPEN_SLOTS as u64) as usize
 }
 
-fn sanitize_period(period: Duration) -> Duration {
-    if period.is_zero() {
-        DEFAULT_SLOT_PERIOD
-    } else {
-        period
-    }
+/// The scheduler's own clamp, so the two grids can never differ in period.
+const fn sanitize_period(period: Duration) -> Duration {
+    kui_frame::vsync::sanitize_period(period)
 }
 
 #[cfg(test)]
@@ -532,5 +557,84 @@ mod tests {
         );
         assert_eq!(counters.slots_clean_skipped, 1);
         assert_eq!(counters.frames_presented, 0);
+    }
+
+    #[test]
+    fn a_link_tick_before_the_first_scheduler_anchor_is_ignored() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_link_tick(after(base, 7_000), Duration::from_millis(5));
+        assert_eq!(accountant.period(), PERIOD, "no scheduler numbering yet");
+    }
+
+    /// The loop notes a wake before any tick, and a wake alone starts the
+    /// accountant's own grid. That grid has no scheduler numbering either.
+    #[test]
+    fn a_link_tick_after_a_wake_but_before_the_first_anchor_is_ignored() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.note_wake(base);
+        accountant.note_link_tick(after(base, 7_000), Duration::from_millis(5));
+        assert_eq!(
+            accountant.period(),
+            PERIOD,
+            "the tick's period is not taken"
+        );
+        assert_eq!(
+            accountant.note_produced(after(base, 8_000)),
+            0,
+            "and the tick opened no slot"
+        );
+    }
+
+    #[test]
+    fn a_link_tick_rephases_the_grid_and_keeps_the_scheduler_numbering() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.anchor(kui_frame::SlotIndex(40), base, PERIOD);
+        // The link's phase is 7 ms into slot 40: past half a slot, so the
+        // tick opens slot 41.
+        accountant.note_link_tick(after(base, 7_000), PERIOD);
+        assert_eq!(accountant.note_produced(after(base, 8_000)), 41);
+        accountant.note_link_tick(after(base, 17_000), PERIOD);
+        assert_eq!(accountant.note_produced(after(base, 18_000)), 42);
+    }
+
+    #[test]
+    fn a_jittered_tick_opens_exactly_one_slot() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.anchor(kui_frame::SlotIndex(0), base, PERIOD);
+        for (expected, tick_us) in [(0_u64, 0_u64), (1, 10_300), (2, 19_800), (3, 30_100)] {
+            accountant.note_link_tick(after(base, tick_us), PERIOD);
+            assert_eq!(
+                accountant.note_produced(after(base, tick_us + 100)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn the_tick_period_replaces_the_grid_period() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.anchor(kui_frame::SlotIndex(0), base, PERIOD);
+        accountant.note_link_tick(after(base, 10_000), Duration::from_micros(8_333));
+        assert_eq!(accountant.period(), Duration::from_micros(8_333));
+    }
+
+    /// The scheduler clamps such a period to its default, so the accountant
+    /// must not count thousands of slots a millisecond against it.
+    #[test]
+    fn a_tick_period_below_the_schedulers_floor_falls_back_to_the_default() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.anchor(kui_frame::SlotIndex(0), base, PERIOD);
+        accountant.note_link_tick(after(base, 10_000), Duration::from_micros(999));
+        assert_eq!(accountant.period(), DEFAULT_SLOT_PERIOD);
+        assert_eq!(
+            LinkSlotAccountant::new(Duration::from_nanos(1)).period(),
+            DEFAULT_SLOT_PERIOD
+        );
     }
 }

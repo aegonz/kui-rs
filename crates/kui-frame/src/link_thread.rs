@@ -1,12 +1,18 @@
 //! The process-wide link thread (KUI v2 V1).
 //!
-//! One thread, `kui-link`, drives every window's [`VsyncSource`] and fires
-//! the one-shot deadlines a window's frame loop arms: the pointer late-latch
-//! L(k) and every other scheduler `WaitUntil`. tokio's timer rounds each
-//! deadline up to a whole millisecond (tokio `runtime/time/source.rs`,
-//! `deadline_to_tick`), which is MR-01's pacing error, so the frame path never
-//! waits on a tokio timer: the link thread calls the window's [`LinkSink`],
-//! and the sink wakes the window.
+//! One thread, `kui-link`, starts, stops and polls every window's
+//! [`VsyncSource`] and fires the one-shot deadlines a window's frame loop
+//! arms: the pointer late-latch L(k) and every other scheduler `WaitUntil`.
+//! tokio's timer rounds each deadline up to a whole millisecond (tokio
+//! `runtime/time/source.rs`, `deadline_to_tick`), which is MR-01's pacing
+//! error, so the frame path never waits on a tokio timer: the link thread
+//! calls the window's [`LinkSink`], and the sink wakes the window.
+//!
+//! On macOS a display link does not tick from this thread: a
+//! `ViewDisplayLink` ticks on the sibling `kui-link-rl` run loop
+//! (`LinkRunLoop`) and a `CvDisplayLink` on CoreVideo's own thread, each
+//! calling the window's [`LinkSink`] directly. `kui-link` only starts, stops
+//! and drops such a source, and still fires that window's deadlines.
 //!
 //! Precision: the thread parks on a condvar, then spins the last
 //! [`SPIN_TAIL`] to the earliest due instant with the registry unlocked.
@@ -35,18 +41,24 @@
 //! stale deadline without a fire, and without the spin tail unless the
 //! disarm lands inside it.
 //!
-//! Sources and sinks run on this thread with the registry locked. A sink must
-//! only record and notify (the window's `WakeSlot` does); calling a
-//! [`LinkHandle`] method from a source or a sink deadlocks. A removed
-//! registration is stopped and dropped with the registry unlocked, so a
-//! source's or sink's `Drop` may use a [`LinkHandle`]. A panic on the thread
-//! aborts the process, as release builds (`panic = "abort"`) do anyway: every
-//! window depends on this thread, so it must not die silently.
+//! A source's `start`, `stop`, `poll` and `set_period`, a polled source's
+//! tick and a sink's deadline run on this thread with the registry locked.
+//! A sink must only record and notify (the window's `WakeSlot` does);
+//! calling a [`LinkHandle`] method from a source or a sink deadlocks. A
+//! removed registration is stopped and dropped with the registry unlocked,
+//! so a source's or sink's `Drop` may use a [`LinkHandle`]. A panic on the
+//! thread aborts the process, as release builds (`panic = "abort"`) do
+//! anyway: every window depends on this thread, so it must not die silently.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::{LinkSink, VsyncSource};
+
+#[cfg(target_os = "macos")]
+mod cf_loop;
+#[cfg(target_os = "macos")]
+pub use cf_loop::LinkRunLoop;
 
 /// How long before a due instant the link thread stops parking and spins.
 pub const SPIN_TAIL: Duration = Duration::from_micros(200);
@@ -236,10 +248,12 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Aborts the process when the link thread unwinds. The panic hook has
-/// already printed the panic; without this, a dev build would leave every
-/// window waiting on a dead thread.
-struct AbortOnPanic;
+/// Aborts the process when the thread that holds it unwinds: the `kui-link`
+/// thread, and the CoreVideo control thread (`vsync::macos::cv_link`). The
+/// panic hook has already printed the panic; without this, a dev build would
+/// leave every window waiting on a dead thread, or drop every later link
+/// start and stop in silence.
+pub(crate) struct AbortOnPanic;
 
 impl Drop for AbortOnPanic {
     fn drop(&mut self) {
@@ -250,6 +264,10 @@ impl Drop for AbortOnPanic {
 }
 
 fn run(shared: &Shared) {
+    // ADR-047 rule 6: the link thread runs at user-interactive QoS. A failure
+    // keeps the default QoS, which `grid_ticks_arrive_on_a_user_interactive_thread`
+    // catches.
+    let _ = crate::qos::set_current_thread_user_interactive();
     let mut state = lock(&shared.state);
     // The timer leeway `park` allows for, as a fraction of a timed wait.
     let mut stretch = INITIAL_STRETCH;
@@ -779,5 +797,41 @@ mod tests {
             "shutting the thread down stops a running source"
         );
         drop(handle);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod qos_tests {
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
+    use std::time::Duration;
+
+    use super::{LinkControl, LinkThread};
+    use crate::{DeadlineGrid, LinkSink, LinkTick};
+
+    struct QosProbe(Mutex<Option<mpsc::Sender<bool>>>);
+
+    impl LinkSink for QosProbe {
+        fn tick(&self, _tick: LinkTick) {
+            let interactive = crate::qos::current_thread_is_user_interactive();
+            let sender = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(sender) = sender {
+                let _ = sender.send(interactive);
+            }
+        }
+    }
+
+    #[test]
+    fn grid_ticks_arrive_on_a_user_interactive_thread() {
+        let (tx, rx) = mpsc::channel();
+        let probe: Arc<dyn LinkSink> = Arc::new(QosProbe(Mutex::new(Some(tx))));
+        let grid = DeadlineGrid::new(Duration::from_millis(2), Arc::clone(&probe));
+        let thread = LinkThread::spawn("kui-link-test-qos");
+        let handle = thread.register(Box::new(grid), probe);
+        handle.start();
+        let interactive = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a grid tick within 2 s");
+        handle.stop();
+        assert!(interactive, "the link thread runs at user-interactive QoS");
     }
 }

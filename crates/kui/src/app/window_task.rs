@@ -66,6 +66,7 @@ use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 use super::frame_step::{FrameStep, FrameStepParts, StepOutcome, WindowHost};
 use super::render_thread::{RenderThread, RenderTimings};
 use super::wake::{WakeReason, WakeSlot};
+use super::window_activity::os_flags_after;
 
 /// Configuration for creating a [`WindowTask`].
 ///
@@ -797,6 +798,9 @@ impl WindowTask {
             && let Some(tick) = self.wake.take_link()
         {
             self.scheduler.observe(SchedulerEvent::Link(tick));
+            // V1-D21: the link-slot accountant re-phases on the link's own ticks.
+            #[cfg(feature = "metrics")]
+            self.timings.note_link_tick(tick.timestamp, tick.period);
         }
         let mut lanes = reasons.lanes();
         if reasons.contains(WakeReason::RETRY) {
@@ -1071,6 +1075,9 @@ impl WindowTask {
                     occluded,
                     ..self.activity
                 });
+                // The T3 fail-fast reads this (MOD-14).
+                #[cfg(feature = "metrics")]
+                self.timings.note_occluded(now, occluded);
                 if occluded {
                     self.step.clear_consumed_input();
                     #[cfg(feature = "metrics")]
@@ -1101,6 +1108,15 @@ impl WindowTask {
                     self.low_latency,
                     safe_for_immediate,
                 ));
+            }
+            WindowEvent::OsActivityChanged {
+                low_power,
+                reduce_motion,
+            } => {
+                // V1-D17: the ambient policy and the scheduler read these.
+                if let Some(next) = os_flags_after(self.activity, low_power, reduce_motion) {
+                    self.set_activity(next);
+                }
             }
             WindowEvent::Input(ref input) => {
                 match input {

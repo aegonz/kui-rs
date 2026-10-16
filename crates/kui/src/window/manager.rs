@@ -5,8 +5,9 @@
 //! between kui's [`WindowId`] and winit's native window identifiers.
 
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::time::Duration;
 
 use winit::window::Window;
 
@@ -52,6 +53,17 @@ pub(crate) struct WindowEntry {
     /// log messages so we only log on actual capability changes rather than
     /// on every `Moved` event.
     pub last_display_info: RefCell<Option<DisplayInfo>>,
+
+    /// The frame interval the window task last got from the host: the one
+    /// its scheduler was created with, then each `FrameIntervalChanged`
+    /// that was delivered. An unchanged interval is not sent again.
+    pub last_frame_interval: Cell<Option<Duration>>,
+
+    /// Keeps a CV-driven window's shared CVDisplayLink registration on the
+    /// display the window is on; `None` for the NSView link and the grid.
+    /// `create_window` sets it (in `window_vsync`), and `window_event` calls
+    /// it.
+    pub vsync_follower: Option<crate::app::vsync_select::DisplayFollower>,
 }
 
 /// Manages all open windows and their event channels.
@@ -114,6 +126,8 @@ impl WindowManager {
                 event_tx,
                 accessibility_adapter,
                 last_display_info: RefCell::new(None),
+                last_frame_interval: Cell::new(None),
+                vsync_follower: None,
             },
         );
         self.winit_to_id.insert(winit_id, id);
@@ -160,6 +174,11 @@ impl WindowManager {
     /// Returns `true` if there are no windows registered.
     pub fn is_empty(&self) -> bool {
         self.windows.is_empty()
+    }
+
+    /// Every registered window entry.
+    pub fn entries(&self) -> impl Iterator<Item = &WindowEntry> {
+        self.windows.values()
     }
 }
 

@@ -79,6 +79,39 @@ objc2-foundation = { version = "0.2", features = [
     "NSURL",
     "NSData",
 ] }
+# KUI v2 V1: display link (kui-frame) and OS activity reads (kui). This
+# objc2 0.6 / 0.3 line coexists with the 0.5 / 0.2 line winit and accesskit
+# use; only raw pointers cross between them. Every package here is already
+# in Cargo.lock (arboard, wgpu-hal), so resolution stays offline.
+objc2-06 = { package = "objc2", version = "0.6.4" }
+objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+] }
+objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-quartz-core",
+    "NSAccessibility",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "CABase",
+    "CADisplayLink",
+    "CAFrameRateRange",
+] }
+block2-06 = { package = "block2", version = "0.6.2" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 criterion = "0.8"

@@ -10,19 +10,31 @@
 //! - [`ActivityPolicy`]: ambient caps and pauses (ADR-047 O1).
 //! - [`VsyncSource`] and the passive [`DeadlineGrid`] fallback, which the
 //!   process link thread ([`link_thread`]) polls; that thread also fires the
-//!   deadlines a frame loop arms. The macOS display links (`vsync::macos`)
-//!   land in the display-link-host plan. They and the thread-QoS module are
-//!   the only modules that may relax `unsafe_code` (denied here, not
-//!   forbidden).
+//!   deadlines a frame loop arms. The macOS display links live in
+//!   `vsync::macos`: `ViewDisplayLink` (the primary source) and the shared
+//!   per-display `CvDisplayLink` fallback, chosen by
+//!   `vsync::select_source`. `vsync::macos`, `link_thread::cf_loop` and
+//!   [`qos`] are the only modules that may relax `unsafe_code` (denied
+//!   here, not forbidden).
 //! - [`timings`]: the FrameTimings record types and their stamp clock.
 //!
 //! The crate depends only on `serde` (the timing records derive
-//! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]). Nothing
-//! that schedules reads a clock except [`SystemClock`], the grid's `start`
-//! and the link thread ([`link_thread`]); [`timings::timing_epoch`] reads
-//! `Instant::now` once, for stamps only. It has no feature that changes
-//! scheduling. The `testing` feature adds `ManualClock`, `ScriptedLink` and
-//! `LinkScript` for the T0 suite (`cargo test -p kui-frame`).
+//! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]), the objc2
+//! 0.6 line (`objc2`, `objc2-foundation`, `objc2-app-kit`,
+//! `objc2-quartz-core`) and `raw-window-handle` 0.6 for the display links.
+//! Nothing that schedules reads a clock except [`SystemClock`], the grid's
+//! `start`, the link thread ([`link_thread`]) and a CVDisplayLink callback
+//! whose `inNow` stamp carries no valid host time, which reads
+//! `host_now_ns` in its place (`vsync::macos::cv_link`). Three more reads
+//! schedule nothing: [`timings::timing_epoch`] reads `Instant::now` once,
+//! for stamps only; `vsync::macos::host_time` reads `CACurrentMediaTime`
+//! (`host_now_ns`) and, in `HostClock::sample`, `Instant::now`, to pair the
+//! two clocks; and each CVDisplayLink callback (`vsync::macos::cv_link`)
+//! reads `Instant::now` to see whether that pair is stale (a view-link tick
+//! compares its own timestamp with the pair's). The crate has no feature
+//! that changes scheduling. The `testing` feature adds `ManualClock`,
+//! `ScriptedLink` and `LinkScript` for the T0 suite
+//! (`cargo test -p kui-frame`).
 
 #![deny(unsafe_code)]
 

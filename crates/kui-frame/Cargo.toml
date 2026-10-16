@@ -24,6 +24,13 @@ serde.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 # pthread QoS for the render and link threads (V1-D16, ADR-047 rule 6).
 libc = "0.2.186"
+# The display link (V1-D05): the objc2 0.6 line and the window handle that
+# `ViewDisplayLink::new` borrows.
+objc2-06.workspace = true
+objc2-foundation-03.workspace = true
+objc2-app-kit-03.workspace = true
+objc2-quartz-core-03.workspace = true
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 kui-frame = { path = ".", features = ["testing"] }
