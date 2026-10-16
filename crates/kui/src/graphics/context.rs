@@ -11,9 +11,19 @@ use wgpu::{Adapter, Device, Features, Instance, Queue};
 
 use crate::text::TextSystem;
 
-/// Process-wide count of uncaptured wgpu errors observed by the handler
-/// installed in [`install_gpu_error_handlers`]. Diagnostic only —
-/// exposed so tests and debug tooling can assert the handler is live.
+/// Process-wide count of uncaptured wgpu errors seen by the handler
+/// [`GraphicsContext`] installs on its device
+/// ([`install_gpu_error_handlers`]).
+///
+/// The unified renderer reads it when a frame begins, and a count that
+/// moved since its last frame makes it drop what it retained for its
+/// boundaries: that frame's encoder may have been rejected, and with it
+/// the copies that fill the retained geometry and the passes that draw
+/// the raster snapshots. The handler must therefore stay installed on
+/// every device a renderer draws with; on a device whose handler was
+/// replaced the count does not move, and a rejected frame's geometry is
+/// replayed as if it had been filled. Tests and debug tooling also read
+/// the count to assert the handler is live.
 static GPU_UNCAPTURED_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Number of uncaptured wgpu errors observed since process start.
