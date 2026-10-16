@@ -397,6 +397,13 @@ pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u3
 /// retained geometry in such a frame, and composites the snapshot again in
 /// the next one that stands on whole pixels.
 ///
+/// The test is exact. A move that a sum of `f32` steps left a rounding error
+/// off whole pixels (ten steps of 0.1 px make 1.0000001) replays the
+/// geometry on every frame it stands there. A tolerance would composite the
+/// body up to that error from where its geometry is drawn, and a sharp edge
+/// that lies on a pixel's centre would take or leave that pixel against
+/// what the geometry draws; a replay costs time and never a wrong pixel.
+///
 /// The snapshot goes `origin` moved by that number of pixels. The number is
 /// read off the two bounds and rounded: neither needs to lie on the pixel
 /// grid, and the sum that moved one of them is not exact, so the corner of
@@ -1063,7 +1070,8 @@ mod snapshot_pixel_tests {
         );
     }
 
-    /// Any other move leaves no texel on a pixel, on either axis.
+    /// Any other move leaves no texel on a pixel, on either axis, however
+    /// close to whole pixels it lies.
     #[test]
     fn a_snapshot_is_not_composited_between_pixels() {
         let captured = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
@@ -1080,6 +1088,9 @@ mod snapshot_pixel_tests {
         assert_eq!(moved(30.0, 7.25, 1.0), None);
         assert_eq!(moved(30.25, 0.0, 2.0), None);
         assert_eq!(moved(f32::NAN, 0.0, 1.0), None);
+        let ten_tenths = (0..10).fold(0.0_f32, |sum, _| sum + 0.1);
+        assert_eq!(ten_tenths, 1.000_000_1);
+        assert_eq!(moved(30.0, ten_tenths, 1.0), None);
     }
 
     /// The bounds where the body stands are a rounded sum, so their corner
