@@ -345,7 +345,7 @@ fn path_stroke_reach(path: &PathPrimitive) -> f32 {
 /// `capture_bounds` ([`snapshot_bounds`]) begins at, in the frame the body
 /// was captured in: the pixel that holds the corner of those bounds moved
 /// up and left by [`GEOMETRY_REACH_PX`], the first one the body's
-/// antialiased edges can colour.
+/// antialiased edges can colour, or the one before it where that one is odd.
 ///
 /// A snapshot holds whole pixels of that frame. The capture pass draws the
 /// retained geometry moved by a whole number of pixels, so it samples the
@@ -355,8 +355,15 @@ fn path_stroke_reach(path: &PathPrimitive) -> f32 {
 /// coordinate has them) is rasterised on another grid than the frame's, and
 /// the composite, which samples between texels, shows every pixel mixed
 /// with its neighbour.
+///
+/// The GPU shades fragments in two-by-two quads that begin on the even
+/// pixels of the target, and a rounded rect's antialiased edge takes its
+/// width from how its distance to the edge changes across a quad. A
+/// snapshot that begins on an even pixel draws the body in the quads the
+/// frame draws it in, so its edges are the frame's wherever it is
+/// composited an even number of pixels from where it was captured.
 pub(super) fn snapshot_origin(capture_bounds: Rect, scale_factor: f32) -> [f32; 2] {
-    let first = |from: f32| (from * scale_factor - GEOMETRY_REACH_PX).floor();
+    let first = |from: f32| 2.0 * ((from * scale_factor - GEOMETRY_REACH_PX) / 2.0).floor();
     [first(capture_bounds.left()), first(capture_bounds.top())]
 }
 
@@ -874,7 +881,8 @@ mod snapshot_pixel_tests {
     use crate::style::{Color, Stroke};
 
     /// Bounds on the pixel grid are the snapshot's pixels as they are, with
-    /// the pixels an antialiased edge colours past them on every side.
+    /// the pixels an antialiased edge colours past them on every side, and
+    /// one more before them where the first of those is odd.
     #[test]
     fn bounds_on_whole_pixels_are_the_snapshot_s_pixels_and_their_edges() {
         assert_eq!(
@@ -882,35 +890,36 @@ mod snapshot_pixel_tests {
             "a rounded rect's quad reaches farthest"
         );
         let bounds = Rect::from_xywh(10.0, 5.0, 40.0, 30.0);
-        assert_eq!(snapshot_origin(bounds, 1.0), [8.0, 3.0]);
-        assert_eq!(snapshot_size(bounds, 1.0), (44, 34));
+        assert_eq!(snapshot_origin(bounds, 1.0), [8.0, 2.0]);
+        assert_eq!(snapshot_size(bounds, 1.0), (44, 35));
         assert_eq!(snapshot_origin(bounds, 2.0), [18.0, 8.0]);
         assert_eq!(snapshot_size(bounds, 2.0), (84, 64));
     }
 
     /// Bounds between pixels reach the pixel either side: the snapshot
     /// begins at the pixel that holds their first corner moved out by
-    /// [`GEOMETRY_REACH_PX`] and ends with the one that holds their last
-    /// moved out as far. Their own length and that reach rounded up is one
-    /// pixel short of that whenever both corners lie inside a pixel.
+    /// [`GEOMETRY_REACH_PX`], or at the even pixel before it, and ends with
+    /// the one that holds their last moved out as far. Their own length and
+    /// that reach rounded up is one pixel short of that whenever both
+    /// corners lie inside a pixel.
     #[test]
     fn bounds_between_pixels_take_every_pixel_they_reach() {
         // A stroke one pixel wide down x = 6: half a pixel either side.
         let stroke = Rect::from_xywh(5.5, 0.0, 1.0, 20.0);
-        assert_eq!(snapshot_origin(stroke, 1.0), [3.0, -2.0]);
-        assert_eq!(snapshot_size(stroke, 1.0), (6, 24));
+        assert_eq!(snapshot_origin(stroke, 1.0), [2.0, -2.0]);
+        assert_eq!(snapshot_size(stroke, 1.0), (7, 24));
 
         let quarter = Rect::from_xywh(60.25, 10.25, 20.0, 12.0);
         assert_eq!(snapshot_origin(quarter, 1.0), [58.0, 8.0]);
         assert_eq!(snapshot_size(quarter, 1.0), (25, 17));
         // At one and a half physical pixels: 90.375 to 120.375, and
         // 15.375 to 33.375.
-        assert_eq!(snapshot_origin(quarter, 1.5), [88.0, 13.0]);
-        assert_eq!(snapshot_size(quarter, 1.5), (35, 23));
+        assert_eq!(snapshot_origin(quarter, 1.5), [88.0, 12.0]);
+        assert_eq!(snapshot_size(quarter, 1.5), (35, 24));
 
         let left_of_the_origin = Rect::from_xywh(-3.5, -0.25, 2.0, 0.5);
-        assert_eq!(snapshot_origin(left_of_the_origin, 1.0), [-6.0, -3.0]);
-        assert_eq!(snapshot_size(left_of_the_origin, 1.0), (7, 6));
+        assert_eq!(snapshot_origin(left_of_the_origin, 1.0), [-6.0, -4.0]);
+        assert_eq!(snapshot_size(left_of_the_origin, 1.0), (7, 7));
     }
 
     /// Bounds with no extent still hold the pixels an edge drawn there can
@@ -918,8 +927,8 @@ mod snapshot_pixel_tests {
     #[test]
     fn a_snapshot_of_bounds_with_no_extent_holds_their_edges() {
         let point = Rect::from_xywh(7.0, 3.0, 0.0, 0.0);
-        assert_eq!(snapshot_origin(point, 1.0), [5.0, 1.0]);
-        assert_eq!(snapshot_size(point, 1.0), (4, 4));
+        assert_eq!(snapshot_origin(point, 1.0), [4.0, 0.0]);
+        assert_eq!(snapshot_size(point, 1.0), (5, 5));
     }
 
     /// A path's bounds are its points'. What it draws reaches half its
@@ -1084,7 +1093,7 @@ mod snapshot_pixel_tests {
         let captured = Rect::from_xywh(just_short_of_six, 0.0, 10.0, 10.0);
         let now = captured.translate(50.0, 0.0);
         let origin = snapshot_origin(captured, 1.0);
-        assert_eq!(origin, [3.0, -2.0]);
+        assert_eq!(origin, [2.0, -2.0]);
         assert_eq!(
             snapshot_origin(now, 1.0),
             [54.0, -2.0],
@@ -1099,7 +1108,7 @@ mod snapshot_pixel_tests {
                 Some(Transform2D::translate(50.0, 0.0)),
                 1.0
             ),
-            Some([53.0, -2.0])
+            Some([52.0, -2.0])
         );
     }
 }

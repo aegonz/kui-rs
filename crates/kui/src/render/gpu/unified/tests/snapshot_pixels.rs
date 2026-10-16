@@ -307,10 +307,12 @@ fn line_on_a_whole_coordinate(dx: f32, dy: f32) -> Vec<Primitive> {
 /// Each body is a boundary of its own, at one and at two physical pixels to
 /// the logical one. Its frames are compared with the same primitives drawn
 /// with no boundary: the replays exactly, the composited frames within a
-/// step ([`frame_difference_beyond_a_step`]). The bodies are captured and
-/// moved on even physical pixels: a rounded rect's antialiased edge depends
-/// on which pixels the GPU shades together, in two by two quads, and an odd
-/// offset between the snapshot and the frame changes that.
+/// step ([`frame_difference_beyond_a_step`]). The bodies move by an even
+/// number of physical pixels: a rounded rect's antialiased edge depends on
+/// which pixels the GPU shades together, in two-by-two quads, and a move by
+/// an odd number composites the snapshot over other quads than the frame
+/// draws the body in
+/// ([`a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on`]).
 #[test]
 fn a_snapshot_holds_what_its_body_draws_past_its_paint_bounds() {
     type Body = fn(f32, f32) -> Vec<Primitive>;
@@ -380,6 +382,75 @@ fn a_snapshot_holds_what_its_body_draws_past_its_paint_bounds() {
             assert_eq!(renderer.boundary_populations, 1, "{what} at {scale}x");
             assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
         }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A GPU shades a triangle's fragments in two-by-two quads that begin on
+/// the even pixels of the target, and a rounded rect's antialiased edge
+/// takes its width from how its distance to the edge changes across the
+/// quad. A snapshot whose first pixel is odd draws the body in other quads
+/// than the frame does, and its edge pixels come out other than the frame
+/// draws them, by up to 27 levels of a channel, wherever the snapshot is
+/// composited an even number of pixels from where it was captured.
+///
+/// The rounded rect is captured one physical pixel right of
+/// [`rounded_rect`]'s place, at one and at two physical pixels to the
+/// logical one, and composited there.
+#[test]
+fn a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on() {
+    let Some(fixture) = gpu() else { return };
+    let (width, height) = DRIFT_VIEWPORT;
+    let frame = |renderer: &mut UnifiedRenderer,
+                 primitives: &[Primitive],
+                 slices: &[crate::render::BoundarySlice],
+                 scale: f32| {
+        let (texture, view) = scissor_test_target(&fixture, width, height);
+        render_scissor_test_frame_at_scale(
+            &fixture,
+            renderer,
+            &texture,
+            &view,
+            primitives,
+            slices,
+            Size::new(width as f32, height as f32),
+            scale,
+        );
+        read_target_rgba(&fixture, &texture, width, height)
+    };
+    let mut failures = Vec::new();
+    for scale in [1.0_f32, 2.0] {
+        let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+        renderer.set_population_budget(Duration::MAX);
+        let primitives = rounded_rect(1.0 / scale, 0.0);
+        let slice = hit_slice(0..primitives.len());
+        let want = frame(&mut reference_renderer(&fixture), &primitives, &[], scale);
+        for (frame_name, batches) in [
+            ("the populating frame", (0, 0)),
+            ("the first replay", (0, 1)),
+            ("the second replay", (0, 1)),
+            ("the third replay", (0, 1)),
+            ("composited where it was captured", (1, 0)),
+        ] {
+            let got = frame(&mut renderer, &primitives, &[slice], scale);
+            let drawn = composited_and_replayed_batches(&renderer);
+            let difference = if drawn.0 > 0 {
+                frame_difference_beyond_a_step(&got, &want)
+            } else {
+                frame_difference(&got, &want)
+            };
+            if let Some(difference) = difference {
+                failures.push(format!("at {scale}x, {frame_name}: {difference}"));
+            }
+            if drawn != batches {
+                failures.push(format!(
+                    "at {scale}x, {frame_name}: {drawn:?} batches composite a snapshot and \
+                     replay geometry, expected {batches:?}"
+                ));
+            }
+        }
+        assert_eq!(renderer.boundary_populations, 1, "at {scale}x");
+        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
