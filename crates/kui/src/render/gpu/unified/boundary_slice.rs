@@ -1158,15 +1158,13 @@ impl super::UnifiedRenderer {
             decision.demote_snapshot = true;
         }
 
-        // The raster cache evicts the snapshot it composited least
-        // recently when a capture takes it past its byte budget, and
-        // leaves the entry: a promoted boundary with no snapshot counts
-        // its hits up to a capture again.
-        if entry.raster_promoted && snapshot_origin.is_none() {
-            entry.raster_promoted = false;
-            entry.consecutive_cache_hits = 0;
-        }
-
+        // A promoted boundary whose snapshot the raster cache evicted to
+        // stay within its byte budget takes neither arm below: it replays
+        // its retained geometry for as long as its entry lives, and no new
+        // snapshot of it is captured. A new one, with the cache full,
+        // would evict another snapshot that is composited on every frame,
+        // and that boundary would queue a capture in turn: a capture pass
+        // every few frames.
         let scale_factor = f32::from_bits(cache_version.scale_factor_bits);
         if entry.raster_promoted
             && let Some(origin) = snapshot_origin
