@@ -103,7 +103,7 @@ pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
     /// ([`RasterCaptureJob::capture_bounds`]): what the body draws, short
     /// of its antialiased edges. Kept here for diagnostics.
     #[allow(dead_code)]
-    pub(super) paint_bounds: Rect,
+    pub(super) capture_bounds: Rect,
 }
 
 impl<H> BoundaryRasterSnapshot<H> {
@@ -688,7 +688,7 @@ impl super::UnifiedRenderer {
                 .segments
                 .iter()
                 .any(|segment| segment.pipeline == GeometryPipeline::RoundedRect),
-            paint_bounds: job.capture_bounds,
+            capture_bounds: job.capture_bounds,
         };
         self.boundary_raster_cache.insert(job.boundary_id, snapshot);
         #[cfg(test)]
@@ -901,7 +901,7 @@ mod tests {
             last_used_frame: 0,
             origin: [-2.0, -2.0],
             rounded_rect_edges: false,
-            paint_bounds: Rect::from_xywh(0.0, 0.0, 246.0, 116.0),
+            capture_bounds: Rect::from_xywh(0.0, 0.0, 246.0, 116.0),
         };
         assert_eq!(snap.byte_size(), 256 * 128 * 4);
     }
@@ -1563,7 +1563,7 @@ mod budget_tests {
             last_used_frame,
             origin: [0.0, 0.0],
             rounded_rect_edges: false,
-            paint_bounds: crate::layout::Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
+            capture_bounds: crate::layout::Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
         }
     }
 

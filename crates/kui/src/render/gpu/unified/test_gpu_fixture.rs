@@ -163,7 +163,7 @@ impl TestGpuFixture {
             last_used_frame,
             origin: [0.0, 0.0],
             rounded_rect_edges: false,
-            paint_bounds: Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
+            capture_bounds: Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
         }
     }
 }
