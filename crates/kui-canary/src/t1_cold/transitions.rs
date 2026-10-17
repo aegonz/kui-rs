@@ -124,7 +124,7 @@ fn rescale(cold: &mut ColdHarness) -> ColdSample {
 /// A body builder: a fresh tree on every rebuild.
 type Body = Arc<dyn Fn() -> Box<dyn AnyView> + Send + Sync>;
 
-/// Lines of the account ledger the modal and the font switch sit on.
+/// Lines of the account ledger the icon panel sits below.
 const LEDGER_LINES: usize = 12;
 const LEDGER: [&str; 8] = [
     "Net liquidation 1,284,312.55 USD",
@@ -247,9 +247,10 @@ fn icon_modal_body(icons: Arc<Vec<Arc<SymbolDocument>>>) -> Body {
     })
 }
 
-/// A modal with 32 icons over the ledger (6.0-6.2 ms at `7a1aa154`,
-/// measured; target ≤ 3 ms). The icons are parsed before the span; their
-/// first raster is in the render.
+/// The first modal with 32 icons (6.0-6.2 ms at `7a1aa154`, measured;
+/// target ≤ 3 ms), as a body switch: the ledger gains a 32-icon panel below
+/// it, with no kui overlay layer taking part. The icons are parsed before
+/// the span; their first raster is in the render.
 pub(super) fn first_icon_modal() -> Result<ColdSample> {
     let (before, after) = icon_modal_bodies(Arc::new(icon_corpus()?));
     Ok(run_switch(ColdTransition::FirstIconModal, before, after))
@@ -318,7 +319,8 @@ const WALL_SIDE: usize = 20;
 /// The glyph atlas is 1024 wide and doubles in height up to 4096: the warm
 /// wall grows it to 2048, step 1 grows it to 4096, and from then on a step
 /// whose wall does not fit beside the last one repacks the atlas with its
-/// own glyphs alone (measured at `07b65540`).
+/// own glyphs alone (measured: a probe of these walls read the atlas's size
+/// and glyph count after every step).
 const ATLAS_GLYPHS: usize = WALL_SIDE * WALL_SIDE;
 const ATLAS_STEPS: usize = 12;
 const ATLAS_FONT_SIZE: f32 = 36.0;
