@@ -255,7 +255,8 @@ impl FrameStep {
         snapshot.scale_factor = self.scale_factor;
         // The render-stage budget r(T) of this frame's refresh period bounds
         // optional render-thread work (boundary population, V1-D18).
-        snapshot.render_budget = kui_frame::StageBudgets::for_period(info.period).render;
+        snapshot.render_budget =
+            kui_frame::StageBudgets::for_period(info.period, kui_frame::LATCH_RESERVE).render;
         // Render-thread surface and damage mutations ride the frame they
         // apply to, ordered against it with no separate channel.
         snapshot.pending_geometry = pending_geometry;

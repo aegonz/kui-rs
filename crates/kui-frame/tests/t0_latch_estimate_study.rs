@@ -195,7 +195,7 @@ fn cost(model: Model, slot: u64, phase: u32, period: Duration) -> Duration {
     };
     // Same fraction of R1 serial budget at every rate; 5 ms at 120 Hz is
     // 76.923% of S(T), so even the heavy sample is feasible at slot opening.
-    StageBudgets::for_period(period).serial() * micros / 6_500
+    StageBudgets::for_period(period, LATCH_RESERVE).serial() * micros / 6_500
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -844,7 +844,7 @@ fn analytic_and_cluster_report() {
     println!("|---|---:|---:|---:|---:|---:|---:|---|");
     let start = Instant::now();
     let t = Duration::from_nanos(PERIODS[0]);
-    let mut estimates = Estimates::new(StageBudgets::for_period(t).serial());
+    let mut estimates = Estimates::new(StageBudgets::for_period(t, LATCH_RESERVE).serial());
     for i in 0..64 {
         estimates.record(start + t * i, ORDINARY, SampleKind::Steady);
     }

@@ -514,12 +514,20 @@ mod tests {
 
     /// The render-stage budget r(T) of ADR-047 rule R1 at 120 Hz: 2 ms.
     fn budget_at_120_hz() -> Duration {
-        kui_frame::StageBudgets::for_period(Duration::from_nanos(8_333_333)).render
+        kui_frame::StageBudgets::for_period(
+            Duration::from_nanos(8_333_333),
+            kui_frame::LATCH_RESERVE,
+        )
+        .render
     }
 
     /// r(T) at 240 Hz: 0.73 ms.
     fn budget_at_240_hz() -> Duration {
-        kui_frame::StageBudgets::for_period(Duration::from_nanos(4_166_666)).render
+        kui_frame::StageBudgets::for_period(
+            Duration::from_nanos(4_166_666),
+            kui_frame::LATCH_RESERVE,
+        )
+        .render
     }
 
     /// Round rates: 10 us for a population of one segment, 1 us for each
