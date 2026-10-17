@@ -2,5 +2,7 @@
 
 mod canvas;
 mod compare;
+mod raster;
 
 pub use compare::{OracleFailure, OracleReport, OracleTolerance, PixelClass};
+pub use raster::LINE_FRINGE_PX;
