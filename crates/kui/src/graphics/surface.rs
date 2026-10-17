@@ -312,13 +312,12 @@ impl SurfaceFrameOutcome {
 /// Why a frame did not reach a present submission.
 ///
 /// The render thread keys its recovery policy on this: a [`Transient`]
-/// skip is worth one re-produce request (the frame's content would
-/// otherwise be lost until an unrelated event), while an [`Occluded`]
-/// skip is not — the OS will not present an invisible window, and the
-/// un-occlude event already triggers a full-damage re-render. An
-/// [`EmptyDamage`] skip is not a failure at all: nothing changed, so the
-/// screen is current, no re-produce is owed, and it ends a failure episode
-/// as a present does.
+/// skip asks for a re-produce (the frame's content would otherwise be lost
+/// until an unrelated event; the window task paces repeats), while an
+/// [`Occluded`] skip does not — the OS will not present an invisible
+/// window, and the un-occlude event already triggers a full-damage
+/// re-render. An [`EmptyDamage`] skip is not a failure at all: nothing
+/// changed, so the screen is current and no re-produce is owed.
 ///
 /// [`Transient`]: SkipReason::Transient
 /// [`Occluded`]: SkipReason::Occluded
