@@ -373,11 +373,13 @@ impl PresentFrame for Compositor {
 /// the present call, so `r` ends at the instant the outcome carries, not
 /// when `present_frame` returns. And a frame taken with a rider still on it
 /// (below) configures and acquires again inside its present, so it records
-/// no cost at all. A returned present also stores `kui_frame::Presented` on
-/// `wake` (V1-D12): "presented" means the present call returned, a lower
-/// bound on when the frame is shown. Neither store wakes the window task,
-/// which reads the cost when it next publishes and the feedback at the top
-/// of its next iteration.
+/// no cost at all. Every returned present, a rider frame's included, stores
+/// its outcome's GPU cost sample on `wake` ([`WakeSlot::note_gpu_cost`]).
+/// A returned present also stores `kui_frame::Presented` on `wake`
+/// (V1-D12): "presented" means the present call returned, a lower bound on
+/// when the frame is shown. No store wakes the window task, which reads the
+/// costs when it next publishes and the feedback at the top of its next
+/// iteration.
 ///
 /// Each iteration waits for a publication, applies its pending surface
 /// riders (present mode, then resize), acquires a drawable, then takes the
@@ -523,6 +525,10 @@ fn render_loop_with_clock(
                     let rendered_at = present_returned_at.unwrap_or_else(|| clock.now());
                     wake.note_render_cost(rendered_at.saturating_duration_since(taken_at));
                 }
+                // G-time: what this present's sentinel ring knew of the
+                // GPU's time. A rider configure does not touch the GPU's
+                // time, so it is noted on every submitted frame.
+                wake.note_gpu_cost(outcome.gpu_cost());
                 // V1-D12, ADR-047 rule 4: store this frame's presented
                 // feedback for the FrameScheduler on the window's WakeSlot.
                 // The window task feeds it to the scheduler on its next
@@ -1781,6 +1787,43 @@ mod tests {
     }
 
     #[test]
+    fn a_submitted_frame_passes_its_gpu_cost_to_the_window() {
+        use super::super::wake::WakeSlot;
+        use crate::graphics::GpuCostSample;
+
+        struct GpuCostPresenter(GpuCostSample);
+
+        impl PresentFrame for GpuCostPresenter {
+            fn present_frame(&mut self, _snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+                SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted).with_gpu_cost(self.0)
+            }
+        }
+
+        for sample in [
+            GpuCostSample::Fresh(Duration::from_micros(900)),
+            GpuCostSample::Stale,
+            GpuCostSample::Unmeasured,
+        ] {
+            let mailbox = FrameMailbox::new();
+            publish(&mailbox, snapshot(1));
+            mailbox.shutdown();
+            let wake = WakeSlot::new();
+            wake.note_gpu_cost(GpuCostSample::Fresh(Duration::from_millis(7)));
+            render_loop(
+                GpuCostPresenter(sample),
+                &mailbox,
+                &wake,
+                &RenderTimings::default(),
+            );
+            assert_eq!(
+                wake.gpu_cost(),
+                sample,
+                "the present's report replaces the last one"
+            );
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn render_threads_run_at_user_interactive_qos() {
         let (tx, rx) = std_mpsc::channel();
@@ -2745,6 +2788,8 @@ mod tests {
     /// present returns the instant its present call returned. A frame that
     /// reaches `present_frame` with a rider still on it first pays the
     /// configure and one more acquire there, as `present_one_frame` does.
+    /// Each outcome reports the frame's render time as a fresh GPU cost, so
+    /// a test can tell which frame's sample the loop noted.
     ///
     /// Racers are published from inside the n-th acquire and the n-th
     /// present, and the last scripted present shuts the mailbox down, so the
@@ -2810,6 +2855,7 @@ mod tests {
                 self.mailbox.shutdown();
             }
             SurfaceFrameOutcome::submitted_at(present_returned_at)
+                .with_gpu_cost(crate::graphics::GpuCostSample::Fresh(render))
         }
     }
 
@@ -3025,6 +3071,11 @@ mod tests {
             Some(RENDER),
             "the rider frame's configure and re-acquire never enter r: the last noted cost is \
              frame 1's"
+        );
+        assert_eq!(
+            wake.gpu_cost(),
+            crate::graphics::GpuCostSample::Fresh(Duration::from_micros(700)),
+            "a configure does not touch the GPU's time: the rider frame's GPU cost sample is noted"
         );
     }
 
