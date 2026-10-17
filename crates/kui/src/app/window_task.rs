@@ -928,10 +928,13 @@ impl WindowTask {
     }
 
     /// Drop the deadline armed on the link: with nothing pending, the loop
-    /// no longer waits for it. A frame the link tick produced leaves its
-    /// backup deadline (the slot start plus the tick grace) armed, and so
-    /// does occlusion; unless disarmed, it would wake the idle loop once
-    /// more. Only an armed deadline costs the link's lock.
+    /// no longer waits for it. A frame produced ahead of the deadline armed
+    /// for it leaves that deadline armed: on a punctual link, each frame its
+    /// tick produced, ahead of the backup deadline at the slot start plus
+    /// the tick grace (a late link has no such backup: its slots start at
+    /// the deadline itself). Occlusion leaves one armed too; unless
+    /// disarmed, it would wake the idle loop once more. Only an armed
+    /// deadline costs the link's lock.
     fn disarm(&mut self) {
         if self.armed.take().is_some() {
             self.link.disarm_deadline();
