@@ -917,20 +917,20 @@
       "identity": "root"
     },
     "frame_steady_state/table/active_scrollbar_drag": {
-      "wall_ns_median": 644191,
+      "wall_ns_median": 455531,
       "alloc": {
         "measured": {
           "iters": 128,
-          "allocs": 690177,
-          "deallocs": 690177,
-          "alloc_bytes": 106622984,
-          "dealloc_bytes": 106127368
+          "allocs": 689666,
+          "deallocs": 689666,
+          "alloc_bytes": 106806800,
+          "dealloc_bytes": 106208784
         }
       },
       "alloc_gate": "advisory",
       "identity": {
         "own": {
-          "git_sha": "5924d52ceff78e26c656feaaea584d9162e9ca3a",
+          "git_sha": "9a4cf19751c8f0545c39b2a42a16a0da78c05948",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -944,7 +944,7 @@
           "calibration_id": {
             "measured": "v2-v0-alloc-seed-agent-2026-09-24"
           },
-          "captured_at_unix_s": 1791644439,
+          "captured_at_unix_s": 1792200623,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
@@ -1267,20 +1267,20 @@
       }
     },
     "frame_steady_state/table/tile_publication": {
-      "wall_ns_median": 261071,
+      "wall_ns_median": 245354,
       "alloc": {
         "measured": {
           "iters": 128,
-          "allocs": 86016,
-          "deallocs": 109733,
-          "alloc_bytes": 10207928,
-          "dealloc_bytes": 12083128
+          "allocs": 60289,
+          "deallocs": 83797,
+          "alloc_bytes": 8448192,
+          "dealloc_bytes": 10303408
         }
       },
       "alloc_gate": "advisory",
       "identity": {
         "own": {
-          "git_sha": "5924d52ceff78e26c656feaaea584d9162e9ca3a",
+          "git_sha": "9a4cf19751c8f0545c39b2a42a16a0da78c05948",
           "git_dirty": false,
           "rustc_release": "1.96.0",
           "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
@@ -1294,7 +1294,7 @@
           "calibration_id": {
             "measured": "v2-v0-alloc-seed-agent-2026-09-24"
           },
-          "captured_at_unix_s": 1791644439,
+          "captured_at_unix_s": 1792200623,
           "gpu": {
             "not_captured": "driver_lacks_measurement"
           }
