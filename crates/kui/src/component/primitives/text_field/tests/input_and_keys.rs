@@ -1129,6 +1129,32 @@ fn an_accessibility_write_holding_a_paragraph_separator_is_rejected() {
 }
 
 #[test]
+fn an_accessibility_selection_replacement_holding_a_paragraph_separator_is_rejected() {
+    use crate::accessibility::AccessibilityActionRequest;
+
+    let binding = test_binding("ab");
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = _harness.build_context(&env);
+    let mut element = TextField::new(binding.clone()).build(&mut ctx);
+    element.caret_index = 2;
+    element.selection_anchor = Some(0);
+
+    let result = element.perform_accessibility_action(
+        &AccessibilityActionRequest::ReplaceSelectedText(format!("x\u{2029}{HEBREW}")),
+    );
+
+    assert_eq!(result, EventOutcome::ignored());
+    assert_eq!(binding.unwrap_get(), "ab");
+    assert_eq!(element.caret_index, 2, "a rejected write keeps the caret");
+    assert_eq!(
+        element.selection_anchor,
+        Some(0),
+        "a rejected write keeps the selection"
+    );
+}
+
+#[test]
 fn typing_around_a_rejected_separator_then_hebrew_lays_out() {
     let binding = test_binding("");
     let mut env = Environment::new();
