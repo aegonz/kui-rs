@@ -343,8 +343,9 @@ fn t3(
     loaded_host: bool,
     out_dir: &Path,
 ) -> Result<()> {
-    // Checked first: the CLI test runs this with a script the slim canary
-    // does not build, so a lost check ends in that refusal, not in a window.
+    // Checked first, so a refused move never reaches `run_t3`. The CLI test
+    // runs it on `table_wheel`, a built scene, with `NO_WINDOWS_ENV` set, so a
+    // lost check ends in that guard's refusal, not in a window.
     if expect_move_to == Some(refresh_hz) {
         bail!(
             "--expect-move-to {refresh_hz} equals --refresh-hz: a move between displays of one \
