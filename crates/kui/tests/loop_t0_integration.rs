@@ -76,6 +76,10 @@ use kui_frame::{
 };
 
 const PERIOD: Duration = Duration::from_millis(8);
+/// How long after its vsync a late link's tick reaches the loop: 0.625 of
+/// `PERIOD`, inside the 0.50 to 0.74 of a period that a CVDisplayLink's
+/// callbacks take (macOS 27).
+const LATE_TICK: Duration = Duration::from_millis(5);
 const REFRESH: Duration = Duration::from_micros(8_333);
 const SETTLE: Duration = Duration::from_secs(5);
 /// Long enough, once the render thread has stored a frame's presented
@@ -230,6 +234,9 @@ struct Manual {
     base: Instant,
     next_tick: u32,
     period: Duration,
+    /// How long after its vsync each tick is delivered: zero, or
+    /// `LATE_TICK` on a late link.
+    tick_delay: Duration,
 }
 
 impl Manual {
@@ -252,7 +259,8 @@ impl Manual {
         Self::start_on(view, wake, park_delay, period, ScriptedLink::default())
     }
 
-    /// [`Self::start`] on a link whose ticks arrive late (CVDisplayLink).
+    /// [`Self::start`] on a link whose ticks arrive late (CVDisplayLink):
+    /// each is delivered `LATE_TICK` after the vsync it reports.
     fn start_late(view: ViewFactory) -> Self {
         let link = ScriptedLink::default();
         link.lock().late = true;
@@ -280,6 +288,11 @@ impl Manual {
             },
             view,
         );
+        let tick_delay = if link.lock().late {
+            LATE_TICK
+        } else {
+            Duration::ZERO
+        };
         let run = Self {
             clock,
             wake,
@@ -288,6 +301,7 @@ impl Manual {
             base,
             next_tick: 1,
             period,
+            tick_delay,
         };
         run.settle();
         run
@@ -324,7 +338,7 @@ impl Manual {
             self.settle();
         }
         let tick_at = self.base + self.period * self.next_tick;
-        if tick_at <= now {
+        if tick_at + self.tick_delay <= now {
             self.next_tick += 1;
             if self.link.lock().running {
                 self.harness.tick(LinkTick {
@@ -343,16 +357,16 @@ impl Manual {
         }
     }
 
-    /// Step onto the next tick exactly and deliver it, also from off the
-    /// millisecond grid (after `fire_armed`). No deadline may be armed
-    /// before it: the jump would skip it.
+    /// Step onto the next tick's delivery exactly and deliver it, also
+    /// from off the millisecond grid (after `fire_armed`). No deadline may
+    /// be armed before it: the jump would skip it.
     fn step_to_next_tick(&mut self) {
-        let tick_at = self.base + self.period * self.next_tick;
+        let delivered = self.base + self.period * self.next_tick + self.tick_delay;
         let armed = self.link.lock().armed;
-        assert!(armed.is_none_or(|at| at >= tick_at), "{armed:?}");
-        self.clock.set(tick_at - Duration::from_millis(1));
+        assert!(armed.is_none_or(|at| at >= delivered), "{armed:?}");
+        self.clock.set(delivered - Duration::from_millis(1));
         self.step_ms();
-        assert_eq!(self.now(), tick_at);
+        assert_eq!(self.now(), delivered);
     }
 
     fn send(&mut self, event: WindowEvent) {
@@ -884,6 +898,40 @@ fn a_window_on_a_late_link_arms_each_slot_at_its_vsync() {
         assert_eq!(armed, expected, "late {late}");
         run.harness.shutdown();
     }
+}
+
+/// On a late link, whose ticks reach the loop `LATE_TICK` after the vsync
+/// they report, an endless animation renders each slot's frame at its
+/// vsync, on the deadline the window armed there. The tick that follows
+/// claims that frame and opens no second one.
+#[test]
+fn a_window_whose_ticks_arrive_late_renders_each_slot_at_its_vsync() {
+    let mut run = Manual::start_late(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let _animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    // Through slot 3's vsync; slot 1's tick, the first, came at 13 ms.
+    run.steps(24);
+    let before = run.harness.probe().frames.len();
+    run.steps(160);
+    let state = run.harness.probe();
+    let frames: Vec<(u64, Instant, FrameKind, bool)> = state.frames[before..]
+        .iter()
+        .map(|frame| (frame.slot, frame.at, frame.kind, frame.published))
+        .collect();
+    let expected: Vec<(u64, Instant, FrameKind, bool)> = (4..24)
+        .map(|k| {
+            let vsync = run.base + PERIOD * u32::try_from(k).unwrap();
+            (k, vsync, FrameKind::Animation, true)
+        })
+        .collect();
+    assert_eq!(frames, expected, "one frame per slot, at its vsync");
+    run.harness.shutdown();
 }
 
 /// One firing of a test registration: the frame's slot, kind, V(k) and
