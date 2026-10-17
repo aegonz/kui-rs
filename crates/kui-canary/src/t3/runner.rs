@@ -1090,9 +1090,6 @@ mod tests {
         for script in [
             T3Script::TabCycle,
             T3Script::LiveResize,
-            T3Script::TableWheel,
-            T3Script::TableThumbDrag,
-            T3Script::TableUpserts,
             T3Script::TwoWindows,
         ] {
             let Err(error) = windows_for(&config(script)) else {

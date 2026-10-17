@@ -7,13 +7,15 @@
 pub mod rs01_charts_live;
 pub mod rs02_replay;
 pub mod rs03_idle_spinner;
+pub mod rs07_table_100k;
 
 use std::sync::Arc;
 
 use crate::scene::{CanaryScene, SceneConfig, SceneId};
 
 /// Scenes with a frame loop that this build registers (RS-05 is a process tier).
-pub const OFFSCREEN_SCENES: [SceneId; 3] = [SceneId::Rs01, SceneId::Rs02, SceneId::Rs03];
+pub const OFFSCREEN_SCENES: [SceneId; 4] =
+    [SceneId::Rs01, SceneId::Rs02, SceneId::Rs03, SceneId::Rs07];
 
 /// Build scene `id` for `config`; `None` for RS-05, which is not a frame loop.
 ///
@@ -27,7 +29,7 @@ pub fn build_scene(id: SceneId, config: SceneConfig) -> Option<Arc<dyn CanarySce
         // The cold-first-use replica is a tier of fresh processes: `crate::t1_cold`.
         SceneId::Rs05 => None,
         SceneId::Rs06 => None,
-        SceneId::Rs07 => None,
+        SceneId::Rs07 => Some(Arc::new(rs07_table_100k::Table100kScene::new(config))),
         SceneId::Rs08 => None,
     }
 }

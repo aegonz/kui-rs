@@ -75,10 +75,14 @@ fn list_prints_every_scene_script_and_transition() {
         "replica_charts_live",
         "replica_idle_spinner",
         "crosshair_1000",
+        "canary_table_100k",
+        "table_wheel",
     ] {
         assert!(!line(built).contains(NOT_BUILT), "{built} marked unbuilt");
     }
-    for unbuilt in ["canary_table_100k", "table_wheel"] {
+    // "RS-06 (" picks the live_resize script line: the RS-06 scene line also
+    // contains "live_resize".
+    for unbuilt in ["replica_live_resize", "RS-06 ("] {
         assert!(line(unbuilt).contains(NOT_BUILT), "{unbuilt} not marked");
     }
     assert!(
@@ -198,7 +202,7 @@ fn a_terminal_run_honours_no_color() {
 #[test]
 fn t1_refuses_scenes_the_slim_canary_does_not_build() {
     let dir = scratch("cli-t1-unbuilt");
-    for scene in ["rs07", "rs01,rs04"] {
+    for scene in ["rs06", "rs01,rs04"] {
         let output = canary()
             .args(["t1", "--scene", scene, "--frames", "1", "--out-dir"])
             .arg(&dir)
