@@ -14,7 +14,7 @@ use kui::{
     TextView, VStack,
 };
 
-use super::harness::ColdRig;
+use super::harness::{ColdHarness, ColdRig};
 use super::{COLD_SCALE, ColdProbe, ns};
 use crate::gpu::{HeadlessGpu, TARGET_FORMAT, headless_gpu};
 use crate::icons::icon_corpus;
@@ -100,14 +100,25 @@ fn show_first(
 /// until HA5 routes it through `FrameStep`), so the UI side is 0 here.
 pub(super) fn dpi_2_to_1(weights: &ReplicaWeights) -> Result<ColdSample> {
     let scene = charts_scene(weights)?;
-    let factory = Arc::clone(&scene);
+    let mut cold = warm_charts(&scene);
+    Ok(rescale(&mut cold))
+}
+
+/// `scene`'s root mounted and warm at scale 2.
+fn warm_charts(scene: &Arc<dyn CanaryScene>) -> ColdHarness {
+    let factory = Arc::clone(scene);
     let mut cold = ColdRig::new().mount(move || factory.root_blueprint());
     for _ in 0..WARM_FRAMES {
         let _ = cold.frame(2.0);
     }
+    cold
+}
+
+/// The span of [`dpi_2_to_1`]: one render of the warm recording at scale 1.
+fn rescale(cold: &mut ColdHarness) -> ColdSample {
     let probe = ColdProbe::start(ColdTransition::Dpi2To1);
     let render_ns = cold.render(1.0);
-    Ok(probe.finish(0, render_ns))
+    probe.finish(0, render_ns)
 }
 
 /// A body builder: a fresh tree on every rebuild.
@@ -388,6 +399,20 @@ mod tests {
         assert_eq!(sample.transition, ColdTransition::Dpi2To1);
         assert_eq!(sample.ui_ns, 0, "the container is scale-agnostic until HA5");
         assert!(sample.render_ns > 0);
+    }
+
+    #[test]
+    fn dpi_2_to_1_renders_the_warm_recording_at_scale_1() {
+        let scene = charts_scene(&ReplicaWeights::default()).expect("RS-01 is built");
+        let mut cold = warm_charts(&scene);
+        assert_eq!(cold.target_size(), (3024, 1964), "warm at scale 2");
+        let sample = rescale(&mut cold);
+        assert_eq!(sample.transition, ColdTransition::Dpi2To1);
+        assert_eq!(
+            cold.target_size(),
+            (1512, 982),
+            "the span renders at scale 1"
+        );
     }
 
     #[test]

@@ -63,6 +63,8 @@ impl ColdRig {
             harness,
             renderer: self.renderer,
             size: Size::new(width, height),
+            #[cfg(test)]
+            target_size: (0, 0),
         }
     }
 }
@@ -78,6 +80,10 @@ pub struct ColdHarness {
     harness: Harness,
     renderer: PixelRenderer,
     size: Size,
+    /// The last render's target in physical pixels, which tests read to pin
+    /// the scale a transition renders at.
+    #[cfg(test)]
+    target_size: (u32, u32),
 }
 
 impl ColdHarness {
@@ -95,7 +101,17 @@ impl ColdHarness {
         let (_image, timing) =
             self.renderer
                 .render_to_image_with_timing(&primitives, &slices, self.size, scale);
+        #[cfg(test)]
+        {
+            self.target_size = _image.dimensions();
+        }
         u64::try_from(timing.gpu_submit.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// The last render's target in physical pixels; `(0, 0)` before the first.
+    #[cfg(test)]
+    pub(super) const fn target_size(&self) -> (u32, u32) {
+        self.target_size
     }
 
     /// The container's environment.
