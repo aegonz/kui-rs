@@ -1,0 +1,192 @@
+//! RS-05 `replica_cold_first_use`: the fresh-process transition tier.
+//!
+//! `kui-canary t1-cold` runs `kui-canary t1-cold-child --transition <name>`
+//! once per sample, K times per transition. Each child measures one
+//! transition in a fresh process (cold font database, cold glyph atlas,
+//! cold pipelines) and prints one tagged JSON line; the parent aggregates
+//! the samples into a [`ColdTierReport`], which gates on the max
+//! (frame budget §5.2). Per-transition counters (pipeline compiles, font
+//! scans, text-lock acquisitions, glyph and icon rasters) are added in
+//! [`ColdProbe`], the one seam every transition measures through.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+use kui_perf_harness::ReportContext;
+use kui_perf_schema::DriverMode;
+
+use crate::report::{ColdSample, ColdTierReport};
+use crate::scene::{ColdTransition, SceneId};
+use crate::weights::ReplicaWeights;
+
+mod transitions;
+
+/// The tag that starts the child's sample line on stdout.
+pub const COLD_SAMPLE_PREFIX: &str = "kui-canary-cold-sample ";
+/// The scale every cold transition runs at (the 120 Hz panel's).
+pub const COLD_SCALE: f32 = 2.0;
+/// The hidden subcommand a child runs.
+pub const CHILD_SUBCOMMAND: &str = "t1-cold-child";
+/// The transitions this build measures; `--transition all` means these.
+pub const BUILT_TRANSITIONS: &[ColdTransition] = &[ColdTransition::ColdPipelines];
+
+/// Wall time since `started`, in nanoseconds.
+pub(crate) fn ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The measurement seam of one cold transition.
+///
+/// `start` runs just before the transition and `finish` just after it. A
+/// counter the sample carries is snapshotted in `start` and its delta is
+/// written into the sample in `finish`, so no transition body reads a
+/// counter itself.
+#[derive(Debug)]
+pub struct ColdProbe {
+    transition: ColdTransition,
+}
+
+impl ColdProbe {
+    /// Open the measurement of `transition`.
+    pub fn start(transition: ColdTransition) -> Self {
+        Self { transition }
+    }
+
+    /// Close it with the UI and render time of the transition frame.
+    pub fn finish(self, ui_ns: u64, render_ns: u64) -> ColdSample {
+        ColdSample {
+            transition: self.transition,
+            ui_ns,
+            render_ns,
+            total_ns: ui_ns.saturating_add(render_ns),
+        }
+    }
+}
+
+/// Measure `transition` in this process (the child's work).
+pub fn run_cold_child(transition: ColdTransition, weights: &ReplicaWeights) -> Result<ColdSample> {
+    let _ = weights;
+    match transition {
+        ColdTransition::ColdPipelines => transitions::cold_pipelines(),
+        other => bail!(
+            "RS-05 transition {} is not built in this canary",
+            other.name()
+        ),
+    }
+}
+
+/// The child's stdout line for `sample`.
+pub fn sample_line(sample: &ColdSample) -> Result<String> {
+    Ok(format!(
+        "{COLD_SAMPLE_PREFIX}{}",
+        serde_json::to_string(sample)?
+    ))
+}
+
+/// The sample in a child's stdout: its last tagged line.
+pub fn parse_child_sample(stdout: &str) -> Result<ColdSample> {
+    let json = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(COLD_SAMPLE_PREFIX))
+        .context("the cold child printed no sample")?;
+    serde_json::from_str(json).context("parsing the cold child's sample")
+}
+
+/// Run `runs` fresh children of `exe` for `transition`, one after another,
+/// and aggregate their samples.
+pub fn run_cold_tier(
+    exe: &Path,
+    transition: ColdTransition,
+    runs: u32,
+    weights: &ReplicaWeights,
+) -> Result<ColdTierReport> {
+    ensure!(runs > 0, "--runs must be at least 1");
+    let mut samples = Vec::with_capacity(runs as usize);
+    for run in 0..runs {
+        let output = Command::new(exe)
+            .args([CHILD_SUBCOMMAND, "--transition", transition.name()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .with_context(|| format!("spawning cold child {run} of {}", transition.name()))?;
+        ensure!(
+            output.status.success(),
+            "cold child {run} of {} failed: {}",
+            transition.name(),
+            output.status
+        );
+        let sample = parse_child_sample(&String::from_utf8_lossy(&output.stdout))
+            .with_context(|| format!("cold child {run} of {}", transition.name()))?;
+        ensure!(
+            sample.transition == transition,
+            "cold child {run} measured {} instead of {}",
+            sample.transition.name(),
+            transition.name()
+        );
+        samples.push(sample);
+    }
+    let identity =
+        ReportContext::detect(SceneId::Rs05.name(), DriverMode::Offscreen, COLD_SCALE).identity;
+    ColdTierReport::from_samples(transition, identity, weights.clone(), &samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(transition: ColdTransition, total_ns: u64) -> ColdSample {
+        ColdProbe::start(transition).finish(total_ns / 2, total_ns - total_ns / 2)
+    }
+
+    #[test]
+    fn the_probe_sums_the_critical_path() {
+        let sample = ColdProbe::start(ColdTransition::Dpi2To1).finish(1_000, 2_500);
+        assert_eq!(sample.transition, ColdTransition::Dpi2To1);
+        assert_eq!(
+            (sample.ui_ns, sample.render_ns, sample.total_ns),
+            (1_000, 2_500, 3_500)
+        );
+        let saturated = ColdProbe::start(ColdTransition::Dpi2To1).finish(u64::MAX, 1);
+        assert_eq!(saturated.total_ns, u64::MAX);
+    }
+
+    #[test]
+    fn the_parent_reads_the_last_tagged_line() {
+        let first = sample(ColdTransition::ColdPipelines, 10);
+        let last = sample(ColdTransition::ColdPipelines, 20);
+        let stdout = format!(
+            "noise\n{}\nmore noise\n{}\n",
+            sample_line(&first).expect("line"),
+            sample_line(&last).expect("line")
+        );
+        assert_eq!(parse_child_sample(&stdout).expect("a sample"), last);
+    }
+
+    #[test]
+    fn output_without_a_tagged_line_is_refused() {
+        let error = parse_child_sample("warming up\n").expect_err("no sample");
+        assert!(error.to_string().contains("no sample"), "{error:#}");
+    }
+
+    #[test]
+    fn a_transition_without_a_body_is_refused_in_the_child() {
+        // A transition without a body is refused by name, never reported as
+        // a zero-cost sample.
+        let error = run_cold_child(ColdTransition::AtlasGrowth, &ReplicaWeights::default())
+            .expect_err("no body yet");
+        assert!(error.to_string().contains("atlas_growth"), "{error:#}");
+    }
+
+    #[test]
+    fn cold_pipelines_times_the_pipeline_build_alone() {
+        let sample = run_cold_child(ColdTransition::ColdPipelines, &ReplicaWeights::default())
+            .expect("a headless device");
+        assert_eq!(sample.transition, ColdTransition::ColdPipelines);
+        assert_eq!(sample.ui_ns, 0, "no UI work in a pipeline build");
+        assert!(sample.render_ns > 0);
+        assert_eq!(sample.total_ns, sample.render_ns);
+    }
+}

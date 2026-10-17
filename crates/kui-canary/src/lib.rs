@@ -15,5 +15,6 @@ pub mod report;
 pub mod scene;
 pub mod scenes;
 pub mod t1;
+pub mod t1_cold;
 pub mod t3;
 pub mod weights;
