@@ -36,8 +36,9 @@
 //! - a lane request signals only on its clear-to-pending edge, so a notify
 //!   storm costs one demand wake per slot, none while occluded, and the
 //!   registry's pending request is demand on the next wake of any kind;
-//! - window focus reaches the frame step's activity, and so do the OS flags
-//!   (Low Power, Reduce Motion; V1-D17);
+//! - window focus reaches the frame step's activity, also through a devtools
+//!   `window_focus` command, and so do the OS flags (Low Power, Reduce
+//!   Motion; V1-D17);
 //! - with `metrics`, every link tick the loop takes and every occlusion
 //!   change reaches the window's hub (V1-D21);
 //! - an overrunning loop (every step longer than its slot) still sees
@@ -2336,6 +2337,46 @@ fn the_os_activity_flags_reach_the_frame_step() {
     );
     assert_eq!(reduced, 0, "Reduce Motion pauses an ambient registration");
     assert!(restored >= 12, "clearing the flags restores it: {restored}");
+}
+
+/// Index K7a: a devtools `window_focus` changes the window's key state as a
+/// focus event does, so an ambient registration pauses outside the key
+/// window and resumes in it. Before, the command reached only the
+/// container, and the pulse ran on.
+#[cfg(feature = "devtools")]
+#[test]
+fn a_devtools_focus_change_reaches_the_window_activity() {
+    use kui::devtools::DevtoolsCommand;
+
+    const WINDOW_MS: u32 = 720;
+    let mut run = Manual::start(Box::new(empty));
+    let (_registration, log) = ambient_registration(&run);
+    let key = firings_over(&mut run, &log, WINDOW_MS);
+    let parks = run.harness.probe().parks;
+    let _ = run
+        .harness
+        .devtools(DevtoolsCommand::WindowFocus { focused: false });
+    run.parked_after(parks);
+    let not_key = firings_over(&mut run, &log, WINDOW_MS);
+    let parks = run.harness.probe().parks;
+    let _ = run
+        .harness
+        .devtools(DevtoolsCommand::WindowFocus { focused: true });
+    run.parked_after(parks);
+    let key_again = firings_over(&mut run, &log, WINDOW_MS);
+    run.harness.shutdown();
+    eprintln!(
+        "ambient firings over {WINDOW_MS} ms: key {key}, not key {not_key}, key again {key_again}"
+    );
+    assert!(
+        key >= 12,
+        "an ambient registration runs in the key window: {key}"
+    );
+    assert_eq!(not_key, 0, "a devtools focus loss pauses it");
+    assert!(
+        key_again >= 12,
+        "a devtools focus gain resumes it: {key_again}"
+    );
 }
 
 /// The window's `metrics` hub.
