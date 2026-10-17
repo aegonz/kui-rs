@@ -14,6 +14,7 @@ use wgpu::{
 use winit::window::Window;
 
 use super::GraphicsContext;
+use super::gpu_completion::{GpuCompletion, GpuCostSample};
 use crate::damage::DamageRegion;
 use crate::layout::{Rect, Size};
 use crate::render::{
@@ -162,11 +163,15 @@ impl RenderStageStamps {
 /// inflating present-submission latency. Skipped outcomes carry only the
 /// stages reached before the skip. The `Queue::present` return instant exists
 /// in every build: it is the FrameScheduler's presented feedback (V1-D12).
+/// Each submitted present also carries what its sentinel ring knew of the
+/// GPU's time (G-time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceFrameOutcome {
     status: SurfaceFrameStatus,
     stamps: RenderStageStamps,
     present_returned_at: Option<Instant>,
+    /// What this present's sentinel ring knew of the GPU's time (G-time).
+    gpu_cost: GpuCostSample,
 }
 
 impl SurfaceFrameOutcome {
@@ -186,6 +191,7 @@ impl SurfaceFrameOutcome {
             status: SurfaceFrameStatus::Submitted,
             stamps,
             present_returned_at: Some(present_returned_at),
+            gpu_cost: GpuCostSample::Unmeasured,
         }
     }
 
@@ -201,7 +207,15 @@ impl SurfaceFrameOutcome {
             status: SurfaceFrameStatus::Skipped(reason),
             stamps,
             present_returned_at: None,
+            gpu_cost: GpuCostSample::Unmeasured,
         }
+    }
+
+    /// This outcome with the GPU cost sample its present reported.
+    #[inline]
+    pub(crate) const fn with_gpu_cost(mut self, gpu_cost: GpuCostSample) -> Self {
+        self.gpu_cost = gpu_cost;
+        self
     }
 
     /// Return the surface status used by submission recovery and damage
@@ -226,6 +240,15 @@ impl SurfaceFrameOutcome {
         self.present_returned_at
     }
 
+    /// What the sentinel ring knew of the GPU's time when this frame was
+    /// presented (G-time): an earlier frame's measured cost while fresh,
+    /// `Stale` when a sentinel has waited four frames, else `Unmeasured`
+    /// (before the first sample, off Metal, and for a skip).
+    #[inline]
+    pub const fn gpu_cost(self) -> GpuCostSample {
+        self.gpu_cost
+    }
+
     /// Return the exact `Queue::present` return instant, when one exists.
     #[cfg(feature = "metrics")]
     #[inline]
@@ -242,6 +265,7 @@ impl SurfaceFrameOutcome {
             status,
             stamps: RenderStageStamps::new(),
             present_returned_at: None,
+            gpu_cost: GpuCostSample::Unmeasured,
         }
     }
 
@@ -259,6 +283,7 @@ impl SurfaceFrameOutcome {
             status,
             stamps,
             present_returned_at,
+            gpu_cost: GpuCostSample::Unmeasured,
         }
     }
 
@@ -278,6 +303,7 @@ impl SurfaceFrameOutcome {
             status: SurfaceFrameStatus::Submitted,
             stamps,
             present_returned_at: Some(present_returned_at),
+            gpu_cost: GpuCostSample::Unmeasured,
         }
     }
 }
@@ -566,6 +592,9 @@ pub struct WindowSurface {
 
     /// Reusable storage for retained-frame sparse damage preparation.
     retained_render_scratch: RetainedRenderScratch,
+
+    /// The GPU-completion sentinels of this surface's frames (G-time).
+    gpu_completion: GpuCompletion,
 }
 
 /// Primitive stream for one frame in either ownership mode (audit
@@ -920,6 +949,7 @@ impl WindowSurface {
             present_policy,
             display_list_replay_scratch: DisplayListReplayScratch::new(),
             retained_render_scratch: RetainedRenderScratch::new(),
+            gpu_completion: GpuCompletion::new(),
         }
     }
 
@@ -1449,6 +1479,27 @@ impl WindowSurface {
         self.renderer.note_skipped_frame(boundary_slices);
     }
 
+    /// Submit a frame's commands, present it, and build its outcome; both
+    /// frame paths end here. The submit-return instant is read for G-time
+    /// before the present and the sentinel is committed after it, so the
+    /// present call waits for neither, and the outcome's present-return
+    /// instant is still read immediately after `Queue::present` returns.
+    fn submit_present(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        command_buffer: wgpu::CommandBuffer,
+        mut stamps: RenderStageStamps,
+    ) -> SurfaceFrameOutcome {
+        self.queue.submit(std::iter::once(command_buffer));
+        stamps.mark_submitted();
+        let submitted_ns = GpuCompletion::submit_returned();
+        self.queue.present(frame);
+        let outcome = SurfaceFrameOutcome::submitted(stamps);
+        let gpu_cost = self.gpu_completion.after_present(&self.queue, submitted_ns);
+        self.renderer.finalize_frame();
+        outcome.with_gpu_cost(gpu_cost)
+    }
+
     /// Fast path: no retained scratch texture. Clears the swap-chain
     /// view, renders directly into it, and presents.
     fn render_non_retained_frame(
@@ -1477,12 +1528,7 @@ impl WindowSurface {
         );
         let command_buffer = encoder.finish();
         stamps.mark_encoded();
-        self.queue.submit(std::iter::once(command_buffer));
-        stamps.mark_submitted();
-        self.queue.present(frame);
-        let outcome = SurfaceFrameOutcome::submitted(stamps);
-        self.renderer.finalize_frame();
-        outcome
+        self.submit_present(frame, command_buffer, stamps)
     }
 
     /// Retained path: keep a persistent off-screen texture so partial
@@ -1587,12 +1633,7 @@ impl WindowSurface {
         copy_retained_frame_to_surface(&mut encoder, retained, &frame.texture);
         let command_buffer = encoder.finish();
         stamps.mark_encoded();
-        self.queue.submit(std::iter::once(command_buffer));
-        stamps.mark_submitted();
-        self.queue.present(frame);
-        let outcome = SurfaceFrameOutcome::submitted(stamps);
-        self.renderer.finalize_frame();
-        outcome
+        self.submit_present(frame, command_buffer, stamps)
     }
 
     /// Returns the current surface size.
@@ -2217,8 +2258,9 @@ mod tests {
         // a plain sum of their sizes leaves out.
         assert!(
             std::mem::size_of::<SurfaceFrameOutcome>()
-                <= std::mem::size_of::<(SurfaceFrameStatus, Option<Instant>)>(),
-            "without metrics an outcome carries only its status and the present-return instant"
+                <= std::mem::size_of::<(SurfaceFrameStatus, Option<Instant>, GpuCostSample)>(),
+            "without metrics an outcome carries only its status, the present-return instant \
+             and the GPU cost sample"
         );
     }
 
@@ -2272,6 +2314,26 @@ mod tests {
         assert_eq!(
             SurfaceFrameOutcome::skipped(SkipReason::Transient).present_returned_at(),
             None
+        );
+    }
+
+    #[test]
+    fn an_outcome_carries_the_gpu_cost_its_present_reported() {
+        for sample in [
+            GpuCostSample::Fresh(std::time::Duration::from_micros(850)),
+            GpuCostSample::Stale,
+        ] {
+            let outcome = SurfaceFrameOutcome::submitted_at(Instant::now()).with_gpu_cost(sample);
+            assert_eq!(outcome.gpu_cost(), sample);
+            assert_eq!(outcome.status(), SurfaceFrameStatus::Submitted);
+        }
+        assert_eq!(
+            SurfaceFrameOutcome::skipped(SkipReason::Transient).gpu_cost(),
+            GpuCostSample::Unmeasured
+        );
+        assert_eq!(
+            SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted).gpu_cost(),
+            GpuCostSample::Unmeasured
         );
     }
 }
