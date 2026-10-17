@@ -20,14 +20,15 @@
 //! and returns only when a reason is pending: no empty iterations. The
 //! window task drains the bits with `take` at the top of each iteration.
 //!
-//! The slot also carries two values the render thread stores without a
-//! wake, because no decision waits on them: its last render cost
-//! ([`WakeSlot::note_render_cost`]) and its newest presented feedback
-//! ([`WakeSlot::presented`]). The window task reads both on an iteration
+//! The slot also carries values the render thread stores without a wake,
+//! because no decision waits on them: its last render cost
+//! ([`WakeSlot::note_render_cost`]), its measured GPU cost
+//! ([`WakeSlot::note_gpu_cost`]) and its newest presented feedback
+//! ([`WakeSlot::presented`]). The window task reads them on an iteration
 //! something else woke: the feedback at the top of every iteration, and the
-//! cost when a frame publishes. A presented frame therefore costs the
+//! costs when a frame publishes. A presented frame therefore costs the
 //! window task no wake, and an idle window takes none after its last frame
-//! (present-path decision 11). Both are atomics, not locks: the render
+//! (present-path decision 11). They are atomics, not locks: the render
 //! thread never waits for the window task to store them, and the window
 //! task never waits for the render thread to read them.
 
@@ -38,6 +39,8 @@ use std::time::{Duration, Instant};
 use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+
+use crate::graphics::GpuCostSample;
 
 /// Why a window's frame loop was woken. A set of bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -237,9 +240,14 @@ fn instant_at(origin: Instant, offset_ns: i64) -> Instant {
     .unwrap_or(origin)
 }
 
+/// [`WakeSlot`]'s encoding of [`GpuCostSample::Unmeasured`].
+const GPU_COST_UNMEASURED: u64 = 0;
+/// [`WakeSlot`]'s encoding of [`GpuCostSample::Stale`].
+const GPU_COST_STALE: u64 = u64::MAX;
+
 /// A window's wake slot: reason bits, the newest link tick, the last
 /// deadline to come due, the newest presented feedback and the render
-/// thread's last render cost.
+/// thread's last render cost and GPU cost sample.
 #[derive(Debug)]
 pub struct WakeSlot {
     reasons: AtomicU32,
@@ -247,6 +255,10 @@ pub struct WakeSlot {
     deadline: Mutex<Option<Instant>>,
     presented: PresentedCell,
     render_cost_ns: AtomicU64,
+    /// The render thread's last [`GpuCostSample`], encoded: 0 is
+    /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
+    /// ns.
+    gpu_cost_ns: AtomicU64,
     notify: Notify,
     /// `notify_one` calls, for tests.
     #[cfg(test)]
@@ -262,6 +274,7 @@ impl WakeSlot {
             deadline: Mutex::new(None),
             presented: PresentedCell::new(),
             render_cost_ns: AtomicU64::new(0),
+            gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
             notify: Notify::new(),
             #[cfg(test)]
             notifies: std::sync::atomic::AtomicUsize::new(0),
@@ -364,6 +377,30 @@ impl WakeSlot {
     pub fn render_cost(&self) -> Option<Duration> {
         let nanos = self.render_cost_ns.load(Ordering::Relaxed);
         (nanos != 0).then(|| Duration::from_nanos(nanos))
+    }
+
+    /// What the render thread's sentinel ring knew of the GPU's time at
+    /// its last submitted frame (G-time). The window task maps it to the
+    /// late latch's GPU stage cost. It does not wake the window.
+    pub fn note_gpu_cost(&self, sample: GpuCostSample) {
+        let encoded = match sample {
+            GpuCostSample::Unmeasured => GPU_COST_UNMEASURED,
+            GpuCostSample::Stale => GPU_COST_STALE,
+            // A fresh cost never reads as one of the two markers.
+            GpuCostSample::Fresh(cost) => u64::try_from(cost.as_nanos())
+                .unwrap_or(u64::MAX)
+                .clamp(1, GPU_COST_STALE - 1),
+        };
+        self.gpu_cost_ns.store(encoded, Ordering::Relaxed);
+    }
+
+    /// The last [`Self::note_gpu_cost`].
+    pub fn gpu_cost(&self) -> GpuCostSample {
+        match self.gpu_cost_ns.load(Ordering::Relaxed) {
+            GPU_COST_UNMEASURED => GpuCostSample::Unmeasured,
+            GPU_COST_STALE => GpuCostSample::Stale,
+            nanos => GpuCostSample::Fresh(Duration::from_nanos(nanos)),
+        }
     }
 }
 
@@ -741,6 +778,31 @@ mod tests {
             Some(Duration::from_nanos(1)),
             "a zero cost still reads as noted"
         );
+    }
+
+    #[test]
+    fn gpu_cost_round_trips_each_sample() {
+        let wake = WakeSlot::new();
+        assert_eq!(wake.gpu_cost(), GpuCostSample::Unmeasured);
+        let cost = Duration::from_micros(870);
+        wake.note_gpu_cost(GpuCostSample::Fresh(cost));
+        assert_eq!(wake.gpu_cost(), GpuCostSample::Fresh(cost));
+        wake.note_gpu_cost(GpuCostSample::Fresh(Duration::ZERO));
+        assert_eq!(
+            wake.gpu_cost(),
+            GpuCostSample::Fresh(Duration::from_nanos(1)),
+            "a zero cost stays a sample"
+        );
+        wake.note_gpu_cost(GpuCostSample::Fresh(Duration::MAX));
+        assert_eq!(
+            wake.gpu_cost(),
+            GpuCostSample::Fresh(Duration::from_nanos(u64::MAX - 1)),
+            "a huge cost stays a sample, not a stale ring"
+        );
+        wake.note_gpu_cost(GpuCostSample::Stale);
+        assert_eq!(wake.gpu_cost(), GpuCostSample::Stale);
+        wake.note_gpu_cost(GpuCostSample::Unmeasured);
+        assert_eq!(wake.gpu_cost(), GpuCostSample::Unmeasured);
     }
 
     #[test]
