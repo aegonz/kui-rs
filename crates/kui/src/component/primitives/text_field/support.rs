@@ -197,6 +197,14 @@ fn create_bool_binding(ctx: &BuildContext, element_id: ElementId, slot: u32) -> 
     Binding::new(signal, state_ref)
 }
 
+/// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR. Neither is
+/// `char::is_control`, so the insert filter names them: a single-line value
+/// never takes a line or paragraph break from typing, IME or accessibility
+/// writes (paste flattens them in [`sanitize_for_single_line`]).
+pub(super) const fn is_line_or_paragraph_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// Sanitize a string for insertion into a single-line field.
 ///
 /// Newlines (`\n`, `\r`, `\r\n`) and Unicode line/paragraph separators (`U+2028`, `U+2029`) flatten to a single space; all other control characters (including horizontal tab) are stripped. The result is still validated against the field's
@@ -232,6 +240,9 @@ mod sanitize_tests {
         assert_eq!(sanitize_for_single_line("a\rb"), "a b");
         assert_eq!(sanitize_for_single_line("a\u{2028}b"), "a b");
         assert_eq!(sanitize_for_single_line("a\u{2029}b"), "a b");
+        assert!(super::is_line_or_paragraph_separator('\u{2028}'));
+        assert!(super::is_line_or_paragraph_separator('\u{2029}'));
+        assert!(!super::is_line_or_paragraph_separator('\n'));
     }
 
     #[test]

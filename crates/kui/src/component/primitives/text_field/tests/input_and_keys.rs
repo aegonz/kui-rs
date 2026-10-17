@@ -1058,3 +1058,136 @@ fn render_uses_focused_background_when_focused() {
     let found = primitives.iter().any(|p| rect_has_fill(p, focused_bg));
     assert!(found, "focused background fill should be rendered");
 }
+
+const HEBREW: &str = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+
+#[test]
+fn typed_line_and_paragraph_separators_are_rejected() {
+    let binding = test_binding("a");
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = _harness.build_context(&env);
+    let mut element = TextField::new(binding.clone()).build(&mut ctx);
+    focus(&element);
+    element.caret_index = 1;
+
+    for separator in ['\u{2028}', '\u{2029}'] {
+        let text = separator.to_string();
+        let result = element.on_event(
+            &key_event(Key::Character(separator), Some(&text)),
+            &EventContext::test_default(),
+            Rect::from_xywh(0.0, 0.0, 100.0, 40.0),
+        );
+        assert_eq!(result, EventOutcome::ignored(), "{separator:?}");
+        assert_eq!(binding.unwrap_get(), "a", "{separator:?}");
+        assert_eq!(element.caret_index, 1, "{separator:?}");
+    }
+}
+
+#[test]
+fn an_ime_commit_holding_a_paragraph_separator_is_rejected() {
+    let binding = test_binding("a");
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = _harness.build_context(&env);
+    let mut element = TextField::new(binding.clone()).build(&mut ctx);
+    focus(&element);
+    element.caret_index = 1;
+
+    let result = element.on_event(
+        &ime_commit(&format!("\u{2029}{HEBREW}")),
+        &EventContext::test_default(),
+        Rect::from_xywh(0.0, 0.0, 100.0, 40.0),
+    );
+
+    assert_eq!(result, EventOutcome::handled());
+    assert_eq!(binding.unwrap_get(), "a");
+}
+
+#[test]
+fn an_accessibility_write_holding_a_paragraph_separator_is_rejected() {
+    use crate::accessibility::AccessibilityActionRequest;
+
+    let binding = test_binding("ab");
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = _harness.build_context(&env);
+    let mut element = TextField::new(binding.clone()).build(&mut ctx);
+    element.caret_index = 1;
+
+    let result = element.perform_accessibility_action(&AccessibilityActionRequest::SetValue(
+        format!("x\u{2029}{HEBREW}"),
+    ));
+
+    assert_eq!(result, EventOutcome::ignored());
+    assert_eq!(binding.unwrap_get(), "ab");
+    assert_eq!(
+        element.caret_index, 1,
+        "a rejected write restores the caret"
+    );
+    assert_eq!(element.selection_anchor, None);
+}
+
+#[test]
+fn typing_around_a_rejected_separator_then_hebrew_lays_out() {
+    let binding = test_binding("");
+    let mut env = Environment::new();
+    env.insert(TextMeasurer::new());
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut build_ctx = _harness.build_context(&env);
+    let mut owner = LayoutOwner::new();
+    let transaction = Transaction::default();
+    let mut layout_ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+    let mut element = TextField::new(binding.clone()).build(&mut build_ctx);
+    focus(&element);
+    let bounds = Rect::from_xywh(0.0, 0.0, 240.0, 40.0);
+
+    let _ = element.on_event(
+        &key_event(Key::Character('a'), Some("a")),
+        &EventContext::test_default(),
+        bounds,
+    );
+    let _ = element.on_event(
+        &key_event(Key::Character('\u{2029}'), Some("\u{2029}")),
+        &EventContext::test_default(),
+        bounds,
+    );
+    let _ = element.on_event(&ime_commit(HEBREW), &EventContext::test_default(), bounds);
+    let size = element.layout(
+        BoxConstraints::loose(Size::new(240.0, 60.0)),
+        &mut layout_ctx,
+    );
+
+    assert_eq!(binding.unwrap_get(), format!("a{HEBREW}"));
+    assert!(size.width > 0.0);
+    assert_eq!(
+        element.caret_offsets.len(),
+        6,
+        "a + four letters: six stops"
+    );
+}
+
+/// A value set from outside keeps its separator; the shaping guard
+/// (GPU-17) lays it out on one line and caret stops stay per grapheme.
+#[test]
+fn a_programmatic_value_holding_a_separator_lays_out() {
+    let binding = test_binding(&format!("a\u{2029}{HEBREW}"));
+    let mut env = Environment::new();
+    env.insert(TextMeasurer::new());
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut build_ctx = _harness.build_context(&env);
+    let mut owner = LayoutOwner::new();
+    let transaction = Transaction::default();
+    let mut layout_ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+    let mut element = TextField::new(binding).build(&mut build_ctx);
+
+    let size = element.layout(
+        BoxConstraints::loose(Size::new(240.0, 60.0)),
+        &mut layout_ctx,
+    );
+
+    assert!(size.width > 0.0);
+    // a, U+2029 and four Hebrew letters: six graphemes, seven caret stops.
+    assert_eq!(element.caret_offsets.len(), 7);
+    assert!(element.caret_offsets.iter().all(|x| x.is_finite()));
+}
