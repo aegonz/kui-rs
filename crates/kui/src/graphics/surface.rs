@@ -949,7 +949,7 @@ impl WindowSurface {
             present_policy,
             display_list_replay_scratch: DisplayListReplayScratch::new(),
             retained_render_scratch: RetainedRenderScratch::new(),
-            gpu_completion: GpuCompletion::new(),
+            gpu_completion: GpuCompletion::new(&context.queue),
         }
     }
 
@@ -1495,7 +1495,7 @@ impl WindowSurface {
         let submitted_ns = GpuCompletion::submit_returned();
         self.queue.present(frame);
         let outcome = SurfaceFrameOutcome::submitted(stamps);
-        let gpu_cost = self.gpu_completion.after_present(&self.queue, submitted_ns);
+        let gpu_cost = self.gpu_completion.after_present(submitted_ns);
         self.renderer.finalize_frame();
         outcome.with_gpu_cost(gpu_cost)
     }
