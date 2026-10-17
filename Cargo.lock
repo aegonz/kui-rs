@@ -1935,6 +1935,7 @@ dependencies = [
  "kui",
  "parking_lot",
  "pollster",
+ "resvg",
  "rustc-hash 2.1.2",
  "tokio",
  "tracing",
