@@ -52,6 +52,7 @@ use crate::demand::{ControlFlow, FrameDemand, Lane};
 use crate::info::{FrameInfo, FrameKind, SlotIndex};
 use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point, latch_reserve};
 use crate::slot::{Anchor, Slot};
+use crate::vsync::rate::NATIVE_PERIOD_PRECISION_DIVISOR;
 use crate::vsync::{LinkTick, TickArrival, sanitize_period};
 
 /// While a punctual link ticks, a slot starts at its tick, or this fraction
@@ -145,7 +146,10 @@ pub enum InputRule {
 /// stage budgets from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerConfig {
-    /// The refresh period T, seeded from the monitor.
+    /// The display's native refresh period T, seeded from the monitor; it
+    /// sizes the stage budgets. The slot grid runs on the link's cadence
+    /// (`LinkTick::period`), which equals T unless the OS runs the link
+    /// below the display's maximum.
     pub period: Duration,
     /// Idle slots after which `wants_link` turns false (ADR-047: 2).
     pub idle_slots_before_stop: u32,
@@ -204,7 +208,10 @@ pub enum SchedulerEvent {
     Presented(Presented),
     /// The window's activity changed.
     Activity(ActivityState),
-    /// The monitor's refresh period changed.
+    /// A host's reading of the display's period (its frame interval).
+    /// Ignored while the link ticks, whose ticks carry the cadence and the
+    /// native period; on a link that has not ticked or has stopped, it sets
+    /// both.
     Period(Duration),
     /// Stage costs of the last published frame. Pass a stage's budget for
     /// a stage you cannot measure (for example g without `gpu-timing`).
@@ -457,12 +464,7 @@ impl FrameScheduler {
                 self.last_presented = Some(presented);
             }
             SchedulerEvent::Activity(state) => self.on_activity(state),
-            SchedulerEvent::Period(period) => {
-                if sanitize_period(period) != self.config.period {
-                    self.rebase_anchor_on_produced();
-                }
-                self.apply_period(period);
-            }
+            SchedulerEvent::Period(period) => self.on_period(period),
             SchedulerEvent::StageCosts {
                 u: ui,
                 r: render,
@@ -545,12 +547,14 @@ impl FrameScheduler {
         self.activity
     }
 
-    /// The configuration in force (the period follows the link).
+    /// The configuration in force. `period` is the display's native period,
+    /// which follows the ticks' `native_period` within T/1024; the slots run
+    /// on the link's cadence (`FrameInfo::period`).
     pub const fn config(&self) -> SchedulerConfig {
         self.config
     }
 
-    /// The stage budgets for the current period.
+    /// The stage budgets for the native period and the configured m.
     pub const fn budgets(&self) -> StageBudgets {
         self.budgets
     }
@@ -842,7 +846,7 @@ impl FrameScheduler {
             if self.pointer_cadence.last != Some(received) {
                 self.count_pointer_event(slot);
             }
-            self.pointer_cadence.record(received, self.config.period);
+            self.pointer_cadence.record(received, self.slot_period());
         } else {
             pending.key = true;
         }
@@ -890,12 +894,50 @@ impl FrameScheduler {
         }
     }
 
-    fn apply_period(&mut self, period: Duration) {
+    /// A host's period reading (`SchedulerEvent::Period`). While the link
+    /// ticks it changes nothing: each tick carries the cadence and the
+    /// native period, and a main-thread reading (winit's whole-Hz rate, a
+    /// stale monitor) would flip both between ticks (DLH-c). On a link that
+    /// has not ticked or has stopped it is the only source, so it moves the
+    /// slot grid (after rebasing on the last produced slot) and the native
+    /// period.
+    fn on_period(&mut self, period: Duration) {
+        if self.ticking {
+            return;
+        }
         let period = sanitize_period(period);
+        if self.anchor.is_some_and(|anchor| anchor.0.period != period) {
+            self.rebase_anchor_on_produced();
+        }
+        self.set_anchor_period(period);
+        self.set_native_period(period);
+    }
+
+    /// The slot grid's period: the anchor's (the link's cadence once a tick
+    /// anchored it, or a host reading while the link does not tick), the
+    /// native period before any anchor.
+    fn slot_period(&self) -> Duration {
+        self.anchor
+            .map_or(self.config.period, |anchor| anchor.0.period)
+    }
+
+    const fn set_anchor_period(&mut self, period: Duration) {
         if let Some(Anchor(slot)) = &mut self.anchor {
             slot.period = period;
         }
-        if period == self.config.period {
+    }
+
+    /// Hold the native period T within T/[`NATIVE_PERIOD_PRECISION_DIVISOR`]
+    /// of the one in force: readings of one display mode differ at the ppm
+    /// level, and a recompute per tick would cost a budget derivation and a
+    /// window sort for nothing (S-period-hold). A real change (another
+    /// display, another mode) rescales the budgets and starts the cost
+    /// window over: samples taken against the old budgets do not predict
+    /// the new ones.
+    fn set_native_period(&mut self, period: Duration) {
+        let period = sanitize_period(period);
+        let held = self.config.period.as_nanos();
+        if period.as_nanos().abs_diff(held) <= held / NATIVE_PERIOD_PRECISION_DIVISOR {
             return;
         }
         self.config.period = period;
@@ -944,7 +986,7 @@ impl FrameScheduler {
             begin: tick.timestamp,
             period: sanitize_period(tick.period),
         }));
-        self.apply_period(tick.period);
+        self.set_native_period(tick.native_period);
         if self.needs_link() || self.produced_since_tick {
             self.idle_slots = 0;
         } else {
@@ -973,6 +1015,7 @@ mod tests {
     use crate::activity::ActivityState;
     use crate::demand::{ControlFlow, FrameDemand, Lane};
     use crate::info::FrameKind;
+    use crate::latch::{LATCH_RESERVE, StageBudgets};
     use crate::vsync::{LinkTick, TickArrival};
 
     const T: Duration = Duration::from_nanos(8_333_333);
@@ -1125,6 +1168,115 @@ mod tests {
         s.observe(SchedulerEvent::Period(T * 2));
         assert_eq!(s.serial_estimate(), Duration::from_millis(13));
         assert_eq!(s.serial_estimate(), s.budgets().serial());
+    }
+
+    /// S-02: a 60 Hz cadence on a 120 Hz display. The slot follows the
+    /// cadence; the budgets stay the display's.
+    #[test]
+    fn an_underclocked_tick_keeps_the_native_budgets() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(SchedulerEvent::Link(LinkTick {
+            timestamp: v,
+            target: v + T * 2,
+            period: T * 2,
+            native_period: T,
+        }));
+        assert_eq!(s.config().period, T);
+        assert_eq!(s.budgets(), StageBudgets::for_period(T, LATCH_RESERVE));
+        let frame = produce(s.step(v));
+        assert_eq!((frame.info.period, frame.info.native_period), (T * 2, T));
+        assert_eq!(frame.info.target, v + T * 2);
+        assert_eq!(frame.budget, Duration::from_millis(2));
+    }
+
+    /// S-period-hold: a native reading within T/1024 (8,138 ns at 120 Hz)
+    /// is the same mode and keeps the cost window. Another display's period
+    /// rescales the budgets and starts the window over on the new seed.
+    #[test]
+    fn a_native_period_wobble_keeps_the_window_and_a_change_clears_it() {
+        use crate::latch::MIN_STAGE_COST_SAMPLES;
+        let mut s = scheduler();
+        for _ in 0..MIN_STAGE_COST_SAMPLES {
+            s.observe(SchedulerEvent::StageCosts {
+                u: Duration::from_micros(900),
+                r: Duration::ZERO,
+                g: Duration::ZERO,
+            });
+        }
+        assert_eq!(s.serial_estimate(), Duration::from_micros(900));
+        let v = Instant::now();
+        let wobble = T + Duration::from_micros(8);
+        s.observe(SchedulerEvent::Link(LinkTick {
+            timestamp: v,
+            target: v + wobble,
+            period: wobble,
+            native_period: wobble,
+        }));
+        assert_eq!(s.config().period, T, "held within T/1024");
+        assert_eq!(s.serial_estimate(), Duration::from_micros(900));
+        let external = Duration::from_nanos(13_338_208);
+        s.observe(SchedulerEvent::Link(LinkTick {
+            timestamp: v + T,
+            target: v + T + external,
+            period: external,
+            native_period: external,
+        }));
+        assert_eq!(s.config().period, external);
+        assert_eq!(
+            s.budgets(),
+            StageBudgets::for_period(external, LATCH_RESERVE)
+        );
+        assert_eq!(
+            s.serial_estimate(),
+            s.budgets().serial(),
+            "the window starts over on the new seed"
+        );
+    }
+
+    /// S-02: the pointer's cadence is measured on the slot grid. On a 60 Hz
+    /// link of a 120 Hz display a 20 Hz pointer's 50 ms gap enters whole,
+    /// under the cap of four slots (66.7 ms), where four native periods
+    /// (33.3 ms) would clip it and predict its successor a slot early.
+    #[test]
+    fn an_underclocked_link_measures_the_pointer_on_its_cadence() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(SchedulerEvent::Link(LinkTick {
+            timestamp: v,
+            target: v + T * 2,
+            period: T * 2,
+            native_period: T,
+        }));
+        let gap = Duration::from_millis(50);
+        for n in 0..3 {
+            s.observe(SchedulerEvent::Input {
+                received: v + gap * n,
+                pointer: true,
+            });
+        }
+        assert_eq!(s.pointer_cadence.gap, Some(gap));
+    }
+
+    /// DLH-c: while the link ticks, its ticks carry both periods, and a
+    /// host's period reading changes nothing.
+    #[test]
+    fn a_period_reading_while_the_link_ticks_changes_nothing() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        s.observe(SchedulerEvent::Period(T * 2));
+        assert_eq!(s.config().period, T);
+        assert_eq!(s.budgets(), StageBudgets::for_period(T, LATCH_RESERVE));
+        s.observe(tick(v + T));
+        let frame = produce(s.step(v + T));
+        assert_eq!(
+            (frame.info.slot.0, frame.info.begin, frame.info.period),
+            (1, v + T, T)
+        );
     }
 
     #[test]

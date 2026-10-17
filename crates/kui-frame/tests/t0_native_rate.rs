@@ -11,8 +11,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Frame, Sim};
-use kui_frame::{LinkScript, SchedulerConfig};
+use common::{Frame, Sim, T60, T120};
+use kui_frame::{LATCH_RESERVE, LinkScript, SchedulerConfig, StageBudgets};
 
 const RATES_HZ: [u64; 5] = [60, 120, 144, 165, 240];
 
@@ -112,5 +112,42 @@ fn a_skipped_tick_at_240_hz_gets_only_a_native_quarter_period_of_grace() {
         );
     }
     assert!(sim.published_per_slot().values().all(|count| *count == 1));
+    assert_eq!(sim.parks, 0);
+}
+
+/// S-02: a 120 Hz display whose link the OS runs at 60 Hz (Low Power Mode,
+/// a thermal cap). Frames pace on the 60 Hz cadence, one per slot, while
+/// the budgets stay the native period's: 2.0 / 2.0 / 2.5 ms.
+#[test]
+fn an_underclocked_link_keeps_the_native_budgets() {
+    let v0 = Instant::now() + Duration::from_millis(100);
+    let script = LinkScript {
+        native_period: Some(T120),
+        ..LinkScript::steady(v0, T60, 200)
+    };
+    let config = SchedulerConfig {
+        pipelining: false,
+        ..SchedulerConfig::for_period(T120)
+    };
+    let mut sim = Sim::new(script, config);
+    sim.work = Duration::from_millis(1);
+    sim.animate_forever();
+    sim.run_until(sim.vsync(190));
+    let steady = sim.published_between(sim.vsync(20), sim.vsync(180));
+    assert!(!steady.is_empty());
+    for frame in &steady {
+        assert_eq!(frame.info.period, T60);
+        assert_eq!(frame.info.native_period, T120);
+        assert_eq!(frame.budget, Duration::from_millis(2));
+    }
+    assert_eq!(sim.sched.config().period, T120);
+    assert_eq!(
+        sim.sched.budgets(),
+        StageBudgets::for_period(T120, LATCH_RESERVE)
+    );
+    let per_slot = sim.published_per_slot();
+    for slot in 20..180 {
+        assert_eq!(per_slot.get(&slot), Some(&1), "slot {slot}");
+    }
     assert_eq!(sim.parks, 0);
 }
