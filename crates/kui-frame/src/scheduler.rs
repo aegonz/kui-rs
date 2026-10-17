@@ -8,6 +8,10 @@
 //!   containing `now`.
 //! - Produce at the top of the loop when due. With work pending the answer
 //!   is `Produce` or `WaitUntil(t)` with `t > now`, never `Idle` (no park).
+//! - While the link ticks, a slot whose tick has not come starts a quarter
+//!   period after its extrapolated V(k) on a punctual link, and at V(k) on
+//!   a late one (`TickArrival::Late`, CVDisplayLink), whose ticks arrive
+//!   well after the vsync they report.
 //! - The link stops after `idle_slots_before_stop` idle slots. Input while
 //!   it is stopped produces at once from the extrapolated slot (MR-22).
 //!   Capped Ambient and caret registrations can produce with the link
@@ -48,11 +52,14 @@ use crate::demand::{ControlFlow, FrameDemand, Lane};
 use crate::info::{FrameInfo, FrameKind, SlotIndex};
 use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point, latch_reserve};
 use crate::slot::{Anchor, Slot};
-use crate::vsync::{LinkTick, sanitize_period};
+use crate::vsync::{LinkTick, TickArrival, sanitize_period};
 
-/// While the link ticks, a slot starts at its tick, or this fraction of the
-/// period after its extrapolated V(k) if the tick is late or skipped. A
-/// punctual tick therefore drives production, and the timer only backs it up.
+/// While a punctual link ticks, a slot starts at its tick, or this fraction
+/// of the period after its extrapolated V(k) if the tick is late or
+/// skipped. A punctual tick therefore drives production, and the timer only
+/// backs it up. A late link (`TickArrival::Late`, CVDisplayLink) gets no
+/// grace: its ticks come well after their vsync, so its slots start at V(k)
+/// and a tick only re-anchors the grid.
 const TICK_GRACE_DIVISOR: u32 = 4;
 
 /// Tolerance for link timestamp jitter, far below any stage budget. A
@@ -366,6 +373,7 @@ struct Outstanding {
 pub struct FrameScheduler {
     config: SchedulerConfig,
     input_rule: InputRule,
+    tick_arrival: TickArrival,
     budgets: StageBudgets,
     costs: StageCostEstimator,
     anchor: Option<Anchor>,
@@ -404,6 +412,7 @@ impl FrameScheduler {
         Self {
             config,
             input_rule: InputRule::LateLatch,
+            tick_arrival: TickArrival::Punctual,
             budgets,
             costs: StageCostEstimator::new(budgets.serial()),
             anchor: None,
@@ -505,6 +514,13 @@ impl FrameScheduler {
         self.input_rule = rule;
     }
 
+    /// When the link's ticks arrive (`Punctual` by default). The host sets
+    /// its source's own ([`crate::VsyncKind::tick_arrival`]): `Late` for
+    /// CVDisplayLink.
+    pub fn set_tick_arrival(&mut self, arrival: TickArrival) {
+        self.tick_arrival = arrival;
+    }
+
     /// The pointer input rule in force.
     pub const fn input_rule(&self) -> InputRule {
         self.input_rule
@@ -566,13 +582,15 @@ impl FrameScheduler {
     }
 
     /// How long after its extrapolated V(k) a slot starts when its tick has
-    /// not arrived: the tick grace while ticks flow, else the jitter
+    /// not arrived. While ticks flow: the tick grace for a punctual link,
+    /// and none for a late one, whose tick never comes in time to start a
+    /// frame. Before the first tick, and on a stopped link: the jitter
     /// tolerance.
     fn entry_delay(&self, period: Duration) -> Duration {
-        if self.ticking {
-            period / TICK_GRACE_DIVISOR
-        } else {
-            TICK_JITTER_TOLERANCE
+        match (self.ticking, self.tick_arrival) {
+            (true, TickArrival::Punctual) => period / TICK_GRACE_DIVISOR,
+            (true, TickArrival::Late) => Duration::ZERO,
+            (false, _) => TICK_JITTER_TOLERANCE,
         }
     }
 
@@ -954,7 +972,7 @@ mod tests {
     use crate::activity::ActivityState;
     use crate::demand::{ControlFlow, FrameDemand, Lane};
     use crate::info::FrameKind;
-    use crate::vsync::LinkTick;
+    use crate::vsync::{LinkTick, TickArrival};
 
     const T: Duration = Duration::from_nanos(8_333_333);
 
@@ -1458,5 +1476,137 @@ mod tests {
         s.observe(tick(v + T));
         s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
         assert!(produce(s.step(v + T)).info.is_pipelined());
+    }
+
+    /// A scheduler told that its link's ticks arrive late, as a
+    /// CVDisplayLink's do.
+    fn late_link() -> FrameScheduler {
+        let mut s = scheduler();
+        s.set_tick_arrival(TickArrival::Late);
+        s
+    }
+
+    /// Before its first tick a late link enters slots at the jitter
+    /// tolerance, as any link does. Once it ticks, a slot starts at its
+    /// vsync, and its tick, 0.7 T later, claims the frame: no second one.
+    #[test]
+    fn a_late_link_starts_each_slot_at_its_vsync() {
+        let mut s = late_link();
+        let v = Instant::now() + T * 10;
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        let wait = s.step(v + Duration::from_millis(1));
+        assert_eq!(wait, Decision::WaitUntil(v + T + TICK_JITTER_TOLERANCE));
+        s.observe(tick(v));
+        let wait = s.step(v + T * 7 / 10);
+        assert_eq!(wait, Decision::WaitUntil(v + T), "not a quarter period in");
+        let frame = produce(s.step(v + T));
+        assert_eq!(
+            (
+                frame.info.slot.0,
+                frame.info.begin,
+                frame.info.now,
+                frame.info.target
+            ),
+            (1, v + T, v + T, v + T * 2)
+        );
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        s.observe(tick(v + T));
+        let wait = s.step(v + T + T * 7 / 10);
+        assert_eq!(
+            wait,
+            Decision::WaitUntil(v + T * 2),
+            "slot 1's tick opens no second frame"
+        );
+    }
+
+    /// A CoreVideo wake delayed past the next vsync is stamped there: it
+    /// reports V(k+1) just after V(k+1), and the next callback, on time,
+    /// repeats V(k+1), which is dropped. Neither moves a slot's start, so
+    /// a frame that needs nearly all of T still makes its vsync.
+    #[test]
+    fn a_late_wake_labelled_with_the_next_vsync_moves_no_start() {
+        let mut s = late_link();
+        let v = Instant::now() + T * 10;
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        s.observe(tick(v));
+        assert_eq!(s.step(v + T * 7 / 10), Decision::WaitUntil(v + T));
+        produce(s.step(v + T));
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        // The callback for V(1) woke 1.004 T late, at V(2) + 0.004 T, where
+        // slot 2's frame had already started.
+        let frame = produce(s.step(v + T * 2));
+        assert_eq!(frame.info.slot.0, 2);
+        s.observe(SchedulerEvent::Completed { published: Some(3) });
+        let late = v + T * 2 + T / 250;
+        s.observe(tick(v + T * 2));
+        assert_eq!(s.step(late), Decision::WaitUntil(v + T * 3));
+        // The callback for V(2), on time, repeats V(2): dropped.
+        s.observe(tick(v + T * 2));
+        assert_eq!(
+            s.step(v + T * 2 + T * 7 / 10),
+            Decision::WaitUntil(v + T * 3)
+        );
+        let frame = produce(s.step(v + T * 3));
+        assert_eq!((frame.info.slot.0, frame.info.begin), (3, v + T * 3));
+    }
+
+    /// A CoreVideo callback starved past its output reports the vsync one
+    /// period before it, here V(2) after slot 7's frame. Newer than the last
+    /// tick, it re-anchors the grid, but slot 7 keeps its one frame and
+    /// slot 8 still starts at its vsync.
+    #[test]
+    fn a_stale_tick_on_a_late_link_moves_no_start() {
+        let mut s = late_link();
+        let v = Instant::now() + T * 10;
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
+        s.observe(tick(v));
+        for n in 1..=7 {
+            let frame = produce(s.step(v + T * n));
+            assert_eq!(frame.info.slot.0, u64::from(n));
+            s.observe(SchedulerEvent::Completed {
+                published: Some(u64::from(n) + 1),
+            });
+        }
+        s.observe(tick(v + T * 2));
+        assert_eq!(
+            s.step(v + T * 7 + T * 6 / 10),
+            Decision::WaitUntil(v + T * 8)
+        );
+        let frame = produce(s.step(v + T * 8));
+        assert_eq!(
+            (frame.info.slot.0, frame.info.begin, frame.info.target),
+            (8, v + T * 8, v + T * 9)
+        );
+    }
+
+    /// On a late link a key in a free slot's first quarter produces at
+    /// once, and one in a taken slot waits only for the next vsync.
+    #[test]
+    fn a_key_on_a_late_link_waits_for_no_tick() {
+        let mut s = late_link();
+        let v = Instant::now() + T * 10;
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(tick(v));
+        let early = v + T + T / 20;
+        s.observe(SchedulerEvent::Input {
+            received: early,
+            pointer: false,
+        });
+        let frame = produce(s.step(early));
+        assert_eq!((frame.info.slot.0, frame.info.now), (1, early));
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        let taken = early + T / 10;
+        s.observe(SchedulerEvent::Input {
+            received: taken,
+            pointer: false,
+        });
+        assert_eq!(s.step(taken), Decision::WaitUntil(v + T * 2));
     }
 }

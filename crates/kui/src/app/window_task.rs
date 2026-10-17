@@ -382,6 +382,10 @@ impl WindowTask {
             latch_reserve: LATCH_RESERVE,
             pipelining: false,
         });
+        // A CVDisplayLink's ticks arrive 0.50 to 0.74 T after their vsync,
+        // so its window starts each slot at its vsync instead of waiting a
+        // quarter period for a tick that cannot come in time.
+        scheduler.set_tick_arrival(parts.link.tick_arrival());
         let activity = ActivityState::ACTIVE;
         scheduler.observe(SchedulerEvent::Activity(activity));
         scheduler.observe(SchedulerEvent::Geometry);

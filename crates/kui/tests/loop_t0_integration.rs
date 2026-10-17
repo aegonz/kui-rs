@@ -72,7 +72,7 @@ use kui::{Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
     Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick,
-    MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock,
+    MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock, TickArrival,
 };
 
 const PERIOD: Duration = Duration::from_millis(8);
@@ -148,6 +148,9 @@ fn published(state: &ProbeState) -> Vec<ProducedFrame> {
 
 #[derive(Default)]
 struct ScriptState {
+    /// The link reports late ticks (`TickArrival::Late`), as a
+    /// CVDisplayLink's registration does. Read once, when the loop starts.
+    late: bool,
     running: bool,
     starts: u64,
     deadline_arms: u64,
@@ -207,6 +210,14 @@ impl LinkControl for ScriptedLink {
     fn set_period(&self, period: Duration) {
         self.lock().period = Some(period);
     }
+
+    fn tick_arrival(&self) -> TickArrival {
+        if self.lock().late {
+            TickArrival::Late
+        } else {
+            TickArrival::Punctual
+        }
+    }
 }
 
 /// A scripted scenario: manual time in 1 ms steps, grid ticks every
@@ -238,9 +249,26 @@ impl Manual {
         park_delay: Duration,
         period: Duration,
     ) -> Self {
+        Self::start_on(view, wake, park_delay, period, ScriptedLink::default())
+    }
+
+    /// [`Self::start`] on a link whose ticks arrive late (CVDisplayLink).
+    fn start_late(view: ViewFactory) -> Self {
+        let link = ScriptedLink::default();
+        link.lock().late = true;
+        Self::start_on(view, WakeSlot::new(), Duration::ZERO, PERIOD, link)
+    }
+
+    /// [`Self::start_with_period`] on `link`.
+    fn start_on(
+        view: ViewFactory,
+        wake: Arc<WakeSlot>,
+        park_delay: Duration,
+        period: Duration,
+        link: ScriptedLink,
+    ) -> Self {
         let base = Instant::now();
         let clock = Arc::new(ManualClock::new(base));
-        let link = ScriptedLink::default();
         let harness = LoopHarness::start(
             LoopHarnessConfig {
                 clock: clock.clone(),
@@ -817,6 +845,45 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
         "an idle pointer leaves the animation at its tick"
     );
     run.harness.shutdown();
+}
+
+/// The window passes its link's tick arrival to its scheduler. An endless
+/// animation on a punctual link arms each next slot a quarter period after
+/// its vsync, as a backup for the tick; on a late link (CVDisplayLink) it
+/// arms the vsync itself.
+#[test]
+fn a_window_on_a_late_link_arms_each_slot_at_its_vsync() {
+    for late in [false, true] {
+        let mut run = if late {
+            Manual::start_late(Box::new(empty))
+        } else {
+            Manual::start(Box::new(empty))
+        };
+        let parks = run.harness.probe().parks;
+        let _animation =
+            run.harness
+                .scheduler()
+                .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                    ControlFlow::Continue
+                });
+        run.parked_after(parks);
+        run.steps(16);
+        let tick = run.now();
+        let frame = *run.harness.probe().frames.last().expect("a frame");
+        assert_eq!(
+            (frame.at, frame.kind),
+            (tick, FrameKind::Animation),
+            "late {late}"
+        );
+        let armed = run.link.lock().armed.expect("the next slot is armed");
+        let expected = if late {
+            tick + PERIOD
+        } else {
+            tick + PERIOD + PERIOD / 4
+        };
+        assert_eq!(armed, expected, "late {late}");
+        run.harness.shutdown();
+    }
 }
 
 /// One firing of a test registration: the frame's slot, kind, V(k) and

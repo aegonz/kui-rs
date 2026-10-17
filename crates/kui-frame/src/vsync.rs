@@ -20,7 +20,9 @@ pub use scripted::{LinkScript, ScriptedLink};
 /// One BeginFrame from a vsync source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkTick {
-    /// V(k): the vsync this tick reports. A callback may arrive after it.
+    /// V(k): the vsync this tick reports. A callback may arrive after it:
+    /// the view link's about 0.05 ms after, a CVDisplayLink's 0.50 to 0.74
+    /// of a period after ([`TickArrival`]).
     pub timestamp: Instant,
     /// V(k+1): the vsync the next frame should be visible at.
     pub target: Instant,
@@ -66,6 +68,37 @@ pub enum VsyncKind {
     CvDisplayLink,
     /// A `next += T` deadline grid: hidden windows, tests and other platforms.
     DeadlineGrid,
+}
+
+/// When a source's ticks reach the window, measured from the vsync each one
+/// reports (V(k)).
+///
+/// [`VsyncKind::tick_arrival`] gives each kind's, and the host passes it to
+/// the window's [`FrameScheduler`](crate::FrameScheduler)
+/// (`set_tick_arrival`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TickArrival {
+    /// Just after V(k): the view link (p50 0.055 ms after it) and the grid.
+    /// A slot whose tick has not come waits a quarter period for it, so a
+    /// tick starts its own frame and the timer only backs it up.
+    #[default]
+    Punctual,
+    /// Well after V(k), on every tick: a CVDisplayLink callback runs 0.50 to
+    /// 0.74 of a period after the vsync it reports (macOS 27, the 120 Hz
+    /// panel). Waiting for it would only start each frame later, so a slot
+    /// starts at its extrapolated V(k), and the tick re-anchors the grid and
+    /// claims the frame already made.
+    Late,
+}
+
+impl VsyncKind {
+    /// When this kind's ticks arrive. Only CVDisplayLink's are late.
+    pub const fn tick_arrival(self) -> TickArrival {
+        match self {
+            Self::CvDisplayLink => TickArrival::Late,
+            Self::ViewDisplayLink | Self::DeadlineGrid => TickArrival::Punctual,
+        }
+    }
 }
 
 /// A BeginFrame source. The FrameScheduler asks for it through
