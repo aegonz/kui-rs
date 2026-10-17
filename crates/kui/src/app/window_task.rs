@@ -1612,8 +1612,9 @@ mod tests {
     struct Rig {
         task: WindowTask,
         wake: Arc<WakeSlot>,
+        session_id: WindowSessionId,
         /// Holds the receiver of the commands the task sends the host.
-        _control: crate::event::ControlChannelsTx,
+        control: crate::event::ControlChannelsTx,
         _events: crate::event::WindowEventTx,
         /// Dropped last: the container spawns on it.
         _runtime: tokio::runtime::Runtime,
@@ -1669,7 +1670,8 @@ mod tests {
             Self {
                 task,
                 wake,
-                _control: control,
+                session_id,
+                control,
                 _events: events,
                 _runtime: runtime,
             }
@@ -1687,6 +1689,23 @@ mod tests {
         /// call: the frame step's next run would publish one.
         fn take_retry(&mut self) -> bool {
             std::mem::take(&mut self.task.step.retry_pending)
+        }
+
+        /// The native periods the task has reported to the host for its
+        /// window since the last call, in order.
+        fn native_period_reports(&mut self) -> Vec<Duration> {
+            let mut reports = Vec::new();
+            while let Some(command) = self.control.command_rx.try_next() {
+                if let crate::event::AppCommand::NativePeriodChanged {
+                    session_id,
+                    native_period,
+                } = command
+                {
+                    assert_eq!(session_id, self.session_id, "the task names its window");
+                    reports.push(native_period);
+                }
+            }
+            reports
         }
     }
 
@@ -1779,5 +1798,38 @@ mod tests {
             "a failure after a present is the first of a new run"
         );
         assert_eq!(rig.task.retry.due(), None, "nothing else is owed");
+    }
+
+    /// S-05: the link's ticks carry the display's native period, and the
+    /// task tells the host when it moves (a mode change on the same
+    /// display, which winit reports with no event), once per change. The
+    /// first tick only sets the reference: the host read the display when
+    /// it created the window. The link's cadence is not the display's: an
+    /// underclocked link ticks every other native period, and reports
+    /// nothing.
+    #[test]
+    fn link_ticks_report_each_native_period_change_to_the_host_once() {
+        let mut rig = Rig::new();
+        let t120 = Duration::from_nanos(8_333_333);
+        let t60 = Duration::from_nanos(16_666_666);
+        let mut now = Instant::now();
+        for (period, native_period) in [
+            (t120, t120),
+            (t60, t120),
+            (t120, t120),
+            (t60, t60),
+            (t60, t60),
+            (t120, t120),
+        ] {
+            now += period;
+            rig.wake.tick(kui_frame::LinkTick {
+                timestamp: now,
+                target: now + period,
+                period,
+                native_period,
+            });
+            rig.iterate(now);
+        }
+        assert_eq!(rig.native_period_reports(), [t60, t120]);
     }
 }
