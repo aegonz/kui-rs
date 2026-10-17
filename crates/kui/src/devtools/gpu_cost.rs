@@ -1,5 +1,7 @@
 //! Devtools switch for the late latch's GPU stage cost (G-time).
 
+use std::time::Duration;
+
 /// Where the window task takes the late latch's GPU stage cost g from.
 ///
 /// Read once per window from [`Self::ENV`] in devtools builds. The owner's
@@ -31,10 +33,15 @@ impl GpuCostSource {
     /// The source [`Self::ENV`] names. Unset is [`Self::Measured`]; an
     /// unrecognised value is too, with a warning.
     pub fn from_env() -> Self {
-        let Ok(value) = std::env::var(Self::ENV) else {
+        Self::from_value(std::env::var(Self::ENV).ok().as_deref())
+    }
+
+    /// The source an [`Self::ENV`] value names, `None` when it is unset.
+    fn from_value(value: Option<&str>) -> Self {
+        let Some(value) = value else {
             return Self::Measured;
         };
-        Self::parse(&value).unwrap_or_else(|| {
+        Self::parse(value).unwrap_or_else(|| {
             tracing::warn!(
                 %value,
                 "{} must be `measured` or `budget`; using `measured`",
@@ -42,6 +49,16 @@ impl GpuCostSource {
             );
             Self::Measured
         })
+    }
+
+    /// The late latch's GPU stage cost under this source: `measured`, the
+    /// render thread's sample as the window task maps it, or the GPU
+    /// `budget` for the A/B arm.
+    pub(crate) const fn stage_cost(self, measured: Duration, budget: Duration) -> Duration {
+        match self {
+            Self::Measured => measured,
+            Self::Budget => budget,
+        }
     }
 }
 
@@ -61,5 +78,38 @@ mod tests {
         );
         assert_eq!(GpuCostSource::parse("p95"), None);
         assert_eq!(GpuCostSource::default(), GpuCostSource::Measured);
+    }
+
+    #[test]
+    fn an_unset_or_unknown_value_measures() {
+        assert_eq!(GpuCostSource::from_value(None), GpuCostSource::Measured);
+        assert_eq!(
+            GpuCostSource::from_value(Some("p95")),
+            GpuCostSource::Measured
+        );
+        assert_eq!(
+            GpuCostSource::from_value(Some("budget")),
+            GpuCostSource::Budget
+        );
+    }
+
+    #[test]
+    fn the_budget_arm_takes_the_budget_whatever_was_measured() {
+        let budget = Duration::from_micros(2_500);
+        for measured in [
+            Duration::from_micros(500),
+            Duration::from_micros(640),
+            Duration::from_millis(8),
+        ] {
+            assert_eq!(
+                GpuCostSource::Budget.stage_cost(measured, budget),
+                budget,
+                "the A/B arm pins g to the budget"
+            );
+            assert_eq!(
+                GpuCostSource::Measured.stage_cost(measured, budget),
+                measured
+            );
+        }
     }
 }
