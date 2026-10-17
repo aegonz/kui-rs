@@ -201,6 +201,22 @@ mod tests {
         }
     }
 
+    /// A sharp rect far larger than the frame, as a scrolled page's
+    /// background is, fills the frame: the oracle covers only the pixels
+    /// it can draw on.
+    #[test]
+    fn a_sharp_rect_far_larger_than_the_frame_fills_it() {
+        let frame = render(
+            &[Primitive::filled_rect(
+                Rect::from_xywh(-50_000.0, -50_000.0, 100_000.0, 100_000.0),
+                Color::RED,
+            )],
+            4,
+            4,
+        );
+        assert!(frame.image().pixels().all(|pixel| pixel.0 == RED));
+    }
+
     #[test]
     fn a_rect_s_logical_bounds_are_scaled_to_physical_pixels() {
         let frame = render_at(

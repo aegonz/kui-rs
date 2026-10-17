@@ -114,7 +114,7 @@ impl<'a> Painter<'a> {
                     Coverage::fill(&path, FillRule::Winding, canvas.area())
                 })
             } else {
-                Coverage::sharp_rect(PixelRect::covered_by(bounds))
+                Coverage::sharp_rect(PixelRect::covered_by(bounds).intersect(canvas.area()))
             };
             paint_coverage(canvas, &coverage, *color, clip);
         }
