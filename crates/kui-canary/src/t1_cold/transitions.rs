@@ -5,12 +5,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use kui::component::AnyView;
 use kui::render::{ShaderRegistry, UnifiedRenderer};
+use kui::state::Observable;
 use kui::text::TextSystem;
+use kui::{
+    DynView, HStack, LayoutModifiers, Reactive, ReactiveContext, SymbolDocument, SymbolView,
+    TextView, VStack,
+};
 
 use super::harness::ColdRig;
 use super::{COLD_SCALE, ColdProbe, ns};
 use crate::gpu::{HeadlessGpu, TARGET_FORMAT, headless_gpu};
+use crate::icons::icon_corpus;
 use crate::report::ColdSample;
 use crate::scene::{CanaryScene, ColdTransition, SceneConfig, SceneId};
 use crate::scenes::build_scene;
@@ -94,9 +101,175 @@ pub(super) fn dpi_2_to_1(weights: &ReplicaWeights) -> Result<ColdSample> {
     Ok(probe.finish(0, render_ns))
 }
 
+/// A body builder: a fresh tree on every rebuild.
+type Body = Arc<dyn Fn() -> Box<dyn AnyView> + Send + Sync>;
+
+/// Lines of the account ledger the modal and the font switch sit on.
+const LEDGER_LINES: usize = 12;
+const LEDGER: [&str; 8] = [
+    "Net liquidation 1,284,312.55 USD",
+    "Buying power 2,568,625.10 USD",
+    "Day P&L +12,480.33",
+    "Open orders 14",
+    "Margin used 38.2%",
+    "Realized P&L +3,112.07",
+    "Unrealized P&L -1,904.88",
+    "Cash 412,090.00 USD",
+];
+
+fn ledger_body(lines: usize) -> Box<dyn AnyView> {
+    let lines: Vec<Box<dyn AnyView>> = (0..lines)
+        .map(|index| {
+            Box::new(
+                TextView::new(format!("{} #{index}", LEDGER[index % LEDGER.len()])).font_size(13.0),
+            ) as Box<dyn AnyView>
+        })
+        .collect();
+    Box::new(VStack::new(lines).spacing(4.0))
+}
+
+/// The root of a phase-switched transition: `before` until `phase` turns true, then `after`.
+fn switch_root(
+    phase: Observable<bool>,
+    before: Body,
+    after: Body,
+) -> impl FnOnce() -> Box<dyn AnyView> + Send + 'static {
+    move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            let body = if ctx.read(&phase) { after() } else { before() };
+            DynView::new(body)
+        }))
+    }
+}
+
+/// Warm `before`, switch, and measure the switch frame.
+fn run_switch(transition: ColdTransition, before: Body, after: Body) -> ColdSample {
+    let phase = Observable::new(false);
+    let mut cold = ColdRig::new().mount(switch_root(phase.clone(), before, after));
+    for _ in 0..WARM_FRAMES {
+        let _ = cold.frame(COLD_SCALE);
+    }
+    phase.set(true);
+    let probe = ColdProbe::start(transition);
+    let (ui_ns, render_ns) = cold.frame(COLD_SCALE);
+    probe.finish(ui_ns, render_ns)
+}
+
+/// The first bold line and the first italic line: two first measures in
+/// faces the font system has not matched yet (font match 5-9 ms, first bold
+/// layout 9.0-16.2 ms at `7a1aa154`, measured). The regular line before is
+/// one line, so a warm switch costs little (target: ≤ 0.1 ms per first
+/// measure, so ≤ 0.2 ms for this frame).
+pub(super) fn first_bold_italic() -> ColdSample {
+    run_switch(
+        ColdTransition::FirstBoldItalic,
+        Arc::new(|| ledger_body(1)),
+        Arc::new(|| {
+            Box::new(
+                VStack::new((
+                    DynView::new(ledger_body(1)),
+                    TextView::new("Session summary").font_size(13.0).bold(),
+                    TextView::new("Prices delayed by 15 minutes")
+                        .font_size(13.0)
+                        .italic(),
+                ))
+                .spacing(4.0),
+            )
+        }),
+    )
+}
+
+fn icon_modal_body(icons: Arc<Vec<Arc<SymbolDocument>>>) -> Body {
+    Arc::new(move || {
+        let rows: Vec<Box<dyn AnyView>> = icons
+            .chunks(8)
+            .map(|row| {
+                let cells: Vec<Box<dyn AnyView>> = row
+                    .iter()
+                    .map(|icon| {
+                        Box::new(SymbolView::new(Arc::clone(icon)).size(16.0, 16.0))
+                            as Box<dyn AnyView>
+                    })
+                    .collect();
+                Box::new(HStack::new(cells).spacing(10.0)) as Box<dyn AnyView>
+            })
+            .collect();
+        Box::new(
+            VStack::new((
+                DynView::new(ledger_body(LEDGER_LINES)),
+                TextView::new("Indicators").font_size(13.0),
+                DynView::new(Box::new(VStack::new(rows).spacing(10.0)) as Box<dyn AnyView>),
+            ))
+            .spacing(8.0),
+        )
+    })
+}
+
+/// A modal with 32 icons over the ledger (6.0-6.2 ms at `7a1aa154`,
+/// measured; target ≤ 3 ms). The icons are parsed before the span; their
+/// first raster is in the render.
+pub(super) fn first_icon_modal() -> Result<ColdSample> {
+    let icons = Arc::new(icon_corpus()?);
+    Ok(run_switch(
+        ColdTransition::FirstIconModal,
+        Arc::new(|| ledger_body(LEDGER_LINES)),
+        icon_modal_body(icons),
+    ))
+}
+
+/// The `n`th of 20,480 distinct CJK Unified Ideographs (U+4E00 to U+9DFF):
+/// 7 is coprime with 0x5000, so `n < 0x5000` maps one to one.
+fn cjk_char(n: usize) -> char {
+    let offset = u32::try_from((n * 7) % 0x5000).expect("below 0x5000");
+    char::from_u32(0x4E00 + offset).expect("a CJK Unified Ideograph")
+}
+
+/// Four new ideographs per string.
+fn cjk_string(index: usize) -> String {
+    (0..4).map(|k| cjk_char(index * 4 + k)).collect()
+}
+
+fn symbol_grid(strings: Vec<String>) -> Box<dyn AnyView> {
+    let rows: Vec<Box<dyn AnyView>> = strings
+        .chunks(10)
+        .map(|row| {
+            let cells: Vec<Box<dyn AnyView>> = row
+                .iter()
+                .map(|text| {
+                    Box::new(
+                        TextView::new(text.clone())
+                            .font_size(12.0)
+                            .frame_width(110.0),
+                    ) as Box<dyn AnyView>
+                })
+                .collect();
+            Box::new(HStack::new(cells)) as Box<dyn AnyView>
+        })
+        .collect();
+    Box::new(VStack::new(rows).spacing(2.0))
+}
+
+/// A symbol switch to a CJK symbol: `transition_strings` (300) Latin strings
+/// give way to as many new CJK strings, which need a fallback face and new
+/// glyphs (5.8-6.2 ms at `7a1aa154`, measured; target ≤ 6.5 ms quiet).
+pub(super) fn cjk_symbol_switch(weights: &ReplicaWeights) -> ColdSample {
+    let count = weights.transition_strings;
+    run_switch(
+        ColdTransition::CjkSymbolSwitch,
+        Arc::new(move || symbol_grid((0..count).map(|index| format!("AAPL {index:03}")).collect())),
+        Arc::new(move || symbol_grid((0..count).map(cjk_string).collect())),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use kui::state::Observable;
+
     use super::*;
+    use crate::census::harness_element_count;
+    use crate::icons::icon_corpus;
     use crate::weights::ReplicaWeights;
 
     #[test]
@@ -113,5 +286,52 @@ mod tests {
         assert_eq!(sample.transition, ColdTransition::Dpi2To1);
         assert_eq!(sample.ui_ns, 0, "the container is scale-agnostic until HA5");
         assert!(sample.render_ns > 0);
+    }
+
+    #[test]
+    fn first_bold_italic_measures_the_switch_frame() {
+        let sample = first_bold_italic();
+        assert_eq!(sample.transition, ColdTransition::FirstBoldItalic);
+        assert!(sample.ui_ns > 0 && sample.render_ns > 0, "{sample:?}");
+    }
+
+    #[test]
+    fn the_icon_modal_mounts_its_32_icons() {
+        let icons = Arc::new(icon_corpus().expect("the corpus parses"));
+        let phase = Observable::new(false);
+        let mut cold = ColdRig::new().mount(switch_root(
+            phase.clone(),
+            Arc::new(|| ledger_body(LEDGER_LINES)),
+            icon_modal_body(icons),
+        ));
+        let _ = cold.frame(COLD_SCALE);
+        let before = harness_element_count(cold.harness_mut());
+        phase.set(true);
+        let _ = cold.frame(COLD_SCALE);
+        assert!(harness_element_count(cold.harness_mut()) >= before + 32);
+        let sample = first_icon_modal().expect("the modal shows");
+        assert_eq!(sample.transition, ColdTransition::FirstIconModal);
+        assert!(sample.render_ns > 0);
+    }
+
+    #[test]
+    fn the_cjk_switch_shows_new_strings() {
+        let weights = ReplicaWeights::default();
+        let strings: HashSet<String> = (0..weights.transition_strings).map(cjk_string).collect();
+        assert_eq!(
+            strings.len(),
+            weights.transition_strings,
+            "every string is new"
+        );
+        let sample = cjk_symbol_switch(&weights);
+        assert_eq!(sample.transition, ColdTransition::CjkSymbolSwitch);
+        assert!(sample.ui_ns > 0 && sample.render_ns > 0, "{sample:?}");
+    }
+
+    #[test]
+    fn cjk_chars_are_distinct_unified_ideographs() {
+        let chars: HashSet<char> = (0..0x5000).map(cjk_char).collect();
+        assert_eq!(chars.len(), 0x5000);
+        assert!(chars.iter().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)));
     }
 }

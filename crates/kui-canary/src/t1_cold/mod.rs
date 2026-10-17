@@ -72,6 +72,9 @@ pub fn run_cold_child(transition: ColdTransition, weights: &ReplicaWeights) -> R
         ColdTransition::ColdPipelines => transitions::cold_pipelines(),
         ColdTransition::FirstChartsShow => transitions::first_charts_show(weights),
         ColdTransition::Dpi2To1 => transitions::dpi_2_to_1(weights),
+        ColdTransition::FirstBoldItalic => Ok(transitions::first_bold_italic()),
+        ColdTransition::FirstIconModal => transitions::first_icon_modal(),
+        ColdTransition::CjkSymbolSwitch => Ok(transitions::cjk_symbol_switch(weights)),
         other => bail!(
             "RS-05 transition {} is not built in this canary",
             other.name()
