@@ -74,14 +74,23 @@ pub(super) fn build_pipelines(
 /// PW3's target for it is "not visible to the user".
 pub(super) fn first_charts_show(weights: &ReplicaWeights) -> Result<ColdSample> {
     let scene = charts_scene(weights)?;
-    let rig = ColdRig::new();
     let factory = Arc::clone(&scene);
+    Ok(show_first(ColdRig::new(), move || factory.root_blueprint()))
+}
+
+/// The span of [`first_charts_show`]: build the container around `root`
+/// (which calls `root`), then its first UI frame and render. The rig is
+/// opened by the caller, outside the span.
+fn show_first(
+    rig: ColdRig,
+    root: impl FnOnce() -> Box<dyn AnyView> + Send + 'static,
+) -> ColdSample {
     let probe = ColdProbe::start(ColdTransition::FirstChartsShow);
     let started = Instant::now();
-    let mut cold = rig.mount(move || factory.root_blueprint());
+    let mut cold = rig.mount(root);
     let mount_ns = ns(started);
     let (ui_ns, render_ns) = cold.frame(COLD_SCALE);
-    Ok(probe.finish(mount_ns.saturating_add(ui_ns), render_ns))
+    probe.finish(mount_ns.saturating_add(ui_ns), render_ns)
 }
 
 /// The window moves from a scale-2 display to a scale-1 one: RS-01 is
@@ -340,6 +349,7 @@ pub(super) fn atlas_growth() -> ColdSample {
 mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use kui::state::Observable;
 
@@ -354,6 +364,22 @@ mod tests {
         assert_eq!(sample.transition, ColdTransition::FirstChartsShow);
         assert!(sample.ui_ns > 0 && sample.render_ns > 0, "{sample:?}");
         assert_eq!(sample.total_ns, sample.ui_ns + sample.render_ns);
+    }
+
+    #[test]
+    fn the_first_show_span_holds_the_container_build() {
+        // The container calls its root factory while it is built, so a
+        // factory that takes `ROOT_BUILD` shows that time in the UI side.
+        const ROOT_BUILD: Duration = Duration::from_millis(50);
+        let sample = show_first(ColdRig::new(), || {
+            std::thread::sleep(ROOT_BUILD);
+            Box::new(VStack::new(Vec::<Box<dyn AnyView>>::new()))
+        });
+        assert_eq!(sample.transition, ColdTransition::FirstChartsShow);
+        assert!(
+            u128::from(sample.ui_ns) >= ROOT_BUILD.as_nanos(),
+            "the build of the container is outside the span: {sample:?}"
+        );
     }
 
     #[test]
