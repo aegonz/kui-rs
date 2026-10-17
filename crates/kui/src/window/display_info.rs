@@ -317,6 +317,22 @@ pub(crate) fn reread_display_caps(
     next_present_caps(cached, caps, full_screen)
 }
 
+/// One `about_to_wait` re-read of a window that waits on a full-screen
+/// exit, which reads `full_screen` now. While it still reads full screen it
+/// stays listed and nothing is sent; once it reads windowed, the predicate
+/// is re-derived and it leaves the list. Returns the `safe_for_immediate`
+/// to send, and whether the window stays listed.
+pub(crate) fn poll_full_screen_exit(
+    cached: &RefCell<Option<DisplayInfo>>,
+    caps: &Cell<PresentCaps>,
+    full_screen: bool,
+) -> (Option<bool>, bool) {
+    if full_screen {
+        return (None, true);
+    }
+    (next_present_caps(cached, caps, false).0, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +547,25 @@ mod tests {
             (Some(false), false)
         );
         assert_eq!(next_present_caps(&cached, &caps, true), (Some(true), true));
+    }
+
+    #[test]
+    fn the_exit_watch_polls_until_the_window_reads_windowed() {
+        let cached = RefCell::new(None);
+        let caps = Cell::new(PresentCaps::default());
+        assert!(cache_display_info(&cached, display(144, 48, false)));
+        assert_eq!(next_present_caps(&cached, &caps, true), (Some(true), true));
+        // The exit's last resize has come and gone, and the window still
+        // reads full screen: it stays listed, and nothing is sent.
+        assert_eq!(poll_full_screen_exit(&cached, &caps, true), (None, true));
+        // It reads windowed: Fifo goes back, and it leaves the list.
+        assert_eq!(
+            poll_full_screen_exit(&cached, &caps, false),
+            (Some(false), false)
+        );
+        assert!(!caps.get().watches_exit());
+        // Listed again once windowed, it leaves the list and sends nothing.
+        assert_eq!(poll_full_screen_exit(&cached, &caps, false), (None, false));
     }
 
     #[test]

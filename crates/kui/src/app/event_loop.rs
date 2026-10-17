@@ -75,7 +75,7 @@ use crate::window::{
     WindowMonitorIdentity, WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize,
     WindowPosition, WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler,
     WindowSessionId, WindowSessionState, cache_display_info, clear_window_focus_state,
-    next_present_caps, reread_display_caps, set_current_window,
+    next_present_caps, poll_full_screen_exit, reread_display_caps, set_current_window,
 };
 
 /// The user event that wakes the winit host (H01).
@@ -1140,20 +1140,23 @@ impl ApplicationHandler<HostWake> for AppHandler {
     ///
     /// Handles app-level commands from the async runtime.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Codex E-4: winit clears full screen in windowDidExitFullScreen:
-        // with no window event, after the exit's last Resized. Re-read it
-        // here until it reads windowed, then re-send the predicate.
+        // winit clears full screen in windowDidExitFullScreen: with no
+        // window event, after the exit's last Resized. Re-read it here
+        // until it reads windowed, then re-send the predicate.
         if !self.full_screen_exits.is_empty() {
             let windows = &self.windows;
             self.full_screen_exits.retain(|&winit_id| {
+                // A closed window leaves the list.
                 let Some(entry) = windows.get_entry_by_winit_id(winit_id) else {
                     return false;
                 };
-                if entry.window.fullscreen().is_some() {
-                    return true;
-                }
-                sync_present_caps(entry);
-                false
+                let (send, listed) = poll_full_screen_exit(
+                    &entry.last_display_info,
+                    &entry.present_caps,
+                    entry.window.fullscreen().is_some(),
+                );
+                send_display_caps(entry, send);
+                listed
             });
         }
         // Drain without re-arming; a pending wake then finds an empty queue.

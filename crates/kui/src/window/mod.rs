@@ -40,7 +40,7 @@ pub(crate) mod injector;
 
 pub use display_info::DisplayInfo;
 pub(crate) use display_info::{
-    PresentCaps, cache_display_info, next_present_caps, reread_display_caps,
+    PresentCaps, cache_display_info, next_present_caps, poll_full_screen_exit, reread_display_caps,
 };
 pub use focus::{GlobalFocusedElement, current_window_session, focused_element_globally};
 pub(crate) use focus::{clear_window_focus_state, set_current_window, set_focused_element};
