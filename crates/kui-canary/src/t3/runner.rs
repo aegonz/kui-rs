@@ -1,8 +1,8 @@
 //! T3: real kui-canary windows. Every entry point opens windows (owner-run).
 //!
-//! The slim canary builds RS-01 to RS-03 only. A script on another scene
-//! (RS-04 tabs, RS-06 resize, RS-07 table, RS-08 two windows) fails in
-//! `windows_for` before a window opens.
+//! The canary builds RS-01 to RS-03 and RS-07. A script on another scene
+//! (RS-04 tabs, RS-06 resize, RS-08 two windows) fails in `windows_for`
+//! before a window opens, and `KUI_CANARY_NO_WINDOWS` stops every run there.
 
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use kui::component::EventTimestamp;
+use kui::event::{WheelSequenceId, WindowEvent};
 use kui::layout::Rect;
 use kui::metrics::{FrameMetrics, PresentSubmissionMetrics, WindowTimings};
-use kui::window::{WindowInjector, window_injector};
+use kui::window::{InjectError, WindowInjector, window_injector};
 use kui::{
     App, DynView, LatencyProfile, WindowController, WindowError, WindowInstancePolicy,
     WindowOpenRequest, WindowOptions, WindowSessionContext, WindowSessionId,
@@ -28,6 +30,7 @@ use super::gaps::{PresentLog, count_parks};
 use super::load::{LoadedHost, default_threads};
 use super::pointer::{PointerSweep, pace_until};
 use super::resize::{RESIZE_INTERVAL, resize_size_at};
+use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
     CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, ProfileName, WindowedExtras,
@@ -36,6 +39,7 @@ use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
 };
 use crate::scenes::build_scene;
+use crate::scenes::rs07_table_100k::{DRAG_STEPS, THUMB_DRAG_HZ, thumb_drag_point};
 use crate::weights::ReplicaWeights;
 
 /// A HOST-15 park: a present gap at least this long…
@@ -71,6 +75,10 @@ const SESSION_WAIT: Duration = Duration::from_secs(20);
 const IDLE_BEFORE_TRIAL: Duration = Duration::from_secs(10);
 const PRIMARY_KIND: &str = "canary_primary";
 const SECONDARY_KIND: &str = "canary_secondary";
+/// RS-07's trackpad and pointer rate (I-34: a driver constant).
+const TABLE_INPUT_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / THUMB_DRAG_HZ);
+/// Injected wheel sequences count from here, clear of the host's own ids.
+const INJECTED_SEQUENCE_BASE: u64 = 1 << 62;
 
 /// One windowed run.
 #[derive(Clone, Debug)]
@@ -102,6 +110,8 @@ struct Windows {
 #[derive(Clone, Copy, Debug, Default)]
 struct Regions {
     pointer: Option<Rect>,
+    /// RS-07's vertical scrollbar track.
+    drag_track: Option<Rect>,
 }
 
 struct DriverInputs {
@@ -242,6 +252,7 @@ fn probe_regions(config: &T3Config) -> Result<Regions> {
     probe.after_warmup(&mut harness);
     Ok(Regions {
         pointer: probe.pointer_region(),
+        drag_track: probe.drag_track(),
     })
 }
 
@@ -649,15 +660,11 @@ fn run_script(script: T3Script, injector: WindowInjector, regions: Regions, stop
             idle_to_active(injector, regions.pointer, trials, stop)
         }
         T3Script::LiveResize => live_resize(injector, stop),
-        // RS-07's wheel flings and thumb drag replay its own schedules
-        // (`scenes::rs07_table_100k`), which the slim canary does not build;
-        // `windows_for` rejects these scripts before a window opens.
-        T3Script::TableWheel | T3Script::TableThumbDrag | T3Script::TableUpserts => {
-            tracing::warn!(
-                "{} needs RS-07, which is not built in the slim canary",
-                script.label()
-            );
+        // `table_upserts` flings under the feed, which runs as a live stimulus.
+        T3Script::TableWheel | T3Script::TableUpserts => {
+            table_flings(injector, regions.pointer, stop);
         }
+        T3Script::TableThumbDrag => thumb_drags(injector, regions.drag_track, stop),
         T3Script::LiveTicks
         | T3Script::Spinner
         | T3Script::StaticIdle
@@ -720,6 +727,78 @@ fn live_resize(injector: WindowInjector, stop: &AtomicBool) {
         let _ = injector.request_inner_size(width, height);
         index += 1;
         pace_until(started + steps(RESIZE_INTERVAL, index));
+    }
+}
+
+/// Where a table script's input goes: the window's injector in a run, a log
+/// in the tests.
+trait ScriptInput: Copy {
+    fn send(self, event: WindowEvent) -> Result<(), InjectError>;
+    fn mouse_moved(self, x: f32, y: f32) -> Result<(), InjectError>;
+    fn mouse_button(self, pressed: bool, x: f32, y: f32) -> Result<(), InjectError>;
+}
+
+impl ScriptInput for WindowInjector {
+    fn send(self, event: WindowEvent) -> Result<(), InjectError> {
+        WindowInjector::send(self, event)
+    }
+
+    fn mouse_moved(self, x: f32, y: f32) -> Result<(), InjectError> {
+        WindowInjector::mouse_moved(self, x, y)
+    }
+
+    fn mouse_button(self, pressed: bool, x: f32, y: f32) -> Result<(), InjectError> {
+        WindowInjector::mouse_button(self, pressed, x, y)
+    }
+}
+
+/// RS-07's 2 s flings, back to back over the table, sampled at 120 Hz.
+fn table_flings(injector: impl ScriptInput, region: Option<Rect>, stop: &AtomicBool) {
+    let Some(region) = region else {
+        tracing::warn!("no table region; the flings are skipped");
+        return;
+    };
+    let at = region.center();
+    let script = FlingScript::new(TABLE_INPUT_INTERVAL, FlingDirection::LaterRows);
+    let started = Instant::now();
+    let mut sample = 0_u64;
+    while !stop.load(Ordering::Acquire) {
+        let id = WheelSequenceId(INJECTED_SEQUENCE_BASE + sample / script.samples());
+        if let Some(phase) = script.phase(sample % script.samples()) {
+            let event = phase.event(id, at.x, at.y, EventTimestamp::now());
+            let _ = injector.send(WindowEvent::WheelSequence(event));
+        }
+        sample += 1;
+        pace_until(started + steps(script.interval(), sample));
+    }
+}
+
+/// RS-07's thumb drag: the whole track in `DRAG_STEPS` 120 Hz moves,
+/// alternately down and up. A stop in mid-drag still releases the button.
+fn thumb_drags(injector: impl ScriptInput, track: Option<Rect>, stop: &AtomicBool) {
+    let Some(track) = track else {
+        tracing::warn!("no scrollbar track; the thumb drag is skipped");
+        return;
+    };
+    let started = Instant::now();
+    let mut tick = 0_u64;
+    let mut downward = true;
+    while !stop.load(Ordering::Acquire) {
+        let point =
+            |step: u64| thumb_drag_point(track, if downward { step } else { DRAG_STEPS - step });
+        let (x, y) = point(0);
+        let _ = injector.mouse_button(true, x, y);
+        let mut moved = 0;
+        while moved < DRAG_STEPS && !stop.load(Ordering::Acquire) {
+            moved += 1;
+            tick += 1;
+            pace_until(started + steps(TABLE_INPUT_INTERVAL, tick));
+            let (x, y) = point(moved);
+            let _ = injector.mouse_moved(x, y);
+        }
+        let (x, y) = point(moved);
+        let _ = injector.mouse_button(false, x, y);
+        downward = !downward;
     }
 }
 
@@ -856,6 +935,17 @@ fn build_report(
         feed_publishes: publishes.len() as u64,
         sampler_missed_submissions: outcome.missed_submissions,
     };
+    let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
+    if windows.report_scene == SceneId::Rs07
+        && let Metric::Measured(mut table) = windows.primary.readings().table
+    {
+        // The feed's caller times and intent counts (AT-06) come from the
+        // scene; the drag's cell counts need a harness, so they stay T1's.
+        let unread = Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
+        table.drag_cells_built = unread.clone();
+        table.drag_realized_cells = unread;
+        readings.table = Metric::Measured(table);
+    }
     let report = CanaryRunReport {
         schema_version: CANARY_REPORT_VERSION,
         scene: windows.report_scene,
@@ -863,7 +953,7 @@ fn build_report(
         script: Some(config.script),
         weights: config.weights.clone(),
         app,
-        readings: ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement),
+        readings,
         classes,
         windowed: Metric::Measured(extras),
     };
@@ -874,6 +964,10 @@ fn build_report(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+
+    use kui::event::WheelSequenceEvent;
+    use parking_lot::Mutex;
 
     use super::*;
 
@@ -886,6 +980,16 @@ mod tests {
             duration: Duration::from_secs(1),
             loaded_host: false,
             weights: ReplicaWeights::default(),
+        }
+    }
+
+    fn small_table(script: T3Script) -> T3Config {
+        T3Config {
+            weights: ReplicaWeights {
+                table_rows: 20_000,
+                ..ReplicaWeights::default()
+            },
+            ..config(script)
         }
     }
 
@@ -1120,6 +1224,193 @@ mod tests {
             region.size.width > 400.0 && region.size.height > 300.0,
             "{region:?}"
         );
+    }
+
+    #[test]
+    fn a_table_script_runs_rs07_alone() {
+        let windows = windows_for(&small_table(T3Script::TableWheel)).expect("windows");
+        assert_eq!(windows.report_scene, SceneId::Rs07);
+        assert_eq!(windows.primary.id(), SceneId::Rs07);
+        assert!(windows.secondary.is_none());
+    }
+
+    #[test]
+    fn the_headless_probe_finds_the_table_region_and_track() {
+        let regions = probe_regions(&small_table(T3Script::TableThumbDrag)).expect("probe");
+        let table = regions.pointer.expect("the table region");
+        let track = regions.drag_track.expect("the scrollbar track");
+        assert!(
+            table.size.width > 400.0 && table.size.height > 300.0,
+            "{table:?}"
+        );
+        assert!(track.size.height > track.size.width * 2.0, "{track:?}");
+        assert!(table.contains_rect(&track), "{track:?} outside {table:?}");
+    }
+
+    #[test]
+    fn table_scripts_inject_at_120_hz() {
+        assert_eq!(TABLE_INPUT_INTERVAL, Duration::from_nanos(8_333_333));
+        let fling = FlingScript::new(TABLE_INPUT_INTERVAL, FlingDirection::LaterRows);
+        assert_eq!(fling.samples(), 240);
+        let drag = steps(TABLE_INPUT_INTERVAL, DRAG_STEPS);
+        assert!(
+            (drag.as_secs_f64() - 5.0).abs() < 0.001,
+            "one drag spans 5 s: {drag:?}"
+        );
+    }
+
+    /// A pointer call a script made.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum PointerCall {
+        Moved(f32, f32),
+        Button { pressed: bool, x: f32, y: f32 },
+    }
+
+    /// A script's input, logged in place of a window's; the script is
+    /// stopped once `limit` calls have arrived.
+    struct InputLog {
+        pointer: Mutex<Vec<PointerCall>>,
+        wheel: Mutex<Vec<WheelSequenceEvent>>,
+        other: AtomicU64,
+        calls: AtomicU64,
+        limit: u64,
+        stop: AtomicBool,
+    }
+
+    impl InputLog {
+        fn stopping_after(limit: u64) -> Self {
+            Self {
+                pointer: Mutex::new(Vec::new()),
+                wheel: Mutex::new(Vec::new()),
+                other: AtomicU64::new(0),
+                calls: AtomicU64::new(0),
+                limit,
+                stop: AtomicBool::new(false),
+            }
+        }
+
+        fn call(&self) {
+            if self.calls.fetch_add(1, Ordering::AcqRel) + 1 >= self.limit {
+                self.stop.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl ScriptInput for &InputLog {
+        fn send(self, event: WindowEvent) -> Result<(), InjectError> {
+            match event {
+                WindowEvent::WheelSequence(event) => self.wheel.lock().push(event),
+                _ => {
+                    self.other.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.call();
+            Ok(())
+        }
+
+        fn mouse_moved(self, x: f32, y: f32) -> Result<(), InjectError> {
+            self.pointer.lock().push(PointerCall::Moved(x, y));
+            self.call();
+            Ok(())
+        }
+
+        fn mouse_button(self, pressed: bool, x: f32, y: f32) -> Result<(), InjectError> {
+            self.pointer
+                .lock()
+                .push(PointerCall::Button { pressed, x, y });
+            self.call();
+            Ok(())
+        }
+    }
+
+    /// Runs one fling and two samples of the next: about 2 s of real time.
+    #[test]
+    fn table_flings_run_back_to_back_one_sequence_id_per_fling() {
+        let region = Rect::from_xywh(100.0, 80.0, 600.0, 400.0);
+        let script = FlingScript::new(TABLE_INPUT_INTERVAL, FlingDirection::LaterRows);
+        let log = InputLog::stopping_after(script.samples() + 2);
+        table_flings(&log, Some(region), &log.stop);
+        assert_eq!(log.other.load(Ordering::Acquire), 0);
+        assert!(log.pointer.lock().is_empty());
+        let wheel = log.wheel.lock();
+        assert_eq!(wheel.len() as u64, script.samples() + 2);
+        let at = region.center();
+        for (sample, event) in (0_u64..).zip(wheel.iter()) {
+            let (id, phase) = if sample < script.samples() {
+                (INJECTED_SEQUENCE_BASE, sample)
+            } else {
+                (INJECTED_SEQUENCE_BASE + 1, sample - script.samples())
+            };
+            let expected = script.phase(phase).expect("inside a fling").event(
+                WheelSequenceId(id),
+                at.x,
+                at.y,
+                event.timestamp(),
+            );
+            // A wheel-sequence event has no `PartialEq`; equal Debug forms
+            // are the same event.
+            assert_eq!(
+                format!("{event:?}"),
+                format!("{expected:?}"),
+                "sample {sample}"
+            );
+        }
+    }
+
+    /// Runs one whole drag and the first move of the next: about 5 s of
+    /// real time.
+    #[test]
+    fn the_thumb_drag_runs_down_then_up_and_releases_on_stop() {
+        let track = Rect::from_xywh(780.0, 120.0, 12.0, 600.0);
+        // Press, every move down, release; then press and one move up.
+        let log = InputLog::stopping_after(DRAG_STEPS + 4);
+        thumb_drags(&log, Some(track), &log.stop);
+        let at = |step: u64| thumb_drag_point(track, step);
+        let button = |pressed: bool, step: u64| {
+            let (x, y) = at(step);
+            PointerCall::Button { pressed, x, y }
+        };
+        let mut expected = vec![button(true, 0)];
+        expected.extend((1..=DRAG_STEPS).map(|step| {
+            let (x, y) = at(step);
+            PointerCall::Moved(x, y)
+        }));
+        let (x, y) = at(DRAG_STEPS - 1);
+        expected.extend([
+            button(false, DRAG_STEPS),
+            button(true, DRAG_STEPS),
+            PointerCall::Moved(x, y),
+            button(false, DRAG_STEPS - 1),
+        ]);
+        assert_eq!(*log.pointer.lock(), expected);
+        assert!(log.wheel.lock().is_empty());
+        assert_eq!(log.other.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn an_rs07_run_reports_its_feed_but_not_the_drag_counts() {
+        let config = small_table(T3Script::TableUpserts);
+        let windows = windows_for(&config).expect("windows");
+        let feed = windows.primary.live_stimuli().pop().expect("RS-07's feed");
+        // 20 upserts/s: two by 100 ms.
+        feed.step(Duration::from_millis(100));
+        let report = build_report(
+            &config,
+            &windows,
+            outcome(0..=u64::MAX),
+            &PresentSubmissionMetrics::default(),
+        )
+        .expect("a valid report");
+        let Metric::Measured(table) = &report.readings.table else {
+            panic!("RS-07's T3 report carries its table readings");
+        };
+        assert_eq!((table.upserts, table.upserts_failed), (2, 0));
+        let caller = table.upsert_caller_ns.measured().expect("caller times");
+        assert_eq!(caller.samples, 2);
+        // T3 drives no harness, so the drag's grid counts are not read.
+        let unread = Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
+        assert_eq!(table.drag_cells_built, unread);
+        assert_eq!(table.drag_realized_cells, unread);
     }
 
     #[test]
