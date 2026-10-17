@@ -383,6 +383,10 @@ impl TextBuffer {
 /// sentinel like `f32::MAX` would place every RTL glyph at x ~ f32::MAX.
 /// With `None`, cosmic-text sizes the line to its content and RTL glyphs
 /// span [0, content_width].
+///
+/// GPU-17: bidi paragraph separators cosmic-text keeps inside a line are
+/// mapped first (see `text::separators`); this is the only `set_text` on
+/// the production shaping path, so every shape kui makes is guarded.
 fn shape_buffer(
     font_system: &mut CosmicFontSystem,
     text: &str,
@@ -398,7 +402,10 @@ fn shape_buffer(
         TextShaping::Advanced => Shaping::Advanced,
         TextShaping::Basic => Shaping::Basic,
     };
-    buffer.set_text(text, &attrs, shaping, None);
+    // GPU-17: cosmic-text panics on a line holding bidi paragraphs of
+    // different directions, and it splits lines at `\r` and `\n` only.
+    let text = crate::text::separators::guard_paragraph_separators(text, style.max_lines == 1);
+    buffer.set_text(&text, &attrs, shaping, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
 }
@@ -570,11 +577,21 @@ fn measure_buffer(buffer: &Buffer, max_lines: u32, letter_spacing: f32) -> Size 
 }
 
 fn caret_offsets_from_layout(text: &str, buffer: &Buffer) -> Vec<f32> {
+    use crate::text::separators::{guarded_byte_index, is_unsplit_paragraph_separator};
+
     let grapheme_count = UnicodeSegmentation::graphemes(text, true).count();
     let mut offsets = Vec::with_capacity(grapheme_count + 1);
+    // GPU-17: the buffer holds the guarded text, where each separator is
+    // one byte; map the caller's indices onto it.
+    let guarded = text.chars().any(is_unsplit_paragraph_separator);
 
     for grapheme_index in 0..=grapheme_count {
         let byte_index = byte_index_for_grapheme(text, grapheme_index);
+        let byte_index = if guarded {
+            guarded_byte_index(text, byte_index)
+        } else {
+            byte_index
+        };
         offsets.push(caret_x_for_byte_index(buffer, byte_index));
     }
 
@@ -1291,5 +1308,167 @@ mod tests {
 
         // Both should be consistent (either both Some or both None)
         assert_eq!(first.is_some(), last.is_some());
+    }
+}
+
+/// GPU-17 (`framework-audit-2026-09-22-correctness.md:135`): mixed-direction
+/// text with a bidi paragraph separator cosmic-text does not split on.
+#[cfg(test)]
+mod gpu17 {
+    use super::*;
+    use crate::layout::Point;
+    use crate::render::TextPrimitive;
+    use crate::text::{ShapedText, TextMeasurer};
+
+    const HEBREW: &str = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+    const ARABIC: &str = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}";
+
+    /// The audit's five inputs. Each panicked in `ShapeLine::build`.
+    fn inputs() -> [String; 5] {
+        [
+            format!("a\u{2029}{HEBREW}"),
+            format!("{HEBREW}\u{2029}a"),
+            format!("x\u{0085}{ARABIC}"),
+            format!("\u{001C}{HEBREW}"),
+            format!("{HEBREW}\u{2029}123"),
+        ]
+    }
+
+    fn layout_runs(
+        system: &mut TextSystem,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+    ) -> usize {
+        system
+            .create_buffer(text, style, max_width)
+            .buffer()
+            .layout_runs()
+            .count()
+    }
+
+    #[test]
+    fn each_input_shapes_as_two_lines() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        for input in inputs() {
+            for max_width in [None, Some(400.0)] {
+                assert_eq!(
+                    layout_runs(&mut system, &input, &style, max_width),
+                    2,
+                    "{input:?} at {max_width:?}"
+                );
+            }
+            let buffer = system.create_buffer(&input, &style, None);
+            assert_eq!(
+                ShapedText::from_buffer(&buffer).glyph_runs.len(),
+                2,
+                "{input:?}: the render side's glyph runs"
+            );
+        }
+    }
+
+    #[test]
+    fn each_input_shapes_as_one_line_in_a_single_line_style() {
+        let mut system = TextSystem::new();
+        for style in [
+            TextStyle::default().max_lines(1),
+            TextStyle::default().single_line(),
+        ] {
+            for input in inputs() {
+                assert_eq!(
+                    layout_runs(&mut system, &input, &style, Some(400.0)),
+                    1,
+                    "{input:?} with {style:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_input_measures_through_the_measurer() {
+        let measurer = TextMeasurer::new();
+        let style = TextStyle::default();
+        for input in inputs() {
+            for max_width in [None, Some(300.0)] {
+                let metrics = measurer.measure_with_metrics(&input, &style, max_width);
+                let (Some(first), Some(last)) = (metrics.first_baseline, metrics.last_baseline)
+                else {
+                    panic!("{input:?} at {max_width:?}: no baselines");
+                };
+                assert!(last > first, "{input:?} at {max_width:?}: two lines");
+                assert!(metrics.size.width > 0.0, "{input:?} at {max_width:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_input_has_damage_bounds() {
+        let measurer = TextMeasurer::new();
+        for input in inputs() {
+            let text = TextPrimitive::new(input.as_str(), Point::new(4.0, 4.0));
+            let bounds = crate::damage::text_damage_bounds(&text, Some(&measurer));
+            assert!(
+                bounds.is_some_and(|bounds| bounds.height() > 0.0),
+                "{input:?}: {bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_input_reports_a_caret_stop_per_grapheme() {
+        let measurer = TextMeasurer::new();
+        let style = TextStyle::default().max_lines(1);
+        for input in inputs() {
+            let graphemes = UnicodeSegmentation::graphemes(input.as_str(), true).count();
+            let offsets = measurer.caret_offsets(&input, &style, None);
+            assert_eq!(offsets.len(), graphemes + 1, "{input:?}");
+            assert!(
+                offsets.iter().all(|x| x.is_finite()),
+                "{input:?}: {offsets:?}"
+            );
+        }
+    }
+
+    /// The buffer holds the guarded text, where each separator is one
+    /// byte, so a caret stop after a 2- or 3-byte separator must be read
+    /// at its guarded index, not at its index in the caller's text.
+    #[test]
+    fn caret_stops_after_a_separator_match_the_guarded_text() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default().max_lines(1);
+        let expected = system
+            .create_buffer("ab cd", &style, None)
+            .caret_offsets("ab cd");
+        for separator in ['\u{001C}', '\u{0085}', '\u{2029}'] {
+            let text = format!("ab{separator}cd");
+            let offsets = system
+                .create_buffer(&text, &style, None)
+                .caret_offsets(&text);
+            assert_eq!(offsets, expected, "{separator:?}");
+        }
+    }
+
+    /// Controls: inputs that never panicked keep a sensible line count.
+    #[test]
+    fn separators_that_never_panicked_keep_their_meaning() {
+        let mut system = TextSystem::new();
+        let style = TextStyle::default();
+        // U+2029 between two left-to-right paragraphs did not panic; it now
+        // breaks the line, as a paragraph separator should.
+        assert_eq!(layout_runs(&mut system, "a\u{2029}b", &style, None), 2);
+        // U+2028 is bidi class WS, not B, and cosmic-text does not break on
+        // it: one paragraph, one line, untouched by the guard.
+        assert_eq!(
+            layout_runs(&mut system, &format!("a\u{2028}{HEBREW}"), &style, None),
+            1
+        );
+        // `\n` is split by cosmic-text itself.
+        assert_eq!(
+            layout_runs(&mut system, &format!("a\n{HEBREW}"), &style, None),
+            2
+        );
+        let single = TextStyle::default().max_lines(1);
+        assert_eq!(layout_runs(&mut system, "a\u{2029}b", &single, None), 1);
     }
 }
