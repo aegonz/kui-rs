@@ -2033,6 +2033,195 @@ fn a_transient_present_skip_re_produces() {
     run.harness.shutdown();
 }
 
+/// H-3: a retry whose present fails too is retried a native period later,
+/// and the content reaches the presenter with no other input. Before, the
+/// render thread latched after one retry and the content stayed stale
+/// until an unrelated event.
+#[test]
+fn a_retry_that_fails_again_retries_until_a_present_succeeds() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let presented = run.presented_count();
+    let before = run.harness.probe().frames.len();
+    run.harness.skip_presents(2);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    // The pointer frame's present fails. Its retry is owed at once, and the
+    // pointer frame has spent the slot, so the retry waits for the next
+    // one. The loop stays parked on that until the test steps.
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 1 && state.parked);
+    for _ in 0..3 * 8 {
+        if run.harness.probe().frames.len() > before + 1 {
+            break;
+        }
+        run.step_ms();
+    }
+    // That retry's present fails too, and the second retry is due a native
+    // period later on the manual clock, which holds still until the test
+    // steps again.
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 2 && state.parked);
+    for _ in 0..6 * 8 {
+        if run.harness.probe().frames.len() > before + 2 {
+            break;
+        }
+        run.step_ms();
+    }
+    let state = run.harness.probe();
+    let frames = &state.frames[before..];
+    assert_eq!(
+        frames.len(),
+        3,
+        "the skipped frame and two retries: {frames:?}"
+    );
+    assert!(
+        frames.iter().all(|frame| frame.published),
+        "every retry publishes, though nothing in the tree changed: {frames:?}"
+    );
+    assert_eq!(state.retries, 2, "both failures asked for a re-produce");
+    assert!(
+        frames[2].at >= frames[1].at + PERIOD,
+        "the second retry waits a native period: {frames:?}"
+    );
+    let after = run
+        .harness
+        .presented_until(SETTLE, |frames| frames.len() > presented);
+    assert_eq!(
+        after.len(),
+        presented + 1,
+        "the second retry reaches the presenter"
+    );
+    run.harness.shutdown();
+}
+
+/// Step the manual clock until the loop has produced more than `count`
+/// frames, at most `max_ms` steps.
+fn step_until_frames(run: &mut Manual, count: usize, max_ms: u32) {
+    for _ in 0..max_ms {
+        if run.harness.probe().frames.len() > count {
+            return;
+        }
+        run.step_ms();
+    }
+}
+
+/// H-3: a retry owed after the link has stopped wakes the loop on its own
+/// deadline, and a present ends the failure run, so the next failure is
+/// retried at once. While the link still ticks, its ticks wake the loop
+/// when an owed retry comes due and hide a deadline that was never armed.
+#[test]
+fn a_retry_owed_after_the_link_stops_wakes_the_loop_and_a_present_ends_the_run() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let presented = run.presented_count();
+    let before = run.harness.probe().frames.len();
+    run.harness.skip_presents(4);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    // The pointer frame's present fails, then the first two retries'. Each
+    // failure is observed before the clock moves on, and each retry is due
+    // at once, then 1 and 2 native periods after its failure.
+    for retries in 1..=3 {
+        run.harness
+            .wait_until(SETTLE, |state| state.retries == retries && state.parked);
+        step_until_frames(&mut run, before + usize::try_from(retries).unwrap(), 4 * 8);
+    }
+    // The third retry fails too: the fourth is due 4 native periods later,
+    // after the link has stopped.
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 4 && state.parked);
+    let due = run.now() + PERIOD * 4;
+    while run.now() + Duration::from_millis(1) < due {
+        run.step_ms();
+    }
+    assert!(
+        !run.link.lock().running,
+        "the link stopped before the retry is due"
+    );
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        before + 4,
+        "the fourth retry waits for its due instant"
+    );
+    step_until_frames(&mut run, before + 4, 2 * 8);
+    let state = run.harness.probe();
+    let frames = &state.frames[before..];
+    assert_eq!(
+        frames.len(),
+        5,
+        "the retry's own deadline wakes the loop: {frames:?}"
+    );
+    assert!(frames[4].at >= due, "{frames:?}");
+    assert!(frames.iter().all(|frame| frame.published), "{frames:?}");
+    let after = run
+        .harness
+        .presented_until(SETTLE, |frames| frames.len() > presented);
+    assert_eq!(
+        after.len(),
+        presented + 1,
+        "the fourth retry reaches the presenter"
+    );
+    run.harness.feedback_stored(SETTLE);
+    // The present ended the run: the next failure, well inside the 64
+    // periods that would also end it, is retried in the next slot instead of
+    // 8 native periods later.
+    run.steps(16);
+    let before = run.harness.probe().frames.len();
+    run.harness.skip_presents(1);
+    let at = run.now();
+    run.send(pointer(at, 3));
+    step_until_frames(&mut run, before, 2 * 8);
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 5 && state.parked);
+    step_until_frames(&mut run, before + 1, 10 * 8);
+    let state = run.harness.probe();
+    let frames = &state.frames[before..];
+    assert_eq!(
+        frames.len(),
+        2,
+        "the pointer frame and its retry: {frames:?}"
+    );
+    assert!(
+        frames[1].at < frames[0].at + PERIOD * 2,
+        "a present ended the run, so the retry is not backed off: {frames:?}"
+    );
+    run.harness.shutdown();
+}
+
+/// H-3: occlusion drops a retry still owed, so the occluded window takes no
+/// wake for it. The exposure frame repaints with full damage.
+#[test]
+fn occlusion_drops_a_retry_still_owed() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let before = run.harness.probe().frames.len();
+    run.harness.skip_presents(2);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 1 && state.parked);
+    step_until_frames(&mut run, before + 1, 3 * 8);
+    // The retry fails too: the next one is owed a native period from now.
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 2 && state.parked);
+    run.send(WindowEvent::Occluded { occluded: true });
+    let wakes = run.harness.probe().wakes;
+    run.steps(4 * 8);
+    let state = run.harness.probe();
+    assert_eq!(
+        state.wakes, wakes,
+        "an occluded window takes no wake for a retry it no longer owes"
+    );
+    assert_eq!(
+        state.frames.len(),
+        before + 2,
+        "{:?}",
+        &state.frames[before..]
+    );
+    run.harness.shutdown();
+}
+
 fn focus(gained: bool) -> WindowEvent {
     let timestamp = EventTimestamp {
         instant: Instant::now(),

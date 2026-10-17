@@ -191,6 +191,8 @@ pub struct WindowTask {
     /// The deadline armed on the link, if any, until its own `DEADLINE`
     /// wake (matched by instant) or `disarm`.
     armed: Option<Instant>,
+    /// Paces the re-produce a transient present failure owes (H-3).
+    retry: RetryBackoff,
     /// When to produce: one frame per slot, the input rule, idle stop.
     scheduler: FrameScheduler,
     /// The loop's clock; `run` samples it once per iteration.
@@ -414,6 +416,7 @@ impl WindowTask {
             link: parts.link,
             link_running: false,
             armed: None,
+            retry: RetryBackoff::default(),
             scheduler,
             clock: parts.clock,
             activity,
@@ -640,6 +643,7 @@ impl WindowTask {
             }
             self.observe_presented();
             self.observe_wake(now);
+            self.observe_retry(now);
             self.observe_registrations(now);
             match self.scheduler.step(now) {
                 Decision::Produce(produce) => {
@@ -657,7 +661,8 @@ impl WindowTask {
                     continue;
                 }
                 Decision::WaitUntil(at) => {
-                    self.arm(at);
+                    // H-3: a re-produce owed before `at` wakes the loop too.
+                    self.arm(self.retry.due().map_or(at, |due| due.min(at)));
                     self.step.container.scheduler().reclaim();
                     if !self.scheduler.wants_link() {
                         self.step.container.scheduler().shrink_idle_capacity(now);
@@ -666,7 +671,10 @@ impl WindowTask {
                 }
                 Decision::Idle => {
                     self.step.container.scheduler().reclaim();
-                    self.disarm();
+                    match self.retry.due() {
+                        Some(due) => self.arm(due),
+                        None => self.disarm(),
+                    }
                     self.step.container.scheduler().shrink_idle_capacity(now);
                     self.step.container.shrink_idle_capacity(now);
                 }
@@ -760,6 +768,9 @@ impl WindowTask {
             if let Some(probe) = &self.probe {
                 probe.presented(presented.frame_id);
             }
+            // A present succeeded: the screen is current, so a retry still
+            // owed is moot and the failure run is over (H-3).
+            self.retry.reset();
             self.scheduler.observe(SchedulerEvent::Presented(presented));
         }
     }
@@ -814,10 +825,11 @@ impl WindowTask {
             #[cfg(feature = "metrics")]
             self.timings.note_link_tick(tick.timestamp, tick.period);
         }
-        let mut lanes = reasons.lanes();
+        let lanes = reasons.lanes();
         if reasons.contains(WakeReason::RETRY) {
-            self.step.retry_pending = true;
-            lanes.insert(Lane::Paint);
+            // H-3: every transient present failure signals; the backoff
+            // decides when its re-produce is due (`observe_retry`).
+            self.retry.fail(now, self.scheduler.config().period);
         }
         if !lanes.is_empty() {
             self.step.request_lanes(lanes);
@@ -830,6 +842,17 @@ impl WindowTask {
             let mut rebuild = FrameDemand::EMPTY;
             rebuild.insert(Lane::Rebuild);
             self.demand(rebuild, now);
+        }
+    }
+
+    /// Post the re-produce a transient present failure owes, once it is due
+    /// (H-3): Paint demand that the step publishes on a clean tree too
+    /// (`retry_pending`, audits C4 + C6). A re-produce owed later is armed
+    /// as the loop's deadline in `run`.
+    fn observe_retry(&mut self, now: Instant) {
+        if self.retry.take_due(now) {
+            self.step.retry_pending = true;
+            self.request(Lane::Paint, now);
         }
     }
 
@@ -1055,6 +1078,11 @@ impl WindowTask {
     fn set_activity(&mut self, activity: ActivityState) {
         let changed = activity != self.activity;
         self.activity = activity;
+        if activity.occluded {
+            // Occlusion hands recovery to the un-occlude full-damage frame
+            // (H-3): nothing is owed.
+            self.retry.reset();
+        }
         self.step.set_activity(activity);
         self.scheduler.observe(SchedulerEvent::Activity(activity));
         if changed {
@@ -1289,6 +1317,79 @@ fn gpu_stage_cost(sample: GpuCostSample, budget: Duration, period: Duration) -> 
     }
 }
 
+/// The longest wait between two re-produce requests of one failure run,
+/// in native periods (H-3; an estimate, see the carry-over plan's open
+/// questions).
+const RETRY_BACKOFF_CAP_SLOTS: u32 = 32;
+
+/// A failure run ends after this many native periods without a failure
+/// (an estimate).
+const RETRY_FORGET_SLOTS: u32 = 64;
+
+/// When the re-produce a transient present failure owes is due (H-3).
+///
+/// The render thread signals `RETRY` on every transient skip (a lost or
+/// outdated swapchain, an acquire timeout, a validation failure). The
+/// first failure of a run is retried at once; each further one waits 1, 2,
+/// 4, 8, 16, then 32 native periods. A retry that fails again is therefore
+/// retried until a present succeeds, the window is occluded or it closes,
+/// and a persistent failure costs at most one extra frame per 32 periods.
+/// A present or occlusion ends the run, and so do 64 periods without a
+/// failure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RetryBackoff {
+    /// Failures in the current run.
+    failures: u32,
+    /// When the run's last failure arrived.
+    last: Option<Instant>,
+    /// When the owed re-produce is due, if one is owed.
+    due: Option<Instant>,
+}
+
+impl RetryBackoff {
+    /// A transient failure arrived at `now`; `period` is the native period.
+    /// Returns when the owed re-produce is due: this failure's, or an
+    /// earlier one still owed.
+    fn fail(&mut self, now: Instant, period: Duration) -> Instant {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= period * RETRY_FORGET_SLOTS)
+        {
+            self.failures = 0;
+        }
+        let slots = match self.failures {
+            0 => 0,
+            n => (1_u32 << (n - 1).min(31)).min(RETRY_BACKOFF_CAP_SLOTS),
+        };
+        self.failures = self.failures.saturating_add(1);
+        self.last = Some(now);
+        let due = now + period * slots;
+        let due = self.due.map_or(due, |owed| owed.min(due));
+        self.due = Some(due);
+        due
+    }
+
+    /// Whether the owed re-produce is due at `now`. It is owed once.
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|due| due <= now) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+
+    /// When the owed re-produce is due, for the loop's deadline.
+    const fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// A present succeeded, or the window was covered: nothing is owed and
+    /// the run is over.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1437,5 +1538,52 @@ mod tests {
             budget_400,
             "never above the budget"
         );
+    }
+
+    /// H-3: the first failure of a run is retried at once, a repeat waits
+    /// 1, 2, 4, 8, 16, then 32 native periods; 64 quiet periods or a
+    /// present end the run.
+    #[test]
+    fn a_retry_backs_off_to_its_cap_and_a_quiet_run_or_a_present_ends_it() {
+        let period = Duration::from_millis(8);
+        let mut backoff = RetryBackoff::default();
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let due = backoff.fail(now, period);
+            assert!(backoff.take_due(due), "owed until taken");
+            waits.push((due - now).as_nanos() / period.as_nanos());
+            now = due;
+        }
+        assert_eq!(waits, [0, 1, 2, 4, 8, 16, 32, 32]);
+        now += period * RETRY_FORGET_SLOTS;
+        assert_eq!(
+            backoff.fail(now, period),
+            now,
+            "64 quiet periods end the run"
+        );
+        assert!(backoff.take_due(now));
+        assert_eq!(backoff.fail(now, period), now + period, "the run goes on");
+        backoff.reset();
+        assert_eq!(backoff.due(), None, "a present owes nothing");
+        assert_eq!(backoff.fail(now, period), now, "and starts a new run");
+    }
+
+    /// H-3: a re-produce is owed once, from its due instant; a failure
+    /// while one is owed keeps the earlier one.
+    #[test]
+    fn a_retry_is_owed_once_from_its_due_instant() {
+        let period = Duration::from_millis(8);
+        let now = Instant::now();
+        let mut backoff = RetryBackoff::default();
+        assert_eq!(backoff.fail(now, period), now);
+        assert_eq!(backoff.fail(now, period), now, "the earlier one is kept");
+        assert!(backoff.take_due(now));
+        assert!(!backoff.take_due(now), "owed once");
+        let due = backoff.fail(now, period);
+        assert_eq!(due, now + period * 2);
+        assert!(!backoff.take_due(due - Duration::from_nanos(1)));
+        assert!(backoff.take_due(due));
+        assert_eq!(backoff.due(), None);
     }
 }

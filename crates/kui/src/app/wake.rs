@@ -263,6 +263,10 @@ pub struct WakeSlot {
     /// `notify_one` calls, for tests.
     #[cfg(test)]
     notifies: std::sync::atomic::AtomicUsize,
+    /// `signal` calls that carried `WakeReason::RETRY`, for tests: two
+    /// signals whose bits merged before a take still count twice.
+    #[cfg(test)]
+    retry_signals: std::sync::atomic::AtomicUsize,
 }
 
 impl WakeSlot {
@@ -278,6 +282,8 @@ impl WakeSlot {
             notify: Notify::new(),
             #[cfg(test)]
             notifies: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            retry_signals: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -290,6 +296,10 @@ impl WakeSlot {
     /// them. A waiter that saw no bit is therefore notified by that setter,
     /// and one that sees a bit returns without waiting.
     pub fn signal(&self, reason: WakeReason) {
+        #[cfg(test)]
+        if reason.contains(WakeReason::RETRY) {
+            self.retry_signals.fetch_add(1, Ordering::Relaxed);
+        }
         let prev = self.reasons.fetch_or(reason.0, Ordering::AcqRel);
         if prev & reason.0 == reason.0 {
             return;
@@ -361,6 +371,12 @@ impl WakeSlot {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn presented_stores(&self) -> u64 {
         self.presented.seq.load(Ordering::Acquire) / 2
+    }
+
+    /// How many `signal` calls carried `WakeReason::RETRY`.
+    #[cfg(test)]
+    pub(crate) fn retry_signals(&self) -> usize {
+        self.retry_signals.load(Ordering::Relaxed)
     }
 
     /// The render thread's take→present-call-return time for its last

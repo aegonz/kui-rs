@@ -396,19 +396,16 @@ impl PresentFrame for Compositor {
 /// `WakeReason::RETRY` — the skipped frame was already consumed from the
 /// mailbox and its demand was spent when it was produced, so without the
 /// signal nothing would ever re-present the dropped content on an idle
-/// scene. The signal is latched: one retry per failure episode, re-armed by
-/// the next returned present submission, so persistent failures cannot
-/// ping-pong the producer. If the retried present also fails transiently,
-/// content stays stale until the next external event — a deliberate storm
-/// guard; persistent causes have event-driven recovery of their own.
-/// Occlusion skips never signal — the UI thread stops producing while
-/// occluded, and the un-occlude event re-renders with full damage — and they
-/// also end the current failure episode, so a transient skip after
-/// visibility returns retries as a new episode. An empty-damage skip
-/// (V1-D14) rendered and presented nothing because nothing changed. It is
-/// not a failure: it never signals, it has no damage to retain, and it ends
-/// the current failure episode as a present would, because the screen is
-/// current. Exits when the mailbox is shut down
+/// scene. It signals on every transient skip, and the window task paces the
+/// re-produce (H-3, `RetryBackoff`): the first failure of a run is retried
+/// at once, a repeat backs off to one retry per 32 native periods, so a
+/// persistent failure cannot storm the producer, and a retry that fails
+/// again is retried until a present succeeds, the window is occluded or it
+/// closes. Occlusion skips never signal — the UI thread stops producing
+/// while occluded, and the un-occlude event re-renders with full damage. An
+/// empty-damage skip (V1-D14) rendered and presented nothing because
+/// nothing changed. It is not a failure: it never signals and it has no
+/// damage to retain. Exits when the mailbox is shut down
 /// ([`FrameMailbox::wait_for_publication`] returns `false`).
 fn render_loop(
     presenter: impl PresentFrame,
@@ -444,10 +441,6 @@ fn render_loop_with_clock(
     }
     #[cfg(feature = "gpu-timing")]
     let mut gpu_frames: Vec<kui_frame::timings::GpuFrameTiming> = Vec::with_capacity(8);
-    // One re-produce request per failure episode: set when a transient
-    // skip signals the producer, cleared by the next returned present
-    // submission, occlusion skip or empty-damage skip.
-    let mut retry_requested = false;
     // V1-D12 (MR-05): wait for a publication, apply its surface riders,
     // acquire a drawable, and only then take the newest publication. The
     // riders go first because a configure drops any held drawable: applied
@@ -513,7 +506,6 @@ fn render_loop_with_clock(
 
         match outcome.status() {
             SurfaceFrameStatus::Submitted => {
-                retry_requested = false;
                 let present_returned_at = outcome.present_returned_at();
                 if !rider_left {
                     // `r` ends when the present call returned, the instant
@@ -562,32 +554,26 @@ fn render_loop_with_clock(
             SurfaceFrameStatus::Skipped(SkipReason::Transient) => {
                 #[cfg(feature = "metrics")]
                 metrics.record_present_submission_failure();
-                if !retry_requested {
-                    retry_requested = true;
-                    // The RETRY bit both wakes the producer and tags the wake:
-                    // the retry frame's tree is clean by construction, so the
-                    // producer's clean check must not skip it (audits C4 + C6).
-                    wake.signal(WakeReason::RETRY);
-                }
+                // H-3: every transient skip asks for a re-produce, and the
+                // window task paces the repeats. The RETRY bit both wakes
+                // the producer and tags the wake: the retry frame's tree is
+                // clean by construction, so the producer's clean check must
+                // not skip it (audits C4 + C6).
+                wake.signal(WakeReason::RETRY);
             }
             SurfaceFrameStatus::Skipped(SkipReason::Occluded) => {
                 #[cfg(feature = "metrics")]
                 metrics.record_present_submission_failure();
                 // Occlusion hands recovery to the un-occlude full-damage
-                // path, so it ends the current failure episode: a transient
-                // failure after visibility returns must retry as a NEW
-                // episode rather than be swallowed by a stale latch.
-                retry_requested = false;
+                // path, so no re-produce is owed; the window task also drops
+                // a retry it still owes.
             }
             SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage) => {
                 // V1-D14: nothing changed, so nothing was rendered or
                 // presented. The publication is still terminal: it counts
-                // with the pre-present outcomes. No retry is owed, and the
-                // failure episode ends as a present would end it, because
-                // the screen is current.
+                // with the pre-present outcomes. No retry is owed.
                 #[cfg(feature = "metrics")]
                 metrics.record_present_submission_failure();
-                retry_requested = false;
             }
         }
         #[cfg(feature = "metrics")]
@@ -917,13 +903,10 @@ mod tests {
     }
 
     /// Run `render_loop` against a scripted presenter, publishing one frame
-    /// per script entry, and return how many frames asked the producer for a
-    /// re-produce (`WakeReason::RETRY`). Frame N's signal is read after frame
-    /// N+1 is consumed, because the loop finishes N before it dequeues N+1,
-    /// and the last one after the join. The storm-guard latch never lets two
-    /// consecutive frames signal, so no read merges two signals.
+    /// per script entry, and return how many `signal` calls carried
+    /// `WakeReason::RETRY`.
     fn retries_for_script(script: Vec<SurfaceFrameStatus>) -> usize {
-        use super::super::wake::{WakeReason, WakeSlot};
+        use super::super::wake::WakeSlot;
 
         let mailbox = Arc::new(FrameMailbox::new());
         let wake = WakeSlot::new();
@@ -938,20 +921,16 @@ mod tests {
         let handle = std::thread::spawn(move || {
             render_loop(presenter, &consumer, &loop_wake, &RenderTimings::default());
         });
-        let mut retries = 0;
         for frame_id in 1..=frame_count {
             publish(&mailbox, snapshot(frame_id));
             let seen = consumed_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("render loop must consume the published frame");
             assert_eq!(seen, frame_id, "frames must be consumed in order");
-            if frame_id > 1 {
-                retries += usize::from(wake.take().contains(WakeReason::RETRY));
-            }
         }
         mailbox.shutdown();
         handle.join().expect("render loop thread");
-        retries + usize::from(wake.take().contains(WakeReason::RETRY))
+        wake.retry_signals()
     }
 
     #[test]
@@ -978,60 +957,30 @@ mod tests {
     }
 
     #[test]
-    fn repeated_transient_skips_latch_until_a_present_clears() {
-        // Storm guard: one retry per failure episode. The second skip in a
-        // row must NOT ping again (the latch is set); a returned present submission
-        // clears the latch so the next episode retries again.
+    fn every_transient_skip_requests_a_reproduce() {
+        // H-3: a retry whose present fails again must ask again, or the
+        // content stays stale on an idle scene. The window task paces the
+        // repeats, so the render thread does not latch.
         let pings = retries_for_script(vec![
-            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 1
-            SurfaceFrameStatus::Skipped(SkipReason::Transient), // latched
-            SurfaceFrameStatus::Submitted,                      // clears latch
-            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 2
+            SurfaceFrameStatus::Skipped(SkipReason::Transient),
+            SurfaceFrameStatus::Skipped(SkipReason::Transient),
+            SurfaceFrameStatus::Submitted,
+            SurfaceFrameStatus::Skipped(SkipReason::Transient),
             SurfaceFrameStatus::Submitted,
         ]);
-        assert_eq!(
-            pings, 2,
-            "skips must ping once per episode, re-armed by a present",
-        );
+        assert_eq!(pings, 3, "each transient skip pings");
     }
 
     #[test]
-    fn occlusion_ends_the_retry_episode() {
-        // Occlusion hands recovery to the un-occlude full-damage path, so
-        // it must also end the current failure episode: a transient skip
-        // after visibility returns is a NEW episode and must ping again,
-        // not stay swallowed by a latch armed before the occlusion.
+    fn only_transient_skips_request_a_reproduce() {
         let pings = retries_for_script(vec![
-            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 1
-            SurfaceFrameStatus::Skipped(SkipReason::Occluded),  // ends the episode
-            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 2 (new episode)
+            SurfaceFrameStatus::Skipped(SkipReason::Transient),
+            SurfaceFrameStatus::Skipped(SkipReason::Occluded),
+            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage),
+            SurfaceFrameStatus::Skipped(SkipReason::Transient),
             SurfaceFrameStatus::Submitted,
         ]);
-        assert_eq!(
-            pings, 2,
-            "a transient skip after occlusion starts a new episode and must ping",
-        );
-    }
-
-    #[test]
-    fn an_empty_damage_skip_ends_the_retry_episode() {
-        // V1-D14: an empty-damage skip means the screen is current, so it
-        // ends the failure episode as a present would. A transient skip
-        // after it is a NEW episode and must ping again. Without the reset
-        // that failure is never retried, and its content stays stale on an
-        // idle scene. The sequence arises once the acquire runs ahead of
-        // the take (V1-D12): a failed acquire on a clean frame earns a
-        // RETRY, and the retry frame has no damage.
-        let pings = retries_for_script(vec![
-            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 1
-            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage), // ends the episode
-            SurfaceFrameStatus::Skipped(SkipReason::Transient), // ping 2 (new episode)
-            SurfaceFrameStatus::Submitted,
-        ]);
-        assert_eq!(
-            pings, 2,
-            "a transient skip after an empty-damage skip starts a new episode and must ping",
-        );
+        assert_eq!(pings, 2, "occlusion, empty damage and presents never ping");
     }
 
     #[test]
