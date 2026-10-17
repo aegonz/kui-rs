@@ -61,6 +61,17 @@ pub struct CacheTotals {
     pub text_misses: u64,
 }
 
+/// Text work totals across the run: shape requests and acquisitions of
+/// the shared text lock (kui's `TextCounters`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextCounters {
+    /// Shape requests.
+    pub shape_invocations: u64,
+    /// Text-lock acquisitions.
+    pub text_lock_acquisitions: u64,
+}
+
 /// Animation subsystem totals across the run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +170,8 @@ pub struct AppReport {
     pub render_vertices: Metric<Distribution>,
     /// Cache totals.
     pub caches: CacheTotals,
+    /// Text work totals.
+    pub text: TextCounters,
     /// Animation totals.
     pub animation: AnimationTotals,
     /// Windowed publication and presentation accounting.

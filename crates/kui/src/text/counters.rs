@@ -57,6 +57,7 @@ impl TextCounters {
 /// it; nothing else shapes.
 pub(crate) fn note_shape() {
     SHAPE_INVOCATIONS.with(|count| count.set(count.get() + 1));
+    crate::metrics::metrics().inc_shape_invocation();
 }
 
 /// Lock the shared text system, counting the acquisition. Every
@@ -69,6 +70,7 @@ pub(crate) fn note_shape() {
 /// panic, so this changes debug and test builds only.
 pub(crate) fn lock_text_system(system: &Mutex<TextSystem>) -> MutexGuard<'_, TextSystem> {
     TEXT_LOCK_ACQUISITIONS.with(|count| count.set(count.get() + 1));
+    crate::metrics::metrics().inc_text_lock_acquisition();
     system.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -153,6 +155,26 @@ mod tests {
             .expect("the other thread measures");
         });
         assert_eq!(here, TextCounters::default());
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_measure_miss_also_counts_into_the_frame_collector() {
+        // The frame collector is process-wide and other tests reset it, so a
+        // reading proves the bump only when no reset lands between its two
+        // reads. A few attempts find such a window; without the bump no
+        // attempt can see either count move.
+        let measurer = TextMeasurer::new();
+        let style = TextStyle::default();
+        let bumped = (0..64).any(|attempt| {
+            let before = crate::metrics::collect_metrics().text;
+            let content = format!("counters: frame collector {attempt}");
+            let _ = measurer.measure(&content, &style, None);
+            let after = crate::metrics::collect_metrics().text;
+            after.shape_invocations > before.shape_invocations
+                && after.text_lock_acquisitions > before.text_lock_acquisitions
+        });
+        assert!(bumped, "a measure miss feeds FrameMetrics::text");
     }
 
     #[test]

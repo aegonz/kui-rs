@@ -41,6 +41,7 @@
   "render_primitives": {"measured": {"samples": 600, "p50": 3840, "p95": 3840, "p99": 3840, "max": 3840, "mean": 3840}},
   "render_vertices": {"measured": {"samples": 600, "p50": 0, "p95": 0, "p99": 0, "max": 0, "mean": 0}},
   "caches": {"layout_hits": 12000, "layout_misses": 0, "atlas_hits": 600, "atlas_misses": 0, "text_hits": 2400, "text_misses": 0},
+  "text": {"shape_invocations": 1800, "text_lock_acquisitions": 2400},
   "animation": {"ticks": 0, "tween_samples": 0, "simulation_evals": 0, "max_active_controllers": 0},
   "delivery": {"measured": {
     "published_frame_count": 600,
