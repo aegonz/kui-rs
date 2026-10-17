@@ -68,9 +68,10 @@ impl ColdProbe {
 
 /// Measure `transition` in this process (the child's work).
 pub fn run_cold_child(transition: ColdTransition, weights: &ReplicaWeights) -> Result<ColdSample> {
-    let _ = weights;
     match transition {
         ColdTransition::ColdPipelines => transitions::cold_pipelines(),
+        ColdTransition::FirstChartsShow => transitions::first_charts_show(weights),
+        ColdTransition::Dpi2To1 => transitions::dpi_2_to_1(weights),
         other => bail!(
             "RS-05 transition {} is not built in this canary",
             other.name()
