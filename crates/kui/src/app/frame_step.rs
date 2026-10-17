@@ -253,10 +253,13 @@ impl FrameStep {
         snapshot.frame_id = self.frame_id;
         snapshot.viewport = self.size;
         snapshot.scale_factor = self.scale_factor;
-        // The render-stage budget r(T) of this frame's refresh period bounds
-        // optional render-thread work (boundary population, V1-D18).
+        // The render-stage budget r(T) of the display's native period bounds
+        // optional render-thread work (boundary population, V1-D18). A link
+        // the OS runs below the display's rate keeps the native budget, so
+        // an underclocked link does not loosen population (S-12).
         snapshot.render_budget =
-            kui_frame::StageBudgets::for_period(info.period, kui_frame::LATCH_RESERVE).render;
+            kui_frame::StageBudgets::for_period(info.native_period, kui_frame::LATCH_RESERVE)
+                .render;
         // Render-thread surface and damage mutations ride the frame they
         // apply to, ordered against it with no separate channel.
         snapshot.pending_geometry = pending_geometry;
