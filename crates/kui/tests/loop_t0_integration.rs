@@ -2034,10 +2034,13 @@ fn a_transient_present_skip_re_produces() {
     run.harness.shutdown();
 }
 
-/// H-3: a retry whose present fails too is retried a native period later,
-/// and the content reaches the presenter with no other input. Before, the
-/// render thread latched after one retry and the content stayed stale
-/// until an unrelated event.
+/// H-3: a retry whose present fails too is retried, and the content
+/// reaches the presenter with no other input. The second failure's retry
+/// waits one native period, which ends at the start of the slot after the
+/// first retry's: the slot the scheduler's one frame per slot leaves it
+/// anyway, so this test pins that the wait is no longer. The longer waits
+/// of a run are pinned by the link-stopped tests below and by the
+/// `RetryBackoff` unit tests.
 #[test]
 fn a_retry_that_fails_again_retries_until_a_present_succeeds() {
     let mut run = Manual::start(Box::new(empty));
@@ -2081,9 +2084,10 @@ fn a_retry_that_fails_again_retries_until_a_present_succeeds() {
         "every retry publishes, though nothing in the tree changed: {frames:?}"
     );
     assert_eq!(state.retries, 2, "both failures asked for a re-produce");
-    assert!(
-        frames[2].at >= frames[1].at + PERIOD,
-        "the second retry waits a native period: {frames:?}"
+    assert_eq!(
+        frames[2].slot,
+        frames[1].slot + 1,
+        "the second retry is produced in the slot after the first: {frames:?}"
     );
     let after = run
         .harness
