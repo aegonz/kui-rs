@@ -245,6 +245,31 @@ const GPU_COST_UNMEASURED: u64 = 0;
 /// [`WakeSlot`]'s encoding of [`GpuCostSample::Stale`].
 const GPU_COST_STALE: u64 = u64::MAX;
 
+/// A closure that [`WakeSlot::take`] runs once, with the slot, just before
+/// it drains the bits: where another thread's store and signal can land
+/// after the window task's earlier steps of an iteration. Tests arm it.
+#[cfg(test)]
+type BeforeTake = Box<dyn FnOnce(&WakeSlot) + Send>;
+
+/// The [`BeforeTake`] armed for the next [`WakeSlot::take`], if any.
+#[cfg(test)]
+#[derive(Default)]
+struct TakeHook(Mutex<Option<BeforeTake>>);
+
+#[cfg(test)]
+impl TakeHook {
+    fn take(&self) -> Option<BeforeTake> {
+        self.0.lock().take()
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for TakeHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TakeHook")
+    }
+}
+
 /// A window's wake slot: reason bits, the newest link tick, the last
 /// deadline to come due, the newest presented feedback and the render
 /// thread's last render cost and GPU cost sample.
@@ -267,6 +292,9 @@ pub struct WakeSlot {
     /// signals whose bits merged before a take still count twice.
     #[cfg(test)]
     retry_signals: std::sync::atomic::AtomicUsize,
+    /// Run by the next `take`, for tests.
+    #[cfg(test)]
+    before_take: TakeHook,
 }
 
 impl WakeSlot {
@@ -284,6 +312,8 @@ impl WakeSlot {
             notifies: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             retry_signals: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_take: TakeHook::default(),
         })
     }
 
@@ -320,7 +350,18 @@ impl WakeSlot {
 
     /// Drain the pending reasons.
     pub fn take(&self) -> WakeReason {
+        #[cfg(test)]
+        if let Some(hook) = self.before_take.take() {
+            hook(self);
+        }
         WakeReason(self.reasons.swap(0, Ordering::AcqRel))
+    }
+
+    /// Run `hook` once, inside the next [`Self::take`], just before it
+    /// drains the bits.
+    #[cfg(test)]
+    pub(crate) fn before_next_take(&self, hook: impl FnOnce(&Self) + Send + 'static) {
+        *self.before_take.0.lock() = Some(Box::new(hook));
     }
 
     /// The newest link tick since the last call, if any.
