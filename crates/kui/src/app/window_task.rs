@@ -836,7 +836,13 @@ impl WindowTask {
         let lanes = reasons.lanes();
         if reasons.contains(WakeReason::RETRY) {
             // H-3: every transient present failure signals; the backoff
-            // decides when its re-produce is due (`observe_retry`).
+            // decides when its re-produce is due (`observe_retry`). A
+            // present stored before the signal ends the run first: the
+            // render thread stores before it signals, and the take of the
+            // bits above made that store visible. Taken on a later
+            // iteration, it would end the run this failure extends and
+            // drop the retry the failure owes.
+            self.observe_presented();
             self.retry.fail(now, self.scheduler.config().period);
         }
         if !lanes.is_empty() {
@@ -1596,5 +1602,182 @@ mod tests {
         assert!(!backoff.take_due(due - Duration::from_nanos(1)));
         assert!(backoff.take_due(due));
         assert_eq!(backoff.due(), None);
+    }
+
+    const PERIOD: Duration = Duration::from_millis(8);
+
+    /// A window task with no window, no GPU and no link, which never runs
+    /// its loop: a test calls the steps `run` takes, in `run`'s order, and
+    /// can act between two of them as another thread would.
+    struct Rig {
+        task: WindowTask,
+        wake: Arc<WakeSlot>,
+        /// Holds the receiver of the commands the task sends the host.
+        _control: crate::event::ControlChannelsTx,
+        _events: crate::event::WindowEventTx,
+        /// Dropped last: the container spawns on it.
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("test runtime");
+            let wake = WakeSlot::new();
+            let container = ViewContainer::new(
+                Box::new(|| {
+                    Box::new(crate::component::Empty) as Box<dyn crate::component::AnyView>
+                }),
+                runtime.handle().clone(),
+                Arc::clone(&wake),
+            );
+            let (events, event_rx) = crate::event::create_window_channel();
+            let (control, _control_rx) = crate::event::create_control_channels(Arc::new(NoWaker));
+            let id = WindowId::next();
+            let session_id = WindowSessionId::next();
+            #[cfg(feature = "metrics")]
+            let timings = Arc::new(crate::metrics::WindowTimings::new(
+                session_id,
+                PERIOD,
+                crate::metrics::DEFAULT_FRAME_TIMINGS_CAPACITY,
+            ));
+            #[cfg(feature = "metrics")]
+            let render_timings = RenderTimings::observing(Arc::clone(&timings));
+            #[cfg(not(feature = "metrics"))]
+            let render_timings = RenderTimings::default();
+            let render_thread =
+                RenderThread::spawn_with(NoPresenter, id, Arc::clone(&wake), render_timings);
+            let task = WindowTask::from_parts(WindowTaskParts {
+                id,
+                session_id,
+                host: Arc::new(NoHost),
+                render_thread,
+                available_present_modes: vec![PresentMode::Fifo],
+                container,
+                event_rx,
+                wake: Arc::clone(&wake),
+                link: Box::new(NoLink),
+                clock: Arc::new(kui_frame::SystemClock),
+                period: PERIOD,
+                command_tx: control.command_tx.clone(),
+                size: Size::new(400.0, 300.0),
+                latency_profile: LatencyProfile::default(),
+                #[cfg(feature = "metrics")]
+                timings,
+            });
+            Self {
+                task,
+                wake,
+                _control: control,
+                _events: events,
+                _runtime: runtime,
+            }
+        }
+
+        /// What `run` does with the feedback and the wake bits stored
+        /// before an iteration, up to the scheduler's decision.
+        fn iterate(&mut self, now: Instant) {
+            self.task.observe_presented();
+            self.task.observe_wake(now);
+            self.task.observe_retry(now);
+        }
+
+        /// Whether the task has asked for a retry frame since the last
+        /// call: the frame step's next run would publish one.
+        fn take_retry(&mut self) -> bool {
+            std::mem::take(&mut self.task.step.retry_pending)
+        }
+    }
+
+    /// The host channel's waker: no host drains it, the test does.
+    struct NoWaker;
+
+    impl crate::event::wake_queue::HostWaker for NoWaker {
+        fn wake(&self) -> Result<(), crate::event::wake_queue::HostClosed> {
+            Ok(())
+        }
+    }
+
+    struct NoHost;
+
+    impl WindowHost for NoHost {
+        fn set_cursor(&self, _icon: winit::window::CursorIcon) {}
+
+        fn set_cursor_visible(&self, _visible: bool) {}
+
+        fn set_ime_allowed(&self, _allowed: bool) {}
+
+        fn set_cursor_grab(
+            &self,
+            _mode: winit::window::CursorGrabMode,
+        ) -> Result<(), winit::error::ExternalError> {
+            Ok(())
+        }
+    }
+
+    /// Never reached: the rig publishes no frame. Its outcome would carry
+    /// no present-return instant, so it would store no presented feedback
+    /// beside the test's.
+    struct NoPresenter;
+
+    impl super::super::render_thread::PresentFrame for NoPresenter {
+        fn present_frame(
+            &mut self,
+            _snapshot: &mut crate::render::FrameSnapshot,
+        ) -> crate::graphics::SurfaceFrameOutcome {
+            crate::graphics::SurfaceFrameOutcome::for_test(
+                crate::graphics::SurfaceFrameStatus::Submitted,
+            )
+        }
+    }
+
+    struct NoLink;
+
+    impl LinkControl for NoLink {
+        fn start(&self) {}
+
+        fn stop(&self) {}
+
+        fn arm_deadline(&self, _at: Instant) {}
+
+        fn disarm_deadline(&self) {}
+
+        fn set_period(&self, _period: Duration) {}
+    }
+
+    /// H-3: the render thread stores a present before it signals the next
+    /// frame's failure, and that present ends the failure run before the
+    /// failure is counted, also when the store lands after the iteration
+    /// took the presented feedback and before it took the wake bits. The
+    /// failure then opens a new run and is retried at once. Counted in the
+    /// old run, it would owe its retry a native period later, and the
+    /// present taken on the wake for it would end that run and drop the
+    /// retry: an idle window would keep the failed frame off the screen.
+    #[test]
+    fn a_present_stored_before_a_failure_ends_the_run_before_the_failure_counts() {
+        let mut rig = Rig::new();
+        let start = Instant::now();
+        rig.wake.signal(WakeReason::RETRY);
+        rig.iterate(start);
+        assert!(rig.take_retry(), "a run's first failure is retried at once");
+        // The retry presents, and the next frame fails. The iteration takes
+        // the presented feedback before the render thread stores it, and
+        // the wake bits after the render thread signals the failure.
+        let now = start + PERIOD;
+        rig.task.observe_presented();
+        rig.wake.presented(kui_frame::Presented {
+            frame_id: 1,
+            at: now,
+            exact: false,
+        });
+        rig.wake.signal(WakeReason::RETRY);
+        rig.task.observe_wake(now);
+        rig.task.observe_retry(now);
+        assert!(
+            rig.take_retry(),
+            "a failure after a present is the first of a new run"
+        );
+        assert_eq!(rig.task.retry.due(), None, "nothing else is owed");
     }
 }
