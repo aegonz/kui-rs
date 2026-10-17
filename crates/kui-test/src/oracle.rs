@@ -1,5 +1,6 @@
 //! A CPU reference renderer for kui's primitive stream.
 
+mod blur;
 mod canvas;
 mod compare;
 mod raster;
