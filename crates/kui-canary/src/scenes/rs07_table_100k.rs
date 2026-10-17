@@ -478,8 +478,12 @@ impl Table100kScene {
     }
 
     /// Record the previous frame's grid work, for frames 1 to `DRAG_FRAMES`.
+    ///
+    /// Without a scrollbar track no drag runs, so nothing is recorded: the
+    /// drag readings stay not captured instead of reading idle frames as a
+    /// drag that built no cells.
     fn record_drag_work(&self, harness: &mut Harness, frame: u64) {
-        if frame > DRAG_FRAMES {
+        if frame > DRAG_FRAMES || self.drive.lock().track.is_none() {
             return;
         }
         let Some(now) = grid_reading(harness) else {
@@ -813,6 +817,34 @@ mod tests {
         let wheel = Table100kScene::new(SceneConfig::t3(T3Script::TableWheel, weights()));
         assert!(wheel.live_stimuli().is_empty());
         assert_eq!(wheel.frame_class(0), FrameClass::Wheel);
+    }
+
+    #[test]
+    fn drag_frames_without_a_track_record_no_drag_work() {
+        let scene = Arc::new(scene(Tier::T1));
+        let factory = Arc::clone(&scene);
+        let (width, height) = scene.size();
+        let mut harness = Harness::builder()
+            .size(width, height)
+            .scale_factor(scene.scale_factor())
+            .build(move || factory.root_blueprint());
+        harness.pump_until_idle();
+        scene.after_warmup(&mut harness);
+        assert!(scene.pointer_region().is_some(), "the grid was found");
+        scene.drive.lock().track = None;
+        for frame in 0..=DRAG_FRAMES {
+            scene.drive_input(&mut harness, frame);
+            harness.advance_time(FRAME_DT);
+            harness.pump();
+        }
+        let readings = scene.readings();
+        let table = readings.table.measured().expect("RS-07 measures its table");
+        assert!(
+            !table.drag_cells_built.is_measured(),
+            "no drag ran: {:?}",
+            table.drag_cells_built
+        );
+        assert!(!table.drag_realized_cells.is_measured());
     }
 
     #[test]
