@@ -111,6 +111,16 @@ objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", defau
     "CADisplayLink",
     "CAFrameRateRange",
 ] }
+# G-time: an empty sentinel command buffer per frame on wgpu's Metal queue,
+# polled for its `GPUEndTime`. The package is already in Cargo.lock
+# (wgpu-hal); `objc2-core-foundation` (for `CFTimeInterval`) adds a lock
+# edge to a package that is already there.
+objc2-metal-03 = { package = "objc2-metal", version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "MTLCommandBuffer",
+    "MTLCommandQueue",
+] }
 block2-06 = { package = "block2", version = "0.6.2" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
