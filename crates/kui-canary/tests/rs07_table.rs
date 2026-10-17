@@ -1,8 +1,8 @@
 //! RS-07 `canary_table_100k`: its three T1 phases on a 20k-row table.
 //!
 //! The 1140 frames take seconds under the workspace's opt-level-1 test
-//! profile (1.5 s measured on a quiet host, up to 6 s beside other builds);
-//! the floor check's release T1 run covers the calibrated 100k rows.
+//! profile (1.5 s measured on a quiet host, 9.4 s seen beside other
+//! builds); the floor check's release T1 run covers the calibrated 100k rows.
 
 use std::sync::Arc;
 
