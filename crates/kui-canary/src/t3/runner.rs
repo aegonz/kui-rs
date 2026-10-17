@@ -43,6 +43,20 @@ pub const PARK_THRESHOLD: Duration = Duration::from_millis(250);
 /// …that spans at least this many feed publishes.
 pub const PARK_MIN_PUBLISHES: usize = 5;
 
+/// Set (to any value, even empty) to stop `run_t3` before its first window.
+///
+/// The CLI tests set it, so a test that reaches `run_t3` fails instead of
+/// opening a window on the display of whoever runs the suite.
+pub const NO_WINDOWS_ENV: &str = "KUI_CANARY_NO_WINDOWS";
+
+fn windows_allowed(value: Option<&std::ffi::OsStr>) -> Result<()> {
+    ensure!(
+        value.is_none(),
+        "{NO_WINDOWS_ENV} is set: T3 opens native windows, so the run stops before the first one"
+    );
+    Ok(())
+}
+
 const WARMUP: Duration = Duration::from_secs(1);
 const OCCLUSION_LIMIT: Duration = Duration::from_secs(5);
 /// How long a display-move run waits for the window to reach its
@@ -130,6 +144,7 @@ struct DriverOutcome {
 ///
 /// Owner-run: this opens native windows on the current display.
 pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
+    windows_allowed(std::env::var_os(NO_WINDOWS_ENV).as_deref())?;
     let windows = windows_for(config)?;
     let regions = probe_regions(config)?;
     windows.primary.setup();
@@ -1087,6 +1102,16 @@ mod tests {
                 error.to_string().contains("not built in the slim canary"),
                 "{error:#}"
             );
+        }
+    }
+
+    #[test]
+    fn the_no_windows_variable_stops_t3_before_a_window() {
+        assert!(windows_allowed(None).is_ok());
+        for value in ["1", ""] {
+            let error = windows_allowed(Some(std::ffi::OsStr::new(value)))
+                .expect_err("set, even empty, refuses");
+            assert!(error.to_string().contains(NO_WINDOWS_ENV), "{error}");
         }
     }
 
