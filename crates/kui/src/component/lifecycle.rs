@@ -146,7 +146,14 @@ where
         // The owner (LayoutCtx::layout_child) handles caching keyed on this
         // element's id + constraints, so LifecycleElement just delegates —
         // the per-element memo (LayoutCache/content_version) is gone.
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_layout_run();
         Element::layout(&mut self.inner, constraints, ctx)
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    fn oracle_type_name(&self) -> &'static str {
+        std::any::type_name::<E>()
     }
 
     fn sized_by_parent(&self) -> bool {
@@ -178,6 +185,8 @@ where
     }
 
     fn render(&self, ctx: &mut RenderContext, size: Size) {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_render_visit();
         let element_id = Element::element_id(&self.inner);
         ctx.with_element_scope(element_id, |ctx| Element::render(&self.inner, ctx, size));
     }

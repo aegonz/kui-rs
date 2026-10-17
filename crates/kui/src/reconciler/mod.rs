@@ -1300,6 +1300,8 @@ impl Reconciler {
         element: &mut dyn AnyElement,
         ctx: &mut BuildContext,
     ) -> (RebuildOutcome, bool) {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_reconcile_visit();
         let type_matches = view.expected_element_type_id() == element.element_type_id();
 
         if !type_matches {
@@ -1312,6 +1314,8 @@ impl Reconciler {
             metrics::metrics().inc_dirty_skip();
             return (RebuildOutcome::NoChange, true);
         }
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_rebuild_run();
 
         let prev_id = ctx.current_element_id();
         ctx.set_current_element(Some(element.element_id()));

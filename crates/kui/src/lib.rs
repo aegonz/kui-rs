@@ -151,6 +151,8 @@ pub mod graphics;
 pub mod icon;
 pub mod icon_compiler;
 pub mod image;
+#[cfg(feature = "incremental-oracle")]
+pub mod incremental_oracle;
 pub mod input;
 pub mod interaction;
 pub mod layout;
