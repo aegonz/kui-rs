@@ -164,11 +164,27 @@ fn switch_root(
 
 /// Warm `before`, switch, and measure the switch frame.
 fn run_switch(transition: ColdTransition, before: Body, after: Body) -> ColdSample {
+    let (mut cold, phase) = warm_switch(before, after);
+    measure_switch(transition, &mut cold, &phase)
+}
+
+/// Mount the switch with `phase` false and run the warm frames, which show
+/// `before` alone.
+fn warm_switch(before: Body, after: Body) -> (ColdHarness, Observable<bool>) {
     let phase = Observable::new(false);
     let mut cold = ColdRig::new().mount(switch_root(phase.clone(), before, after));
     for _ in 0..WARM_FRAMES {
         let _ = cold.frame(COLD_SCALE);
     }
+    (cold, phase)
+}
+
+/// Turn `phase` true and measure the next frame, the first to show `after`.
+fn measure_switch(
+    transition: ColdTransition,
+    cold: &mut ColdHarness,
+    phase: &Observable<bool>,
+) -> ColdSample {
     phase.set(true);
     let probe = ColdProbe::start(transition);
     let (ui_ns, render_ns) = cold.frame(COLD_SCALE);
@@ -359,7 +375,6 @@ pub(super) fn atlas_growth() -> ColdSample {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use kui::state::Observable;
@@ -423,21 +438,38 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_frame_shows_the_after_body() {
-        let built = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&built);
-        let sample = run_switch(
-            ColdTransition::FirstBoldItalic,
-            Arc::new(|| ledger_body(1)),
+    fn the_switch_frame_is_the_first_to_build_the_after_body() {
+        // `after` takes `AFTER_BUILD` to build, so the measured frame's UI
+        // side holds that time only if that frame is the one that builds it.
+        const AFTER_BUILD: Duration = Duration::from_millis(50);
+        let built = Arc::new(Mutex::new(Vec::new()));
+        let (before_log, after_log) = (Arc::clone(&built), Arc::clone(&built));
+        let (mut cold, phase) = warm_switch(
             Arc::new(move || {
-                counted.fetch_add(1, Ordering::Relaxed);
+                before_log.lock().expect("the build log").push("before");
+                ledger_body(1)
+            }),
+            Arc::new(move || {
+                after_log.lock().expect("the build log").push("after");
+                std::thread::sleep(AFTER_BUILD);
                 ledger_body(2)
             }),
         );
-        assert_eq!(sample.transition, ColdTransition::FirstBoldItalic);
+        let warm = built.lock().expect("the build log").clone();
         assert!(
-            built.load(Ordering::Relaxed) > 0,
-            "the switch never built `after`: the phase did not flip"
+            !warm.is_empty() && warm.iter().all(|body| *body == "before"),
+            "the warm frames show `before` alone: {warm:?}"
+        );
+        let sample = measure_switch(ColdTransition::FirstBoldItalic, &mut cold, &phase);
+        assert_eq!(sample.transition, ColdTransition::FirstBoldItalic);
+        assert_eq!(
+            built.lock().expect("the build log")[warm.len()..],
+            ["after"],
+            "the switch builds `after` once"
+        );
+        assert!(
+            u128::from(sample.ui_ns) >= AFTER_BUILD.as_nanos(),
+            "the measured frame is not the one that builds `after`: {sample:?}"
         );
     }
 
