@@ -294,17 +294,6 @@
 
 mod compositor;
 mod context;
-// Only the ring's own tests call it until the window surface owns one. The
-// workspace denies warnings, so each expectation below fails the build as
-// soon as that call site exists, and cannot outlive it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller outside its tests yet")
-)]
-#[cfg_attr(
-    all(not(test), target_os = "macos"),
-    expect(unused_imports, reason = "no caller outside its tests yet")
-)]
 mod gpu_completion;
 mod surface;
 
