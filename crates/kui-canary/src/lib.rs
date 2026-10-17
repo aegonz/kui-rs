@@ -10,6 +10,7 @@ pub mod chart;
 pub mod chrome;
 pub mod feed;
 pub mod gpu;
+pub mod icons;
 pub mod probe;
 pub mod report;
 pub mod scene;
