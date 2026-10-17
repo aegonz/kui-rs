@@ -14,7 +14,7 @@ use winit::window::Window;
 use super::WindowId;
 use crate::accessibility::AccessKitWinitAdapter;
 use crate::event::WindowEventTx;
-use crate::window::DisplayInfo;
+use crate::window::{DisplayInfo, PresentCaps};
 
 /// An entry in the window manager containing a window and its event channel.
 ///
@@ -49,15 +49,23 @@ pub(crate) struct WindowEntry {
     /// AccessKit platform adapter for this window.
     pub accessibility_adapter: AccessKitWinitAdapter,
 
-    /// Last-seen `DisplayInfo` for this window, used to debounce monitor-cross
-    /// log messages so we only log on actual capability changes rather than
-    /// on every `Moved` event.
+    /// The display this window was last read on (S-05): it debounces the
+    /// `kui::display` log line, and the present-mode predicate and the
+    /// period seed (S-06) read it.
     pub last_display_info: RefCell<Option<DisplayInfo>>,
 
     /// The frame interval the window task last got from the host: the one
     /// its scheduler was created with, then each `FrameIntervalChanged`
     /// that was delivered. An unchanged interval is not sent again.
     pub last_frame_interval: Cell<Option<Duration>>,
+
+    /// The present-mode predicate last sent, and the full-screen exit watch
+    /// (decision 30; Codex E-4).
+    #[expect(
+        dead_code,
+        reason = "the window host does not re-derive the present mode from the cached display yet"
+    )]
+    pub present_caps: Cell<PresentCaps>,
 
     /// Keeps a CV-driven window's shared CVDisplayLink registration on the
     /// display the window is on; `None` for the NSView link and the grid.
@@ -127,6 +135,7 @@ impl WindowManager {
                 accessibility_adapter,
                 last_display_info: RefCell::new(None),
                 last_frame_interval: Cell::new(None),
+                present_caps: Cell::new(PresentCaps::default()),
                 vsync_follower: None,
             },
         );
