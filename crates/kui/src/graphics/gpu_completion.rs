@@ -12,12 +12,15 @@
 //! first, and Metal does not promise that: it may overlap independent
 //! command buffers in a queue (`wgpu-hal-30.0.0/src/metal/mod.rs:498-502`),
 //! and the empty sentinel shares no resource with the frame. Measured
-//! headless on an M4 Pro, the sentinel ended after its frame, a median
-//! 44 µs before the CPU saw the frame's fence, and
-//! `each_sentinel_agrees_with_a_blocking_fence_wait_on_a_metal_queue` pins
-//! that: a sentinel that ran beside its frame would end early, and g would
-//! fall below the band around the fence wait. An overlap reads g low, which
-//! moves the latch too late.
+//! headless on an M4 Pro, the sentinel's end came a median 44 µs (28 to
+//! 49 µs after the first frame) before the CPU saw the frame's fence: about
+//! the completed handler's and the wake's latency, which is consistent with
+//! the sentinel ending after its frame; the frame's own GPU end is not
+//! measured. A sentinel that ends more than 0.5 ms (`FENCE_LEAD`) before
+//! that wake fails the band of
+//! `each_sentinel_agrees_with_a_blocking_fence_wait_on_a_metal_queue`; a
+//! shorter overlap goes unseen and reads g low by as much as it overlaps,
+//! which moves the latch too late.
 //!
 //! At most [`IN_FLIGHT`] sentinels stay retained, and each frame polls them:
 //! one `status` read each, with no completed handler, no block, no lock,
@@ -395,11 +398,13 @@ mod tests {
     /// frame. The fence reading is the host time when `device.poll(Wait)`
     /// returned: wgpu-hal waits on a condvar that the frame's own completed
     /// handler signals (`wgpu-hal-30.0.0/src/metal/mod.rs:737-756`,
-    /// `device.rs:2017-2051`). The sentinel runs after the frame on the
-    /// same queue, so its `GPUEndTime` lies near that reading: earlier by
-    /// at most the handler's and the wake's latency, later by at most the
-    /// GPU's gap before the empty sentinel. The ring reports frame k−1's
-    /// cost at frame k, so `costs[k]` pairs with `fence[k−1]`. The test
+    /// `device.rs:2017-2051`). A sentinel that runs after the frame on the
+    /// same queue has its `GPUEndTime` near that reading: earlier by the
+    /// handler's and the wake's latency, later by at most the GPU's gap
+    /// before the empty sentinel. One that overlaps the frame ends earlier
+    /// still, by as much as it overlaps, and fails the band only once it
+    /// ends more than `FENCE_LEAD` before the wake. The ring reports frame
+    /// k−1's cost at frame k, so `costs[k]` pairs with `fence[k−1]`. The test
     /// device is the G-time spike's (`2bc9e333`); the frame is heavier than
     /// the spike's one clear, so that a sentinel reporting a near-zero
     /// constant falls outside the band.
