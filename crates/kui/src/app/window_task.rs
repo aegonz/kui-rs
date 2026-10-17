@@ -930,11 +930,10 @@ impl WindowTask {
     /// render thread's sample through [`gpu_stage_cost`], or the budget
     /// when `KUI_GPU_COST=budget` (devtools) asks for the A/B arm.
     fn latch_gpu_cost(&self, budget: Duration) -> Duration {
+        let cost = gpu_stage_cost(self.wake.gpu_cost(), budget, self.scheduler.config().period);
         #[cfg(feature = "devtools")]
-        if self.gpu_cost_source == crate::devtools::GpuCostSource::Budget {
-            return budget;
-        }
-        gpu_stage_cost(self.wake.gpu_cost(), budget, self.scheduler.config().period)
+        let cost = self.gpu_cost_source.stage_cost(cost, budget);
+        cost
     }
 
     /// Arm the scheduler's deadline on the link thread. Re-arming replaces
