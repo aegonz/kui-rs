@@ -883,6 +883,7 @@ mod tests {
             target: begin + period,
             deadline: begin + period,
             period,
+            native_period: period,
             kind: kui_frame::FrameKind::Content,
         }
     }

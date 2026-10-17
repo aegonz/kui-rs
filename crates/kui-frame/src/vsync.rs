@@ -26,8 +26,15 @@ pub struct LinkTick {
     pub timestamp: Instant,
     /// V(k+1): the vsync the next frame should be visible at.
     pub target: Instant,
-    /// The source's current refresh period.
+    /// The source's cadence: the spacing of its ticks, which anchors the
+    /// scheduler's slots.
     pub period: Duration,
+    /// The display's native period T, its maximum-rate period, when the
+    /// tick was taken. It sizes the stage budgets. It equals `period`
+    /// unless the OS runs the link below the display's maximum (Low Power
+    /// Mode, a thermal or app cap); a source that cannot do that passes its
+    /// period twice (S-02).
+    pub native_period: Duration,
 }
 
 /// Receives ticks and armed deadlines, on the thread that drives the source.
@@ -253,6 +260,7 @@ impl VsyncSource for DeadlineGrid {
             timestamp,
             target,
             period: self.period,
+            native_period: self.period,
         });
     }
 
@@ -425,6 +433,7 @@ mod tests {
                 timestamp: first,
                 target: first + period,
                 period,
+                native_period: period,
             }
         );
         assert_eq!(ticks[1].timestamp, first + period * 3);

@@ -324,7 +324,9 @@ fn frame_vsync_ns(output_ns: u64, now_ns: u64, period_ns: u64, frames: Option<u6
 /// V(k) is the latest vsync on the output's grid at or before `now_ns`
 /// ([`latest_vsync_ns`]), or the one before when the stamps name it
 /// (`frames`, [`frame_vsync_ns`]), and V(k+1) is one period later. With no
-/// valid output time, `now_ns` stands in for V(k).
+/// valid output time, `now_ns` stands in for V(k). A CVDisplayLink runs at
+/// its display's current mode and takes no rate hint, so `period` is also
+/// the tick's native period.
 fn tick_on_output_grid(
     clock: &HostClock,
     now_ns: u64,
@@ -341,6 +343,7 @@ fn tick_on_output_grid(
         timestamp,
         target: timestamp + period,
         period,
+        native_period: period,
     }
 }
 
@@ -1451,6 +1454,7 @@ mod tests {
             timestamp,
             target: timestamp + period,
             period,
+            native_period: period,
         }
     }
 
@@ -2986,6 +2990,7 @@ mod tests {
         // to the 60 Hz read when the link was pointed at the display.
         context.on_callback(&CvTimeStamp::default(), &CvTimeStamp::default());
         let ticks = sink.ticks();
+        assert!(ticks.iter().all(|tick| tick.native_period == tick.period));
         let periods: Vec<Duration> = ticks.iter().map(|tick| tick.period).collect();
         assert_eq!(periods[..2], [period_60; 2]);
         assert_eq!(periods[2..], [period_120; 5]);
@@ -4255,6 +4260,7 @@ mod tests {
             timestamp: at,
             target: at + period,
             period,
+            native_period: period,
         }
     }
 

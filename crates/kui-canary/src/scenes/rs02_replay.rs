@@ -449,6 +449,7 @@ mod tests {
                 target: begin + period,
                 deadline: begin + period,
                 period,
+                native_period: period,
                 kind: FrameKind::Animation,
             },
             &FOREGROUND,

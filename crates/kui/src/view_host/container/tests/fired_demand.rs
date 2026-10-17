@@ -142,6 +142,7 @@ fn targeted_layout_frames_reuse_dirty_storage_without_allocating() {
                 target: begin + period,
                 deadline: begin + period,
                 period,
+                native_period: period,
                 kind: FrameKind::Animation,
             },
             &FOREGROUND,

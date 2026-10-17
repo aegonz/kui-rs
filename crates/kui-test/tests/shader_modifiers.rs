@@ -283,6 +283,7 @@ fn slot(index: u64, at: Instant) -> FrameInfo {
         target: at,
         deadline: at,
         period,
+        native_period: period,
         kind: FrameKind::Animation,
     }
 }

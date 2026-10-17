@@ -426,6 +426,7 @@ fn k3_register_drop_churn_reclaims_without_demand() {
                 timestamp: now + period * slot,
                 target: now + period * (slot + 1),
                 period,
+                native_period: period,
             }));
         }
         assert!(!scheduler.wants_link(), "initial frame has settled");

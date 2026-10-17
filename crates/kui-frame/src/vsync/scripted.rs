@@ -1,6 +1,6 @@
 //! A deterministic link for T0: jittered timestamps, late callbacks,
-//! skipped ticks and a mid-run period change, delivered against an
-//! injected clock.
+//! skipped ticks, a mid-run period change and an underclocked cadence,
+//! delivered against an injected clock.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +30,10 @@ pub struct LinkScript {
     pub skip_every: u64,
     /// From vsync n on, the period is this.
     pub period_change: Option<(u64, Duration)>,
+    /// The display's native period every tick reports; `None` means the
+    /// script's own period (after a `period_change`, the new one). Set it
+    /// to script an underclocked link: a cadence slower than the display.
+    pub native_period: Option<Duration>,
     /// PRNG seed for jitter and delay.
     pub seed: u64,
 }
@@ -47,6 +51,7 @@ impl LinkScript {
             late_by: Duration::ZERO,
             skip_every: 0,
             period_change: None,
+            native_period: None,
             seed: 0,
         }
     }
@@ -64,6 +69,7 @@ impl LinkScript {
             late_by: Duration::from_millis(3),
             skip_every: 29,
             period_change: None,
+            native_period: None,
             seed,
         }
     }
@@ -133,6 +139,7 @@ fn schedule(script: &LinkScript) -> Vec<ScriptedTick> {
                     timestamp,
                     target: timestamp + period,
                     period,
+                    native_period: script.native_period.map_or(period, sanitize_period),
                 },
             });
             last_delivery = deliver_at;
@@ -323,6 +330,30 @@ mod tests {
         assert!(seen[..10].iter().all(|(_, t)| t.period == T));
         assert!(seen[10..].iter().all(|(_, t)| t.period == sixty));
         assert_eq!(seen[11].1.timestamp - seen[10].1.timestamp, sixty);
+    }
+
+    /// An underclocked link: a 60 Hz cadence on a 120 Hz display. Without
+    /// `native_period` the native period is the script's own.
+    #[test]
+    fn a_script_reports_its_native_period() {
+        let v0 = Instant::now();
+        let sixty = Duration::from_nanos(16_666_667);
+        let underclocked = LinkScript {
+            native_period: Some(T),
+            ..LinkScript::steady(v0, sixty, 5)
+        };
+        let seen = run(&underclocked);
+        assert!(
+            seen.iter()
+                .all(|(_, tick)| tick.period == sixty && tick.native_period == T)
+        );
+        let plain = run(&LinkScript::steady(v0, sixty, 5).with_period_change(3, T));
+        assert!(seen.len() == 5 && plain.len() == 5);
+        assert!(
+            plain
+                .iter()
+                .all(|(_, tick)| tick.native_period == tick.period)
+        );
     }
 
     #[test]

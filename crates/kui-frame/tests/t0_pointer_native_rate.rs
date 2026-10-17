@@ -24,6 +24,7 @@ fn tick(at: Instant, period: Duration) -> SchedulerEvent {
         timestamp: at,
         target: at + period,
         period,
+        native_period: period,
     })
 }
 

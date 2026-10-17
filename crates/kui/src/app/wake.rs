@@ -461,11 +461,13 @@ mod tests {
             timestamp: now,
             target: now + period,
             period,
+            native_period: period,
         });
         wake.tick(LinkTick {
             timestamp: now + period,
             target: now + period * 2,
             period,
+            native_period: period,
         });
         assert!(wake.take().contains(WakeReason::LINK));
         assert_eq!(
