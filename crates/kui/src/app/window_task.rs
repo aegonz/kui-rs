@@ -1343,8 +1343,8 @@ fn gpu_stage_cost(sample: GpuCostSample, budget: Duration, period: Duration) -> 
 }
 
 /// The longest wait between two re-produce requests of one failure run,
-/// in native periods (H-3; an estimate, see the carry-over plan's open
-/// questions).
+/// in native periods (H-3). An estimate: a present failure that outlasts
+/// it costs one extra frame per this many periods.
 const RETRY_BACKOFF_CAP_SLOTS: u32 = 32;
 
 /// A failure run ends after this many native periods without a failure
