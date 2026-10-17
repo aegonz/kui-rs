@@ -13,6 +13,14 @@
 //! downstream consumers and should be added to *their* CI when they
 //! adopt kui-test.
 //!
+//! The same file gates kui's test-only `incremental-oracle` feature (the
+//! hooks behind `kui::incremental_oracle`, KUI v2 A5): it may be turned on
+//! only from a `[dev-dependencies]` section. kui-canary and kui-perf-harness
+//! depend on kui-test normally, so an edit that moved the feature into
+//! kui-test's `[dependencies]`, into kui's `default` list or into any other
+//! feature would compile the visit counters into the perf binaries and shift
+//! their baselines.
+//!
 //! The parser here is intentionally line-oriented and prose-tolerant
 //! rather than a full TOML parser: workspace Cargo.toml files are
 //! human-written, mostly flat, and easy to grep. Pulling in `toml` or
@@ -22,6 +30,110 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const TARGET_CRATE: &str = "kui-test";
+
+/// kui's test-only feature that may be enabled from dev-dependencies only.
+const ORACLE_FEATURE: &str = "incremental-oracle";
+
+#[test]
+fn incremental_oracle_is_only_enabled_from_dev_dependencies() {
+    let workspace_root = workspace_root();
+    let cargo_tomls = collect_cargo_tomls(&workspace_root);
+    let kui_manifest = cargo_tomls
+        .iter()
+        .find(|p| p.ends_with("crates/kui/Cargo.toml"))
+        .unwrap_or_else(|| {
+            panic!(
+                "test must locate kui's Cargo.toml under {}",
+                workspace_root.display()
+            )
+        });
+    let kui_body = fs::read_to_string(kui_manifest).expect("read kui's Cargo.toml");
+    assert!(
+        oracle_feature_declared(&kui_body),
+        "kui's Cargo.toml no longer declares `{ORACLE_FEATURE} = [...]` under [features]; \
+         update this gate together with the feature",
+    );
+
+    let mut offenders: Vec<String> = Vec::new();
+    for path in &cargo_tomls {
+        let body = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                offenders.push(format!("could not read {}: {e}", path.display()));
+                continue;
+            }
+        };
+        let declares = path.ends_with("crates/kui/Cargo.toml");
+        for hit in oracle_feature_hits(&body, declares) {
+            offenders.push(format!("{}: {hit}", path.display()));
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "`{ORACLE_FEATURE}` may be enabled only from a [dev-dependencies] section, so no \
+         release binary compiles the oracle hooks. Offenders:\n{}",
+        offenders.join("\n"),
+    );
+}
+
+/// Whether `body` declares the oracle feature as a key under `[features]`.
+fn oracle_feature_declared(body: &str) -> bool {
+    let mut section = String::new();
+    for line in body.lines() {
+        let code = strip_comment(line);
+        if let Some(header) = parse_section_header(code) {
+            section = header;
+            continue;
+        }
+        if section == "features" && is_oracle_feature_key(code) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every line of `body` that mentions the oracle feature outside a
+/// dev-dependency section, as `line N: [section] text`. `declares` is true
+/// for kui's own manifest, whose `[features]` key declaring the feature is
+/// allowed. Comments are ignored. Line-oriented, so a feature listed on the
+/// continuation line of a multi-line array is still caught under its section.
+fn oracle_feature_hits(body: &str, declares: bool) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut section = String::new();
+    for (index, line) in body.lines().enumerate() {
+        let code = strip_comment(line);
+        if let Some(header) = parse_section_header(code) {
+            section = header;
+            continue;
+        }
+        if !code.contains(ORACLE_FEATURE) || is_dev_dependency_section(&section) {
+            continue;
+        }
+        if declares && section == "features" && is_oracle_feature_key(code) {
+            continue;
+        }
+        hits.push(format!("line {}: [{section}] {code}", index + 1));
+    }
+    hits
+}
+
+fn strip_comment(line: &str) -> &str {
+    line.split('#').next().unwrap_or(line).trim()
+}
+
+/// `[dev-dependencies]`, `[dev-dependencies.kui]` and their
+/// `[target.<cfg>.…]` forms; never a `[workspace.…]` declaration, which
+/// every inheriting crate picks up.
+fn is_dev_dependency_section(section: &str) -> bool {
+    !section.starts_with("workspace") && section.split('.').any(|part| part == "dev-dependencies")
+}
+
+/// The line is the `incremental-oracle = [...]` key itself.
+fn is_oracle_feature_key(code: &str) -> bool {
+    code.split_once('=')
+        .is_some_and(|(key, _)| key.trim().trim_matches('"') == ORACLE_FEATURE)
+}
 
 #[test]
 fn kui_test_is_only_consumed_as_a_dev_dependency() {
@@ -317,5 +429,125 @@ kui-test.workspace = true
     fn hits_when_workspace_inherited_in_production_deps() {
         let hits = find_production_hits(FIXTURE_WORKSPACE_INHERIT_PROD);
         assert_eq!(hits, vec!["dependencies".to_string()]);
+    }
+
+    const ORACLE_KUI_OK: &str = r#"
+[package]
+name = "kui"
+
+[features]
+default = []
+# `incremental-oracle` hooks, off by default
+incremental-oracle = []
+"#;
+
+    const ORACLE_KUI_DEFAULT: &str = r#"
+[package]
+name = "kui"
+
+[features]
+default = ["incremental-oracle"]
+incremental-oracle = []
+"#;
+
+    const ORACLE_KUI_IMPLIED: &str = r#"
+[package]
+name = "kui"
+
+[features]
+default = ["testing"]
+testing = [
+    "incremental-oracle",
+]
+incremental-oracle = []
+"#;
+
+    const ORACLE_CONSUMER_DEV: &str = r#"
+[package]
+name = "kui-test"
+
+[dependencies]
+kui = { path = "../kui", features = ["devtools"] }
+
+[dev-dependencies]
+kui = { path = "../kui", features = ["devtools", "incremental-oracle"] }
+
+[target."cfg(unix)".dev-dependencies.kui]
+path = "../kui"
+features = ["incremental-oracle"]
+"#;
+
+    const ORACLE_CONSUMER_PROD: &str = r#"
+[package]
+name = "kui-test"
+
+[dependencies]
+kui = { path = "../kui", features = [
+    "devtools",
+    "incremental-oracle",
+] }
+"#;
+
+    const ORACLE_CONSUMER_FORWARD: &str = r#"
+[package]
+name = "kui-test"
+
+[features]
+oracle = ["kui/incremental-oracle"]
+"#;
+
+    const ORACLE_WORKSPACE_DECL: &str = r#"
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+kui = { path = "crates/kui", features = ["incremental-oracle"] }
+"#;
+
+    #[test]
+    fn oracle_declaration_and_dev_dependency_use_pass() {
+        assert!(oracle_feature_declared(ORACLE_KUI_OK));
+        assert!(oracle_feature_hits(ORACLE_KUI_OK, true).is_empty());
+        assert!(oracle_feature_hits(ORACLE_CONSUMER_DEV, false).is_empty());
+    }
+
+    #[test]
+    fn oracle_in_kuis_default_list_is_caught() {
+        assert_eq!(
+            oracle_feature_hits(ORACLE_KUI_DEFAULT, true),
+            vec![r#"line 6: [features] default = ["incremental-oracle"]"#.to_string()]
+        );
+    }
+
+    #[test]
+    fn oracle_implied_by_another_feature_is_caught() {
+        assert_eq!(
+            oracle_feature_hits(ORACLE_KUI_IMPLIED, true),
+            vec![r#"line 8: [features] "incremental-oracle","#.to_string()]
+        );
+    }
+
+    #[test]
+    fn oracle_in_production_dependencies_is_caught() {
+        assert_eq!(
+            oracle_feature_hits(ORACLE_CONSUMER_PROD, false),
+            vec![r#"line 8: [dependencies] "incremental-oracle","#.to_string()]
+        );
+    }
+
+    #[test]
+    fn oracle_forwarded_by_a_consumer_feature_is_caught() {
+        assert_eq!(oracle_feature_hits(ORACLE_CONSUMER_FORWARD, false).len(), 1);
+    }
+
+    #[test]
+    fn oracle_in_a_workspace_declaration_is_caught() {
+        assert_eq!(oracle_feature_hits(ORACLE_WORKSPACE_DECL, false).len(), 1);
+    }
+
+    #[test]
+    fn oracle_declared_only_in_kuis_manifest() {
+        // The declaration key is allowed in kui's own manifest only.
+        assert_eq!(oracle_feature_hits(ORACLE_KUI_OK, false).len(), 1);
     }
 }

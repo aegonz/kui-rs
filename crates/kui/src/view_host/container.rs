@@ -1390,17 +1390,16 @@ impl ViewContainer {
         &mut self.reconciler
     }
 
-    /// Make the next frame a full one: every retained description is
-    /// reconciled again (repaint-boundary captures revoked) and the whole tree
-    /// is laid out with the layout cache dropped.
+    /// Make the next frame lay the whole tree out again with the layout
+    /// cache dropped. Nothing is rebuilt: no view's `rebuild` runs and no
+    /// repaint-boundary capture is revoked.
     ///
-    /// Test-only (`incremental-oracle`). The A5 oracle's fresh harness ends
-    /// with such a frame under `kui::incremental_oracle::set_bypass_caches`,
-    /// so its reference output is computed from state alone, after the scroll
-    /// offset and pointer position it copied from the incremental harness.
+    /// Test-only (`incremental-oracle`). The A5 oracle's fresh harness calls
+    /// it after copying in the scroll offset it took from the incremental
+    /// harness, under `kui::incremental_oracle::set_bypass_caches`, so its
+    /// reference frame comes from `View::build` and a cache-free layout.
     #[cfg(feature = "incremental-oracle")]
-    pub fn force_full_frame(&mut self) {
-        self.request_full_tree_reconcile(FullTreeReconcileReason::Environment);
+    pub fn force_full_relayout(&mut self) {
         self.needs_layout = true;
         self.needs_full_relayout = true;
     }

@@ -41,9 +41,14 @@ pollster = { version = "0.4", optional = true }
 resvg = { workspace = true, optional = true }
 
 [dev-dependencies]
-# KUI v2 A5: the incremental-against-fresh oracle and the T0 visit-count test
-# (`tests/a5_*.rs`) need kui's test-only `incremental-oracle` hooks. They are
-# turned on here, as a dev-dependency feature, so they reach kui-test's own
-# test builds only: crates that depend on kui-test (kui-canary,
-# kui-perf-harness) never compile them.
+# KUI v2 A5: the incremental-against-fresh oracle, its planted-defect checks,
+# the T0 visit-count test and the two reproducers
+# (`tests/incremental_frame_matches_fresh_build.rs` and its peers) need kui's
+# test-only `incremental-oracle` hooks. They are turned on here, as a
+# dev-dependency feature, so per-package release builds and perfcheck benches
+# of the crates that depend on kui-test (kui-canary, kui-perf-harness) never
+# compile them. A workspace build that includes kui-test's test targets
+# unifies the feature into every kui consumer of that invocation, with the
+# oracle switches off. tests/zero_production_cost.rs keeps the feature out of
+# every non-dev section.
 kui = { path = "../kui", features = ["test-introspection", "devtools", "incremental-oracle"] }

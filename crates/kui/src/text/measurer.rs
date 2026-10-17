@@ -207,6 +207,38 @@ mod tests {
         assert!(size.height > 0.0); // Has line height
     }
 
+    /// A5: the shape-cache hit check must fail on a stale entry. The entry
+    /// planted here holds metrics no shaping of its key produces.
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    #[should_panic(expected = "stale shape-cache hit")]
+    fn oracle_recompute_reports_a_stale_shape_cache_entry() {
+        let measurer = TextMeasurer::new();
+        let style = TextStyle::default();
+        let wrong = TextMetrics::new(Size::new(999.0, 3.0), Some(1.0), Some(1.0));
+        let _ = measurer
+            .shape_cache
+            .get_or_insert_with(ShapeKey::new("Hello", &style, None), || wrong);
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        let _ = measurer.measure_with_metrics("Hello", &style, None);
+    }
+
+    /// The same check passes, and counts, on an entry shaping filled.
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    fn oracle_recompute_accepts_a_shape_cache_entry_shaping_filled() {
+        let measurer = TextMeasurer::new();
+        let style = TextStyle::default();
+        let first = measurer.measure_with_metrics("Hello", &style, None);
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        let before = crate::incremental_oracle::checked_hits().shape;
+        let hit = measurer.measure_with_metrics("Hello", &style, None);
+        let checked = crate::incremental_oracle::checked_hits().shape - before;
+        crate::incremental_oracle::set_recompute_on_hit(false);
+        assert_eq!(hit, first);
+        assert_eq!(checked, 1);
+    }
+
     #[test]
     fn test_measurer_measure_text() {
         let measurer = TextMeasurer::new();

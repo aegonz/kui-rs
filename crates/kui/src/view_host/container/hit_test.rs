@@ -457,6 +457,8 @@ impl ViewContainer {
         id_to_path: &mut HashMap<ElementId, Arc<[usize]>>,
         live_ids: &mut FxHashSet<ElementId>,
     ) -> bool {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_routing_walk_visit();
         let id = element.element_id();
         live_ids.insert(id);
         let mut changed = id_to_path
@@ -727,6 +729,8 @@ impl ViewContainer {
         id_to_bounds: &mut HashMap<ElementId, Rect>,
         live_ids: &mut FxHashSet<ElementId>,
     ) {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_spatial_walk_visit();
         let id = element.element_id();
         live_ids.insert(id);
 
@@ -942,6 +946,8 @@ impl ViewContainer {
         id_to_path: &HashMap<ElementId, Arc<[usize]>>,
         topology_unchanged: bool,
     ) {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_spatial_walk_visit();
         if element.hit_test_transparent() {
             // Mirror of the `collect_spatial_entries` prune (audit
             // C-011): a hit-test-transparent subtree observes no

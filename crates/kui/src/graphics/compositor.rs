@@ -263,7 +263,7 @@ impl Compositor {
 ///   next frame's diff is grounded in this frame's content.
 /// - Layer-tree path (Phase 3): the layer differ produces rects.
 /// - Legacy flat-primitive diff: no boundaries this frame.
-fn update_damage_for_frame(
+pub(crate) fn update_damage_for_frame(
     damage: &mut DamageRegion,
     layer_damage: &mut LayerTreeDiffer,
     primitive_damage: &mut PrimitiveDamageTracker,

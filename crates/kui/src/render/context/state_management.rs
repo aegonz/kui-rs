@@ -578,6 +578,35 @@ impl RenderContext {
         }
     }
 
+    /// KUI v2 A5: run `f` as if the clip stack held only `clip` (`None`: no
+    /// clip), then put the stack back. The repaint-boundary replay check
+    /// records its fresh capture under the clip the cache was captured
+    /// under, which a replay under a narrower clip no longer has on the
+    /// stack. Property-tree refs are left alone: the check drains what `f`
+    /// records with [`Self::record_to_buffer`].
+    #[cfg(feature = "incremental-oracle")]
+    pub(crate) fn with_oracle_clip<R>(
+        &mut self,
+        clip: Option<Rect>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let regions = clip
+            .map(|rect| {
+                vec![super::ClipRegion {
+                    rect,
+                    start_index: self.primitives.len(),
+                }]
+            })
+            .unwrap_or_default();
+        let saved_stack = std::mem::replace(&mut self.clip_stack, regions);
+        let saved_clip = self.current_clip;
+        self.update_current_clip();
+        let result = f(self);
+        self.clip_stack = saved_stack;
+        self.current_clip = saved_clip;
+        result
+    }
+
     /// Execute a closure with a clip region, then restore.
     #[inline]
     pub fn with_clip<F, R>(&mut self, rect: Rect, f: F) -> R

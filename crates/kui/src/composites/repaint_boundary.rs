@@ -299,14 +299,16 @@ impl RepaintBoundaryElement {
 #[cfg(feature = "incremental-oracle")]
 impl RepaintBoundaryElement {
     /// Debug recompute of a replay (A5): record the child again, with every
-    /// cache bypassed, the way a capture does (no viewport, the open clip),
-    /// and panic unless it matches the capture moved by the replay's delta,
+    /// cache bypassed, the way the capture was recorded (no viewport, under
+    /// the clip the capture was taken under), and panic unless it matches
+    /// the capture moved by the replay's delta, primitive for primitive,
     /// coordinates within `COORDINATE_TOLERANCE`.
     ///
-    /// A capture is culled to the clip it was taken under, and a replay under
-    /// a narrower clip is allowed (the renderer clips). Recorded under that
-    /// narrower clip, a fresh capture can lack primitives the cached one
-    /// keeps, so the comparison runs only while the clip is the captured one.
+    /// A replay under a narrower clip than the capture's is allowed: the
+    /// enclosing clip group cuts it when it draws. Recording the fresh
+    /// capture under the captured clip checks those replays too; the frame
+    /// comparison checks what such a replay shows
+    /// (`incremental_oracle::visible_primitive`).
     #[cold]
     fn recompute_replay(
         &self,
@@ -315,17 +317,26 @@ impl RepaintBoundaryElement {
         cache: &RepaintCache,
         delta: Option<Transform2D>,
     ) {
-        if cache.captured_clip != ctx.current_clip() {
-            return;
-        }
+        use crate::incremental_oracle::{
+            COORDINATE_TOLERANCE, canonical_debug, debug_text_matches,
+        };
+
+        let current_clip = ctx.current_clip();
+        let clipped = cache.captured_clip != current_clip;
+        // The fresh capture is recorded as the cached one was: under the
+        // clip it was captured under (a replay may run under a narrower
+        // one, which the enclosing clip group applies when it draws), with
+        // an infinite viewport so nothing is culled by the window.
         let window = ctx.viewport();
         ctx.set_viewport(Viewport::INFINITE);
         let fresh = {
             let _bypass = crate::incremental_oracle::BypassScope::enter();
-            ctx.record_to_buffer(|inner| self.child.render(inner, size))
+            ctx.with_oracle_clip(cache.captured_clip, |ctx| {
+                ctx.record_to_buffer(|inner| self.child.render(inner, size))
+            })
         };
         ctx.set_viewport(window);
-        crate::incremental_oracle::count_checked_boundary_replay();
+        crate::incremental_oracle::count_checked_boundary_replay(delta.is_some(), clipped);
         let replayed = cache
             .primitives
             .iter()
@@ -334,26 +345,29 @@ impl RepaintBoundaryElement {
                 None => primitive.clone(),
             })
             .collect::<Vec<_>>();
-        let first_difference = (0..replayed.len().max(fresh.len())).find(|&index| {
-            match (replayed.get(index), fresh.get(index)) {
-                (Some(a), Some(b)) => !crate::incremental_oracle::debug_text_matches(
-                    &format!("{a:?}"),
-                    &format!("{b:?}"),
-                    crate::incremental_oracle::COORDINATE_TOLERANCE,
-                ),
-                _ => true,
-            }
-        });
-        if let Some(index) = first_difference {
+        let replayed_text: Vec<String> = replayed.iter().map(canonical_debug).collect();
+        let fresh_text: Vec<String> = fresh.iter().map(canonical_debug).collect();
+        let same = |a: &str, b: &str| a == b || debug_text_matches(a, b, COORDINATE_TOLERANCE);
+        let problem = (0..replayed_text.len().max(fresh_text.len()))
+            .find(
+                |&index| match (replayed_text.get(index), fresh_text.get(index)) {
+                    (Some(a), Some(b)) => !same(a, b),
+                    _ => true,
+                },
+            )
+            .map(|index| (index, index));
+        if let Some((replayed_index, fresh_index)) = problem {
             panic!(
-                "incremental-oracle: stale repaint-boundary replay on {:?} at {size:?}: \
-                 the capture holds {} primitives, a fresh record {}; first difference at \
-                 {index}:\n  replayed: {:?}\n  fresh:    {:?}",
+                "incremental-oracle: stale repaint-boundary replay on {:?} at {size:?} \
+                 (clip {current_clip:?}, captured under {:?}, delta {delta:?}): the capture \
+                 holds {} primitives, a fresh record {}; first difference at replayed \
+                 {replayed_index}, fresh {fresh_index}:\n  replayed: {:?}\n  fresh:    {:?}",
                 self.id,
+                cache.captured_clip,
                 replayed.len(),
                 fresh.len(),
-                replayed.get(index),
-                fresh.get(index),
+                replayed_text.get(replayed_index),
+                fresh_text.get(fresh_index),
             );
         }
     }

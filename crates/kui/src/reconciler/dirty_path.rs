@@ -197,6 +197,8 @@ fn collect_entries(
     generation: u64,
     entries: &mut FxHashMap<ElementId, DirtyPathEntry>,
 ) {
+    #[cfg(feature = "incremental-oracle")]
+    crate::incremental_oracle::count_dirty_path_walk_visit();
     // Each entry's path is constructed via `Arc::from(&scratch_path[..])`
     // — a single allocation that copies the slice contents into the
     // Arc's inline storage. The Vec scratch buffer is mutated in-place

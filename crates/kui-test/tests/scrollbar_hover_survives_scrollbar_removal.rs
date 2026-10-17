@@ -1,5 +1,6 @@
-//! F-10, found by the A5 oracle: a scroll view keeps its scrollbar's hover
-//! state after the scrollbar is removed while hovered.
+//! A scroll view keeps its scrollbar's hover state after the scrollbar is
+//! removed while hovered (F-10, found by the KUI v2 A5 incremental-against-
+//! fresh oracle).
 //!
 //! The scrollbar sets `hover_axis` in the scroll view's shared state on a
 //! pointer move or enter, and only its own `MouseLeft` clears it. When the
@@ -15,17 +16,15 @@
 //! `KUI_A5_SEED=27 KUI_A5_SIDEBAR=1`, minimised here to six operations. This
 //! test fails until F-10 is fixed.
 
-mod a5_support;
+mod incremental_oracle_support;
 
-use a5_support::{
-    Incremental, Model, Op, Rng, canonical_frame, diff_frames, fresh_frame, scroll_offset,
-};
+use incremental_oracle_support::{FreshFrames, Incremental, Model, Op, Rng};
 
 #[test]
 #[ignore = "F-10: a scrollbar removed while hovered leaves hover_axis set for the next one"]
-fn f10_scrollbar_returns_unhovered_after_overflow_ends_under_the_pointer() {
+fn scrollbar_returns_unhovered_after_overflow_ends_under_the_pointer() {
     let model = Model::initial(&mut Rng::new(1));
-    let mut incremental = Incremental::new(model);
+    let mut incremental = Incremental::new(model, &[false]);
     // Twelve rows overflow the 412 px list: point at its scrollbar.
     incremental.apply(&Op::Pointer { x: 564.0, y: 200.0 });
     // Nine rows fit, so the scrollbar is removed under the pointer.
@@ -41,13 +40,7 @@ fn f10_scrollbar_returns_unhovered_after_overflow_ends_under_the_pointer() {
         cents: 1_000,
     });
 
-    let actual = canonical_frame(&mut incremental.harness);
-    let scroll = scroll_offset(&mut incremental.harness);
-    let expected = fresh_frame(&incremental.model, scroll, incremental.pointer);
-    if let Some(diff) = diff_frames(&actual, &expected) {
-        panic!(
-            "F-10: the returned scrollbar differs from a fresh build:\n{}",
-            diff.summary
-        );
+    if let Some(problems) = incremental.mismatch(0, &mut FreshFrames::new()) {
+        panic!("F-10: the returned scrollbar differs from a fresh build:\n{problems}");
     }
 }

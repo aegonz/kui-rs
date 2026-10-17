@@ -37,8 +37,14 @@ test-introspection = []
 # owner, the shape cache, `Memo<V>` and repaint-boundary replay miss, a
 # thread-local switch that recomputes every hit of those caches and panics on
 # a difference, and per-pass node visit counters. Both switches are off by
-# default. kui-test enables the feature as a dev-dependency only, so no
-# release binary (kui-canary, kui-perf-harness) compiles any of it.
+# default. kui-test enables the feature as a dev-dependency only, so it is
+# never compiled into a per-package release build (`-p kui-canary --release`)
+# or a perfcheck bench (`cargo bench -p <pkg>`). A workspace invocation that
+# also builds kui-test's test targets (`cargo build --workspace --all-targets`,
+# `cargo test --workspace`) unifies the feature into the one kui of that
+# invocation, so its debug kui-canary and kui-perf-harness binaries carry the
+# hooks with both switches off. kui-test's tests/zero_production_cost.rs fails
+# if the feature is enabled anywhere but a dev-dependency.
 incremental-oracle = []
 # Expose the `kui::test_redraw` module publicly so downstream crates can
 # reuse the `TestRedrawHarness` fixture in their own unit tests. Without
