@@ -287,6 +287,21 @@ const DELETED: &[(&str, &str)] = &[
         "set_seed",
         "K7a: StageCostEstimator::reset replaces set_seed",
     ),
+    // K7a (V1 carry-over), PR 2: the profile names no rate (S-07), and a
+    // transient present failure is retried until a present succeeds (H-3).
+    ("LowLatency120Hz", "K7a S-07: LatencyProfile::LowLatency"),
+    (
+        "low_latency_120hz",
+        "K7a S-07: the canary profile is low_latency",
+    ),
+    (
+        "target_frame_budget",
+        "K7a S-07: a budget follows the display's native period",
+    ),
+    (
+        "retry_requested",
+        "K7a H-3: every transient skip signals RETRY; the window task backs off",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
