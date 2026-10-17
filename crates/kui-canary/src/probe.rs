@@ -58,7 +58,8 @@ pub struct TableReadings {
     pub sort_intents_rejected: u64,
     /// Cells mounted or reconciled per thumb-drag frame (AT-05).
     pub drag_cells_built: Metric<Distribution>,
-    /// Cells realized per thumb-drag frame (AT-05's "visible" side).
+    /// Cells realized per thumb-drag frame: the visible cells plus the
+    /// grid's overscan, so more than AT-05's "visible" side.
     pub drag_realized_cells: Metric<Distribution>,
 }
 
