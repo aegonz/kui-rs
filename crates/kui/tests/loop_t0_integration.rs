@@ -1912,6 +1912,43 @@ fn a_published_frame_carries_the_render_budget_of_its_refresh_period() {
     run.harness.shutdown();
 }
 
+/// S-02 and S-12: a link the OS runs below the display's rate (here a
+/// cadence of 2 × PERIOD on a PERIOD display) paces the frame on its
+/// cadence, while the render budget stays the native period's: an
+/// underclocked link must not loosen boundary population.
+#[test]
+fn an_underclocked_link_keeps_the_native_render_budget() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let cadence = PERIOD * 2;
+    let budget = StageBudgets::for_period(PERIOD, LATCH_RESERVE).render;
+    assert!(budget < StageBudgets::for_period(cadence, LATCH_RESERVE).render);
+    let at = run.now();
+    run.harness.tick(LinkTick {
+        timestamp: at,
+        target: at + cadence,
+        period: cadence,
+        native_period: PERIOD,
+    });
+    run.settle();
+    // Earlier frames already carry r(PERIOD): count from here, so only the
+    // pointer's frame can satisfy the check.
+    let before = run.presented_count();
+    run.send(pointer(at, 1));
+    let frame = *run.harness.probe().frames.last().expect("a frame");
+    assert_eq!(
+        (frame.at, frame.period, frame.published),
+        (at, cadence, true),
+        "the pointer's frame runs on the cadence"
+    );
+    let presented = run.wait_presented(before + 1);
+    assert_eq!(
+        presented[before].render_budget, budget,
+        "the budget follows the native period: {presented:?}"
+    );
+    run.harness.shutdown();
+}
+
 #[test]
 fn a_transient_present_skip_re_produces() {
     let mut run = Manual::start(Box::new(empty));

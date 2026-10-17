@@ -93,10 +93,11 @@ pub struct FrameSnapshot {
     /// if any (a window crossing onto a monitor with different VRR /
     /// ProMotion capabilities). `None` leaves the surface's mode unchanged.
     pub present_mode: Option<PresentMode>,
-    /// The render-stage budget r(T) of this frame's refresh period, which
-    /// bounds optional render-thread work such as boundary population
-    /// (V1-D18). The window task sets it at publish; it is frame content,
-    /// not a rider.
+    /// The render-stage budget r(T) of the display's native period
+    /// (`FrameInfo::native_period`, not the link's cadence), which bounds
+    /// optional render-thread work such as boundary population (V1-D18).
+    /// The window task sets it at publish; it is frame content, not a
+    /// rider.
     pub render_budget: Duration,
     /// When this frame's render stage began: the instant the render thread
     /// took the snapshot, after any rider configure and the acquire wait.
