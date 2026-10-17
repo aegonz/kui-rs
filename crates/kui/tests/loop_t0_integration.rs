@@ -2038,9 +2038,9 @@ fn a_transient_present_skip_re_produces() {
 /// reaches the presenter with no other input. The second failure's retry
 /// waits one native period, which ends at the start of the slot after the
 /// first retry's: the slot the scheduler's one frame per slot leaves it
-/// anyway, so this test pins that the wait is no longer. The longer waits
-/// of a run are pinned by the link-stopped tests below and by the
-/// `RetryBackoff` unit tests.
+/// anyway, so this test pins only that the wait is not longer than that.
+/// The longer waits of a run are pinned by the link-stopped tests below
+/// and by the `RetryBackoff` unit tests.
 #[test]
 fn a_retry_that_fails_again_retries_until_a_present_succeeds() {
     let mut run = Manual::start(Box::new(empty));
@@ -2426,10 +2426,10 @@ fn the_os_activity_flags_reach_the_frame_step() {
     assert!(restored >= 12, "clearing the flags restores it: {restored}");
 }
 
-/// Index K7a: a devtools `window_focus` changes the window's key state as a
-/// focus event does, so an ambient registration pauses outside the key
-/// window and resumes in it. Before, the command reached only the
-/// container, and the pulse ran on.
+/// A devtools `window_focus` changes the window's key state as a focus
+/// event does, so an ambient registration pauses outside the key window and
+/// resumes in it. Were the command to reach only the container, the pulse
+/// would run on outside the key window.
 #[cfg(feature = "devtools")]
 #[test]
 fn a_devtools_focus_change_reaches_the_window_activity() {

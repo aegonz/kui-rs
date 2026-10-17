@@ -973,9 +973,9 @@ fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>
 }
 
 /// Send `DisplayCapsChanged` when the window's present-mode predicate
-/// changed (decision 30), from the cached `DisplayInfo` and a fresh
+/// changed (ADR-046 decision 30), from the cached `DisplayInfo` and a fresh
 /// `fullscreen()` read. Returns whether the window has just started to
-/// wait on a full-screen exit (Codex E-4), for the caller to pass to
+/// wait on a full-screen exit, for the caller to pass to
 /// [`watch_full_screen_exit`].
 fn sync_present_caps(entry: &WindowEntry) -> bool {
     let (send, started) = next_present_caps(

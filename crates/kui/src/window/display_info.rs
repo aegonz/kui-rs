@@ -239,7 +239,7 @@ impl DisplayInfo {
 }
 
 /// The present-mode predicate a window last sent, and whether it waits on
-/// a full-screen exit (decision 30; Codex E-4).
+/// a full-screen exit (ADR-046 decision 30).
 ///
 /// winit 0.30.13 sets `fullscreen()` at `windowWillEnterFullScreen:`, before
 /// the enter's resizes, but clears it only at `windowDidExitFullScreen:`,
@@ -287,9 +287,9 @@ pub(crate) fn cache_display_info(cached: &RefCell<Option<DisplayInfo>>, info: Di
 }
 
 /// Re-derive a window's present-mode predicate from its cached display and
-/// `full_screen` (decision 30). Returns the `safe_for_immediate` to send
-/// when it changed, and whether the window has just started to wait on a
-/// full-screen exit (Codex E-4). Nothing before the display is known.
+/// `full_screen` (ADR-046 decision 30). Returns the `safe_for_immediate` to
+/// send when it changed, and whether the window has just started to wait on
+/// a full-screen exit. Nothing before the display is known.
 pub(crate) fn next_present_caps(
     cached: &RefCell<Option<DisplayInfo>>,
     caps: &Cell<PresentCaps>,
@@ -375,7 +375,7 @@ mod tests {
         assert!(display(120, 10, true).is_high_refresh_capable());
         assert!(!display(60, 60, false).is_high_refresh_capable());
         assert!(!rate_only(None).is_high_refresh_capable());
-        // Why it no longer picks the present mode: a fixed 144 Hz external
+        // Why it does not pick the present mode: a fixed 144 Hz external
         // is "high refresh" but presents at a fixed rate.
         assert!(display(144, 144, false).is_high_refresh_capable());
         assert!(!display(144, 144, false).presents_at_variable_rate(true));

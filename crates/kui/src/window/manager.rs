@@ -60,7 +60,7 @@ pub(crate) struct WindowEntry {
     pub last_frame_interval: Cell<Option<Duration>>,
 
     /// The present-mode predicate last sent, and the full-screen exit watch
-    /// (decision 30; Codex E-4).
+    /// (ADR-046 decision 30).
     pub present_caps: Cell<PresentCaps>,
 
     /// Keeps a CV-driven window's shared CVDisplayLink registration on the
