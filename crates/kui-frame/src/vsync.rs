@@ -117,7 +117,12 @@ pub trait VsyncSource: Send {
     fn stop(&mut self);
     /// Whether ticks are being delivered.
     fn is_running(&self) -> bool;
-    /// The source's kind.
+    /// The source's kind, fixed for its lifetime: a retarget or a period
+    /// change keeps it. [`LinkThread::register`](crate::link_thread::LinkThread::register)
+    /// reads it once, and the window's [`FrameScheduler`](crate::FrameScheduler)
+    /// paces its slots by the arrival it implies
+    /// ([`VsyncKind::tick_arrival`]), so a source that changed kind would
+    /// leave its window pacing for the wrong arrival.
     fn kind(&self) -> VsyncKind;
 
     /// When the link thread must next call [`Self::poll`], for a source it
