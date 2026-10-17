@@ -30,3 +30,5 @@ pub(crate) use unified::test_gpu_fixture::TestGpuFixture;
 mod unified_atlas;
 
 pub use unified::UnifiedRenderer;
+#[cfg(any(test, feature = "test-introspection"))]
+pub use unified::{PlacedGlyphImage, placed_text_glyphs};

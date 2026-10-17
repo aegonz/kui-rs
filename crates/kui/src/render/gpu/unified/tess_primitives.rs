@@ -374,7 +374,7 @@ impl UnifiedRenderer {
         let (scaled_style, scaled_max_width) = scaled_text_style_and_width(text, scale_factor);
         let shaped_text = self.shape_or_get_cached_text(text, &scaled_style, scaled_max_width);
         let (base_x, base_y) =
-            self.compute_glyph_run_origin(text, &shaped_text, &scaled_style, scale_factor);
+            Self::compute_glyph_run_origin(text, &shaped_text, &scaled_style, scale_factor);
         let color = color_to_linear(scaled_style.color);
 
         for run in &shaped_text.glyph_runs {
@@ -431,8 +431,7 @@ impl UnifiedRenderer {
     /// convert back to logical, apply the primitive's alignment to its
     /// layout bounds, then re-scale to physical for the per-glyph
     /// `physical()` call to use.
-    fn compute_glyph_run_origin(
-        &self,
+    pub(super) fn compute_glyph_run_origin(
         text: &TextPrimitive,
         shaped_text: &ShapedText,
         scaled_style: &crate::style::TextStyle,
@@ -468,7 +467,7 @@ impl UnifiedRenderer {
             world_bounds.size.height * scale_factor,
         );
         let origin =
-            self.position_shaped_text_in_bounds(shaped_text, scaled_bounds, scaled_style.align);
+            Self::position_shaped_text_in_bounds(shaped_text, scaled_bounds, scaled_style.align);
         TextRasterizationPolicy::for_scale_factor(scale_factor).place_origin(origin)
     }
 
@@ -508,7 +507,6 @@ impl UnifiedRenderer {
 
     /// Position shaped text within bounds based on alignment.
     pub(super) fn position_shaped_text_in_bounds(
-        &self,
         shaped: &ShapedText,
         bounds: Rect,
         align: crate::layout::Align2,

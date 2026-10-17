@@ -104,6 +104,8 @@ pub(crate) use display_list::{DisplayList, DisplayListReplay, DisplayListReplayS
 pub use frame_snapshot::{FrameSnapshot, PendingWindowGeometry};
 pub use golden::{assert_primitives_snapshot, primitive_signature};
 pub use gpu::UnifiedRenderer;
+#[cfg(any(test, feature = "test-introspection"))]
+pub use gpu::{PlacedGlyphImage, placed_text_glyphs};
 pub(crate) use layer::LayerTreeDiffer;
 pub use layer::{Layer, LayerContent, LayerProperties};
 pub use primitives::{

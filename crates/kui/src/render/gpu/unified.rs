@@ -55,6 +55,8 @@ mod support;
 mod tess_dispatch;
 mod tess_groups;
 mod tess_primitives;
+#[cfg(any(test, feature = "test-introspection"))]
+mod text_introspection;
 mod upload_cache;
 
 #[cfg(test)]
@@ -66,6 +68,8 @@ use scratch_textures::{ScratchTexture, ScratchTexturePool};
 #[cfg(test)]
 use support::{ClipScissor, FrameGlyph, GeometryPipeline, ScissorRect};
 use support::{DrawBatch, PooledBuffer};
+#[cfg(any(test, feature = "test-introspection"))]
+pub use text_introspection::{PlacedGlyphImage, placed_text_glyphs};
 
 /// Pixel-snapping policy for rasterization. Generalized from the
 /// original `TextRasterizationPolicy` to also cover axis-aligned
