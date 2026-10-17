@@ -170,9 +170,10 @@ pub struct AppHandler {
     /// seeded from them.
     os_activity: Arc<OsActivityCell>,
 
-    /// Windows whose full-screen exit may complete with no window event
-    /// (Codex E-4): at most the windows in full screen on an Adaptive-Sync
-    /// external. Empty, and unallocated, otherwise.
+    /// Windows whose full-screen exit may complete with no window event:
+    /// at most the windows in full screen on an Adaptive-Sync external.
+    /// Empty otherwise. It allocates when a window first enters that state,
+    /// and keeps its capacity.
     full_screen_exits: Vec<winit::window::WindowId>,
 }
 
@@ -1197,10 +1198,16 @@ impl AppHandler {
     }
 
     /// Read a new window's display into its entry and send the present-mode
-    /// predicate it implies (S-05). It runs once the window is placed on a
-    /// screen and before its vsync source is built, which seeds the period
+    /// predicate it implies (S-05). It runs after the window's surface is
+    /// created and before its vsync source is built, which seeds the period
     /// from the cached display (S-06). The event is buffered on the
     /// window's channel and drained by the task on startup.
+    ///
+    /// A window that is on no screen yet reads nothing: the cache stays
+    /// empty and nothing is sent, so the surface keeps its creation-time
+    /// mode and the period falls back to winit's rate or the default, until
+    /// a move, a scale change or a later native-period change reads the
+    /// display.
     fn read_display(&mut self, id: WindowId) {
         let Some(entry) = self.windows.get(id) else {
             return;

@@ -21,8 +21,10 @@
 //!   registry: pending lanes (content demand) and next_registration_wake
 //!             → FrameScheduler::observe(..)
 //!   step(now): Produce → FrameStep::run → loop
-//!              WaitUntil(t) → link.arm_deadline(t) → wait
-//!              Idle → link.disarm_deadline() if armed → wait
+//!              WaitUntil(t) → link.arm_deadline(t, or an owed retry's
+//!                             earlier due instant) → wait
+//!              Idle → link.arm_deadline(an owed retry's due instant),
+//!                     else link.disarm_deadline() if armed → wait
 //! ```
 //!
 //! - Rendering happens at the top of the loop when a slot is due, so the loop
@@ -215,9 +217,10 @@ pub struct WindowTask {
     /// Whether this window requested low-latency present mode.
     ///
     /// Mirrors `latency_profile.low_latency_present_mode()` at construction
-    /// and is used by `DisplayCapsChanged` handling to re-derive the correct
-    /// present mode when the window crosses onto a monitor with different
-    /// VRR / ProMotion capabilities.
+    /// and is used by `DisplayCapsChanged` handling to pick the present mode
+    /// whenever the host sends a changed present-mode predicate: after a
+    /// change of the window's display, of its full-screen state, or of the
+    /// display's mode.
     low_latency: bool,
 
     /// Keeps this window's FrameTimings discoverable through
@@ -609,8 +612,10 @@ impl WindowTask {
     /// reads the registry's pending lane requests (content demand, which
     /// waits for L(k)) and the registrations' next wake, and asks the frame
     /// scheduler. `Produce` runs the frame step at once and loops.
-    /// `WaitUntil` arms the deadline on the link thread, and `Idle` disarms
-    /// one the loop no longer waits for.
+    /// `WaitUntil` arms on the link thread the earlier of its instant and
+    /// the due instant of a present retry still owed (H-3). `Idle` arms an
+    /// owed retry's due instant, else disarms a deadline the loop no longer
+    /// waits for.
     /// The loop waits only when the scheduler has nothing due, so it never
     /// parks with a due frame (HOST-15), and nothing on the frame path waits
     /// on a millisecond-rounded tokio timer (MR-01).
