@@ -32,7 +32,9 @@ use crate::probe::ReplicaReadings;
 use crate::report::{
     CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, ProfileName, WindowedExtras,
 };
-use crate::scene::{CanaryScene, LiveStimulus, SceneConfig, SceneId, T3Script, Tier};
+use crate::scene::{
+    CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
+};
 use crate::scenes::build_scene;
 use crate::weights::ReplicaWeights;
 
@@ -40,12 +42,6 @@ use crate::weights::ReplicaWeights;
 pub const PARK_THRESHOLD: Duration = Duration::from_millis(250);
 /// …that spans at least this many feed publishes.
 pub const PARK_MIN_PUBLISHES: usize = 5;
-
-/// client-app's default font family (`src/app/bootstrap.rs:50`).
-///
-/// The plan shares this with RS-05's fresh-process tier (`t1_cold`), which
-/// the slim canary does not build; move it there when RS-05 lands.
-const CLIENT_APP_FONT: &str = "JetBrainsMono Nerd Font";
 
 const WARMUP: Duration = Duration::from_secs(1);
 const OCCLUSION_LIMIT: Duration = Duration::from_secs(5);
@@ -155,7 +151,7 @@ pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
     // client-app's App uses this default font (`src/app/bootstrap.rs:50`), so
     // T3 shapes and rasterizes the same faces the app does.
     let mut app = App::new()
-        .default_font(CLIENT_APP_FONT)
+        .default_font(REPLICA_FONT_FAMILY)
         .window_scene(
             PRIMARY_KIND,
             WindowInstancePolicy::Singleton,
