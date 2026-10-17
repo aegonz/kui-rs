@@ -1824,6 +1824,58 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_frame_keeps_the_last_gpu_cost() {
+        use super::super::wake::WakeSlot;
+        use crate::graphics::GpuCostSample;
+
+        /// Presents one scripted outcome per frame and publishes the next
+        /// frame from inside the present, so the loop takes every one; the
+        /// last present shuts the mailbox down.
+        struct ScriptedOutcomes {
+            mailbox: Arc<FrameMailbox>,
+            script: std::vec::IntoIter<SurfaceFrameOutcome>,
+        }
+
+        impl PresentFrame for ScriptedOutcomes {
+            fn present_frame(&mut self, frame: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+                let outcome = self.script.next().expect("present script exhausted");
+                if self.script.len() == 0 {
+                    self.mailbox.shutdown();
+                } else {
+                    publish(&self.mailbox, snapshot(frame.frame_id + 1));
+                }
+                outcome
+            }
+        }
+
+        let measured = GpuCostSample::Fresh(Duration::from_micros(900));
+        let mailbox = Arc::new(FrameMailbox::new());
+        publish(&mailbox, snapshot(1));
+        let wake = WakeSlot::new();
+        render_loop(
+            ScriptedOutcomes {
+                mailbox: Arc::clone(&mailbox),
+                script: vec![
+                    SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted)
+                        .with_gpu_cost(measured),
+                    SurfaceFrameOutcome::skipped(SkipReason::EmptyDamage),
+                    SurfaceFrameOutcome::skipped(SkipReason::Transient),
+                    SurfaceFrameOutcome::skipped(SkipReason::Occluded),
+                ]
+                .into_iter(),
+            },
+            &mailbox,
+            &wake,
+            &RenderTimings::default(),
+        );
+        assert_eq!(
+            wake.gpu_cost(),
+            measured,
+            "a skip touches no GPU, so it keeps the last submitted frame's sample"
+        );
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn render_threads_run_at_user_interactive_qos() {
         let (tx, rx) = std_mpsc::channel();
