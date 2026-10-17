@@ -36,6 +36,25 @@ pub(crate) fn auto_focus_arm_generation() -> u64 {
 #[inline]
 fn bump_auto_focus_arm_generation() {
     AUTO_FOCUS_ARM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    #[cfg(test)]
+    THREAD_AUTO_FOCUS_ARM_GENERATION.with(|generation| generation.set(generation.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The auto-focus arms made on this thread: the census a test
+    /// container gates on once scoped to its thread
+    /// (`ViewContainer::scope_focus_censuses_to_thread`), so that no
+    /// other test's arm can open its gate.
+    static THREAD_AUTO_FOCUS_ARM_GENERATION: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Read the calling thread's auto-focus arm generation. See
+/// [`THREAD_AUTO_FOCUS_ARM_GENERATION`].
+#[cfg(test)]
+pub(crate) fn thread_auto_focus_arm_generation() -> u64 {
+    THREAD_AUTO_FOCUS_ARM_GENERATION.with(std::cell::Cell::get)
 }
 
 /// Record an auto-focus arm made OUTSIDE the [`AutoFocus`] wrapper.

@@ -59,6 +59,8 @@ mod long_pressable;
 mod pressable;
 
 pub(crate) use auto_focus::auto_focus_arm_generation;
+#[cfg(test)]
+pub(crate) use auto_focus::thread_auto_focus_arm_generation;
 pub use auto_focus::{AutoFocus, AutoFocusElement, notify_auto_focus_armed};
 pub use clickable::{Clickable, ClickableElement};
 pub use cursor::{CursorArea, CursorAreaElement};

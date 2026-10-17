@@ -59,6 +59,25 @@ pub(crate) fn focus_request_generation() -> u64 {
 #[inline]
 fn bump_focus_request_generation() {
     FOCUS_REQUEST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    #[cfg(test)]
+    THREAD_FOCUS_REQUEST_GENERATION.with(|generation| generation.set(generation.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The focus requests issued on this thread: the census a test
+    /// container gates on once scoped to its thread
+    /// (`ViewContainer::scope_focus_censuses_to_thread`), so that no
+    /// other test's request can open its gate.
+    static THREAD_FOCUS_REQUEST_GENERATION: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Read the calling thread's focus-request generation. See
+/// [`THREAD_FOCUS_REQUEST_GENERATION`].
+#[cfg(test)]
+pub(crate) fn thread_focus_request_generation() -> u64 {
+    THREAD_FOCUS_REQUEST_GENERATION.with(std::cell::Cell::get)
 }
 
 /// Record a programmatic focus-request arm made OUTSIDE [`FocusState`].
