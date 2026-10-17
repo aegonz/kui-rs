@@ -157,6 +157,7 @@ pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
     windows_allowed(std::env::var_os(NO_WINDOWS_ENV).as_deref())?;
     let windows = windows_for(config)?;
     let regions = probe_regions(config)?;
+    ensure_script_regions(config.script, regions)?;
     windows.primary.setup();
     if let Some(secondary) = &windows.secondary {
         secondary.setup();
@@ -254,6 +255,35 @@ fn probe_regions(config: &T3Config) -> Result<Regions> {
         pointer: probe.pointer_region(),
         drag_track: probe.drag_track(),
     })
+}
+
+/// Refuse a table script whose target the headless probe did not find.
+///
+/// Its driver would inject nothing, yet the run would still report its
+/// frames under the script's class; the refusal comes before the first
+/// window opens.
+fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<()> {
+    let (region, what) = match script {
+        T3Script::TableWheel | T3Script::TableUpserts => (regions.pointer, "table region"),
+        T3Script::TableThumbDrag => (regions.drag_track, "scrollbar track"),
+        T3Script::LiveTicks
+        | T3Script::Crosshair { .. }
+        | T3Script::Replay { .. }
+        | T3Script::Spinner
+        | T3Script::StaticIdle
+        | T3Script::InactivePulseCaret
+        | T3Script::SparseFeedSoak { .. }
+        | T3Script::IdleToActive { .. }
+        | T3Script::TabCycle
+        | T3Script::LiveResize
+        | T3Script::TwoWindows => return Ok(()),
+    };
+    ensure!(
+        region.is_some(),
+        "T3 script {}: the headless probe found no {what}, so its driver would inject nothing",
+        script.label()
+    );
+    Ok(())
 }
 
 fn scene_factory(
@@ -1245,6 +1275,26 @@ mod tests {
         );
         assert!(track.size.height > track.size.width * 2.0, "{track:?}");
         assert!(table.contains_rect(&track), "{track:?} outside {table:?}");
+    }
+
+    #[test]
+    fn a_table_script_without_its_region_stops_before_a_window() {
+        let rect = Rect::from_xywh(1_276.0, 119.0, 12.0, 836.0);
+        let only = |pointer: bool, track: bool| Regions {
+            pointer: pointer.then_some(rect),
+            drag_track: track.then_some(rect),
+        };
+        for script in [T3Script::TableWheel, T3Script::TableUpserts] {
+            let error = ensure_script_regions(script, only(false, true))
+                .expect_err("a fling script needs the table region");
+            assert!(error.to_string().contains(&script.label()), "{error}");
+            assert!(ensure_script_regions(script, only(true, false)).is_ok());
+        }
+        let drag = T3Script::TableThumbDrag;
+        let error =
+            ensure_script_regions(drag, only(true, false)).expect_err("the drag needs the track");
+        assert!(error.to_string().contains(&drag.label()), "{error}");
+        assert!(ensure_script_regions(drag, only(false, true)).is_ok());
     }
 
     #[test]
