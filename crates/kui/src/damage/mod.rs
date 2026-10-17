@@ -7,6 +7,8 @@
 mod primitives;
 
 pub use primitives::PrimitiveDamageTracker;
+#[cfg(feature = "incremental-oracle")]
+pub(crate) use primitives::oracle_primitive_damage;
 pub(crate) use primitives::text_damage_bounds;
 
 use crate::layout::{Rect, Size};

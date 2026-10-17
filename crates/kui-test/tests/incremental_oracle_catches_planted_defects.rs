@@ -1,25 +1,32 @@
-//! The A5 oracle's own checks, run against defects planted on purpose.
+//! The incremental-against-fresh oracle's own checks (KUI v2 A5), run
+//! against defects planted on purpose.
 //!
 //! An oracle that never fails proves nothing, so each check gets a case it
 //! must catch: the frame comparison must see a one-cent price change, and an
-//! element that reads state no write marks dirty must trip both the frame
-//! comparison and the recompute-on-hit check of the cache that hides it (the
-//! layout owner for a hidden size, a repaint boundary for a hidden colour).
-//! The `Memo<V>` check is planted the same way in `kui`'s own unit tests
-//! (`component::memo`), where an equal skip can be driven directly.
+//! element that reads state no write marks dirty must trip the frame
+//! comparison, the recompute-on-hit check of the cache that hides it (the
+//! layout owner for a hidden size, a repaint boundary for a hidden colour)
+//! and, for the stale replay, the damage check. The `Memo<V>` and the two
+//! shape-cache checks are planted the same way in `kui`'s own unit tests
+//! (`component::memo`, `text::measurer`, `component::primitives::text`),
+//! where a stale entry can be put in place directly.
 
-mod a5_support;
+mod incremental_oracle_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use a5_support::{FreshScope, Model, Rng, canonical_frame, diff_frames, fresh_frame, settle};
+use incremental_oracle_support::{
+    CanonicalFrame, Drawn, Driven, FreshScope, Model, Rng, check_damage, diff_frames, fresh_frame,
+    measurer_of, pumped_frame, settle,
+};
 use kui::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View};
 use kui::incremental_oracle;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size};
 use kui::prelude::{Color, Observable, ScrollOffset, TextView, VStack, VisualModifiers};
 use kui::render::RenderContext;
+use kui::text::TextMeasurer;
 use kui::{Reactive, ReactiveContext};
 use kui_test::Harness;
 
@@ -147,10 +154,10 @@ fn plant(h: &mut Harness, label: &Observable<String>, hidden: &Hidden) {
 }
 
 /// The planted tree built fresh at the planted element's current state.
-fn planted_fresh_frame(label: &str, hidden: &Hidden, boundary: bool) -> a5_support::CanonicalFrame {
+fn planted_fresh_frame(label: &str, hidden: &Hidden, boundary: bool) -> CanonicalFrame {
     let _fresh = FreshScope::enter();
     let mut h = planted_harness(&Observable::new(label.to_owned()), hidden, boundary);
-    canonical_frame(&mut h)
+    pumped_frame(&mut h)
 }
 
 #[test]
@@ -159,7 +166,7 @@ fn the_frame_comparison_sees_a_size_the_layout_cache_kept() {
     let hidden = Hidden::new(40);
     let mut h = planted_harness(&label, &hidden, false);
     plant(&mut h, &label, &hidden);
-    let incremental = canonical_frame(&mut h);
+    let incremental = pumped_frame(&mut h);
     let fresh = planted_fresh_frame("a longer label", &hidden, false);
     let diff = diff_frames(&incremental, &fresh).expect("the kept width must show");
     assert!(
@@ -189,7 +196,7 @@ fn the_frame_comparison_sees_a_colour_the_boundary_replayed() {
     hidden.blue.store(1, Ordering::Relaxed);
     label.set("a longer label".to_owned());
     settle(&mut h);
-    let incremental = canonical_frame(&mut h);
+    let incremental = pumped_frame(&mut h);
     let fresh = planted_fresh_frame("a longer label", &hidden, true);
     let diff = diff_frames(&incremental, &fresh).expect("the replayed colour must show");
     assert!(
@@ -209,4 +216,50 @@ fn the_replay_check_catches_a_colour_the_boundary_replayed() {
     hidden.blue.store(1, Ordering::Relaxed);
     label.set("a longer label".to_owned());
     settle(&mut h);
+}
+
+#[test]
+fn the_damage_check_sees_a_replayed_colour_the_damage_misses() {
+    // The stale replay of the case above, through the damage check. The new
+    // label has the old one's letters, so the stack keeps its width and the
+    // boundary replays in place: the compositor's damage for the frame covers
+    // the label and skips the boundary's slice (a cache hit identical to the
+    // frame before), so the colour a fresh build draws there is not covered.
+    // (A longer label would move the boundary, and a moved slice is damaged
+    // at both positions.)
+    let label = Observable::new("label".to_owned());
+    let hidden = Hidden::new(40);
+    let mut driven = Driven::new(planted_harness(&label, &hidden, true));
+    let before = driven.last.clone().expect("the harness has rendered");
+    hidden.blue.store(1, Ordering::Relaxed);
+    label.set("lebal".to_owned());
+    driven.pump();
+    let drawn = driven.last.as_ref().expect("the pump rendered");
+    assert_eq!(
+        drawn.moved_replays, 0,
+        "the boundary must replay in place for this case"
+    );
+    assert_ne!(
+        drawn.display, before.display,
+        "the label change must reach the frame"
+    );
+    let damage = driven
+        .last_damage
+        .clone()
+        .expect("the pump computed damage");
+    let fresh = {
+        let _fresh = FreshScope::enter();
+        let mut h = planted_harness(&Observable::new("lebal".to_owned()), &hidden, true);
+        let measurer = measurer_of(&h);
+        h.pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
+    };
+    let viewport = driven.harness.container_mut().size();
+    let measurer = driven.harness.environment().get::<TextMeasurer>().cloned();
+    let problem = check_damage(&before, &fresh, &damage, viewport, measurer.as_ref())
+        .expect_err("the replayed colour's region is not damaged");
+    let blue = format!("{:?}", Color::BLUE);
+    assert!(
+        problem.contains("drawn now") && problem.contains(&blue),
+        "the miss is the planted element's new colour:\n{problem}"
+    );
 }

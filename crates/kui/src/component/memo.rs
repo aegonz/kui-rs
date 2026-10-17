@@ -1353,6 +1353,111 @@ mod tests {
         assert_eq!(checked, 1, "the equal skip must have been recomputed");
     }
 
+    /// For the A5 restore test: an equal-comparable view whose element is a
+    /// dirty-tracked container with dirty-tracked children (a `VStack` of
+    /// two `RectView`s), so the recompute's forced marks reach real flags.
+    #[cfg(feature = "incremental-oracle")]
+    #[derive(Debug, Clone, PartialEq)]
+    struct Swatches {
+        key: i32,
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl Swatches {
+        fn stack(&self) -> crate::component::layout::VStack<(RectView, RectView)> {
+            crate::component::layout::VStack::new((
+                RectView::filled(Color::RED).size(4.0, 4.0),
+                RectView::filled(Color::BLUE).size(4.0 + self.key as f32, 4.0),
+            ))
+        }
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl View for Swatches {
+        type Element = crate::component::layout::VStackElement;
+
+        fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+            self.stack().build(ctx)
+        }
+
+        fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+            self.stack().rebuild(element, ctx)
+        }
+
+        fn rebuild_outcome(
+            &self,
+            element: &mut Self::Element,
+            ctx: &mut BuildContext,
+        ) -> RebuildOutcome {
+            self.stack().rebuild_outcome(element, ctx)
+        }
+    }
+
+    /// Every element's flags below `element`, in pre-order.
+    #[cfg(feature = "incremental-oracle")]
+    fn subtree_flags(
+        element: &dyn crate::component::AnyElement,
+        out: &mut Vec<Option<DirtyFlags>>,
+    ) {
+        out.push(Some(element.dirty_flags()));
+        for child in element.children() {
+            subtree_flags(child.as_element(), out);
+        }
+    }
+
+    /// Clear every flag below `element`: a laid-out, painted subtree.
+    #[cfg(feature = "incremental-oracle")]
+    fn clear_subtree_flags(element: &mut dyn crate::component::AnyElement) {
+        if let Some(flags) = element.dirty_flags_mut() {
+            *flags = DirtyFlags::new();
+        }
+        for child in element.children_mut() {
+            clear_subtree_flags(child.as_element_mut());
+        }
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    fn oracle_recompute_puts_back_the_inner_subtree_dirty_flags() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let mut element = Memo::new(Swatches { key: 1 }).build(&mut ctx);
+        let inner = element.inner.first_mut().expect("Memo has its inner");
+        clear_subtree_flags(inner.as_element_mut());
+        let mut before = Vec::new();
+        subtree_flags(inner.as_element(), &mut before);
+        assert_eq!(before.len(), 3, "a stack and its two rects");
+        assert!(before.iter().all(|flags| *flags == Some(DirtyFlags::new())));
+        // What the recompute's forced reconcile leaves behind when nothing
+        // puts the flags back: the subtree dirty for layout and paint.
+        let mut probe = Swatches { key: 1 }.build(&mut ctx);
+        clear_subtree_flags(&mut probe);
+        Reconciler::mark_tree_dirty(&mut probe);
+        let _ = Reconciler::reconcile_any_with_outcome(&Swatches { key: 1 }, &mut probe, &mut ctx);
+        let mut forced = Vec::new();
+        subtree_flags(&probe, &mut forced);
+        assert_ne!(
+            forced, before,
+            "the forced reconcile must leave marks to undo"
+        );
+
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        let checked_before = crate::incremental_oracle::checked_hits().memo;
+        let outcome = Memo::new(Swatches { key: 1 }).rebuild_outcome(&mut element, &mut ctx);
+        let checked = crate::incremental_oracle::checked_hits().memo - checked_before;
+        crate::incremental_oracle::set_recompute_on_hit(false);
+
+        assert_eq!(outcome, RebuildOutcome::NoChange);
+        assert_eq!(checked, 1, "the equal skip must have been recomputed");
+        let mut after = Vec::new();
+        subtree_flags(element.inner[0].as_element(), &mut after);
+        assert_eq!(
+            after, before,
+            "the recompute must put back the flags its forced reconcile set"
+        );
+    }
+
     #[cfg(feature = "incremental-oracle")]
     #[test]
     #[should_panic(expected = "stale Memo")]

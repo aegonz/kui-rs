@@ -424,6 +424,28 @@ impl Harness {
     ///
     /// The split mirrors `app::window_task`'s production phase boundaries.
     pub fn pump_timed(&mut self) -> PumpTiming {
+        self.pump_frame(|_| ()).0
+    }
+
+    /// Same work as [`Self::pump`], and hands the frame this pump rendered
+    /// to `inspect` (primitives, ids, boundary slices and layer tree, as
+    /// `ViewContainer::render_recorded` returns them).
+    ///
+    /// Use it to look at the frame a window would present for this pump
+    /// rather than a frame rendered again afterwards: the KUI v2 A5 oracle
+    /// compares the first frame after an input this way, and feeds every
+    /// frame to a damage tracker.
+    pub fn pump_with<R>(
+        &mut self,
+        inspect: impl FnOnce(kui::render::RecordedPrimitives<'_>) -> R,
+    ) -> R {
+        self.pump_frame(inspect).1
+    }
+
+    fn pump_frame<R>(
+        &mut self,
+        inspect: impl FnOnce(kui::render::RecordedPrimitives<'_>) -> R,
+    ) -> (PumpTiming, R) {
         // Enter the tokio runtime so any spawn from an element lifecycle
         // callback (mount/unmount/animation tick) finds an ambient
         // context. Mirrors production, where the scheduler frame loop is
@@ -474,13 +496,17 @@ impl Harness {
         // updates are exercised before the frame is closed, matching the
         // production phase order.
         let render_start = Instant::now();
-        let _ = self.container.render();
+        let recorded = self.container.render_recorded();
         let render = render_start.elapsed();
-        PumpTiming {
-            rebuild,
-            layout,
-            render,
-        }
+        let inspected = inspect(recorded);
+        (
+            PumpTiming {
+                rebuild,
+                layout,
+                render,
+            },
+            inspected,
+        )
     }
 
     /// Snapshot the current dirty set into every live observer's

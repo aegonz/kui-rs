@@ -1,12 +1,16 @@
-//! KUI v2 A5, T0: how many nodes one write visits in a 10,000-node tree.
+//! How many nodes one write visits in a 10,000-node tree (KUI v2 A5, T0).
 //!
 //! The core design's §2 rule 8 wants the cost of one write to follow the
 //! work it causes, not the size of the tree. This test records today's
 //! number as a baseline: a 1,430-row watchlist in a `ScrollView` (10,020
 //! elements), one price write in one row, and the nodes each pass visits in
 //! the frame that applies it. The counters come from the
-//! `incremental-oracle` feature (`kui::incremental_oracle::visits`) and the
-//! harness's own paint-walk counters.
+//! `incremental-oracle` feature (`kui::incremental_oracle::visits`: the
+//! reconcile, layout and render passes, plus the container's whole-tree
+//! bookkeeping walks, the routing-id census, the spatial-index collection
+//! and the dirty-path index) and the harness's own paint-walk counters. The
+//! AccessKit walk runs only while assistive technology is active, which it
+//! never is in the harness, so it is not counted.
 //!
 //! It asserts what a write must never cost (a frame with nothing to apply
 //! rebuilds and lays out nothing, a write rebuilds only the path down to its
@@ -123,6 +127,7 @@ fn report(label: &str, nodes: u64, cost: &FrameCost) {
     eprintln!(
         "[a5-t0] {label}: nodes {nodes}; reconcile visits {}, rebuilds {}; layout visits {}, \
          layout runs {}; render visits {}; paint-mark visits {}, paint-clear visits {}; \
+         routing-walk visits {}, spatial-walk visits {}, dirty-path-walk visits {}; \
          full relayouts {}",
         v.reconcile_visits,
         v.rebuild_runs,
@@ -131,6 +136,9 @@ fn report(label: &str, nodes: u64, cost: &FrameCost) {
         v.render_visits,
         cost.paint_mark_visits,
         cost.paint_clear_visits,
+        v.routing_walk_visits,
+        v.spatial_walk_visits,
+        v.dirty_path_walk_visits,
         cost.full_relayouts,
     );
 }
@@ -144,6 +152,9 @@ fn assert_no_pass_walks_the_tree_repeatedly(label: &str, nodes: u64, cost: &Fram
         ("render", v.render_visits),
         ("paint mark", cost.paint_mark_visits),
         ("paint clear", cost.paint_clear_visits),
+        ("routing walk", v.routing_walk_visits),
+        ("spatial walk", v.spatial_walk_visits),
+        ("dirty-path walk", v.dirty_path_walk_visits),
     ] {
         assert!(
             count <= ceiling,
@@ -153,8 +164,8 @@ fn assert_no_pass_walks_the_tree_repeatedly(label: &str, nodes: u64, cost: &Fram
     }
 }
 
-/// Assert a frame rebuilt and laid out nothing. Its render visits are not
-/// checked: the harness renders every pump.
+/// Assert a frame rebuilt, laid out and walked nothing. Its render visits
+/// are not checked: the harness renders every pump.
 fn assert_rebuilt_and_laid_out_nothing(label: &str, cost: &FrameCost) {
     let v = cost.visits;
     assert_eq!(
@@ -162,10 +173,13 @@ fn assert_rebuilt_and_laid_out_nothing(label: &str, cost: &FrameCost) {
             v.reconcile_visits,
             v.rebuild_runs,
             v.layout_visits,
-            v.layout_runs
+            v.layout_runs,
+            v.routing_walk_visits,
+            v.spatial_walk_visits,
+            v.dirty_path_walk_visits,
         ),
-        (0, 0, 0, 0),
-        "{label}: a frame with nothing to apply should rebuild and lay out nothing",
+        (0, 0, 0, 0, 0, 0, 0),
+        "{label}: a frame with nothing to apply should rebuild, lay out and walk nothing",
     );
 }
 

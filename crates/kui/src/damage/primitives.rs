@@ -1061,6 +1061,21 @@ fn primitive_requires_order_damage(primitive: &Primitive) -> bool {
     }
 }
 
+/// What `primitive` damages, for the A5 oracle's check that a frame's
+/// damage covers every primitive that changed (test-only).
+#[cfg(feature = "incremental-oracle")]
+pub(crate) fn oracle_primitive_damage(
+    primitive: &Primitive,
+    text_measurer: Option<&TextMeasurer>,
+) -> crate::incremental_oracle::PrimitiveDamage {
+    use crate::incremental_oracle::PrimitiveDamage;
+    match primitive_damage_bounds(primitive, text_measurer) {
+        PrimitiveDamageBounds::Empty => PrimitiveDamage::Nothing,
+        PrimitiveDamageBounds::Bounds(bounds) => PrimitiveDamage::Rect(bounds),
+        PrimitiveDamageBounds::Full(_) => PrimitiveDamage::Full,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PrimitiveDamageBounds {
     Empty,

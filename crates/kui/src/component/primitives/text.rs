@@ -1021,6 +1021,31 @@ mod tests {
         assert!(size.height > 0.0);
     }
 
+    /// A5: the per-element shape-cache hit check must fail on stale
+    /// metrics. The element's cached metrics are replaced with ones no
+    /// measurement of its key produces, then it is laid out again under the
+    /// same constraints, which hits.
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    #[should_panic(expected = "stale per-element shape cache")]
+    fn oracle_recompute_reports_stale_per_element_metrics() {
+        let mut env = Environment::new();
+        env.insert(crate::text::TextMeasurer::new());
+        let mut owner = LayoutOwner::new();
+        let transaction = Transaction::default();
+        let mut ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+        let mut element = make_test_element("Hello");
+        let constraints = BoxConstraints::loose(Size::new(1000.0, 100.0));
+        let _ = element.layout(constraints, &mut ctx);
+        let (_, metrics) = element
+            .cached_metrics
+            .as_mut()
+            .expect("a measured layout fills the per-element cache");
+        metrics.size = Size::new(metrics.size.width + 40.0, metrics.size.height);
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        let _ = element.layout(constraints, &mut ctx);
+    }
+
     #[test]
     fn test_text_element_layout_empty() {
         let env = Environment::new();
