@@ -427,6 +427,7 @@ impl Host {
                     timestamp: self.next_tick,
                     target: self.next_tick + self.period,
                     period: self.period,
+                    native_period: self.period,
                 }));
             }
             self.next_tick += self.period;
@@ -999,6 +1000,7 @@ fn admission_trace(
                 timestamp: next_tick,
                 target: next_tick + t,
                 period: t,
+                native_period: t,
             }));
             next_tick += t;
         }

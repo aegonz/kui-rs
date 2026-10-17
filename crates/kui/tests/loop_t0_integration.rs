@@ -345,6 +345,7 @@ impl Manual {
                     timestamp: tick_at,
                     target: tick_at + self.period,
                     period: self.period,
+                    native_period: self.period,
                 });
                 self.settle();
             }
@@ -1635,6 +1636,7 @@ fn a_deadline_that_comes_due_during_a_re_arm_leaves_the_new_one_to_disarm() {
         timestamp: tick_at,
         target: tick_at + period,
         period,
+        native_period: period,
     });
     let latch = entered
         .recv_timeout(SETTLE)
@@ -2094,6 +2096,7 @@ fn a_link_tick_without_a_produce_reaches_the_metrics_hub() {
         timestamp: at,
         target: at + moved,
         period: moved,
+        native_period: moved,
     });
     let state = run.harness.settle(SETTLE);
     assert_eq!(

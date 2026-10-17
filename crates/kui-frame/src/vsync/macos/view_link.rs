@@ -139,7 +139,18 @@ pub(crate) fn on_callback(
         request.is_some(),
         || rate.native_period().unwrap_or(DEFAULT_PERIOD),
     );
-    (tick, request)
+    // S-02: the display's native period rides every tick. The follower
+    // holds it within T/1024 from one `duration` to the next, so the
+    // scheduler sees a change only with the display or its mode, and a
+    // link the OS runs below the display's maximum still reports it.
+    let native_period = rate.native_period().unwrap_or(tick.period);
+    (
+        LinkTick {
+            native_period,
+            ..tick
+        },
+        request,
+    )
 }
 
 /// The tick for one callback: `timestamp` is V(k), `targetTimestamp` V(k+1).
@@ -163,6 +174,9 @@ pub(crate) fn on_callback(
 /// twice the spacing of the two callbacks: the second would round to the
 /// first one's slot and be dropped, and one refresh would get no slot. So
 /// that tick reports `duration`, the new display's frame time.
+///
+/// The tick's `native_period` is its `period`; [`on_callback`] replaces it
+/// with the display's.
 pub(crate) fn tick_from_link_times(
     clock: &HostClock,
     timestamp_s: f64,
@@ -184,6 +198,7 @@ pub(crate) fn tick_from_link_times(
         timestamp,
         target: timestamp.checked_add(period).unwrap_or(timestamp),
         period,
+        native_period: period,
     }
 }
 
@@ -537,6 +552,23 @@ mod tests {
             frame.info.begin, second.timestamp,
             "the second callback opened its own slot"
         );
+    }
+
+    /// S-02: a link the OS runs below the display's maximum (Low Power
+    /// Mode, a thermal cap) ticks at its cadence, and the tick still
+    /// carries the display's native period, which sizes the budgets.
+    #[test]
+    fn an_underclocked_callback_carries_the_native_period() {
+        let panel = ScreenRates {
+            maximum_frames_per_second: 120,
+            minimum_refresh_interval_s: 1.0 / 120.0,
+            maximum_refresh_interval_s: 1.0 / 120.0,
+        };
+        let rate = RateFollower::new(Some(panel));
+        let clock = HostClock::from_pair(Instant::now(), 5_000_000_000);
+        let (tick, _) = on_callback(&rate, &clock, 5.0, 5.0 + 1.0 / 60.0, 1.0 / 120.0);
+        near(tick.period, Duration::from_nanos(16_666_667));
+        near(tick.native_period, Duration::from_nanos(8_333_333));
     }
 
     #[test]

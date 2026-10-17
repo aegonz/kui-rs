@@ -56,8 +56,14 @@ pub struct FrameInfo {
     /// `target` minus the WindowServer latch reserve: the latest instant
     /// the GPU work should finish.
     pub deadline: Instant,
-    /// The refresh period T in force for this slot.
+    /// The slot's period: the link's cadence, which anchors the slots.
+    /// `is_pipelined` compares against it.
     pub period: Duration,
+    /// The display's native period T, which the stage budgets are sized
+    /// for (`StageBudgets::for_period`). It equals `period` unless the OS
+    /// runs the link below the display's maximum, when `period` is the
+    /// longer cadence.
+    pub native_period: Duration,
     /// Why the frame is produced.
     pub kind: FrameKind,
 }
@@ -86,6 +92,7 @@ mod tests {
             target,
             deadline: target - Duration::from_micros(1_500),
             period,
+            native_period: period,
             kind: FrameKind::Animation,
         }
     }

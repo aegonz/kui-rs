@@ -103,6 +103,7 @@ fn tick_at(at: Instant) -> SchedulerEvent {
         timestamp: at,
         target: at + T120,
         period: T120,
+        native_period: T120,
     })
 }
 

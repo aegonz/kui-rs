@@ -705,6 +705,7 @@ mod tests {
             target: at(8_333),
             deadline: at(6_833),
             period: Duration::from_micros(8_333),
+            native_period: Duration::from_micros(8_333),
             kind: FrameKind::Content,
         };
         let mut input = crate::metrics::InputSpan::default();

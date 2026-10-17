@@ -442,6 +442,7 @@ impl Harness {
             target: now + period,
             deadline: now + period,
             period,
+            native_period: period,
             kind: FrameKind::Animation,
         };
         self.frame_slot = self.frame_slot.wrapping_add(1);

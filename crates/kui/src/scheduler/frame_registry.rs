@@ -181,6 +181,7 @@ pub(crate) fn frame_info_at(
         target: begin + period,
         deadline: begin + period,
         period,
+        native_period: period,
         kind,
     }
 }

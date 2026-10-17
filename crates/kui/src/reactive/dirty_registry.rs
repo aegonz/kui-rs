@@ -1671,6 +1671,7 @@ mod tests {
                     timestamp: at,
                     target: at + period,
                     period,
+                    native_period: period,
                 });
                 harness.settle(timeout);
             }

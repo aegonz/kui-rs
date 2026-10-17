@@ -110,6 +110,7 @@ fn a_late_wake_labelled_with_the_next_vsync_moves_no_start() {
                     timestamp: label,
                     target: sim.vsync(k + 2),
                     period: T120,
+                    native_period: T120,
                 }),
             );
         }

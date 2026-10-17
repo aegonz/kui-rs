@@ -812,6 +812,7 @@ impl FrameScheduler {
                 target,
                 deadline,
                 period,
+                native_period: self.config.period,
                 kind,
             },
             budget: self.budgets.ui,
@@ -985,6 +986,7 @@ mod tests {
             timestamp: at,
             target: at + T,
             period: T,
+            native_period: T,
         })
     }
 
@@ -1435,6 +1437,7 @@ mod tests {
             timestamp: at,
             target: at + period,
             period,
+            native_period: period,
         })
     }
 
