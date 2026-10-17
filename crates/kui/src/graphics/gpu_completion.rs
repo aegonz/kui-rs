@@ -1,0 +1,507 @@
+//! Measured GPU completion per frame (G-time; K-latch part 1).
+//!
+//! The late latch subtracts a frame's expected stage costs from the next
+//! vsync, and its GPU cost g was the GPU budget (2.5 ms at 120 Hz), which
+//! samples the pointer earlier than the GPU needs. After each frame's
+//! present, the render thread commits an empty command buffer, a sentinel,
+//! on wgpu's own Metal queue. A queue runs its command buffers in commit
+//! order, so the sentinel's `GPUEndTime` is when the GPU had finished the
+//! frame and everything queued before it, which is what the frame waits
+//! for. g is that instant minus the host time at which the frame's submit
+//! returned; both are host media time (measured on the G-time spike,
+//! `2bc9e333`).
+//!
+//! At most [`IN_FLIGHT`] sentinels stay retained, and each frame polls them:
+//! one `status` read each, with no completed handler, no block, no lock,
+//! and no allocation of KUI's after the ring's first (Metal allocates each
+//! sentinel, as it does wgpu's own command buffers). Reaching the raw queue
+//! to commit a sentinel takes wgpu-core's uncontended registry read lock
+//! once per frame (`wgpu::Queue::as_hal`). A frame's cost is reported by a
+//! later frame's poll. What the ring knows is a [`GpuCostSample`]; the
+//! window task turns it into the late latch's g.
+
+use std::time::Duration;
+
+/// Sentinels kept in flight at most. A GPU that falls this far behind gets
+/// no new sentinel until one completes. Only the Metal ring reads it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const IN_FLIGHT: usize = 4;
+
+/// Polls without a new sample after which the last one is no longer
+/// fresh (an estimate; see the carry-over plan's open questions).
+pub(crate) const STALE_AFTER_FRAMES: u32 = 4;
+
+/// What the sentinel ring knows about the GPU's time when a frame is
+/// presented (G-time).
+///
+/// The window task maps it to the late latch's GPU stage cost: a fresh
+/// cost as measured (at most a period), nothing measured to a constant
+/// well under the GPU budget, and a stale ring to the budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuCostSample {
+    /// Nothing measured on this surface yet, the queue is not Metal, or no
+    /// sentinel is waiting: no evidence about the GPU either way.
+    #[default]
+    Unmeasured,
+    /// A sentinel has waited four polls without completing: the GPU is
+    /// behind.
+    Stale,
+    /// An earlier frame's measured time from its submit's return to the
+    /// GPU's completion of it, read within the last four polls.
+    Fresh(Duration),
+}
+
+/// The newest measured GPU cost and how many polls ago it was read.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SampleAge {
+    last: Option<Duration>,
+    polls: u32,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl SampleAge {
+    /// Record one poll, with the cost it read if a sentinel completed.
+    /// `waiting` says whether a sentinel was still in flight after it.
+    /// Returns what to report.
+    pub(crate) fn observe(&mut self, sample: Option<Duration>, waiting: bool) -> GpuCostSample {
+        match sample {
+            Some(cost) => {
+                self.last = Some(cost);
+                self.polls = 0;
+            }
+            None => self.polls = self.polls.saturating_add(1),
+        }
+        self.current(waiting)
+    }
+
+    /// The newest cost while fresh. After [`STALE_AFTER_FRAMES`] polls
+    /// without a sample: stale if a sentinel is waiting, else unmeasured.
+    pub(crate) const fn current(&self, waiting: bool) -> GpuCostSample {
+        match self.last {
+            Some(cost) if self.polls < STALE_AFTER_FRAMES => GpuCostSample::Fresh(cost),
+            _ if self.polls >= STALE_AFTER_FRAMES && waiting => GpuCostSample::Stale,
+            _ => GpuCostSample::Unmeasured,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use metal::GpuCompletion;
+
+#[cfg(target_os = "macos")]
+mod metal {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use kui_frame::vsync::macos::host_time::{host_now_ns, secs_to_host_ns};
+    use objc2_06::rc::{Retained, autoreleasepool};
+    use objc2_06::runtime::ProtocolObject;
+    use objc2_metal_03::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
+
+    use super::{GpuCostSample, IN_FLIGHT, SampleAge};
+
+    /// A committed sentinel and the host time (ns) at which its frame's
+    /// submit returned.
+    struct Sentinel {
+        buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        submitted_ns: u64,
+    }
+
+    /// One surface's sentinel ring.
+    pub(crate) struct GpuCompletion {
+        in_flight: VecDeque<Sentinel>,
+        age: SampleAge,
+    }
+
+    // SAFETY: the ring owns retained Metal command buffers and only reads
+    // `status` and `GPUEndTime` from them, then releases them. Metal command
+    // buffers may be queried and released on any thread; wgpu-hal asserts
+    // the same for its own (`wgpu-hal-30.0.0/src/metal/mod.rs:1381`,
+    // `unsafe impl Send for CommandBuffer`). The ring belongs to one
+    // `WindowSurface`, which one render thread owns.
+    // The allow: `Retained<ProtocolObject<dyn MTLCommandBuffer>>` is not
+    // `Send`, so clippy's denied nursery lint fires on this impl, as it does
+    // for the same shape at `kui-frame/src/vsync/macos/view_link.rs:212`.
+    #[allow(clippy::non_send_fields_in_send_ty)]
+    unsafe impl Send for GpuCompletion {}
+
+    impl GpuCompletion {
+        /// An empty ring; its one allocation happens here.
+        pub(crate) fn new() -> Self {
+            Self {
+                in_flight: VecDeque::with_capacity(IN_FLIGHT),
+                age: SampleAge::default(),
+            }
+        }
+
+        /// The host time now (ns). Read right after a frame's submit returns.
+        pub(crate) fn submit_returned() -> u64 {
+            host_now_ns()
+        }
+
+        /// After a frame's present: read the sentinels that completed, then
+        /// commit this frame's. Returns what the ring knows of the GPU's
+        /// time ([`GpuCostSample`]).
+        pub(crate) fn after_present(
+            &mut self,
+            queue: &wgpu::Queue,
+            submitted_ns: u64,
+        ) -> GpuCostSample {
+            let sample = self.poll();
+            // Read before this frame's sentinel joins: only an older
+            // sentinel still waiting says the GPU is behind.
+            let waiting = !self.in_flight.is_empty();
+            let cost = self.age.observe(sample, waiting);
+            if self.in_flight.len() < IN_FLIGHT
+                && let Some(buffer) = commit_sentinel(queue)
+            {
+                self.in_flight.push_back(Sentinel {
+                    buffer,
+                    submitted_ns,
+                });
+            }
+            cost
+        }
+
+        /// Pop every finished sentinel, oldest first. Returns the newest
+        /// completed one's cost. A sentinel that errored is dropped without
+        /// a sample.
+        fn poll(&mut self) -> Option<Duration> {
+            let mut newest = None;
+            while let Some(sentinel) = self.in_flight.front() {
+                let status = sentinel.buffer.status();
+                if status == MTLCommandBufferStatus::Completed {
+                    // 0 means the completion has not reached the CPU yet;
+                    // `status` says it has, so a 0 is skipped, not waited on.
+                    let end_ns = secs_to_host_ns(sentinel.buffer.GPUEndTime());
+                    if end_ns > 0 {
+                        newest = Some(Duration::from_nanos(
+                            end_ns.saturating_sub(sentinel.submitted_ns),
+                        ));
+                    }
+                } else if status != MTLCommandBufferStatus::Error {
+                    break;
+                }
+                self.in_flight.pop_front();
+            }
+            newest
+        }
+
+        /// Whether every sentinel in flight has finished (tests).
+        #[cfg(test)]
+        pub(crate) fn settled(&self) -> bool {
+            self.in_flight.iter().all(|sentinel| {
+                let status = sentinel.buffer.status();
+                status == MTLCommandBufferStatus::Completed
+                    || status == MTLCommandBufferStatus::Error
+            })
+        }
+
+        /// Sentinels in flight (tests).
+        #[cfg(test)]
+        pub(crate) fn in_flight(&self) -> usize {
+            self.in_flight.len()
+        }
+    }
+
+    /// Commit one empty command buffer on wgpu's queue. `None` when the
+    /// queue is not Metal.
+    fn commit_sentinel(
+        queue: &wgpu::Queue,
+    ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        // SAFETY: the raw queue is wgpu's own, used only to create and commit
+        // one empty command buffer: it records no encoder and no resource,
+        // so wgpu's resource tracking is not bypassed, and wgpu-hal commits
+        // its own internal buffers on this queue the same way
+        // (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). Committed after the
+        // frame's submit and present, it runs after them. As in wgpu-hal,
+        // the messages run inside an autorelease pool; the buffer returned
+        // is retained, so it outlives the pool.
+        autoreleasepool(|_| unsafe {
+            let hal_queue = queue.as_hal::<wgpu::hal::api::Metal>()?;
+            let buffer = hal_queue.as_raw().commandBuffer()?;
+            buffer.commit();
+            Some(buffer)
+        })
+    }
+}
+
+/// Off macOS nothing is measured, and the late latch takes the unmeasured
+/// constant.
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct GpuCompletion;
+
+#[cfg(not(target_os = "macos"))]
+impl GpuCompletion {
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+
+    pub(crate) const fn submit_returned() -> u64 {
+        0
+    }
+
+    pub(crate) const fn after_present(
+        &mut self,
+        _queue: &wgpu::Queue,
+        _submitted_ns: u64,
+    ) -> GpuCostSample {
+        GpuCostSample::Unmeasured
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[cfg(target_os = "macos")]
+    use kui_frame::vsync::macos::host_time::host_now_ns;
+
+    use super::*;
+
+    #[test]
+    fn a_sample_is_fresh_until_four_polls_read_nothing() {
+        let mut age = SampleAge::default();
+        assert_eq!(
+            age.observe(None, false),
+            GpuCostSample::Unmeasured,
+            "nothing measured yet"
+        );
+        let cost = Duration::from_micros(900);
+        assert_eq!(age.observe(Some(cost), false), GpuCostSample::Fresh(cost));
+        for _ in 1..STALE_AFTER_FRAMES {
+            assert_eq!(
+                age.observe(None, true),
+                GpuCostSample::Fresh(cost),
+                "a frame behind is still fresh"
+            );
+        }
+        assert_eq!(
+            age.observe(None, true),
+            GpuCostSample::Stale,
+            "four polls without a sample while a sentinel waits: the GPU is behind"
+        );
+        let next = Duration::from_micros(1_100);
+        assert_eq!(
+            age.observe(Some(next), true),
+            GpuCostSample::Fresh(next),
+            "a new sample is fresh again"
+        );
+    }
+
+    #[test]
+    fn a_sentinel_waiting_from_the_start_is_stale_and_an_empty_ring_is_unmeasured() {
+        // Before the first sample: polls that read nothing make no sample
+        // stale, whether or not a sentinel waits, until four have passed.
+        let mut age = SampleAge::default();
+        for _ in 0..STALE_AFTER_FRAMES - 1 {
+            assert_eq!(age.observe(None, true), GpuCostSample::Unmeasured);
+        }
+        assert_eq!(
+            age.observe(None, true),
+            GpuCostSample::Stale,
+            "the first sentinel has waited four polls: the GPU is behind from the start"
+        );
+        // A sample, then four polls with no sentinel waiting (the commit
+        // failed or the queue is not Metal): no evidence the GPU is slow.
+        let mut age = SampleAge::default();
+        age.observe(Some(Duration::from_micros(700)), false);
+        for _ in 0..STALE_AFTER_FRAMES {
+            age.observe(None, false);
+        }
+        assert_eq!(age.current(false), GpuCostSample::Unmeasured);
+    }
+
+    /// Headless (no window): on a Metal queue, each frame's sentinel
+    /// reports a GPU cost that agrees with a blocking fence wait on the same
+    /// frame. The fence reading is the host time when `device.poll(Wait)`
+    /// returned: wgpu-hal waits on a condvar that the frame's own completed
+    /// handler signals (`wgpu-hal-30.0.0/src/metal/mod.rs:737-756`,
+    /// `device.rs:2017-2051`). The sentinel runs after the frame on the
+    /// same queue, so its `GPUEndTime` lies near that reading: earlier by
+    /// at most the handler's and the wake's latency, later by at most the
+    /// GPU's gap before the empty sentinel. The ring reports frame k−1's
+    /// cost at frame k, so `costs[k]` pairs with `fence[k−1]`. The test
+    /// device is the G-time spike's (`2bc9e333`); the frame is heavier than
+    /// the spike's one clear, so that a sentinel reporting a near-zero
+    /// constant falls outside the band.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn each_sentinel_agrees_with_a_blocking_fence_wait_on_a_metal_queue() {
+        const FRAMES: usize = 40;
+        const WAIT: Duration = Duration::from_secs(5);
+        // The band around the fence reading (estimates; the PR records the
+        // measured gap from the printed series). FENCE_LEAD: the fence's
+        // wake trails the frame's GPU end by the completed handler and the
+        // condvar wake, which the sentinel's end does not include.
+        // FENCE_LAG: the empty sentinel is scheduled after the frame; the
+        // spike's frame bracket was 409 µs mean and 2,267 µs max (measured,
+        // headless M4 Pro).
+        const FENCE_LEAD: Duration = Duration::from_micros(500);
+        const FENCE_LAG: Duration = Duration::from_millis(2);
+
+        let (device, queue) = match metal_device() {
+            Ok(pair) => pair,
+            Err(reason) => {
+                eprintln!("gpu_completion Metal test skipped: {reason}");
+                return;
+            }
+        };
+        let view = frame_target(&device);
+        let mut ring = GpuCompletion::new();
+        let mut costs = Vec::with_capacity(FRAMES);
+        // Per frame, measured from its submit's return: when the CPU saw
+        // the frame's fence, and when it saw the frame's sentinel finished.
+        let mut fence = Vec::with_capacity(FRAMES);
+        let mut settled = Vec::with_capacity(FRAMES);
+        for frame in 0..FRAMES {
+            queue.submit(std::iter::once(frame_commands(&device, &view)));
+            let submitted = GpuCompletion::submit_returned();
+            costs.push(ring.after_present(&queue, submitted));
+            assert_eq!(
+                ring.in_flight(),
+                1,
+                "frame {frame}: the last frame's sentinel was read and this frame's committed"
+            );
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(WAIT),
+                })
+                .expect("the frame completes");
+            fence.push(Duration::from_nanos(
+                host_now_ns().saturating_sub(submitted),
+            ));
+            // The sentinel is not wgpu's, so the poll does not wait for it.
+            let deadline = std::time::Instant::now() + WAIT;
+            while !ring.settled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the sentinel completes"
+                );
+                std::thread::yield_now();
+            }
+            settled.push(Duration::from_nanos(
+                host_now_ns().saturating_sub(submitted),
+            ));
+        }
+        eprintln!("gpu_completion headless sentinel g: {costs:?}");
+        eprintln!("gpu_completion headless fence wait: {fence:?}");
+
+        let mut sorted = fence.clone();
+        sorted.sort_unstable();
+        let median_fence = sorted[FRAMES / 2];
+        assert!(
+            median_fence > 2 * FENCE_LEAD,
+            "the frame is too light to tell a sentinel from a constant (median fence \
+             wait {median_fence:?}); double PASSES"
+        );
+        assert_eq!(
+            costs[0],
+            GpuCostSample::Unmeasured,
+            "nothing is measured before the first frame"
+        );
+        for (frame, cost) in costs.iter().enumerate().skip(1) {
+            let measured = frame - 1;
+            let GpuCostSample::Fresh(g) = *cost else {
+                panic!("frame {frame} reports frame {measured}: {cost:?}");
+            };
+            let (fence_g, settled_g) = (fence[measured], settled[measured]);
+            assert!(g > Duration::ZERO, "frame {measured}: g is positive");
+            // The clock domain: the GPU's end, read as host media time,
+            // cannot follow the host read that saw the sentinel finished.
+            assert!(
+                g <= settled_g,
+                "frame {measured}: g {g:?} after the CPU saw the sentinel end at {settled_g:?}"
+            );
+            assert!(
+                fence_g.saturating_sub(FENCE_LEAD) <= g && g <= fence_g + FENCE_LAG,
+                "frame {measured}: g {g:?} outside [{:?}, {:?}] around the fence wait {fence_g:?}",
+                fence_g.saturating_sub(FENCE_LEAD),
+                fence_g + FENCE_LAG
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metal_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::METAL;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+            .into_iter()
+            .next()
+            .ok_or_else(|| "no Metal adapter".to_owned())?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("kui gpu_completion test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .map_err(|err| format!("request_device failed: {err}"))
+    }
+
+    /// The frame's target: 2048 x 2048 Bgra8, 16 MiB.
+    #[cfg(target_os = "macos")]
+    fn frame_target(device: &wgpu::Device) -> wgpu::TextureView {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("gpu_completion_target"),
+                size: wgpu::Extent3d {
+                    width: 2048,
+                    height: 2048,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    /// Clear passes per frame. Each clears and stores the whole 16 MiB
+    /// target; 16 of them waited a median 0.75 ms on the fence (measured,
+    /// headless M4 Pro), too close to the band's 0.5 ms lead, so the frame
+    /// is twice that.
+    #[cfg(target_os = "macos")]
+    const PASSES: usize = 32;
+
+    /// A stand-in frame: [`PASSES`] clear passes through the wgpu API.
+    #[cfg(target_os = "macos")]
+    fn frame_commands(device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::CommandBuffer {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_completion_frame"),
+        });
+        for pass in 0..PASSES {
+            let shade = pass as f64 / PASSES as f64;
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gpu_completion_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: shade,
+                            g: shade,
+                            b: shade,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+        }
+        encoder.finish()
+    }
+}
