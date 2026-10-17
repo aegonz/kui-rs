@@ -210,8 +210,8 @@ pub enum SchedulerEvent {
     Activity(ActivityState),
     /// A host's reading of the display's period (its frame interval).
     /// Ignored while the link ticks, whose ticks carry the cadence and the
-    /// native period; on a link that has not ticked or has stopped, it sets
-    /// both.
+    /// native period; on a link that has not ticked since it started, or
+    /// that is stopped (idle or occluded), it sets both.
     Period(Duration),
     /// Stage costs of the last published frame. Pass a stage's budget for
     /// a stage you cannot measure (for example g without `gpu-timing`).
@@ -386,6 +386,8 @@ pub struct FrameScheduler {
     anchor: Option<Anchor>,
     last_tick: Option<u64>,
     link_active: bool,
+    /// The host runs the link (`wants_link`) and it has ticked since it
+    /// last started.
     ticking: bool,
     idle_slots: u32,
     produced_since_tick: bool,
@@ -877,6 +879,11 @@ impl FrameScheduler {
     fn on_activity(&mut self, state: ActivityState) {
         let exposed = self.activity.occluded && !state.occluded;
         self.activity = state;
+        if state.occluded {
+            // The host stops an occluded window's link (`wants_link`): until
+            // the restarted link ticks, its slots are extrapolated.
+            self.ticking = false;
+        }
         if exposed {
             self.content.insert(Lane::Paint);
             self.activate_link();
@@ -898,9 +905,9 @@ impl FrameScheduler {
     /// ticks it changes nothing: each tick carries the cadence and the
     /// native period, and a main-thread reading (winit's whole-Hz rate, a
     /// stale monitor) would flip both between ticks (DLH-c). On a link that
-    /// has not ticked or has stopped it is the only source, so it moves the
-    /// slot grid (after rebasing on the last produced slot) and the native
-    /// period.
+    /// has not ticked since it started, or that is stopped (idle or
+    /// occluded), it is the only source, so it moves the slot grid (after
+    /// rebasing on the last produced slot) and the native period.
     fn on_period(&mut self, period: Duration) {
         if self.ticking {
             return;
@@ -978,7 +985,9 @@ impl FrameScheduler {
         } else {
             false
         };
-        self.ticking = self.link_active;
+        // A tick the link sent before the host stopped it (for idling or
+        // occlusion) does not mark the stopped link as ticking.
+        self.ticking = self.wants_link();
         let advanced = self.last_tick.map_or(1, |last| index - last);
         self.last_tick = Some(index);
         self.anchor = Some(Anchor(Slot {
@@ -1277,6 +1286,90 @@ mod tests {
             (frame.info.slot.0, frame.info.begin, frame.info.period),
             (1, v + T, T)
         );
+    }
+
+    /// DLH-c: the host stops an occluded window's link (`wants_link` is
+    /// false), so a period reading then is the only source, as on a link
+    /// stopped for idling. It moves the grid and the budgets, and the
+    /// exposure frame runs on them.
+    #[test]
+    fn a_period_reading_while_occluded_moves_the_grid_and_the_budgets() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        }));
+        assert!(!s.wants_link());
+        s.observe(SchedulerEvent::Period(T * 2));
+        assert_eq!(s.config().period, T * 2);
+        let budgets = StageBudgets::for_period(T * 2, LATCH_RESERVE);
+        assert_eq!(s.budgets(), budgets);
+        s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+        // Past slot 2's latch on the 2T grid (V(2) + 1.87 ms on the seed).
+        let exposed = v + T * 4 + Duration::from_millis(5);
+        let frame = produce(s.step(exposed));
+        assert_eq!(
+            (frame.info.slot.0, frame.info.begin),
+            (2, v + T * 4),
+            "the exposure frame runs on the new grid"
+        );
+        assert_eq!(
+            (frame.info.period, frame.info.native_period, frame.budget),
+            (T * 2, T * 2, budgets.ui)
+        );
+    }
+
+    /// A tick the link sent before the host stopped it for occlusion can
+    /// reach the scheduler after the occlusion (kui's window task takes
+    /// window events before wake bits). It re-anchors the grid, but the
+    /// link stays stopped: a period reading still moves both periods.
+    #[test]
+    fn a_tick_taken_after_the_occlusion_keeps_the_link_stopped() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        }));
+        s.observe(tick(v + T));
+        s.observe(SchedulerEvent::Period(T * 2));
+        assert_eq!(s.config().period, T * 2);
+        assert_eq!(s.budgets(), StageBudgets::for_period(T * 2, LATCH_RESERVE));
+    }
+
+    /// Until the restarted link's first tick, an exposed window's slots
+    /// start as a stopped link's do: at the extrapolated V(k) plus the
+    /// jitter tolerance, not after a ticking link's T/4 grace.
+    #[test]
+    fn an_exposed_window_starts_its_slots_as_a_stopped_link_until_it_ticks() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        }));
+        s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+        let exposure = s.step(v + T * 3 + Duration::from_millis(1));
+        assert!(
+            matches!(exposure, Decision::Produce(p) if p.info.slot.0 == 3),
+            "the exposure frame: {exposure:?}"
+        );
+        s.observe(SchedulerEvent::Completed { published: Some(2) });
+        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        // 1 ms into slot 4: inside a ticking link's grace (2.08 ms), past
+        // the jitter tolerance (250 µs) and slot 4's latch (V(4) + 33 µs).
+        let frame = produce(s.step(v + T * 4 + Duration::from_millis(1)));
+        assert_eq!((frame.info.slot.0, frame.info.begin), (4, v + T * 4));
     }
 
     #[test]
