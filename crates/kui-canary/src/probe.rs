@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use kui::component::{EventTimestamp, InputEvent, PointerSignalEvent};
+use kui::event::WheelSequenceEvent;
 use kui::input::{Modifiers, MouseButton, ScrollDelta};
-use kui_perf_schema::{Metric, NotCapturedReason};
+use kui_perf_schema::{Distribution, Metric, NotCapturedReason};
 use kui_test::Harness;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,8 @@ pub struct ReplicaReadings {
     pub full_relayout_passes: Metric<u64>,
     /// Frames `full_relayout_passes` covers.
     pub relayout_frames: u64,
+    /// RS-07's table readings (AT-05, AT-06); not captured elsewhere.
+    pub table: Metric<TableReadings>,
 }
 
 impl ReplicaReadings {
@@ -34,8 +37,29 @@ impl ReplicaReadings {
             boundary_sections: Metric::NotCaptured(reason),
             full_relayout_passes: Metric::NotCaptured(reason),
             relayout_frames: 0,
+            table: Metric::NotCaptured(reason),
         }
     }
+}
+
+/// RS-07's table workload readings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableReadings {
+    /// Time in the upsert call, as its caller sees it (AT-06; frame budget §2.5: ≤ 0.5 ms).
+    pub upsert_caller_ns: Metric<Distribution>,
+    /// Upserts issued.
+    pub upserts: u64,
+    /// Upserts the source refused.
+    pub upserts_failed: u64,
+    /// Sort intents issued.
+    pub sort_intents: u64,
+    /// Sort intents rejected (AT-06: "no dropped intents").
+    pub sort_intents_rejected: u64,
+    /// Cells mounted or reconciled per thumb-drag frame (AT-05).
+    pub drag_cells_built: Metric<Distribution>,
+    /// Cells realized per thumb-drag frame (AT-05's "visible" side).
+    pub drag_realized_cells: Metric<Distribution>,
 }
 
 struct ProbeState {
@@ -78,6 +102,8 @@ impl HarnessProbe {
         let mut state = self.state.lock();
         state.readings.element_count = Metric::Measured(elements);
         state.readings.boundary_sections = Metric::Measured(sections);
+        // A table scene replaces this with its own readings.
+        state.readings.table = Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
     }
 
     /// Call first in `Scene::drive_input`: frames before `frame` are complete.
@@ -121,6 +147,11 @@ pub fn scroll_at(harness: &mut Harness, dx: f64, dy: f64, x: f32, y: f32) {
             y,
             timestamp: EventTimestamp::now(),
         });
+}
+
+/// Dispatch one wheel-sequence phase (a fling's direct or momentum sample) without pumping.
+pub fn wheel_sequence(harness: &mut Harness, event: WheelSequenceEvent) {
+    let _ = harness.container_mut().handle_wheel_sequence_input(event);
 }
 
 /// Dispatch a left-button press or release without pumping.
@@ -175,6 +206,39 @@ mod tests {
     fn readings_start_not_captured() {
         let readings = HarnessProbe::new(10).readings();
         assert!(!readings.element_count.is_measured());
+        assert!(!readings.table.is_measured());
         assert_eq!(readings.relayout_frames, 0);
+    }
+
+    #[test]
+    fn a_scene_without_a_table_reports_none_after_warm_up() {
+        let mut harness = Harness::new(|| Box::new(TextView::new("a")));
+        harness.pump_until_idle();
+        let probe = HarnessProbe::new(1);
+        probe.after_warmup(&mut harness);
+        assert_eq!(
+            probe.readings().table,
+            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+        );
+    }
+
+    #[test]
+    fn table_readings_round_trip_and_refuse_unknown_fields() {
+        let mut readings = ReplicaReadings::not_captured(NotCapturedReason::NoFramesRecorded);
+        readings.table = Metric::Measured(TableReadings {
+            upsert_caller_ns: crate::t1::distribution(&[400_000, 12_000_000]),
+            upserts: 2,
+            upserts_failed: 0,
+            sort_intents: 1,
+            sort_intents_rejected: 0,
+            drag_cells_built: crate::t1::distribution(&[30, 40]),
+            drag_realized_cells: crate::t1::distribution(&[300, 300]),
+        });
+        let json = serde_json::to_value(&readings).expect("serialize");
+        let back: ReplicaReadings = serde_json::from_value(json.clone()).expect("parse");
+        assert_eq!(back, readings);
+        let mut extra = json;
+        extra["table"]["measured"]["cells_per_frame"] = 1.into();
+        assert!(serde_json::from_value::<ReplicaReadings>(extra).is_err());
     }
 }

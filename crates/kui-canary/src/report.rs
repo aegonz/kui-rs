@@ -14,7 +14,7 @@ use crate::scene::{ColdTransition, FrameClass, SceneId, T3Script, Tier};
 use crate::weights::ReplicaWeights;
 
 /// Version of [`CanaryRunReport`] and [`ColdTierReport`].
-pub const CANARY_REPORT_VERSION: u32 = 1;
+pub const CANARY_REPORT_VERSION: u32 = 2;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -440,5 +440,10 @@ mod tests {
             serde_json::to_value(ProfileName::LowLatency120Hz).expect("serialize"),
             "low_latency_120hz"
         );
+    }
+
+    #[test]
+    fn table_readings_are_report_version_2() {
+        assert_eq!(CANARY_REPORT_VERSION, 2);
     }
 }
