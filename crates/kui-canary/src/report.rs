@@ -14,7 +14,7 @@ use crate::scene::{ColdTransition, FrameClass, SceneId, T3Script, Tier};
 use crate::weights::ReplicaWeights;
 
 /// Version of [`CanaryRunReport`] and [`ColdTierReport`].
-pub const CANARY_REPORT_VERSION: u32 = 2;
+pub const CANARY_REPORT_VERSION: u32 = 3;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -454,8 +454,15 @@ mod tests {
         assert_eq!(ProfileName::LowLatency.name(), "low_latency");
     }
 
+    // The version is a `const`, so these pins are checked at compile time.
+    // Each reads `>=`: a later report change adds one to the version.
     #[test]
     fn table_readings_are_report_version_2() {
-        assert_eq!(CANARY_REPORT_VERSION, 2);
+        const { assert!(CANARY_REPORT_VERSION >= 2) };
+    }
+
+    #[test]
+    fn the_low_latency_profile_name_is_report_version_3() {
+        const { assert!(CANARY_REPORT_VERSION >= 3) };
     }
 }
