@@ -9,6 +9,7 @@ pub mod census;
 pub mod chart;
 pub mod chrome;
 pub mod feed;
+pub mod gpu;
 pub mod probe;
 pub mod report;
 pub mod scene;
