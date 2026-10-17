@@ -2191,7 +2191,9 @@ fn a_retry_owed_after_the_link_stops_wakes_the_loop_and_a_present_ends_the_run()
 }
 
 /// H-3: occlusion drops a retry still owed, so the occluded window takes no
-/// wake for it. The exposure frame repaints with full damage.
+/// wake for it, and a present that was already on its way and fails after
+/// the window was covered owes none either. The exposure frame repaints
+/// with full damage.
 #[test]
 fn occlusion_drops_a_retry_still_owed() {
     let mut run = Manual::start(Box::new(empty));
@@ -2213,6 +2215,22 @@ fn occlusion_drops_a_retry_still_owed() {
     assert_eq!(
         state.wakes, wakes,
         "an occluded window takes no wake for a retry it no longer owes"
+    );
+    // Two presents still on their way fail after the window was covered,
+    // as the render thread reports them: each failure's own signal wakes
+    // the loop, and nothing else does.
+    for retries in 3..=4 {
+        run.wake.signal(WakeReason::RETRY);
+        run.harness
+            .wait_until(SETTLE, |state| state.retries == retries && state.parked);
+    }
+    let wakes = run.harness.probe().wakes;
+    assert_eq!(wakes, state.wakes + 2, "one wake per failure");
+    run.steps(4 * 8);
+    let state = run.harness.probe();
+    assert_eq!(
+        state.wakes, wakes,
+        "an occluded window takes no wake for a failure it does not owe"
     );
     assert_eq!(
         state.frames.len(),
