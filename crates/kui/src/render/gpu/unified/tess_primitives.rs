@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use crate::layout::{Rect, Size};
-use crate::text::{ShapedText, TextBufferCache};
+use crate::text::ShapedText;
 
 use super::super::tessellation::color_to_linear;
 use super::super::types::{LineAAVertex, PathAAVertex, RoundedRectVertex, UnifiedVertex};
@@ -30,9 +30,7 @@ use crate::metrics::metrics;
 use crate::render::{ImagePrimitive, Primitive, TextPrimitive};
 
 use super::support::{DrawBatch, FrameGlyph, GeometryPipeline};
-use super::{
-    TextRasterizationPolicy, UnifiedRenderer, clamp_image_source_rect, scaled_text_style_and_width,
-};
+use super::{TextRasterizationPolicy, UnifiedRenderer, clamp_image_source_rect};
 
 impl UnifiedRenderer {
     /// Tessellate primitives into the vertex/index buffers for a blur scratch
@@ -352,7 +350,7 @@ impl UnifiedRenderer {
     /// Tessellate text using multi-tier caching.
     ///
     /// Caching strategy:
-    /// 1. TextBufferCache (Tier 1): Cache shaped text by content+style hash
+    /// 1. ShapedTextCache (Tier 1): one `TextKey` lookup shared with layout and damage
     /// 2. GlyphAtlas (Tier 2): Check atlas BEFORE rasterizing glyphs
     ///
     /// Text positioning is resolved in physical pixels before glyph key
@@ -371,11 +369,9 @@ impl UnifiedRenderer {
             return;
         }
 
-        let (scaled_style, scaled_max_width) = scaled_text_style_and_width(text, scale_factor);
-        let shaped_text = self.shape_or_get_cached_text(text, &scaled_style, scaled_max_width);
-        let (base_x, base_y) =
-            Self::compute_glyph_run_origin(text, &shaped_text, &scaled_style, scale_factor);
-        let color = color_to_linear(scaled_style.color);
+        let shaped_text = self.shaped_text_for(text, scale_factor);
+        let (base_x, base_y) = Self::compute_glyph_run_origin(text, &shaped_text, scale_factor);
+        let color = color_to_linear(text.style.color);
 
         for run in &shaped_text.glyph_runs {
             for glyph in &run.glyphs {
@@ -391,56 +387,41 @@ impl UnifiedRenderer {
         }
     }
 
-    /// TIER 1: look the input up in the text-buffer cache; on miss,
-    /// shape with cosmic-text, build a [`ShapedText`] with origin-
-    /// relative glyph positions, then store it for subsequent calls.
-    ///
-    /// The key includes the per-frame font-db version snapshot (F3) so
-    /// entries shaped before a font load are never served afterwards.
-    fn shape_or_get_cached_text(
-        &mut self,
+    /// The shaped text for `text` at this frame's `scale_factor`: one
+    /// lookup in the shared shaped-text cache, shaping at physical size on
+    /// a miss. Atlas preparation and tessellation both call it, so they
+    /// always draw the same shape.
+    pub(super) fn shaped_text_for(
+        &self,
         text: &TextPrimitive,
-        scaled_style: &crate::style::TextStyle,
-        scaled_max_width: Option<f32>,
+        scale_factor: f32,
     ) -> Arc<ShapedText> {
-        let cache_key = TextBufferCache::compute_key(
+        let effective_scale = text.transform.scale_factor() * scale_factor;
+        crate::text::shape_cached(
+            &self.text_system,
+            &self.shaped_text_cache,
             &text.content,
-            scaled_style,
-            scaled_max_width,
-            self.font_db_version,
-        );
-        if let Some(cached) = self.text_buffer_cache.get(cache_key) {
-            metrics().inc_text_cache_hit();
-            return cached;
-        }
-        metrics().inc_text_cache_miss();
-        // Cache miss: shape the text. Glyphs are stored with RELATIVE
-        // positions (origin 0,0); the actual screen position is
-        // computed at render time.
-        let mut text_system = crate::text::lock_text_system(&self.text_system);
-        let buffer = text_system.create_buffer(&text.content, scaled_style, scaled_max_width);
-        drop(text_system);
-        let shaped = Arc::new(ShapedText::from_buffer(&buffer));
-        self.text_buffer_cache.insert(cache_key, shaped.clone());
-        shaped
+            &text.style,
+            text.max_width,
+            effective_scale,
+        )
     }
 
     /// Resolve `shaped_text` to a physical glyph-run origin under the
     /// active text-rasterization policy. The shaped buffer's size is
-    /// physical pixels (cosmic-text shaped against `scaled_style`); we
+    /// physical pixels (cosmic-text shaped at the effective scale); we
     /// convert back to logical, apply the primitive's alignment to its
     /// layout bounds, then re-scale to physical for the per-glyph
     /// `physical()` call to use.
     pub(super) fn compute_glyph_run_origin(
         text: &TextPrimitive,
         shaped_text: &ShapedText,
-        scaled_style: &crate::style::TextStyle,
         scale_factor: f32,
     ) -> (f32, f32) {
         // C1 Phase 5(Text): `text` stores position + style in LOCAL CSS
         // points. The shaper ran with `effective_scale =
         // text.transform.scale_factor() * scale_factor` (see
-        // `scaled_text_style_and_width`), so `shaped_text.size` is in
+        // `shaped_text_for`), so `shaped_text.size` is in
         // physical pixels. To compute the world-space layout rect we
         // de-scale to local CSS points, run `layout_bounds_for_size`
         // (local), then `transform_rect` to world, then scale to
@@ -467,7 +448,7 @@ impl UnifiedRenderer {
             world_bounds.size.height * scale_factor,
         );
         let origin =
-            Self::position_shaped_text_in_bounds(shaped_text, scaled_bounds, scaled_style.align);
+            Self::position_shaped_text_in_bounds(shaped_text, scaled_bounds, text.style.align);
         TextRasterizationPolicy::for_scale_factor(scale_factor).place_origin(origin)
     }
 

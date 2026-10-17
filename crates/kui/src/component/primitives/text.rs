@@ -343,20 +343,13 @@ pub struct TextElement {
     needs_rewrap: bool,
     /// The width constraint used in last layout (if any).
     last_width_constraint: Option<f32>,
-    /// Per-element shape cache.
-    ///
-    /// The process-wide [`crate::text::ShapeCache`] catches every
-    /// `measure_with_metrics` call across the whole tree, but each
-    /// hit there still pays a `Mutex` round-trip and a key hash. The
-    /// element-level cache stores the most-recent `(ShapeKey,
-    /// TextMetrics)` pair so a steady-state layout pass over the same
-    /// view skips even the function-call overhead. Only one slot:
-    /// `TextElement::layout` runs at most twice per frame (once at
-    /// the natural width, once if shrink-to-fit triggers), and we want
-    /// the most-recent measurement to land in the slot. Invalidates
-    /// automatically when `content` / `style` / `max_width` change
-    /// because those inputs map into the [`ShapeKey`] equality check.
-    cached_metrics: Option<(crate::text::ShapeKey, crate::text::TextMetrics)>,
+    /// The last `(key, metrics)` this element measured. The shared
+    /// [`crate::text::ShapedTextCache`] already serves every
+    /// re-measurement, but each lookup takes its map lock; an unchanged
+    /// layout (same content, style and width lane) skips the call. One
+    /// slot: layout runs at most twice per frame (natural width, then
+    /// shrink-to-fit), and the most recent result is the one to keep.
+    cached_metrics: Option<(crate::text::TextKey, crate::text::TextMetrics)>,
 }
 
 impl TextElement {
@@ -429,11 +422,11 @@ impl Element for TextElement {
         // Per-element shape cache (ADR-019): when the resolved style +
         // content + width constraint have not changed since the last
         // layout, skip both the function-call into `TextMeasurer` and
-        // the `ShapeCache` key-hash on every frame. This is the hot
+        // the shaped-text cache lookup on every frame. This is the hot
         // path for the chart_replay_spy_baseline scene where the
         // chrome strings (axis labels, OHLC values) are stable across
         // every animated tick.
-        let primary_key = crate::text::ShapeKey::new(&self.content, &style, max_width);
+        let primary_key = crate::text::TextKey::new(&self.content, &style, max_width);
         let primary_cache_hit = self
             .cached_metrics
             .as_ref()
@@ -465,7 +458,7 @@ impl Element for TextElement {
         // so a stable shrink-bound scene (e.g. a permanently-truncated
         // label) hits cache on the next frame's `primary_key` derived
         // from the post-shrink style. The primary `primary_key` above
-        // also remains in the process-wide `ShapeCache` for cheap
+        // also remains in the shared shaped-text cache for cheap
         // re-shape if shrink no longer triggers.
         if let (Some(min_scale), Some(max_w)) = (self.min_scale, max_width)
             && (0.0..1.0).contains(&min_scale)
@@ -482,7 +475,7 @@ impl Element for TextElement {
                     last_bl = metrics.last_baseline;
                     // Update the per-element cache to track the SHRUNK
                     // style so this scene hits next frame.
-                    let shrunk_key = crate::text::ShapeKey::new(&self.content, &style, max_width);
+                    let shrunk_key = crate::text::TextKey::new(&self.content, &style, max_width);
                     self.cached_metrics = Some((shrunk_key, metrics));
                 } else {
                     let char_width = style.font_size * 0.6;

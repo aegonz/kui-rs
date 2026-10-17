@@ -2256,16 +2256,6 @@ impl UnifiedRenderer {
         // So does the entry of a population whose encoder the device
         // rejected, though its copies were recorded.
         self.drop_boundary_entries_after_a_gpu_error();
-        // F3: snapshot the font-db version once per frame. Every
-        // TextBufferCache key this frame (atlas preparation AND text
-        // tessellation, including boundary-slice and blur-scratch
-        // paths) hashes this snapshot, so a font loaded since the
-        // previous frame makes all older shaped entries unreachable
-        // and text re-shapes against the updated font db. One lock
-        // here keeps the per-primitive cache-hit path lock-free; a
-        // load racing in mid-frame from another thread is picked up
-        // at the next frame's snapshot.
-        self.font_db_version = crate::text::lock_text_system(&self.text_system).version();
         self.update_viewport_uniforms(viewport);
         {
             // Atlas preparation may mutate the atlas (clear /

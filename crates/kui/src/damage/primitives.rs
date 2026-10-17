@@ -1207,7 +1207,7 @@ fn path_damage_bounds(path: &PathPrimitive) -> Option<Rect> {
 }
 
 /// Measured world-space damage bounds for a text primitive: local
-/// measure via the shape cache, visual bounds transformed to world,
+/// measure via the shaped-text cache, visual bounds transformed to world,
 /// outset by the scaled line box. `None` when the text is invisible
 /// (empty / transparent) or cannot be measured (no measurer, degenerate
 /// measure) — flat-diff callers escalate the visible-but-unmeasurable
@@ -1228,12 +1228,10 @@ pub(crate) fn text_damage_bounds(
     // scaled by transform.scale_factor() so the world-space outset matches
     // the screen extent.
     //
-    // ADR-019: this `measure` call goes through `TextMeasurer::measure`
-    // → `measure_with_metrics` → process-wide `ShapeCache`. The cache key
-    // matches the one produced by `<TextElement as Element>::layout` for
-    // the same (content, style, max_width) tuple, so steady-state frames
-    // see all hits here — no re-shape. samply attributed 48.5% of pre-fix
-    // `measure_with_metrics` calls to this site.
+    // This measure looks up the shared shaped-text cache with the
+    // `TextKey` scheme layout and render use. Its width is the laid-out
+    // bounds width, not layout's constraint; a label that fits is served
+    // from its one `Unbounded` entry, so steady frames shape nothing here.
     let measured = text_measurer?.measure(&text.content, &text.style, text.max_width);
     if measured.width <= 0.0 || measured.height <= 0.0 {
         return None;

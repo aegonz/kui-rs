@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::layout::{Align, Align2, Rect, Size};
 use crate::style::{FontStyle, FontWeight, TextOverflow, TextShaping, TextStyle};
-use crate::text::shape_cache::ShapeCache;
+use crate::text::ShapedTextCache;
 
 const ELLIPSIS: &str = "...";
 
@@ -25,22 +25,10 @@ pub struct FontId(pub(crate) usize);
 /// for KUI's text rendering needs.
 pub struct TextSystem {
     font_system: CosmicFontSystem,
-    version: u64,
-    /// Process-wide shape cache shared across every `TextMeasurer`
-    /// built from this `TextSystem`. See ADR-019 for the rationale.
-    shape_cache: Arc<ShapeCache>,
-    /// Process-wide shaped-TEXT cache (glyph runs, not just metrics)
-    /// shared between the producer's measure path and every renderer
-    /// built over this `TextSystem` (audit C8). The measurer's miss
-    /// path publishes the buffer it just shaped; the render thread's
-    /// tessellation lookup consults this cache first — so a string
-    /// shaped during layout is a HIT during tessellation whenever the
-    /// keys coincide (identical content/style/width at effective scale
-    /// 1.0; F2 guarantees the two sides quantize widths identically),
-    /// and the `Mutex<TextSystem>` is only taken for genuine
-    /// font-system access. Entries are version-keyed (F3), so font
-    /// loads invalidate by unreachability rather than clearing.
-    shaped_text_cache: Arc<crate::text::TextBufferCache>,
+    /// The shaped-text cache every measurer and renderer over this system
+    /// shares: layout, damage, atlas preparation and tessellation look up
+    /// one `TextKey` here. Its generation is the font-db version.
+    shaped_text_cache: Arc<ShapedTextCache>,
 }
 
 impl TextSystem {
@@ -49,9 +37,7 @@ impl TextSystem {
         let font_system = CosmicFontSystem::new();
         Self {
             font_system,
-            version: 0,
-            shape_cache: Arc::new(ShapeCache::new()),
-            shaped_text_cache: Arc::new(crate::text::TextBufferCache::new()),
+            shaped_text_cache: Arc::new(ShapedTextCache::new()),
         }
     }
 
@@ -112,28 +98,15 @@ impl TextSystem {
 
         Self {
             font_system,
-            version: 0,
-            shape_cache: Arc::new(ShapeCache::new()),
-            shaped_text_cache: Arc::new(crate::text::TextBufferCache::new()),
+            shaped_text_cache: Arc::new(ShapedTextCache::new()),
         }
     }
 
-    /// Shared handle to the [`ShapeCache`] this system feeds. Cloned
-    /// into every `TextMeasurer` built via
-    /// [`crate::text::TextMeasurer::from_shared`] so all measurers
-    /// over the same `TextSystem` share one cache.
+    /// The shaped-text cache this system feeds, shared by every
+    /// `TextMeasurer` and renderer built over it.
     #[must_use]
-    pub fn shape_cache(&self) -> Arc<ShapeCache> {
-        self.shape_cache.clone()
-    }
-
-    /// Shared handle to the process-wide shaped-text cache (audit C8).
-    /// The renderer pulls this at construction so measure-side shaped
-    /// results serve render-side tessellation lookups; see the field
-    /// doc for the sharing contract.
-    #[must_use]
-    pub fn shaped_text_cache(&self) -> Arc<crate::text::TextBufferCache> {
-        self.shaped_text_cache.clone()
+    pub fn shaped_text_cache(&self) -> Arc<ShapedTextCache> {
+        Arc::clone(&self.shaped_text_cache)
     }
 
     /// Load a font from bytes.
@@ -146,19 +119,10 @@ impl TextSystem {
             .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(data.to_vec())));
         let count = ids.len();
         if count > 0 {
-            self.version += 1;
-            // A new font face may change which fallback cosmic_text
-            // resolves for glyphs that previously fell back. Drop the
-            // cache so subsequent measurements re-shape against the
-            // updated font db. Cheap (mutex + LruCache::clear) and
-            // happens only on font-loading boundaries.
-            //
-            // The render-side `TextBufferCache` invalidates through the
-            // version bump itself: the renderer snapshots `version()`
-            // each frame and hashes it into every shaped-text key
-            // (audit F3), so entries shaped against the old font db
-            // are unreachable from the next frame on.
-            self.shape_cache.clear();
+            // A new face can change which fallback resolves for any cached
+            // string: drop every entry and move to a new generation, so a
+            // shape made against the old font db is never stored or served.
+            self.shaped_text_cache.invalidate();
         }
         count
     }
@@ -169,9 +133,10 @@ impl TextSystem {
         Ok(self.load_font(&data))
     }
 
-    /// Get the current version (incremented when fonts are loaded).
+    /// The font-db version: the shaped-text cache's generation, which
+    /// every font load moves.
     pub fn version(&self) -> u64 {
-        self.version
+        self.shaped_text_cache.generation()
     }
 
     /// Get a reference to the underlying cosmic-text FontSystem.
@@ -218,6 +183,10 @@ pub struct TextBuffer {
     /// Stored here so the render side reads the exact value this buffer
     /// was measured with.
     letter_spacing: f32,
+    /// Whether the ellipsis search rewrote the text: the shape is not the
+    /// caller's string, so the shaped-text cache never shares it across
+    /// widths.
+    truncated: bool,
 }
 
 impl TextBuffer {
@@ -238,27 +207,28 @@ impl TextBuffer {
             }
             _ => text.to_string(),
         };
+        let truncated = display_text != text;
 
         // Single-line text should not wrap while it is being shaped. Clipping
         // and ellipsis are handled by the style's overflow policy instead.
         //
         // F2: the wrap width handed to cosmic-text is the pipeline-wide
         // normalized width (1px-quantized for wrap/clip text, exact for
-        // ellipsis text) so every occupant of a shape-cache slot — on
-        // both the measure and render sides — saw the identical wrap
-        // input. See `shape_cache::shaping_max_width`.
+        // ellipsis text) so every occupant of a shaped-text cache lane —
+        // on both the measure and render sides — saw the identical wrap
+        // input. See `shaped_text_cache::shaping_max_width`.
         //
         // F4: unconstrained is `None`, never `Some(f32::MAX)`. cosmic-text
         // anchors RTL lines at the wrap width (`start_x = line_width`), so
         // a f32::MAX sentinel laid RTL text out at x ~ f32::MAX with a
         // ~f32::MAX measured width. `None` makes cosmic-text derive the
-        // line width from the content. The F2 key lane already collapses
-        // `None` and non-finite widths into the one unbounded slot
-        // (`max_width_key_lane`), so cache keys are unchanged.
+        // line width from the content. The key's width lane already
+        // collapses `None` and non-finite widths into the one unbounded
+        // lane (`WidthKey::Unbounded`), so cache keys are unchanged.
         let width = if style.max_lines == 1 {
             None
         } else {
-            crate::text::shape_cache::shaping_max_width(style, max_width)
+            crate::text::shaped_text_cache::shaping_max_width(style, max_width)
         };
         let buffer = shape_buffer(font_system, &display_text, style, width);
 
@@ -270,6 +240,7 @@ impl TextBuffer {
             size,
             max_lines: style.max_lines,
             letter_spacing: style.letter_spacing,
+            truncated,
         }
     }
 
@@ -305,6 +276,11 @@ impl TextBuffer {
     /// into [`Self::size`].
     pub fn letter_spacing(&self) -> f32 {
         self.letter_spacing
+    }
+
+    /// Whether the ellipsis search shortened the text.
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     /// Return caret x offsets for each grapheme boundary in the shaped text.
@@ -1209,9 +1185,9 @@ mod tests {
     #[test]
     fn load_font_with_invalid_bytes_does_not_bump_version() {
         // Failed loads register zero faces: the font db is unchanged,
-        // so no cache generation rolls over (F3: the render cache keys
-        // on this version; a spurious bump would drop every shaped
-        // entry for nothing).
+        // so no cache generation rolls over (the version is the
+        // shaped-text cache's generation; a spurious bump would drop
+        // every shaped entry for nothing).
         let mut system = TextSystem::new();
         assert_eq!(system.load_font(&[0xDE, 0xAD, 0xBE, 0xEF]), 0);
         assert_eq!(system.version(), 0);

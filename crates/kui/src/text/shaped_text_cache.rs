@@ -1,0 +1,820 @@
+//! One canonical text key and one shaped-text cache for layout, damage
+//! and render (PERF-23, G11).
+//!
+//! Layout, damage and render all look text up under one key in one cache,
+//! so a changed string is shaped once a frame, not once per pass (MR-10),
+//! and a 1 px resize reshapes no label that fits.
+//!
+//! [`TextKey`] hashes every input that changes a shape: content, family,
+//! exact font size and letter spacing at the shaping scale, line height,
+//! weight, style, shaping mode, overflow, line cap and a [`WidthKey`].
+//! [`ShapedTextCache`] keeps the content beside each `Arc<ShapedText>`
+//! and compares it on every hit.
+//!
+//! Width canonicalization: a shape that does not depend on the width is
+//! stored once, under [`WidthKey::Unbounded`]. A bounded request takes
+//! that entry only when it is exactly the shape the request's width would
+//! produce ([`ShapedText::fits`]), and a miss whose shape equals the
+//! unbounded shape is stored there ([`ShapedText::equals_unbounded_shape`]).
+//! So a 1 px resize reshapes no label that fits, while wrapping,
+//! right-to-left and truncated text keep one entry per width lane.
+//!
+//! Laid-out alias: layout keys on its constraint, render and damage on the
+//! laid-out width. A wrapped or truncated shape that is also the shape at
+//! its laid-out width ([`ShapedText::laid_out_alias`]) is stored under
+//! that lane too, sharing the `Arc`s, so render and damage hit it.
+
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use lru::LruCache;
+use rustc_hash::FxHasher;
+
+use crate::metrics::metrics;
+use crate::style::{FontStyle, TextOverflow, TextStyle};
+
+use super::counters::lock_text_system;
+use super::{ShapedText, TextSystem};
+
+/// Default capacity in entries, until the cache is bounded by bytes.
+const DEFAULT_CAPACITY: usize = 10_000;
+
+/// Whether this style truncates its content from the exact max width
+/// (ellipsis rewrite). Mirrors the `TextBuffer::new` ellipsization arms:
+/// `Ellipsis` with a line cap of 1 (single-line) or more (multi-line);
+/// `max_lines == 0` never truncates.
+pub(crate) fn ellipsis_truncates(style: &TextStyle) -> bool {
+    style.overflow == TextOverflow::Ellipsis && style.max_lines > 0
+}
+
+/// The width cosmic-text wraps at for a caller's `max_width` (F2): whole
+/// pixels for wrapping text, so every occupant of a [`WidthKey::Bin`] saw
+/// the same wrap input; exact for ellipsis text; `None` for unbounded
+/// (never `Some(f32::MAX)`, F4).
+pub(crate) fn shaping_max_width(style: &TextStyle, max_width: Option<f32>) -> Option<f32> {
+    match max_width {
+        Some(width) if width.is_finite() => {
+            if ellipsis_truncates(style) {
+                Some(width)
+            } else {
+                Some(width.round())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The width lane of a [`TextKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WidthKey {
+    /// Shaped without a width: unbounded requests, single-line text that
+    /// does not truncate, and every width a fitting label serves.
+    Unbounded,
+    /// Wrapping text shaped at this whole-pixel width.
+    Bin(i32),
+    /// Ellipsis text truncated at this exact width (`f32` bits).
+    Exact(u32),
+}
+
+impl WidthKey {
+    /// The lane of a request at `max_width` (already at the shaping scale).
+    fn for_request(style: &TextStyle, max_width: Option<f32>) -> Self {
+        match max_width {
+            Some(width) if width.is_finite() => {
+                if ellipsis_truncates(style) {
+                    Self::Exact(width.to_bits())
+                } else if style.max_lines == 1 {
+                    // `TextBuffer::new` shapes single-line text unbounded.
+                    Self::Unbounded
+                } else {
+                    Self::Bin(width.round() as i32)
+                }
+            }
+            _ => Self::Unbounded,
+        }
+    }
+
+    /// The width cosmic-text gets for this lane.
+    pub(crate) const fn shaping_width(self) -> Option<f32> {
+        match self {
+            Self::Unbounded => None,
+            Self::Bin(px) => Some(px as f32),
+            Self::Exact(bits) => Some(f32::from_bits(bits)),
+        }
+    }
+}
+
+/// The one cache key for shaped text. Colour, decoration and alignment are
+/// not in it: they do not change a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextKey {
+    content_hash: u64,
+    content_len: u32,
+    family_hash: u64,
+    font_size_bits: u32,
+    letter_spacing_bits: u32,
+    line_height_bits: u32,
+    weight: u16,
+    italic: bool,
+    shaping: u8,
+    overflow: u8,
+    max_lines: u32,
+    width: WidthKey,
+}
+
+impl TextKey {
+    /// The key for `content` in `style` at `max_width`, in logical pixels.
+    #[must_use]
+    pub fn new(content: &str, style: &TextStyle, max_width: Option<f32>) -> Self {
+        Self::scaled(content, style, max_width, 1.0)
+    }
+
+    /// The key for shaping at `scale`: font size, letter spacing and width
+    /// are multiplied by it, as the shaped style is. Equal to
+    /// [`Self::new`] at `scale == 1.0`.
+    #[must_use]
+    pub fn scaled(content: &str, style: &TextStyle, max_width: Option<f32>, scale: f32) -> Self {
+        let mut content_hasher = FxHasher::default();
+        content.hash(&mut content_hasher);
+        let mut family_hasher = FxHasher::default();
+        style.font_family.as_deref().hash(&mut family_hasher);
+        Self {
+            content_hash: content_hasher.finish(),
+            content_len: u32::try_from(content.len()).unwrap_or(u32::MAX),
+            family_hash: family_hasher.finish(),
+            font_size_bits: (style.font_size * scale).to_bits(),
+            letter_spacing_bits: (style.letter_spacing * scale).to_bits(),
+            line_height_bits: style.line_height.to_bits(),
+            weight: style.weight.to_numeric(),
+            italic: style.style == FontStyle::Italic,
+            shaping: style.shaping as u8,
+            overflow: style.overflow as u8,
+            max_lines: style.max_lines,
+            width: WidthKey::for_request(style, max_width.map(|width| width * scale)),
+        }
+    }
+
+    /// This key's width lane.
+    #[must_use]
+    pub const fn width(&self) -> WidthKey {
+        self.width
+    }
+
+    /// This key in another width lane.
+    #[must_use]
+    pub const fn with_width(mut self, width: WidthKey) -> Self {
+        self.width = width;
+        self
+    }
+}
+
+struct Entry {
+    /// The shaped string. The key holds only its hash, so every hit
+    /// compares it. An `Arc` so a laid-out alias shares it.
+    content: Arc<str>,
+    shaped: Arc<ShapedText>,
+}
+
+/// The shaped-text cache one `TextSystem` owns and every measurer and
+/// renderer over it shares: layout, damage, atlas preparation and
+/// tessellation all look up here under a [`TextKey`].
+pub struct ShapedTextCache {
+    map: parking_lot::Mutex<LruCache<TextKey, Entry>>,
+    /// Moves on every font load; an insert carrying an older one is
+    /// dropped (it was shaped against the old font db).
+    generation: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl ShapedTextCache {
+    /// A cache holding up to 10,000 entries.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_CAPACITY)
+    }
+
+    /// A cache holding up to `capacity` entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` is zero.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            map: parking_lot::Mutex::new(LruCache::new(
+                NonZeroUsize::new(capacity).expect("capacity must be > 0"),
+            )),
+            generation: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// The cached shape for `key`. A bounded request first takes the
+    /// `Unbounded` entry when that entry is exactly its shape
+    /// ([`ShapedText::fits`]). Counts one hit or one miss.
+    pub(crate) fn get(
+        &self,
+        key: TextKey,
+        content: &str,
+        style: &TextStyle,
+    ) -> Option<Arc<ShapedText>> {
+        let found = {
+            let mut map = self.map.lock();
+            let width = key.width();
+            let shared = if width == WidthKey::Unbounded {
+                None
+            } else {
+                map.get(&key.with_width(WidthKey::Unbounded))
+                    .filter(|entry| {
+                        &*entry.content == content
+                            && entry.shaped.fits(style, width.shaping_width())
+                    })
+                    .map(|entry| Arc::clone(&entry.shaped))
+            };
+            shared.or_else(|| {
+                map.get(&key)
+                    .filter(|entry| &*entry.content == content)
+                    .map(|entry| Arc::clone(&entry.shaped))
+            })
+        };
+        if found.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            metrics().inc_text_cache_hit();
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            metrics().inc_text_cache_miss();
+        }
+        found
+    }
+
+    /// Store `shaped`, made for `key`'s request in `style` (the shaping
+    /// style) against the font db of `generation`. A shape equal to the
+    /// unbounded shape goes under `Unbounded`; any other bounded shape goes
+    /// under `key` and, when it is also the shape at its laid-out width,
+    /// under that lane too ([`ShapedText::laid_out_alias`]). Dropped when
+    /// the generation moved since.
+    pub(crate) fn insert(
+        &self,
+        key: TextKey,
+        content: &str,
+        style: &TextStyle,
+        shaped: Arc<ShapedText>,
+        generation: u64,
+    ) {
+        let (target, alias) = match key.width().shaping_width() {
+            Some(width) if shaped.equals_unbounded_shape(style, Some(width)) => {
+                (key.with_width(WidthKey::Unbounded), None)
+            }
+            Some(width) => {
+                let alias = shaped
+                    .laid_out_alias(style, width)
+                    .map(|laid_out| key.with_width(WidthKey::for_request(style, Some(laid_out))))
+                    .filter(|alias| *alias != key);
+                (key, alias)
+            }
+            None => (key, None),
+        };
+        // Allocate before taking the map lock.
+        let content: Arc<str> = Arc::from(content);
+        let mut map = self.map.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if let Some(alias) = alias {
+            map.put(
+                alias,
+                Entry {
+                    content: Arc::clone(&content),
+                    shaped: Arc::clone(&shaped),
+                },
+            );
+        }
+        map.put(target, Entry { content, shaped });
+    }
+
+    /// Drop every entry and move to a new generation. `TextSystem` calls
+    /// it on a font load, under the text lock.
+    pub(crate) fn invalidate(&self) {
+        let mut map = self.map.lock();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        map.clear();
+    }
+
+    /// The current generation: the font-db version.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Lookups that found a shape.
+    #[must_use]
+    pub fn hit_count(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Lookups that found none.
+    #[must_use]
+    pub fn miss_count(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Zero both counts.
+    pub fn clear_stats(&self) {
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+    }
+
+    /// Entries held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.lock().len()
+    }
+
+    /// Whether no entry is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.lock().is_empty()
+    }
+}
+
+impl Default for ShapedTextCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The shaped text for `content` in `style` at `max_width`, shaped at
+/// `scale`: the one get-or-shape path of layout, damage, atlas preparation
+/// and tessellation. A hit takes no text lock and copies no style (only
+/// the cache's short map lock, never held while shaping). A miss
+/// builds the scaled style, shapes once under the text lock (reading the
+/// cache generation there, so a font load cannot slip between), and
+/// stores the result.
+pub(crate) fn shape_cached(
+    system: &Mutex<TextSystem>,
+    cache: &ShapedTextCache,
+    content: &str,
+    style: &TextStyle,
+    max_width: Option<f32>,
+    scale: f32,
+) -> Arc<ShapedText> {
+    let key = TextKey::scaled(content, style, max_width, scale);
+    if let Some(shaped) = cache.get(key, content, style) {
+        return shaped;
+    }
+    let (style, max_width): (Cow<'_, TextStyle>, Option<f32>) =
+        if scale.to_bits() == 1.0_f32.to_bits() {
+            (Cow::Borrowed(style), max_width)
+        } else {
+            let mut scaled = style.clone();
+            scaled.font_size *= scale;
+            scaled.letter_spacing *= scale;
+            (Cow::Owned(scaled), max_width.map(|width| width * scale))
+        };
+    let (buffer, generation) = {
+        let mut system = lock_text_system(system);
+        let generation = cache.generation();
+        (system.create_buffer(content, &style, max_width), generation)
+    };
+    let shaped = Arc::new(ShapedText::from_buffer(&buffer));
+    cache.insert(key, content, &style, Arc::clone(&shaped), generation);
+    shaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Align2;
+    use crate::style::{Color, FontWeight, TextShaping};
+    use crate::text::{PhysicalPositionedGlyph, TextCounters};
+
+    const HEBREW: &str = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+
+    fn system() -> Mutex<TextSystem> {
+        Mutex::new(TextSystem::new())
+    }
+
+    fn shapes(work: impl FnOnce()) -> u64 {
+        let before = TextCounters::this_thread();
+        work();
+        TextCounters::this_thread().since(before).shape_invocations
+    }
+
+    /// A fresh shape, bypassing every cache.
+    fn fresh(
+        system: &Mutex<TextSystem>,
+        text: &str,
+        style: &TextStyle,
+        width: Option<f32>,
+    ) -> ShapedText {
+        ShapedText::from_buffer(&lock_text_system(system).create_buffer(text, style, width))
+    }
+
+    fn physical_glyphs(shaped: &ShapedText) -> Vec<PhysicalPositionedGlyph> {
+        shaped
+            .glyph_runs
+            .iter()
+            .flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .map(move |glyph| glyph.physical((0.0, run.line_y)))
+            })
+            .collect()
+    }
+
+    fn assert_same_layout(served: &ShapedText, fresh: &ShapedText, what: &str) {
+        assert_eq!(served.size, fresh.size, "{what}: size");
+        assert_eq!(
+            served.first_baseline, fresh.first_baseline,
+            "{what}: first baseline"
+        );
+        assert_eq!(
+            served.last_baseline, fresh.last_baseline,
+            "{what}: last baseline"
+        );
+        assert_eq!(
+            physical_glyphs(served),
+            physical_glyphs(fresh),
+            "{what}: glyphs"
+        );
+    }
+
+    // ---- keys ----
+
+    #[test]
+    fn scale_one_keys_equal_logical_keys() {
+        let style = TextStyle::default().letter_spacing(0.5);
+        for width in [None, Some(120.4), Some(f32::INFINITY)] {
+            assert_eq!(
+                TextKey::scaled("AAPL", &style, width, 1.0),
+                TextKey::new("AAPL", &style, width)
+            );
+        }
+        assert_ne!(
+            TextKey::scaled("AAPL", &style, None, 2.0),
+            TextKey::new("AAPL", &style, None)
+        );
+    }
+
+    #[test]
+    fn every_shaping_input_separates_keys_and_paint_inputs_do_not() {
+        let base = TextStyle::default();
+        let key = |style: &TextStyle| TextKey::new("hello", style, Some(100.0));
+        let variants = [
+            TextStyle {
+                font_size: 14.1,
+                ..base.clone()
+            },
+            TextStyle {
+                letter_spacing: 0.5,
+                ..base.clone()
+            },
+            TextStyle {
+                line_height: 1.2,
+                ..base.clone()
+            },
+            TextStyle {
+                weight: FontWeight::Bold,
+                ..base.clone()
+            },
+            base.clone().italic(),
+            TextStyle {
+                shaping: TextShaping::Basic,
+                ..base.clone()
+            },
+            TextStyle {
+                overflow: TextOverflow::Visible,
+                ..base.clone()
+            },
+            TextStyle {
+                max_lines: 3,
+                ..base.clone()
+            },
+            base.clone().font_family("Inter"),
+        ];
+        for variant in &variants {
+            assert_ne!(key(variant), key(&base), "{variant:?}");
+        }
+        assert_ne!(
+            TextKey::new("hellp", &base, None),
+            TextKey::new("hello", &base, None)
+        );
+        let painted = base
+            .clone()
+            .color(Color::RED)
+            .underline()
+            .align(Align2::CENTER_CENTER);
+        assert_eq!(key(&painted), key(&base));
+    }
+
+    #[test]
+    fn width_lanes() {
+        let wrap = TextStyle::default();
+        assert_eq!(TextKey::new("a", &wrap, None).width(), WidthKey::Unbounded);
+        assert_eq!(
+            TextKey::new("a", &wrap, Some(f32::INFINITY)).width(),
+            WidthKey::Unbounded
+        );
+        assert_eq!(
+            TextKey::new("a", &wrap, Some(100.4)).width(),
+            WidthKey::Bin(100)
+        );
+        assert_eq!(
+            TextKey::new("a", &wrap, Some(100.6)).width(),
+            WidthKey::Bin(101)
+        );
+        let single = TextStyle::default().max_lines(1);
+        assert_eq!(
+            TextKey::new("a", &single, Some(100.4)).width(),
+            WidthKey::Unbounded
+        );
+        let ellipsis = TextStyle::default().single_line();
+        assert_eq!(
+            TextKey::new("a", &ellipsis, Some(100.4)).width(),
+            WidthKey::Exact(100.4_f32.to_bits())
+        );
+        assert_eq!(
+            TextKey::scaled("a", &wrap, Some(100.4), 2.0).width(),
+            WidthKey::Bin(201)
+        );
+    }
+
+    // ---- the cache ----
+
+    #[test]
+    fn a_hit_compares_content() {
+        let system = system();
+        let cache = ShapedTextCache::new();
+        let style = TextStyle::default();
+        let key = TextKey::new("alpha", &style, None);
+        let shaped = Arc::new(fresh(&system, "alpha", &style, None));
+        cache.insert(key, "alpha", &style, shaped, cache.generation());
+        assert!(cache.get(key, "alpha", &style).is_some());
+        // The same key with other content stands for a hash collision.
+        assert!(cache.get(key, "omega", &style).is_none());
+        assert_eq!((cache.hit_count(), cache.miss_count()), (1, 1));
+    }
+
+    #[test]
+    fn an_insert_from_an_older_generation_is_dropped() {
+        let system = system();
+        let cache = ShapedTextCache::new();
+        let style = TextStyle::default();
+        let key = TextKey::new("stale", &style, None);
+        let generation = cache.generation();
+        cache.invalidate();
+        let shaped = Arc::new(fresh(&system, "stale", &style, None));
+        cache.insert(key, "stale", &style, shaped, generation);
+        assert!(cache.get(key, "stale", &style).is_none());
+        assert!(cache.is_empty());
+        assert_eq!(cache.generation(), generation + 1);
+    }
+
+    #[test]
+    fn invalidate_drops_every_entry() {
+        let system = system();
+        let cache = ShapedTextCache::new();
+        let style = TextStyle::default();
+        let _ = shape_cached(&system, &cache, "kept until a font load", &style, None, 1.0);
+        assert_eq!(cache.len(), 1);
+        cache.invalidate();
+        assert!(cache.is_empty());
+    }
+
+    // ---- canonicalization ----
+
+    #[test]
+    fn a_label_that_fits_is_one_entry_for_every_width() {
+        let system = system();
+        let cache = ShapedTextCache::new();
+        let style = TextStyle::default();
+        let first = shapes(|| {
+            let _ = shape_cached(&system, &cache, "label 7", &style, Some(400.0), 1.0);
+        });
+        assert_eq!(first, 1);
+        let sweep = shapes(|| {
+            for step in 0..100 {
+                let width = 401.0 + step as f32;
+                let _ = shape_cached(&system, &cache, "label 7", &style, Some(width), 1.0);
+            }
+            let _ = shape_cached(&system, &cache, "label 7", &style, None, 1.0);
+        });
+        assert_eq!(sweep, 0);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn a_served_shape_equals_a_fresh_shape_at_the_requested_width() {
+        let system = system();
+        let cache = ShapedTextCache::new();
+        let text = "AAPL 187.42";
+        let styles = [
+            TextStyle::default(),
+            TextStyle::default().letter_spacing(0.75),
+            TextStyle::default()
+                .max_lines(2)
+                .overflow(TextOverflow::Ellipsis),
+            TextStyle::default().single_line(),
+            TextStyle::default().max_lines(1),
+        ];
+        for style in &styles {
+            let unbounded = shape_cached(&system, &cache, text, style, None, 1.0);
+            let natural = unbounded.size.width;
+            // Widths it fits (served from the one entry), then narrower
+            // ones (their own entries), then the wide ones again.
+            for width in [
+                natural,
+                natural + 0.4,
+                natural + 37.0,
+                natural - 1.0,
+                natural / 2.0,
+                0.0,
+                natural,
+            ] {
+                let served = shape_cached(&system, &cache, text, style, Some(width), 1.0);
+                let reference = fresh(&system, text, style, Some(width));
+                assert_same_layout(&served, &reference, &format!("{style:?} at {width}"));
+            }
+        }
+    }
+
+    #[test]
+    fn right_to_left_text_is_never_shared_across_widths() {
+        let system = system();
+        let cache = ShapedTextCache::new();
+        let style = TextStyle::default();
+        let _ = shape_cached(&system, &cache, HEBREW, &style, Some(400.0), 1.0);
+        let mut served = None;
+        let reshaped = shapes(|| {
+            served = Some(shape_cached(
+                &system,
+                &cache,
+                HEBREW,
+                &style,
+                Some(300.0),
+                1.0,
+            ));
+        });
+        assert_eq!(reshaped, 1);
+        let reference = fresh(&system, HEBREW, &style, Some(300.0));
+        assert_same_layout(&served.expect("shaped"), &reference, "rtl at 300");
+    }
+
+    // ---- laid-out aliases ----
+
+    /// Layout shapes at its constraint; render and damage then ask at the
+    /// laid-out width, `min(constraint, size.width)` (`TextElement` clamps
+    /// to its constraint). Returns the shapes that second request made and
+    /// checks it served the fresh shape at that width.
+    fn second_request_at_laid_out_width(
+        system: &Mutex<TextSystem>,
+        text: &str,
+        style: &TextStyle,
+        constraint: f32,
+    ) -> u64 {
+        let cache = ShapedTextCache::new();
+        let at_constraint = shape_cached(system, &cache, text, style, Some(constraint), 1.0);
+        let laid_out = at_constraint.size.width.min(constraint);
+        let mut served = None;
+        let shaped = shapes(|| {
+            served = Some(shape_cached(
+                system,
+                &cache,
+                text,
+                style,
+                Some(laid_out),
+                1.0,
+            ));
+        });
+        assert_same_layout(
+            &served.expect("served"),
+            &fresh(system, text, style, Some(laid_out)),
+            &format!("{text:?} at its laid-out width {laid_out}"),
+        );
+        shaped
+    }
+
+    #[test]
+    fn a_wrapped_shape_serves_its_laid_out_width() {
+        let system = system();
+        let style = TextStyle::default();
+        let text = "the quick brown fox jumps over the lazy dog";
+        let wrapped = fresh(&system, text, &style, Some(140.0));
+        assert!(wrapped.fit.wrapped, "anchor: the text wraps at 140");
+        assert_eq!(
+            second_request_at_laid_out_width(&system, text, &style, 140.0),
+            0
+        );
+    }
+
+    #[test]
+    fn a_truncated_label_serves_its_laid_out_width() {
+        let system = system();
+        let text = "a label far too long for sixty pixels";
+
+        // Single-line: the kept candidate measures at most 60.5, and sizes
+        // are whole pixels, so the laid-out width is at most 60: the alias
+        // lane, never layout's own.
+        let single = TextStyle::default().single_line();
+        let truncated = fresh(&system, text, &single, Some(60.5));
+        assert!(truncated.fit.truncated, "anchor: truncates at 60.5");
+        assert!(truncated.size.width <= 60.0);
+        assert_eq!(
+            second_request_at_laid_out_width(&system, text, &single, 60.5),
+            0
+        );
+
+        let two_lines = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        let truncated = fresh(&system, text, &two_lines, Some(80.5));
+        assert!(
+            truncated.fit.truncated,
+            "anchor: truncates to two lines at 80.5"
+        );
+        assert_eq!(
+            second_request_at_laid_out_width(&system, text, &two_lines, 80.5),
+            0
+        );
+    }
+
+    #[test]
+    fn wrapped_right_to_left_text_has_no_alias() {
+        let system = system();
+        let style = TextStyle::default();
+        let text = [HEBREW; 8].join(" ");
+        let wrapped = fresh(&system, &text, &style, Some(120.0));
+        assert!(
+            wrapped.fit.wrapped && wrapped.fit.rtl,
+            "anchor: rtl text wraps at 120"
+        );
+        // cosmic-text anchors right-to-left lines at the wrap width, so its
+        // glyph positions depend on it: never another width's shape.
+        assert_eq!(wrapped.laid_out_alias(&style, 120.0), None);
+        let cache = ShapedTextCache::new();
+        let _ = shape_cached(&system, &cache, &text, &style, Some(120.0), 1.0);
+        assert_eq!(cache.len(), 1);
+    }
+
+    /// Text whose unwrapped width lies strictly inside `(lo, hi)`: tiny
+    /// glyphs, one `i` at a time (ported from F2's render-cache test).
+    fn calibrated_wrap_text(system: &Mutex<TextSystem>, lo: f32, hi: f32) -> (TextStyle, String) {
+        let raw_width = |style: &TextStyle, text: &str| -> f32 {
+            let buffer = lock_text_system(system).create_buffer(text, style, None);
+            let run = buffer.buffer().layout_runs().next().map(|run| run.line_w);
+            run.expect("one layout run")
+        };
+        let mut style = TextStyle {
+            font_size: 2.0,
+            ..Default::default()
+        };
+        let step = raw_width(&style, "ii") - raw_width(&style, "i");
+        assert!(step > 0.0, "calibration glyph must advance");
+        let max_step = (hi - lo) * 0.7;
+        if step > max_step {
+            style.font_size *= max_step / step;
+        }
+        let mut prefix = String::from("i");
+        loop {
+            let text = format!("{prefix} end");
+            let total = raw_width(&style, &text);
+            if total > lo {
+                assert!(total < hi, "overshot ({lo}, {hi}): {total}");
+                return (style, text);
+            }
+            prefix.push('i');
+            assert!(prefix.len() < 10_000, "calibration runaway");
+        }
+    }
+
+    /// F2, kept: painted line breaks at each width match that width's own
+    /// fresh shape, whichever width came first.
+    #[test]
+    fn wrapping_matches_a_fresh_shape_in_either_order() {
+        let system = system();
+        let (style, text) = calibrated_wrap_text(&system, 101.65, 102.35);
+        let lines = |width: f32| fresh(&system, &text, &style, Some(width)).glyph_runs.len();
+        assert_eq!(lines(101.0), 2, "anchor: two lines at 101");
+        assert_eq!(lines(103.0), 1, "anchor: one line at 103");
+
+        for order in [
+            [103.0_f32, 101.6, 102.4, 101.0],
+            [101.0, 102.4, 101.6, 103.0],
+        ] {
+            let cache = ShapedTextCache::new();
+            for width in order {
+                let served = shape_cached(&system, &cache, &text, &style, Some(width), 1.0);
+                assert_same_layout(
+                    &served,
+                    &fresh(&system, &text, &style, Some(width)),
+                    &format!("{width} in {order:?}"),
+                );
+            }
+        }
+    }
+}

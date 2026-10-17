@@ -26,12 +26,11 @@ use lru::LruCache;
 
 use crate::graphic::{GraphicFit, GraphicQuality};
 use crate::layout::{EdgeInsets, Rect, Size, Transform2D};
-use crate::style::TextStyle;
-use crate::text::{GlyphRasterCache, RasterizedGlyph, TextBufferCache, TextSystem};
+use crate::text::{GlyphRasterCache, RasterizedGlyph, ShapedTextCache, TextSystem};
 
 use super::types::{LineAAVertex, PathAAVertex, RoundedRectVertex, UnifiedVertex};
 use super::unified_atlas::{AtlasGlyph, UnifiedAtlas};
-use crate::render::{GroupEffect, Primitive, ShaderId, StaticGraphicPrimitive, TextPrimitive};
+use crate::render::{GroupEffect, Primitive, ShaderId, StaticGraphicPrimitive};
 
 mod atlas;
 mod batch_sort;
@@ -576,18 +575,9 @@ pub struct UnifiedRenderer {
     /// CPU-side glyph rasterization cache (Tier 2).
     /// Stores rasterized glyphs to avoid re-rasterization on atlas eviction.
     raster_cache: GlyphRasterCache,
-    /// Cache for shaped text buffers (Tier 1).
-    /// Avoids re-shaping unchanged text.
-    text_buffer_cache: Arc<TextBufferCache>,
-    /// Per-frame snapshot of `TextSystem::version`, hashed into every
-    /// `TextBufferCache` key (audit F3). A font loaded after first
-    /// paint bumps the version; from the next frame on, every shaped
-    /// entry from the older font db is unreachable (a new face can
-    /// change fallback resolution for already-cached strings), so the
-    /// renderer re-shapes instead of serving stale glyphs. Refreshed
-    /// once at the top of `render_source_v2` — one mutex lock per
-    /// frame keeps the per-primitive cache-hit path lock-free.
-    font_db_version: u64,
+    /// The shared shaped-text cache (the `TextSystem`'s), looked up by
+    /// atlas preparation and tessellation through `shaped_text_for`.
+    shaped_text_cache: Arc<ShapedTextCache>,
     /// Reused vertex scratch buffer for tessellation.
     scratch_vertices: Vec<UnifiedVertex>,
     /// Reused rounded-rect vertex scratch buffer for tessellation.
@@ -1263,31 +1253,6 @@ pub(super) fn depth_state_for_variant(
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
     }
-}
-
-fn scaled_text_style_and_width(
-    text: &TextPrimitive,
-    scale_factor: f32,
-) -> (TextStyle, Option<f32>) {
-    // C1 Phase 5(Text): the primitive stores style + max_width in LOCAL
-    // CSS points. Combine the per-primitive transform's scale with the
-    // device scale_factor so the shaper rasterizes at the correct
-    // physical glyph size.
-    //
-    // The primitive's style is `Arc<TextStyle>`; the renderer needs a
-    // local `TextStyle` value with `font_size`/`letter_spacing` rescaled
-    // for the shaper, so deep-clone the inner style here. Repeat callers
-    // hit the upstream text-shape cache and bypass this site entirely on
-    // cache hits.
-    let effective_scale = text.transform.scale_factor() * scale_factor;
-    (
-        TextStyle {
-            font_size: text.style.font_size * effective_scale,
-            letter_spacing: text.style.letter_spacing * effective_scale,
-            ..(*text.style).clone()
-        },
-        text.max_width.map(|width| width * effective_scale),
-    )
 }
 
 fn clamp_image_source_rect(source: Rect, document_size: Size) -> Rect {

@@ -126,16 +126,10 @@ impl UnifiedRenderer {
             uniform_bind_group: unified.uniform_bind_group,
             uniform_bind_group_layout: unified.uniform_bind_group_layout,
             raster_cache: GlyphRasterCache::new(),
-            // One process-wide shaped-text cache, pulled off the shared
-            // TextSystem (audit C8): strings shaped during layout on the
-            // producer thread are tessellation HITS here, and multiple
-            // windows' renderers stop re-shaping each other's strings.
-            text_buffer_cache: shaped_text_cache,
+            // The TextSystem's shaped-text cache: strings layout shaped are
+            // render hits at scale 1, and every window's renderer shares it.
+            shaped_text_cache,
             text_system,
-            // Re-snapshotted at the top of every frame (F3); 0 matches
-            // a fresh TextSystem and is corrected on first render
-            // regardless.
-            font_db_version: 0,
             scratch_vertices: Vec::with_capacity(Self::INITIAL_VERTEX_CAPACITY),
             scratch_rounded_rect_vertices: Vec::with_capacity(Self::INITIAL_VERTEX_CAPACITY),
             scratch_line_aa_vertices: Vec::with_capacity(Self::INITIAL_VERTEX_CAPACITY),
