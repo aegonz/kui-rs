@@ -1,22 +1,24 @@
-//! `kui-canary`: run the V0 replica and canary scenes and check their reports.
+//! `kui-canary`: run the replica and canary scenes and check their reports.
 //!
-//! The slim canary builds RS-01 to RS-03 with T1 and T3. The RS-05 cold tier
-//! (`t1-cold`) and the headless GPU tier (`t2`) keep their subcommands but
-//! refuse to run, and `t1`/`t3` refuse scenes the registry does not build.
+//! T1 runs the built frame-loop scenes offscreen; `t1-cold` runs RS-05's
+//! transitions in fresh processes (hidden `t1-cold-child` children); T3
+//! opens real windows (owner-run). Scenes, scripts and tiers not built yet
+//! refuse with one message.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use kui_canary::report::{
     CanaryRunReport, ColdTierReport, ProfileName, parse_canary_report, parse_cold_report,
-    write_canary_report,
+    write_canary_report, write_cold_report,
 };
 use kui_canary::scene::{ColdTransition, SceneConfig, SceneId, T3Script};
 use kui_canary::scenes::{OFFSCREEN_SCENES, build_scene};
 use kui_canary::t1::run_t1;
+use kui_canary::t1_cold::{BUILT_TRANSITIONS, run_cold_child, run_cold_tier, sample_line};
 use kui_canary::t3::{T3Config, run_t3};
 use kui_canary::weights::ReplicaWeights;
 use tracing_subscriber::EnvFilter;
@@ -56,7 +58,7 @@ enum Command {
         #[arg(long, default_value = "target/canary")]
         out_dir: PathBuf,
     },
-    /// T1 cold tier (RS-05): K fresh processes per transition (not built in the slim canary).
+    /// T1 cold tier (RS-05): K fresh processes per transition; the report gates on the max.
     T1Cold {
         /// `all`, or comma-separated transitions.
         #[arg(long, default_value = "all")]
@@ -67,6 +69,13 @@ enum Command {
         /// Report directory.
         #[arg(long, default_value = "target/canary")]
         out_dir: PathBuf,
+    },
+    /// One RS-05 transition in this process: the `t1-cold` tier's child.
+    #[command(hide = true)]
+    T1ColdChild {
+        /// The transition.
+        #[arg(long)]
+        transition: String,
     },
     /// T2: headless GPU at 3024x1964 (not built in the slim canary).
     T2 {
@@ -143,6 +152,7 @@ fn main() -> Result<()> {
             runs,
             out_dir,
         } => t1_cold(&transition, runs, &out_dir),
+        Command::T1ColdChild { transition } => t1_cold_child(&transition),
         Command::T2 { scene, out_dir } => t2(&scene, &out_dir),
         Command::T3 {
             script,
@@ -165,33 +175,38 @@ fn main() -> Result<()> {
     }
 }
 
-/// Whether the registry builds `id` (RS-05's process tier is not built either).
+/// Whether the registry builds `id` as a frame-loop scene (RS-05 runs only
+/// as `t1-cold`'s fresh processes).
 fn is_built(id: SceneId) -> bool {
     OFFSCREEN_SCENES.contains(&id)
 }
 
-/// The `list` suffix of an unbuilt scene or script.
+/// The `list` suffix of a scene that `t1` and `t3` do not run.
 fn built_marker(id: SceneId) -> String {
     if is_built(id) {
         String::new()
+    } else if id == SceneId::Rs05 {
+        " (fresh processes: `t1-cold`)".to_owned()
     } else {
         format!(" ({NOT_BUILT})")
     }
 }
 
-/// Refuse a scene the slim canary does not build.
+/// Refuse a scene `t1` and `t3` cannot run.
 fn ensure_built(id: SceneId) -> Result<()> {
     if is_built(id) {
         return Ok(());
     }
-    let tier = if id == SceneId::Rs05 {
-        " (the fresh-process `t1-cold` tier)"
-    } else {
-        ""
-    };
+    if id == SceneId::Rs05 {
+        bail!(
+            "{} {} has no frame loop: run its fresh processes with `kui-canary t1-cold`",
+            id.code(),
+            id.name()
+        );
+    }
     let built: Vec<&str> = OFFSCREEN_SCENES.iter().map(|id| id.short()).collect();
     bail!(
-        "{} {}{tier} is {NOT_BUILT}; built scenes: {}",
+        "{} {} is {NOT_BUILT}; built scenes: {}",
         id.code(),
         id.name(),
         built.join(", ")
@@ -219,9 +234,14 @@ fn list() {
             built_marker(script.scene())
         );
     }
-    println!("cold transitions (RS-05 `t1-cold`, {NOT_BUILT}):");
+    println!("cold transitions (RS-05 `t1-cold`):");
     for transition in ColdTransition::ALL {
-        println!("  {}", transition.name());
+        let marker = if BUILT_TRANSITIONS.contains(&transition) {
+            String::new()
+        } else {
+            format!(" ({NOT_BUILT})")
+        };
+        println!("  {}{marker}", transition.name());
     }
 }
 
@@ -255,26 +275,58 @@ fn t1(selector: &str, frames: Option<u64>, out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Every transition `selector` names; `all` is every built one, and an
+/// unbuilt name refuses the whole selection before any child runs.
 fn transitions(selector: &str) -> Result<Vec<ColdTransition>> {
     if selector == "all" {
-        return Ok(ColdTransition::ALL.to_vec());
+        return Ok(BUILT_TRANSITIONS.to_vec());
     }
     selector
         .split(',')
         .map(|part| {
-            ColdTransition::parse(part).with_context(|| format!("unknown transition `{part}`"))
+            let transition = ColdTransition::parse(part)
+                .with_context(|| format!("unknown transition `{part}`"))?;
+            ensure!(
+                BUILT_TRANSITIONS.contains(&transition),
+                "{} transition {} is {NOT_BUILT}",
+                SceneId::Rs05.code(),
+                transition.name()
+            );
+            Ok(transition)
         })
         .collect()
 }
 
-/// RS-05's fresh-process tier: the arguments are checked, the tier refuses.
-fn t1_cold(selector: &str, _runs: u32, _out_dir: &Path) -> Result<()> {
-    transitions(selector)?;
-    bail!(
-        "{} {} (the fresh-process `t1-cold` tier) is {NOT_BUILT}",
-        SceneId::Rs05.code(),
-        SceneId::Rs05.name()
-    )
+/// RS-05's fresh-process tier: `runs` child processes per transition.
+fn t1_cold(selector: &str, runs: u32, out_dir: &Path) -> Result<()> {
+    let selected = transitions(selector)?;
+    let exe = std::env::current_exe().context("locating kui-canary for the cold children")?;
+    std::fs::create_dir_all(out_dir)?;
+    let weights = ReplicaWeights::calibrated();
+    for transition in selected {
+        let report = run_cold_tier(&exe, transition, runs, &weights)?;
+        let path = out_dir.join(format!("t1cold-{}.json", transition.name()));
+        write_cold_report(&path, &report)?;
+        eprintln!(
+            "kui-canary: {} {}: max {} ns, median {} ns over {} processes -> {}",
+            SceneId::Rs05.code(),
+            transition.name(),
+            report.total_ns.max,
+            report.total_ns.p50,
+            report.runs,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// One transition in this process; the tagged sample goes to stdout.
+fn t1_cold_child(transition: &str) -> Result<()> {
+    let transition = ColdTransition::parse(transition)
+        .with_context(|| format!("unknown transition `{transition}`"))?;
+    let sample = run_cold_child(transition, &ReplicaWeights::calibrated())?;
+    println!("{}", sample_line(&sample)?);
+    Ok(())
 }
 
 /// The headless GPU tier refuses in every build, `gpu-timing` included.
