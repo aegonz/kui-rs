@@ -52,6 +52,8 @@ pub mod pixels;
 pub mod golden_corpus;
 #[cfg(feature = "pixels")]
 pub mod goldens;
+#[cfg(feature = "pixels")]
+pub mod oracle;
 
 pub mod fonts;
 mod internal;

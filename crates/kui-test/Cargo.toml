@@ -18,7 +18,7 @@ default = []
 # Opt-in software-rasterized pixel rendering via wgpu's fallback adapter.
 # Mirrors Chromium's content_shell model: most tests run against the in-memory
 # primitive list; pixel-level tests opt in to a wgpu device + off-screen texture.
-pixels = ["dep:wgpu", "dep:image", "dep:pollster"]
+pixels = ["dep:wgpu", "dep:image", "dep:pollster", "dep:resvg"]
 # Pass through the upstream `kui/metrics` feature so tests can opt in to
 # `kui::metrics::collect_metrics()` to verify per-frame counters (draw
 # calls, primitive count, etc.) without forcing the cost on every test.
@@ -38,3 +38,4 @@ tracing.workspace = true
 wgpu = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
+resvg = { workspace = true, optional = true }
