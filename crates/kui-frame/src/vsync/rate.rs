@@ -14,9 +14,9 @@ use std::time::Duration;
 /// Lowest native rate KUI accepts from a display report, in Hz.
 pub const MIN_NATIVE_HZ: u16 = 1;
 
-/// Highest native rate KUI accepts from a display report, in Hz. It matches
-/// `vsync::MIN_PERIOD` (1 ms).
-pub const MAX_NATIVE_HZ: u16 = 1000;
+/// Highest native rate KUI accepts from a display report, in Hz: 400, the
+/// rate of `vsync::MIN_PERIOD` (2.5 ms).
+pub const MAX_NATIVE_HZ: u16 = 400;
 
 /// The precision of a native-period reading, as a divisor of T: T/1024.
 ///
@@ -85,7 +85,7 @@ pub fn period_of_hz(hz: u16) -> Duration {
 }
 
 /// `seconds` as an exact period, when it is one a display could have:
-/// 1/[`MAX_NATIVE_HZ`] (1 ms) to 1/[`MIN_NATIVE_HZ`] (1 s).
+/// 1/[`MAX_NATIVE_HZ`] (2.5 ms) to 1/[`MIN_NATIVE_HZ`] (1 s).
 pub(crate) fn period_from_secs(seconds: f64) -> Option<Duration> {
     let (shortest, longest) = (
         1.0 / f64::from(MAX_NATIVE_HZ),
@@ -278,7 +278,7 @@ impl RateFollower {
     /// Returns the request to re-apply when the whole-Hz maximum changed
     /// (the window moved to another display, or the OS changed the display's
     /// maximum), and `None` otherwise, including for a `duration` that is
-    /// undefined or outside 1 ms to 1 s, which changes nothing.
+    /// undefined or outside 2.5 ms to 1 s, which changes nothing.
     pub fn observe_duration(&self, duration_s: f64) -> Option<RateRequest> {
         let period = period_from_secs(duration_s)?;
         let seen = native_hz_from_duration(duration_s)?;
@@ -633,8 +633,11 @@ mod tests {
         assert_eq!(native_hz_from_screen(0), None);
         assert_eq!(native_hz_from_screen(-1), None);
         assert_eq!(native_hz_from_screen(100_000), None);
-        assert_eq!(native_hz_from_screen(1000), Some(MAX_NATIVE_HZ));
-        assert_eq!(native_hz_from_screen(1001), None);
+        assert_eq!(native_hz_from_screen(400), Some(MAX_NATIVE_HZ));
+        assert_eq!(native_hz_from_screen(401), None);
+        assert_eq!(native_hz_from_duration(1.0 / 500.0), None);
+        // The ceiling and the period floor are one number.
+        assert_eq!(period_of_hz(MAX_NATIVE_HZ), crate::vsync::MIN_PERIOD);
         assert_eq!(period_of_hz(120), Duration::from_nanos(8_333_333));
         assert_eq!(period_of_hz(240), Duration::from_nanos(4_166_667));
         assert_eq!(

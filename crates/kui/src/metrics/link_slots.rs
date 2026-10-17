@@ -35,7 +35,7 @@ use serde::Serialize;
 pub const SLOT_CLOSE_LAG: u64 = 2;
 
 /// Grid period used when a caller supplies a period below kui-frame's
-/// `MIN_PERIOD` (1 ms): kui-frame's 120 Hz default, so the accountant and
+/// `MIN_PERIOD` (2.5 ms): kui-frame's 120 Hz default, so the accountant and
 /// the scheduler share one floor and one fallback.
 pub const DEFAULT_SLOT_PERIOD: Duration = kui_frame::vsync::DEFAULT_PERIOD;
 
@@ -102,7 +102,7 @@ pub struct LinkSlotAccountant {
 
 impl LinkSlotAccountant {
     /// An accountant with a `period` grid. A period below kui-frame's
-    /// `MIN_PERIOD` (1 ms) falls back to [`DEFAULT_SLOT_PERIOD`].
+    /// `MIN_PERIOD` (2.5 ms) falls back to [`DEFAULT_SLOT_PERIOD`].
     pub fn new(period: Duration) -> Self {
         Self {
             period: sanitize_period(period),

@@ -153,8 +153,14 @@ pub trait VsyncSource: Send {
     fn set_period(&mut self, _period: Duration) {}
 }
 
-/// Floor for any refresh period: a shorter one is a corrupt monitor report.
-pub const MIN_PERIOD: Duration = Duration::from_millis(1);
+/// Floor for any refresh period: 2.5 ms, the 400 Hz ceiling
+/// ([`rate::MAX_NATIVE_HZ`]).
+///
+/// ADR-046 decision 31 certifies 60 to 240 Hz; a shorter period is no
+/// display KUI supports, so it is taken for a corrupt report. It keeps T
+/// above m + h + a, so every stage budget is positive
+/// ([`crate::StageBudgets::for_period`]).
+pub const MIN_PERIOD: Duration = Duration::from_micros(2_500);
 
 /// Period used when a caller supplies one below [`MIN_PERIOD`] (120 Hz).
 pub const DEFAULT_PERIOD: Duration = Duration::from_nanos(8_333_333);
@@ -358,7 +364,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        DEFAULT_PERIOD, DeadlineGrid, LinkSink, LinkTick, VsyncKind, VsyncSource, sanitize_period,
+        DEFAULT_PERIOD, DeadlineGrid, LinkSink, LinkTick, MIN_PERIOD, VsyncKind, VsyncSource,
+        sanitize_period,
     };
 
     #[derive(Default)]
@@ -377,9 +384,15 @@ mod tests {
     }
 
     #[test]
-    fn periods_below_a_millisecond_fall_back_to_120_hz() {
+    fn periods_below_the_400_hz_ceiling_fall_back_to_120_hz() {
+        assert_eq!(MIN_PERIOD, Duration::from_micros(2_500));
         assert_eq!(sanitize_period(Duration::ZERO), DEFAULT_PERIOD);
         assert_eq!(sanitize_period(Duration::from_micros(999)), DEFAULT_PERIOD);
+        assert_eq!(
+            sanitize_period(Duration::from_nanos(2_499_999)),
+            DEFAULT_PERIOD
+        );
+        assert_eq!(sanitize_period(MIN_PERIOD), MIN_PERIOD);
         let sixty = Duration::from_nanos(16_666_667);
         assert_eq!(sanitize_period(sixty), sixty);
     }

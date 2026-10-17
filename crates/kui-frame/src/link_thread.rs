@@ -703,7 +703,7 @@ mod tests {
         let thread = LinkThread::spawn("kui-link-test-drop");
         let log = Arc::new(Log::default());
         let handle = thread.register(
-            Box::new(DeadlineGrid::new(Duration::from_millis(2), log.clone())),
+            Box::new(DeadlineGrid::new(crate::vsync::MIN_PERIOD, log.clone())),
             log.clone(),
         );
         handle.start();
@@ -872,7 +872,7 @@ mod qos_tests {
     fn grid_ticks_arrive_on_a_user_interactive_thread() {
         let (tx, rx) = mpsc::channel();
         let probe: Arc<dyn LinkSink> = Arc::new(QosProbe(Mutex::new(Some(tx))));
-        let grid = DeadlineGrid::new(Duration::from_millis(2), Arc::clone(&probe));
+        let grid = DeadlineGrid::new(crate::vsync::MIN_PERIOD, Arc::clone(&probe));
         let thread = LinkThread::spawn("kui-link-test-qos");
         let handle = thread.register(Box::new(grid), probe);
         handle.start();
