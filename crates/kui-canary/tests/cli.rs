@@ -1,15 +1,16 @@
-//! The kui-canary binary: listing, T1 reports, slim-canary refusals and report checks.
+//! The kui-canary binary: listing, T1 and cold-tier reports, refusals and report checks.
 //!
-//! The slim canary builds RS-01 to RS-03 only, so the plan's fresh-process
-//! cold-tier test (RS-05) becomes a refusal test, a short RS-01 T1 run gives
-//! `check` a real run report, and a library-written cold-tier report covers
-//! `check`'s cold-tier path.
+//! RS-05 runs as fresh processes (`t1-cold` spawns hidden `t1-cold-child`
+//! processes), so its tests run the binary twice over.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use kui_canary::report::{ColdSample, ColdTierReport, parse_canary_report, write_cold_report};
+use kui_canary::report::{
+    ColdSample, ColdTierReport, parse_canary_report, parse_cold_report, write_cold_report,
+};
 use kui_canary::scene::{ColdTransition, SceneId, Tier};
+use kui_canary::t1_cold::{COLD_SAMPLE_PREFIX, parse_child_sample};
 use kui_canary::weights::ReplicaWeights;
 use kui_perf_harness::ReportContext;
 use kui_perf_schema::DriverMode;
@@ -76,9 +77,17 @@ fn list_prints_every_scene_script_and_transition() {
     ] {
         assert!(!line(built).contains(NOT_BUILT), "{built} marked unbuilt");
     }
-    for unbuilt in ["canary_table_100k", "replica_cold_first_use", "table_wheel"] {
+    for unbuilt in ["canary_table_100k", "table_wheel", "atlas_growth"] {
         assert!(line(unbuilt).contains(NOT_BUILT), "{unbuilt} not marked");
     }
+    assert!(
+        line("replica_cold_first_use").contains("t1-cold"),
+        "RS-05 points at its process tier"
+    );
+    assert!(
+        !line("cold_pipelines").contains(NOT_BUILT),
+        "cold_pipelines is built"
+    );
 }
 
 #[test]
@@ -182,7 +191,7 @@ fn a_terminal_run_honours_no_color() {
 #[test]
 fn t1_refuses_scenes_the_slim_canary_does_not_build() {
     let dir = scratch("cli-t1-unbuilt");
-    for scene in ["rs05", "rs07", "rs01,rs04"] {
+    for scene in ["rs07", "rs01,rs04"] {
         let output = canary()
             .args(["t1", "--scene", scene, "--frames", "1", "--out-dir"])
             .arg(&dir)
@@ -190,17 +199,28 @@ fn t1_refuses_scenes_the_slim_canary_does_not_build() {
             .expect("run t1");
         assert_refused(&output, scene);
     }
+    let rs05 = canary()
+        .args(["t1", "--scene", "rs05", "--frames", "1", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("run t1");
+    assert!(!rs05.status.success(), "RS-05 ran as a frame loop");
+    let stderr = stderr_of(&rs05);
+    assert!(
+        stderr.contains("t1-cold"),
+        "RS-05's refusal names its tier:\n{stderr}"
+    );
     assert!(is_empty(&dir), "a refused selection still ran a scene");
 }
 
 #[test]
-fn the_cold_tier_and_t2_are_not_built_in_the_slim_canary() {
+fn unbuilt_cold_transitions_and_t2_are_refused() {
     let dir = scratch("cli-cold");
     let cold = canary()
         .args([
             "t1-cold",
             "--transition",
-            "cjk_symbol_switch",
+            "cold_pipelines,cjk_symbol_switch",
             "--runs",
             "2",
             "--out-dir",
@@ -208,7 +228,7 @@ fn the_cold_tier_and_t2_are_not_built_in_the_slim_canary() {
         .arg(&dir)
         .output()
         .expect("run t1-cold");
-    assert_refused(&cold, "t1-cold");
+    assert_refused(&cold, "t1-cold cjk_symbol_switch");
     let t2 = canary()
         .args(["t2", "--out-dir"])
         .arg(&dir)
@@ -216,6 +236,52 @@ fn the_cold_tier_and_t2_are_not_built_in_the_slim_canary() {
         .expect("run t2");
     assert_refused(&t2, "t2");
     assert!(is_empty(&dir), "a refused tier wrote a report");
+}
+
+#[test]
+fn t1_cold_writes_a_report_that_check_accepts() {
+    let dir = scratch("cli-t1-cold");
+    let output = canary()
+        .args([
+            "t1-cold",
+            "--transition",
+            "cold_pipelines",
+            "--runs",
+            "2",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .output()
+        .expect("run t1-cold");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let text = std::fs::read_to_string(dir.join("t1cold-cold_pipelines.json")).expect("report");
+    let report = parse_cold_report(&text).expect("a valid cold report");
+    assert_eq!(report.transition, ColdTransition::ColdPipelines);
+    assert_eq!(report.runs, 2);
+    assert!(report.total_ns.max > 0);
+    let check = canary()
+        .args(["check", "--dir"])
+        .arg(&dir)
+        .status()
+        .expect("run check");
+    assert!(check.success());
+}
+
+#[test]
+fn the_cold_child_prints_one_tagged_sample() {
+    let output = canary()
+        .args(["t1-cold-child", "--transition", "cold_pipelines"])
+        .output()
+        .expect("run the child");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    let tagged = stdout
+        .lines()
+        .filter(|line| line.starts_with(COLD_SAMPLE_PREFIX))
+        .count();
+    assert_eq!(tagged, 1, "{stdout}");
+    let sample = parse_child_sample(&stdout).expect("a sample");
+    assert_eq!(sample.transition, ColdTransition::ColdPipelines);
 }
 
 #[test]
