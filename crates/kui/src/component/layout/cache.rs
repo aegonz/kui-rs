@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::layout::{BoxConstraints, Size};
 
 /// Process-wide aggregate of per-element layout-cache hits across every
-/// `LifecycleElement`. Mirrors `text::shape_cache::ShapeCache::hit_count`:
+/// `LifecycleElement`. Mirrors `text::ShapedTextCache::hit_count`:
 /// always-on (no feature gate), so kui-test regression tests can read it
 /// without the `metrics` feature enabled. The optional `metrics`
 /// feature additionally bumps
