@@ -13,6 +13,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kui_frame::vsync::rate::NATIVE_PERIOD_PRECISION_DIVISOR;
 use kui_frame::{ActivityState, Clock, FrameDemand, Lane, Produce};
 use wgpu::PresentMode;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
@@ -618,16 +619,29 @@ pub(super) const fn full_damage_to_ride(
 /// about (S-05). The first period is only recorded: the host read the
 /// display at `create_window`. It compares link readings with link
 /// readings, since NSScreen's interval, the view link's `duration` and
-/// CoreVideo's nominal period can differ by nanoseconds on one mode. The
-/// exact compare is correct because the link's period is
-/// hysteresis-stable at the source: the view link's `RateFollower` holds
-/// it bit-identical within T/1024, so it moves only with the display or
-/// its mode.
+/// CoreVideo's nominal period can differ by nanoseconds on one mode.
+///
+/// A reading within T/1024 ([`NATIVE_PERIOD_PRECISION_DIVISOR`]) of the
+/// recorded one is the same mode, and leaves the record as it is: the
+/// scheduler holds the same readings the same way. The view link's
+/// `RateFollower` keeps its reading bit-identical within that bound, but
+/// a follower that holds no reading (a display above 400 Hz, whose every
+/// `duration` is out of range) leaves the tick its cadence, a difference
+/// of two stamps on the 41.67 ns host-time grid, which can move by a grid
+/// step from one tick to the next. An exact compare would then send the
+/// host a re-read of the display on most ticks. A 60 to 59.94 Hz move
+/// (16,667 ns, past T/1024 = 16,276 ns) is still a change.
 fn native_period_changed(reported: &mut Option<Duration>, native_period: Duration) -> bool {
-    if *reported == Some(native_period) {
+    let Some(held) = *reported else {
+        *reported = Some(native_period);
+        return false;
+    };
+    let held = held.as_nanos();
+    if native_period.as_nanos().abs_diff(held) <= held / NATIVE_PERIOD_PRECISION_DIVISOR {
         return false;
     }
-    reported.replace(native_period).is_some()
+    *reported = Some(native_period);
+    true
 }
 
 /// Instants a frame step captures for the UI stages of one produced frame.
@@ -723,17 +737,25 @@ mod tests {
     #[test]
     fn a_native_period_change_is_reported_once() {
         // S-05: the link ticks at 120 Hz, the panel is set to a fixed
-        // 60 Hz, then back. The first tick only records the period (the
-        // host read the display at create_window); each change is
-        // reported on its first tick, and only then.
+        // 60 Hz, then to 59.94 Hz, then back. The first tick only records
+        // the period (the host read the display at create_window); each
+        // change is reported on its first tick, and only then. A reading
+        // one host tick (41 ns) off the one reported is the same mode: a
+        // link with no held native period reports its cadence, which
+        // wobbles by that much from tick to tick.
         let t120 = Duration::from_nanos(8_333_333);
         let t60 = Duration::from_nanos(16_666_666);
+        let t60_wobble = t60 + Duration::from_nanos(41);
+        let t59_94 = Duration::from_nanos(16_683_333);
         let mut reported = None;
-        let reports: Vec<bool> = [t120, t120, t60, t60, t60, t120, t120]
+        let reports: Vec<bool> = [t120, t120, t60, t60_wobble, t60, t59_94, t59_94, t120, t120]
             .into_iter()
             .map(|native_period| native_period_changed(&mut reported, native_period))
             .collect();
-        assert_eq!(reports, [false, false, true, false, false, true, false]);
+        assert_eq!(
+            reports,
+            [false, false, true, false, false, true, false, true, false]
+        );
         assert_eq!(reported, Some(t120));
     }
 
