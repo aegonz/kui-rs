@@ -217,7 +217,7 @@ impl UnifiedRenderer {
         let shaped_text = if let Some(cached) = self.text_buffer_cache.get(cache_key) {
             cached
         } else {
-            let mut text_system = self.text_system.lock().unwrap();
+            let mut text_system = crate::text::lock_text_system(&self.text_system);
             let buffer = text_system.create_buffer(&text.content, &scaled_style, scaled_max_width);
             drop(text_system);
             let shaped = Arc::new(ShapedText::from_buffer(&buffer));
@@ -245,7 +245,7 @@ impl UnifiedRenderer {
         let (base_x, base_y) =
             TextRasterizationPolicy::for_scale_factor(scale_factor).place_origin(origin);
 
-        let mut text_system = self.text_system.lock().unwrap();
+        let mut text_system = crate::text::lock_text_system(&self.text_system);
         for run in &shaped_text.glyph_runs {
             for glyph in &run.glyphs {
                 let physical = glyph.physical((base_x, base_y + run.line_y));

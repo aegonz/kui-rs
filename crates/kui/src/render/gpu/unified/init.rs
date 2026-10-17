@@ -89,7 +89,7 @@ impl UnifiedRenderer {
         let frame_arena_pool = frame_arena_pool::BufferPool::new(device.clone());
         #[cfg(feature = "gpu-timing")]
         let gpu_pass_timer = super::super::gpu_pass_timer::GpuPassTimer::new(&device);
-        let shaped_text_cache = text_system.lock().unwrap().shaped_text_cache();
+        let shaped_text_cache = crate::text::lock_text_system(&text_system).shaped_text_cache();
 
         Self {
             device,

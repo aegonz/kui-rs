@@ -228,6 +228,7 @@ impl TextBuffer {
         style: &TextStyle,
         max_width: Option<f32>,
     ) -> Self {
+        crate::text::note_shape();
         let display_text = match max_width.filter(|width| width.is_finite()) {
             Some(width) if style.overflow == TextOverflow::Ellipsis && style.max_lines == 1 => {
                 ellipsize_single_line(font_system, text, style, width)
