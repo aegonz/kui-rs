@@ -2190,6 +2190,71 @@ fn a_retry_owed_after_the_link_stops_wakes_the_loop_and_a_present_ends_the_run()
     run.harness.shutdown();
 }
 
+/// H-3: a retry owed after the link has stopped wakes the loop at its own
+/// due instant while a registration waits on a later deadline: the loop
+/// arms the earlier of the two, not the registration's alone.
+#[test]
+fn a_retry_owed_before_a_registration_deadline_is_armed_first() {
+    let mut run = Manual::start(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let registration =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |info| {
+                ControlFlow::WaitUntil(info.now + Duration::from_secs(1))
+            });
+    registration.resume_at(run.now() + Duration::from_secs(1));
+    run.parked_after(parks);
+    run.steps(40);
+    let later = run
+        .link
+        .lock()
+        .armed
+        .expect("the loop waits on the registration's deadline");
+    assert!(later > run.now() + Duration::from_millis(500), "{later:?}");
+    let before = run.harness.probe().frames.len();
+    run.harness.skip_presents(4);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    // As in the link-stopped test: the pointer frame and the first two
+    // retries fail, and the third retry's failure owes the fourth 4 native
+    // periods later, after the link has stopped.
+    for retries in 1..=3 {
+        run.harness
+            .wait_until(SETTLE, |state| state.retries == retries && state.parked);
+        step_until_frames(&mut run, before + usize::try_from(retries).unwrap(), 4 * 8);
+    }
+    run.harness
+        .wait_until(SETTLE, |state| state.retries == 4 && state.parked);
+    let due = run.now() + PERIOD * 4;
+    while run.now() + Duration::from_millis(1) < due {
+        run.step_ms();
+    }
+    assert!(
+        !run.link.lock().running,
+        "the link stopped before the retry is due"
+    );
+    assert_eq!(
+        run.link.lock().armed,
+        Some(due),
+        "the loop arms the retry's due instant, not the registration's later deadline"
+    );
+    step_until_frames(&mut run, before + 4, 2 * 8);
+    let state = run.harness.probe();
+    let frames = &state.frames[before..];
+    assert_eq!(
+        frames.len(),
+        5,
+        "the retry's own deadline wakes the loop: {frames:?}"
+    );
+    assert!(
+        frames[4].at >= due && frames[4].at < due + PERIOD,
+        "the fourth retry is produced at its due instant: {frames:?}"
+    );
+    drop(registration);
+    run.harness.shutdown();
+}
+
 /// H-3: occlusion drops a retry still owed, so the occluded window takes no
 /// wake for it, and a present that was already on its way and fails after
 /// the window was covered owes none either. The exposure frame repaints
