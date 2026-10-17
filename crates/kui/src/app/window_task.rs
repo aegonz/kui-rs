@@ -12,7 +12,8 @@
 //! link thread ──tick/deadline──┐        render thread ──RETRY───────┐
 //! scheduler binding ──edges────┼──▶ WakeSlot (bits + Notify) ◀──────┘
 //!                              │    WakeSlot (stored, no wake) ◀── render
-//!                              │      thread: render cost, presented feedback
+//!                              │      thread: render cost, GPU cost sample,
+//!                              │      presented feedback
 //! WindowTask::run, per iteration:
 //!   now = clock.now()                       (the one clock sample)
 //!   events + wake bits + stored presented feedback
@@ -56,7 +57,7 @@ use wgpu::PresentMode;
 use crate::component::InputEvent;
 use crate::damage::FullDamageReason;
 use crate::event::{AppCommandTx, CoalescedWindowEventDrain, WindowEvent, WindowEventRx};
-use crate::graphics::{Compositor, WindowSurface, select_present_mode};
+use crate::graphics::{Compositor, GpuCostSample, WindowSurface, select_present_mode};
 use crate::layout::Size;
 use crate::metrics::metrics;
 use crate::text::DefaultFontFamily;
@@ -251,6 +252,10 @@ pub struct WindowTask {
     #[cfg(feature = "devtools")]
     screenshotter: Option<crate::devtools::Screenshotter>,
 
+    /// The late latch's GPU cost source, from `KUI_GPU_COST` (G-time).
+    #[cfg(feature = "devtools")]
+    gpu_cost_source: crate::devtools::GpuCostSource,
+
     /// Must remain the last field: Rust drops fields in declaration order,
     /// so every container unmount runs before the final registry drain.
     /// This also covers panic, cancellation and a never-polled run future.
@@ -424,6 +429,8 @@ impl WindowTask {
             screenshot_gpu: None,
             #[cfg(feature = "devtools")]
             screenshotter: None,
+            #[cfg(feature = "devtools")]
+            gpu_cost_source: crate::devtools::GpuCostSource::from_env(),
             #[cfg(feature = "testing")]
             probe: None,
             #[cfg(feature = "testing")]
@@ -903,19 +910,31 @@ impl WindowTask {
         // A clean step reports no `Completed`: kui-frame counts it as
         // published, so it keeps its slot and cannot spin (decision 6).
         if let StepOutcome::Published { frame_id, ui } = outcome {
-            // Decision 1: g is its budget; r is measured from the take once a
-            // frame was submitted; h and a are in kui-frame's latch reserve
+            // Decision 1: r is measured from the take once a frame was
+            // submitted; g is the render thread's GPU cost sample (G-time,
+            // `gpu_stage_cost`); h and a are in kui-frame's latch reserve
             // (latch_reserve, rule R1).
             let budgets = self.scheduler.budgets();
             self.scheduler.observe(SchedulerEvent::StageCosts {
                 u: ui,
                 r: self.wake.render_cost().unwrap_or(budgets.render),
-                g: budgets.gpu,
+                g: self.latch_gpu_cost(budgets.gpu),
             });
             self.scheduler.observe(SchedulerEvent::Completed {
                 published: Some(frame_id),
             });
         }
+    }
+
+    /// The late latch's GPU stage cost for this frame (G-time): the
+    /// render thread's sample through [`gpu_stage_cost`], or the budget
+    /// when `KUI_GPU_COST=budget` (devtools) asks for the A/B arm.
+    fn latch_gpu_cost(&self, budget: Duration) -> Duration {
+        #[cfg(feature = "devtools")]
+        if self.gpu_cost_source == crate::devtools::GpuCostSource::Budget {
+            return budget;
+        }
+        gpu_stage_cost(self.wake.gpu_cost(), budget, self.scheduler.config().period)
     }
 
     /// Arm the scheduler's deadline on the link thread. Re-arming replaces
@@ -1246,6 +1265,29 @@ fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
         || outcome.is_release_request()
 }
 
+/// The late latch's GPU stage cost while nothing is measured (before a
+/// surface's first sample, off Metal, or no sentinel waiting): the G-time
+/// spike's measured 472 µs mean from a frame's submit to the GPU starting
+/// the sentinel after it (headless M4 Pro), rounded up. An estimate for a
+/// real frame, well under the GPU budget from 60 to 240 Hz (decision 12).
+const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
+
+/// The GPU stage cost g the late latch adds for a frame (G-time).
+/// - A fresh measured cost, at most one native period: a stall longer
+///   than a period cannot be hidden by latching earlier, so the cap keeps
+///   one stall from holding the latch a period early for the estimator's
+///   whole window.
+/// - A stale ring (a sentinel waited four frames): the GPU budget, since
+///   the GPU is behind.
+/// - Nothing measured: [`UNMEASURED_GPU_COST`], never above the budget.
+fn gpu_stage_cost(sample: GpuCostSample, budget: Duration, period: Duration) -> Duration {
+    match sample {
+        GpuCostSample::Fresh(cost) => cost.min(period),
+        GpuCostSample::Stale => budget,
+        GpuCostSample::Unmeasured => UNMEASURED_GPU_COST.min(budget),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1345,5 +1387,54 @@ mod tests {
         assert_eq!(pending.geometry.logical_size, Size::new(1024.0, 768.0));
         assert_eq!(pending.geometry.physical_size(), (1536, 1152));
         assert_eq!(pending.damage_reason, FullDamageReason::Resize);
+    }
+
+    /// G-time (decision 12): a fresh cost as measured, at most one native
+    /// period; a stale ring takes the GPU budget; nothing measured takes a
+    /// constant well under the budget, never above it.
+    #[test]
+    fn the_gpu_stage_cost_follows_the_sample_and_its_cause() {
+        // The GPU budget at 120 Hz (2.5 ms) and at 400 Hz (269,232 ns),
+        // both computed with m = 1.5 ms.
+        let budget = Duration::from_micros(2_500);
+        let period = Duration::from_nanos(8_333_333);
+        let measured = Duration::from_micros(640);
+        assert_eq!(
+            gpu_stage_cost(GpuCostSample::Fresh(measured), budget, period),
+            measured
+        );
+        assert_eq!(
+            gpu_stage_cost(
+                GpuCostSample::Fresh(Duration::from_millis(40)),
+                budget,
+                period
+            ),
+            period,
+            "a stall cannot move the latch more than a period"
+        );
+        assert_eq!(
+            gpu_stage_cost(GpuCostSample::Stale, budget, period),
+            budget,
+            "a GPU four frames behind keeps the budget"
+        );
+        assert_eq!(
+            gpu_stage_cost(GpuCostSample::Unmeasured, budget, period),
+            UNMEASURED_GPU_COST,
+            "nothing measured: a constant well under the budget"
+        );
+        assert!(
+            UNMEASURED_GPU_COST * 4 < budget,
+            "well under: a fifth at 120 Hz"
+        );
+        let budget_400 = Duration::from_nanos(269_232);
+        assert_eq!(
+            gpu_stage_cost(
+                GpuCostSample::Unmeasured,
+                budget_400,
+                Duration::from_micros(2_500)
+            ),
+            budget_400,
+            "never above the budget"
+        );
     }
 }

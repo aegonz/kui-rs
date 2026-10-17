@@ -16,6 +16,8 @@
 //!   than it (2 or more distinct receipts in the previous slot) and content demand (a
 //!   lane request, a state write through the `STATE` wake) produce at the
 //!   L(k) deadline the loop arms on its link;
+//! - L(k) reserves the GPU cost the render thread last reported on the
+//!   wake slot, not the GPU budget (G-time);
 //! - while the pointer is active (an event in the previous two slots, or
 //!   its next event may land before L(k)) an animation waits for L(k), so a
 //!   pointer event at the tick renders at once in a frame that fires the
@@ -63,6 +65,7 @@ use kui::component::{
 };
 use kui::composites::{PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
+use kui::graphics::GpuCostSample;
 use kui::input::{Modifiers, MouseButton};
 use kui::layout::Size;
 use kui::scheduler::{FrameRegistration, SchedulerBinding};
@@ -72,7 +75,7 @@ use kui::{Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
     Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, LATCH_RESERVE, Lane, LinkSink, LinkTick,
-    MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock, TickArrival,
+    MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock, TickArrival, latch_reserve,
 };
 
 const PERIOD: Duration = Duration::from_millis(8);
@@ -431,7 +434,9 @@ impl Manual {
 
     /// Warm the stage-cost estimator with one published resize per slot,
     /// starting at slot 2 after mount work. The seed at PERIOD puts the
-    /// latch at the tick; warm, it is 1.9 to 3.8 ms after it.
+    /// latch at the tick; warm, it is 3.8 to 5.7 ms after it, since the
+    /// counting presenter measures no GPU cost and g is the 0.5 ms
+    /// unmeasured constant (G-time, decision 12).
     /// Call immediately after `Manual::start`; returns at slot 9's tick.
     fn warm_stage_costs(&mut self) {
         self.steps(16);
@@ -786,7 +791,7 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
 
     // An idle pointer: the animation takes each slot at its tick (slot 1's
     // frame also carries the window's startup demand). Nine slots publish
-    // enough frames to warm the estimator: L(k) is 1.9 to 3.8 ms after the tick.
+    // enough frames to warm the estimator: L(k) is 3.8 to 5.7 ms after the tick.
     run.steps(8 * 9); // slot 9's tick
     let tick = run.now();
     let state = run.harness.probe();
@@ -1251,6 +1256,43 @@ fn a_state_write_produces_through_the_state_wake() {
     // The write marks the scope on the dirty registry, which wakes the loop
     // with `STATE` and no lane: only the pending marks make it demand.
     assert_content_waits_for_the_armed_latch(&mut run, || value.set(1));
+    run.harness.shutdown();
+}
+
+/// G-time (decision 12): each published frame gives the late latch the GPU
+/// cost the render thread last reported on the wake slot, not the GPU
+/// budget. The presents are held while the estimator warms, so the render
+/// thread stores nothing over the test's render and GPU costs, and every
+/// warm sample is u + r + g = 0 + 1 + 4 ms (the loop's clock stands still
+/// inside a step). That is above the startup frame's sample, so the p95 is
+/// 5 ms. With g at its budget (2.38 ms at `PERIOD`) the warm latch would
+/// lie 1.9 to 2.8 ms after the tick instead of 1.2 ms.
+#[test]
+fn the_late_latch_reserves_the_gpu_cost_the_render_thread_reported() {
+    let mut run = Manual::start(Box::new(empty));
+    // The startup frame's costs are stored, and nothing else is on its way.
+    run.presented_count();
+    let _hold = run.harness.hold_presents();
+    let (render, gpu) = (Duration::from_millis(1), Duration::from_millis(4));
+    run.wake.note_render_cost(render);
+    run.wake.note_gpu_cost(GpuCostSample::Fresh(gpu));
+    run.warm_stage_costs();
+    run.steps(8); // slot 10's tick
+    let tick = run.now();
+    assert_eq!(run.link.lock().armed, None, "no demand before the request");
+    let before = run.harness.probe();
+    run.harness.scheduler().request_frame(Lane::Paint);
+    run.parked_after(before.parks);
+    let armed = run
+        .link
+        .lock()
+        .armed
+        .expect("the loop armed L(k) on its link");
+    assert_eq!(
+        armed.saturating_duration_since(tick),
+        PERIOD - (render + gpu + latch_reserve(LATCH_RESERVE)),
+        "L(k) = V(k+1) - (p95(u + r + g) + m + h + a), with the reported g"
+    );
     run.harness.shutdown();
 }
 
