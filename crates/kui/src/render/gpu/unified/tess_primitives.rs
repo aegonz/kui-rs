@@ -417,7 +417,7 @@ impl UnifiedRenderer {
         // Cache miss: shape the text. Glyphs are stored with RELATIVE
         // positions (origin 0,0); the actual screen position is
         // computed at render time.
-        let mut text_system = self.text_system.lock().unwrap();
+        let mut text_system = crate::text::lock_text_system(&self.text_system);
         let buffer = text_system.create_buffer(&text.content, scaled_style, scaled_max_width);
         drop(text_system);
         let shaped = Arc::new(ShapedText::from_buffer(&buffer));
@@ -486,7 +486,7 @@ impl UnifiedRenderer {
             return Some(cached);
         }
         metrics().inc_atlas_miss();
-        let mut text_system = self.text_system.lock().unwrap();
+        let mut text_system = crate::text::lock_text_system(&self.text_system);
         let rasterized = self
             .raster_cache
             .get_or_rasterize(text_system.cosmic_font_system_mut(), physical.cache_key)?;

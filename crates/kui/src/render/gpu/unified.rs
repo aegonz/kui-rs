@@ -988,13 +988,13 @@ impl UnifiedRenderer {
 
     /// Load a font from bytes.
     pub fn load_font(&mut self, data: &[u8]) -> usize {
-        let mut text_system = self.text_system.lock().unwrap();
+        let mut text_system = crate::text::lock_text_system(&self.text_system);
         text_system.load_font(data)
     }
 
     /// Load a font from a file.
     pub fn load_font_file(&mut self, path: &std::path::Path) -> std::io::Result<usize> {
-        let mut text_system = self.text_system.lock().unwrap();
+        let mut text_system = crate::text::lock_text_system(&self.text_system);
         text_system.load_font_file(path)
     }
 

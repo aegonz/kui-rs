@@ -2265,7 +2265,7 @@ impl UnifiedRenderer {
         // here keeps the per-primitive cache-hit path lock-free; a
         // load racing in mid-frame from another thread is picked up
         // at the next frame's snapshot.
-        self.font_db_version = self.text_system.lock().unwrap().version();
+        self.font_db_version = crate::text::lock_text_system(&self.text_system).version();
         self.update_viewport_uniforms(viewport);
         {
             // Atlas preparation may mutate the atlas (clear /

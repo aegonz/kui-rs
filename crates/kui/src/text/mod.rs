@@ -9,6 +9,7 @@
 //! `render::gpu::unified_atlas::UnifiedAtlas`.
 
 mod buffer_cache;
+mod counters;
 mod measurer;
 mod raster_cache;
 pub(crate) mod separators;
@@ -17,6 +18,8 @@ mod system;
 
 pub(crate) use buffer_cache::PhysicalPositionedGlyph;
 pub use buffer_cache::{CacheStats, GlyphRun, PositionedGlyph, ShapedText, TextBufferCache};
+pub use counters::TextCounters;
+pub(crate) use counters::{lock_text_system, note_shape};
 pub use measurer::{TextMeasurer, TextMetrics};
 pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub use shape_cache::{ShapeCache, ShapeKey};

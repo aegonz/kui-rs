@@ -16,6 +16,7 @@ use crate::style::TextStyle;
 use crate::text::shape_cache::{ShapeCache, ShapeKey};
 
 use super::TextSystem;
+use super::counters::lock_text_system;
 
 /// Text measurement results including baseline information.
 ///
@@ -113,7 +114,7 @@ impl TextMeasurer {
     /// the measurer just clones the `Arc` once at construction.
     pub fn from_shared(inner: Arc<Mutex<TextSystem>>) -> Self {
         let (shape_cache, shaped_text_cache) = {
-            let system = inner.lock().unwrap();
+            let system = lock_text_system(&inner);
             (system.shape_cache(), system.shaped_text_cache())
         };
         Self {
@@ -163,7 +164,7 @@ impl TextMeasurer {
             return vec![0.0];
         }
 
-        let mut system = self.inner.lock().unwrap();
+        let mut system = lock_text_system(&self.inner);
         let buffer = system.create_buffer(text, style, max_width);
         buffer.caret_offsets(text)
     }
@@ -223,7 +224,7 @@ impl TextMeasurer {
         max_width: Option<f32>,
     ) -> TextMetrics {
         let (buffer, font_db_version) = {
-            let mut system = self.inner.lock().unwrap();
+            let mut system = lock_text_system(&self.inner);
             let buffer = system.create_buffer(text, style, max_width);
             // Version read under the SAME lock that shaped, so the
             // published entry's key matches the font db it was shaped
@@ -256,19 +257,19 @@ impl TextMeasurer {
     ///
     /// Returns the number of fonts loaded from the data.
     pub fn load_font(&self, data: &[u8]) -> usize {
-        let mut system = self.inner.lock().unwrap();
+        let mut system = lock_text_system(&self.inner);
         system.load_font(data)
     }
 
     /// Load a font from a file path.
     pub fn load_font_file(&self, path: &std::path::Path) -> std::io::Result<usize> {
-        let mut system = self.inner.lock().unwrap();
+        let mut system = lock_text_system(&self.inner);
         system.load_font_file(path)
     }
 
     /// Get the current font system version.
     pub fn version(&self) -> u64 {
-        let system = self.inner.lock().unwrap();
+        let system = lock_text_system(&self.inner);
         system.version()
     }
 }
