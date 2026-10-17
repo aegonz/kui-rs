@@ -6,4 +6,4 @@ pub mod pointer;
 pub mod resize;
 mod runner;
 
-pub use runner::{PARK_MIN_PUBLISHES, PARK_THRESHOLD, T3Config, run_t3};
+pub use runner::{NO_WINDOWS_ENV, PARK_MIN_PUBLISHES, PARK_THRESHOLD, T3Config, run_t3};

@@ -11,6 +11,7 @@ use kui_canary::report::{
 };
 use kui_canary::scene::{ColdTransition, SceneId, Tier};
 use kui_canary::t1_cold::{BUILT_TRANSITIONS, COLD_SAMPLE_PREFIX, parse_child_sample};
+use kui_canary::t3::NO_WINDOWS_ENV;
 use kui_canary::weights::ReplicaWeights;
 use kui_perf_harness::ReportContext;
 use kui_perf_schema::DriverMode;
@@ -331,16 +332,17 @@ fn the_cold_child_prints_one_tagged_sample() {
 fn t3_refuses_a_script_on_an_unbuilt_scene_before_opening_a_window() {
     let dir = scratch("cli-t3-unbuilt");
     let output = canary()
-        .args(["t3", "--script", "table_wheel", "--out-dir"])
+        .args(["t3", "--script", "live_resize", "--out-dir"])
         .arg(&dir)
+        .env(NO_WINDOWS_ENV, "1")
         .output()
         .expect("run t3");
-    assert_refused(&output, "t3 table_wheel");
+    assert_refused(&output, "t3 live_resize");
     assert!(is_empty(&dir), "a refused script wrote a report");
 }
 
-/// The script is one the slim canary does not build, so this run opens no
-/// window even if the rate check is lost: the script's refusal follows it.
+/// `NO_WINDOWS_ENV` keeps this run from opening a window if the rate check
+/// is lost, whether or not `table_wheel`'s scene is built.
 #[test]
 fn t3_refuses_a_display_move_between_equal_rates_before_opening_a_window() {
     let dir = scratch("cli-t3-move");
@@ -348,6 +350,7 @@ fn t3_refuses_a_display_move_between_equal_rates_before_opening_a_window() {
         .args(["t3", "--script", "table_wheel"])
         .args(["--refresh-hz", "75", "--expect-move-to", "75", "--out-dir"])
         .arg(&dir)
+        .env(NO_WINDOWS_ENV, "1")
         .output()
         .expect("run t3");
     assert!(!output.status.success(), "a move between equal rates ran");
@@ -357,6 +360,28 @@ fn t3_refuses_a_display_move_between_equal_rates_before_opening_a_window() {
         "the rate refusal is missing from:\n{stderr}"
     );
     assert!(is_empty(&dir), "a refused move wrote a report");
+}
+
+/// `crosshair_1000` runs on a built scene, so only the variable stands
+/// between this test and a window: with the guard lost, the run opens a
+/// window for one second and this test fails on its success.
+#[test]
+fn t3_stops_before_the_first_window_when_asked() {
+    let dir = scratch("cli-t3-no-windows");
+    let output = canary()
+        .args(["t3", "--script", "crosshair_1000"])
+        .args(["--seconds", "1", "--out-dir"])
+        .arg(&dir)
+        .env(NO_WINDOWS_ENV, "1")
+        .output()
+        .expect("run t3");
+    assert!(!output.status.success(), "t3 ran with {NO_WINDOWS_ENV} set");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains(NO_WINDOWS_ENV),
+        "the guard's refusal is missing from:\n{stderr}"
+    );
+    assert!(is_empty(&dir), "a stopped run wrote a report");
 }
 
 #[test]
