@@ -717,3 +717,25 @@ fn test_metrics_noop_without_feature() {
         std::time::Duration::ZERO
     );
 }
+
+#[test]
+#[cfg(feature = "metrics")]
+fn text_counters_are_collected_and_reset() {
+    let collector = MetricsCollector::new();
+    collector.inc_shape_invocation();
+    collector.inc_shape_invocation();
+    collector.inc_text_lock_acquisition();
+
+    assert_eq!(
+        collector.collect().text,
+        crate::text::TextCounters {
+            shape_invocations: 2,
+            text_lock_acquisitions: 1,
+        }
+    );
+    collector.reset();
+    assert_eq!(
+        collector.collect().text,
+        crate::text::TextCounters::default()
+    );
+}

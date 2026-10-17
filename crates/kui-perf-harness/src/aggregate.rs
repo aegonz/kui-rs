@@ -15,8 +15,8 @@ use kui::metrics::{FrameLatencyHistogram, FrameMetrics, PresentSubmissionInterva
 use kui_perf_schema::{
     AllocTotals, AllocatorMode, AnimationTotals, AppReport, CacheTotals, CaptureIdentity,
     DeliverySection, Distribution, DriverMode, FrameBoundary, FrameTimingsSection, Instrumentation,
-    Metric, NotCapturedReason, RunConditions, SCHEMA_VERSION, calibration_id_from_env,
-    write_json_atomic,
+    Metric, NotCapturedReason, RunConditions, SCHEMA_VERSION, TextCounters,
+    calibration_id_from_env, write_json_atomic,
 };
 
 /// One frame's worth of sampled metrics.
@@ -89,6 +89,10 @@ pub struct FrameSample {
     /// Text shaping cache hits / misses.
     pub text_cache_hits: u64,
     pub text_cache_misses: u64,
+    /// Shape requests this frame (`FrameMetrics::text`).
+    pub shape_invocations: u64,
+    /// Text-lock acquisitions this frame.
+    pub text_lock_acquisitions: u64,
     /// Animation subsystem counters (A15).
     pub active_controllers: u64,
     pub animator_ticks_fired: u64,
@@ -127,6 +131,8 @@ impl FrameSample {
             atlas_misses: m.atlas_misses,
             text_cache_hits: m.text_cache_hits,
             text_cache_misses: m.text_cache_misses,
+            shape_invocations: m.text.shape_invocations,
+            text_lock_acquisitions: m.text.text_lock_acquisitions,
             active_controllers: m.active_controllers,
             animator_ticks_fired: m.animator_ticks_fired,
             tween_samples: m.tween_samples,
@@ -174,6 +180,14 @@ impl FrameSample {
         sample.text_cache_hits = per_present(current.text_cache_hits, previous.text_cache_hits)?;
         sample.text_cache_misses =
             per_present(current.text_cache_misses, previous.text_cache_misses)?;
+        sample.shape_invocations = per_present(
+            current.text.shape_invocations,
+            previous.text.shape_invocations,
+        )?;
+        sample.text_lock_acquisitions = per_present(
+            current.text.text_lock_acquisitions,
+            previous.text.text_lock_acquisitions,
+        )?;
         sample.animator_ticks_fired =
             per_present(current.animator_ticks_fired, previous.animator_ticks_fired)?;
         sample.tween_samples = per_present(current.tween_samples, previous.tween_samples)?;
@@ -369,6 +383,10 @@ pub fn aggregate_with_present_submission_metrics(
             text_hits: total(samples, |s| s.text_cache_hits),
             text_misses: total(samples, |s| s.text_cache_misses),
         },
+        text: TextCounters {
+            shape_invocations: total(samples, |s| s.shape_invocations),
+            text_lock_acquisitions: total(samples, |s| s.text_lock_acquisitions),
+        },
         animation: AnimationTotals {
             ticks: total(samples, |s| s.animator_ticks_fired),
             tween_samples: total(samples, |s| s.tween_samples),
@@ -531,12 +549,13 @@ pub fn write_timeline_csv(samples: &[FrameSample], path: &std::path::Path) -> st
          allocs,alloc_bytes,deallocs,dealloc_bytes,\
          render_primitives,render_vertices,layout_cache_hits,layout_cache_misses,\
          atlas_hits,atlas_misses,text_cache_hits,text_cache_misses,\
+         shape_invocations,text_lock_acquisitions,\
          active_controllers,animator_ticks_fired,tween_samples,simulation_evals"
     )?;
     for s in samples {
         writeln!(
             file,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.frame,
             s.wall_ns,
             s.rebuild_ns,
@@ -557,6 +576,8 @@ pub fn write_timeline_csv(samples: &[FrameSample], path: &std::path::Path) -> st
             s.atlas_misses,
             s.text_cache_hits,
             s.text_cache_misses,
+            s.shape_invocations,
+            s.text_lock_acquisitions,
             s.active_controllers,
             s.animator_ticks_fired,
             s.tween_samples,
@@ -948,5 +969,47 @@ mod tests {
         let mut saturated = kui::metrics::PresentSubmissionMetrics::default();
         saturated.saturated = true;
         assert!(saturated.checked_delta_since(&earlier).is_none());
+    }
+
+    #[test]
+    fn text_counters_total_over_the_run_and_split_per_present() {
+        let mut samples = samples();
+        for (index, sample) in samples.iter_mut().enumerate() {
+            sample.shape_invocations = 300 + index as u64;
+            sample.text_lock_acquisitions = 2;
+        }
+        let report = aggregate(
+            &test_context(DriverMode::Offscreen, AllocatorMode::Counting),
+            &samples,
+        );
+        assert_eq!(
+            report.text,
+            kui_perf_schema::TextCounters {
+                shape_invocations: 1_206,
+                text_lock_acquisitions: 8,
+            }
+        );
+
+        let counters = |shapes, locks| FrameMetrics {
+            text: kui::text::TextCounters {
+                shape_invocations: shapes,
+                text_lock_acquisitions: locks,
+            },
+            ..FrameMetrics::default()
+        };
+        let sample = FrameSample::from_cumulative_metrics_interval(
+            0,
+            Duration::from_millis(16),
+            &counters(1_300, 40),
+            &counters(1_000, 30),
+            1,
+        )
+        .expect("one submission");
+        assert_eq!(sample.shape_invocations, 300);
+        assert_eq!(sample.text_lock_acquisitions, 10);
+
+        let offscreen = FrameSample::from_metrics(0, Duration::ZERO, &counters(7, 3));
+        assert_eq!(offscreen.shape_invocations, 7);
+        assert_eq!(offscreen.text_lock_acquisitions, 3);
     }
 }

@@ -90,7 +90,7 @@ fn removing_any_top_level_field_fails() {
     for fixture in [OFFSCREEN, WINDOWED] {
         let valid = value(fixture);
         let keys: Vec<String> = valid.as_object().expect("object").keys().cloned().collect();
-        assert_eq!(keys.len(), 23, "every AppReport field is in the fixture");
+        assert_eq!(keys.len(), 24, "every AppReport field is in the fixture");
         for key in keys {
             let mut broken = valid.clone();
             remove(&mut broken, &[], &key);
@@ -355,4 +355,19 @@ fn a_stage_that_was_never_stamped_parses_and_round_trips() {
     );
     let json = serde_json::to_string(&report).expect("serializes");
     assert_eq!(parse_app_report(&json).expect("round trip"), report);
+}
+
+#[test]
+fn the_text_counters_are_required() {
+    for key in ["shape_invocations", "text_lock_acquisitions"] {
+        let mut broken = value(OFFSCREEN);
+        remove(&mut broken, &["text"], key);
+        assert!(
+            matches!(parse(&broken), Err(SchemaError::Malformed { .. })),
+            "text.{key}"
+        );
+    }
+    let report = parse_app_report(WINDOWED).expect("valid windowed fixture");
+    assert_eq!(report.text.shape_invocations, 1800);
+    assert_eq!(report.text.text_lock_acquisitions, 2400);
 }

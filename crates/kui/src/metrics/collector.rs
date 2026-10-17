@@ -80,6 +80,8 @@ pub struct MetricsCollector {
     text_cache_misses: AtomicU64,
     shape_cache_hits: AtomicU64,
     shape_cache_misses: AtomicU64,
+    shape_invocations: AtomicU64,
+    text_lock_acquisitions: AtomicU64,
     atlas_hits: AtomicU64,
     atlas_misses: AtomicU64,
     frame_alloc_count: AtomicU64,
@@ -252,6 +254,8 @@ impl MetricsCollector {
             text_cache_misses: AtomicU64::new(0),
             shape_cache_hits: AtomicU64::new(0),
             shape_cache_misses: AtomicU64::new(0),
+            shape_invocations: AtomicU64::new(0),
+            text_lock_acquisitions: AtomicU64::new(0),
             atlas_hits: AtomicU64::new(0),
             atlas_misses: AtomicU64::new(0),
             frame_alloc_count: AtomicU64::new(0),
@@ -338,6 +342,8 @@ impl MetricsCollector {
         self.text_cache_misses.store(0, Ordering::Relaxed);
         self.shape_cache_hits.store(0, Ordering::Relaxed);
         self.shape_cache_misses.store(0, Ordering::Relaxed);
+        self.shape_invocations.store(0, Ordering::Relaxed);
+        self.text_lock_acquisitions.store(0, Ordering::Relaxed);
         self.atlas_hits.store(0, Ordering::Relaxed);
         self.atlas_misses.store(0, Ordering::Relaxed);
         self.frame_alloc_count.store(0, Ordering::Relaxed);
@@ -410,6 +416,10 @@ impl MetricsCollector {
             text_cache_misses: self.text_cache_misses.load(Ordering::Relaxed),
             shape_cache_hits: self.shape_cache_hits.load(Ordering::Relaxed),
             shape_cache_misses: self.shape_cache_misses.load(Ordering::Relaxed),
+            text: crate::text::TextCounters {
+                shape_invocations: self.shape_invocations.load(Ordering::Relaxed),
+                text_lock_acquisitions: self.text_lock_acquisitions.load(Ordering::Relaxed),
+            },
             atlas_hits: self.atlas_hits.load(Ordering::Relaxed),
             atlas_misses: self.atlas_misses.load(Ordering::Relaxed),
             frame_alloc_count: self.frame_alloc_count.load(Ordering::Relaxed),
@@ -870,6 +880,18 @@ impl MetricsCollector {
         self.shape_cache_misses.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one shape request (`TextBuffer::new`).
+    #[inline]
+    pub fn inc_shape_invocation(&self) {
+        self.shape_invocations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one acquisition of the shared `Mutex<TextSystem>`.
+    #[inline]
+    pub fn inc_text_lock_acquisition(&self) {
+        self.text_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Increment glyph atlas hit count.
     #[inline]
     pub fn inc_atlas_hit(&self) {
@@ -1228,6 +1250,14 @@ impl MetricsCollector {
     /// Increment shape cache miss count (no-op without `metrics` feature).
     #[inline]
     pub fn inc_shape_cache_miss(&self) {}
+
+    /// Count one shape request (no-op without `metrics` feature).
+    #[inline]
+    pub fn inc_shape_invocation(&self) {}
+
+    /// Count one text-lock acquisition (no-op without `metrics` feature).
+    #[inline]
+    pub fn inc_text_lock_acquisition(&self) {}
 
     /// Increment glyph atlas hit count (no-op without `metrics` feature).
     #[inline]

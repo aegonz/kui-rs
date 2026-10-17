@@ -43,7 +43,7 @@ pub use alloc::{
 };
 pub use app::{
     APP_REPORT_DOCUMENT, AnimationTotals, AppReport, CacheTotals, DeliverySection, DriverMode,
-    parse_app_report,
+    TextCounters, parse_app_report,
 };
 pub use bench::{
     AllocGate, BENCH_BASELINE_DOCUMENT, BenchBaseline, BenchComparison, BenchObservation,

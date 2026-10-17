@@ -124,6 +124,9 @@ pub struct FrameMetrics {
     /// cosmic_text because the `(font_id, size_q, scale_q, locale_hash,
     /// content_hash, content_len)` key was not in the cache.
     pub shape_cache_misses: u64,
+    /// Text work this frame: shape requests and text-lock acquisitions
+    /// (see [`crate::text::TextCounters`]). Zero without `metrics`.
+    pub text: crate::text::TextCounters,
     /// Glyph atlas hits.
     pub atlas_hits: u64,
     /// Glyph atlas misses.
