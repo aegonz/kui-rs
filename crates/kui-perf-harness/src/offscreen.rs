@@ -31,10 +31,11 @@ pub fn run(scene: Arc<dyn Scene>, frames: u64) -> Vec<FrameSample> {
     let (w, h) = scene.size();
     let scale = scene.scale_factor();
     let scene_for_factory = Arc::clone(&scene);
-    let mut harness = kui_test::Harness::builder()
-        .size(w, h)
-        .scale_factor(scale)
-        .build(move || scene_for_factory.root_blueprint());
+    let mut builder = kui_test::Harness::builder().size(w, h).scale_factor(scale);
+    if scene.deterministic_font() {
+        builder = builder.deterministic_font();
+    }
+    let mut harness = builder.build(move || scene_for_factory.root_blueprint());
 
     // Warm-up: pump_until_idle so initial mount + first layout costs
     // don't dominate the early samples. The bench window starts after
@@ -132,4 +133,64 @@ pub fn run(scene: Arc<dyn Scene>, frames: u64) -> Vec<FrameSample> {
 
     tracing::info!(captured = samples.len(), "offscreen harness run complete");
     samples
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use kui::component::AnyView;
+    use kui::component::primitives::TextView;
+    use kui::text::TextMeasurer;
+
+    use super::*;
+
+    /// One label. Records whether the harness the driver built for it
+    /// carries a text measurer.
+    struct MeasurerProbe {
+        deterministic_font: bool,
+        has_measurer: OnceLock<bool>,
+    }
+
+    impl Scene for MeasurerProbe {
+        fn name(&self) -> &'static str {
+            "measurer_probe"
+        }
+
+        fn size(&self) -> (f32, f32) {
+            (64.0, 32.0)
+        }
+
+        fn deterministic_font(&self) -> bool {
+            self.deterministic_font
+        }
+
+        fn root_blueprint(&self) -> Box<dyn AnyView> {
+            Box::new(TextView::new("probe"))
+        }
+
+        fn after_warmup(&self, harness: &mut kui_test::Harness) {
+            let _ = self
+                .has_measurer
+                .set(harness.environment().contains::<TextMeasurer>());
+        }
+    }
+
+    fn runs_with_a_measurer(deterministic_font: bool) -> bool {
+        let scene = Arc::new(MeasurerProbe {
+            deterministic_font,
+            has_measurer: OnceLock::new(),
+        });
+        assert!(run(Arc::clone(&scene) as Arc<dyn Scene>, 0).is_empty());
+        *scene
+            .has_measurer
+            .get()
+            .expect("the driver calls after_warmup")
+    }
+
+    #[test]
+    fn only_a_scene_that_asks_for_the_bundled_font_lays_out_with_a_measurer() {
+        assert!(runs_with_a_measurer(true));
+        assert!(!runs_with_a_measurer(false));
+    }
 }

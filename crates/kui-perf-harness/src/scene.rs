@@ -38,6 +38,18 @@ pub trait Scene: Send + Sync + 'static {
         1.0
     }
 
+    /// Whether the offscreen driver installs kui-test's bundled font: a
+    /// text measurer in the environment, sharing one font system with the
+    /// pixel renderer, as production shares one between layout and render.
+    ///
+    /// Default `false`: without it layout estimates text and the renderer
+    /// shapes against host fonts on its own font system. Text scenes
+    /// (`text_lock_churn`) need `true` to measure layout shaping and the
+    /// shared text lock. The windowed driver ignores it.
+    fn deterministic_font(&self) -> bool {
+        false
+    }
+
     /// Build the retained root blueprint. Called exactly once by a driver.
     ///
     /// Tick-dependent descriptions belong in narrow
@@ -108,6 +120,8 @@ pub fn all_scenes() -> Vec<Arc<dyn Scene>> {
         Arc::new(crate::scenes::single_chart_crosshair::SingleChartCrosshairScene::new()),
         Arc::new(crate::scenes::single_chart_crosshair::SingleChartRelayoutChurnScene::new()),
         Arc::new(crate::scenes::workspace_multipanel::WorkspaceMultipanelScene::new()),
+        Arc::new(crate::scenes::text_lock_churn::TextLockChurnScene::one_x()),
+        Arc::new(crate::scenes::text_lock_churn::TextLockChurnScene::two_x()),
     ]
 }
 
