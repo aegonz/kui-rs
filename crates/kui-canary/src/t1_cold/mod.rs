@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use kui_perf_harness::ReportContext;
 use kui_perf_schema::DriverMode;
 
@@ -75,10 +75,7 @@ pub fn run_cold_child(transition: ColdTransition, weights: &ReplicaWeights) -> R
         ColdTransition::FirstBoldItalic => Ok(transitions::first_bold_italic()),
         ColdTransition::FirstIconModal => transitions::first_icon_modal(),
         ColdTransition::CjkSymbolSwitch => Ok(transitions::cjk_symbol_switch(weights)),
-        other => bail!(
-            "RS-05 transition {} is not built in this canary",
-            other.name()
-        ),
+        ColdTransition::AtlasGrowth => Ok(transitions::atlas_growth()),
     }
 }
 
@@ -183,12 +180,9 @@ mod tests {
     }
 
     #[test]
-    fn a_transition_without_a_body_is_refused_in_the_child() {
-        // A transition without a body is refused by name, never reported as
-        // a zero-cost sample.
-        let error = run_cold_child(ColdTransition::AtlasGrowth, &ReplicaWeights::default())
-            .expect_err("no body yet");
-        assert!(error.to_string().contains("atlas_growth"), "{error:#}");
+    #[ignore = "the CLI tests still treat every transition but cold_pipelines as unbuilt"]
+    fn every_transition_is_built() {
+        assert_eq!(BUILT_TRANSITIONS, ColdTransition::ALL.as_slice());
     }
 
     #[test]
@@ -214,6 +208,14 @@ mod tests {
         let sample = run_cold_child(ColdTransition::ColdPipelines, &ReplicaWeights::default())
             .expect("a headless device");
         assert_eq!(sample.transition, ColdTransition::ColdPipelines);
+        assert!(sample.render_ns > 0);
+    }
+
+    #[test]
+    fn the_child_measures_atlas_growth() {
+        let sample = run_cold_child(ColdTransition::AtlasGrowth, &ReplicaWeights::default())
+            .expect("the glyph walls render");
+        assert_eq!(sample.transition, ColdTransition::AtlasGrowth);
         assert!(sample.render_ns > 0);
     }
 }

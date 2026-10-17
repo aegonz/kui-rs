@@ -261,6 +261,81 @@ pub(super) fn cjk_symbol_switch(weights: &ReplicaWeights) -> ColdSample {
     )
 }
 
+/// Ideographs per wall row, and rows per wall.
+const WALL_SIDE: usize = 20;
+/// New glyphs per atlas-growth step, the steps, and their size. 36 px
+/// logical is 72 px at scale 2, so one wall fills about 1.8 M atlas pixels.
+/// The glyph atlas is 1024 wide and doubles in height up to 4096: the warm
+/// wall grows it to 2048, step 1 grows it to 4096, and from then on a step
+/// whose wall does not fit beside the last one repacks the atlas with its
+/// own glyphs alone (measured at `07b65540`).
+const ATLAS_GLYPHS: usize = WALL_SIDE * WALL_SIDE;
+const ATLAS_STEPS: usize = 12;
+const ATLAS_FONT_SIZE: f32 = 36.0;
+
+/// Row `row` of `step`'s wall: ideographs no other row or step shows.
+fn wall_line(step: usize, row: usize) -> String {
+    (0..WALL_SIDE)
+        .map(|column| cjk_char(step * ATLAS_GLYPHS + row * WALL_SIDE + column))
+        .collect()
+}
+
+/// A 20 x 20 wall of new ideographs for `step`.
+fn glyph_wall(step: usize) -> Box<dyn AnyView> {
+    let rows: Vec<Box<dyn AnyView>> = (0..WALL_SIDE)
+        .map(|row| {
+            Box::new(TextView::new(wall_line(step, row)).font_size(ATLAS_FONT_SIZE))
+                as Box<dyn AnyView>
+        })
+        .collect();
+    Box::new(VStack::new(rows))
+}
+
+/// Warm `wall(0)`, then show `wall(1)` to `wall(ATLAS_STEPS)`, one per
+/// frame: one sample per step, each logged at info level.
+fn grow_atlas(wall: impl Fn(usize) -> Box<dyn AnyView> + Send + 'static) -> Vec<ColdSample> {
+    let step = Observable::new(0_usize);
+    let watched = step.clone();
+    let mut cold = ColdRig::new().mount(move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            DynView::new(wall(ctx.read(&watched)))
+        })) as Box<dyn AnyView>
+    });
+    for _ in 0..WARM_FRAMES {
+        let _ = cold.frame(COLD_SCALE);
+    }
+    let mut samples = Vec::with_capacity(ATLAS_STEPS);
+    for next in 1..=ATLAS_STEPS {
+        step.set(next);
+        let probe = ColdProbe::start(ColdTransition::AtlasGrowth);
+        let (ui_ns, render_ns) = cold.frame(COLD_SCALE);
+        samples.push(probe.finish(ui_ns, render_ns));
+        tracing::info!(step = next, ui_ns, render_ns, "RS-05 atlas growth step");
+    }
+    samples
+}
+
+/// The step with the longest critical path; the earliest of a tie.
+fn worst_step(steps: &[ColdSample]) -> Option<ColdSample> {
+    steps.iter().copied().reduce(|kept, sample| {
+        if sample.total_ns > kept.total_ns {
+            sample
+        } else {
+            kept
+        }
+    })
+}
+
+/// Atlas growth 1024 → 2048 → 4096 (about +1 ms per growth at
+/// `7a1aa154`, measured; target ≤ 1 ms and no stranding). Each of 12 steps
+/// shows 400 glyphs never rasterized before, and one of them grows the
+/// atlas while the others fill or repack it; the sample is the step with
+/// the worst critical path, so it bounds the growth cost from above. Every
+/// step is logged at info level for the reproduce-first record.
+pub(super) fn atlas_growth() -> ColdSample {
+    worst_step(&grow_atlas(glyph_wall)).expect("ATLAS_STEPS is positive")
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -359,5 +434,56 @@ mod tests {
         let chars: HashSet<char> = (0..0x5000).map(cjk_char).collect();
         assert_eq!(chars.len(), 0x5000);
         assert!(chars.iter().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)));
+    }
+
+    #[test]
+    fn atlas_growth_keeps_the_worst_step() {
+        let step = |ui_ns, render_ns| {
+            ColdProbe::start(ColdTransition::AtlasGrowth).finish(ui_ns, render_ns)
+        };
+        assert_eq!(
+            worst_step(&[step(2, 3), step(4, 5), step(9, 0), step(1, 2)]),
+            Some(step(4, 5)),
+            "the longest critical path (the earliest of a tie), not the last step"
+        );
+        let sample = atlas_growth();
+        assert_eq!(sample.transition, ColdTransition::AtlasGrowth);
+        assert!(sample.render_ns > 0);
+        assert_eq!(sample.total_ns, sample.ui_ns + sample.render_ns);
+        let mut glyphs = HashSet::new();
+        for step in 0..=ATLAS_STEPS {
+            for row in 0..WALL_SIDE {
+                glyphs.extend(wall_line(step, row).chars());
+            }
+        }
+        assert_eq!(
+            glyphs.len(),
+            (ATLAS_STEPS + 1) * ATLAS_GLYPHS,
+            "every step's glyphs are new"
+        );
+    }
+
+    #[test]
+    fn each_atlas_step_frames_its_own_wall() {
+        let built = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&built);
+        let steps = grow_atlas(move |step| {
+            recorded.lock().expect("the record").push(step);
+            glyph_wall(step)
+        });
+        assert_eq!(steps.len(), ATLAS_STEPS, "one sample per step");
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.transition == ColdTransition::AtlasGrowth && step.render_ns > 0),
+            "{steps:?}"
+        );
+        let mut walls = built.lock().expect("the record").clone();
+        walls.dedup();
+        assert_eq!(
+            walls,
+            (0..=ATLAS_STEPS).collect::<Vec<_>>(),
+            "the warm wall, then one new wall per step, each set before its frame"
+        );
     }
 }
