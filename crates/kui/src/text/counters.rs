@@ -21,9 +21,10 @@ thread_local! {
 /// (`FrameMetrics::text`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextCounters {
-    /// Shape requests: one per `TextBuffer` built, which is one per
-    /// shaped-text cache miss or caret-offset query. The ellipsis search
-    /// runs several cosmic-text passes inside one request (PERF-24, V7).
+    /// Shape requests: one per `TextBuffer` built. Text is shaped on a
+    /// cache miss when layout or damage measures it or the renderer draws
+    /// it, and on every caret-offset query. The ellipsis search runs
+    /// several cosmic-text passes inside one request (PERF-24, V7).
     pub shape_invocations: u64,
     /// Acquisitions of the shared `Mutex<TextSystem>`.
     pub text_lock_acquisitions: u64,
@@ -61,7 +62,9 @@ pub(crate) fn note_shape() {
 }
 
 /// Lock the shared text system, counting the acquisition. Every
-/// acquisition of a `Mutex<TextSystem>` in the crate goes through here.
+/// acquisition of a `Mutex<TextSystem>` in the crate's non-test code goes
+/// through here; tests that probe a shared text system lock it directly,
+/// and those acquisitions are not counted.
 ///
 /// A poisoned lock is recovered rather than unwrapped: the panic that
 /// poisoned it already failed its own thread, and recovering keeps every
