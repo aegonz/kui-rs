@@ -577,31 +577,22 @@ fn measure_buffer(buffer: &Buffer, max_lines: u32, letter_spacing: f32) -> Size 
 }
 
 fn caret_offsets_from_layout(text: &str, buffer: &Buffer) -> Vec<f32> {
-    use crate::text::separators::{guarded_byte_index, is_unsplit_paragraph_separator};
+    use crate::text::separators::guarded_byte_index;
 
     let grapheme_count = UnicodeSegmentation::graphemes(text, true).count();
     let mut offsets = Vec::with_capacity(grapheme_count + 1);
     // GPU-17: the buffer holds the guarded text, where each separator is
-    // one byte; map the caller's indices onto it.
-    let guarded = text.chars().any(is_unsplit_paragraph_separator);
-
-    for grapheme_index in 0..=grapheme_count {
-        let byte_index = byte_index_for_grapheme(text, grapheme_index);
-        let byte_index = if guarded {
-            guarded_byte_index(text, byte_index)
-        } else {
-            byte_index
-        };
+    // one byte, so each stop is read at its guarded byte index. The guard
+    // maps char by char, so that index grows by each grapheme's guarded
+    // length: one walk over the text for all stops.
+    let mut byte_index = 0;
+    for grapheme in UnicodeSegmentation::graphemes(text, true) {
         offsets.push(caret_x_for_byte_index(buffer, byte_index));
+        byte_index += guarded_byte_index(grapheme, grapheme.len());
     }
+    offsets.push(caret_x_for_byte_index(buffer, byte_index));
 
     offsets
-}
-
-fn byte_index_for_grapheme(text: &str, grapheme_index: usize) -> usize {
-    UnicodeSegmentation::grapheme_indices(text, true)
-        .nth(grapheme_index)
-        .map_or(text.len(), |(index, _)| index)
 }
 
 fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
@@ -1447,6 +1438,15 @@ mod gpu17 {
                 .caret_offsets(&text);
             assert_eq!(offsets, expected, "{separator:?}");
         }
+
+        // Each separator's extra bytes add to the shift of every later
+        // stop: 1 byte before `c`, 3 before `d`.
+        let expected = system
+            .create_buffer("a b c d", &style, None)
+            .caret_offsets("a b c d");
+        let text = "a\u{001C}b\u{0085}c\u{2029}d";
+        let offsets = system.create_buffer(text, &style, None).caret_offsets(text);
+        assert_eq!(offsets, expected);
     }
 
     /// Controls: inputs that never panicked keep a sensible line count.
