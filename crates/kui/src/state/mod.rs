@@ -69,6 +69,8 @@ mod storage;
 
 pub use binding::Binding;
 pub(crate) use focus_state::focus_request_generation;
+#[cfg(test)]
+pub(crate) use focus_state::thread_focus_request_generation;
 pub use focus_state::{FocusRequest, FocusState, notify_focus_request_armed};
 // The auto-focus arm census lives with the `AutoFocus` machinery; its
 // public notify seam is re-exported here so both census notifies share

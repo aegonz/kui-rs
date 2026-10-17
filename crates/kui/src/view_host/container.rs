@@ -629,6 +629,11 @@ pub struct ViewContainer {
     /// global generation; a mismatch here means a request may be pending
     /// somewhere in the tree.
     focus_request_generation_seen: u64,
+    /// Whether the focus gates read the censuses of the arms made on this
+    /// thread instead of the process-wide ones
+    /// ([`Self::scope_focus_censuses_to_thread`]). Test-only.
+    #[cfg(test)]
+    thread_focus_censuses: bool,
     /// Reusable scratch for the per-layout environment snapshot. Each
     /// `layout()` needs an owned `Environment` decoupled from `self` (so the
     /// `&mut self` overlay refresh can run while the layout/overlay contexts
@@ -860,6 +865,8 @@ impl ViewContainer {
             scoped_paint_clear_ok: true,
             auto_focus_generation_seen: 0,
             focus_request_generation_seen: 0,
+            #[cfg(test)]
+            thread_focus_censuses: false,
             scratch_frame_environment: Environment::new(),
             #[cfg(any(test, feature = "test-introspection"))]
             dispatch_observer: None,
@@ -1033,6 +1040,8 @@ impl ViewContainer {
             scoped_paint_clear_ok: true,
             auto_focus_generation_seen: 0,
             focus_request_generation_seen: 0,
+            #[cfg(test)]
+            thread_focus_censuses: false,
             scratch_frame_environment: Environment::new(),
             #[cfg(any(test, feature = "test-introspection"))]
             dispatch_observer: None,
@@ -1242,6 +1251,42 @@ impl ViewContainer {
     #[must_use]
     pub fn layout_focus_walk_invocations(&self) -> u64 {
         self.layout_focus_walks
+    }
+
+    /// Gate this container's focus scans on the arms made on the calling
+    /// thread only. The censuses are process-wide, so another thread's
+    /// arm opens every container's gate, and the scan it opens applies a
+    /// pending request whether or not its arm site notified. A test whose
+    /// gate must stay shut (the debug census checks) scopes its container
+    /// to its own thread, which then makes every arm the container sees.
+    /// Test-only.
+    #[cfg(test)]
+    pub(crate) fn scope_focus_censuses_to_thread(&mut self) {
+        self.thread_focus_censuses = true;
+    }
+
+    /// The auto-focus arm census the post-layout gate compares with its
+    /// claim: process-wide, or under test this thread's once
+    /// [`Self::scope_focus_censuses_to_thread`] was called.
+    #[inline]
+    fn auto_focus_census(&self) -> u64 {
+        #[cfg(test)]
+        if self.thread_focus_censuses {
+            return crate::component::interactive::thread_auto_focus_arm_generation();
+        }
+        crate::component::interactive::auto_focus_arm_generation()
+    }
+
+    /// The focus-request census the gates compare with their claim:
+    /// process-wide, or under test this thread's once
+    /// [`Self::scope_focus_censuses_to_thread`] was called.
+    #[inline]
+    fn focus_request_census(&self) -> u64 {
+        #[cfg(test)]
+        if self.thread_focus_censuses {
+            return crate::state::thread_focus_request_generation();
+        }
+        crate::state::focus_request_generation()
     }
 
     /// Borrow the live-region announcer used by the host's accessibility pump.
@@ -2419,7 +2464,7 @@ impl ViewContainer {
             // skip with the same traversal the scan would have used, so a
             // contract violation fails loud at the gate instead of
             // silently never applying focus.
-            let auto_focus_generation = crate::component::interactive::auto_focus_arm_generation();
+            let auto_focus_generation = self.auto_focus_census();
             if auto_focus_generation != self.auto_focus_generation_seen {
                 self.auto_focus_generation_seen = auto_focus_generation;
                 #[cfg(any(test, feature = "test-introspection"))]
@@ -2445,7 +2490,7 @@ impl ViewContainer {
                 #[cfg(debug_assertions)]
                 self.debug_assert_no_uncensused_auto_focus();
             }
-            let request_generation = crate::state::focus_request_generation();
+            let request_generation = self.focus_request_census();
             if request_generation != self.focus_request_generation_seen {
                 self.focus_request_generation_seen = request_generation;
                 #[cfg(any(test, feature = "test-introspection"))]

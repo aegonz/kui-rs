@@ -391,6 +391,10 @@ struct PlainFieldRequestView {
     /// downstream implementor unaware of the G8 gate — the debug-checked
     /// census must catch it.
     notify_census: bool,
+    /// Whether the arming rebuild reports `NoChange`. The request is
+    /// routing state, so the tree stays spatially stable and the
+    /// rebuild's own gate drains it; no layout pass follows.
+    stable: bool,
 }
 
 struct PlainFieldRequestElement {
@@ -429,7 +433,11 @@ impl View for PlainFieldRequestView {
         }
         element.was_manual = self.manual;
         element.dirty.clear_rebuild();
-        RebuildOutcome::ContentChanged
+        if self.stable {
+            RebuildOutcome::NoChange
+        } else {
+            RebuildOutcome::ContentChanged
+        }
     }
 }
 
@@ -479,59 +487,73 @@ impl Focusable for PlainFieldRequestElement {
 /// A plain-field pending focus request armed during recompose — with
 /// the arm site honoring the census contract via
 /// `kui::state::notify_focus_request_armed()` — must be applied by the
-/// layout pass that the arming rebuild itself forces.
+/// layout pass that the arming rebuild itself forces, also by a container
+/// whose census is scoped to the arming thread.
 #[test]
 fn plain_field_focus_request_applies_after_arming_rebuild() {
-    let obs = Observable::new(false);
-    let factory_obs = obs.clone();
-    let leaf_id = ElementId::new();
-    let (handle, tx) = test_runtime_and_channel();
-    let view_factory: ViewFactory = Box::new(move || {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let manual = ctx.read(&factory_obs);
-                Box::new(PlainFieldRequestView {
-                    id: leaf_id,
-                    manual,
-                    notify_census: true,
+    for scoped in [false, true] {
+        let obs = Observable::new(false);
+        let factory_obs = obs.clone();
+        let leaf_id = ElementId::new();
+        let (handle, tx) = test_runtime_and_channel();
+        let view_factory: ViewFactory = Box::new(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let manual = ctx.read(&factory_obs);
+                    Box::new(PlainFieldRequestView {
+                        id: leaf_id,
+                        manual,
+                        notify_census: true,
+                        stable: false,
+                    })
                 })
-            })
-        }))
-    });
-    let mut container = ViewContainer::new(view_factory, handle, tx);
-    container.resize(Size::new(400.0, 300.0));
-    container.rebuild();
-    container.layout();
-    // Quiet frames so any mount-frame census staleness is consumed.
-    for _ in 0..2 {
+            }))
+        });
+        let mut container = ViewContainer::new(view_factory, handle, tx);
+        if scoped {
+            container.scope_focus_censuses_to_thread();
+        }
+        container.resize(Size::new(400.0, 300.0));
         container.rebuild();
         container.layout();
+        // Quiet frames so any mount-frame census staleness is consumed.
+        for _ in 0..2 {
+            container.rebuild();
+            container.layout();
+        }
+        assert!(
+            container.focused_element().is_none(),
+            "precondition: nothing focused before the flip (scoped {scoped})"
+        );
+
+        obs.set(true);
+        container.rebuild();
+        container.layout();
+
+        let focused = container.focused_element().unwrap_or_else(|| {
+            panic!(
+                "a plain-field pending focus request armed during recompose \
+                 (and notified to the census) must be applied by the layout \
+                 pass its own rebuild forces (scoped {scoped})"
+            )
+        });
+        assert_eq!(focused.element_id, leaf_id, "scoped {scoped}");
     }
-    assert!(
-        container.focused_element().is_none(),
-        "precondition: nothing focused before the flip"
-    );
-
-    obs.set(true);
-    container.rebuild();
-    container.layout();
-
-    let focused = container.focused_element().expect(
-        "a plain-field pending focus request armed during recompose (and \
-         notified to the census) must be applied by the layout pass its \
-         own rebuild forces",
-    );
-    assert_eq!(focused.element_id, leaf_id);
 }
 
-/// How many unnotified arms the two debug census checks below try before
-/// giving up. The census counters are process-global, so a concurrent
-/// test's bump can rescue any one frame; under a loaded all-features run
-/// 25 arms in a row were rescued once (2026-10-10). The loop leaves at
-/// the first clean window, so the bound only costs time when the check is
-/// broken.
+/// Arm both focus censuses on another thread, as a concurrent test that
+/// requests focus does, and return once it has. A container gated on the
+/// process-wide censuses then walks its next layout for pending requests
+/// and applies any it finds, notified or not.
 #[cfg(debug_assertions)]
-const UNNOTIFIED_ARMS: u32 = 10_000;
+fn arm_focus_censuses_on_another_thread() {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            crate::state::notify_focus_request_armed();
+            crate::state::notify_auto_focus_armed();
+        });
+    });
+}
 
 /// The debug-checked census catches a plain-field arm that never
 /// notified: the gate would skip the request scan forever, so debug
@@ -543,6 +565,23 @@ const UNNOTIFIED_ARMS: u32 = 10_000;
 #[cfg(debug_assertions)]
 #[should_panic(expected = "focus-request census never saw")]
 fn unnotified_plain_field_focus_request_trips_debug_census_check() {
+    unnotified_plain_field_focus_request(false);
+}
+
+/// The same check at the stable-rebuild gate: a request armed by a
+/// rebuild that needs no layout is drained, or checked, by that rebuild.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "focus-request census never saw")]
+fn unnotified_plain_field_focus_request_trips_debug_census_check_after_a_stable_rebuild() {
+    unnotified_plain_field_focus_request(true);
+}
+
+/// Arm an unnotified plain-field request, by a rebuild that reports
+/// `stable`, while another thread arms focus; the debug census check at
+/// the gate the arming frame reaches must panic.
+#[cfg(debug_assertions)]
+fn unnotified_plain_field_focus_request(stable: bool) {
     let obs = Observable::new(false);
     let factory_obs = obs.clone();
     let leaf_id = ElementId::new();
@@ -555,31 +594,28 @@ fn unnotified_plain_field_focus_request_trips_debug_census_check() {
                     id: leaf_id,
                     manual,
                     notify_census: false,
+                    stable,
                 })
             })
         }))
     });
     let mut container = ViewContainer::new(view_factory, handle, tx);
+    container.scope_focus_censuses_to_thread();
     container.resize(Size::new(400.0, 300.0));
     container.rebuild();
     container.layout();
 
-    // Flip repeatedly: every false→true edge re-arms the plain-field
-    // request without bumping the census. The first arm frame whose
-    // gate window saw no concurrent process-global census bump panics
-    // at the debug check. Re-arming across cycles keeps the test
-    // deterministic even when concurrent tests' bumps rescue individual
-    // frames (the rescued scan APPLIES and drains the request, so the
-    // next cycle arms afresh).
-    for _ in 0..UNNOTIFIED_ARMS {
-        obs.set(true);
-        container.rebuild();
-        container.layout();
-        obs.set(false);
-        container.rebuild();
+    // The false→true edge arms the plain-field request without notifying
+    // the census, while another thread arms focus as a concurrent test
+    // does. Scoped to this thread, the gate stays shut for that arm, so
+    // the skipped scan's debug check finds the unnotified request.
+    arm_focus_censuses_on_another_thread();
+    obs.set(true);
+    container.rebuild();
+    if !stable {
         container.layout();
     }
-    unreachable!("{UNNOTIFIED_ARMS} unnotified arms never hit a census-clean gate window");
+    unreachable!("the unnotified request passed the census gate unchecked (stable {stable})");
 }
 
 /// Downstream-style focusable leaf arming one-shot AUTO-FOCUS from a
@@ -679,48 +715,56 @@ impl Focusable for PlainFieldAutoFocusElement {
 /// Auto-focus twin of `plain_field_focus_request_applies_after_arming_rebuild`:
 /// a plain-field auto-focus arm notified via
 /// `kui::state::notify_auto_focus_armed()` applies on the layout pass
-/// its own rebuild forces.
+/// its own rebuild forces, also on a container scoped to the arming
+/// thread.
 #[test]
 fn plain_field_auto_focus_applies_after_arming_rebuild() {
-    let obs = Observable::new(false);
-    let factory_obs = obs.clone();
-    let leaf_id = ElementId::new();
-    let (handle, tx) = test_runtime_and_channel();
-    let view_factory: ViewFactory = Box::new(move || {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let engaged = ctx.read(&factory_obs);
-                Box::new(PlainFieldAutoFocusView {
-                    id: leaf_id,
-                    engaged,
-                    notify_census: true,
+    for scoped in [false, true] {
+        let obs = Observable::new(false);
+        let factory_obs = obs.clone();
+        let leaf_id = ElementId::new();
+        let (handle, tx) = test_runtime_and_channel();
+        let view_factory: ViewFactory = Box::new(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let engaged = ctx.read(&factory_obs);
+                    Box::new(PlainFieldAutoFocusView {
+                        id: leaf_id,
+                        engaged,
+                        notify_census: true,
+                    })
                 })
-            })
-        }))
-    });
-    let mut container = ViewContainer::new(view_factory, handle, tx);
-    container.resize(Size::new(400.0, 300.0));
-    container.rebuild();
-    container.layout();
-    for _ in 0..2 {
+            }))
+        });
+        let mut container = ViewContainer::new(view_factory, handle, tx);
+        if scoped {
+            container.scope_focus_censuses_to_thread();
+        }
+        container.resize(Size::new(400.0, 300.0));
         container.rebuild();
         container.layout();
+        for _ in 0..2 {
+            container.rebuild();
+            container.layout();
+        }
+        assert!(
+            container.focused_element().is_none(),
+            "precondition: nothing focused before the flip (scoped {scoped})"
+        );
+
+        obs.set(true);
+        container.rebuild();
+        container.layout();
+
+        let focused = container.focused_element().unwrap_or_else(|| {
+            panic!(
+                "a plain-field auto-focus armed during recompose (and \
+                 notified to the census) must be applied by the layout pass \
+                 its own rebuild forces (scoped {scoped})"
+            )
+        });
+        assert_eq!(focused.element_id, leaf_id, "scoped {scoped}");
     }
-    assert!(
-        container.focused_element().is_none(),
-        "precondition: nothing focused before the flip"
-    );
-
-    obs.set(true);
-    container.rebuild();
-    container.layout();
-
-    let focused = container.focused_element().expect(
-        "a plain-field auto-focus armed during recompose (and notified to \
-         the census) must be applied by the layout pass its own rebuild \
-         forces",
-    );
-    assert_eq!(focused.element_id, leaf_id);
 }
 
 /// The debug-checked census catches a plain-field auto-focus arm that
@@ -747,19 +791,16 @@ fn unnotified_plain_field_auto_focus_trips_debug_census_check() {
         }))
     });
     let mut container = ViewContainer::new(view_factory, handle, tx);
+    container.scope_focus_censuses_to_thread();
     container.resize(Size::new(400.0, 300.0));
     container.rebuild();
     container.layout();
 
-    for _ in 0..UNNOTIFIED_ARMS {
-        obs.set(true);
-        container.rebuild();
-        container.layout();
-        obs.set(false);
-        container.rebuild();
-        container.layout();
-    }
-    unreachable!("{UNNOTIFIED_ARMS} unnotified arms never hit a census-clean gate window");
+    arm_focus_censuses_on_another_thread();
+    obs.set(true);
+    container.rebuild();
+    container.layout();
+    unreachable!("the unnotified auto-focus passed the census gate unchecked");
 }
 
 // ---------------------------------------------------------------------

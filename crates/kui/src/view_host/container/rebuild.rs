@@ -160,7 +160,7 @@ impl ViewContainer {
         // preserves correct bounds for focus reveal and lets a request for a
         // conditionally mounted element resolve only after its first layout.
         if !self.needs_layout {
-            let request_generation = crate::state::focus_request_generation();
+            let request_generation = self.focus_request_census();
             if request_generation != self.focus_request_generation_seen {
                 // Claim before walking, matching the post-layout drain: a
                 // request landing during the walk advances the generation
