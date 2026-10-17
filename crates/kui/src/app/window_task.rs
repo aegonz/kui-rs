@@ -1775,12 +1775,14 @@ mod tests {
 
     /// H-3: the render thread stores a present before it signals the next
     /// frame's failure, and that present ends the failure run before the
-    /// failure is counted, also when the store lands after the iteration
-    /// took the presented feedback and before it took the wake bits. The
-    /// failure then opens a new run and is retried at once. Counted in the
-    /// old run, it would owe its retry a native period later, and the
-    /// present taken on the wake for it would end that run and drop the
-    /// retry: an idle window would keep the failed frame off the screen.
+    /// failure is counted, also when the store and the signal land inside
+    /// the iteration's take of the wake bits, just before the bits are
+    /// drained. The failure then opens a new run and is retried at once.
+    /// Counted in the old run, it would owe its retry a native period
+    /// later, and the present taken on the wake for it would end that run
+    /// and drop the retry: an idle window would keep the failed frame off
+    /// the screen. Only a take of the presented feedback after the take of
+    /// the bits is sure to see that store.
     #[test]
     fn a_present_stored_before_a_failure_ends_the_run_before_the_failure_counts() {
         let mut rig = Rig::new();
@@ -1788,19 +1790,19 @@ mod tests {
         rig.wake.signal(WakeReason::RETRY);
         rig.iterate(start);
         assert!(rig.take_retry(), "a run's first failure is retried at once");
-        // The retry presents, and the next frame fails. The iteration takes
-        // the presented feedback before the render thread stores it, and
-        // the wake bits after the render thread signals the failure.
+        // The retry presents, and the next frame fails: the render thread
+        // stores the present and signals the failure while the iteration
+        // takes the wake bits.
         let now = start + PERIOD;
-        rig.task.observe_presented();
-        rig.wake.presented(kui_frame::Presented {
-            frame_id: 1,
-            at: now,
-            exact: false,
+        rig.wake.before_next_take(move |wake| {
+            wake.presented(kui_frame::Presented {
+                frame_id: 1,
+                at: now,
+                exact: false,
+            });
+            wake.signal(WakeReason::RETRY);
         });
-        rig.wake.signal(WakeReason::RETRY);
-        rig.task.observe_wake(now);
-        rig.task.observe_retry(now);
+        rig.iterate(now);
         assert!(
             rig.take_retry(),
             "a failure after a present is the first of a new run"
