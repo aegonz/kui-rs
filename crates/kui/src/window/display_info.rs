@@ -305,13 +305,6 @@ pub(crate) fn next_present_caps(
 /// the window: cache the display it re-read (`fresh`; `None` when the
 /// window is on no screen, which keeps the cached one), then re-derive
 /// the predicate. Returns what [`next_present_caps`] returns.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the window host does not re-derive the present mode from the cached display yet"
-    )
-)]
 pub(crate) fn reread_display_caps(
     fresh: Option<DisplayInfo>,
     full_screen: bool,

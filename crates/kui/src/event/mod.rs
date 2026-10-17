@@ -91,6 +91,8 @@ pub use channel::{
 pub(crate) use coalescing::{CoalescedWindowEventDrain, EventDrainStats};
 pub use dispatch_stage::{DISPATCH_ORDER, EventDispatchStage};
 
+use std::time::Duration;
+
 use crate::scene::SceneId;
 use crate::window::{
     OpenWindowResponse, WindowCommandResponse, WindowOpenRequest, WindowSessionId,
@@ -110,6 +112,7 @@ use accesskit::TreeUpdate;
 /// | Window | `OpenWindow`, `CloseWindow`, `FocusWindow` | Window lifecycle |
 /// | Rendering | `RequestRedraw` | Trigger repaint |
 /// | Session | `UpdateSessionState` | Window-task session metadata |
+/// | Display | `NativePeriodChanged` | A window's display changed mode |
 ///
 /// # Execution
 ///
@@ -171,6 +174,17 @@ pub(crate) enum AppCommand {
         /// Active scene inside the window, or `None` for implicit root scene.
         active_scene_id: Option<SceneId>,
     },
+
+    /// The window's link ticks at a native period other than the one its
+    /// display was last read at: the display changed mode, which winit
+    /// reports with no event (S-05). The host re-reads the display and
+    /// re-derives the present-mode predicate.
+    NativePeriodChanged {
+        /// The window whose display changed mode.
+        session_id: WindowSessionId,
+        /// The native period the link now ticks at.
+        native_period: Duration,
+    },
 }
 
 impl std::fmt::Debug for AppCommand {
@@ -204,6 +218,14 @@ impl std::fmt::Debug for AppCommand {
                 .debug_struct("UpdateSessionState")
                 .field("session_id", session_id)
                 .field("active_scene_id", active_scene_id)
+                .finish(),
+            Self::NativePeriodChanged {
+                session_id,
+                native_period,
+            } => f
+                .debug_struct("NativePeriodChanged")
+                .field("session_id", session_id)
+                .field("native_period", native_period)
                 .finish(),
         }
     }

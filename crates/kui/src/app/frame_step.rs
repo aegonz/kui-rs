@@ -143,6 +143,9 @@ pub struct FrameStep {
     pub(super) activity: ActivityState,
     /// The active scene last reported to the session store.
     last_reported_active_scene_id: Option<SceneId>,
+    /// The native period the link reported when the host last read the
+    /// window's display (S-05); `None` before the first tick.
+    reported_native_period: Option<Duration>,
     /// The IME state last applied, so redundant `set_ime_allowed` calls are
     /// skipped. `None` until the first poll.
     ime_allowed_applied: Option<bool>,
@@ -186,6 +189,7 @@ impl FrameStep {
             retry_pending: false,
             activity: ActivityState::ACTIVE,
             last_reported_active_scene_id: None,
+            reported_native_period: None,
             ime_allowed_applied: None,
             frame_id: 0,
             clock: parts.clock,
@@ -395,6 +399,20 @@ impl FrameStep {
         });
     }
 
+    /// Ask the host to re-read the window's display when the link's
+    /// native period moved (S-05): a mode change on the same display
+    /// (ProMotion set to a fixed 60 Hz, a new rate in System Settings)
+    /// reaches the link, but winit sends no event for it. One compare per
+    /// tick, no allocation, and one command per change.
+    pub(crate) fn note_native_period(&mut self, native_period: Duration) {
+        if native_period_changed(&mut self.reported_native_period, native_period) {
+            let _ = self.command_tx.send(AppCommand::NativePeriodChanged {
+                session_id: self.session_id,
+                native_period,
+            });
+        }
+    }
+
     /// Apply cursor style, visibility, pointer grab and IME state when they
     /// changed. Deduplicated: each winit call is a synchronous main-thread
     /// dispatch.
@@ -595,6 +613,23 @@ pub(super) const fn full_damage_to_ride(
     if has_pending_geometry { None } else { staged }
 }
 
+/// Record the link's native period in `reported`. Returns whether it
+/// moved away from the one recorded before, which the host must hear
+/// about (S-05). The first period is only recorded: the host read the
+/// display at `create_window`. It compares link readings with link
+/// readings, since NSScreen's interval, the view link's `duration` and
+/// CoreVideo's nominal period can differ by nanoseconds on one mode. The
+/// exact compare is correct because the link's period is
+/// hysteresis-stable at the source: the view link's `RateFollower` holds
+/// it bit-identical within T/1024, so it moves only with the display or
+/// its mode.
+fn native_period_changed(reported: &mut Option<Duration>, native_period: Duration) -> bool {
+    if *reported == Some(native_period) {
+        return false;
+    }
+    reported.replace(native_period).is_some()
+}
+
 /// Instants a frame step captures for the UI stages of one produced frame.
 #[cfg(feature = "metrics")]
 #[derive(Clone, Copy)]
@@ -683,6 +718,23 @@ mod tests {
             full_damage_to_ride(false, Some(FullDamageReason::InitialFrame)),
             Some(FullDamageReason::InitialFrame)
         );
+    }
+
+    #[test]
+    fn a_native_period_change_is_reported_once() {
+        // S-05: the link ticks at 120 Hz, the panel is set to a fixed
+        // 60 Hz, then back. The first tick only records the period (the
+        // host read the display at create_window); each change is
+        // reported on its first tick, and only then.
+        let t120 = Duration::from_nanos(8_333_333);
+        let t60 = Duration::from_nanos(16_666_666);
+        let mut reported = None;
+        let reports: Vec<bool> = [t120, t120, t60, t60, t60, t120, t120]
+            .into_iter()
+            .map(|native_period| native_period_changed(&mut reported, native_period))
+            .collect();
+        assert_eq!(reports, [false, false, true, false, false, true, false]);
+        assert_eq!(reported, Some(t120));
     }
 
     #[test]

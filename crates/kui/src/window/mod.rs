@@ -39,10 +39,6 @@ mod session;
 pub(crate) mod injector;
 
 pub use display_info::DisplayInfo;
-#[expect(
-    unused_imports,
-    reason = "the window host does not re-derive the present mode from the cached display yet"
-)]
 pub(crate) use display_info::{
     PresentCaps, cache_display_info, next_present_caps, reread_display_caps,
 };

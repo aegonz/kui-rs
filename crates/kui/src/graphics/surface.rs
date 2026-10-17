@@ -358,9 +358,9 @@ impl SurfaceFrameStatus {
 /// - **Immediate**: No vsync wait, may tear on backends that surface raw
 ///   scanout. On macOS this just toggles `CAMetalLayer.displaySyncEnabled
 ///   = NO`; the Core Animation compositor still paces presentation against
-///   the panel, so tearing is rare in practice on M-series internal
-///   displays and external ProMotion/Adaptive-Sync displays. On 60 Hz
-///   fixed-refresh external monitors it can produce visible tearing.
+///   the panel, so tearing is rare under variable-rate presentation (a
+///   variable-refresh built-in panel, or full screen on a variable-refresh
+///   display). On fixed-refresh displays it can produce visible tearing.
 /// - **AutoVsync**: Driver's preferred vsync-on mode. Tear-free, blocks on
 ///   the next display refresh.
 /// - **Fifo**: Plain double-buffered vsync. Guaranteed available on all
@@ -368,19 +368,21 @@ impl SurfaceFrameStatus {
 ///
 /// # Low-Latency Ladder
 ///
-/// When `low_latency = true` (driven by [`crate::window::LatencyProfile::
-/// LowLatency`]), the ladder is:
+/// When `low_latency = true` (driven by
+/// [`crate::window::LatencyProfile::LowLatency`]), the ladder is:
 ///
 /// 1. **Mailbox** if available (Vulkan / DX12 / GL) — best of all worlds;
 ///    tear-free triple buffer, no vsync wait.
 /// 2. **Immediate** if available AND `safe_for_immediate` is `true` — the
-///    macOS / Metal path; only selected when the display is high-refresh-
-///    capable (ProMotion / VRR) so that tearing risk is low.
+///    macOS / Metal path; only selected where the window presents at a
+///    variable rate (a variable-refresh built-in panel, or full screen on a
+///    variable-refresh display), so that tearing risk is low.
 /// 3. Fall through to the default vsync ladder.
 ///
-/// The `safe_for_immediate` guard means `LowLatency` degrades
-/// gracefully on external 60 Hz panels: the vsync fallback avoids tearing
-/// without the caller needing special-case logic.
+/// The `safe_for_immediate` guard means `LowLatency` degrades gracefully on
+/// fixed-refresh displays of any rate and on a windowed Adaptive-Sync
+/// external: the vsync fallback avoids tearing without the caller needing
+/// special-case logic.
 ///
 /// Historical note: the Phase D implementation always chose Immediate on
 /// Metal. ADR-025 introduced the `safe_for_immediate` gate to prevent
@@ -391,9 +393,9 @@ impl SurfaceFrameStatus {
 /// * `available` - The slice of present modes the surface advertises
 ///   (`SurfaceCapabilities::present_modes`).
 /// * `low_latency` - If true, prefer Mailbox / Immediate over vsync.
-/// * `safe_for_immediate` - If true, the display is high-refresh-capable
-///   (ProMotion / VRR) and selecting Immediate is considered safe.
-///   Computed from [`crate::window::DisplayInfo::is_high_refresh_capable`].
+/// * `safe_for_immediate` - If true, the window presents at a variable rate
+///   (ADR-046 decision 30), computed from
+///   [`crate::window::DisplayInfo::presents_at_variable_rate`].
 ///
 /// # Returns
 ///
@@ -408,8 +410,8 @@ pub(crate) fn select_present_mode(
         if available.contains(&PresentMode::Mailbox) {
             return PresentMode::Mailbox;
         }
-        // Immediate: no vsync wait. Only safe when the panel can hide tearing
-        // (ProMotion / VRR). On 60 Hz fixed-refresh panels we choose vsync.
+        // Immediate: no vsync wait. Only safe where the window presents at a
+        // variable rate; on fixed-refresh displays we choose vsync.
         if safe_for_immediate && available.contains(&PresentMode::Immediate) {
             return PresentMode::Immediate;
         }
@@ -841,7 +843,7 @@ impl WindowSurface {
         // `DisplayCapsChanged` path corrects the mode once the window is placed.
         // Non-macOS keeps the original conservative `false` default.
         let safe_for_immediate = crate::window::DisplayInfo::for_window(window.as_ref())
-            .map(|d| d.is_high_refresh_capable())
+            .map(|d| d.presents_at_variable_rate(window.fullscreen().is_some()))
             .unwrap_or(cfg!(target_os = "macos") && low_latency);
 
         // Create the surface from the window handle
@@ -1865,9 +1867,9 @@ mod tests {
     }
 
     #[test]
-    fn select_present_mode_low_latency_falls_back_to_fifo_on_non_promotion_monitor() {
+    fn select_present_mode_low_latency_falls_back_to_fifo_on_a_fixed_refresh_display() {
         let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        // ProMotion claim is false → Immediate is unsafe → must pick a vsync mode.
+        // No variable-rate presentation → Immediate is unsafe → must pick a vsync mode.
         assert_eq!(select_present_mode(&modes, true, false), PresentMode::Fifo);
     }
 
@@ -1876,7 +1878,7 @@ mod tests {
         // This is the macOS-specific win: wgpu-hal/metal advertises exactly
         // Fifo + Immediate. Phase D made Immediate the low-latency pick;
         // ADR-025 gates it on `safe_for_immediate` so tearing is avoided on
-        // non-VRR external monitors.
+        // fixed-refresh displays.
         let modes = [PresentMode::Fifo, PresentMode::Immediate];
         assert_eq!(
             select_present_mode(&modes, true, true),

@@ -61,10 +61,6 @@ pub(crate) struct WindowEntry {
 
     /// The present-mode predicate last sent, and the full-screen exit watch
     /// (decision 30; Codex E-4).
-    #[expect(
-        dead_code,
-        reason = "the window host does not re-derive the present mode from the cached display yet"
-    )]
     pub present_caps: Cell<PresentCaps>,
 
     /// Keeps a CV-driven window's shared CVDisplayLink registration on the

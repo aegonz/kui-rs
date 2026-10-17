@@ -808,6 +808,7 @@ impl WindowTask {
         if reasons.contains(WakeReason::LINK)
             && let Some(tick) = self.wake.take_link()
         {
+            self.step.note_native_period(tick.native_period);
             self.scheduler.observe(SchedulerEvent::Link(tick));
             // V1-D21: the link-slot accountant re-phases on the link's own ticks.
             #[cfg(feature = "metrics")]
