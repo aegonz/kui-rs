@@ -10,7 +10,7 @@ use kui_canary::report::{
     ColdSample, ColdTierReport, parse_canary_report, parse_cold_report, write_cold_report,
 };
 use kui_canary::scene::{ColdTransition, SceneId, Tier};
-use kui_canary::t1_cold::{COLD_SAMPLE_PREFIX, parse_child_sample};
+use kui_canary::t1_cold::{BUILT_TRANSITIONS, COLD_SAMPLE_PREFIX, parse_child_sample};
 use kui_canary::weights::ReplicaWeights;
 use kui_perf_harness::ReportContext;
 use kui_perf_schema::DriverMode;
@@ -265,6 +265,38 @@ fn t1_cold_writes_a_report_that_check_accepts() {
         .status()
         .expect("run check");
     assert!(check.success());
+}
+
+#[test]
+fn t1_cold_all_runs_only_the_built_transitions() {
+    let dir = scratch("cli-t1-cold-all");
+    let output = canary()
+        .args(["t1-cold", "--transition", "all", "--runs", "1", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("run t1-cold");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let mut written: Vec<String> = std::fs::read_dir(&dir)
+        .expect("scratch dir")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    written.sort_unstable();
+    let mut built: Vec<String> = BUILT_TRANSITIONS
+        .iter()
+        .map(|transition| format!("t1cold-{}.json", transition.name()))
+        .collect();
+    built.sort_unstable();
+    assert!(
+        built.contains(&"t1cold-cold_pipelines.json".to_owned()),
+        "{built:?}"
+    );
+    assert_eq!(written, built, "one report per built transition, no other");
 }
 
 #[test]
