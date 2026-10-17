@@ -2,9 +2,11 @@
 //!
 //! All inputs are constructed with monotonically-incrementing
 //! [`EventTimestamp`]s so tests are reproducible across runs and machines.
-//! Every method automatically calls
+//! Every dispatching method except the `*_settle_once` helpers and
+//! [`crate::Harness::scroll_momentum`] automatically calls
 //! [`crate::Harness::pump_until_idle`] after dispatch so assertions observe
-//! the post-event state.
+//! the post-event state; those run exactly one frame
+//! ([`crate::Harness::pump`]) per event instead.
 //!
 //! Press/release pairing mirrors the existing `click_left` helper at
 //! `crates/kui/src/view_host/container/tests.rs:177-194` so behavior under
@@ -334,7 +336,8 @@ impl Harness {
     }
 
     /// Dispatch `phases` at `(at_x, at_y)` as one wheel sequence, running one
-    /// frame per phase (unlike the helpers above, it does not pump to idle).
+    /// frame ([`Self::pump`]) per phase, like the `*_settle_once` helpers; it
+    /// does not pump to idle.
     ///
     /// The sequence id is fresh per call, so a tail only reaches the target
     /// its own direct phase latched. Timestamps step 16 ms per phase, inside
