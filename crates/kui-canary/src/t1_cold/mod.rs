@@ -31,7 +31,7 @@ pub const COLD_SCALE: f32 = 2.0;
 /// The hidden subcommand a child runs.
 pub const CHILD_SUBCOMMAND: &str = "t1-cold-child";
 /// The transitions this build measures; `--transition all` means these.
-pub const BUILT_TRANSITIONS: &[ColdTransition] = &[ColdTransition::ColdPipelines];
+pub const BUILT_TRANSITIONS: &[ColdTransition] = &ColdTransition::ALL;
 
 /// Wall time since `started`, in nanoseconds.
 pub(crate) fn ns(started: Instant) -> u64 {
@@ -71,10 +71,10 @@ pub fn run_cold_child(transition: ColdTransition, weights: &ReplicaWeights) -> R
     match transition {
         ColdTransition::ColdPipelines => transitions::cold_pipelines(),
         ColdTransition::FirstChartsShow => transitions::first_charts_show(weights),
-        ColdTransition::Dpi2To1 => transitions::dpi_2_to_1(weights),
         ColdTransition::FirstBoldItalic => Ok(transitions::first_bold_italic()),
         ColdTransition::FirstIconModal => transitions::first_icon_modal(),
         ColdTransition::CjkSymbolSwitch => Ok(transitions::cjk_symbol_switch(weights)),
+        ColdTransition::Dpi2To1 => transitions::dpi_2_to_1(weights),
         ColdTransition::AtlasGrowth => Ok(transitions::atlas_growth()),
     }
 }
@@ -180,7 +180,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the CLI tests still treat every transition but cold_pipelines as unbuilt"]
     fn every_transition_is_built() {
         assert_eq!(BUILT_TRANSITIONS, ColdTransition::ALL.as_slice());
     }
