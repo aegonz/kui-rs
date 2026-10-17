@@ -834,7 +834,10 @@ impl WindowTask {
             self.timings.note_link_tick(tick.timestamp, tick.period);
         }
         let lanes = reasons.lanes();
-        if reasons.contains(WakeReason::RETRY) {
+        // An occluded window owes no re-produce, also for a present that
+        // was on its way when it was covered and failed after: the
+        // exposure frame repaints with full damage (H-3).
+        if reasons.contains(WakeReason::RETRY) && !self.activity.occluded {
             // H-3: every transient present failure signals; the backoff
             // decides when its re-produce is due (`observe_retry`). A
             // present stored before the signal ends the run first: the
