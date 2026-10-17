@@ -540,6 +540,14 @@ impl WindowTask {
                         Err(message) => DevtoolsResponse::Error { message },
                     }
                 }
+                // A focus change moves the window's key state first, through
+                // the `set_key` the window's focus events use, so the
+                // ambient policy and the scheduler see it; the container
+                // dispatch and its reply stay the executor's.
+                DevtoolsCommand::WindowFocus { focused } => {
+                    self.set_key(*focused);
+                    crate::devtools::execute(&mut self.step.container, &command)
+                }
                 _ => {
                     // Position the visible cursor overlay at the same point
                     // the executor will inject input, so a human watching the
@@ -1092,6 +1100,15 @@ impl WindowTask {
         }
     }
 
+    /// The window became key, or stopped being key: a focus event, or the
+    /// devtools `window_focus` command standing in for one.
+    fn set_key(&mut self, key: bool) {
+        self.set_activity(ActivityState {
+            key,
+            ..self.activity
+        });
+    }
+
     /// An input event received on the main thread at `received`. Every input
     /// informs the scheduler (the input rule needs pointer timing); only one
     /// that needs a frame forces the next step to render.
@@ -1174,14 +1191,8 @@ impl WindowTask {
             }
             WindowEvent::Input(ref input) => {
                 match input {
-                    InputEvent::WindowFocusGained { .. } => self.set_activity(ActivityState {
-                        key: true,
-                        ..self.activity
-                    }),
-                    InputEvent::WindowFocusLost { .. } => self.set_activity(ActivityState {
-                        key: false,
-                        ..self.activity
-                    }),
+                    InputEvent::WindowFocusGained { .. } => self.set_key(true),
+                    InputEvent::WindowFocusLost { .. } => self.set_key(false),
                     _ => {}
                 }
                 let received = input.timestamp().instant;
