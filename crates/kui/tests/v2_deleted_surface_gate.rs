@@ -281,6 +281,12 @@ const DELETED: &[(&str, &str)] = &[
         "CLIENT_APP_FONT",
         "canary-tiers: use kui_canary::scene::REPLICA_FONT_FAMILY",
     ),
+    // K7a (V1 carry-over), PR 1: the cost window restarts on a native-period
+    // change.
+    (
+        "set_seed",
+        "K7a: StageCostEstimator::reset replaces set_seed",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
