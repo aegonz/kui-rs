@@ -1,6 +1,6 @@
-//! Live-window devtools: the debug socket channel and the present-mode
-//! override. The feature also gates the vsync-source override, which lives
-//! with the source choice in `app::vsync_select`.
+//! Live-window devtools: the debug socket channel, the present-mode
+//! override and the late latch's GPU-cost source. The feature also gates
+//! the vsync-source override, in `app::vsync_select`.
 //!
 //! The `devtools` cargo feature is the only compile-time gate. Nothing here
 //! checks `cfg(debug_assertions)`, and `kui-test` enables the feature for
