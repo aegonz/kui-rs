@@ -146,7 +146,7 @@ pub(crate) fn on_callback(
 ///
 /// The period is the link's cadence, `targetTimestamp − timestamp`, which
 /// anchors the scheduler's slots. A gap that no display could have (not
-/// finite, or outside 1 ms to 1 s, the range `vsync::rate` allows a
+/// finite, or outside 2.5 ms to 1 s, the range `vsync::rate` allows a
 /// display's period) falls back to the link's `duration` (the frame time at
 /// the display's maximum), and a `duration` that is none to
 /// `native_fallback`, the display's native period, which is read only then.
@@ -427,17 +427,20 @@ mod tests {
         assert_eq!(tick.period, native);
     }
 
-    /// A gap shorter than any display's period (1 ms) is no cadence: the
-    /// frame time stands in for it, where the scheduler would replace a
-    /// sub-millisecond period with its 120 Hz default on a 75 Hz display.
+    /// A gap shorter than any supported display's period (2.5 ms, 400 Hz)
+    /// is no cadence: the frame time stands in for it, where the scheduler
+    /// would replace it with its 120 Hz default on a 75 Hz display.
     #[test]
-    fn a_gap_under_a_millisecond_falls_back_to_the_duration() {
+    fn a_gap_under_the_400_hz_period_falls_back_to_the_duration() {
         let native = Duration::from_nanos(8_333_333);
         let clock = HostClock::from_pair(Instant::now(), 5_000_000_000);
+        // 2 ms: a 500 Hz cadence, past the 400 Hz ceiling.
+        let tick = tick_from_link_times(&clock, 5.0, 5.002, 1.0 / 75.0, false, || native);
+        near(tick.period, Duration::from_nanos(13_333_333));
         let tick = tick_from_link_times(&clock, 5.0, 5.0 + 1.0e-7, 1.0 / 75.0, false, || native);
         near(tick.period, Duration::from_nanos(13_333_333));
         // And a frame time that short is not one either.
-        let tick = tick_from_link_times(&clock, 5.0, 5.0, 1.0e-7, false, || native);
+        let tick = tick_from_link_times(&clock, 5.0, 5.0, 0.002, false, || native);
         assert_eq!(tick.period, native);
     }
 

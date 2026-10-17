@@ -55,9 +55,9 @@ pub const fn latch_reserve(m: Duration) -> Duration {
 /// at 60 Hz exactly double. Above about 122 Hz the absolute terms govern,
 /// so u + h + r + a + g + m fits in T when T ≥ m + h + a = 1.8 ms
 /// (0.73 / 0.73 / 0.91 ms at 240 Hz). These budgets are designed for the
-/// 60–240 Hz rates certified by ADR-046 decision 31. Above about 360 Hz
-/// the absolute reserves leave little or nothing for the stages; at
-/// T ≤ 1.8 ms the stage budgets are zero. The input guards
+/// 60–240 Hz rates certified by ADR-046 decision 31. At the 400 Hz
+/// ceiling (`vsync::MIN_PERIOD`, 2.5 ms) and m = 1.5 ms they leave 0.7 ms
+/// for u + r + g, so every stage budget is positive. The input guards
 /// (input→present-call p50 ≤ 2.0 and p99 ≤ 4.0 ms) do not scale and are not here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageBudgets {
@@ -73,8 +73,7 @@ impl StageBudgets {
     /// The budgets for refresh period `period` (rule R1).
     ///
     /// The whole chain fits for T ≥ m + h + a = 1.8 ms. The design range
-    /// is 60–240 Hz; above about 360 Hz the absolute reserves leave little
-    /// or nothing, and periods at or below 1.8 ms yield zero stage budgets.
+    /// is 60–240 Hz; `vsync::MIN_PERIOD` keeps T above m + h + a.
     pub fn for_period(period: Duration) -> Self {
         let linear = scale(SERIAL_120, period);
         let feasible = period
