@@ -369,7 +369,7 @@ impl SurfaceFrameStatus {
 /// # Low-Latency Ladder
 ///
 /// When `low_latency = true` (driven by [`crate::window::LatencyProfile::
-/// LowLatency120Hz`]), the ladder is:
+/// LowLatency`]), the ladder is:
 ///
 /// 1. **Mailbox** if available (Vulkan / DX12 / GL) — best of all worlds;
 ///    tear-free triple buffer, no vsync wait.
@@ -378,7 +378,7 @@ impl SurfaceFrameStatus {
 ///    capable (ProMotion / VRR) so that tearing risk is low.
 /// 3. Fall through to the default vsync ladder.
 ///
-/// The `safe_for_immediate` guard means `LowLatency120Hz` degrades
+/// The `safe_for_immediate` guard means `LowLatency` degrades
 /// gracefully on external 60 Hz panels: the vsync fallback avoids tearing
 /// without the caller needing special-case logic.
 ///
@@ -2268,7 +2268,7 @@ mod tests {
     #[test]
     fn present_policy_takes_frame_latency_from_the_latency_profile() {
         let policy = PresentPolicy {
-            latency_profile: LatencyProfile::LowLatency120Hz,
+            latency_profile: LatencyProfile::LowLatency,
             #[cfg(feature = "devtools")]
             forced: None,
         };
@@ -2285,7 +2285,7 @@ mod tests {
         use crate::devtools::PresentModeOverride;
 
         let forced = |forced| PresentPolicy {
-            latency_profile: LatencyProfile::LowLatency120Hz,
+            latency_profile: LatencyProfile::LowLatency,
             forced: Some(forced),
         };
         assert_eq!(
