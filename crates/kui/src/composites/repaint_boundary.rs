@@ -296,6 +296,69 @@ impl RepaintBoundaryElement {
     }
 }
 
+#[cfg(feature = "incremental-oracle")]
+impl RepaintBoundaryElement {
+    /// Debug recompute of a replay (A5): record the child again, with every
+    /// cache bypassed, the way a capture does (no viewport, the open clip),
+    /// and panic unless it matches the capture moved by the replay's delta,
+    /// coordinates within `COORDINATE_TOLERANCE`.
+    ///
+    /// A capture is culled to the clip it was taken under, and a replay under
+    /// a narrower clip is allowed (the renderer clips). Recorded under that
+    /// narrower clip, a fresh capture can lack primitives the cached one
+    /// keeps, so the comparison runs only while the clip is the captured one.
+    #[cold]
+    fn recompute_replay(
+        &self,
+        ctx: &mut RenderContext,
+        size: Size,
+        cache: &RepaintCache,
+        delta: Option<Transform2D>,
+    ) {
+        if cache.captured_clip != ctx.current_clip() {
+            return;
+        }
+        let window = ctx.viewport();
+        ctx.set_viewport(Viewport::INFINITE);
+        let fresh = {
+            let _bypass = crate::incremental_oracle::BypassScope::enter();
+            ctx.record_to_buffer(|inner| self.child.render(inner, size))
+        };
+        ctx.set_viewport(window);
+        crate::incremental_oracle::count_checked_boundary_replay();
+        let replayed = cache
+            .primitives
+            .iter()
+            .map(|primitive| match &delta {
+                Some(delta) => primitive.pre_transformed(delta),
+                None => primitive.clone(),
+            })
+            .collect::<Vec<_>>();
+        let first_difference = (0..replayed.len().max(fresh.len())).find(|&index| {
+            match (replayed.get(index), fresh.get(index)) {
+                (Some(a), Some(b)) => !crate::incremental_oracle::debug_text_matches(
+                    &format!("{a:?}"),
+                    &format!("{b:?}"),
+                    crate::incremental_oracle::COORDINATE_TOLERANCE,
+                ),
+                _ => true,
+            }
+        });
+        if let Some(index) = first_difference {
+            panic!(
+                "incremental-oracle: stale repaint-boundary replay on {:?} at {size:?}: \
+                 the capture holds {} primitives, a fresh record {}; first difference at \
+                 {index}:\n  replayed: {:?}\n  fresh:    {:?}",
+                self.id,
+                replayed.len(),
+                fresh.len(),
+                replayed.get(index),
+                fresh.get(index),
+            );
+        }
+    }
+}
+
 impl Element for RepaintBoundaryElement {
     fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
         let new_size = constraints.constrain(ctx.layout_child(&mut self.child, constraints, true));
@@ -339,7 +402,13 @@ impl Element for RepaintBoundaryElement {
     }
 
     fn render(&self, ctx: &mut RenderContext, size: Size) {
-        if self.cache_is_valid(size, ctx.current_clip()) {
+        // The oracle's fresh frame never replays a capture (A5).
+        #[cfg(feature = "incremental-oracle")]
+        let replay = !crate::incremental_oracle::bypass_caches()
+            && self.cache_is_valid(size, ctx.current_clip());
+        #[cfg(not(feature = "incremental-oracle"))]
+        let replay = self.cache_is_valid(size, ctx.current_clip());
+        if replay {
             // Replay path: emit cached primitives into the active context.
             // Because the boundary's element scope is identical to the
             // capture scope, the damage tracker assigns identical
@@ -510,6 +579,10 @@ impl Element for RepaintBoundaryElement {
                 self.invalidate_cache();
                 return self.render(ctx, size);
             };
+            #[cfg(feature = "incremental-oracle")]
+            if crate::incremental_oracle::recompute_on_hit() {
+                self.recompute_replay(ctx, size, &cache, delta);
+            }
             let ((), token) =
                 ctx.with_repaint_boundary_slice(self.id, capture_id, true, delta, |inner| {
                     for p in &cache.primitives {

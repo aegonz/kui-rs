@@ -111,8 +111,12 @@ impl<V: View + PartialEq + Clone + 'static> View for Memo<V> {
         element: &mut Self::Element,
         ctx: &mut BuildContext,
     ) -> RebuildOutcome {
+        let unchanged = self.view == element.cached_view;
+        // The oracle's fresh frame never takes the equal skip (A5).
+        #[cfg(feature = "incremental-oracle")]
+        let unchanged = unchanged && !crate::incremental_oracle::bypass_caches();
         // Skip rebuild if view data is unchanged
-        if self.view == element.cached_view {
+        if unchanged {
             metrics::metrics().inc_memo_skip();
             // An equal value skips the inner REBUILD, not the subtree's
             // own dirty work: reactive writes inside the memoized
@@ -135,6 +139,10 @@ impl<V: View + PartialEq + Clone + 'static> View for Memo<V> {
                         return outcome;
                     }
                 }
+            }
+            #[cfg(feature = "incremental-oracle")]
+            if crate::incremental_oracle::recompute_on_hit() {
+                Self::recompute_skip(&self.view, element, ctx);
             }
             return RebuildOutcome::NoChange;
         }
@@ -174,6 +182,60 @@ impl<V: View + PartialEq + Clone + 'static> View for Memo<V> {
         element.inner.clear();
         element.inner.push(self.view.build_any(ctx));
         RebuildOutcome::StructureChanged
+    }
+}
+
+#[cfg(feature = "incremental-oracle")]
+impl<V: View + PartialEq + Clone + 'static> Memo<V> {
+    /// Debug recompute of an equal skip (A5, after Masonry's recompute on a
+    /// cache hit): take the path an unequal view takes (force the retained
+    /// inner subtree dirty and reconcile it against `view`) and panic unless
+    /// it reports `NoChange`. A change means the skip hid one: `V`'s
+    /// `PartialEq` ignores something the inner subtree shows.
+    ///
+    /// The forced marks would leave every element below dirty for layout and
+    /// paint, which the skip never does, so the subtree's dirty flags are
+    /// put back afterwards. A `NoChange` reconcile does not change the tree's
+    /// shape, so the pre-order walk that restores them meets the elements it
+    /// saved.
+    #[cold]
+    fn recompute_skip(view: &V, element: &mut MemoElement<V>, ctx: &mut BuildContext) {
+        fn save(element: &dyn crate::component::AnyElement, saved: &mut Vec<DirtyFlags>) {
+            saved.push(element.dirty_flags());
+            for child in element.children() {
+                save(child.as_element(), saved);
+            }
+        }
+        fn restore(
+            element: &mut dyn crate::component::AnyElement,
+            saved: &mut std::slice::Iter<'_, DirtyFlags>,
+        ) {
+            let flags = saved.next().copied().unwrap_or_default();
+            if let Some(slot) = element.dirty_flags_mut() {
+                *slot = flags;
+            }
+            for child in element.children_mut() {
+                restore(child.as_element_mut(), saved);
+            }
+        }
+
+        let Some(inner) = element.inner.first_mut() else {
+            return;
+        };
+        let mut saved = Vec::new();
+        save(inner.as_element(), &mut saved);
+        Reconciler::mark_tree_dirty(inner.as_element_mut());
+        let (outcome, type_matched) =
+            Reconciler::reconcile_any_with_outcome(view, inner.as_mut(), ctx);
+        crate::incremental_oracle::count_checked_memo();
+        assert!(
+            type_matched && outcome == RebuildOutcome::NoChange,
+            "incremental-oracle: stale Memo<{}> skip on {:?}: an equal view rebuilt \
+             its inner subtree with {outcome:?} (type matched: {type_matched})",
+            std::any::type_name::<V>(),
+            element.id,
+        );
+        restore(inner.as_element_mut(), &mut saved.iter());
     }
 }
 
@@ -1236,5 +1298,72 @@ mod tests {
              right element (audit C-003); got {:?}",
             ids.last()
         );
+    }
+
+    /// For the A5 recompute-on-hit tests: `PartialEq` compares the key only
+    /// and the element shows the other field, so an equal skip can hide a
+    /// change.
+    #[cfg(feature = "incremental-oracle")]
+    #[derive(Debug, Clone)]
+    struct Shown {
+        key: i32,
+        shown: i32,
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl PartialEq for Shown {
+        fn eq(&self, other: &Self) -> bool {
+            self.key == other.key
+        }
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl View for Shown {
+        type Element = TrackingElement;
+
+        fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+            TrackingElement {
+                value: self.shown,
+                id: ElementId::new(),
+            }
+        }
+
+        fn rebuild(&self, element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+            let changed = element.value != self.shown;
+            element.value = self.shown;
+            changed
+        }
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    fn oracle_recompute_accepts_a_skip_that_hid_nothing() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let mut element = Memo::new(Shown { key: 1, shown: 1 }).build(&mut ctx);
+
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        let before = crate::incremental_oracle::checked_hits().memo;
+        let outcome = Memo::new(Shown { key: 1, shown: 1 }).rebuild_outcome(&mut element, &mut ctx);
+        let checked = crate::incremental_oracle::checked_hits().memo - before;
+        crate::incremental_oracle::set_recompute_on_hit(false);
+
+        assert_eq!(outcome, RebuildOutcome::NoChange);
+        assert_eq!(checked, 1, "the equal skip must have been recomputed");
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    #[should_panic(expected = "stale Memo")]
+    fn oracle_recompute_reports_a_skip_that_hid_a_change() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let mut element = Memo::new(Shown { key: 1, shown: 1 }).build(&mut ctx);
+
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        // Equal by key, so the skip is taken; the shown field changed.
+        let _ = Memo::new(Shown { key: 1, shown: 2 }).rebuild_outcome(&mut element, &mut ctx);
     }
 }

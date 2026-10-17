@@ -1390,6 +1390,21 @@ impl ViewContainer {
         &mut self.reconciler
     }
 
+    /// Make the next frame a full one: every retained description is
+    /// reconciled again (repaint-boundary captures revoked) and the whole tree
+    /// is laid out with the layout cache dropped.
+    ///
+    /// Test-only (`incremental-oracle`). The A5 oracle's fresh harness ends
+    /// with such a frame under `kui::incremental_oracle::set_bypass_caches`,
+    /// so its reference output is computed from state alone, after the scroll
+    /// offset and pointer position it copied from the incremental harness.
+    #[cfg(feature = "incremental-oracle")]
+    pub fn force_full_frame(&mut self) {
+        self.request_full_tree_reconcile(FullTreeReconcileReason::Environment);
+        self.needs_layout = true;
+        self.needs_full_relayout = true;
+    }
+
     #[cfg(feature = "test-introspection")]
     fn collect_virtual_grids<'a>(
         element: &'a dyn AnyElement,

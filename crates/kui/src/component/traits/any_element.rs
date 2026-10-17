@@ -46,6 +46,13 @@ pub trait AnyElement: Send + 'static {
     /// Single-pass layout: measure + position children, return own size.
     fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size;
 
+    /// The concrete element type's name, for the A5 oracle's diffs and
+    /// recompute-on-hit panics. Test-only (`incremental-oracle`).
+    #[cfg(feature = "incremental-oracle")]
+    fn oracle_type_name(&self) -> &'static str {
+        "<unnamed element>"
+    }
+
     /// Whether the element's size depends only on constraints (boundary).
     fn sized_by_parent(&self) -> bool;
 
@@ -343,7 +350,14 @@ pub trait AnyElement: Send + 'static {
 impl<E: Element + 'static> AnyElement for E {
     #[inline]
     fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_layout_run();
         Element::layout(self, constraints, ctx)
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    fn oracle_type_name(&self) -> &'static str {
+        std::any::type_name::<E>()
     }
 
     #[inline]
@@ -383,6 +397,8 @@ impl<E: Element + 'static> AnyElement for E {
 
     #[inline]
     fn render(&self, ctx: &mut RenderContext, size: Size) {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_render_visit();
         Element::render(self, ctx, size)
     }
 

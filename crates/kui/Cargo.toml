@@ -32,6 +32,14 @@ gpu-timing = ["metrics", "dep:wgpu-profiler"]
 # `kui = { ..., features = ["test-introspection"] }`. Zero cost when off —
 # the trait, enum, observer field, and recording sites are all `#[cfg]`-gated.
 test-introspection = []
+# KUI v2 A5: test-only hooks for the incremental-against-fresh oracle
+# (`kui::incremental_oracle`): a thread-local switch that makes the layout
+# owner, the shape cache, `Memo<V>` and repaint-boundary replay miss, a
+# thread-local switch that recomputes every hit of those caches and panics on
+# a difference, and per-pass node visit counters. Both switches are off by
+# default. kui-test enables the feature as a dev-dependency only, so no
+# release binary (kui-canary, kui-perf-harness) compiles any of it.
+incremental-oracle = []
 # Expose the `kui::test_redraw` module publicly so downstream crates can
 # reuse the `TestRedrawHarness` fixture in their own unit tests. Without
 # this feature the module is `pub(crate)` and only kui's own tests see

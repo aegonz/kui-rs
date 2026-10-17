@@ -431,6 +431,32 @@ impl Element for TextElement {
             .cached_metrics
             .as_ref()
             .is_some_and(|(k, _)| k == &primary_key);
+        // The oracle's fresh frame reads no cache entry (A5); its checks
+        // measure a hit again.
+        #[cfg(feature = "incremental-oracle")]
+        let primary_cache_hit = primary_cache_hit && !crate::incremental_oracle::bypass_caches();
+        #[cfg(feature = "incremental-oracle")]
+        if primary_cache_hit
+            && crate::incremental_oracle::recompute_on_hit()
+            && let Some(measurer) = ctx.get::<crate::text::TextMeasurer>()
+        {
+            let cached = self
+                .cached_metrics
+                .as_ref()
+                .expect("primary_cache_hit implies Some")
+                .1;
+            let recomputed = {
+                let _bypass = crate::incremental_oracle::BypassScope::enter();
+                measurer.measure_with_metrics(&self.content, &style, max_width)
+            };
+            crate::incremental_oracle::count_checked_shape();
+            assert_eq!(
+                recomputed, cached,
+                "incremental-oracle: stale per-element shape cache on {:?} {:?} at \
+                 max_width {max_width:?}",
+                self.id, self.content,
+            );
+        }
         let (mut measured, mut first_bl, mut last_bl) = if primary_cache_hit {
             let cached = self
                 .cached_metrics

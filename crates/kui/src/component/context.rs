@@ -1735,8 +1735,23 @@ impl<'a> LayoutCtx<'a> {
     ) -> Size {
         let id = child.element_id();
         let child_depth = self.node_depth + 1;
-        if let Some(size) = self.owner.cached_size(id, constraints) {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_layout_visit();
+        // The oracle's fresh frame reads no cache entry (A5).
+        #[cfg(feature = "incremental-oracle")]
+        let cached = if crate::incremental_oracle::bypass_caches() {
+            None
+        } else {
+            self.owner.cached_size(id, constraints)
+        };
+        #[cfg(not(feature = "incremental-oracle"))]
+        let cached = self.owner.cached_size(id, constraints);
+        if let Some(size) = cached {
             crate::component::layout::cache::record_cache_hit();
+            #[cfg(feature = "incremental-oracle")]
+            if crate::incremental_oracle::recompute_on_hit() {
+                self.recompute_layout_hit(child, constraints, env, size);
+            }
             return size;
         }
         crate::component::layout::cache::record_cache_miss();
@@ -1776,6 +1791,58 @@ impl<'a> LayoutCtx<'a> {
         self.owner
             .set_observes_descendant_layout(id, observes_descendant_layout);
         size
+    }
+
+    /// Debug recompute of a layout-owner hit (A5, after Masonry's
+    /// `resolve_len_def`): lay `child` out again under `constraints` with
+    /// every cache bypassed and panic unless it comes to the size the cache
+    /// returned.
+    ///
+    /// Nothing is recorded for `child` itself, so its cache entries stay as
+    /// they were. Its descendants are re-laid as misses and record fresh
+    /// entries, and every node keeps the placement of the last layout it
+    /// received this pass, which is what a fresh pass leaves.
+    ///
+    /// Sizes only: a hit on the spare entry can return the right size for a
+    /// subtree its last real layout placed under other constraints (F-9).
+    /// That placement is harmless while the parent lays the child out again
+    /// at the other constraints, which a hit cannot know, and this re-layout
+    /// repairs it either way; the frame comparison with the checks off is
+    /// what sees it.
+    #[cfg(feature = "incremental-oracle")]
+    #[cold]
+    fn recompute_layout_hit(
+        &mut self,
+        child: &mut dyn AnyElement,
+        constraints: BoxConstraints,
+        env: &Environment,
+        cached: Size,
+    ) {
+        let id = child.element_id();
+        let recomputed = {
+            let _bypass = crate::incremental_oracle::BypassScope::enter();
+            let mut child_ctx = LayoutCtx {
+                owner: &mut *self.owner,
+                env,
+                transaction: self.transaction,
+                animation_time: self.animation_time,
+                services: self.services,
+                runtime: self.runtime,
+                state_storage: self.state_storage,
+                safe_area_insets: self.safe_area_insets,
+                node_id: Some(id),
+                node_depth: self.node_depth + 1,
+            };
+            constraints.constrain(child.layout(constraints, &mut child_ctx))
+        };
+        crate::incremental_oracle::count_checked_layout();
+        assert!(
+            crate::incremental_oracle::sizes_match(recomputed, cached),
+            "incremental-oracle: stale layout-cache hit for {} {id:?} under \
+             {constraints:?}: the cache returned {cached:?}, a fresh layout gives \
+             {recomputed:?}",
+            child.oracle_type_name(),
+        );
     }
 
     /// Request a relayout of `id` (animation-driven / explicit), propagating to
