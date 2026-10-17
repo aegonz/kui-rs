@@ -149,9 +149,11 @@ pub enum LatencyProfile {
     /// Balanced default: tear-free presentation with a generous event budget.
     #[default]
     Balanced,
-    /// 120 Hz desktop profile: lower-latency present mode and a tighter event
-    /// drain budget so input floods cannot starve rendering.
-    LowLatency120Hz,
+    /// Low-latency desktop profile at the display's native rate: Immediate
+    /// where the window presents at a variable rate (ADR-046 decision 30),
+    /// and a tighter event drain budget so input floods cannot starve
+    /// rendering.
+    LowLatency,
 }
 
 /// Swapchain frame latency under Immediate (V1-D13). It becomes 1 if the
@@ -163,22 +165,14 @@ const IMMEDIATE_FRAME_LATENCY: u32 = 2;
 impl LatencyProfile {
     /// Whether this profile should prefer low-latency present modes.
     pub const fn low_latency_present_mode(self) -> bool {
-        matches!(self, Self::LowLatency120Hz)
+        matches!(self, Self::LowLatency)
     }
 
     /// Maximum number of queued window events to drain before presenting.
     pub const fn max_events_per_frame(self) -> usize {
         match self {
             Self::Balanced => 2048,
-            Self::LowLatency120Hz => 512,
-        }
-    }
-
-    /// Target CPU frame budget for diagnostics.
-    pub fn target_frame_budget(self) -> std::time::Duration {
-        match self {
-            Self::Balanced => std::time::Duration::from_micros(16_666),
-            Self::LowLatency120Hz => std::time::Duration::from_micros(8_333),
+            Self::LowLatency => 512,
         }
     }
 
@@ -341,7 +335,7 @@ impl WindowOptions {
     /// Select low-latency rendering behavior.
     pub const fn low_latency(mut self, enabled: bool) -> Self {
         self.latency_profile = if enabled {
-            LatencyProfile::LowLatency120Hz
+            LatencyProfile::LowLatency
         } else {
             LatencyProfile::Balanced
         };
@@ -1013,7 +1007,7 @@ mod tests {
             monitor: Some(monitor("Studio")),
             presentation: WindowPresentation::Fullscreen,
             resizable: true,
-            latency_profile: LatencyProfile::LowLatency120Hz,
+            latency_profile: LatencyProfile::LowLatency,
             payload: Some(serde_json::json!({ "account": "paper" })),
             focused: true,
             active_scene_id: Some(SceneId::new("chart")),
@@ -1228,7 +1222,7 @@ mod tests {
             monitor: Some(monitor("Studio")),
             presentation: WindowPresentation::Maximized,
             resizable: false,
-            latency_profile: LatencyProfile::LowLatency120Hz,
+            latency_profile: LatencyProfile::LowLatency,
             payload: Some(serde_json::json!({ "tab": "orders" })),
             focused: false,
             active_scene_id: None,
@@ -1248,13 +1242,13 @@ mod tests {
         assert_eq!(options.presentation, WindowPresentation::Maximized);
         assert!(!options.focus_on_open);
         assert!(!options.resizable);
-        assert_eq!(options.latency_profile, LatencyProfile::LowLatency120Hz);
+        assert_eq!(options.latency_profile, LatencyProfile::LowLatency);
         assert_eq!(payload, Some(serde_json::json!({ "tab": "orders" })));
     }
 
     #[test]
     fn frame_latency_is_one_under_vsync_and_two_under_immediate_until_the_owner_reading() {
-        for profile in [LatencyProfile::Balanced, LatencyProfile::LowLatency120Hz] {
+        for profile in [LatencyProfile::Balanced, LatencyProfile::LowLatency] {
             for mode in [
                 wgpu::PresentMode::Fifo,
                 wgpu::PresentMode::FifoRelaxed,
@@ -1270,5 +1264,26 @@ mod tests {
                 assert_eq!(profile.frame_latency(mode), 2, "{profile:?} {mode:?}");
             }
         }
+    }
+
+    /// S-07: the profile names no rate. It is the low-latency profile at
+    /// the display's native rate, and stored sessions carry the new name.
+    /// There is no serde alias (no backward compatibility in V2). The old
+    /// name is spelled in two pieces because the deleted-surface gate
+    /// forbids it whole.
+    #[test]
+    fn the_low_latency_profile_names_no_rate() {
+        assert_eq!(
+            serde_json::to_value(LatencyProfile::LowLatency).expect("serialize"),
+            "LowLatency"
+        );
+        assert!(
+            serde_json::from_value::<LatencyProfile>(serde_json::json!(concat!(
+                "LowLatency",
+                "120Hz"
+            )))
+            .is_err(),
+            "the old name no longer deserializes"
+        );
     }
 }

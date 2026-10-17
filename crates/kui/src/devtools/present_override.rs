@@ -6,10 +6,11 @@ use wgpu::PresentMode;
 /// A forced present configuration, read once per window surface from
 /// [`PresentModeOverride::ENV`] in devtools builds.
 ///
-/// The A/B compares production (no override: `LowLatency120Hz` presents
-/// Immediate at [`crate::window::LatencyProfile::frame_latency`]) with the
-/// two candidates below. Its verdict waits for presentedTime (owner decision
-/// 7), and the ProMotion hold is not built until then.
+/// The A/B compares production (no override: `LowLatency` presents
+/// Immediate where the window presents at a variable rate, at
+/// [`crate::window::LatencyProfile::frame_latency`]) with the two candidates
+/// below. Its verdict waits for presentedTime (owner decision 7), and the
+/// ProMotion hold is not built until then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentModeOverride {
     /// Immediate at frame latency 1: the configuration whose acquire-wait

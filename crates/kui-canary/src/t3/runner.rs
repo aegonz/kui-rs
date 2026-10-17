@@ -85,7 +85,7 @@ const INJECTED_SEQUENCE_BASE: u64 = 1 << 62;
 pub struct T3Config {
     /// The scenario.
     pub script: T3Script,
-    /// LowLatency120Hz (Immediate on ProMotion) or Balanced (Fifo).
+    /// `LowLatency` (Immediate where the window presents at a variable rate) or `Balanced` (Fifo).
     pub profile: LatencyProfile,
     /// The refresh rate of the display the window opens on, as the owner declares it (120 internal, 75 external on the owner's rig).
     pub refresh_hz: u32,
@@ -1010,7 +1010,7 @@ mod tests {
     fn config(script: T3Script) -> T3Config {
         T3Config {
             script,
-            profile: LatencyProfile::LowLatency120Hz,
+            profile: LatencyProfile::LowLatency,
             refresh_hz: 120,
             expect_move_to: None,
             duration: Duration::from_secs(1),

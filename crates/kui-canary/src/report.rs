@@ -64,9 +64,10 @@ impl ClassSection {
 /// A window latency profile as recorded in reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProfileName {
-    /// `LatencyProfile::LowLatency120Hz` (Immediate on ProMotion).
-    #[serde(rename = "low_latency_120hz")]
-    LowLatency120Hz,
+    /// `LatencyProfile::LowLatency` (Immediate where the window presents at
+    /// a variable rate, else Fifo).
+    #[serde(rename = "low_latency")]
+    LowLatency,
     /// `LatencyProfile::Balanced` (Fifo).
     #[serde(rename = "balanced")]
     Balanced,
@@ -76,7 +77,7 @@ impl ProfileName {
     /// The KUI profile.
     pub const fn profile(self) -> LatencyProfile {
         match self {
-            Self::LowLatency120Hz => LatencyProfile::LowLatency120Hz,
+            Self::LowLatency => LatencyProfile::LowLatency,
             Self::Balanced => LatencyProfile::Balanced,
         }
     }
@@ -84,15 +85,15 @@ impl ProfileName {
     /// The report and file-name form.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LowLatency120Hz => "low_latency_120hz",
+            Self::LowLatency => "low_latency",
             Self::Balanced => "balanced",
         }
     }
 
-    /// Parse `low-latency`, `low_latency_120hz` or `balanced`.
+    /// Parse `low-latency`, `low_latency` or `balanced`.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "low-latency" | "low_latency_120hz" => Some(Self::LowLatency120Hz),
+            "low-latency" | "low_latency" => Some(Self::LowLatency),
             "balanced" => Some(Self::Balanced),
             _ => None,
         }
@@ -102,7 +103,7 @@ impl ProfileName {
 impl From<LatencyProfile> for ProfileName {
     fn from(profile: LatencyProfile) -> Self {
         match profile {
-            LatencyProfile::LowLatency120Hz => Self::LowLatency120Hz,
+            LatencyProfile::LowLatency => Self::LowLatency,
             LatencyProfile::Balanced => Self::Balanced,
         }
     }
@@ -431,15 +432,26 @@ mod tests {
 
     #[test]
     fn profile_names_parse_both_forms() {
-        assert_eq!(
-            ProfileName::parse("low-latency"),
-            Some(ProfileName::LowLatency120Hz)
-        );
+        for text in ["low-latency", "low_latency"] {
+            assert_eq!(
+                ProfileName::parse(text),
+                Some(ProfileName::LowLatency),
+                "{text}"
+            );
+        }
         assert_eq!(ProfileName::parse("balanced"), Some(ProfileName::Balanced));
+        // The old name, in two pieces: the deleted-surface gate forbids it
+        // whole.
         assert_eq!(
-            serde_json::to_value(ProfileName::LowLatency120Hz).expect("serialize"),
-            "low_latency_120hz"
+            ProfileName::parse(concat!("low_latency", "_120hz")),
+            None,
+            "no alias"
         );
+        assert_eq!(
+            serde_json::to_value(ProfileName::LowLatency).expect("serialize"),
+            "low_latency"
+        );
+        assert_eq!(ProfileName::LowLatency.name(), "low_latency");
     }
 
     #[test]

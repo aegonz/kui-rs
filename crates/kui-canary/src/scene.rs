@@ -466,9 +466,9 @@ pub trait CanaryScene: Scene {
     fn readings(&self) -> ReplicaReadings;
     /// The windowed scripts this scene serves.
     fn t3_scripts(&self) -> &'static [T3Script];
-    /// The window's latency profile (client-app's main window is LowLatency120Hz).
+    /// The window's latency profile (client-app's main window is `LowLatency`).
     fn latency_profile(&self) -> LatencyProfile {
-        LatencyProfile::LowLatency120Hz
+        LatencyProfile::LowLatency
     }
     /// Real-time stimuli for T3.
     fn live_stimuli(&self) -> Vec<Arc<dyn LiveStimulus>> {

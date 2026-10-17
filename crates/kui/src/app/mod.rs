@@ -621,7 +621,7 @@ mod tests {
                 monitor: None,
                 presentation: WindowPresentation::Maximized,
                 resizable: false,
-                latency_profile: LatencyProfile::LowLatency120Hz,
+                latency_profile: LatencyProfile::LowLatency,
                 payload: Some(serde_json::json!({ "layout": "charts" })),
                 focused: true,
                 active_scene_id: None,
@@ -641,7 +641,7 @@ mod tests {
         assert!(!request.options().resizable);
         assert_eq!(
             request.options().latency_profile,
-            LatencyProfile::LowLatency120Hz
+            LatencyProfile::LowLatency
         );
         assert_eq!(
             request.options().presentation,
