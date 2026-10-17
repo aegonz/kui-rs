@@ -1084,6 +1084,36 @@ fn typed_line_and_paragraph_separators_are_rejected() {
     }
 }
 
+/// Every separator the shaping guard maps (`text::separators`) is rejected
+/// on insert, so typing never puts one into a single-line value.
+#[test]
+fn every_separator_the_shaping_guard_maps_is_rejected_when_typed() {
+    let separators: Vec<char> = ('\0'..=char::MAX)
+        .filter(|&c| crate::text::separators::is_unsplit_paragraph_separator(c))
+        .collect();
+    assert!(!separators.is_empty());
+
+    let binding = test_binding("a");
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut ctx = _harness.build_context(&env);
+    let mut element = TextField::new(binding.clone()).build(&mut ctx);
+    focus(&element);
+    element.caret_index = 1;
+
+    for separator in separators {
+        let text = separator.to_string();
+        let result = element.on_event(
+            &key_event(Key::Character(separator), Some(&text)),
+            &EventContext::test_default(),
+            Rect::from_xywh(0.0, 0.0, 100.0, 40.0),
+        );
+        assert_eq!(result, EventOutcome::ignored(), "{separator:?}");
+        assert_eq!(binding.unwrap_get(), "a", "{separator:?}");
+        assert_eq!(element.caret_index, 1, "{separator:?}");
+    }
+}
+
 #[test]
 fn an_ime_commit_holding_a_paragraph_separator_is_rejected() {
     let binding = test_binding("a");
