@@ -1265,10 +1265,11 @@ fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
 }
 
 /// The late latch's GPU stage cost while nothing is measured (before a
-/// surface's first sample, off Metal, or no sentinel waiting): the G-time
-/// spike's measured 472 µs mean from a frame's submit to the GPU starting
-/// the sentinel after it (headless M4 Pro), rounded up. An estimate for a
-/// real frame, well under the GPU budget from 60 to 240 Hz (decision 12).
+/// surface's first sample, off Metal, or four polls after the last sample
+/// with no sentinel waiting): the G-time spike's measured 472 µs mean from
+/// a frame's submit to the GPU starting the sentinel after it (headless M4
+/// Pro), rounded up. An estimate for a real frame, well under the GPU
+/// budget from 60 to 240 Hz (decision 12).
 const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
 
 /// The GPU stage cost g the late latch adds for a frame (G-time).
