@@ -27,11 +27,14 @@
 //! Goldens are captured after the swash 0.2.10 bump. A fixture's
 //! `known_defects` lists the audit ids its `v2-baseline` golden encodes. The
 //! PR that fixes one of those defects re-baselines exactly those goldens,
-//! with the tiny-skia oracle as arbiter. A golden of a frame composited from
-//! a boundary's raster snapshot is arbitrated by the same primitives drawn
-//! with no slice where the oracle lacks kui's own antialiasing (the line
-//! pipeline's fringe, which tiny-skia does not draw): a snapshot must show
-//! what the frame shows.
+//! with the CPU oracle ([`crate::oracle`]) as arbiter: each fixture names the
+//! tolerance class its frame must meet against the oracle's
+//! ([`GoldenFixture::oracle`]), and `tests/pixel_oracle.rs` holds every
+//! fixture without a known defect to it, and every fixture with one to
+//! failing it. The oracle does not compare the fringe kui's line pipeline
+//! draws past a line, so a golden of a frame composited from a boundary's
+//! raster snapshot is also held to the same primitives drawn with no slice
+//! (`pixel_goldens.rs`): a snapshot must show what the frame shows.
 
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +47,7 @@ use kui::render::{
 use kui::style::{Color, Stroke, TextStyle};
 use kui::{GraphicDocument, GraphicFit, GraphicIntent, GraphicQuality};
 
+use crate::oracle::{OracleRenderer, OracleTolerance};
 use crate::pixels::PixelRenderer;
 
 /// Device scales every fixture is captured at.
@@ -61,6 +65,8 @@ pub struct GoldenFixture {
     pub primitives: Vec<Primitive>,
     /// Repaint-boundary annotations submitted every frame.
     pub boundary_slices: Vec<BoundarySlice>,
+    /// How far kui's frame may be from the oracle's (`tests/pixel_oracle.rs`).
+    pub oracle: OracleTolerance,
     /// Audit ids of known defects this fixture's `v2-baseline` golden encodes.
     pub known_defects: &'static [&'static str],
 }
@@ -117,6 +123,7 @@ fn fixture(
     id: &'static str,
     logical_size: Size,
     primitives: Vec<Primitive>,
+    oracle: OracleTolerance,
     known_defects: &'static [&'static str],
 ) -> GoldenFixture {
     GoldenFixture {
@@ -125,6 +132,7 @@ fn fixture(
         frames: 1,
         primitives,
         boundary_slices: Vec::new(),
+        oracle,
         known_defects,
     }
 }
@@ -135,29 +143,39 @@ fn group_fixtures() -> Vec<GoldenFixture> {
         Color::WHITE,
     )];
     vec![
-        fixture("flat", VIEW, corner_marks(), NO_DEFECTS),
+        fixture(
+            "flat",
+            VIEW,
+            corner_marks(),
+            OracleTolerance::EXACT,
+            NO_DEFECTS,
+        ),
         fixture(
             "compositing_group",
             VIEW,
             vec![Primitive::compositing_group(corner_marks())],
+            OracleTolerance::COMPOSITE,
             GPU_15,
         ),
         fixture(
             "blur_group",
             VIEW,
             vec![Primitive::blur_group(corner_marks(), 1.0)],
+            OracleTolerance::BLUR,
             GPU_15,
         ),
         fixture(
             "drawing_group",
             VIEW,
             vec![Primitive::drawing_group(corner_marks(), 7)],
+            OracleTolerance::COMPOSITE,
             GPU_15,
         ),
         fixture(
             "mask_group",
             VIEW,
             vec![Primitive::mask_group(mask, corner_marks())],
+            OracleTolerance::COMPOSITE,
             GPU_15,
         ),
         fixture(
@@ -167,13 +185,21 @@ fn group_fixtures() -> Vec<GoldenFixture> {
                 small_corner_marks(),
                 VectorSupersamplingPolicy::SMALL_SYMBOLS,
             )],
+            OracleTolerance::COMPOSITE,
             GPU_15,
         ),
-        fixture("text_flat", VIEW, text_marks(), NO_DEFECTS),
+        fixture(
+            "text_flat",
+            VIEW,
+            text_marks(),
+            OracleTolerance::TEXT,
+            NO_DEFECTS,
+        ),
         fixture(
             "text_compositing_group",
             VIEW,
             vec![Primitive::compositing_group(text_marks())],
+            OracleTolerance::COMPOSITE,
             GPU_15,
         ),
     ]
@@ -193,6 +219,7 @@ fn backdrop_blur_fixture() -> GoldenFixture {
                 1.0,
             )),
         ],
+        OracleTolerance::BLUR,
         GPU_15,
     )
 }
@@ -211,6 +238,7 @@ fn raster_promotion_fixture() -> GoldenFixture {
         frames: 6,
         primitives,
         boundary_slices: vec![cached_slice(0, end)],
+        oracle: OracleTolerance::LINE_EDGES,
         // The 48.5x60.5 paint bounds are fractional at 1x, and the line's
         // antialiased edge reaches past them at both scales. GPU-25 is
         // fixed: the frame composited from the snapshot shows what the
@@ -231,7 +259,13 @@ fn static_graphic_fixture() -> GoldenFixture {
         GraphicFit::Fill,
         GraphicQuality::Automatic,
     );
-    fixture("static_graphic", VIEW, ctx.into_primitives(), NO_DEFECTS)
+    fixture(
+        "static_graphic",
+        VIEW,
+        ctx.into_primitives(),
+        OracleTolerance::EXACT,
+        NO_DEFECTS,
+    )
 }
 
 fn adjacent_boundary_slices_fixture() -> GoldenFixture {
@@ -244,6 +278,7 @@ fn adjacent_boundary_slices_fixture() -> GoldenFixture {
             Primitive::filled_rect(Rect::from_xywh(40.0, 0.0, 16.0, 16.0), Color::GREEN),
         ],
         boundary_slices: vec![cached_slice(0, 1), cached_slice(1, 2)],
+        oracle: OracleTolerance::EXACT,
         // GPU-16 is fixed (present-path review PF-9): the goldens show both
         // squares, and `pixel_goldens.rs` holds them to the unsliced frame.
         known_defects: NO_DEFECTS,
@@ -256,7 +291,13 @@ fn stroked_sharp_rect_fixture() -> GoldenFixture {
         Rect::from_xywh(16.0, 16.0, 16.0, 16.0),
         Stroke::new(Color::BLACK, 8.0),
     ));
-    fixture("stroked_sharp_rect", VIEW, primitives, &["GPU-23"])
+    fixture(
+        "stroked_sharp_rect",
+        VIEW,
+        primitives,
+        OracleTolerance::LINE_EDGES,
+        &["GPU-23"],
+    )
 }
 
 /// The full asymmetric corpus, in a stable order.
@@ -284,6 +325,13 @@ pub fn golden_renderer() -> PixelRenderer {
         &ShaderRegistry::new(),
         Arc::new(Mutex::new(crate::fonts::text_system())),
     )
+}
+
+/// A CPU oracle that shares the bundled Tuffy text system, as
+/// [`golden_renderer`] does.
+#[must_use]
+pub fn oracle_renderer() -> OracleRenderer {
+    OracleRenderer::new(Arc::new(Mutex::new(crate::fonts::text_system())))
 }
 
 /// Render `fixture.frames` frames at `scale` with `renderer`; return the last.

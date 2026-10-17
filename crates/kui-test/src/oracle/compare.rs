@@ -43,16 +43,22 @@ impl OracleTolerance {
         edge_outliers: 0,
     };
     /// Text: kui's own glyph bitmaps, composited by the oracle.
+    ///
+    /// Calibrated on `text_flat` at 1x and 2x (measured worst interior 0
+    /// and edge 0, on 2026-10-17).
     pub const TEXT: Self = Self {
         interior: 0,
-        edge: 2,
+        edge: 0,
         edge_outliers: 0,
     };
     /// Lines and sharp strokes: kui's LineAA ramp against tiny-skia's box
     /// coverage at the stroke's edges.
+    ///
+    /// Calibrated on `raster_promotion` at 1x and 2x (measured worst
+    /// interior 0, and edge 39 at 2x, on 2026-10-17).
     pub const LINE_EDGES: Self = Self {
-        interior: 1,
-        edge: 48,
+        interior: 0,
+        edge: 40,
         edge_outliers: 0,
     };
     /// Rounded rects: kui's SDF ramp against tiny-skia's box coverage.
