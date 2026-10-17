@@ -8,11 +8,15 @@ use std::sync::Arc;
 use kui::component::AnyElement;
 use kui::composites::VirtualGridElement;
 use kui_canary::census::find_first;
+use kui_canary::fling::{FlingDirection, FlingScript};
 use kui_canary::scene::{CanaryScene, FRAME_DT, FrameClass, SceneConfig};
-use kui_canary::scenes::rs07_table_100k::{DRAG_FRAMES, T1_FRAMES, Table100kScene, WHEEL_START};
+use kui_canary::scenes::rs07_table_100k::{
+    DRAG_FRAMES, ROW_HEIGHT, T1_FRAMES, Table100kScene, UPSERT_START, WHEEL_FLINGS, WHEEL_START,
+};
 use kui_canary::weights::ReplicaWeights;
 use kui_perf_harness::Scene;
 use kui_test::Harness;
+use kui_test::input::ScrollPhase;
 
 const ROWS: u64 = 20_000;
 
@@ -32,6 +36,19 @@ fn leading_row(harness: &mut Harness) -> u64 {
         .rows
         .leading()
         .get()
+}
+
+/// Rows one T1 fling's deltas add up to, direct phase and tail together.
+fn scripted_fling_rows() -> f64 {
+    let script = FlingScript::new(FRAME_DT, FlingDirection::EarlierRows);
+    let pixels: f64 = (0..script.samples())
+        .filter_map(|sample| match script.phase(sample)? {
+            ScrollPhase::Direct { dy, .. } => Some(f64::from(dy).abs()),
+            ScrollPhase::Momentum { dy, .. } => Some(dy.abs()),
+            ScrollPhase::DirectStart | ScrollPhase::DirectEnd => None,
+        })
+        .sum();
+    pixels / ROW_HEIGHT
 }
 
 #[test]
@@ -55,9 +72,13 @@ fn rs07_drags_flings_and_upserts_in_one_t1_run() {
     assert!(grid.contains_rect(&track), "{track:?} outside {grid:?}");
 
     let mut after_drag = None;
+    let mut after_wheel = None;
     for frame in 0..T1_FRAMES {
         if frame == WHEEL_START {
             after_drag = Some(leading_row(&mut harness));
+        }
+        if frame == UPSERT_START {
+            after_wheel = Some(leading_row(&mut harness));
         }
         scene.drive_input(&mut harness, frame);
         scene.tick(frame);
@@ -68,6 +89,16 @@ fn rs07_drags_flings_and_upserts_in_one_t1_run() {
     assert!(
         after_drag > ROWS * 9 / 10,
         "the thumb drag reached row {after_drag} of {ROWS}"
+    );
+    // A fling's direct phase carries under a tenth of its distance, so a
+    // tail the container drops (another sequence id, or a start more than
+    // 50 ms after the direct end) leaves the wheel phase far short of this.
+    let after_wheel = after_wheel.expect("the wheel phase ended");
+    let wheel_rows = after_drag.saturating_sub(after_wheel);
+    let scripted_rows = WHEEL_FLINGS as f64 * scripted_fling_rows();
+    assert!(
+        wheel_rows as f64 >= scripted_rows / 2.0,
+        "{WHEEL_FLINGS} flings moved {wheel_rows} rows of the {scripted_rows:.0} scripted"
     );
     let at_end = leading_row(&mut harness);
     assert!(
