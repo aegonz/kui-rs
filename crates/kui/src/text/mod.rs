@@ -3,8 +3,9 @@
 //! Provides font loading, text shaping, glyph rasterization, and the
 //! CPU-side caches that feed the unified GPU renderer's atlas.
 //!
-//! The live render path is `TextSystem`, `TextBufferCache` (shaped text),
-//! and `GlyphRasterCache` (per-glyph bitmap cache, queried before swash
+//! The live render path is `TextSystem`, `ShapedTextCache` (shaped text,
+//! looked up by layout, damage and render under one `TextKey`), and
+//! `GlyphRasterCache` (per-glyph bitmap cache, queried before swash
 //! rasterization). The GPU atlas itself lives in
 //! `render::gpu::unified_atlas::UnifiedAtlas`.
 
@@ -13,16 +14,17 @@ mod counters;
 mod measurer;
 mod raster_cache;
 pub(crate) mod separators;
-pub mod shape_cache;
+mod shaped_text_cache;
 mod system;
 
 pub(crate) use buffer_cache::PhysicalPositionedGlyph;
-pub use buffer_cache::{CacheStats, GlyphRun, PositionedGlyph, ShapedText, TextBufferCache};
+pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
 pub use counters::TextCounters;
 pub(crate) use counters::{lock_text_system, note_shape};
 pub use measurer::{TextMeasurer, TextMetrics};
 pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
-pub use shape_cache::{ShapeCache, ShapeKey};
+pub(crate) use shaped_text_cache::shape_cached;
+pub use shaped_text_cache::{ShapedTextCache, TextKey, WidthKey};
 pub use system::{FontId, TextBuffer, TextSystem};
 
 /// Default font family for the application.

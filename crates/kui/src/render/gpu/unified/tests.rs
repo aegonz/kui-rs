@@ -832,7 +832,7 @@ fn cross_check_cases() -> Vec<(&'static str, Primitive)> {
     use crate::layout::{CornerRadii, Point};
     use crate::render::primitives::{
         BackdropBlurPrimitive, CirclePrimitive, ImagePrimitive, LinePrimitive, PathCommand,
-        PathPrimitive, RectPrimitive, ShadowPrimitive,
+        PathPrimitive, RectPrimitive, ShadowPrimitive, TextPrimitive,
     };
     use crate::style::{Color, Shadow, Stroke};
 

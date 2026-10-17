@@ -18,19 +18,16 @@
 //! - Solid colors: UV points to white pixel region
 //! - Text glyphs: UV points to rasterized glyph in atlas
 
-use std::sync::Arc;
-
 use cosmic_text::CacheKey;
 use rustc_hash::FxHashSet;
 
 use crate::layout::{Rect, Size};
-use crate::text::{ShapedText, TextBufferCache};
 
 use super::super::unified_atlas::AtlasImage;
 use crate::render::{Primitive, PrimitiveSource, TextPrimitive};
 
 use super::support::FrameGlyph;
-use super::{TextRasterizationPolicy, UnifiedRenderer, scaled_text_style_and_width};
+use super::{TextRasterizationPolicy, UnifiedRenderer};
 
 impl UnifiedRenderer {
     pub(super) fn prepare_text_atlas_source<S: PrimitiveSource + ?Sized>(
@@ -206,24 +203,7 @@ impl UnifiedRenderer {
             return;
         }
 
-        let (scaled_style, scaled_max_width) = scaled_text_style_and_width(text, scale_factor);
-        let cache_key = TextBufferCache::compute_key(
-            &text.content,
-            &scaled_style,
-            scaled_max_width,
-            self.font_db_version,
-        );
-
-        let shaped_text = if let Some(cached) = self.text_buffer_cache.get(cache_key) {
-            cached
-        } else {
-            let mut text_system = crate::text::lock_text_system(&self.text_system);
-            let buffer = text_system.create_buffer(&text.content, &scaled_style, scaled_max_width);
-            drop(text_system);
-            let shaped = Arc::new(ShapedText::from_buffer(&buffer));
-            self.text_buffer_cache.insert(cache_key, shaped.clone());
-            shaped
-        };
+        let shaped_text = self.shaped_text_for(text, scale_factor);
 
         let logical_text_size = if scale_factor > 0.0 {
             Size::new(
@@ -241,7 +221,7 @@ impl UnifiedRenderer {
             bounds.size.height * scale_factor,
         );
         let origin =
-            Self::position_shaped_text_in_bounds(&shaped_text, scaled_bounds, scaled_style.align);
+            Self::position_shaped_text_in_bounds(&shaped_text, scaled_bounds, text.style.align);
         let (base_x, base_y) =
             TextRasterizationPolicy::for_scale_factor(scale_factor).place_origin(origin);
 

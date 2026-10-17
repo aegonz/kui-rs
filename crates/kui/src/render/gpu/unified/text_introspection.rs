@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::render::TextPrimitive;
 use crate::style::Color;
-use crate::text::{GlyphRasterCache, RasterizedGlyph, ShapedText, TextSystem};
+use crate::text::{GlyphRasterCache, RasterizedGlyph, TextSystem};
 
-use super::{UnifiedRenderer, scaled_text_style_and_width};
+use super::UnifiedRenderer;
 
 /// One glyph's bitmap, at the physical pixel its first texel covers.
 #[derive(Clone, Debug)]
@@ -40,16 +40,24 @@ pub fn placed_text_glyphs(
     text: &TextPrimitive,
     scale_factor: f32,
 ) -> (Color, Vec<PlacedGlyphImage>) {
-    let (scaled_style, scaled_max_width) = scaled_text_style_and_width(text, scale_factor);
-    let color = scaled_style.color;
+    let color = text.style.color;
     if text.content.is_empty() {
         return (color, Vec::new());
     }
+    // The same get-or-shape path `shaped_text_for` takes, on a one-entry
+    // cache of its own: the shape tessellation draws, shaped afresh on
+    // every call.
+    let effective_scale = text.transform.scale_factor() * scale_factor;
+    let shaped = crate::text::shape_cached(
+        text_system,
+        &crate::text::ShapedTextCache::with_capacity(1),
+        &text.content,
+        &text.style,
+        text.max_width,
+        effective_scale,
+    );
+    let (base_x, base_y) = UnifiedRenderer::compute_glyph_run_origin(text, &shaped, scale_factor);
     let mut system = crate::text::lock_text_system(text_system);
-    let buffer = system.create_buffer(&text.content, &scaled_style, scaled_max_width);
-    let shaped = ShapedText::from_buffer(&buffer);
-    let (base_x, base_y) =
-        UnifiedRenderer::compute_glyph_run_origin(text, &shaped, &scaled_style, scale_factor);
     let rasters = GlyphRasterCache::new();
     let mut glyphs = Vec::new();
     for run in &shaped.glyph_runs {

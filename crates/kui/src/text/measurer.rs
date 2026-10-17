@@ -1,22 +1,17 @@
 //! Text measurement service for layout.
 //!
-//! Provides thread-safe text measurement using interior mutability.
-//!
-//! Cache layer (ADR-019): every `TextMeasurer` carries an
-//! `Arc<ShapeCache>` shared via the underlying [`TextSystem`].
-//! `measure_with_metrics` consults the cache first and only locks
-//! `TextSystem` when re-shape is actually needed. Cache hits skip the
-//! `Mutex<TextSystem>` lock entirely — important for the damage-tracker
-//! call path that runs on the render thread alongside layout.
+//! `TextMeasurer` measures through the shaped-text cache its `TextSystem`
+//! owns (`text::shape_cached`), the cache and key scheme the renderer uses
+//! too: a hit takes no text lock (only the cache's short map lock) and
+//! shapes nothing, and a string layout shaped is a render hit at scale 1.
 
 use std::sync::{Arc, Mutex};
 
 use crate::layout::Size;
 use crate::style::TextStyle;
-use crate::text::shape_cache::{ShapeCache, ShapeKey};
 
-use super::TextSystem;
 use super::counters::lock_text_system;
+use super::{ShapedTextCache, TextSystem, shape_cached};
 
 /// Text measurement results including baseline information.
 ///
@@ -55,9 +50,9 @@ impl TextMetrics {
 
 /// A thread-safe text measurement service.
 ///
-/// This wrapper allows text measurement during layout without requiring
-/// mutable access to the underlying TextSystem. It uses interior mutability
-/// via `Mutex` to provide safe concurrent access.
+/// Clones share one `TextSystem` and its shaped-text cache, so every call
+/// site (`TextElement` layout, the damage tracker, `stable_text_slot`)
+/// sees the others' shapes.
 ///
 /// # Example
 ///
@@ -68,58 +63,31 @@ impl TextMetrics {
 #[derive(Clone)]
 pub struct TextMeasurer {
     inner: Arc<Mutex<TextSystem>>,
-    /// Process-wide shape cache shared across every measurer that
-    /// wraps the same `TextSystem`. Cloning a `TextMeasurer` shares
-    /// the same `Arc<ShapeCache>` (cheap), so distinct call sites
-    /// (`TextElement::layout`, damage tracker, `stable_text_slot`) all
-    /// observe each other's inserts and hit-rate ramps to ~100% on
-    /// steady-state frames. See ADR-019.
-    shape_cache: Arc<ShapeCache>,
-    /// Process-wide shaped-TEXT cache shared with the render side
-    /// (audit C8; lives on the `TextSystem`, like `shape_cache`). The
-    /// measure miss path publishes the buffer it just shaped here so
-    /// the render thread's tessellation lookup hits instead of
-    /// re-shaping the same fresh string under the `Mutex<TextSystem>`.
-    shaped_text_cache: Arc<crate::text::TextBufferCache>,
+    /// The system's shaped-text cache, held so a hit never locks.
+    shaped_text_cache: Arc<ShapedTextCache>,
 }
 
 impl TextMeasurer {
     /// Create a new text measurer with a fresh TextSystem.
     pub fn new() -> Self {
-        let system = TextSystem::new();
-        let shape_cache = system.shape_cache();
-        let shaped_text_cache = system.shaped_text_cache();
-        Self {
-            inner: Arc::new(Mutex::new(system)),
-            shape_cache,
-            shaped_text_cache,
-        }
+        Self::from_system(TextSystem::new())
     }
 
     /// Create a text measurer from an existing TextSystem.
     pub fn from_system(system: TextSystem) -> Self {
-        let shape_cache = system.shape_cache();
         let shaped_text_cache = system.shaped_text_cache();
         Self {
             inner: Arc::new(Mutex::new(system)),
-            shape_cache,
             shaped_text_cache,
         }
     }
 
-    /// Create a text measurer from an existing `Arc<Mutex<TextSystem>>`.
-    ///
-    /// All measurers built from the same shared `TextSystem` observe
-    /// the same [`ShapeCache`]: the cache lives on `TextSystem`, and
-    /// the measurer just clones the `Arc` once at construction.
+    /// Create a text measurer from an existing `Arc<Mutex<TextSystem>>`;
+    /// it shares that system's shaped-text cache.
     pub fn from_shared(inner: Arc<Mutex<TextSystem>>) -> Self {
-        let (shape_cache, shaped_text_cache) = {
-            let system = lock_text_system(&inner);
-            (system.shape_cache(), system.shaped_text_cache())
-        };
+        let shaped_text_cache = lock_text_system(&inner).shaped_text_cache();
         Self {
             inner,
-            shape_cache,
             shaped_text_cache,
         }
     }
@@ -129,15 +97,11 @@ impl TextMeasurer {
         self.inner.clone()
     }
 
-    /// Shared handle to the [`ShapeCache`] backing this measurer.
-    ///
-    /// Tests use this to observe hit/miss counts without going through
-    /// the optional `metrics` feature. Production code does not call
-    /// this directly — the cache is consulted internally by
-    /// [`Self::measure_with_metrics`].
+    /// The shaped-text cache behind this measurer. Tests read its hit and
+    /// miss counts without the `metrics` feature.
     #[must_use]
-    pub fn shape_cache(&self) -> Arc<ShapeCache> {
-        self.shape_cache.clone()
+    pub fn shaped_text_cache(&self) -> Arc<ShapedTextCache> {
+        Arc::clone(&self.shaped_text_cache)
     }
 
     /// Measure text and return its size.
@@ -171,21 +135,9 @@ impl TextMeasurer {
 
     /// Measure text and return full metrics including baseline information.
     ///
-    /// This is useful for text baseline alignment in stacks.
-    ///
-    /// The implementation consults the process-wide [`ShapeCache`]
-    /// first; cache hits skip the `Mutex<TextSystem>` lock and the
-    /// cosmic_text shape pass entirely. See ADR-019.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The text to measure
-    /// * `style` - The text style (font size, weight, etc.)
-    /// * `max_width` - Optional maximum width for text wrapping
-    ///
-    /// # Returns
-    ///
-    /// Text metrics including size and baseline offsets.
+    /// A hit in the shaped-text cache takes no text lock (only the cache's
+    /// short map lock) and shapes nothing; a miss shapes once and stores
+    /// the result for layout, damage and render alike.
     pub fn measure_with_metrics(
         &self,
         text: &str,
@@ -193,64 +145,19 @@ impl TextMeasurer {
         max_width: Option<f32>,
     ) -> TextMetrics {
         if text.is_empty() {
-            // Empty text still has line height but no baselines. The
-            // cache deliberately skips the empty-string fast path so
-            // hit/miss counters track only the heavyweight shape path.
+            // Empty text still has line height but no baselines; it never
+            // reaches the cache.
             return TextMetrics::empty(style.font_size * style.line_height);
         }
-
-        let key = ShapeKey::new(text, style, max_width);
-        let cached = self.shape_cache.get_or_insert_with(key, || {
-            self.compute_metrics_uncached(text, style, max_width)
-        });
-        // CachedShape stores TextMetrics directly (24 bytes — cheap to
-        // copy on every hit); we own a Copy of the wrapped value.
-        *cached
-    }
-
-    /// Run the uncached cosmic_text shape pass. Extracted from the
-    /// pre-cache body of [`Self::measure_with_metrics`] so the cache
-    /// wrapper is the only entry point that locks `TextSystem`.
-    ///
-    /// This is the slow path: locks the `Mutex<TextSystem>`, creates a
-    /// fresh `cosmic_text::Buffer`, runs the shaper + fallback iterator,
-    /// and reads back size + baselines. It is invoked only on cache
-    /// misses and is expected to dominate frame work the first time
-    /// each unique string appears.
-    fn compute_metrics_uncached(
-        &self,
-        text: &str,
-        style: &TextStyle,
-        max_width: Option<f32>,
-    ) -> TextMetrics {
-        let (buffer, font_db_version) = {
-            let mut system = lock_text_system(&self.inner);
-            let buffer = system.create_buffer(text, style, max_width);
-            // Version read under the SAME lock that shaped, so the
-            // published entry's key matches the font db it was shaped
-            // against (F3). The guard drops here: everything below is
-            // reads of the owned buffer — keeping the critical section
-            // to genuine font-system access is the C8 contract.
-            (buffer, system.version())
-        };
-
-        // Publish the shaped result for the render side (audit C8): the
-        // buffer was fully shaped above, so tessellation of the same
-        // (content, style, width) — any identity-scale text — becomes a
-        // cache hit instead of a second cosmic-text shape under the
-        // `Mutex<TextSystem>`. At non-1.0 effective scales the render
-        // side keys on the scaled style and misses here, correctly: its
-        // glyphs must be shaped at physical size.
-        let key =
-            crate::text::TextBufferCache::compute_key(text, style, max_width, font_db_version);
-        self.shaped_text_cache
-            .insert(key, Arc::new(crate::text::ShapedText::from_buffer(&buffer)));
-
-        TextMetrics::new(
-            buffer.size(),
-            buffer.first_baseline(),
-            buffer.last_baseline(),
+        shape_cached(
+            &self.inner,
+            &self.shaped_text_cache,
+            text,
+            style,
+            max_width,
+            1.0,
         )
+        .metrics()
     }
 
     /// Load a font from bytes.
@@ -267,10 +174,10 @@ impl TextMeasurer {
         system.load_font_file(path)
     }
 
-    /// Get the current font system version.
+    /// The font-db version (the shaped-text cache's generation). Takes no
+    /// lock.
     pub fn version(&self) -> u64 {
-        let system = lock_text_system(&self.inner);
-        system.version()
+        self.shaped_text_cache.generation()
     }
 }
 
@@ -471,136 +378,101 @@ mod tests {
 
 #[cfg(test)]
 mod c8_probe {
+    use std::sync::Barrier;
+
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::text::{ShapedText, TextCounters, lock_text_system, shape_cached};
 
-    use crate::text::TextBufferCache;
-
-    /// Audit C8: a string shaped during layout (measure-miss) must be a
-    /// HIT during tessellation: the measurer's miss path publishes its
-    /// shaped result into the process-wide shaped-text cache under the
-    /// exact key the render side computes (F2 unified the width lane;
-    /// the font-db version is read under the same lock that shaped).
+    /// Audit C8, by construction: layout and render look up one cache
+    /// with one key scheme, so a string layout shaped is a render hit at
+    /// scale 1, even though render passes the laid-out width rather than
+    /// layout's constraint.
     #[test]
-    fn measure_miss_populates_the_shared_shaped_text_cache_for_render() {
+    fn a_measured_string_is_a_render_hit_at_scale_one() {
         let measurer = TextMeasurer::new();
         let style = TextStyle::default();
         let text = "AAPL 187.42";
-        let max_width = Some(200.0);
-        let _ = measurer.measure(text, &style, max_width);
-
+        let laid_out = measurer.measure(text, &style, Some(200.0));
         let system = measurer.shared();
-        let mut system = system.lock().unwrap();
-        let shaped_text_cache = system.shaped_text_cache();
-        // The render side keys on (content, scaled style, scaled width,
-        // version); at effective scale 1.0 those are the measure inputs.
-        let key = TextBufferCache::compute_key(text, &style, max_width, system.version());
-        let cached = shaped_text_cache
-            .get(key)
-            .expect("measure-miss must publish its shaped result for the render side");
+        let cache = measurer.shaped_text_cache();
 
-        // The published ShapedText must be EXACTLY what the render-side
-        // miss path would have produced itself.
-        let buffer = system.create_buffer(text, &style, max_width);
-        let reference = crate::text::ShapedText::from_buffer(&buffer);
-        assert_eq!(cached.size, reference.size, "shared shaped size");
+        let before = TextCounters::this_thread();
+        let served = shape_cached(&system, &cache, text, &style, Some(laid_out.width), 1.0);
         assert_eq!(
-            cached.glyph_runs.len(),
-            reference.glyph_runs.len(),
-            "shared shaped run count"
+            TextCounters::this_thread().since(before),
+            TextCounters::default()
         );
-        for (run, reference_run) in cached.glyph_runs.iter().zip(&reference.glyph_runs) {
-            assert_eq!(run.glyphs.len(), reference_run.glyphs.len());
-            assert_eq!(run.line_y, reference_run.line_y);
-        }
+
+        let reference =
+            ShapedText::from_buffer(&lock_text_system(&system).create_buffer(text, &style, None));
+        assert_eq!(served.size, reference.size);
+        assert_eq!(served.glyph_runs.len(), reference.glyph_runs.len());
     }
 
-    /// The render-side renderer pulls the SAME cache instance off the
-    /// `TextSystem` it shares with the measurer — one process-wide
-    /// shaped-text cache (audit C8).
+    /// Every handle over one `TextSystem` shares one cache instance.
     #[test]
-    fn shaped_text_cache_is_shared_across_handles() {
+    fn every_handle_shares_one_cache() {
         let measurer = TextMeasurer::new();
         let system = measurer.shared();
-        let a = system.lock().unwrap().shaped_text_cache();
-        let b = system.lock().unwrap().shaped_text_cache();
-        assert!(
-            std::sync::Arc::ptr_eq(&a, &b),
-            "shaped_text_cache must hand out one shared instance"
-        );
+        let from_system = lock_text_system(&system).shaped_text_cache();
+        let from_clone = measurer.clone().shaped_text_cache();
+        assert!(Arc::ptr_eq(&from_system, &from_clone));
+        let rebuilt = TextMeasurer::from_shared(Arc::clone(&system));
+        assert!(Arc::ptr_eq(&from_system, &rebuilt.shaped_text_cache()));
     }
 
-    /// Audit C8 fixture + regression: 300 fresh strings per "frame"
-    /// (the client-app tick shape). The producer measures them; the
-    /// render side then tessellation-shapes the same strings at
-    /// effective scale 1.0. The shared cache must serve every one —
-    /// ZERO render-side cosmic shapes, zero render-side TextSystem
-    /// locks — and the probe prints both sides' lock-wait for the
-    /// before/after record.
+    /// The C8 fixture: 300 fresh strings per "frame" (the client-app tick).
+    /// The producer measures them; a render thread then looks each one up
+    /// at scale 1 with its laid-out width. The render thread shapes
+    /// nothing and takes no text lock.
     #[test]
     fn c8_contention_baseline() {
         let measurer = TextMeasurer::new();
         let system = measurer.shared();
+        let cache = measurer.shaped_text_cache();
         let style = TextStyle::default();
         let strings: Vec<String> = (0..300)
             .map(|i| format!("PX {:.3}", i as f64 * 0.37))
             .collect();
+        let barrier = Arc::new(Barrier::new(2));
 
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-
-        // Render-side stand-in: the shape_or_get_cached_text path at
-        // effective scale 1.0 — shared-cache lookup first, lock + shape
-        // only on miss.
-        let render_system = system.clone();
-        let shaped_text_cache = system.lock().unwrap().shaped_text_cache();
-        let version = system.lock().unwrap().version();
-        let render_strings = strings.clone();
+        let render_barrier = Arc::clone(&barrier);
         let render_style = style.clone();
-        let render_barrier = barrier.clone();
+        let render_strings = strings.clone();
+        let render_system = Arc::clone(&system);
+        let render_cache = Arc::clone(&cache);
+        let widths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let render_widths = Arc::clone(&widths);
         let render = std::thread::spawn(move || {
             render_barrier.wait();
-            let t0 = Instant::now();
-            let mut lock_wait = Duration::ZERO;
-            let mut shapes = 0u32;
-            for s in &render_strings {
-                let key = TextBufferCache::compute_key(s, &render_style, Some(200.0), version);
-                if shaped_text_cache.get(key).is_some() {
-                    continue;
-                }
-                let w = Instant::now();
-                let mut sys = render_system.lock().unwrap();
-                lock_wait += w.elapsed();
-                let buffer = sys.create_buffer(s, &render_style, Some(200.0));
-                drop(sys);
-                let shaped_result =
-                    std::sync::Arc::new(crate::text::ShapedText::from_buffer(&buffer));
-                shaped_text_cache.insert(key, shaped_result);
-                shapes += 1;
+            let widths = render_widths.lock().expect("widths").clone();
+            let before = TextCounters::this_thread();
+            for (text, width) in render_strings.iter().zip(widths) {
+                let _ = shape_cached(
+                    &render_system,
+                    &render_cache,
+                    text,
+                    &render_style,
+                    Some(width),
+                    1.0,
+                );
             }
-            (t0.elapsed(), lock_wait, shapes)
+            TextCounters::this_thread().since(before)
         });
 
-        // Producer side: measure-miss per string. Runs FIRST — layout
-        // precedes tessellation for any given frame's strings — so the
-        // barrier that releases the render thread sits after the
-        // measuring loop.
-        let t0 = Instant::now();
-        for s in &strings {
-            let _ = measurer.measure(s, &style, Some(200.0));
-        }
-        let producer_total = t0.elapsed();
+        // Layout runs first for any given frame's strings.
+        let laid_out_widths: Vec<f32> = strings
+            .iter()
+            .map(|text| measurer.measure(text, &style, Some(200.0)).width)
+            .collect();
+        *widths.lock().expect("widths") = laid_out_widths;
         barrier.wait();
 
-        let (render_total, render_lock_wait, render_shapes) = render.join().unwrap();
-        println!(
-            "C8: producer {producer_total:?}; render total {render_total:?}, lock-wait {render_lock_wait:?}, shapes {render_shapes}"
-        );
+        let render_work = render.join().expect("render thread");
         assert_eq!(
-            render_shapes,
-            0,
-            "every layout-shaped string must be a tessellation HIT — the \
-             render side re-shaped {render_shapes} of {} strings",
-            strings.len(),
+            render_work,
+            TextCounters::default(),
+            "every layout-shaped string must be a render hit with no text lock"
         );
     }
 }
