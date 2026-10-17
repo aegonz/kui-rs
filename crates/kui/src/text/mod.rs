@@ -11,7 +11,7 @@
 mod buffer_cache;
 mod measurer;
 mod raster_cache;
-mod separators;
+pub(crate) mod separators;
 pub mod shape_cache;
 mod system;
 
