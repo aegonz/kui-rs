@@ -6,7 +6,8 @@
 //! reads `FrameMetrics::text` per frame, so it measures how many times
 //! each changed string is shaped and how often the text lock is taken.
 //! `text_lock_churn_2x` runs the same tree at scale factor 2, where the
-//! render side shapes at physical size until V2's TX6.
+//! render side shapes at physical size rather than at the layout's
+//! logical size.
 
 use kui::component::AnyView;
 use kui::component::layout::{HStack, VStack};

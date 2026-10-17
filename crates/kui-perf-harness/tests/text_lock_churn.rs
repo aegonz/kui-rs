@@ -17,9 +17,10 @@ fn text_lock_churn_shapes_and_locks_every_frame() {
     let samples = run_offscreen(Arc::new(TextLockChurnScene::one_x()), FRAMES);
     assert_eq!(samples.len(), FRAMES as usize);
     for sample in &samples {
-        // Reproduction (TX2): layout shapes every new label, and the render
-        // side shapes most of them again under its own key (PR 3 makes
-        // this exactly LABELS).
+        // A reproduction: layout shapes every new label, and the render
+        // side shapes most of them again under its own key. With one key
+        // and one cache shared by layout and render, this is exactly
+        // LABELS.
         assert!(
             sample.shape_invocations >= LABELS as u64,
             "frame {}: {} shapes",
