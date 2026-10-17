@@ -12,9 +12,113 @@
 //! see in production.
 
 use kui::component::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
+use kui::event::{
+    PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
+    WheelSequenceKind,
+};
 use kui::input::{Key, KeyboardEvent, Modifiers, MouseButton, PhysicalKey, ScrollDelta};
 
 use crate::Harness;
+
+/// One phase of a host-classified trackpad fling: the direct finger
+/// transaction, then the OS-owned momentum tail.
+///
+/// Deltas are logical pixels; a negative `dy` scrolls toward later content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollPhase {
+    /// Fingers down (`PanZoomStart`): the container hit-tests and latches the target.
+    DirectStart,
+    /// One finger-driven pan sample (`PanZoomUpdate`).
+    Direct {
+        /// Horizontal pan delta.
+        dx: f32,
+        /// Vertical pan delta.
+        dy: f32,
+    },
+    /// Fingers lifted (`PanZoomEnd`); the tail must start within 50 ms.
+    DirectEnd,
+    /// One OS momentum sample.
+    Momentum {
+        /// Start, Update, End or Cancel.
+        phase: PointerMomentumPhase,
+        /// Horizontal pixel delta.
+        dx: f64,
+        /// Vertical pixel delta.
+        dy: f64,
+    },
+}
+
+impl ScrollPhase {
+    /// The wheel-sequence event for this phase at `(x, y)`.
+    pub fn event(
+        self,
+        id: WheelSequenceId,
+        x: f32,
+        y: f32,
+        timestamp: EventTimestamp,
+    ) -> WheelSequenceEvent {
+        let kind = match self {
+            Self::DirectStart => {
+                WheelSequenceKind::Direct(PointerGestureEvent::PanZoomStart { x, y, timestamp })
+            }
+            Self::Direct { dx, dy } => {
+                WheelSequenceKind::Direct(PointerGestureEvent::PanZoomUpdate {
+                    pan_delta: (dx, dy),
+                    scale_delta: 0.0,
+                    x,
+                    y,
+                    timestamp,
+                })
+            }
+            Self::DirectEnd => {
+                WheelSequenceKind::Direct(PointerGestureEvent::PanZoomEnd { x, y, timestamp })
+            }
+            Self::Momentum { phase, dx, dy } => WheelSequenceKind::Momentum(PointerMomentumEvent {
+                signal: PointerSignalEvent::Scroll {
+                    delta: ScrollDelta::Pixels { x: dx, y: dy },
+                    x,
+                    y,
+                    timestamp,
+                },
+                phase,
+            }),
+        };
+        WheelSequenceEvent { id, kind }
+    }
+}
+
+/// A whole fling: `DirectStart`, one `Direct` per `direct` delta, `DirectEnd`,
+/// then the tail as `Start`, `Update`s and `End`.
+///
+/// A one-sample tail gets a zero-delta `End`; an empty tail gets no momentum
+/// phases.
+pub fn fling_phases(direct: &[(f32, f32)], tail: &[(f64, f64)]) -> Vec<ScrollPhase> {
+    let mut phases = Vec::with_capacity(direct.len() + tail.len() + 3);
+    phases.push(ScrollPhase::DirectStart);
+    phases.extend(
+        direct
+            .iter()
+            .map(|&(dx, dy)| ScrollPhase::Direct { dx, dy }),
+    );
+    phases.push(ScrollPhase::DirectEnd);
+    let last = tail.len().saturating_sub(1);
+    for (index, &(dx, dy)) in tail.iter().enumerate() {
+        let phase = match index {
+            0 => PointerMomentumPhase::Start,
+            index if index == last => PointerMomentumPhase::End,
+            _ => PointerMomentumPhase::Update,
+        };
+        phases.push(ScrollPhase::Momentum { phase, dx, dy });
+    }
+    if tail.len() == 1 {
+        phases.push(ScrollPhase::Momentum {
+            phase: PointerMomentumPhase::End,
+            dx: 0.0,
+            dy: 0.0,
+        });
+    }
+    phases
+}
 
 impl Harness {
     /// Dispatch a `MouseMoved` event at the given window coordinates.
@@ -227,6 +331,22 @@ impl Harness {
     pub fn pan_zoom_cancel(&mut self, x: f32, y: f32) {
         let timestamp = self.next_timestamp();
         self.dispatch_pointer_gesture(PointerGestureEvent::PanZoomCancel { x, y, timestamp });
+    }
+
+    /// Dispatch `phases` at `(at_x, at_y)` as one wheel sequence, running one
+    /// frame per phase (unlike the helpers above, it does not pump to idle).
+    ///
+    /// The sequence id is fresh per call, so a tail only reaches the target
+    /// its own direct phase latched. Timestamps step 16 ms per phase, inside
+    /// the 50 ms direct-to-tail handoff window.
+    pub fn scroll_momentum(&mut self, phases: &[ScrollPhase], at_x: f32, at_y: f32) {
+        let mut sequence = None;
+        for phase in phases {
+            let timestamp = self.next_timestamp();
+            let id = *sequence.get_or_insert(WheelSequenceId(timestamp.tick));
+            let _ =
+                self.dispatch_wheel_sequence_settle_once(phase.event(id, at_x, at_y, timestamp));
+        }
     }
 
     /// Type a string of text by dispatching one keyboard event per
