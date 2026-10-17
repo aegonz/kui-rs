@@ -121,6 +121,15 @@ objc2-metal-03 = { package = "objc2-metal", version = "0.3.2", default-features 
     "MTLCommandBuffer",
     "MTLCommandQueue",
 ] }
+# K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
+# package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature
+# adds a lock edge to the existing libc package and no new package.
+objc2-core-graphics-03 = { package = "objc2-core-graphics", version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "libc",
+] }
 block2-06 = { package = "block2", version = "0.6.2" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }

@@ -39,6 +39,13 @@ mod session;
 pub(crate) mod injector;
 
 pub use display_info::DisplayInfo;
+#[expect(
+    unused_imports,
+    reason = "the window host does not re-derive the present mode from the cached display yet"
+)]
+pub(crate) use display_info::{
+    PresentCaps, cache_display_info, next_present_caps, reread_display_caps,
+};
 pub use focus::{GlobalFocusedElement, current_window_session, focused_element_globally};
 pub(crate) use focus::{clear_window_focus_state, set_current_window, set_focused_element};
 pub(crate) use id::WindowId;
