@@ -107,18 +107,25 @@ struct Windows {
     secondary: Option<Arc<dyn CanaryScene>>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Regions {
     pointer: Option<Rect>,
     /// RS-07's vertical scrollbar track.
     drag_track: Option<Rect>,
 }
 
+/// `Regions` in which `ensure_script_regions` found the script's target.
+///
+/// The driver takes only this, so the check comes before `spawn_driver` and
+/// with it before `App::run` opens the first window.
+#[derive(Clone, Copy, Debug)]
+struct CheckedRegions(Regions);
+
 struct DriverInputs {
     config: T3Config,
     primary: Arc<dyn CanaryScene>,
     secondary: Option<Arc<dyn CanaryScene>>,
-    regions: Regions,
+    regions: CheckedRegions,
     primary_cell: Arc<OnceLock<WindowSessionContext>>,
     secondary_cell: Arc<OnceLock<WindowSessionContext>>,
     /// Raised by `run_t3` once `App::run` returns.
@@ -156,8 +163,7 @@ struct DriverOutcome {
 pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
     windows_allowed(std::env::var_os(NO_WINDOWS_ENV).as_deref())?;
     let windows = windows_for(config)?;
-    let regions = probe_regions(config)?;
-    ensure_script_regions(config.script, regions)?;
+    let regions = ensure_script_regions(config.script, probe_regions(config)?)?;
     windows.primary.setup();
     if let Some(secondary) = &windows.secondary {
         secondary.setup();
@@ -260,9 +266,9 @@ fn probe_regions(config: &T3Config) -> Result<Regions> {
 /// Refuse a table script whose target the headless probe did not find.
 ///
 /// Its driver would inject nothing, yet the run would still report its
-/// frames under the script's class; the refusal comes before the first
-/// window opens.
-fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<()> {
+/// frames under the script's class. The driver needs the returned
+/// `CheckedRegions`, so the refusal comes before the first window opens.
+fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<CheckedRegions> {
     let (region, what) = match script {
         T3Script::TableWheel | T3Script::TableUpserts => (regions.pointer, "table region"),
         T3Script::TableThumbDrag => (regions.drag_track, "scrollbar track"),
@@ -276,14 +282,14 @@ fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<()> {
         | T3Script::IdleToActive { .. }
         | T3Script::TabCycle
         | T3Script::LiveResize
-        | T3Script::TwoWindows => return Ok(()),
+        | T3Script::TwoWindows => return Ok(CheckedRegions(regions)),
     };
     ensure!(
         region.is_some(),
         "T3 script {}: the headless probe found no {what}, so its driver would inject nothing",
         script.label()
     );
-    Ok(())
+    Ok(CheckedRegions(regions))
 }
 
 fn scene_factory(
@@ -367,7 +373,7 @@ fn measure(
         stimuli.extend(secondary.live_stimuli());
     }
     let workers = spawn_stimuli(stimuli, &stop);
-    let script = spawn_script(inputs.config.script, injector, inputs.regions, &stop);
+    let script = spawn_script(inputs.config.script, injector, inputs.regions.0, &stop);
     let load = inputs
         .config
         .loaded_host
@@ -1278,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_script_without_its_region_stops_before_a_window() {
+    fn a_table_script_without_its_region_is_refused() {
         let rect = Rect::from_xywh(1_276.0, 119.0, 12.0, 836.0);
         let only = |pointer: bool, track: bool| Regions {
             pointer: pointer.then_some(rect),
@@ -1295,6 +1301,23 @@ mod tests {
             ensure_script_regions(drag, only(true, false)).expect_err("the drag needs the track");
         assert!(error.to_string().contains(&drag.label()), "{error}");
         assert!(ensure_script_regions(drag, only(false, true)).is_ok());
+    }
+
+    #[test]
+    fn the_region_check_hands_the_probed_regions_to_the_driver() {
+        let regions = Regions {
+            pointer: Some(Rect::from_xywh(244.0, 119.0, 1_044.0, 836.0)),
+            drag_track: Some(Rect::from_xywh(1_276.0, 119.0, 12.0, 836.0)),
+        };
+        for script in [
+            T3Script::Crosshair { hz: 120 },
+            T3Script::TableWheel,
+            T3Script::TableUpserts,
+            T3Script::TableThumbDrag,
+        ] {
+            let checked = ensure_script_regions(script, regions).expect("both regions found");
+            assert_eq!(checked.0, regions, "{}", script.label());
+        }
     }
 
     #[test]
