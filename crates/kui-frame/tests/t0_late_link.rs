@@ -142,12 +142,13 @@ fn a_punctual_link_keeps_the_tick_grace_for_a_skipped_callback() {
 /// again after a rest, on a late link. The input rule reads slot starts and
 /// L(k) = V(k+1) − (p95 + m + h + a), never the tick, so with each tick
 /// 0.6 to 0.74 T late every frame still has its own slot: before the
-/// pointer moves, and from two slots after its last event, the animation
-/// starts at its vsync; after a slot with 2 or more receipts the frame
-/// waits for L(k); elsewhere in the stream it starts at its vsync, at L(k)
-/// or at a receipt. The key and the first event after the rest each come
-/// an eighth of a period into a free slot, before its tick, and produce at
-/// once in that slot.
+/// pointer moves, and from the third slot after the one holding its last
+/// event, the animation starts at its vsync; in the two slots between,
+/// where the pointer still counts as active, and after a slot with 2 or
+/// more receipts, the frame waits for L(k); elsewhere in the stream it
+/// starts at its vsync, at L(k) or at a receipt. The key and the first
+/// event after the rest each come an eighth of a period into a free slot,
+/// before its tick, and produce at once in that slot.
 #[test]
 fn pointer_input_on_a_late_link_keeps_one_frame_per_slot_on_the_grid() {
     for phase_us in [300, 2_100, 5_000] {
@@ -170,6 +171,11 @@ fn pointer_input_on_a_late_link_keeps_one_frame_per_slot_on_the_grid() {
         let receipts: Vec<Instant> = std::iter::successors(Some(from), |at| Some(*at + HZ_240))
             .take_while(|at| *at < to)
             .collect();
+        assert_eq!(
+            sim.physical_slot(*receipts.last().unwrap()),
+            119,
+            "{name}: last receipt"
+        );
         let key = sim.vsync(151) + T120 / 8;
         sim.key(key);
         let resumed = sim.vsync(153) + T120 / 8;
@@ -204,6 +210,12 @@ fn pointer_input_on_a_late_link_keeps_one_frame_per_slot_on_the_grid() {
                 151 | 153 => {}
                 _ if !(60..122).contains(&k) => {
                     assert_eq!(into, Duration::ZERO, "{name}: slot {k} off its vsync");
+                }
+                120 | 121 => {
+                    assert_eq!(
+                        at, latch,
+                        "{name}: slot {k} with the pointer active, not at L(k)"
+                    );
                 }
                 _ if receipts_in(k - 1) >= 2 => {
                     assert_eq!(at, latch, "{name}: slot {k} after a fast slot, not at L(k)");
