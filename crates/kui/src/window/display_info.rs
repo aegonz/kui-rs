@@ -513,6 +513,34 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_and_the_exit_watch_report_only_what_changed() {
+        let cached = RefCell::new(None);
+        let caps = Cell::new(PresentCaps::default());
+        let external = display(144, 48, false);
+        // The same display read again is not a change.
+        assert!(cache_display_info(&cached, external.clone()));
+        assert!(!cache_display_info(&cached, external.clone()));
+        // A window on no screen keeps the display it was last read on.
+        assert_eq!(
+            reread_display_caps(None, false, &cached, &caps),
+            (Some(false), false)
+        );
+        assert_eq!(cached.borrow().as_ref(), Some(&external));
+        // Full screen on an Adaptive-Sync external starts the exit watch
+        // once; further reads in full screen do not start it again.
+        assert_eq!(next_present_caps(&cached, &caps, true), (Some(true), true));
+        assert_eq!(next_present_caps(&cached, &caps, true), (None, false));
+        assert!(caps.get().watches_exit());
+        // The exit ends the watch, and the next full-screen enter starts
+        // it again.
+        assert_eq!(
+            next_present_caps(&cached, &caps, false),
+            (Some(false), false)
+        );
+        assert_eq!(next_present_caps(&cached, &caps, true), (Some(true), true));
+    }
+
+    #[test]
     fn nothing_is_sent_before_the_display_is_known() {
         let cached = RefCell::new(None);
         let caps = Cell::new(PresentCaps::default());
