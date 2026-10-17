@@ -1840,4 +1840,46 @@ mod tests {
         }
         assert_eq!(rig.native_period_reports(), [t60, t120]);
     }
+
+    /// S-05: the host's command queue is bounded and shared by every
+    /// window, so a mode change can reach the link while it is full. The
+    /// refused report is sent again on the link's next tick, once the host
+    /// has drained, and only then.
+    #[test]
+    fn a_native_period_report_a_full_host_queue_refused_is_sent_on_the_next_tick() {
+        let mut rig = Rig::new();
+        let t120 = Duration::from_nanos(8_333_333);
+        let t60 = Duration::from_nanos(16_666_666);
+        let mut now = Instant::now();
+        let mut tick = |rig: &mut Rig, native_period| {
+            now += native_period;
+            rig.wake.tick(kui_frame::LinkTick {
+                timestamp: now,
+                target: now + native_period,
+                period: native_period,
+                native_period,
+            });
+            rig.iterate(now);
+        };
+        tick(&mut rig, t120);
+        let filled = (0..=crate::event::channel::COMMAND_CHANNEL_CAPACITY).any(|_| {
+            rig.control
+                .command_tx
+                .send(crate::event::AppCommand::UpdateSessionState {
+                    session_id: rig.session_id,
+                    active_scene_id: None,
+                })
+                == Err(crate::event::wake_queue::HostSendError::Full)
+        });
+        assert!(filled, "the host's queue is full");
+        tick(&mut rig, t60);
+        assert!(
+            rig.native_period_reports().is_empty(),
+            "the full queue refused the report"
+        );
+        tick(&mut rig, t60);
+        assert_eq!(rig.native_period_reports(), [t60], "the next tick sent it");
+        tick(&mut rig, t60);
+        assert!(rig.native_period_reports().is_empty(), "and only that one");
+    }
 }
