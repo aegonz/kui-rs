@@ -211,7 +211,10 @@ pub enum SchedulerEvent {
     /// A host's reading of the display's period (its frame interval).
     /// Ignored while the link ticks, whose ticks carry the cadence and the
     /// native period; on a link that has not ticked since it started, or
-    /// that is stopped (idle or occluded), it sets both.
+    /// that is stopped (idle or occluded), it sets both. A tick taken after
+    /// it while `wants_link` is false (sent before the host stopped the
+    /// link) then moves the slot phase only, until the link ticks again
+    /// while it runs.
     Period(Duration),
     /// Stage costs of the last published frame. Pass a stage's budget for
     /// a stage you cannot measure (for example g without `gpu-timing`).
@@ -389,6 +392,10 @@ pub struct FrameScheduler {
     /// The host runs the link (`wants_link`) and it has ticked since it
     /// last started.
     ticking: bool,
+    /// A host's period reading set the periods after the last tick taken
+    /// while the link ran. A tick taken while it is stopped then moves the
+    /// phase only.
+    reading_since_tick: bool,
     idle_slots: u32,
     produced_since_tick: bool,
     produced: Option<ProducedSlot>,
@@ -428,6 +435,7 @@ impl FrameScheduler {
             last_tick: None,
             link_active: true,
             ticking: false,
+            reading_since_tick: false,
             idle_slots: 0,
             produced_since_tick: false,
             produced: None,
@@ -912,6 +920,7 @@ impl FrameScheduler {
         if self.ticking {
             return;
         }
+        self.reading_since_tick = true;
         let period = sanitize_period(period);
         if self.anchor.is_some_and(|anchor| anchor.0.period != period) {
             self.rebase_anchor_on_produced();
@@ -986,16 +995,31 @@ impl FrameScheduler {
             false
         };
         // A tick the link sent before the host stopped it (for idling or
-        // occlusion) does not mark the stopped link as ticking.
-        self.ticking = self.wants_link();
+        // occlusion) does not mark the stopped link as ticking. Nor does it
+        // undo a period reading taken since the link last ticked while it
+        // ran (a display change while hidden): it then moves the phase
+        // only, until the restarted link's first tick carries both periods.
+        let running = self.wants_link();
+        let periods = running || !self.reading_since_tick;
+        self.ticking = running;
+        if running {
+            self.reading_since_tick = false;
+        }
         let advanced = self.last_tick.map_or(1, |last| index - last);
         self.last_tick = Some(index);
+        let period = if periods {
+            sanitize_period(tick.period)
+        } else {
+            self.slot_period()
+        };
         self.anchor = Some(Anchor(Slot {
             index,
             begin: tick.timestamp,
-            period: sanitize_period(tick.period),
+            period,
         }));
-        self.set_native_period(tick.native_period);
+        if periods {
+            self.set_native_period(tick.native_period);
+        }
         if self.needs_link() || self.produced_since_tick {
             self.idle_slots = 0;
         } else {
@@ -1386,6 +1410,103 @@ mod tests {
         s.observe(SchedulerEvent::Period(T * 2));
         assert_eq!(s.config().period, T * 2);
         assert_eq!(s.budgets(), StageBudgets::for_period(T * 2, LATCH_RESERVE));
+    }
+
+    /// One event batch carries the occlusion and a display change (a move
+    /// to another display while hidden), and the tick the old display's
+    /// link sent before its stop is taken after both (kui's window task
+    /// takes window events before wake bits). That tick moves the phase,
+    /// not the periods: the exposure frame runs on the reading's grid and
+    /// budgets.
+    #[test]
+    fn a_tick_taken_after_an_occluded_period_reading_keeps_the_reading() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        }));
+        s.observe(SchedulerEvent::Period(T * 2));
+        s.observe(tick(v + T));
+        assert_eq!(s.config().period, T * 2);
+        let budgets = StageBudgets::for_period(T * 2, LATCH_RESERVE);
+        assert_eq!(s.budgets(), budgets);
+        s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+        // The tick is slot 1 on the 2T grid. Past slot 3's latch on that
+        // grid from the tick (V(3) + 1.87 ms on the seed).
+        let frame = produce(s.step(v + T * 5 + Duration::from_millis(5)));
+        assert_eq!(
+            (frame.info.slot.0, frame.info.begin),
+            (3, v + T * 5),
+            "the exposure frame runs on the reading's grid, phased by the tick"
+        );
+        assert_eq!(
+            (frame.info.period, frame.info.native_period, frame.budget),
+            (T * 2, T * 2, budgets.ui)
+        );
+    }
+
+    /// With no reading since the last tick, a tick the stopped link sent
+    /// before its stop is the latest report of the display: it carries the
+    /// cadence and the native period, as a running link's tick does.
+    #[test]
+    fn a_tick_taken_on_a_stopped_link_without_a_reading_carries_its_periods() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        }));
+        s.observe(SchedulerEvent::Link(LinkTick {
+            timestamp: v + T,
+            target: v + T * 3,
+            period: T * 2,
+            native_period: T * 2,
+        }));
+        assert_eq!(s.config().period, T * 2);
+        assert_eq!(s.budgets(), StageBudgets::for_period(T * 2, LATCH_RESERVE));
+        s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+        let frame = produce(s.step(v + T * 5 + Duration::from_millis(5)));
+        assert_eq!(
+            (frame.info.slot.0, frame.info.begin, frame.info.period),
+            (3, v + T * 5, T * 2)
+        );
+    }
+
+    /// A reading holds against the ticks a stopped link sent before its
+    /// stop only until the link ticks while it runs. After that, a tick the
+    /// link sends before its next stop carries its periods again.
+    #[test]
+    fn a_reading_holds_until_the_link_ticks_while_it_runs() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        let occluded = ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        };
+        s.observe(SchedulerEvent::Activity(occluded));
+        s.observe(SchedulerEvent::Period(T * 2));
+        s.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+        // The restarted link's first tick, slot 2 on the 2T grid.
+        s.observe(SchedulerEvent::Link(LinkTick {
+            timestamp: v + T * 4,
+            target: v + T * 6,
+            period: T * 2,
+            native_period: T * 2,
+        }));
+        s.observe(SchedulerEvent::Activity(occluded));
+        s.observe(tick(v + T * 6));
+        assert_eq!(s.config().period, T);
+        assert_eq!(s.budgets(), StageBudgets::for_period(T, LATCH_RESERVE));
     }
 
     /// Until the restarted link's first tick, an exposed window's slots
