@@ -164,9 +164,10 @@ pub trait VsyncSource: Send {
 /// ([`rate::MAX_NATIVE_HZ`]).
 ///
 /// ADR-046 decision 31 certifies 60 to 240 Hz; a shorter period is no
-/// display KUI supports, so it is taken for a corrupt report. It keeps T
-/// above m + h + a, so every stage budget is positive
-/// ([`crate::StageBudgets::for_period`]).
+/// display KUI supports, so it is taken for a corrupt report. For the
+/// default m ([`crate::LATCH_RESERVE`]) it keeps T above m + h + a, so
+/// every stage budget is positive ([`crate::StageBudgets::for_period`]); a
+/// configured m of 2.2 ms or more leaves every stage budget at zero here.
 pub const MIN_PERIOD: Duration = Duration::from_micros(2_500);
 
 /// Period used when a caller supplies one below [`MIN_PERIOD`] (120 Hz).

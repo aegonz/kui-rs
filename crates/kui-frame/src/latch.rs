@@ -51,10 +51,11 @@ pub const fn latch_reserve(m: Duration) -> Duration {
 /// Steady-p99 stage budgets for one period (ADR-047 "Budgets", rule R1).
 ///
 /// The serial budget is S(T) = min(0.78·T, T − m − h − a), split
-/// u : r : g = 4 : 4 : 5. At 120 Hz that is u 2.0, r 2.0 and g 2.5 ms, and
-/// at 60 Hz exactly double. Above about 122 Hz the absolute terms govern,
-/// so u + h + r + a + g + m fits in T when T ≥ m + h + a = 1.8 ms
-/// (0.73 / 0.73 / 0.91 ms at 240 Hz). These budgets are designed for the
+/// u : r : g = 4 : 4 : 5, so u + h + r + a + g + m fits in T when
+/// T ≥ m + h + a. With the default m ([`LATCH_RESERVE`]): at 120 Hz that
+/// is u 2.0, r 2.0 and g 2.5 ms, and at 60 Hz exactly double; above about
+/// 122 Hz the absolute terms govern (0.73 / 0.73 / 0.91 ms at 240 Hz),
+/// and m + h + a is 1.8 ms. These budgets are designed for the
 /// 60–240 Hz rates certified by ADR-046 decision 31. At the 400 Hz
 /// ceiling (`vsync::MIN_PERIOD`, 2.5 ms) and m = 1.5 ms they leave 0.7 ms
 /// for u + r + g, so every stage budget is positive. The input guards
