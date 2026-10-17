@@ -1288,6 +1288,50 @@ mod tests {
         );
     }
 
+    /// Only an occlusion stops a visible window's link: after a focus
+    /// change (kui sends an activity event on each one) the link still
+    /// ticks, and a host's period reading changes nothing (DLH-c).
+    #[test]
+    fn a_period_reading_after_a_focus_change_changes_nothing() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            key: false,
+            ..ActivityState::ACTIVE
+        }));
+        s.observe(SchedulerEvent::Period(T * 2));
+        assert_eq!(s.config().period, T);
+        assert_eq!(s.budgets(), StageBudgets::for_period(T, LATCH_RESERVE));
+    }
+
+    /// A key, Low Power or Reduce Motion change keeps a ticking link's
+    /// grace: a slot whose tick has not come starts T/4 after its V(k), not
+    /// at a stopped link's jitter tolerance.
+    #[test]
+    fn an_activity_change_without_occlusion_keeps_the_tick_grace() {
+        let mut s = scheduler();
+        let v = Instant::now();
+        s.observe(tick(v));
+        produce(s.step(v));
+        s.observe(SchedulerEvent::Completed { published: Some(1) });
+        s.observe(SchedulerEvent::Activity(ActivityState {
+            key: false,
+            low_power: true,
+            reduce_motion: true,
+            ..ActivityState::ACTIVE
+        }));
+        s.observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        // 1 ms into slot 1, its tick not taken: past the jitter tolerance
+        // (250 µs) and the slot's latch (V(1) + 33 µs on the seed).
+        assert_eq!(
+            s.step(v + T + Duration::from_millis(1)),
+            Decision::WaitUntil(v + T + T / 4)
+        );
+    }
+
     /// DLH-c: the host stops an occluded window's link (`wants_link` is
     /// false), so a period reading then is the only source, as on a link
     /// stopped for idling. It moves the grid and the budgets, and the
