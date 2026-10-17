@@ -4,12 +4,20 @@
 //! vsync, and its GPU cost g was the GPU budget (2.5 ms at 120 Hz), which
 //! samples the pointer earlier than the GPU needs. After each frame's
 //! present, the render thread commits an empty command buffer, a sentinel,
-//! on wgpu's own Metal queue. A queue runs its command buffers in commit
-//! order, so the sentinel's `GPUEndTime` is when the GPU had finished the
-//! frame and everything queued before it, which is what the frame waits
-//! for. g is that instant minus the host time at which the frame's submit
-//! returned; both are host media time (measured on the G-time spike,
-//! `2bc9e333`).
+//! on wgpu's own Metal queue. g is the sentinel's `GPUEndTime` minus the
+//! host time at which the frame's submit returned; both are host media time
+//! (measured on the G-time spike, `2bc9e333`).
+//!
+//! The sentinel's end is the frame's only if the GPU finishes the frame
+//! first, and Metal does not promise that: it may overlap independent
+//! command buffers in a queue (`wgpu-hal-30.0.0/src/metal/mod.rs:498-502`),
+//! and the empty sentinel shares no resource with the frame. Measured
+//! headless on an M4 Pro, the sentinel ended after its frame, a median
+//! 44 µs before the CPU saw the frame's fence, and
+//! `each_sentinel_agrees_with_a_blocking_fence_wait_on_a_metal_queue` pins
+//! that: a sentinel that ran beside its frame would end early, and g would
+//! fall below the band around the fence wait. An overlap reads g low, which
+//! moves the latch too late.
 //!
 //! At most [`IN_FLIGHT`] sentinels stay retained, and each frame polls them:
 //! one `status` read each, with no completed handler, no block, no lock,
@@ -39,12 +47,15 @@ pub(crate) const STALE_AFTER_FRAMES: u32 = 4;
 /// well under the GPU budget, and a stale ring to the budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuCostSample {
-    /// Nothing measured on this surface yet, the queue is not Metal, or no
-    /// sentinel is waiting: no evidence about the GPU either way.
+    /// Nothing measured on this surface yet, the queue is not Metal, or
+    /// the last sample is four polls old and no sentinel is waiting: no
+    /// evidence about the GPU either way.
     #[default]
     Unmeasured,
-    /// A sentinel has waited four polls without completing: the GPU is
-    /// behind.
+    /// Four polls in a row have read no sample, and a sentinel is still
+    /// waiting at the fourth: the GPU is behind. A surface's first poll
+    /// comes before any sentinel exists, so at its start the first sentinel
+    /// has then waited three polls.
     Stale,
     /// An earlier frame's measured time from its submit's return to the
     /// GPU's completion of it, read within the last four polls.
@@ -128,7 +139,8 @@ mod metal {
     // thread owns.
     // The allow: `Retained<ProtocolObject<dyn MTLCommandBuffer>>` is not
     // `Send`, so clippy's denied nursery lint fires on this impl, as it does
-    // for the same shape at `kui-frame/src/vsync/macos/view_link.rs:212`.
+    // for the same shape on `SendLink`'s `Send` impl in
+    // `kui-frame/src/vsync/macos/view_link.rs`.
     #[allow(clippy::non_send_fields_in_send_ty)]
     unsafe impl Send for GpuCompletion {}
 
@@ -254,9 +266,10 @@ mod metal {
         }
     }
 
-    /// A command buffer enqueued and not committed. Metal runs a queue's
-    /// buffers in the order they were enqueued, so nothing committed after
-    /// it starts until it is committed, which dropping it does (tests).
+    /// A command buffer enqueued and not committed. Metal schedules a
+    /// queue's buffers in the order they were enqueued, so nothing committed
+    /// after it is scheduled until it is committed, which dropping it does
+    /// (tests).
     #[cfg(test)]
     pub(crate) struct QueueHold(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
 
@@ -355,6 +368,8 @@ mod tests {
     fn a_sentinel_waiting_from_the_start_is_stale_and_an_empty_ring_is_unmeasured() {
         // Before the first sample: polls that read nothing make no sample
         // stale, whether or not a sentinel waits, until four have passed.
+        // (The ring's own first poll finds no sentinel; its start is pinned
+        // by `a_ring_ahead_of_the_gpu_keeps_its_cap_and_reports_the_newest_sentinel`.)
         let mut age = SampleAge::default();
         for _ in 0..STALE_AFTER_FRAMES - 1 {
             assert_eq!(age.observe(None, true), GpuCostSample::Unmeasured);
@@ -362,7 +377,8 @@ mod tests {
         assert_eq!(
             age.observe(None, true),
             GpuCostSample::Stale,
-            "the first sentinel has waited four polls: the GPU is behind from the start"
+            "four polls without a sample, a sentinel waiting at the fourth: the GPU is behind \
+             from the start"
         );
         // A sample, then four polls with no sentinel waiting (the commit
         // failed or the queue is not Metal): no evidence the GPU is slow.
@@ -507,9 +523,10 @@ mod tests {
     }
 
     /// Headless (no window): a command buffer enqueued and not committed
-    /// holds every buffer committed after it on the queue, since Metal runs
-    /// a queue's buffers in the order they were enqueued, so the ring's
-    /// sentinels wait as they would behind a slow GPU, with no GPU load.
+    /// holds every buffer committed after it on the queue, since Metal
+    /// schedules a queue's buffers in the order they were enqueued, so the
+    /// ring's sentinels wait as they would behind a slow GPU, with no GPU
+    /// load.
     /// The ring then holds at most [`IN_FLIGHT`] sentinels: a frame that
     /// finds it full commits none. It reports `Stale` from the
     /// [`STALE_AFTER_FRAMES`]-th poll on; the first poll comes before any

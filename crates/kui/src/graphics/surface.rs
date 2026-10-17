@@ -242,8 +242,9 @@ impl SurfaceFrameOutcome {
 
     /// What the sentinel ring knew of the GPU's time when this frame was
     /// presented (G-time): an earlier frame's measured cost while fresh,
-    /// `Stale` when a sentinel has waited four frames, else `Unmeasured`
-    /// (before the first sample, off Metal, and for a skip).
+    /// `Stale` when four polls have read no sample while a sentinel waits,
+    /// else `Unmeasured` (before the first sample, off Metal, and for a
+    /// skip).
     #[inline]
     pub const fn gpu_cost(self) -> GpuCostSample {
         self.gpu_cost

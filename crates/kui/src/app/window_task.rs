@@ -1272,12 +1272,12 @@ fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
 const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
 
 /// The GPU stage cost g the late latch adds for a frame (G-time).
-/// - A fresh measured cost, at most one native period: a stall longer
-///   than a period cannot be hidden by latching earlier, so the cap keeps
-///   one stall from holding the latch a period early for the estimator's
-///   whole window.
-/// - A stale ring (a sentinel waited four frames): the GPU budget, since
-///   the GPU is behind.
+/// - A fresh measured cost, at most one `period` (the scheduler's): a
+///   stall longer than a period cannot be hidden by latching earlier, so
+///   the cap keeps one stall from holding the latch a period early for the
+///   estimator's whole window.
+/// - A stale ring (four polls without a sample while a sentinel waits):
+///   the GPU budget, since the GPU is behind.
 /// - Nothing measured: [`UNMEASURED_GPU_COST`], never above the budget.
 fn gpu_stage_cost(sample: GpuCostSample, budget: Duration, period: Duration) -> Duration {
     match sample {
