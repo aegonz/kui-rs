@@ -33,7 +33,7 @@ pub struct DisplayInfo {
     pub max_refresh_millihertz: Option<u32>,
     /// `NSScreen.minimumRefreshInterval` (macOS 12+): the shortest time a
     /// frame stays on screen, which is the native period T. `None` off
-    /// macOS, before macOS 12, or for a value no display could have.
+    /// macOS, or for a value no display could have.
     pub min_refresh_interval: Option<Duration>,
     /// `NSScreen.maximumRefreshInterval`: longer than the minimum on a
     /// variable-refresh display (ProMotion, Adaptive-Sync), equal to it on
@@ -119,7 +119,7 @@ impl DisplayInfo {
     /// Reads:
     /// - `NSWindow.screen` (via `MonitorHandleExtMacOS::ns_screen`) to
     ///   identify which `NSScreen` the window is on
-    /// - `NSScreen.maximumFramesPerSecond` (macOS 12+; older OSes return 0)
+    /// - `NSScreen.maximumFramesPerSecond` (macOS 12+)
     /// - `NSScreen.minimumRefreshInterval` and `maximumRefreshInterval`
     ///   (macOS 12+)
     /// - `CGDisplayIsBuiltin` of the monitor's `CGDirectDisplayID`
@@ -132,6 +132,10 @@ impl DisplayInfo {
     /// Returns `None` if winit cannot give us a monitor handle, or if
     /// `ns_screen()` returns `None` (rare; happens between Resign/Become-key
     /// cycles), or if this is called off the main thread.
+    ///
+    /// The three refresh reads are sent with no `respondsToSelector:`
+    /// check, so this needs macOS 12: before it, `maximumFramesPerSecond`
+    /// raises an unrecognized-selector exception instead of returning 0.
     pub fn for_window(window: &winit::window::Window) -> Option<Self> {
         use objc2::rc::Retained;
         use objc2_app_kit::NSScreen;
@@ -160,8 +164,9 @@ impl DisplayInfo {
         // main thread, satisfying NSScreen's threading contract.
         let screen: Retained<NSScreen> = unsafe { Retained::retain(ns_screen_ptr)? };
 
-        // SAFETY: We are on the main thread (confirmed by _mtm above).
-        // maximumFramesPerSecond returns 0 on macOS < 12; we map 0 → None.
+        // SAFETY: We are on the main thread (confirmed by _mtm above). The
+        // selector exists from macOS 12, which this function needs (see its
+        // doc). A reading of 0 maps to None.
         let fps_raw: isize = unsafe { screen.maximumFramesPerSecond() };
         // Convert Hz → milliHertz to match winit's native unit. checked_mul
         // guards against theoretical overflow (u32::MAX / 1000 ≈ 4.29 MHz,
@@ -352,8 +357,8 @@ mod tests {
         }
     }
 
-    /// A display that reports only a maximum rate (off macOS, or before
-    /// macOS 12).
+    /// A display that reports only a maximum rate, as winit's highest
+    /// video mode does off macOS.
     fn rate_only(max_millihertz: Option<u32>) -> DisplayInfo {
         DisplayInfo {
             monitor_name: None,
