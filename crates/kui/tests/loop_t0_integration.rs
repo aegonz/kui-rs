@@ -71,7 +71,7 @@ use kui::view_host::ViewFactory;
 use kui::{Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
-    Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, Lane, LinkSink, LinkTick,
+    Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, LATCH_RESERVE, Lane, LinkSink, LinkTick,
     MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock, TickArrival,
 };
 
@@ -1892,7 +1892,7 @@ fn a_published_frame_carries_the_render_budget_of_its_refresh_period() {
     run.steps(40);
     // 240 Hz: a shorter period, so r(T) is below the 120 Hz default.
     let period = Duration::from_nanos(4_166_666);
-    let budget = StageBudgets::for_period(period).render;
+    let budget = StageBudgets::for_period(period, LATCH_RESERVE).render;
     assert!(budget < Duration::from_millis(2), "{budget:?}");
     run.send(WindowEvent::FrameIntervalChanged { interval: period });
     let at = run.now();

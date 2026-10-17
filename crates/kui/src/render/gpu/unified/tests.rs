@@ -2708,7 +2708,11 @@ fn retained_upload(
 /// the population tests run at: 2 ms at 120 Hz and 0.73 ms at 240 Hz.
 fn render_budgets() -> [(&'static str, std::time::Duration); 2] {
     let at = |period_ns| {
-        kui_frame::StageBudgets::for_period(std::time::Duration::from_nanos(period_ns)).render
+        kui_frame::StageBudgets::for_period(
+            std::time::Duration::from_nanos(period_ns),
+            kui_frame::LATCH_RESERVE,
+        )
+        .render
     };
     [("120 Hz", at(8_333_333)), ("240 Hz", at(4_166_666))]
 }

@@ -1390,8 +1390,8 @@ mod tests {
     use crate::vsync::macos::host_time::{HostClock, mach_ticks_to_host_ns};
     use crate::vsync::{DEFAULT_PERIOD, LinkError};
     use crate::{
-        ControlFlow, Decision, FrameScheduler, LinkSink, LinkTick, SchedulerConfig, SchedulerEvent,
-        StageBudgets, VsyncKind, VsyncSource,
+        ControlFlow, Decision, FrameScheduler, LATCH_RESERVE, LinkSink, LinkTick, SchedulerConfig,
+        SchedulerEvent, StageBudgets, VsyncKind, VsyncSource,
     };
 
     #[derive(Default)]
@@ -3004,7 +3004,10 @@ mod tests {
             at += tick.period;
         }
         assert_eq!(scheduler.config().period, period_120);
-        assert_eq!(scheduler.budgets(), StageBudgets::for_period(period_120));
+        assert_eq!(
+            scheduler.budgets(),
+            StageBudgets::for_period(period_120, LATCH_RESERVE)
+        );
         assert_eq!(
             fake.read(|log| log.created.len()),
             1,

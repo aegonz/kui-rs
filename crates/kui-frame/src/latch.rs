@@ -70,15 +70,17 @@ pub struct StageBudgets {
 }
 
 impl StageBudgets {
-    /// The budgets for refresh period `period` (rule R1).
+    /// The budgets for refresh period `period` with WindowServer latch
+    /// reserve `m` (rule R1): S(T) = min(0.78·T, T − m − h − a).
     ///
-    /// The whole chain fits for T ≥ m + h + a = 1.8 ms. The design range
-    /// is 60–240 Hz; `vsync::MIN_PERIOD` keeps T above m + h + a.
-    pub fn for_period(period: Duration) -> Self {
+    /// The scheduler passes its configured m (`SchedulerConfig::latch_reserve`,
+    /// at least [`LATCH_RESERVE`]); a host that only needs a stage's budget
+    /// passes [`LATCH_RESERVE`]. A larger m shrinks the stages, never the
+    /// reserve. The design range is 60–240 Hz; `vsync::MIN_PERIOD` keeps T
+    /// above m + h + a for the default m.
+    pub fn for_period(period: Duration, m: Duration) -> Self {
         let linear = scale(SERIAL_120, period);
-        let feasible = period
-            .saturating_sub(LATCH_RESERVE)
-            .saturating_sub(HANDOFF_AND_ACQUIRE);
+        let feasible = period.saturating_sub(latch_reserve(m));
         let serial = linear.min(feasible);
         let ui = serial * 4 / 13;
         let render = serial * 4 / 13;
@@ -124,10 +126,15 @@ impl StageCostEstimator {
         }
     }
 
-    /// Replace the seed (the period changed).
-    pub fn set_seed(&mut self, seed: Duration) {
+    /// Drop every sample and report `seed` until [`MIN_STAGE_COST_SAMPLES`]
+    /// new ones exist. The scheduler calls it when the native period
+    /// changes: samples taken against another period's budgets do not
+    /// predict this one's.
+    pub const fn reset(&mut self, seed: Duration) {
+        self.len = 0;
+        self.next = 0;
         self.seed = seed;
-        self.recompute();
+        self.p95 = seed;
     }
 
     /// Record one frame's serial cost.
@@ -189,7 +196,7 @@ mod tests {
 
     #[test]
     fn budgets_at_120_hz_match_adr_047() {
-        let budgets = StageBudgets::for_period(REFERENCE_PERIOD);
+        let budgets = StageBudgets::for_period(REFERENCE_PERIOD, LATCH_RESERVE);
         assert_eq!(budgets.ui, Duration::from_millis(2));
         assert_eq!(budgets.render, Duration::from_millis(2));
         assert_eq!(budgets.gpu, Duration::from_micros(2_500));
@@ -199,7 +206,7 @@ mod tests {
     #[test]
     fn budgets_double_at_60_hz() {
         // SIXTY is exactly 2 × REFERENCE_PERIOD, so the scaling is exact.
-        let budgets = StageBudgets::for_period(SIXTY);
+        let budgets = StageBudgets::for_period(SIXTY, LATCH_RESERVE);
         assert_eq!(budgets.ui, Duration::from_millis(4));
         assert_eq!(budgets.render, Duration::from_millis(4));
         assert_eq!(budgets.gpu, Duration::from_millis(5));
@@ -230,15 +237,25 @@ mod tests {
     }
 
     #[test]
-    fn a_new_seed_applies_only_while_samples_are_short() {
+    fn a_reset_drops_the_window_and_reports_the_new_seed() {
         let mut estimator = StageCostEstimator::new(Duration::from_millis(6));
-        estimator.set_seed(Duration::from_millis(13));
-        assert_eq!(estimator.p95(), Duration::from_millis(13));
         for _ in 0..MIN_STAGE_COST_SAMPLES {
             estimator.record(Duration::from_millis(1));
         }
-        estimator.set_seed(Duration::from_millis(6));
         assert_eq!(estimator.p95(), Duration::from_millis(1));
+        estimator.reset(Duration::from_millis(13));
+        assert_eq!(estimator.sample_count(), 0);
+        assert_eq!(estimator.p95(), Duration::from_millis(13));
+        for _ in 0..MIN_STAGE_COST_SAMPLES - 1 {
+            estimator.record(Duration::from_millis(2));
+        }
+        assert_eq!(
+            estimator.p95(),
+            Duration::from_millis(13),
+            "seeded until eight new samples exist"
+        );
+        estimator.record(Duration::from_millis(2));
+        assert_eq!(estimator.p95(), Duration::from_millis(2));
     }
 
     #[test]
@@ -276,7 +293,7 @@ mod tests {
         ];
         for (hz, nanos) in periods {
             let period = Duration::from_nanos(nanos);
-            let budgets = StageBudgets::for_period(period);
+            let budgets = StageBudgets::for_period(period, LATCH_RESERVE);
             assert!(
                 budgets.serial() + latch_reserve(LATCH_RESERVE) <= period,
                 "{hz} Hz: {budgets:?}"
@@ -293,7 +310,7 @@ mod tests {
             .chain(fractional_modes)
         {
             let period = Duration::from_nanos(nanos);
-            let budgets = StageBudgets::for_period(period);
+            let budgets = StageBudgets::for_period(period, LATCH_RESERVE);
             let linear = Duration::from_nanos(nanos * 6_500_000 / 8_333_333);
             let feasible = period - latch_reserve(LATCH_RESERVE);
             assert!(
@@ -312,10 +329,49 @@ mod tests {
 
     #[test]
     fn above_120_hz_the_absolute_reserves_govern() {
-        let budgets = StageBudgets::for_period(Duration::from_nanos(4_166_666));
+        let budgets = StageBudgets::for_period(Duration::from_nanos(4_166_666), LATCH_RESERVE);
         assert_eq!(budgets.ui, Duration::from_nanos(728_204));
         assert_eq!(budgets.render, Duration::from_nanos(728_204));
         assert_eq!(budgets.gpu, Duration::from_nanos(910_258));
+    }
+
+    /// m = 2 ms (a K-latch run-B reading would set it): the stages shrink,
+    /// the reserve does not. Computed: 120 Hz S = 8,333,333 − 2,300,000;
+    /// 240 Hz S = 4,166,666 − 2,300,000; u = r = S·4/13 rounded down.
+    #[test]
+    fn a_larger_latch_reserve_shrinks_the_stages() {
+        let m = Duration::from_millis(2);
+        let at_120 = StageBudgets::for_period(REFERENCE_PERIOD, m);
+        assert_eq!(at_120.serial(), Duration::from_nanos(6_033_333));
+        assert_eq!(
+            (at_120.ui, at_120.render, at_120.gpu),
+            (
+                Duration::from_nanos(1_856_410),
+                Duration::from_nanos(1_856_410),
+                Duration::from_nanos(2_320_513)
+            )
+        );
+        let t240 = Duration::from_nanos(4_166_666);
+        let at_240 = StageBudgets::for_period(t240, m);
+        assert_eq!(at_240.serial(), Duration::from_nanos(1_866_666));
+        assert_eq!(
+            (at_240.ui, at_240.render, at_240.gpu),
+            (
+                Duration::from_nanos(574_358),
+                Duration::from_nanos(574_358),
+                Duration::from_nanos(717_950)
+            )
+        );
+        assert!(at_240.serial() + latch_reserve(m) <= t240);
+    }
+
+    /// The 400 Hz ceiling with the default m: 2.5 − 1.8 = 0.7 ms of stages.
+    #[test]
+    fn the_400_hz_ceiling_keeps_every_stage_budget_positive() {
+        let budgets = StageBudgets::for_period(crate::vsync::MIN_PERIOD, LATCH_RESERVE);
+        assert_eq!(budgets.serial(), Duration::from_micros(700));
+        assert_eq!(budgets.ui, Duration::from_nanos(215_384));
+        assert_eq!(budgets.gpu, Duration::from_nanos(269_232));
     }
 
     #[test]

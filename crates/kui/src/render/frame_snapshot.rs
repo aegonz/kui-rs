@@ -258,7 +258,11 @@ mod tests {
     fn the_default_render_budget_is_the_stage_budget_at_the_reference_period() {
         assert_eq!(
             DEFAULT_RENDER_BUDGET,
-            kui_frame::StageBudgets::for_period(kui_frame::REFERENCE_PERIOD).render
+            kui_frame::StageBudgets::for_period(
+                kui_frame::REFERENCE_PERIOD,
+                kui_frame::LATCH_RESERVE
+            )
+            .render
         );
     }
 

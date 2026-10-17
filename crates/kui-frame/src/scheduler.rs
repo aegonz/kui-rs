@@ -152,8 +152,8 @@ pub struct SchedulerConfig {
     /// The WindowServer latch reserve m. [`FrameScheduler::new`] raises a
     /// smaller value to [`LATCH_RESERVE`] (ADR-047: m ≥ 1.5 ms).
     /// L(k) and the pipelining test add h + a to it ([`latch_reserve`], rule R1).
-    /// Stage budgets remain based on the fixed [`LATCH_RESERVE`]; they do not
-    /// shrink when this configured reserve increases.
+    /// The stage budgets reserve it too ([`StageBudgets::for_period`]): a
+    /// larger m shrinks the stages.
     pub latch_reserve: Duration,
     /// Whether registration-only frames may pipeline.
     pub pipelining: bool,
@@ -408,7 +408,7 @@ impl FrameScheduler {
             latch_reserve: config.latch_reserve.max(LATCH_RESERVE),
             ..config
         };
-        let budgets = StageBudgets::for_period(config.period);
+        let budgets = StageBudgets::for_period(config.period, config.latch_reserve);
         Self {
             config,
             input_rule: InputRule::LateLatch,
@@ -898,8 +898,8 @@ impl FrameScheduler {
             return;
         }
         self.config.period = period;
-        self.budgets = StageBudgets::for_period(period);
-        self.costs.set_seed(self.budgets.serial());
+        self.budgets = StageBudgets::for_period(period, self.config.latch_reserve);
+        self.costs.reset(self.budgets.serial());
     }
 
     fn tick_index(&self, tick: &LinkTick) -> Option<u64> {
@@ -1090,6 +1090,39 @@ mod tests {
             FrameScheduler::new(large).config().latch_reserve,
             Duration::from_millis(2)
         );
+    }
+
+    /// The stage budgets reserve the configured m, not only L(k). Computed
+    /// with m = 2 ms: S = T − 2.3 ms at 120 Hz and at 240 Hz, where the
+    /// default m leaves 6,500,000 and 2,366,666 ns.
+    #[test]
+    fn a_configured_latch_reserve_shrinks_the_stage_budgets() {
+        let mut s = FrameScheduler::new(SchedulerConfig {
+            latch_reserve: Duration::from_millis(2),
+            ..SchedulerConfig::for_period(T)
+        });
+        assert_eq!(s.budgets().serial(), Duration::from_nanos(6_033_333));
+        assert_eq!(s.serial_estimate(), s.budgets().serial());
+        s.observe(SchedulerEvent::Period(Duration::from_nanos(4_166_666)));
+        assert_eq!(s.budgets().serial(), Duration::from_nanos(1_866_666));
+    }
+
+    /// Samples taken against one period's budgets do not predict another's:
+    /// a period change starts the cost window over on the new seed.
+    #[test]
+    fn a_period_change_starts_the_cost_window_over() {
+        let mut s = scheduler();
+        for _ in 0..crate::latch::MIN_STAGE_COST_SAMPLES {
+            s.observe(SchedulerEvent::StageCosts {
+                u: Duration::from_micros(900),
+                r: Duration::ZERO,
+                g: Duration::ZERO,
+            });
+        }
+        assert_eq!(s.serial_estimate(), Duration::from_micros(900));
+        s.observe(SchedulerEvent::Period(T * 2));
+        assert_eq!(s.serial_estimate(), Duration::from_millis(13));
+        assert_eq!(s.serial_estimate(), s.budgets().serial());
     }
 
     #[test]

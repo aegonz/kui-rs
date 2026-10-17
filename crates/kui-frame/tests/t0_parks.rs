@@ -136,7 +136,7 @@ fn demand_landing_on_a_wait_deadline_is_still_produced() {
         LinkScript::steady(v0, T60, 200),
         SchedulerConfig::for_period(T60),
     );
-    let seed = StageBudgets::for_period(T60).serial();
+    let seed = StageBudgets::for_period(T60, LATCH_RESERVE).serial();
     assert_eq!(sim.sched.budgets().serial(), seed);
     let latch = sim.vsync(31) - (seed + latch_reserve(LATCH_RESERVE));
     let content_at = sim.vsync(30) + Duration::from_micros(280);
