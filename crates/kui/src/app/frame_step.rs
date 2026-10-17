@@ -19,6 +19,7 @@ use wgpu::PresentMode;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 use crate::damage::FullDamageReason;
+use crate::event::wake_queue::HostSendError;
 use crate::event::{AppCommand, AppCommandTx, WindowGeometry};
 use crate::layout::Size;
 use crate::render::PendingWindowGeometry;
@@ -404,14 +405,22 @@ impl FrameStep {
     /// native period moved (S-05): a mode change on the same display
     /// (ProMotion set to a fixed 60 Hz, a new rate in System Settings)
     /// reaches the link, but winit sends no event for it. One compare per
-    /// tick, no allocation, and one command per change.
+    /// tick, no allocation, and one command per change. The host's command
+    /// queue is bounded and shared by every window: a report it refuses
+    /// because it is full is sent again on the next tick. A host that has
+    /// exited reads nothing, so its refusal counts as delivered.
     pub(crate) fn note_native_period(&mut self, native_period: Duration) {
-        if native_period_changed(&mut self.reported_native_period, native_period) {
-            let _ = self.command_tx.send(AppCommand::NativePeriodChanged {
-                session_id: self.session_id,
-                native_period,
-            });
-        }
+        let (session_id, command_tx) = (self.session_id, &self.command_tx);
+        report_native_period(
+            &mut self.reported_native_period,
+            native_period,
+            |native_period| {
+                command_tx.send(AppCommand::NativePeriodChanged {
+                    session_id,
+                    native_period,
+                }) != Err(HostSendError::Full)
+            },
+        );
     }
 
     /// Apply cursor style, visibility, pointer grab and IME state when they
@@ -614,9 +623,11 @@ pub(super) const fn full_damage_to_ride(
     if has_pending_geometry { None } else { staged }
 }
 
-/// Record the link's native period in `reported`. Returns whether it
-/// moved away from the one recorded before, which the host must hear
-/// about (S-05). The first period is only recorded: the host read the
+/// Report the link's native period through `send` when it moved away from
+/// the one in `reported`, which the host must hear about (S-05). `send`
+/// returns whether the host took the report. Only a report it took is
+/// recorded: one it refused is sent again on the next tick, which carries
+/// the same period. The first period is only recorded: the host read the
 /// display at `create_window`. It compares link readings with link
 /// readings, since NSScreen's interval, the view link's `duration` and
 /// CoreVideo's nominal period can differ by nanoseconds on one mode.
@@ -631,17 +642,22 @@ pub(super) const fn full_damage_to_ride(
 /// step from one tick to the next. An exact compare would then send the
 /// host a re-read of the display on most ticks. A 60 to 59.94 Hz move
 /// (16,667 ns, past T/1024 = 16,276 ns) is still a change.
-fn native_period_changed(reported: &mut Option<Duration>, native_period: Duration) -> bool {
+fn report_native_period(
+    reported: &mut Option<Duration>,
+    native_period: Duration,
+    send: impl FnOnce(Duration) -> bool,
+) {
     let Some(held) = *reported else {
         *reported = Some(native_period);
-        return false;
+        return;
     };
     let held = held.as_nanos();
     if native_period.as_nanos().abs_diff(held) <= held / NATIVE_PERIOD_PRECISION_DIVISOR {
-        return false;
+        return;
     }
-    *reported = Some(native_period);
-    true
+    if send(native_period) {
+        *reported = Some(native_period);
+    }
 }
 
 /// Instants a frame step captures for the UI stages of one produced frame.
@@ -748,15 +764,62 @@ mod tests {
         let t60_wobble = t60 + Duration::from_nanos(41);
         let t59_94 = Duration::from_nanos(16_683_333);
         let mut reported = None;
-        let reports: Vec<bool> = [t120, t120, t60, t60_wobble, t60, t59_94, t59_94, t120, t120]
-            .into_iter()
-            .map(|native_period| native_period_changed(&mut reported, native_period))
-            .collect();
+        let reports: Vec<Option<Duration>> =
+            [t120, t120, t60, t60_wobble, t60, t59_94, t59_94, t120, t120]
+                .into_iter()
+                .map(|native_period| {
+                    let mut sent = None;
+                    report_native_period(&mut reported, native_period, |native_period| {
+                        sent = Some(native_period);
+                        true
+                    });
+                    sent
+                })
+                .collect();
         assert_eq!(
             reports,
-            [false, false, true, false, false, true, false, true, false]
+            [
+                None,
+                None,
+                Some(t60),
+                None,
+                None,
+                Some(t59_94),
+                None,
+                Some(t120),
+                None
+            ]
         );
         assert_eq!(reported, Some(t120));
+    }
+
+    /// The host's command queue can be full when a mode change reaches the
+    /// link. The report must not be recorded then: later ticks carry the
+    /// same period, so a recorded one would never be sent, and the host
+    /// would keep the present mode of the old reading.
+    #[test]
+    fn a_refused_native_period_report_is_sent_again_on_the_next_tick() {
+        let t120 = Duration::from_nanos(8_333_333);
+        let t60 = Duration::from_nanos(16_666_666);
+        let mut reported = Some(t120);
+        let mut attempts = Vec::new();
+        report_native_period(&mut reported, t60, |native_period| {
+            attempts.push(native_period);
+            false
+        });
+        assert_eq!(reported, Some(t120), "a refused report is not recorded");
+        for _ in 0..2 {
+            report_native_period(&mut reported, t60, |native_period| {
+                attempts.push(native_period);
+                true
+            });
+        }
+        assert_eq!(
+            attempts,
+            [t60, t60],
+            "the next tick sent it again, and only that one"
+        );
+        assert_eq!(reported, Some(t60));
     }
 
     #[test]
