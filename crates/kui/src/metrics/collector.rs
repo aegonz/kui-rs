@@ -78,8 +78,6 @@ pub struct MetricsCollector {
     render_draw_calls: AtomicU64,
     text_cache_hits: AtomicU64,
     text_cache_misses: AtomicU64,
-    shape_cache_hits: AtomicU64,
-    shape_cache_misses: AtomicU64,
     shape_invocations: AtomicU64,
     text_lock_acquisitions: AtomicU64,
     atlas_hits: AtomicU64,
@@ -252,8 +250,6 @@ impl MetricsCollector {
             render_draw_calls: AtomicU64::new(0),
             text_cache_hits: AtomicU64::new(0),
             text_cache_misses: AtomicU64::new(0),
-            shape_cache_hits: AtomicU64::new(0),
-            shape_cache_misses: AtomicU64::new(0),
             shape_invocations: AtomicU64::new(0),
             text_lock_acquisitions: AtomicU64::new(0),
             atlas_hits: AtomicU64::new(0),
@@ -340,8 +336,6 @@ impl MetricsCollector {
         self.render_draw_calls.store(0, Ordering::Relaxed);
         self.text_cache_hits.store(0, Ordering::Relaxed);
         self.text_cache_misses.store(0, Ordering::Relaxed);
-        self.shape_cache_hits.store(0, Ordering::Relaxed);
-        self.shape_cache_misses.store(0, Ordering::Relaxed);
         self.shape_invocations.store(0, Ordering::Relaxed);
         self.text_lock_acquisitions.store(0, Ordering::Relaxed);
         self.atlas_hits.store(0, Ordering::Relaxed);
@@ -414,8 +408,6 @@ impl MetricsCollector {
             render_draw_calls: self.render_draw_calls.load(Ordering::Relaxed),
             text_cache_hits: self.text_cache_hits.load(Ordering::Relaxed),
             text_cache_misses: self.text_cache_misses.load(Ordering::Relaxed),
-            shape_cache_hits: self.shape_cache_hits.load(Ordering::Relaxed),
-            shape_cache_misses: self.shape_cache_misses.load(Ordering::Relaxed),
             text: crate::text::TextCounters {
                 shape_invocations: self.shape_invocations.load(Ordering::Relaxed),
                 text_lock_acquisitions: self.text_lock_acquisitions.load(Ordering::Relaxed),
@@ -848,36 +840,16 @@ impl MetricsCollector {
         self.render_draw_calls.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Increment text shaping cache hit count.
+    /// Count one shaped-text cache hit.
     #[inline]
     pub fn inc_text_cache_hit(&self) {
         self.text_cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Increment text shaping cache miss count.
+    /// Count one shaped-text cache miss.
     #[inline]
     pub fn inc_text_cache_miss(&self) {
         self.text_cache_misses.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Increment shape cache hit count.
-    ///
-    /// Bumped by [`crate::text::shape_cache::ShapeCache::get_or_insert_with`]
-    /// each time `TextMeasurer::measure_with_metrics` short-circuits via the
-    /// process-wide LRU shape cache. See ADR-019.
-    #[inline]
-    pub fn inc_shape_cache_hit(&self) {
-        self.shape_cache_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Increment shape cache miss count.
-    ///
-    /// Bumped by [`crate::text::shape_cache::ShapeCache::get_or_insert_with`]
-    /// each time a `measure_with_metrics` call had to re-shape because the
-    /// cache key was not present.
-    #[inline]
-    pub fn inc_shape_cache_miss(&self) {
-        self.shape_cache_misses.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one shape request (`TextBuffer::new`).
@@ -1235,21 +1207,13 @@ impl MetricsCollector {
     #[inline]
     pub fn inc_render_draw_calls(&self, _count: u64) {}
 
-    /// Increment text shaping cache hit count (no-op without `metrics` feature).
+    /// Count one shaped-text cache hit (no-op without `metrics` feature).
     #[inline]
     pub fn inc_text_cache_hit(&self) {}
 
-    /// Increment text shaping cache miss count (no-op without `metrics` feature).
+    /// Count one shaped-text cache miss (no-op without `metrics` feature).
     #[inline]
     pub fn inc_text_cache_miss(&self) {}
-
-    /// Increment shape cache hit count (no-op without `metrics` feature).
-    #[inline]
-    pub fn inc_shape_cache_hit(&self) {}
-
-    /// Increment shape cache miss count (no-op without `metrics` feature).
-    #[inline]
-    pub fn inc_shape_cache_miss(&self) {}
 
     /// Count one shape request (no-op without `metrics` feature).
     #[inline]

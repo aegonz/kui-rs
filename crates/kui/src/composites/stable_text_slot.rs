@@ -175,12 +175,9 @@ fn compute_min_width(
         return None;
     }
     let measurer = ctx.get::<TextMeasurer>()?;
-    // Each `measure` call routes through `TextMeasurer::measure_with_metrics`,
-    // which consults the process-wide `ShapeCache` keyed on (font_id,
-    // size_q, scale_q, locale_hash, content_hash, content_len). A stable
-    // candidate set produces all hits after the first frame. See ADR-019.
-    // No need to memoize the max here — per-string cache hits already
-    // collapse this to ~zero work on steady-state rebuilds.
+    // Each `measure` call looks up the shared shaped-text cache
+    // (`TextMeasurer::measure_with_metrics`); a stable candidate set is
+    // all hits after the first frame, so the max needs no memo here.
     Some(
         candidates
             .iter()

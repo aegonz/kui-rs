@@ -108,22 +108,11 @@ pub struct FrameMetrics {
     /// breaking painter's-algorithm correctness — the metric will
     /// approach 1 draw per primitive in those cases.
     pub render_draw_calls: u64,
-    /// Text shaping cache hits.
+    /// Shaped-text cache hits: every lookup (layout, damage, atlas
+    /// preparation, tessellation) that found a shape.
     pub text_cache_hits: u64,
-    /// Text shaping cache misses.
+    /// Shaped-text cache misses: every lookup that shaped.
     pub text_cache_misses: u64,
-    /// Process-wide [`crate::text::shape_cache::ShapeCache`] hits.
-    ///
-    /// Counts `TextMeasurer::measure_with_metrics` calls that returned an
-    /// already-shaped `TextMetrics` from the LRU cache without re-running
-    /// cosmic_text's shape pass. See ADR-019.
-    pub shape_cache_hits: u64,
-    /// Process-wide [`crate::text::shape_cache::ShapeCache`] misses.
-    ///
-    /// Counts `TextMeasurer::measure_with_metrics` calls that re-shaped via
-    /// cosmic_text because the `(font_id, size_q, scale_q, locale_hash,
-    /// content_hash, content_len)` key was not in the cache.
-    pub shape_cache_misses: u64,
     /// Text work this frame: shape requests and text-lock acquisitions
     /// (see [`crate::text::TextCounters`]). Zero without `metrics`.
     pub text: crate::text::TextCounters,

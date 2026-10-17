@@ -302,6 +302,36 @@ const DELETED: &[(&str, &str)] = &[
         "retry_requested",
         "K7a H-3: every transient skip signals RETRY; the window task backs off",
     ),
+    // text plan (V2: TX3-TX5). TX3: one TextKey and one ShapedTextCache for
+    // layout, damage and render (PERF-23).
+    ("ShapeCache", "TX3: use kui::text::ShapedTextCache"),
+    ("ShapeKey", "TX3: use kui::text::TextKey"),
+    ("TextBufferCache", "TX3: use kui::text::ShapedTextCache"),
+    ("shape_cache", "TX3: one shaped-text cache"),
+    (
+        "shape_cache_hits",
+        "TX3: text_cache_hits counts every lookup",
+    ),
+    (
+        "shape_cache_misses",
+        "TX3: text_cache_misses counts every lookup",
+    ),
+    (
+        "inc_shape_cache_hit",
+        "TX3: ShapedTextCache counts its lookups",
+    ),
+    (
+        "inc_shape_cache_miss",
+        "TX3: ShapedTextCache counts its lookups",
+    ),
+    (
+        "font_db_version",
+        "TX3: the cache generation replaces the frame snapshot",
+    ),
+    (
+        "scaled_text_style_and_width",
+        "TX3: shape_cached scales on a miss only",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
