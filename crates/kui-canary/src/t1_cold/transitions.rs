@@ -197,8 +197,14 @@ fn measure_switch(
 /// one line, so a warm switch costs little (target: ≤ 0.1 ms per first
 /// measure, so ≤ 0.2 ms for this frame).
 pub(super) fn first_bold_italic() -> ColdSample {
-    run_switch(
-        ColdTransition::FirstBoldItalic,
+    let (before, after) = bold_italic_bodies();
+    run_switch(ColdTransition::FirstBoldItalic, before, after)
+}
+
+/// One regular ledger line, then that line with a bold line and an italic
+/// line below it.
+fn bold_italic_bodies() -> (Body, Body) {
+    (
         Arc::new(|| ledger_body(1)),
         Arc::new(|| {
             Box::new(
@@ -245,12 +251,16 @@ fn icon_modal_body(icons: Arc<Vec<Arc<SymbolDocument>>>) -> Body {
 /// measured; target ≤ 3 ms). The icons are parsed before the span; their
 /// first raster is in the render.
 pub(super) fn first_icon_modal() -> Result<ColdSample> {
-    let icons = Arc::new(icon_corpus()?);
-    Ok(run_switch(
-        ColdTransition::FirstIconModal,
+    let (before, after) = icon_modal_bodies(Arc::new(icon_corpus()?));
+    Ok(run_switch(ColdTransition::FirstIconModal, before, after))
+}
+
+/// The ledger, then the ledger with the icon panel below it.
+fn icon_modal_bodies(icons: Arc<Vec<Arc<SymbolDocument>>>) -> (Body, Body) {
+    (
         Arc::new(|| ledger_body(LEDGER_LINES)),
         icon_modal_body(icons),
-    ))
+    )
 }
 
 /// The `n`th of 20,480 distinct CJK Unified Ideographs (U+4E00 to U+9DFF):
@@ -289,9 +299,13 @@ fn symbol_grid(strings: Vec<String>) -> Box<dyn AnyView> {
 /// give way to as many new CJK strings, which need a fallback face and new
 /// glyphs (5.8-6.2 ms at `7a1aa154`, measured; target ≤ 6.5 ms quiet).
 pub(super) fn cjk_symbol_switch(weights: &ReplicaWeights) -> ColdSample {
-    let count = weights.transition_strings;
-    run_switch(
-        ColdTransition::CjkSymbolSwitch,
+    let (before, after) = cjk_bodies(weights.transition_strings);
+    run_switch(ColdTransition::CjkSymbolSwitch, before, after)
+}
+
+/// `count` Latin symbol strings, then as many new CJK strings.
+fn cjk_bodies(count: usize) -> (Body, Body) {
+    (
         Arc::new(move || symbol_grid((0..count).map(|index| format!("AAPL {index:03}")).collect())),
         Arc::new(move || symbol_grid((0..count).map(cjk_string).collect())),
     )
@@ -377,12 +391,27 @@ mod tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
-    use kui::state::Observable;
+    use kui::style::{FontStyle, FontWeight};
+    use kui_test::PrimitiveSnapshot;
 
     use super::*;
-    use crate::census::harness_element_count;
-    use crate::icons::icon_corpus;
+    use crate::icons::{ICON_COUNT, icon_corpus};
     use crate::weights::ReplicaWeights;
+
+    /// What the warm frames of `bodies` draw, then what its switch frame draws.
+    fn switch_snapshots(
+        transition: ColdTransition,
+        (before, after): (Body, Body),
+    ) -> (PrimitiveSnapshot, PrimitiveSnapshot) {
+        let (mut cold, phase) = warm_switch(before, after);
+        let warm = cold.harness_mut().snapshot();
+        let _ = measure_switch(transition, &mut cold, &phase);
+        (warm, cold.harness_mut().snapshot())
+    }
+
+    fn is_cjk(text: &str) -> bool {
+        !text.is_empty() && text.chars().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
 
     #[test]
     fn first_charts_show_times_the_mount_and_the_first_frame() {
@@ -474,19 +503,51 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_modal_mounts_its_32_icons() {
+    fn the_font_switch_draws_one_bold_and_one_italic_line() {
+        let (warm, switched) =
+            switch_snapshots(ColdTransition::FirstBoldItalic, bold_italic_bodies());
+        let faces = |snapshot: &PrimitiveSnapshot| -> Vec<(FontWeight, FontStyle)> {
+            snapshot
+                .text_primitives()
+                .iter()
+                .map(|text| (text.style.weight, text.style.style))
+                .collect()
+        };
+        assert_eq!(
+            faces(&warm),
+            [(FontWeight::Normal, FontStyle::Normal)],
+            "one regular line before the switch"
+        );
+        assert_eq!(
+            faces(&switched),
+            [
+                (FontWeight::Normal, FontStyle::Normal),
+                (FontWeight::Bold, FontStyle::Normal),
+                (FontWeight::Normal, FontStyle::Italic),
+            ],
+            "the switch frame adds one bold and one italic line"
+        );
+    }
+
+    #[test]
+    fn the_icon_modal_draws_its_32_icons_in_the_switch_frame() {
         let icons = Arc::new(icon_corpus().expect("the corpus parses"));
-        let phase = Observable::new(false);
-        let mut cold = ColdRig::new().mount(switch_root(
-            phase.clone(),
-            Arc::new(|| ledger_body(LEDGER_LINES)),
-            icon_modal_body(icons),
-        ));
-        let _ = cold.frame(COLD_SCALE);
-        let before = harness_element_count(cold.harness_mut());
-        phase.set(true);
-        let _ = cold.frame(COLD_SCALE);
-        assert!(harness_element_count(cold.harness_mut()) >= before + 32);
+        let (warm, switched) =
+            switch_snapshots(ColdTransition::FirstIconModal, icon_modal_bodies(icons));
+        assert!(
+            warm.static_graphics().is_empty(),
+            "the warm ledger draws no icon"
+        );
+        let documents: HashSet<u64> = switched
+            .static_graphics()
+            .iter()
+            .map(|graphic| graphic.document.id())
+            .collect();
+        assert_eq!(
+            (switched.static_graphics().len(), documents.len()),
+            (ICON_COUNT, ICON_COUNT),
+            "the switch frame draws 32 distinct icons, so its render rasterizes 32"
+        );
         let sample = first_icon_modal().expect("the modal shows");
         assert_eq!(sample.transition, ColdTransition::FirstIconModal);
         assert!(sample.render_ns > 0);
@@ -495,17 +556,24 @@ mod tests {
     #[test]
     fn the_cjk_switch_shows_new_strings() {
         let weights = ReplicaWeights::default();
-        let strings: HashSet<String> = (0..weights.transition_strings).map(cjk_string).collect();
-        assert_eq!(
-            strings.len(),
-            weights.transition_strings,
-            "every string is new"
-        );
+        let count = weights.transition_strings;
+        let (warm, switched) = switch_snapshots(ColdTransition::CjkSymbolSwitch, cjk_bodies(count));
+        let latin = warm.texts();
+        assert_eq!(latin.len(), count, "the warm grid shows every string");
         assert!(
-            strings
-                .iter()
-                .all(|text| text.chars().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            latin.iter().all(|text| text.is_ascii()),
+            "the warm grid is Latin: {latin:?}"
+        );
+        let shown = switched.texts();
+        assert_eq!(shown.len(), count, "the switch frame shows every string");
+        assert!(
+            shown.iter().all(|text| is_cjk(text)),
             "every string is CJK, so the switch needs a fallback face"
+        );
+        assert_eq!(
+            shown.iter().collect::<HashSet<_>>().len(),
+            count,
+            "every string is new"
         );
         let sample = cjk_symbol_switch(&weights);
         assert_eq!(sample.transition, ColdTransition::CjkSymbolSwitch);
@@ -517,6 +585,23 @@ mod tests {
         let chars: HashSet<char> = (0..0x5000).map(cjk_char).collect();
         assert_eq!(chars.len(), 0x5000);
         assert!(chars.iter().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)));
+    }
+
+    #[test]
+    fn a_glyph_wall_draws_its_rows_at_the_atlas_size() {
+        let mut cold = ColdRig::new().mount(|| glyph_wall(1));
+        let _ = cold.frame(COLD_SCALE);
+        let rows: Vec<(String, f32)> = cold
+            .harness_mut()
+            .snapshot()
+            .text_primitives()
+            .iter()
+            .map(|text| (text.content.to_string(), text.style.font_size))
+            .collect();
+        let wall: Vec<(String, f32)> = (0..WALL_SIDE)
+            .map(|row| (wall_line(1, row), ATLAS_FONT_SIZE))
+            .collect();
+        assert_eq!(rows, wall, "every row of the wall, at the atlas size");
     }
 
     #[test]
