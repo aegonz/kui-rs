@@ -1807,6 +1807,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "wgpu",
 ]
 
 [[package]]
