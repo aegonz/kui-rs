@@ -21,6 +21,7 @@ use crate::report::{ColdSample, ColdTierReport};
 use crate::scene::{ColdTransition, SceneId};
 use crate::weights::ReplicaWeights;
 
+pub mod harness;
 mod transitions;
 
 /// The tag that starts the child's sample line on stdout.

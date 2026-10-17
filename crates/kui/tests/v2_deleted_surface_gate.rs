@@ -276,6 +276,11 @@ const DELETED: &[(&str, &str)] = &[
         "with_repaint_boundary_with_delta",
         "present-path: use with_repaint_boundary_slice",
     ),
+    // canary-tiers plan (V2): the replica font constant moved to scene.rs.
+    (
+        "CLIENT_APP_FONT",
+        "canary-tiers: use kui_canary::scene::REPLICA_FONT_FAMILY",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

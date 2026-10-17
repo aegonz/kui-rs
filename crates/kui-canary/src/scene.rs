@@ -19,6 +19,11 @@ pub fn frame_elapsed(frame: u64) -> Duration {
     FRAME_DT * u32::try_from(frame.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
+/// The replica windows' default font family: client-app's App default
+/// (`src/app/bootstrap.rs:50`). RS-05 lays text out in it, and T3 windows
+/// open with it.
+pub const REPLICA_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
+
 /// The eight V0 scenes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
