@@ -74,7 +74,8 @@ use crate::window::{
     WindowError, WindowHandle, WindowId, WindowInstancePolicy, WindowManager,
     WindowMonitorIdentity, WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize,
     WindowPosition, WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler,
-    WindowSessionId, WindowSessionState, clear_window_focus_state, set_current_window,
+    WindowSessionId, WindowSessionState, cache_display_info, clear_window_focus_state,
+    next_present_caps, reread_display_caps, set_current_window,
 };
 
 /// The user event that wakes the winit host (H01).
@@ -168,6 +169,11 @@ pub struct AppHandler {
     /// The OS activity flags this host last read (V1-D17); a new window is
     /// seeded from them.
     os_activity: Arc<OsActivityCell>,
+
+    /// Windows whose full-screen exit may complete with no window event
+    /// (Codex E-4): at most the windows in full screen on an Adaptive-Sync
+    /// external. Empty, and unallocated, otherwise.
+    full_screen_exits: Vec<winit::window::WindowId>,
 }
 
 struct PendingWindowOpen {
@@ -312,6 +318,7 @@ impl AppHandler {
             session_observer,
             shader_registry,
             os_activity,
+            full_screen_exits: Vec::new(),
         }
     }
 
@@ -385,6 +392,9 @@ impl AppHandler {
         );
         self.windows
             .insert(id, window.clone(), event_tx, accessibility_adapter);
+        // S-05, S-06: the display's caps go to the task, and its native
+        // period seeds the window's period below.
+        self.read_display(id);
 
         // The window's one wake transport (KUI v2 V1): the scheduler binding,
         // the render thread and the link thread all signal it.
@@ -403,22 +413,6 @@ impl AppHandler {
             event_loop,
         );
         container.set_accessibility_activation(a11y_active);
-
-        if let Some(info) = DisplayInfo::for_window(window.as_ref()) {
-            let safe_for_immediate = info.is_high_refresh_capable();
-            if let Some(entry) = self.windows.get(id) {
-                *entry.last_display_info.borrow_mut() = Some(info);
-                // Now that the window is placed on a screen, send the
-                // ground-truth display caps to the window task so the present
-                // mode is reconciled. `WindowSurface::new` had to pick a mode
-                // before placement (optimistic on macOS — see surface.rs), so
-                // this corrects it on the next frame. The event is buffered on
-                // the channel and drained by the task on startup.
-                let _ = entry
-                    .event_tx
-                    .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
-            }
-        }
 
         // Seed the window's OS activity flags; later changes arrive through
         // HostWake::OsActivity.
@@ -861,18 +855,42 @@ impl AppHandler {
     fn maybe_start_devtools(&self, _task: &mut WindowTask) {}
 }
 
-/// Compute the animation-frame interval for `window` from its current
-/// monitor's reported refresh rate.
+/// The animation-frame interval for `window`: the native period of the
+/// display it was last read on (S-06), else its monitor's refresh rate as
+/// winit reports it.
 ///
-/// Returns `None` if the window has no associated monitor (e.g.
-/// off-screen during a drag), if the monitor doesn't report a refresh
-/// rate, or if the reported rate is zero. Callers should keep using the
-/// previously-seeded interval in that case.
-fn animation_frame_interval_for_window(window: &Window) -> Option<std::time::Duration> {
-    window
-        .current_monitor()
-        .and_then(|m| m.refresh_rate_millihertz())
-        .and_then(frame_interval_from_millihertz)
+/// NSScreen's `minimumRefreshInterval` keeps a fractional rate exact, while
+/// winit's CVDisplayLink fallback truncates to whole Hz (59.94 Hz reads as
+/// 59 Hz). Off macOS the cached display's maximum is the highest video
+/// mode, not the current one, so winit's current rate stays first there.
+/// Returns `None` if nothing reports a rate (e.g. off-screen during a
+/// drag); callers keep the previously-seeded interval then.
+fn animation_frame_interval_for_window(
+    window: &Window,
+    display: &RefCell<Option<DisplayInfo>>,
+) -> Option<std::time::Duration> {
+    let screen = if cfg!(target_os = "macos") {
+        display
+            .borrow()
+            .as_ref()
+            .and_then(DisplayInfo::native_period)
+    } else {
+        None
+    };
+    preferred_frame_interval(screen, || {
+        window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+    })
+}
+
+/// The screen's period when known, else winit's millihertz reading, read
+/// only when needed.
+fn preferred_frame_interval(
+    screen: Option<std::time::Duration>,
+    winit_millihertz: impl FnOnce() -> Option<u32>,
+) -> Option<std::time::Duration> {
+    screen.or_else(|| winit_millihertz().and_then(frame_interval_from_millihertz))
 }
 
 /// Forward `interval` through `send` unless it is the one last delivered.
@@ -895,7 +913,9 @@ fn forward_frame_interval(
 
 /// Tell the window task its display's frame interval, if it changed.
 fn send_frame_interval_if_changed(entry: &WindowEntry) {
-    if let Some(interval) = animation_frame_interval_for_window(entry.window.as_ref()) {
+    if let Some(interval) =
+        animation_frame_interval_for_window(entry.window.as_ref(), &entry.last_display_info)
+    {
         forward_frame_interval(&entry.last_frame_interval, interval, |interval| {
             entry
                 .event_tx
@@ -913,15 +933,18 @@ fn send_frame_interval_if_changed(entry: &WindowEntry) {
 /// window's borrowed `WindowHandle`. A CV source comes with a display
 /// follower, which the window's entry keeps so that `window_event` moves
 /// its registration when the window changes display. The entry must
-/// already be in `windows`.
+/// already be in `windows`. The period is the display's native period,
+/// read into the entry by `AppHandler::read_display` just before (S-06).
 fn window_vsync(
     windows: &mut WindowManager,
     id: WindowId,
     window: &Window,
     wake: &Arc<WakeSlot>,
 ) -> (std::time::Duration, Box<dyn kui_frame::VsyncSource>) {
-    let period =
-        animation_frame_interval_for_window(window).unwrap_or(kui_frame::vsync::DEFAULT_PERIOD);
+    let period = windows
+        .get(id)
+        .and_then(|entry| animation_frame_interval_for_window(window, &entry.last_display_info))
+        .unwrap_or(kui_frame::vsync::DEFAULT_PERIOD);
     let sink: Arc<dyn kui_frame::LinkSink> = Arc::clone(wake) as Arc<dyn kui_frame::LinkSink>;
     let super::vsync_select::WindowVsync {
         source: vsync,
@@ -934,30 +957,55 @@ fn window_vsync(
     (period, vsync)
 }
 
-/// Log a `kui::display` event when the window's display capabilities have
-/// changed since the last call. Debounces monitor-cross events so we only
-/// emit a log line on actual capability changes rather than on every raw
-/// `Moved` event (which fires continuously during a drag).
-///
-/// Returns `Some(safe_for_immediate)` when capabilities changed and a
-/// `DisplayCapsChanged` event should be sent, or `None` when no change was
-/// detected (or `DisplayInfo::for_window` returned nothing).
-///
-/// Keeping the channel-send at the call site (rather than threading
-/// `event_tx` through here) keeps this function single-purpose —
-/// *detect and log* capability changes — and avoids threading a sender
-/// through a module-private helper. The caller uses the returned
-/// `Option<bool>` (Some only when the cached state actually flipped)
-/// to decide whether to emit `WindowEvent::DisplayCapsChanged`.
-fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>>) -> Option<bool> {
-    let new_info = DisplayInfo::for_window(window)?;
-    let changed = last.borrow().as_ref().is_none_or(|prev| prev != &new_info);
-    if changed {
-        let safe_for_immediate = new_info.is_high_refresh_capable();
-        *last.borrow_mut() = Some(new_info);
-        Some(safe_for_immediate)
-    } else {
-        None
+/// Re-read the window's display into `last`, and log a `kui::display` line
+/// when a field changed. `Moved` fires for every step of a drag, so an
+/// unchanged display logs nothing. The present-mode predicate is derived
+/// from the cache by [`sync_present_caps`] (S-05), and the period seed
+/// reads it too (S-06).
+fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>>) {
+    if let Some(info) = DisplayInfo::for_window(window)
+        && cache_display_info(last, info)
+        && let Some(info) = last.borrow().as_ref()
+    {
+        tracing::debug!(target: "kui::display", %info, "the window's display changed");
+    }
+}
+
+/// Send `DisplayCapsChanged` when the window's present-mode predicate
+/// changed (decision 30), from the cached `DisplayInfo` and a fresh
+/// `fullscreen()` read. Returns whether the window has just started to
+/// wait on a full-screen exit (Codex E-4), for the caller to pass to
+/// [`watch_full_screen_exit`].
+fn sync_present_caps(entry: &WindowEntry) -> bool {
+    let (send, started) = next_present_caps(
+        &entry.last_display_info,
+        &entry.present_caps,
+        entry.window.fullscreen().is_some(),
+    );
+    send_display_caps(entry, send);
+    started
+}
+
+/// Send a changed present-mode predicate to the window task.
+fn send_display_caps(entry: &WindowEntry, send: Option<bool>) {
+    if let Some(safe_for_immediate) = send {
+        let _ = entry
+            .event_tx
+            .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
+    }
+}
+
+/// Add `winit_id` to the windows whose full-screen exit `about_to_wait`
+/// re-reads, once. `watches_exit` can go true → false → true while the
+/// window is still listed (a resize reads windowed, then the window
+/// re-enters full screen before `about_to_wait` runs), so the push is
+/// guarded.
+fn watch_full_screen_exit(
+    full_screen_exits: &mut Vec<winit::window::WindowId>,
+    winit_id: winit::window::WindowId,
+) {
+    if !full_screen_exits.contains(&winit_id) {
+        full_screen_exits.push(winit_id);
     }
 }
 
@@ -1092,6 +1140,22 @@ impl ApplicationHandler<HostWake> for AppHandler {
     ///
     /// Handles app-level commands from the async runtime.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Codex E-4: winit clears full screen in windowDidExitFullScreen:
+        // with no window event, after the exit's last Resized. Re-read it
+        // here until it reads windowed, then re-send the predicate.
+        if !self.full_screen_exits.is_empty() {
+            let windows = &self.windows;
+            self.full_screen_exits.retain(|&winit_id| {
+                let Some(entry) = windows.get_entry_by_winit_id(winit_id) else {
+                    return false;
+                };
+                if entry.window.fullscreen().is_some() {
+                    return true;
+                }
+                sync_present_caps(entry);
+                false
+            });
+        }
         // Drain without re-arming; a pending wake then finds an empty queue.
         self.drain_commands(event_loop);
     }
@@ -1126,6 +1190,21 @@ impl AppHandler {
             let _ = entry
                 .event_tx
                 .send(os_activity_event(self.os_activity.load()));
+        }
+    }
+
+    /// Read a new window's display into its entry and send the present-mode
+    /// predicate it implies (S-05). It runs once the window is placed on a
+    /// screen and before its vsync source is built, which seeds the period
+    /// from the cached display (S-06). The event is buffered on the
+    /// window's channel and drained by the task on startup.
+    fn read_display(&mut self, id: WindowId) {
+        let Some(entry) = self.windows.get(id) else {
+            return;
+        };
+        log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
+        if sync_present_caps(entry) {
+            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
         }
     }
 
@@ -1196,6 +1275,31 @@ impl AppHandler {
                     .update_active_scene(session_id, active_scene_id);
                 self.notify_session_observer();
             }
+
+            AppCommand::NativePeriodChanged {
+                session_id,
+                native_period,
+            } => {
+                if let Ok(id) = self.session_window_id(session_id)
+                    && let Some(entry) = self.windows.get(id)
+                {
+                    tracing::debug!(
+                        target: "kui::display",
+                        ?native_period,
+                        "the link's native period changed: re-reading the display"
+                    );
+                    let (send, started) = reread_display_caps(
+                        DisplayInfo::for_window(entry.window.as_ref()),
+                        entry.window.fullscreen().is_some(),
+                        &entry.last_display_info,
+                        &entry.present_caps,
+                    );
+                    send_display_caps(entry, send);
+                    if started {
+                        watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
+                    }
+                }
+            }
         }
     }
 
@@ -1265,6 +1369,11 @@ impl AppHandler {
         }
         self.notify_session_observer();
         let _ = entry.event_tx.send(WindowEvent::Resized { geometry });
+        // Full-screen enter and exit resize the window, and full screen
+        // decides the predicate on an Adaptive-Sync external (S-05).
+        if sync_present_caps(entry) {
+            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
+        }
     }
 
     fn handle_scale_factor_changed(
@@ -1318,16 +1427,13 @@ impl AppHandler {
             .event_tx
             .send(WindowEvent::ScaleFactorChanged { geometry });
         // A scale-factor change almost always implies the window crossed
-        // onto a monitor with a different refresh rate — re-seed the
-        // animation frame-interval hint so timing-based components (text-field
-        // blink, animations) pace correctly on the new display.
+        // onto another monitor: refresh the display first, since the frame
+        // interval reads its native period (S-06), then re-send the
+        // present-mode predicate if it changed (S-05).
+        log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
         send_frame_interval_if_changed(entry);
-        if let Some(safe_for_immediate) =
-            log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info)
-        {
-            let _ = entry
-                .event_tx
-                .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
+        if sync_present_caps(entry) {
+            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
         }
     }
 
@@ -1388,22 +1494,16 @@ impl AppHandler {
             );
         }
         self.notify_session_observer();
-        // If the move took the window onto a monitor with a different
-        // refresh rate, the window task's frame interval is now stale.
-        // `Moved` fires for every step of a drag; only a changed interval
-        // is forwarded.
+        // If the move took the window onto another monitor, the window
+        // task's frame interval and present mode are now stale: refresh the
+        // display first, since the frame interval reads its native period
+        // (S-06), then re-send the present-mode predicate if it changed
+        // (S-05). `Moved` fires for every step of a drag; only a changed
+        // interval or predicate is forwarded.
+        log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
         send_frame_interval_if_changed(entry);
-        // Forward display capability changes for adaptive present-mode.
-        // `DisplayCapsChanged` coalesces on the queue so rapid drags across
-        // monitors collapse to the final state. The `safe_for_immediate` flag
-        // is only sent when the capability actually changed, so this is
-        // already debounced by `log_display_change_if_new`.
-        if let Some(safe_for_immediate) =
-            log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info)
-        {
-            let _ = entry
-                .event_tx
-                .send(WindowEvent::DisplayCapsChanged { safe_for_immediate });
+        if sync_present_caps(entry) {
+            watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
         }
     }
 
@@ -3049,6 +3149,37 @@ mod tests {
             (8_332..=8_334).contains(&micros),
             "expected ~8_333 µs, got {micros}"
         );
+    }
+
+    #[test]
+    fn frame_interval_for_240hz_is_4167_micros() {
+        let micros = frame_interval_from_millihertz(240_000)
+            .expect("240 Hz is valid")
+            .as_micros();
+        assert!(
+            (4_166..=4_167).contains(&micros),
+            "expected ~4_167 µs, got {micros}"
+        );
+    }
+
+    /// S-06: the screen's own period seeds the window, and winit's reading
+    /// is only the fallback. winit's CVDisplayLink fallback truncates to
+    /// whole Hz, so a 59.94 Hz mode reads as 59 Hz there.
+    #[test]
+    fn the_screen_period_seeds_the_frame_interval_before_winit() {
+        let ntsc = Duration::from_nanos(16_683_333);
+        assert_eq!(
+            preferred_frame_interval(Some(ntsc), || -> Option<u32> {
+                panic!("winit is not read when the screen reports a period")
+            }),
+            Some(ntsc)
+        );
+        assert_eq!(
+            preferred_frame_interval(None, || Some(120_000)),
+            frame_interval_from_millihertz(120_000)
+        );
+        assert_eq!(preferred_frame_interval(None, || Some(0)), None);
+        assert_eq!(preferred_frame_interval(None, || None), None);
     }
 
     #[test]
