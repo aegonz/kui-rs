@@ -213,6 +213,58 @@ mod metal {
         pub(crate) fn in_flight(&self) -> usize {
             self.in_flight.len()
         }
+
+        /// Enqueue a command buffer on the ring's queue without committing
+        /// it. `None` when the queue is not Metal (tests).
+        #[cfg(test)]
+        pub(crate) fn hold_queue(&self) -> Option<QueueHold> {
+            let queue = self.queue.as_ref()?;
+            autoreleasepool(|_| {
+                let buffer = queue.commandBuffer()?;
+                buffer.enqueue();
+                Some(QueueHold(buffer))
+            })
+        }
+
+        /// A ring on a queue that is not Metal: it commits nothing (tests).
+        #[cfg(test)]
+        pub(crate) fn without_queue() -> Self {
+            Self {
+                queue: None,
+                in_flight: VecDeque::with_capacity(IN_FLIGHT),
+                age: SampleAge::default(),
+            }
+        }
+
+        /// The cost each sentinel in flight measured, oldest first; `None`
+        /// for one that has not completed (tests).
+        #[cfg(test)]
+        pub(crate) fn costs_in_flight(&self) -> Vec<Option<Duration>> {
+            self.in_flight
+                .iter()
+                .map(|sentinel| {
+                    (sentinel.buffer.status() == MTLCommandBufferStatus::Completed).then(|| {
+                        Duration::from_nanos(
+                            secs_to_host_ns(sentinel.buffer.GPUEndTime())
+                                .saturating_sub(sentinel.submitted_ns),
+                        )
+                    })
+                })
+                .collect()
+        }
+    }
+
+    /// A command buffer enqueued and not committed. Metal runs a queue's
+    /// buffers in the order they were enqueued, so nothing committed after
+    /// it starts until it is committed, which dropping it does (tests).
+    #[cfg(test)]
+    pub(crate) struct QueueHold(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
+
+    #[cfg(test)]
+    impl Drop for QueueHold {
+        fn drop(&mut self) {
+            self.0.commit();
+        }
     }
 
     /// Commit one empty command buffer on wgpu's raw queue. `None` when
@@ -263,6 +315,11 @@ mod tests {
     use kui_frame::vsync::macos::host_time::host_now_ns;
 
     use super::*;
+
+    /// The headless Metal tests run one at a time, so that one's device and
+    /// polling do not land inside the other's fence readings.
+    #[cfg(target_os = "macos")]
+    static METAL_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn a_sample_is_fresh_until_four_polls_read_nothing() {
@@ -345,6 +402,9 @@ mod tests {
         const FENCE_LEAD: Duration = Duration::from_micros(500);
         const FENCE_LAG: Duration = Duration::from_millis(2);
 
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
@@ -426,6 +486,102 @@ mod tests {
                 fence_g + FENCE_LAG
             );
         }
+    }
+
+    /// A ring whose queue is not Metal commits no sentinel, so no sentinel
+    /// ever waits: it reports `Unmeasured` however long it runs, never
+    /// `Stale`. (A ring whose every sentinel ends in `Error`, or with a 0
+    /// `GPUEndTime`, empties the same way; no headless queue produces one.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ring_that_commits_nothing_stays_unmeasured() {
+        let mut ring = GpuCompletion::without_queue();
+        for poll in 0..2 * STALE_AFTER_FRAMES {
+            assert_eq!(
+                ring.after_present(GpuCompletion::submit_returned()),
+                GpuCostSample::Unmeasured,
+                "poll {poll}: nothing waits, so nothing says the GPU is behind"
+            );
+            assert_eq!(ring.in_flight(), 0);
+        }
+    }
+
+    /// Headless (no window): a command buffer enqueued and not committed
+    /// holds every buffer committed after it on the queue, since Metal runs
+    /// a queue's buffers in the order they were enqueued, so the ring's
+    /// sentinels wait as they would behind a slow GPU, with no GPU load.
+    /// The ring then holds at most [`IN_FLIGHT`] sentinels: a frame that
+    /// finds it full commits none. It reports `Stale` from the
+    /// [`STALE_AFTER_FRAMES`]-th poll on; the first poll comes before any
+    /// sentinel exists, so by then the first sentinel has waited one poll
+    /// fewer. Once the hold is committed and every sentinel has finished,
+    /// one poll pops them all and reports the newest one's cost.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ring_ahead_of_the_gpu_keeps_its_cap_and_reports_the_newest_sentinel() {
+        const FRAMES: usize = 2 * IN_FLIGHT;
+        const WAIT: Duration = Duration::from_secs(5);
+        // Between polls, so that the sentinels, which the hold releases
+        // together, measure costs a millisecond apart.
+        const FRAME_GAP: Duration = Duration::from_millis(1);
+
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_device, queue) = match metal_device() {
+            Ok(pair) => pair,
+            Err(reason) => {
+                eprintln!("gpu_completion Metal test skipped: {reason}");
+                return;
+            }
+        };
+        let mut ring = GpuCompletion::new(&queue);
+        let hold = ring.hold_queue().expect("the queue is Metal");
+        let mut reports = Vec::with_capacity(FRAMES);
+        let mut in_flight = Vec::with_capacity(FRAMES);
+        for _ in 0..FRAMES {
+            reports.push(ring.after_present(GpuCompletion::submit_returned()));
+            in_flight.push(ring.in_flight());
+            std::thread::sleep(FRAME_GAP);
+        }
+        let capped: Vec<usize> = (1..=FRAMES).map(|frame| frame.min(IN_FLIGHT)).collect();
+        assert_eq!(
+            in_flight, capped,
+            "one sentinel per frame until the ring holds IN_FLIGHT, then none"
+        );
+        let stale_from = STALE_AFTER_FRAMES as usize - 1;
+        for (poll, report) in reports.iter().enumerate() {
+            let expected = if poll >= stale_from {
+                GpuCostSample::Stale
+            } else {
+                GpuCostSample::Unmeasured
+            };
+            assert_eq!(*report, expected, "poll {poll}, with the GPU behind");
+        }
+
+        drop(hold);
+        let deadline = std::time::Instant::now() + WAIT;
+        while !ring.settled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sentinels complete"
+            );
+            std::thread::yield_now();
+        }
+        let costs = ring.costs_in_flight();
+        assert_eq!(costs.len(), IN_FLIGHT);
+        let oldest = costs[0].expect("the oldest sentinel completed");
+        let newest = costs[IN_FLIGHT - 1].expect("the newest sentinel completed");
+        assert_ne!(
+            oldest, newest,
+            "the sentinels' costs must differ for the report to name one: {costs:?}"
+        );
+        assert_eq!(
+            ring.after_present(GpuCompletion::submit_returned()),
+            GpuCostSample::Fresh(newest),
+            "one poll pops every finished sentinel and reports the newest: {costs:?}"
+        );
+        assert_eq!(ring.in_flight(), 1, "only this poll's own sentinel is left");
     }
 
     #[cfg(target_os = "macos")]
