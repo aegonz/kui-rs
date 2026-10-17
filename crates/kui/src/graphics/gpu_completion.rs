@@ -14,11 +14,11 @@
 //! At most [`IN_FLIGHT`] sentinels stay retained, and each frame polls them:
 //! one `status` read each, with no completed handler, no block, no lock,
 //! and no allocation of KUI's after the ring's first (Metal allocates each
-//! sentinel, as it does wgpu's own command buffers). Reaching the raw queue
-//! to commit a sentinel takes wgpu-core's uncontended registry read lock
-//! once per frame (`wgpu::Queue::as_hal`). A frame's cost is reported by a
-//! later frame's poll. What the ring knows is a [`GpuCostSample`]; the
-//! window task turns it into the late latch's g.
+//! sentinel, as it does wgpu's own command buffers). The ring retains wgpu's
+//! raw Metal queue once, when it is built, so a frame reaches the queue
+//! without wgpu-core's registry lock (`wgpu::Queue::as_hal`). A frame's cost
+//! is reported by a later frame's poll. What the ring knows is a
+//! [`GpuCostSample`]; the window task turns it into the late latch's g.
 
 use std::time::Duration;
 
@@ -95,6 +95,7 @@ mod metal {
     use std::time::Duration;
 
     use kui_frame::vsync::macos::host_time::{host_now_ns, secs_to_host_ns};
+    use objc2_06::Message;
     use objc2_06::rc::{Retained, autoreleasepool};
     use objc2_06::runtime::ProtocolObject;
     use objc2_metal_03::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
@@ -110,6 +111,9 @@ mod metal {
 
     /// One surface's sentinel ring.
     pub(crate) struct GpuCompletion {
+        /// wgpu's raw Metal queue, retained once; `None` when the queue is
+        /// not Metal, and then the ring commits nothing.
+        queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
         in_flight: VecDeque<Sentinel>,
         age: SampleAge,
     }
@@ -118,8 +122,10 @@ mod metal {
     // `status` and `GPUEndTime` from them, then releases them. Metal command
     // buffers may be queried and released on any thread; wgpu-hal asserts
     // the same for its own (`wgpu-hal-30.0.0/src/metal/mod.rs:1381`,
-    // `unsafe impl Send for CommandBuffer`). The ring belongs to one
-    // `WindowSurface`, which one render thread owns.
+    // `unsafe impl Send for CommandBuffer`). The retained queue is `Send`
+    // and `Sync` already: objc2-metal declares `MTLCommandQueue: Send +
+    // Sync`. The ring belongs to one `WindowSurface`, which one render
+    // thread owns.
     // The allow: `Retained<ProtocolObject<dyn MTLCommandBuffer>>` is not
     // `Send`, so clippy's denied nursery lint fires on this impl, as it does
     // for the same shape at `kui-frame/src/vsync/macos/view_link.rs:212`.
@@ -127,9 +133,16 @@ mod metal {
     unsafe impl Send for GpuCompletion {}
 
     impl GpuCompletion {
-        /// An empty ring; its one allocation happens here.
-        pub(crate) fn new() -> Self {
+        /// An empty ring on `queue`; its one allocation happens here.
+        pub(crate) fn new(queue: &wgpu::Queue) -> Self {
+            // SAFETY: `as_hal` asks that the raw queue is not destroyed. The
+            // ring only retains it (one more reference, independent of the
+            // guard), never destroys it, and only creates and commits empty
+            // command buffers on it (see `commit_sentinel`).
+            let queue =
+                unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }.map(|hal| hal.as_raw().retain());
             Self {
+                queue,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
             }
@@ -143,17 +156,14 @@ mod metal {
         /// After a frame's present: read the sentinels that completed, then
         /// commit this frame's. Returns what the ring knows of the GPU's
         /// time ([`GpuCostSample`]).
-        pub(crate) fn after_present(
-            &mut self,
-            queue: &wgpu::Queue,
-            submitted_ns: u64,
-        ) -> GpuCostSample {
+        pub(crate) fn after_present(&mut self, submitted_ns: u64) -> GpuCostSample {
             let sample = self.poll();
             // Read before this frame's sentinel joins: only an older
             // sentinel still waiting says the GPU is behind.
             let waiting = !self.in_flight.is_empty();
             let cost = self.age.observe(sample, waiting);
             if self.in_flight.len() < IN_FLIGHT
+                && let Some(queue) = &self.queue
                 && let Some(buffer) = commit_sentinel(queue)
             {
                 self.in_flight.push_back(Sentinel {
@@ -205,22 +215,20 @@ mod metal {
         }
     }
 
-    /// Commit one empty command buffer on wgpu's queue. `None` when the
-    /// queue is not Metal.
+    /// Commit one empty command buffer on wgpu's raw queue. `None` when
+    /// Metal gives no buffer.
+    ///
+    /// The buffer records no encoder and no resource, so wgpu's resource
+    /// tracking is not bypassed, and wgpu-hal commits its own internal
+    /// buffers on this queue the same way
+    /// (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). As in wgpu-hal, the
+    /// messages run inside an autorelease pool; the buffer returned is
+    /// retained, so it outlives the pool.
     fn commit_sentinel(
-        queue: &wgpu::Queue,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
     ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        // SAFETY: the raw queue is wgpu's own, used only to create and commit
-        // one empty command buffer: it records no encoder and no resource,
-        // so wgpu's resource tracking is not bypassed, and wgpu-hal commits
-        // its own internal buffers on this queue the same way
-        // (`wgpu-hal-30.0.0/src/metal/mod.rs:625-627`). Committed after the
-        // frame's submit and present, it runs after them. As in wgpu-hal,
-        // the messages run inside an autorelease pool; the buffer returned
-        // is retained, so it outlives the pool.
-        autoreleasepool(|_| unsafe {
-            let hal_queue = queue.as_hal::<wgpu::hal::api::Metal>()?;
-            let buffer = hal_queue.as_raw().commandBuffer()?;
+        autoreleasepool(|_| {
+            let buffer = queue.commandBuffer()?;
             buffer.commit();
             Some(buffer)
         })
@@ -234,7 +242,7 @@ pub(crate) struct GpuCompletion;
 
 #[cfg(not(target_os = "macos"))]
 impl GpuCompletion {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(_queue: &wgpu::Queue) -> Self {
         Self
     }
 
@@ -242,11 +250,7 @@ impl GpuCompletion {
         0
     }
 
-    pub(crate) const fn after_present(
-        &mut self,
-        _queue: &wgpu::Queue,
-        _submitted_ns: u64,
-    ) -> GpuCostSample {
+    pub(crate) const fn after_present(&mut self, _submitted_ns: u64) -> GpuCostSample {
         GpuCostSample::Unmeasured
     }
 }
@@ -349,7 +353,7 @@ mod tests {
             }
         };
         let view = frame_target(&device);
-        let mut ring = GpuCompletion::new();
+        let mut ring = GpuCompletion::new(&queue);
         let mut costs = Vec::with_capacity(FRAMES);
         // Per frame, measured from its submit's return: when the CPU saw
         // the frame's fence, and when it saw the frame's sentinel finished.
@@ -358,7 +362,7 @@ mod tests {
         for frame in 0..FRAMES {
             queue.submit(std::iter::once(frame_commands(&device, &view)));
             let submitted = GpuCompletion::submit_returned();
-            costs.push(ring.after_present(&queue, submitted));
+            costs.push(ring.after_present(submitted));
             assert_eq!(
                 ring.in_flight(),
                 1,
