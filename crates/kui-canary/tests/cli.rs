@@ -77,7 +77,7 @@ fn list_prints_every_scene_script_and_transition() {
     ] {
         assert!(!line(built).contains(NOT_BUILT), "{built} marked unbuilt");
     }
-    for unbuilt in ["canary_table_100k", "table_wheel", "atlas_growth"] {
+    for unbuilt in ["canary_table_100k", "table_wheel"] {
         assert!(line(unbuilt).contains(NOT_BUILT), "{unbuilt} not marked");
     }
     assert!(
@@ -88,6 +88,12 @@ fn list_prints_every_scene_script_and_transition() {
         !line("cold_pipelines").contains(NOT_BUILT),
         "cold_pipelines is built"
     );
+    for transition in ["first_bold_italic", "atlas_growth"] {
+        assert!(
+            !line(transition).contains(NOT_BUILT),
+            "{transition} is built"
+        );
+    }
 }
 
 #[test]
@@ -214,21 +220,8 @@ fn t1_refuses_scenes_the_slim_canary_does_not_build() {
 }
 
 #[test]
-fn unbuilt_cold_transitions_and_t2_are_refused() {
-    let dir = scratch("cli-cold");
-    let cold = canary()
-        .args([
-            "t1-cold",
-            "--transition",
-            "cold_pipelines,cjk_symbol_switch",
-            "--runs",
-            "2",
-            "--out-dir",
-        ])
-        .arg(&dir)
-        .output()
-        .expect("run t1-cold");
-    assert_refused(&cold, "t1-cold cjk_symbol_switch");
+fn t2_is_refused() {
+    let dir = scratch("cli-t2");
     let t2 = canary()
         .args(["t2", "--out-dir"])
         .arg(&dir)
@@ -236,6 +229,24 @@ fn unbuilt_cold_transitions_and_t2_are_refused() {
         .expect("run t2");
     assert_refused(&t2, "t2");
     assert!(is_empty(&dir), "a refused tier wrote a report");
+}
+
+#[test]
+fn an_unknown_transition_refuses_the_selection() {
+    let dir = scratch("cli-cold-unknown");
+    let output = canary()
+        .args([
+            "t1-cold",
+            "--transition",
+            "cold_pipelines,warp_drive",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .output()
+        .expect("run t1-cold");
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("unknown transition `warp_drive`"));
+    assert!(is_empty(&dir), "no child ran");
 }
 
 #[test]
