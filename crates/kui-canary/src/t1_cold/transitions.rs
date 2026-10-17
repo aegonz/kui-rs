@@ -264,6 +264,7 @@ pub(super) fn cjk_symbol_switch(weights: &ReplicaWeights) -> ColdSample {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use kui::state::Observable;
 
@@ -296,6 +297,25 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_frame_shows_the_after_body() {
+        let built = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&built);
+        let sample = run_switch(
+            ColdTransition::FirstBoldItalic,
+            Arc::new(|| ledger_body(1)),
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                ledger_body(2)
+            }),
+        );
+        assert_eq!(sample.transition, ColdTransition::FirstBoldItalic);
+        assert!(
+            built.load(Ordering::Relaxed) > 0,
+            "the switch never built `after`: the phase did not flip"
+        );
+    }
+
+    #[test]
     fn the_icon_modal_mounts_its_32_icons() {
         let icons = Arc::new(icon_corpus().expect("the corpus parses"));
         let phase = Observable::new(false);
@@ -322,6 +342,12 @@ mod tests {
             strings.len(),
             weights.transition_strings,
             "every string is new"
+        );
+        assert!(
+            strings
+                .iter()
+                .all(|text| text.chars().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "every string is CJK, so the switch needs a fallback face"
         );
         let sample = cjk_symbol_switch(&weights);
         assert_eq!(sample.transition, ColdTransition::CjkSymbolSwitch);
