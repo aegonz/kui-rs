@@ -2336,4 +2336,71 @@ mod tests {
             GpuCostSample::Unmeasured
         );
     }
+
+    /// Both frame paths end in `submit_present`, the one frame submit, and
+    /// its outcome carries the sentinel ring's sample. The submit-return
+    /// instant is read before the present, the outcome's present-return
+    /// instant right after it, and the sentinel work after that. A
+    /// `WindowSurface` needs a window, so this reads the production source.
+    #[test]
+    fn both_frame_paths_present_through_submit_present_with_the_gpu_cost() {
+        let source = include_str!("surface.rs");
+        let production = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("surface.rs has a test module")];
+        assert_eq!(
+            production.matches("self.queue.submit(").count(),
+            2,
+            "the only submits are `submit_present` and the clear-only `render`"
+        );
+        assert_eq!(
+            production.matches("self.submit_present(").count(),
+            2,
+            "one call from each frame path"
+        );
+        for path in ["fn render_non_retained_frame(", "fn render_retained_frame("] {
+            assert!(
+                method_body(production, path)
+                    .trim_end()
+                    .ends_with("self.submit_present(frame, command_buffer, stamps)"),
+                "`{path}` ends in `submit_present`"
+            );
+        }
+        let body = method_body(production, "fn submit_present(");
+        let steps = [
+            "self.queue.submit(",
+            "stamps.mark_submitted();",
+            "GpuCompletion::submit_returned()",
+            "self.queue.present(frame);",
+            "SurfaceFrameOutcome::submitted(stamps)",
+            "self.gpu_completion.after_present(submitted_ns)",
+        ];
+        let at: Vec<usize> = steps
+            .iter()
+            .map(|step| {
+                body.find(step)
+                    .unwrap_or_else(|| panic!("`submit_present` has `{step}`"))
+            })
+            .collect();
+        assert!(
+            at.windows(2).all(|pair| pair[0] < pair[1]),
+            "`submit_present` runs {steps:?} in this order"
+        );
+        assert!(
+            body.trim_end().ends_with("outcome.with_gpu_cost(gpu_cost)"),
+            "the outcome carries the ring's sample"
+        );
+    }
+
+    /// The text of the `WindowSurface` method that `signature` starts, up to
+    /// its closing brace at the impl's indentation.
+    fn method_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("surface.rs has `{signature}`"));
+        let len = source[start..]
+            .find("\n    }\n")
+            .unwrap_or_else(|| panic!("`{signature}` ends"));
+        &source[start..start + len]
+    }
 }
