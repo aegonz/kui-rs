@@ -9,7 +9,7 @@ use kui::render::{ShaderRegistry, UnifiedRenderer};
 use kui::text::TextSystem;
 
 use super::{ColdProbe, ns};
-use crate::gpu::{TARGET_FORMAT, headless_gpu};
+use crate::gpu::{HeadlessGpu, TARGET_FORMAT, headless_gpu};
 use crate::report::ColdSample;
 use crate::scene::ColdTransition;
 
@@ -21,7 +21,17 @@ use crate::scene::ColdTransition;
 pub(super) fn cold_pipelines() -> Result<ColdSample> {
     let gpu = headless_gpu(false)?;
     let text_system = Arc::new(Mutex::new(TextSystem::new()));
-    let registry = ShaderRegistry::new();
+    Ok(build_pipelines(&gpu, text_system, &ShaderRegistry::new()))
+}
+
+/// The span of [`cold_pipelines`]: `UnifiedRenderer::new` on an open device.
+/// It takes the device and the text system already open, so nothing the
+/// caller does to open them can enter the reading.
+pub(super) fn build_pipelines(
+    gpu: &HeadlessGpu,
+    text_system: Arc<Mutex<TextSystem>>,
+    registry: &ShaderRegistry,
+) -> ColdSample {
     let probe = ColdProbe::start(ColdTransition::ColdPipelines);
     let started = Instant::now();
     let renderer = UnifiedRenderer::new(
@@ -29,9 +39,9 @@ pub(super) fn cold_pipelines() -> Result<ColdSample> {
         Arc::clone(&gpu.queue),
         TARGET_FORMAT,
         text_system,
-        &registry,
+        registry,
     );
     let render_ns = ns(started);
     drop(renderer);
-    Ok(probe.finish(0, render_ns))
+    probe.finish(0, render_ns)
 }

@@ -135,7 +135,13 @@ pub fn run_cold_tier(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use kui::render::ShaderRegistry;
+    use kui::text::TextSystem;
+
     use super::*;
+    use crate::gpu::headless_gpu;
 
     fn sample(transition: ColdTransition, total_ns: u64) -> ColdSample {
         ColdProbe::start(transition).finish(total_ns / 2, total_ns - total_ns / 2)
@@ -182,11 +188,27 @@ mod tests {
 
     #[test]
     fn cold_pipelines_times_the_pipeline_build_alone() {
+        // The device and the text system are open before the measured call,
+        // and its reading lies within the call, so neither is in the reading.
+        let gpu = headless_gpu(false).expect("a headless device");
+        let text_system = Arc::new(Mutex::new(TextSystem::new()));
+        let called = Instant::now();
+        let sample = transitions::build_pipelines(&gpu, text_system, &ShaderRegistry::new());
+        let call_ns = ns(called);
+        assert_eq!(sample.transition, ColdTransition::ColdPipelines);
+        assert_eq!(sample.ui_ns, 0, "no UI work in a pipeline build");
+        assert!(
+            sample.render_ns > 0 && sample.render_ns <= call_ns,
+            "{sample:?} outside a {call_ns} ns call"
+        );
+        assert_eq!(sample.total_ns, sample.render_ns);
+    }
+
+    #[test]
+    fn the_child_measures_cold_pipelines() {
         let sample = run_cold_child(ColdTransition::ColdPipelines, &ReplicaWeights::default())
             .expect("a headless device");
         assert_eq!(sample.transition, ColdTransition::ColdPipelines);
-        assert_eq!(sample.ui_ns, 0, "no UI work in a pipeline build");
         assert!(sample.render_ns > 0);
-        assert_eq!(sample.total_ns, sample.render_ns);
     }
 }
