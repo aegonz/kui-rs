@@ -737,7 +737,11 @@ impl TextFieldElement {
     }
 
     fn insert_text_at_caret(&mut self, text: &str) -> bool {
-        if text.is_empty() || text.chars().any(char::is_control) {
+        if text.is_empty()
+            || text
+                .chars()
+                .any(|c| c.is_control() || support::is_line_or_paragraph_separator(c))
+        {
             return false;
         }
 
