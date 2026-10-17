@@ -224,7 +224,9 @@ impl LinkSlotAccountant {
     /// of extrapolating from the last [`Self::anchor`]. The scheduler's
     /// numbering is kept: before the first anchor a tick does nothing, and a
     /// tick in the second half of an extrapolated slot starts the next one,
-    /// so tick jitter opens exactly one slot per tick.
+    /// so tick jitter opens exactly one slot per tick. A tick half a slot or
+    /// more before the anchor reports an earlier slot (a late callback whose
+    /// slot a produce already anchored past): it changes nothing.
     pub fn note_link_tick(&mut self, timestamp: Instant, period: Duration) {
         if !self.linked {
             return;
@@ -232,6 +234,9 @@ impl LinkSlotAccountant {
         let Some((anchor_at, _)) = self.anchor else {
             return;
         };
+        if anchor_at.saturating_duration_since(timestamp).as_nanos() * 2 >= self.period.as_nanos() {
+            return;
+        }
         let grid_index = self.slot_of(timestamp);
         let slot_ns = self.period.as_nanos();
         let offset = timestamp.saturating_duration_since(anchor_at).as_nanos() % slot_ns;
@@ -610,6 +615,55 @@ mod tests {
             assert_eq!(
                 accountant.note_produced(after(base, tick_us + 100)),
                 expected
+            );
+        }
+    }
+
+    /// A tick for an earlier slot than the anchor's (here V(4) after slot 5
+    /// was anchored), which a starved CoreVideo callback can deliver, would
+    /// saturate to the anchor's index and move the grid a slot ahead: slot
+    /// 6's frame would count in slot 7, slot 7's as a second frame there,
+    /// and slot 8, opened by demand on the moved grid, would close missed.
+    #[test]
+    fn a_tick_older_than_the_anchor_keeps_the_numbering() {
+        let base = Instant::now();
+        let mut accountant = LinkSlotAccountant::new(PERIOD);
+        accountant.anchor(kui_frame::SlotIndex(5), base, PERIOD);
+        accountant.note_demand(base, true);
+        let produced = accountant.note_produced(base);
+        accountant.note_presented(produced, after(base, 1_000));
+        accountant.note_link_tick(base - PERIOD, PERIOD);
+        accountant.note_demand(after(base, 10_000), true);
+        assert_eq!(accountant.note_produced(after(base, 10_100)), 6);
+        accountant.note_presented(6, after(base, 11_000));
+        accountant.note_demand(after(base, 20_000), true);
+        accountant.anchor(kui_frame::SlotIndex(7), after(base, 20_000), PERIOD);
+        let produced = accountant.note_produced(after(base, 20_100));
+        assert_eq!(produced, 7);
+        accountant.note_presented(produced, after(base, 21_000));
+        let counters = accountant.counters_at(after(base, 60_000));
+        assert_eq!(
+            (counters.slots_missed, counters.over_produced_frames),
+            (0, 0),
+            "{counters:?}"
+        );
+    }
+
+    /// The bound is half a slot: a tick 0.4 of a slot before the anchor is
+    /// jitter on the anchor's own vsync and re-phases the grid; one half a
+    /// slot or more before it (0.5, 0.6) reports the slot before and changes
+    /// nothing.
+    #[test]
+    fn only_a_tick_half_a_slot_before_the_anchor_is_ignored() {
+        let base = Instant::now();
+        for (before_us, slot) in [(4_000, 6), (5_000, 5), (6_000, 5)] {
+            let mut accountant = LinkSlotAccountant::new(PERIOD);
+            accountant.anchor(kui_frame::SlotIndex(5), base, PERIOD);
+            accountant.note_link_tick(base - Duration::from_micros(before_us), PERIOD);
+            assert_eq!(
+                accountant.note_produced(after(base, 6_100)),
+                slot,
+                "a tick {before_us} us before the anchor"
             );
         }
     }

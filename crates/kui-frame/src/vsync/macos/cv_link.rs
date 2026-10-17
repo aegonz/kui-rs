@@ -32,15 +32,24 @@
 //! (the deadline grid; a failed retarget leaves it on its old link), and
 //! the links already made keep serving the displays they take.
 //!
-//! Ticks anchor on `inOutputTime`'s vsync grid, with a 50 µs numerical
-//! tolerance (`latest_vsync_ns`). A tick's period is the stamps' nominal
-//! period (`stamp_period`), not a measured one. On a display whose measured
-//! grid differs from it, a tick's vsync and target are off by at most that
-//! difference for each period between the vsync and the output. The error
-//! does not grow while the link ticks, because the FrameScheduler re-anchors
-//! on every accepted tick; it adds up only over the slots the scheduler
-//! extrapolates without one, as while the link is stopped
-//! (`an_active_link_ticks_at_a_display_rate` prints both periods).
+//! Ticks anchor on `inOutputTime`'s vsync grid: V(k) is the grid vsync at
+//! or before the callback, with a 50 µs numerical tolerance
+//! (`latest_vsync_ns`), or the one before it when `inNow.videoTime` names
+//! that one (`frame_vsync_ns`). Measured on macOS 27 (the 120 Hz panel),
+//! V(k) is two periods before the output, V(k+1) = `inOutputTime − T` is
+//! an `NSScreen` display link's `targetTimestamp` within 10 µs, and the
+//! callback runs 0.50 to 0.74 T after V(k). Its tick is late by design
+//! (`TickArrival::Late`): a CV window's FrameScheduler starts each slot at
+//! its extrapolated V(k), and the tick only re-anchors the grid.
+//!
+//! A tick's period is the stamps' nominal period (`stamp_period`), not a
+//! measured one. On a display whose measured grid differs from it, a
+//! tick's vsync and target are off by at most that difference for each
+//! period between the vsync and the output. The error does not grow while
+//! the link ticks, because the FrameScheduler re-anchors on every accepted
+//! tick; it adds up only over the slots the scheduler extrapolates without
+//! one, as while the link is stopped (`an_active_link_ticks_at_a_display_rate`
+//! prints both periods).
 //!
 //! `CVDisplayLinkStart` and `CVDisplayLinkStop` run on a control thread of
 //! their own, `kui-cv-ctl` (`CvControl`), in the order asked for. They never
@@ -83,6 +92,8 @@ const CV_RETURN_ALLOCATION_FAILED: CvReturn = -6662;
 /// `kCVReturnDisplayLinkAlreadyRunning` (CoreVideo `CVReturn.h:72`): what
 /// `CVDisplayLinkStart` reports for a link that already runs (measured).
 const CV_RETURN_DISPLAY_LINK_ALREADY_RUNNING: CvReturn = -6671;
+/// `kCVTimeStampVideoTimeValid` (CoreVideo `CVBase.h:353`).
+const CV_VIDEO_TIME_VALID: u64 = 1 << 0;
 /// `kCVTimeStampHostTimeValid` (CoreVideo `CVBase.h`).
 const CV_HOST_TIME_VALID: u64 = 1 << 1;
 /// `kCVTimeStampVideoRefreshPeriodValid` (CoreVideo `CVBase.h`).
@@ -108,14 +119,19 @@ const CV_TIME_IS_INDEFINITE: i32 = 1 << 0;
 /// a frame is 50 µs. A quarter-period slack would promote a callback
 /// delayed by more than 3/4 of a period into the next, future, slot.
 ///
-/// Where `inNow.hostTime` is not a frame start, the tolerance does not come
-/// into play. Measured on macOS 27 (the 120 Hz panel): `inNow.hostTime` is
-/// the time the callback woke, about 1.3 to 1.5 periods before
-/// `inOutputTime`, while the two stamps' `videoTime`s are exactly 2 periods
-/// apart. V(k) is then the grid vsync two periods before the output, some
-/// 0.5 to 0.7 of a period before the callback: the frame start that
-/// `inNow.videoTime` names (`an_active_link_ticks_at_a_display_rate` prints
-/// each run's distance).
+/// Where `inNow.hostTime` is not a frame start, the tolerance has nothing
+/// to correct. Measured on macOS 27 (the 120 Hz panel): CoreVideo stamps
+/// `inNow`, host and video time, when the callback wakes, 1.26 to 1.50
+/// periods before `inOutputTime`, and the two stamps' `videoTime`s are
+/// exactly 2 periods apart; a wake the OS delays is stamped where it lands,
+/// and only `inOutputTime` is stale. V(k) is then the grid vsync two
+/// periods before the output, 0.50 to 0.74 T before the callback: the
+/// frame start that `inNow.videoTime` names. A wake within the tolerance
+/// before the next vsync would snap forward onto that vsync, which has not
+/// happened yet (seen once, 42 µs before it, on a callback thread a probe
+/// had starved); [`frame_vsync_ns`] keeps the frame `inNow.videoTime` names
+/// instead (`an_active_link_ticks_at_a_display_rate` checks the gap and
+/// prints each run's wake distance).
 const SNAP_TOLERANCE_NS: u64 = 50_000;
 
 /// `CVSMPTETime` (CoreVideo `CVBase.h`); kept only for the layout.
@@ -235,7 +251,13 @@ fn cv_time_period(time: CvTime) -> Option<Duration> {
 /// more than the tolerance after `now_ns` is never reported. On macOS 27
 /// `now_ns` measured as the callback's wake time instead (see
 /// [`SNAP_TOLERANCE_NS`]); the result is then the grid vsync before the
-/// callback.
+/// callback, which [`frame_vsync_ns`] checks against `inNow.videoTime`. A
+/// starved callback whose output already passed gets
+/// `output_ns − period_ns`, which can lie periods behind the callback. The
+/// FrameScheduler drops such a stale tick when it names no slot after its
+/// last tick's, and otherwise re-anchors its grid on it, which moves no slot
+/// start and gives no produced slot a second frame; kui's link-slot
+/// accountant ignores one half a slot or more before its anchor.
 fn latest_vsync_ns(output_ns: u64, now_ns: u64, period_ns: u64) -> u64 {
     let period_ns = period_ns.max(1);
     let periods = output_ns
@@ -246,21 +268,73 @@ fn latest_vsync_ns(output_ns: u64, now_ns: u64, period_ns: u64) -> u64 {
     output_ns.saturating_sub(periods.saturating_mul(period_ns))
 }
 
+/// The most periods between the frames `inNow` and `inOutputTime` name that
+/// [`frames_ahead`] believes. Measured on macOS 27: always 2.
+const MAX_FRAMES_AHEAD: u64 = 4;
+
+/// How many periods after the frame `inNow.videoTime` names the output's
+/// frame starts, when the stamps say so exactly.
+///
+/// A stamp's `videoTime` is the start of a frame (CVBase.h:317). Both
+/// stamps must flag it valid (`kCVTimeStampVideoTimeValid`) on one time
+/// scale, `inOutputTime` must flag its refresh period valid, and the gap
+/// must be a whole number of that period, 1 to [`MAX_FRAMES_AHEAD`]. On
+/// macOS 27 CoreVideo stamps `inNow` (host and video time) when the
+/// callback wakes, so the frame it names is the one the wake fell in.
+fn frames_ahead(now: &CvTimeStamp, output: &CvTimeStamp) -> Option<u64> {
+    let video = |stamp: &CvTimeStamp| stamp.flags & CV_VIDEO_TIME_VALID != 0;
+    if !video(now)
+        || !video(output)
+        || output.flags & CV_REFRESH_PERIOD_VALID == 0
+        || now.video_time_scale != output.video_time_scale
+        || output.video_time_scale <= 0
+        || output.video_refresh_period <= 0
+    {
+        return None;
+    }
+    let gap = output.video_time.checked_sub(now.video_time)?;
+    if gap % output.video_refresh_period != 0 {
+        return None;
+    }
+    let frames = u64::try_from(gap / output.video_refresh_period).ok()?;
+    (1..=MAX_FRAMES_AHEAD).contains(&frames).then_some(frames)
+}
+
+/// V(k) in host ns: the grid vsync at or before the callback
+/// ([`latest_vsync_ns`]), or the one before it when `inNow.videoTime` names
+/// that one (`frames` periods before the output, [`frames_ahead`]).
+///
+/// The grid floor snaps a wake up to [`SNAP_TOLERANCE_NS`] before a vsync
+/// forward onto it. Where `inNow.hostTime` is the wake time (macOS 27), a
+/// wake that close to a vsync still belongs to the frame before it, and its
+/// `videoTime` says so. Every other measured callback names the floor's own
+/// vsync. A named frame other than the floor's vsync or the one before it
+/// is not believed.
+fn frame_vsync_ns(output_ns: u64, now_ns: u64, period_ns: u64, frames: Option<u64>) -> u64 {
+    let floor = latest_vsync_ns(output_ns, now_ns, period_ns);
+    frames
+        .map(|frames| output_ns.saturating_sub(frames.saturating_mul(period_ns)))
+        .filter(|named| *named <= floor && named.saturating_add(period_ns) >= floor)
+        .unwrap_or(floor)
+}
+
 /// The tick for a callback at `now_ns` whose output vsync is `output_ns`
 /// (host ns), on a display with refresh period `period`.
 ///
 /// V(k) is the latest vsync on the output's grid at or before `now_ns`
-/// ([`latest_vsync_ns`]), and V(k+1) is one period later. With no valid
-/// output time, `now_ns` stands in for V(k).
+/// ([`latest_vsync_ns`]), or the one before when the stamps name it
+/// (`frames`, [`frame_vsync_ns`]), and V(k+1) is one period later. With no
+/// valid output time, `now_ns` stands in for V(k).
 fn tick_on_output_grid(
     clock: &HostClock,
     now_ns: u64,
     output_ns: Option<u64>,
+    frames: Option<u64>,
     period: Duration,
 ) -> LinkTick {
     let vsync_ns = output_ns.map_or(now_ns, |output_ns| {
         let period_ns = u64::try_from(period.as_nanos()).unwrap_or(u64::MAX);
-        latest_vsync_ns(output_ns, now_ns, period_ns)
+        frame_vsync_ns(output_ns, now_ns, period_ns, frames)
     });
     let timestamp = clock.to_instant(vsync_ns);
     LinkTick {
@@ -300,15 +374,17 @@ fn host_time_ns(stamp: &CvTimeStamp) -> Option<u64> {
 /// `inNow.hostTime` is on the grid when CoreVideo stamps it with the frame
 /// start, a whole number of periods before `inOutputTime`, the display time
 /// of a later frame. On macOS 27 it measured as the callback's wake time,
-/// 1.3 to 1.5 periods before `inOutputTime` ([`SNAP_TOLERANCE_NS`]), and
-/// V(k) is then the grid vsync before the callback. When
-/// `inOutputTime`'s host time is not flagged valid, `inNow.hostTime` stands
-/// in for V(k). When `inNow`'s own host time is not flagged valid, its
-/// field is not read (it can hold 0, which maps to the machine's boot): the
-/// callback is running now, so the current host time (`host_now_ns`) stands
-/// in for it. The period is `inOutputTime`'s `videoRefreshPeriod / videoTimeScale`
-/// when flagged valid, else `inNow`'s when flagged valid, else
-/// `native_fallback`, the link's nominal period.
+/// 1.26 to 1.50 periods before `inOutputTime` ([`SNAP_TOLERANCE_NS`]), and
+/// V(k) is then the grid vsync before the callback, the frame
+/// `inNow.videoTime` names ([`frame_vsync_ns`]). The callback runs 0.50 to
+/// 0.74 T after V(k), so `VsyncKind::tick_arrival` reports CV ticks as
+/// late. When `inOutputTime`'s host time is not flagged valid,
+/// `inNow.hostTime` stands in for V(k). When `inNow`'s own host time is not
+/// flagged valid, its field is not read (it can hold 0, which maps to the
+/// machine's boot): the callback is running now, so the current host time
+/// (`host_now_ns`) stands in for it. The period is `inOutputTime`'s
+/// `videoRefreshPeriod / videoTimeScale` when flagged valid, else `inNow`'s
+/// when flagged valid, else `native_fallback`, the link's nominal period.
 pub(crate) fn tick_from_cv(
     clock: &HostClock,
     now: &CvTimeStamp,
@@ -317,7 +393,13 @@ pub(crate) fn tick_from_cv(
 ) -> LinkTick {
     let period = stamp_period(now, output).unwrap_or(native_fallback);
     let now_ns = host_time_ns(now).unwrap_or_else(host_now_ns);
-    tick_on_output_grid(clock, now_ns, host_time_ns(output), period)
+    tick_on_output_grid(
+        clock,
+        now_ns,
+        host_time_ns(output),
+        frames_ahead(now, output),
+        period,
+    )
 }
 
 /// What one link's callback reads: allocated once per link, never freed.
@@ -1299,17 +1381,17 @@ mod tests {
 
     use super::{
         CV_HOST_TIME_VALID, CV_REFRESH_PERIOD_VALID, CV_RETURN_ALLOCATION_FAILED,
-        CV_TIME_IS_INDEFINITE, CoreVideo, CvBackend, CvControl, CvDisplayLink, CvLinkPtr,
-        CvRegistry, CvSmpteTime, CvTime, CvTimeStamp, MAX_LINKS, SNAP_TOLERANCE_NS, SourceContext,
-        cv_time_period, host_time_ns, latest_vsync_ns, refresh_period, stamp_period, tick_from_cv,
-        tick_on_output_grid,
+        CV_TIME_IS_INDEFINITE, CV_VIDEO_TIME_VALID, CoreVideo, CvBackend, CvControl, CvDisplayLink,
+        CvLinkPtr, CvRegistry, CvSmpteTime, CvTime, CvTimeStamp, MAX_LINKS, SNAP_TOLERANCE_NS,
+        SourceContext, cv_time_period, frame_vsync_ns, frames_ahead, host_time_ns, latest_vsync_ns,
+        refresh_period, stamp_period, tick_from_cv, tick_on_output_grid,
     };
     use crate::link_thread::LinkRunLoop;
     use crate::vsync::macos::host_time::{HostClock, mach_ticks_to_host_ns};
     use crate::vsync::{DEFAULT_PERIOD, LinkError};
     use crate::{
         ControlFlow, Decision, FrameScheduler, LinkSink, LinkTick, SchedulerConfig, SchedulerEvent,
-        StageBudgets, VsyncSource,
+        StageBudgets, VsyncKind, VsyncSource,
     };
 
     #[derive(Default)]
@@ -1627,14 +1709,22 @@ mod tests {
         assert_eq!(tick.target, base, "V(k+1) is the output time");
     }
 
+    /// The FrameScheduler of a window on this source, with the tick arrival
+    /// that `LinkThread::register` reads from the source's kind: `Late`.
+    fn cv_scheduler(period: Duration) -> FrameScheduler {
+        let mut scheduler = FrameScheduler::new(SchedulerConfig::for_period(period));
+        scheduler.set_tick_arrival(VsyncKind::CvDisplayLink.tick_arrival());
+        scheduler
+    }
+
     /// Feed a fresh 120 Hz scheduler the tick a callback at `now_ns`
     /// reports for an output at `OUTPUT_NS`, then a key press at `now_ns`,
     /// and step it there. Host ns `n` maps to `base + n`.
     fn step_after_callback(base: Instant, now_ns: u64) -> (FrameScheduler, Decision) {
         let period = Duration::from_nanos(PERIOD_120_HZ_NS);
         let clock = HostClock::from_pair(base, 0);
-        let tick = tick_on_output_grid(&clock, now_ns, Some(OUTPUT_NS), period);
-        let mut scheduler = FrameScheduler::new(SchedulerConfig::for_period(period));
+        let tick = tick_on_output_grid(&clock, now_ns, Some(OUTPUT_NS), None, period);
+        let mut scheduler = cv_scheduler(period);
         scheduler.observe(SchedulerEvent::Link(tick));
         let now = base + Duration::from_nanos(now_ns);
         scheduler.observe(SchedulerEvent::Input {
@@ -2601,7 +2691,7 @@ mod tests {
             6,
             "2 ticks from display 1, then 4 from display 2; none from display 1 after the move"
         );
-        let mut scheduler = FrameScheduler::new(SchedulerConfig::for_period(PERIOD_60_HZ));
+        let mut scheduler = cv_scheduler(PERIOD_60_HZ);
         for tick in ticks {
             scheduler.observe(SchedulerEvent::Link(tick));
         }
@@ -2665,7 +2755,7 @@ mod tests {
             6,
             "2 ticks from display 1, then 4 from display 2; none from display 1 after the move"
         );
-        let mut scheduler = FrameScheduler::new(SchedulerConfig::for_period(period_120));
+        let mut scheduler = cv_scheduler(period_120);
         for tick in ticks {
             scheduler.observe(SchedulerEvent::Link(tick));
         }
@@ -2707,7 +2797,7 @@ mod tests {
         let (sink, dyn_sink) = recording();
         let mut link = CvDisplayLink::register(registry, 1, dyn_sink).expect("registered");
         link.start();
-        let mut scheduler = FrameScheduler::new(SchedulerConfig::for_period(period_120));
+        let mut scheduler = cv_scheduler(period_120);
         scheduler.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
         // Hand the scheduler the ticks that reached the window since the
         // last call.
@@ -2743,14 +2833,14 @@ mod tests {
             .deliver(tick_at(last + period_120, period_120));
         feed(&mut scheduler);
         assert_eq!(sink.ticks().len(), 2, "the old link ticked the window");
-        // With no tick the next frame is paced from the old grid: a quarter
-        // of a period after the vsync the panel's link would have reported.
-        let backup = last + period_120 + period_120 / 4;
+        // With no tick the next frame is paced from the old grid: at the
+        // vsync the panel's link would have reported.
+        let next = last + period_120;
         assert_eq!(
             scheduler.step(last + Duration::from_millis(1)),
-            Decision::WaitUntil(backup)
+            Decision::WaitUntil(next)
         );
-        let Decision::Produce(frame) = scheduler.step(backup) else {
+        let Decision::Produce(frame) = scheduler.step(next) else {
             panic!("the animation stalled while no link ticked");
         };
         assert_eq!(
@@ -2801,7 +2891,7 @@ mod tests {
                 })
                 .collect();
             ticks.sort_by_key(|tick| tick.timestamp);
-            let mut scheduler = FrameScheduler::new(SchedulerConfig::for_period(period_120));
+            let mut scheduler = cv_scheduler(period_120);
             let mut changes = 0;
             for tick in ticks {
                 let before = scheduler.config().period;
@@ -2904,7 +2994,7 @@ mod tests {
         // clean grid: 2 at 60 Hz, then 5 at 120 Hz.
         let v = Instant::now();
         let mut at = v;
-        let mut scheduler = FrameScheduler::new(SchedulerConfig::for_period(period_60));
+        let mut scheduler = cv_scheduler(period_60);
         for tick in ticks {
             scheduler.observe(SchedulerEvent::Link(LinkTick {
                 timestamp: at,
@@ -3591,6 +3681,46 @@ mod tests {
         report
     }
 
+    /// Asserts that every callback's stamps name whole frames 1 to 4
+    /// periods apart ([`frames_ahead`]; 2 on every callback measured on
+    /// macOS 27), which a tick's V(k) is checked against
+    /// (`frame_vsync_ns`), and prints how long after its V(k) each callback
+    /// woke, in periods (measured on macOS 27: 0.50 to 0.74). A
+    /// FrameScheduler on this source therefore enters its slots at V(k)
+    /// and lets the tick only re-anchor them (`TickArrival::Late`).
+    fn check_frame_gaps(stamps: &[(CvTimeStamp, CvTimeStamp)]) {
+        let mut wakes = Vec::with_capacity(stamps.len());
+        for (now, output) in stamps {
+            let frames = frames_ahead(now, output);
+            assert!(
+                frames.is_some(),
+                "inNow videoTime {} and inOutputTime videoTime {} (scales {} / {}, period {}) \
+                 name no whole frame gap of 1 to 4",
+                now.video_time,
+                output.video_time,
+                now.video_time_scale,
+                output.video_time_scale,
+                output.video_refresh_period
+            );
+            let (Some(period), Some(now_ns), Some(output_ns)) = (
+                stamp_period(now, output),
+                host_time_ns(now),
+                host_time_ns(output),
+            ) else {
+                continue;
+            };
+            let period_ns = u64::try_from(period.as_nanos()).expect("a period in u64 ns");
+            let vsync_ns = frame_vsync_ns(output_ns, now_ns, period_ns, frames);
+            wakes.push((now_ns as f64 - vsync_ns as f64) / period_ns as f64);
+        }
+        eprintln!(
+            "  wake after V(k), periods (least / greatest over {}): {:.3} / {:.3}",
+            wakes.len(),
+            wakes.iter().copied().fold(f64::INFINITY, f64::min),
+            wakes.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        );
+    }
+
     #[test]
     #[ignore = "needs an awake display; run with --ignored on the owner's Mac"]
     fn creating_a_link_for_the_active_displays_succeeds() {
@@ -3877,6 +4007,7 @@ mod tests {
                 output.flags
             );
         }
+        check_frame_gaps(&stamps);
         drop(link);
         // A tick's period is the stamps' nominal period. Print it for each
         // attached display beside what was measured: the host time between
@@ -3918,6 +4049,7 @@ mod tests {
             );
             let stamps = context.stamps();
             let stamps = &stamps[..CALLBACKS.min(stamps.len())];
+            check_frame_gaps(stamps);
             eprintln!(
                 "display {display}: CVDisplayLinkGetActualOutputVideoRefreshPeriod {actual:.12} s, \
                  CVDisplayLinkGetNominalOutputVideoRefreshPeriod {link_nominal:?}\n{}",
@@ -4069,5 +4201,192 @@ mod tests {
              each parked link keeps a thread",
             LINKS + 1
         );
+    }
+
+    // Scripted stamps in this machine's host ticks.
+
+    /// Host ticks per second, and the 120 Hz panel's period in host ticks
+    /// (199 999 at 24 MHz, as the stamps measured on macOS 27).
+    fn tick_rate() -> (i32, u64) {
+        let per_sec =
+            1_000_000_000_000_000_000_u128 / u128::from(mach_ticks_to_host_ns(1_000_000_000));
+        let per_sec = u64::try_from(per_sec).unwrap();
+        (
+            i32::try_from(per_sec).unwrap(),
+            per_sec * 199_999 / 24_000_000,
+        )
+    }
+
+    /// A callback's stamps: the output at `out` host ticks; `inNow` stamped
+    /// `phase` periods after the vsync two periods before the output, and
+    /// naming the frame `gap` periods before the output's.
+    fn cv_stamps(out: u64, phase: f64, gap: i64) -> (CvTimeStamp, CvTimeStamp) {
+        let (scale, p) = tick_rate();
+        let flags = CV_VIDEO_TIME_VALID | CV_HOST_TIME_VALID | CV_REFRESH_PERIOD_VALID;
+        let stamp = |host: u64, video: i64| CvTimeStamp {
+            video_time_scale: scale,
+            video_time: video,
+            host_time: host,
+            video_refresh_period: i64::try_from(p).unwrap(),
+            flags,
+            ..CvTimeStamp::default()
+        };
+        let out_video = i64::try_from(out).unwrap();
+        let wake = (out as f64 - 2.0 * p as f64 + phase * p as f64) as u64;
+        (
+            stamp(wake, out_video - gap * i64::try_from(p).unwrap()),
+            stamp(out, out_video),
+        )
+    }
+
+    /// The tick the grid floor alone gives for these stamps.
+    fn floor_tick(clock: &HostClock, now: &CvTimeStamp, output: &CvTimeStamp) -> LinkTick {
+        let period = refresh_period(output).unwrap();
+        let period_ns = u64::try_from(period.as_nanos()).unwrap();
+        let at = clock.to_instant(latest_vsync_ns(
+            host_time_ns(output).unwrap(),
+            host_time_ns(now).unwrap(),
+            period_ns,
+        ));
+        LinkTick {
+            timestamp: at,
+            target: at + period,
+            period,
+        }
+    }
+
+    /// The output minus `n` periods, as an `Instant`.
+    fn before_output(clock: &HostClock, output: &CvTimeStamp, n: u64) -> Instant {
+        let period_ns = u64::try_from(refresh_period(output).unwrap().as_nanos()).unwrap();
+        clock.to_instant(host_time_ns(output).unwrap() - n * period_ns)
+    }
+
+    /// Every callback measured on macOS 27 woke 0.50 to 0.74 T after the
+    /// output's vsync minus 2 T, with a videoTime gap of exactly 2: the
+    /// named frame is the grid floor's, bit for bit.
+    #[test]
+    fn the_named_frame_is_the_grid_floor_on_every_measured_wake() {
+        let clock = HostClock::from_pair(Instant::now(), 0);
+        let (_, p) = tick_rate();
+        let out = 1_000 * p;
+        for step in 0..=245 {
+            let phase = 0.5 + f64::from(step) * 0.001;
+            let (now, output) = cv_stamps(out, phase, 2);
+            let tick = tick_from_cv(&clock, &now, &output, DEFAULT_PERIOD);
+            assert_eq!(tick, floor_tick(&clock, &now, &output), "phase {phase}");
+            assert_eq!(
+                tick.timestamp,
+                before_output(&clock, &output, 2),
+                "phase {phase}"
+            );
+        }
+    }
+
+    /// A wake the OS delayed past the next vsync is stamped where it woke
+    /// and names the frame it woke in (gap 1), as does the floor: the label
+    /// cannot keep the callback's own frame. The next callback repeats it,
+    /// and the scheduler drops that duplicate at no cost on a late link
+    /// (the scheduler's `a_late_wake_labelled_with_the_next_vsync_moves_no_start`).
+    #[test]
+    fn a_late_wake_is_labelled_by_the_vsync_it_woke_after() {
+        let clock = HostClock::from_pair(Instant::now(), 0);
+        let (_, p) = tick_rate();
+        let out = 1_000 * p;
+        for phase in [1.004, 1.1, 1.25, 1.65] {
+            let (now, output) = cv_stamps(out, phase, 1);
+            let tick = tick_from_cv(&clock, &now, &output, DEFAULT_PERIOD);
+            assert_eq!(tick, floor_tick(&clock, &now, &output), "phase {phase}");
+            assert_eq!(
+                tick.timestamp,
+                before_output(&clock, &output, 1),
+                "phase {phase}"
+            );
+        }
+    }
+
+    /// A wake 42 µs before the next vsync, as one starved callback measured
+    /// on macOS 27: the floor's 50 µs snap reports that vsync, after the
+    /// callback, and the next callback repeats it. `inNow.videoTime` names
+    /// the frame the wake fell in, and the tick reports that one.
+    #[test]
+    fn a_wake_just_before_a_vsync_reports_the_frame_its_video_time_names() {
+        let clock = HostClock::from_pair(Instant::now(), 0);
+        let (_, p) = tick_rate();
+        let out = 1_000 * p;
+        for phase in [0.995, 0.9945, 0.999] {
+            let (now, output) = cv_stamps(out, phase, 2);
+            assert_eq!(
+                floor_tick(&clock, &now, &output).timestamp,
+                before_output(&clock, &output, 1),
+                "phase {phase}: the floor snaps forward"
+            );
+            let tick = tick_from_cv(&clock, &now, &output, DEFAULT_PERIOD);
+            assert_eq!(
+                tick.timestamp,
+                before_output(&clock, &output, 2),
+                "phase {phase}"
+            );
+            assert_eq!(tick.target, tick.timestamp + tick.period);
+        }
+    }
+
+    /// Stamps that do not name a frame exactly, or name one other than the
+    /// floor's vsync or the one before it, leave the label on the floor.
+    /// The first stamps below are the snap edge's (a wake 0.995 T in,
+    /// naming the frame 2 periods back) with one thing wrong, so a check
+    /// that let one through would move its label a period back.
+    #[test]
+    fn without_a_believable_video_time_the_label_is_the_grid_floor() {
+        let clock = HostClock::from_pair(Instant::now(), 0);
+        let (_, p) = tick_rate();
+        let out = 1_000 * p;
+        let (now, output) = cv_stamps(out, 0.995, 2);
+        assert_eq!(frames_ahead(&now, &output), Some(2));
+        let mut cases = Vec::new();
+        let mut unflagged = now;
+        unflagged.flags &= !CV_VIDEO_TIME_VALID;
+        cases.push(("inNow's videoTime not flagged", unflagged, output, None));
+        let mut unflagged = output;
+        unflagged.flags &= !CV_VIDEO_TIME_VALID;
+        cases.push(("the output's videoTime not flagged", now, unflagged, None));
+        let mut no_period = output;
+        no_period.flags &= !CV_REFRESH_PERIOD_VALID;
+        cases.push(("output period not flagged", now, no_period, None));
+        let mut zero_period = output;
+        zero_period.video_refresh_period = 0;
+        cases.push(("a zero output period", now, zero_period, None));
+        let mut rescaled = now;
+        rescaled.video_time_scale += 1;
+        cases.push(("scales differ", rescaled, output, None));
+        let (mut unscaled_now, mut unscaled) = (now, output);
+        unscaled_now.video_time_scale = 0;
+        unscaled.video_time_scale = 0;
+        cases.push(("no time scale", unscaled_now, unscaled, None));
+        // One unit over 2 periods, which a truncating division reads as 2.
+        let mut fractional = now;
+        fractional.video_time -= 1;
+        cases.push(("not a whole number of periods", fractional, output, None));
+        for gap in [0, -4, 5] {
+            let (now, output) = cv_stamps(out, 0.995, gap);
+            cases.push(("gap outside 1 to 4", now, output, None));
+        }
+        // Believable gaps that put the named frame off the floor's vsync or
+        // the one before it: 3 periods back (a period too old), and 1 period
+        // back for a wake 0.7 T in (after the callback).
+        let (now, output) = cv_stamps(out, 0.995, 3);
+        cases.push(("named a period too old", now, output, Some(3)));
+        let (now, output) = cv_stamps(out, 0.7, 1);
+        cases.push(("named after the callback", now, output, Some(1)));
+        for (name, now, output, frames) in cases {
+            assert_eq!(frames_ahead(&now, &output), frames, "{name}");
+            let tick = tick_from_cv(&clock, &now, &output, DEFAULT_PERIOD);
+            let period_ns = u64::try_from(tick.period.as_nanos()).unwrap();
+            let floor = clock.to_instant(latest_vsync_ns(
+                host_time_ns(&output).unwrap(),
+                host_time_ns(&now).unwrap(),
+                period_ns,
+            ));
+            assert_eq!(tick.timestamp, floor, "{name}");
+        }
     }
 }

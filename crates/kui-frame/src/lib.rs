@@ -63,6 +63,6 @@ pub use latch::{
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, Presented, Produce, SchedulerConfig, SchedulerEvent,
 };
-pub use vsync::{DeadlineGrid, LinkSink, LinkTick, VsyncKind, VsyncSource};
+pub use vsync::{DeadlineGrid, LinkSink, LinkTick, TickArrival, VsyncKind, VsyncSource};
 #[cfg(feature = "testing")]
 pub use vsync::{LinkScript, ScriptedLink};
