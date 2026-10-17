@@ -241,7 +241,7 @@ impl UnifiedRenderer {
             bounds.size.height * scale_factor,
         );
         let origin =
-            self.position_shaped_text_in_bounds(&shaped_text, scaled_bounds, scaled_style.align);
+            Self::position_shaped_text_in_bounds(&shaped_text, scaled_bounds, scaled_style.align);
         let (base_x, base_y) =
             TextRasterizationPolicy::for_scale_factor(scale_factor).place_origin(origin);
 

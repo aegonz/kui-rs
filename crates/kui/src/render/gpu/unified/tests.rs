@@ -7412,6 +7412,91 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+// ---------- The text seam kui-test's oracle draws text through ----------
+
+/// `placed_text_glyphs` puts each glyph bitmap where `tessellate_text` puts
+/// that glyph's quad, so the oracle composites kui's glyphs where kui draws
+/// them. Plain, moved by a fraction of a pixel, scaled and wrapped onto a
+/// second line, at one and at two physical pixels to the logical one.
+#[test]
+fn placed_text_glyphs_match_the_tessellated_glyph_quads() {
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let text_of = |primitive: Primitive| match primitive {
+        Primitive::Text(text) => text,
+        _ => unreachable!("a text primitive"),
+    };
+    let style = crate::style::TextStyle::new()
+        .font_size(17.0)
+        .color(crate::style::Color::BLUE);
+    let plain = Primitive::text("Fg R", crate::layout::Point::new(2.25, 3.5), style);
+    let mut wrapped = text_of(plain.clone());
+    wrapped.max_width = Some(24.0);
+    let texts = [
+        (text_of(plain.clone()), 1),
+        (
+            text_of(plain.transformed(&crate::layout::Transform2D::translate(10.5, 4.25))),
+            1,
+        ),
+        (
+            text_of(plain.transformed(&crate::layout::Transform2D::scale_uniform(1.5))),
+            1,
+        ),
+        (wrapped, 2),
+    ];
+    let mut renderer = reference_renderer(&fixture);
+    for (which, (text, lines)) in texts.iter().enumerate() {
+        for scale in [1.0_f32, 2.0] {
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            renderer.tessellate_text(
+                text,
+                scale,
+                UnifiedVertex::NO_CLIP,
+                &mut vertices,
+                &mut indices,
+            );
+            let quads: Vec<[f32; 4]> = vertices
+                .chunks_exact(4)
+                .map(|quad| {
+                    [
+                        quad[0].position[0],
+                        quad[0].position[1],
+                        quad[3].position[0],
+                        quad[3].position[1],
+                    ]
+                })
+                .collect();
+            let (color, glyphs) = super::placed_text_glyphs(&renderer.text_system, text, scale);
+            let placed: Vec<[f32; 4]> = glyphs
+                .iter()
+                .map(|glyph| {
+                    [
+                        glyph.left as f32,
+                        glyph.top as f32,
+                        (glyph.left + glyph.raster.width as i32) as f32,
+                        (glyph.top + glyph.raster.height as i32) as f32,
+                    ]
+                })
+                .collect();
+            assert!(!placed.is_empty(), "text {which} at {scale}x places glyphs");
+            assert_eq!(placed, quads, "text {which} at {scale}x");
+            let baselines: std::collections::BTreeSet<i32> = glyphs
+                .iter()
+                .map(|glyph| glyph.top + glyph.raster.bearing_y)
+                .collect();
+            assert_eq!(
+                baselines.len(),
+                *lines,
+                "text {which} at {scale}x sets its glyphs on {lines} line(s)"
+            );
+            assert_eq!(color, crate::style::Color::BLUE);
+        }
+    }
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod population_measure;
