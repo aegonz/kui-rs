@@ -408,6 +408,14 @@ mod tests {
     /// device is the G-time spike's (`2bc9e333`); the frame is heavier than
     /// the spike's one clear, so that a sentinel reporting a near-zero
     /// constant falls outside the band.
+    ///
+    /// Only the clock-domain bound holds on every frame. The band is judged
+    /// on the median and on most frames, because the fence reading is a host
+    /// wake that load delays and the sentinel's GPU end is not: in the full
+    /// floor suite at `8dc32517`, 8 of 39 frames woke more than `FENCE_LEAD`
+    /// late (frame 0 by 7.6 ms) while the median lead stayed at 0.20 ms. A
+    /// sentinel that overlaps the frame or reports a constant moves the
+    /// median.
     #[cfg(target_os = "macos")]
     #[test]
     fn each_sentinel_agrees_with_a_blocking_fence_wait_on_a_metal_queue() {
@@ -487,6 +495,10 @@ mod tests {
             GpuCostSample::Unmeasured,
             "nothing is measured before the first frame"
         );
+        // Per measured frame, how far the fence wake trails the sentinel's
+        // end, in ns: positive when the sentinel ends first.
+        let mut leads = Vec::with_capacity(FRAMES - 1);
+        let mut outside = Vec::new();
         for (frame, cost) in costs.iter().enumerate().skip(1) {
             let measured = frame - 1;
             let GpuCostSample::Fresh(g) = *cost else {
@@ -500,13 +512,25 @@ mod tests {
                 g <= settled_g,
                 "frame {measured}: g {g:?} after the CPU saw the sentinel end at {settled_g:?}"
             );
-            assert!(
-                fence_g.saturating_sub(FENCE_LEAD) <= g && g <= fence_g + FENCE_LAG,
-                "frame {measured}: g {g:?} outside [{:?}, {:?}] around the fence wait {fence_g:?}",
-                fence_g.saturating_sub(FENCE_LEAD),
-                fence_g + FENCE_LAG
-            );
+            if g < fence_g.saturating_sub(FENCE_LEAD) || g > fence_g + FENCE_LAG {
+                outside.push(measured);
+            }
+            leads.push(fence_g.as_nanos() as i128 - g.as_nanos() as i128);
         }
+        leads.sort_unstable();
+        let median_lead = leads[leads.len() / 2];
+        assert!(
+            -(FENCE_LAG.as_nanos() as i128) <= median_lead
+                && median_lead <= FENCE_LEAD.as_nanos() as i128,
+            "the median sentinel ends {median_lead} ns before its fence wait, outside \
+             [-{FENCE_LAG:?}, {FENCE_LEAD:?}]"
+        );
+        assert!(
+            2 * outside.len() <= leads.len(),
+            "frames {outside:?} fall outside [fence - {FENCE_LEAD:?}, fence + {FENCE_LAG:?}]: \
+             more than half of {}",
+            leads.len()
+        );
     }
 
     /// A ring whose queue is not Metal commits no sentinel, so no sentinel
