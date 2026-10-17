@@ -18,11 +18,12 @@
 //! the sentinel ending after its frame; the frame's own GPU end is not
 //! measured. A sentinel that ends more than 0.5 ms (`FENCE_LEAD`) before
 //! that wake falls outside the band of
-//! `each_sentinel_agrees_with_a_blocking_fence_wait_on_a_metal_queue`,
-//! which fails once at least half of its sentinels do (a near-zero
-//! constant puts all of them there). A shorter overlap, or one on fewer
-//! than half the frames, goes unseen and reads g low by as much as it
-//! overlaps, which moves the latch too late.
+//! `sentinels_agree_with_a_blocking_fence_wait_on_a_metal_queue`, which
+//! fails once at least 30 of its 39 measured sentinels do (a near-zero
+//! constant puts there every frame whose fence wait exceeds `FENCE_LEAD`,
+//! and the test's frame is heavy enough that those are at least 30). A
+//! shorter overlap, or one on fewer frames, goes unseen and reads g low by
+//! as much as it overlaps, which moves the latch too late.
 //!
 //! At most [`IN_FLIGHT`] sentinels stay retained, and each frame polls them:
 //! one `status` read each, with no completed handler, no block, no lock,
@@ -395,11 +396,11 @@ mod tests {
         assert_eq!(age.current(false), GpuCostSample::Unmeasured);
     }
 
-    /// Headless (no window): on a Metal queue, each frame's sentinel
-    /// reports a GPU cost that agrees with a blocking fence wait on the same
-    /// frame. The fence reading is the host time when `device.poll(Wait)`
-    /// returned: wgpu-hal waits on a condvar that the frame's own completed
-    /// handler signals (`wgpu-hal-30.0.0/src/metal/mod.rs:737-756`,
+    /// Headless (no window): on a Metal queue, the sentinels report GPU
+    /// costs that agree with a blocking fence wait on the same frame. The
+    /// fence reading is the host time when `device.poll(Wait)` returned:
+    /// wgpu-hal waits on a condvar that the frame's own completed handler
+    /// signals (`wgpu-hal-30.0.0/src/metal/mod.rs:737-756`,
     /// `device.rs:2017-2051`). A sentinel that runs after the frame on the
     /// same queue has its `GPUEndTime` near that reading: earlier by the
     /// handler's and the wake's latency, later by at most the GPU's gap
@@ -411,22 +412,43 @@ mod tests {
     /// heavier than the spike's one clear, so that a sentinel reporting a
     /// near-zero constant falls outside the band.
     ///
-    /// Every frame must be `Fresh`, positive and no later than the host read
-    /// that saw its sentinel finished (the clock-domain bound, which load
-    /// cannot break). The band must hold on most frames (at least 20 of the
-    /// 39 measured), not on each, because the fence reading is a host wake
-    /// that load delays and the sentinel's GPU end is not. The floor suite at
-    /// `8dc32517` failed the per-frame band twice: in test-metrics-off 8 of
-    /// 39 fence wakes came more than `FENCE_LEAD` after the sentinel's end
-    /// (frame 0's by 7.6 ms), median lead 0.20 ms; in test-workspace 1 of 39
-    /// (frame 25's, by 0.82 ms), median 0.16 ms. A constant, or an overlap on
-    /// at least half the frames, fails. An overlap on fewer frames is not
-    /// seen: load and overlap both lengthen a frame's lead, and only a
-    /// GPU-side end time for the frame would tell them apart.
+    /// Every frame's sentinel must be `Fresh`, positive, no later than the
+    /// host read that saw it finished (the clock-domain bound) and no more
+    /// than `FENCE_LAG` after its frame's fence reading. CPU load cannot
+    /// break either bound, since it only delays host readings: a frame
+    /// crosses the second only when the GPU ends its sentinel late, which
+    /// reads g high and fires the latch early. In every run cited here the
+    /// sentinel ended before the fence's wake, by at least 31 µs.
+    ///
+    /// The `FENCE_LEAD` edge is judged on the frames with the shortest
+    /// leads: at least 10 of the 39 measured must be inside it. A late wake
+    /// looks like an overlap there, and load only lengthens a frame's lead,
+    /// so those frames are the readings that load touched least. The floor
+    /// suite at `8dc32517` failed this edge per frame twice: in
+    /// test-metrics-off 8 of 39 fence wakes came more than `FENCE_LEAD` after
+    /// the sentinel's end (frame 0's by 7.6 ms), median lead 0.20 ms; in
+    /// test-workspace 1 of 39 (frame 25's, by 0.82 ms), median 0.16 ms. Runs
+    /// of the workspace or kui lib suite, whose other tests run beside this
+    /// one, have put up to 15 of 39 outside (load 16, median lead 0.21 ms),
+    /// too close to the 20 at which a majority rule fails; runs of this test
+    /// alone, at most 2.
+    ///
+    /// A near-zero constant fails: the frame is heavy enough that at least
+    /// 30 of the measured fence waits exceed 2 × `FENCE_LEAD` (checked), and
+    /// such a constant puts each of them outside. So does an overlap of more
+    /// than about `FENCE_LEAD` on at least 30 of the 39 frames. A shorter
+    /// overlap, or one on fewer frames, is not seen: load and overlap both
+    /// lengthen a frame's lead, and only a GPU-side end time for the frame
+    /// would tell them apart.
     #[cfg(target_os = "macos")]
     #[test]
-    fn each_sentinel_agrees_with_a_blocking_fence_wait_on_a_metal_queue() {
+    fn sentinels_agree_with_a_blocking_fence_wait_on_a_metal_queue() {
         const FRAMES: usize = 40;
+        // Frames whose cost a later frame reports: all but the last.
+        const MEASURED: usize = FRAMES - 1;
+        // Measured frames that must be inside the band's `FENCE_LEAD` edge:
+        // more than a quarter (10 of 39).
+        const INSIDE: usize = MEASURED / 4 + 1;
         const WAIT: Duration = Duration::from_secs(5);
         // The band around the fence reading (estimates; the PR records the
         // measured gap from the printed series). FENCE_LEAD: the fence's
@@ -489,13 +511,19 @@ mod tests {
         eprintln!("gpu_completion headless sentinel g: {costs:?}");
         eprintln!("gpu_completion headless fence wait: {fence:?}");
 
-        let mut sorted = fence.clone();
-        sorted.sort_unstable();
-        let median_fence = sorted[FRAMES / 2];
+        // A constant at or under FENCE_LEAD puts outside the band every
+        // measured frame whose fence wait exceeds 2 × FENCE_LEAD, so more
+        // than MEASURED − INSIDE of them must, for such a constant to fail.
+        let heavy = fence[..MEASURED]
+            .iter()
+            .filter(|wait| **wait > 2 * FENCE_LEAD)
+            .count();
         assert!(
-            median_fence > 2 * FENCE_LEAD,
-            "the frame is too light to tell a sentinel from a constant (median fence \
-             wait {median_fence:?}); double PASSES"
+            heavy > MEASURED - INSIDE,
+            "the frame is too light to tell a sentinel from a constant: {heavy} of {MEASURED} \
+             fence waits exceed {:?}, not more than {}; double PASSES",
+            2 * FENCE_LEAD,
+            MEASURED - INSIDE
         );
         assert_eq!(
             costs[0],
@@ -504,7 +532,7 @@ mod tests {
         );
         // Per measured frame, how far the fence wake trails the sentinel's
         // end, in ns: positive when the sentinel ends first.
-        let mut leads = Vec::with_capacity(FRAMES - 1);
+        let mut leads = Vec::with_capacity(MEASURED);
         let mut outside = Vec::new();
         for (frame, cost) in costs.iter().enumerate().skip(1) {
             let measured = frame - 1;
@@ -519,28 +547,36 @@ mod tests {
                 g <= settled_g,
                 "frame {measured}: g {g:?} after the CPU saw the sentinel end at {settled_g:?}"
             );
-            if g < fence_g.saturating_sub(FENCE_LEAD) || g > fence_g + FENCE_LAG {
+            // A late wake moves the fence later, so load cannot put a frame
+            // past this edge; only a sentinel that the GPU ends late can.
+            assert!(
+                g <= fence_g + FENCE_LAG,
+                "frame {measured}: g {g:?} more than {FENCE_LAG:?} after its fence wait \
+                 {fence_g:?}"
+            );
+            if g < fence_g.saturating_sub(FENCE_LEAD) {
                 outside.push(measured);
             }
             leads.push(fence_g.as_nanos() as i128 - g.as_nanos() as i128);
         }
-        // Printed so each run records its margin. The median adds no check:
-        // the frames inside the band are a contiguous run of the sorted
-        // leads, so when they are most of the frames the median is one.
+        // Shown with a failure, or with `--show-output` or `--nocapture`:
+        // libtest drops a passing test's output, so a passing run records
+        // its margin only when it asks for one of them. The check below
+        // holds exactly when the INSIDE-th shortest lead is at most
+        // FENCE_LEAD, so that lead is the margin.
         leads.sort_unstable();
-        let median_lead_us = leads[leads.len() / 2] / 1_000;
+        let median_lead_us = leads[MEASURED / 2] / 1_000;
+        let judged_lead_us = leads[INSIDE - 1] / 1_000;
         eprintln!(
-            "gpu_completion headless band: {} of {} frames outside, \
-             median lead {median_lead_us} µs",
-            outside.len(),
-            leads.len()
+            "gpu_completion headless band: {} of {MEASURED} frames outside, median lead \
+             {median_lead_us} µs, {INSIDE}th-shortest lead {judged_lead_us} µs",
+            outside.len()
         );
         assert!(
-            2 * outside.len() < leads.len(),
-            "frames {outside:?} fall outside [fence - {FENCE_LEAD:?}, fence + {FENCE_LAG:?}]: \
-             {} of {}, not fewer than half (median lead {median_lead_us} µs)",
-            outside.len(),
-            leads.len()
+            MEASURED - outside.len() >= INSIDE,
+            "frames {outside:?} end more than {FENCE_LEAD:?} before their fence wait: {} of \
+             {MEASURED}, which leaves fewer than {INSIDE} inside (median lead {median_lead_us} µs)",
+            outside.len()
         );
     }
 
