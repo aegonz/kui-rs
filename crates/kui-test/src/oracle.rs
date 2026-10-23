@@ -695,8 +695,8 @@ mod tests {
     }
 
     /// A blur group whose clip lies past the frame's right edge shows
-    /// nothing. Its line, at x = 8.5, would mark columns 5 to 7 if the
-    /// group drew a layer from the clip outset by the blur's reach. What a
+    /// nothing. Its line, at x = 8.5, spreads a fringe band over columns 5
+    /// to 7, none of which the clip lets show, so none is marked. What a
     /// group clipped off the frame holds is not drawn, whether the group
     /// has an effect or not, so it is never unsupported.
     #[test]
