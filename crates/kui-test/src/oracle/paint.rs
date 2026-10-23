@@ -293,6 +293,9 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// A group within `clip` and its own clip. A group whose clip holds no
+    /// pixel shows nothing, whatever it holds, so it draws no layer, marks
+    /// no fringe and reports nothing it holds as unsupported.
     fn group(
         &mut self,
         canvas: &mut Canvas,
@@ -302,6 +305,9 @@ impl<'a> Painter<'a> {
         let clip = group
             .clip
             .map_or(clip, |rect| clip.intersect(self.clip_rect(rect)));
+        if clip.is_empty() {
+            return Ok(());
+        }
         match &group.effect {
             None => self.draw_all(canvas, &group.primitives, clip),
             Some(

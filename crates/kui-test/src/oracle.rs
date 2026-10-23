@@ -63,7 +63,8 @@ impl OracleRenderer {
     ///
     /// # Errors
     ///
-    /// [`OracleError::Unsupported`] for a primitive the oracle cannot draw.
+    /// [`OracleError::Unsupported`] for a primitive the oracle cannot draw,
+    /// unless it is in a group whose clip leaves it no pixel to draw on.
     pub fn render(
         &self,
         primitives: &[Primitive],
@@ -574,6 +575,38 @@ mod tests {
             PixelClass::Edge,
             "two rows past the clip, beyond the blur's reach"
         );
+    }
+
+    /// A blur group whose clip lies past the frame's right edge shows
+    /// nothing. Its line, at x = 8.5, would mark columns 5 to 7 if the
+    /// group drew a layer from the clip outset by the blur's reach. What
+    /// such a group holds is not drawn, so it is never unsupported.
+    #[test]
+    fn a_group_clipped_off_the_frame_draws_and_marks_nothing() {
+        let off_the_frame = Rect::from_xywh(10.0, 0.0, 2.0, 8.0);
+        let line = Primitive::line(
+            Point::new(8.5, 0.0),
+            Point::new(8.5, 8.0),
+            Stroke::new(Color::BLACK, 1.0),
+        );
+        let group = GroupPrimitive::with_primitives(vec![line])
+            .clip(off_the_frame)
+            .effect(GroupEffect::Blur(1.0));
+        let frame = render(&[Primitive::Group(group)], 8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(pixel(&frame, x, y), CLEAR, "({x}, {y})");
+                assert_eq!(frame.class_at(x, y), PixelClass::Interior, "({x}, {y})");
+            }
+        }
+
+        let shadow = Primitive::Shadow(ShadowPrimitive::new(
+            Rect::from_xywh(2.0, 2.0, 4.0, 4.0),
+            CornerRadii::ZERO,
+            Shadow::new(0.0, 0.0, 4.0, Color::BLACK),
+        ));
+        let hidden = Primitive::clipped_group(vec![shadow], off_the_frame);
+        assert_eq!(unsupported(&hidden), None);
     }
 
     #[test]
