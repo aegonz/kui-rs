@@ -309,15 +309,19 @@ mod tests {
 
     #[test]
     fn a_mask_keeps_what_lies_under_its_alpha() {
-        let mut content = Canvas::new(PixelRect::frame(2, 1));
-        content.store(0, 0, [1.0; 4]);
-        content.store(1, 0, [1.0; 4]);
-        let mut mask = Canvas::new(PixelRect::frame(2, 1));
+        let mut content = Canvas::new(PixelRect::frame(3, 1));
+        for x in 0..3 {
+            content.store(x, 0, [1.0; 4]);
+        }
+        let mut mask = Canvas::new(PixelRect::frame(3, 1));
         mask.store(0, 0, [1.0; 4]);
+        // Black at half alpha: the mask's alpha counts, not its colour.
+        mask.store(2, 0, [0.0, 0.0, 0.0, 0.5]);
         content.multiply_by_alpha_of(&mask);
         let image = content.to_image();
         assert_eq!(image.get_pixel(0, 0).0, [255; 4]);
         assert_eq!(image.get_pixel(1, 0).0, [0; 4]);
+        assert_eq!(image.get_pixel(2, 0).0, [188, 188, 188, 128]);
     }
 
     #[test]
