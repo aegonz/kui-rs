@@ -3,8 +3,8 @@
 //! Provides font loading, text shaping, glyph rasterization, and the
 //! CPU-side caches that feed the unified GPU renderer's atlas.
 //!
-//! The live render path is `TextSystem`, `ShapedTextCache` (shaped text,
-//! looked up by layout, damage and render under one `TextKey`), and
+//! The live render path is `TextSystem`, `ShapedTextCache` (shaped text
+//! that layout, damage and render look up by `TextKey`), and
 //! `GlyphRasterCache` (per-glyph bitmap cache, queried before swash
 //! rasterization). The GPU atlas itself lives in
 //! `render::gpu::unified_atlas::UnifiedAtlas`.

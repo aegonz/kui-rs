@@ -1,9 +1,11 @@
 //! One canonical text key and one shaped-text cache for layout, damage
 //! and render (PERF-23, G11).
 //!
-//! Layout, damage and render all look text up under one key in one cache,
-//! so a changed string is shaped once a frame, not once per pass (MR-10),
-//! and a 1 px resize reshapes no label that fits.
+//! Layout, damage and render look text up in this one cache. Layout and
+//! damage key at scale 1, render at the primitive's effective scale (the
+//! display's scale times its transform's), so a changed string is shaped
+//! once a frame at scale 1, not once per pass (MR-10), and once more at any
+//! other scale. A 1 px resize reshapes no label that fits.
 //!
 //! [`TextKey`] hashes every input that changes a shape: content, family,
 //! exact font size and letter spacing at the shaping scale, line height,
