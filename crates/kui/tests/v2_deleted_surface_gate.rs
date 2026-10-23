@@ -336,6 +336,10 @@ const DELETED: &[(&str, &str)] = &[
         "scaled_text_style_and_width",
         "TX3: shape_cached scales on a miss only",
     ),
+    (
+        "max_width_key_lane",
+        "TX3: WidthKey::for_request is the one width lane",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
