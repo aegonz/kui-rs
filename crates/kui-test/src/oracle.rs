@@ -616,7 +616,10 @@ mod tests {
 
     /// A clip hides a line's fringe with the line, so the pixels past the
     /// clip are compared. Inside a blur the fringe spreads past the clip
-    /// by the kernel's reach, one pixel here, and no further.
+    /// by the kernel's reach, one pixel here, and no further. A blur under
+    /// a clip is composited within that clip, so its spread fringe stops
+    /// there, unless a blur around the clip spreads it on by its reach;
+    /// a line drawn after such a blur is not held to its clip.
     #[test]
     fn a_line_s_fringe_is_marked_only_where_its_clip_lets_it_show() {
         let line = |y: f32| {
@@ -651,6 +654,43 @@ mod tests {
             frame.class_at(3, 4),
             PixelClass::Edge,
             "two rows past the clip, beyond the blur's reach"
+        );
+
+        let under_a_clip = || {
+            Primitive::clipped_group(
+                vec![Primitive::blur_group(vec![line(4.0)], 1.0)],
+                rows_0_to_2,
+            )
+        };
+        let frame = render(&[under_a_clip(), line(9.0)], 8, 12);
+        let rows: Vec<PixelClass> = (1..6).map(|y| frame.class_at(3, y)).collect();
+        assert_eq!(
+            rows,
+            [
+                PixelClass::Fringe,
+                PixelClass::Fringe,
+                PixelClass::Edge,
+                PixelClass::Interior,
+                PixelClass::Interior,
+            ],
+            "rows 1 to 5: the spread fringe inside the clip, nothing of it past"
+        );
+        assert_eq!(
+            frame.class_at(3, 7),
+            PixelClass::Fringe,
+            "the later line's fringe, past the blur's clip"
+        );
+
+        let frame = render(&[Primitive::blur_group(vec![under_a_clip()], 1.0)], 8, 8);
+        assert_eq!(
+            frame.class_at(3, 3),
+            PixelClass::Fringe,
+            "one row past the clip, where the outer blur carries the composite"
+        );
+        assert_eq!(
+            frame.class_at(3, 4),
+            PixelClass::Edge,
+            "two rows past the clip, beyond the outer blur's reach"
         );
     }
 

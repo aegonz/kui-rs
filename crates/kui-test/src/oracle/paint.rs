@@ -39,6 +39,10 @@ pub(super) struct Painter<'a> {
     fringe: &'a mut [bool],
     /// How far the blurs a primitive is drawn inside spread it.
     fringe_spread: f32,
+    /// Where those blurs can carry a line's fringe into the frame: the
+    /// frame, cut by each one's composite clip outset by the spread of
+    /// the blurs it is drawn inside.
+    fringe_within: PixelRect,
 }
 
 impl<'a> Painter<'a> {
@@ -54,6 +58,7 @@ impl<'a> Painter<'a> {
             frame,
             fringe,
             fringe_spread: 0.0,
+            fringe_within: frame,
         }
     }
 
@@ -188,7 +193,8 @@ impl<'a> Painter<'a> {
         mark_line_fringe(
             self.fringe,
             self.frame,
-            clip.outset(self.fringe_spread.ceil() as i32),
+            clip.outset(self.fringe_spread.ceil() as i32)
+                .intersect(self.fringe_within),
             from,
             to,
             width / 2.0,
@@ -346,7 +352,8 @@ impl<'a> Painter<'a> {
     }
 
     /// A blur group: its children on a layer that reaches as far past the
-    /// clip as the blur does, blurred, then composited within the clip.
+    /// clip as the blur does, blurred, then composited within the clip, so
+    /// no fringe it spreads shows past the clip.
     fn blur_group(
         &mut self,
         canvas: &mut Canvas,
@@ -360,10 +367,12 @@ impl<'a> Painter<'a> {
         }
         let physical_radius = radius * self.scale;
         let reach = blur::reach(physical_radius);
-        let saved = self.fringe_spread;
+        let (spread, within) = (self.fringe_spread, self.fringe_within);
+        self.fringe_within = within.intersect(clip.outset(spread.ceil() as i32));
         self.fringe_spread += reach as f32;
         let layer = self.layer(clip.outset(reach + 1), primitives);
-        self.fringe_spread = saved;
+        self.fringe_spread = spread;
+        self.fringe_within = within;
         let blurred = blur::gaussian(&layer?, physical_radius);
         canvas.composite(&blurred, clip);
         Ok(())

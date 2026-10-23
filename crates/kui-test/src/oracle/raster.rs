@@ -209,8 +209,9 @@ pub(super) fn stroke_path(path: &Path, width: f32, stroke: &Stroke) -> Option<Pa
 /// the stroke, since the blur mixes the fringe into it.
 ///
 /// Only pixels in `within` are marked: the line's clip, outset by
-/// `spread`. A clip hides the fringe with the line, so kui draws nothing
-/// of either past it.
+/// `spread`, and no further than the clips the blurs around it are
+/// composited within. A clip hides the fringe with the line, so kui draws
+/// nothing of either past it.
 pub(super) fn mark_line_fringe(
     fringe: &mut [bool],
     frame: PixelRect,
