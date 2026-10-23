@@ -12,8 +12,11 @@
 #![allow(dead_code)]
 
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use kui::component::layout::HStackElement;
+use kui::component::{BuildContext, RebuildOutcome};
 use kui::damage::DamageRegion;
 use kui::incremental_oracle::{self, FrameDamage, PrimitiveDamage};
 use kui::layout::VerticalAlignment;
@@ -328,23 +331,19 @@ fn watchlist(live: Live) -> impl View {
     .fill_height()
 }
 
-/// One watchlist row: label, the row's own price scope, a memoized badge
-/// and a hoverable button. Every third row is a repaint boundary.
+/// One watchlist row: label, a memoized quote cell (the row's own price
+/// scope and a memoized badge), and a hoverable button. Every third row is a
+/// repaint boundary.
 fn row_view(row: &RowHandle, theme: &OracleTheme) -> DynView {
-    let price = row.price.clone();
     let id = row.id;
     let content = HStack::new((
         TextView::new(row.label.clone()).color(theme.text),
         Spacer::new(),
-        Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
-            let theme = theme_of(cx);
-            let cents = cx.read(&price);
-            let color = if cents >= 0 { theme.up } else { theme.down };
-            TextView::new(format_price(cents)).color(color)
-        }),
-        RectView::filled(badge_color(id))
-            .size(8.0 + (id % 3) as f32 * 4.0, 8.0)
-            .memo(),
+        Quote {
+            id,
+            price: row.price.clone(),
+        }
+        .memo(),
         Button::text("Buy"),
     ))
     .spacing(6.0)
@@ -355,6 +354,66 @@ fn row_view(row: &RowHandle, theme: &OracleTheme) -> DynView {
         DynView::new(Box::new(content.repaint_boundary()))
     } else {
         DynView::new(Box::new(content))
+    }
+}
+
+/// A row's quote cell: its price scope and its badge, in a `.memo()`.
+///
+/// Equal by row id: a row keeps its price observable for life, and the
+/// badge depends on the id alone. A price write marks only the price scope,
+/// so the reconciler reaches the `Memo` through a dirty path under an equal
+/// view: the memo's equal skip with a dirty inner, which reconciles the
+/// price and dirty-skips the badge. That is the skip a real app reaches most
+/// (a reactive leaf inside a memoized row); with the recompute-on-hit checks
+/// on, `Memo::recompute_skip` forces the whole cell through reconcile after
+/// it (A5).
+#[derive(Clone)]
+struct Quote {
+    id: u64,
+    price: Observable<i64>,
+}
+
+impl PartialEq for Quote {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Quote {
+    fn stack(&self) -> HStack<(impl View, Memo<RectView>)> {
+        let price = self.price.clone();
+        HStack::new((
+            Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
+                let theme = theme_of(cx);
+                let cents = cx.read(&price);
+                let color = if cents >= 0 { theme.up } else { theme.down };
+                TextView::new(format_price(cents)).color(color)
+            }),
+            RectView::filled(badge_color(self.id))
+                .size(8.0 + (self.id % 3) as f32 * 4.0, 8.0)
+                .memo(),
+        ))
+        .spacing(6.0)
+    }
+}
+
+impl View for Quote {
+    type Element = HStackElement;
+
+    fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+        self.stack().build(ctx)
+    }
+
+    fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        self.stack().rebuild(element, ctx)
+    }
+
+    fn rebuild_outcome(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut BuildContext,
+    ) -> RebuildOutcome {
+        self.stack().rebuild_outcome(element, ctx)
     }
 }
 
@@ -423,6 +482,16 @@ pub fn build_harness(model: &Model) -> (Harness, Live) {
     (h, live)
 }
 
+/// The instant every oracle harness's virtual clock starts at: one per
+/// process, so every harness of a run, incremental or fresh, starts its
+/// clock at the same instant rather than at the wall-clock time it was
+/// built. Only durations from it then reach a frame, and a replay of a
+/// seed drives the same clock readings as the run that failed.
+pub fn clock_anchor() -> Instant {
+    static ANCHOR: OnceLock<Instant> = OnceLock::new();
+    *ANCHOR.get_or_init(Instant::now)
+}
+
 fn build_unsettled_harness(model: &Model) -> (Harness, Live) {
     let live = Live::from_model(model);
     let view_live = live.clone();
@@ -430,6 +499,7 @@ fn build_unsettled_harness(model: &Model) -> (Harness, Live) {
         .size(model.window.0, model.window.1)
         .deterministic_font()
         .record_dispatch(false)
+        .clock_start(clock_anchor())
         .build(move || Box::new(oracle_view(view_live)));
     h.container_mut().set_theme_controller(live.theme.erased());
     (h, live)
@@ -507,6 +577,26 @@ pub fn scroll_offset(h: &mut Harness) -> ScrollOffset {
         .scroll_offset()
 }
 
+/// About where the watchlist lies for `model`, from the model alone: right
+/// of the sidebar, left of the details panel when it shows, below the
+/// header (about 40 px) and above the status line (28 px). Wheel scrolls
+/// and most pointer moves aim here. It need not be exact; what matters is
+/// that it reads no harness, so a seed names one operation sequence however
+/// many harnesses run and whatever their layouts.
+pub fn scroll_area(model: &Model) -> Rect {
+    const HEADER: f32 = 40.0;
+    const STATUS: f32 = 28.0;
+    const DETAILS: f32 = 150.0;
+    let left = model.sidebar_width;
+    let right = model.window.0 - if model.show_details { DETAILS } else { 0.0 };
+    let top = HEADER;
+    let bottom = model.window.1 - STATUS;
+    Rect::new(
+        Point::new(left, top),
+        Size::new((right - left).max(1.0), (bottom - top).max(1.0)),
+    )
+}
+
 /// The watchlist's window rect.
 pub fn scroll_rect(h: &mut Harness) -> Rect {
     let container = h.container_mut();
@@ -553,8 +643,11 @@ pub enum Op {
         width: f32,
         height: f32,
     },
+    /// A wheel sample of `dy` px at `(x, y)`.
     Scroll {
         dy: f64,
+        x: f32,
+        y: f32,
     },
     Pointer {
         x: f32,
@@ -569,15 +662,18 @@ pub enum Op {
 }
 
 impl Op {
-    /// A random operation that is valid for `model`. `scroll_area` is where a
-    /// wheel lands and where most pointer moves go, so they meet the rows.
+    /// A random operation that is valid for `model`. A wheel lands at the
+    /// centre of [`scroll_area`] and most pointer moves go inside it, so they
+    /// meet the rows. Only the model and `rng` are read, so a seed names one
+    /// sequence whichever harnesses run.
     ///
     /// `with_sidebar` adds sidebar-width changes to the mix. They trigger F-9
     /// (a stale placement under a layout-cache hit, see
     /// `layout_spare_entry_hit_keeps_stale_placement.rs`), so the default
     /// runs leave them out until that is fixed: most seeds would otherwise
     /// stop at their first width change and test nothing after it.
-    pub fn random(model: &Model, scroll_area: Rect, with_sidebar: bool, rng: &mut Rng) -> Self {
+    pub fn random(model: &Model, with_sidebar: bool, rng: &mut Rng) -> Self {
+        let scroll_area = scroll_area(model);
         let weights: [(u8, usize); 13] = [
             (0, 18),
             (1, 6),
@@ -651,6 +747,8 @@ impl Op {
             },
             9 => Self::Scroll {
                 dy: f64::from(rng.range_f32(-260.0, 260.0).round()),
+                x: scroll_area.center().x.round(),
+                y: scroll_area.center().y.round(),
             },
             10 => {
                 let (x, y) = if rng.chance(75) {
@@ -686,14 +784,27 @@ impl Op {
     /// Whether the frame that applies this operation must already be the
     /// final one. These operations start no animation and arm no timer, so a
     /// window presents that frame and, being idle, nothing after it: it must
-    /// equal a fresh build and leave no work for a next frame. A wheel
-    /// scroll (the scrollbar's fade), a pointer move (the scrollbar's hover
-    /// expansion) and a theme switch are compared once they settle.
+    /// equal a fresh build and leave no work for a next frame. A theme
+    /// switch is one of them: `ThemeController::set_mode` asks for a
+    /// `Rebuild` frame, whose `ViewContainer::rebuild` installs the theme,
+    /// reconciles the whole tree and lays it all out in that frame. A wheel
+    /// scroll (the scrollbar fades in and out) and a pointer move (the
+    /// scrollbar's hover expansion and fade) are compared once they settle;
+    /// a wheel scroll also gets the weaker first-frame check of
+    /// [`Self::scroll_first_frame`].
     pub fn final_in_one_frame(&self) -> bool {
-        !matches!(
-            self,
-            Self::Scroll { .. } | Self::Pointer { .. } | Self::Theme { .. }
-        )
+        !matches!(self, Self::Scroll { .. } | Self::Pointer { .. })
+    }
+
+    /// Whether the frame that applies this operation gets the wheel
+    /// scroll's first-frame check: that frame already shows the scroll
+    /// offset the operation settles at, lays everything out as a fresh
+    /// build at that offset does, and draws what the fresh build draws
+    /// except inside the scroll view's scrollbars (which fade in) and the
+    /// rects of the elements that lost or gained hover under the still
+    /// pointer.
+    pub fn scroll_first_frame(&self) -> bool {
+        matches!(self, Self::Scroll { .. })
     }
 
     /// Apply this operation to `model` (the plain-data state).
@@ -757,22 +868,22 @@ impl Op {
             }
             Self::SidebarWidth(width) => live.sidebar_width.set(*width),
             Self::Resize { width, height } => h.resize(*width, *height),
-            Self::Scroll { dy } => {
-                let area = scroll_rect(h);
-                let center = area.center();
-                h.scroll(0.0, *dy, center.x, center.y);
+            // Input is dispatched without the harness's own pumps: the
+            // oracle renders every frame the input causes through
+            // `Driven::pump`, so each one has its damage checked.
+            Self::Scroll { dy, x, y } => {
+                let _ = h.scroll_unpumped(0.0, *dy, *x, *y);
             }
-            Self::Pointer { x, y } => h.move_mouse(*x, *y),
-            Self::Theme { dark } => {
-                live.theme.set_mode(if *dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                });
-                // The theme wakes the host through its redraw signal; the
-                // harness pumps a rebuild only for tree or registry dirt.
-                h.container_mut().rebuild();
+            Self::Pointer { x, y } => {
+                let _ = h.move_mouse_unpumped(*x, *y);
             }
+            // The controller asks for a `Rebuild` frame through its redraw
+            // signal, and the frame that fires it installs the theme.
+            Self::Theme { dark } => live.theme.set_mode(if *dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }),
             Self::Details { show } => live.show_details.set(*show),
         }
     }
@@ -1103,6 +1214,10 @@ pub struct Driven {
     /// The last frame the harness rendered, and the damage computed for it.
     pub last: Option<Drawn>,
     pub last_damage: Option<DamageRegion>,
+    /// Frames the harness had rendered before it was handed to
+    /// [`Driven::new`] (0 for the oracle's harnesses, which are built
+    /// unsettled; a planted-defect test hands over a settled one).
+    pub frames_before: u64,
     pub frames: u64,
     pub damage_checked: u64,
     pub moved_replays: u64,
@@ -1121,12 +1236,14 @@ impl Driven {
     pub fn new(harness: Harness) -> Self {
         let measurer = measurer_of(&harness);
         let damage = FrameDamage::new(measurer.clone());
+        let frames_before = harness.frames_rendered();
         let mut driven = Self {
             harness,
             damage,
             measurer,
             last: None,
             last_damage: None,
+            frames_before,
             frames: 0,
             damage_checked: 0,
             moved_replays: 0,
@@ -1136,12 +1253,20 @@ impl Driven {
     }
 
     /// Pump one frame, check its damage, and keep it as the last frame.
-    /// Panics if the damage misses a change.
+    /// Panics if the damage misses a change, or if the harness rendered a
+    /// frame since the last one this method rendered: every frame must go
+    /// through here, so none escapes the damage check.
     pub fn pump(&mut self) {
+        self.assert_every_frame_driven();
         let viewport = self.harness.container_mut().size();
         let damage = &mut self.damage;
         let measurer = &self.measurer;
+        // The recompute checks cover kui's frame, not the oracle's own
+        // measuring of it: keep them off from the end of the render (where
+        // `inspect` runs) to the end of the damage check.
+        let checks = incremental_oracle::recompute_on_hit();
         let (drawn, region) = self.harness.pump_with(|recorded| {
+            incremental_oracle::set_recompute_on_hit(false);
             let drawn = Drawn::from_recorded(recorded, measurer);
             let region = damage.diff(recorded, viewport);
             (drawn, region)
@@ -1152,10 +1277,25 @@ impl Driven {
                 Err(problem) => panic!("A5 damage check, frame {}: {problem}", self.frames),
             }
         }
+        incremental_oracle::set_recompute_on_hit(checks);
         self.frames += 1;
         self.moved_replays += drawn.moved_replays;
         self.last = Some(drawn);
         self.last_damage = Some(region);
+    }
+
+    /// Panics unless every frame the harness rendered since [`Self::new`]
+    /// went through [`Self::pump`] (a helper that pumps internally would
+    /// render frames the damage check never sees).
+    pub fn assert_every_frame_driven(&self) {
+        let rendered = self.harness.frames_rendered() - self.frames_before;
+        assert_eq!(
+            rendered, self.frames,
+            "A5: the harness rendered {rendered} frames since the oracle took it over, the \
+             oracle drove {}: a frame was rendered outside Driven::pump, so its damage was \
+             never checked",
+            self.frames,
+        );
     }
 
     /// Work the container has left for a next frame: a rebuild, a layout,
@@ -1176,17 +1316,26 @@ impl Driven {
         })
     }
 
-    /// `Harness::pump_until_idle`, with every frame through [`Self::pump`].
+    /// `Harness::pump_until_idle`, with every frame through [`Self::pump`],
+    /// and one more reason to pump: a wake due now (a lane request such as a
+    /// scrollbar's attributed relayout, which marks nothing dirty but makes
+    /// a window render the next slot). So the frames rendered are the ones a
+    /// window renders, in order, not a subsequence of them.
     pub fn pump_until_idle(&mut self) {
         const FRAME_TICK: Duration = Duration::from_millis(16);
         const MAX_ITERATIONS: u32 = 256;
         let mut iterations = 0_u32;
         loop {
             let container = self.harness.container_mut();
+            let scheduler = container.scheduler();
+            let wake_due = scheduler
+                .next_wake()
+                .is_some_and(|at| at <= scheduler.current_frame_time());
             let needs_work = container.dirty_registry().has_dirty()
                 || container.needs_rebuild()
                 || container.needs_layout()
-                || container.scheduler().registration_stats().finite > 0;
+                || scheduler.registration_stats().finite > 0
+                || wake_due;
             if !needs_work {
                 break;
             }
@@ -1225,10 +1374,14 @@ pub struct Side {
     pub driven: Driven,
     pub live: Live,
     /// The frame that applied the last operation, when that operation must
-    /// be final in one frame.
+    /// be final in one frame or is a wheel scroll.
     pub first: Option<FirstFrame>,
-    /// Counts over the one-frame operations this side applied.
+    /// Counts over the first frames this side checked.
     pub first_counts: FirstFrameCounts,
+    /// What the first-frame checks tolerated since the caller last took
+    /// them (a hover reaction after the frame, a frame that changed
+    /// nothing), one line each, for the run's log.
+    pub notes: Vec<String>,
 }
 
 /// The frame that applied a one-frame operation, with what the oracle needs
@@ -1244,20 +1397,34 @@ pub struct Side {
 /// leave work, and may differ from the fresh build only inside the rects of
 /// the elements that lost or gained hover; the layout and everything else
 /// must already be final.
+///
+/// The frame that applies a wheel scroll gets a weaker check
+/// ([`Op::scroll_first_frame`]): its scroll offset and layout must be
+/// final, and it may differ from the fresh build only inside the scroll
+/// view's scrollbars (they fade in) and the hover rects; it may leave work.
 pub struct FirstFrame {
     pub frame: CanonicalFrame,
     pub scroll: ScrollOffset,
     /// Window rects, after the frame, of the elements that lost or gained
-    /// hover in it; empty when hover did not move.
-    pub hover_rects: Vec<Rect>,
+    /// hover in it, plus, after a wheel scroll, the scroll view's
+    /// scrollbars: where the frame may differ from the fresh build.
+    pub late_rects: Vec<Rect>,
     pub hover_moved: bool,
+    /// The frame applied a wheel scroll (the weaker check).
+    pub scrolled: bool,
+    /// The frame applied a theme switch. Today that frame asks for one more
+    /// frame, which draws the same frame again (see
+    /// `theme_switch_leaves_no_frame_behind.rs`): tolerated when the next
+    /// frame is the same, counted and logged.
+    pub theme: bool,
     /// Work the frame left for a next frame (`Driven::pending_work`).
     pub left_work: Option<String>,
-    /// When it left work: whether the next frame drew the same frame again.
+    /// When a one-frame operation's frame left work: whether the next frame
+    /// drew the same frame again.
     pub next_frame_same: Option<bool>,
 }
 
-/// What the one-frame operations of a run did, for the summary.
+/// What the first frames of a run did, for the summary.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FirstFrameCounts {
     /// Frames that applied a one-frame operation.
@@ -1270,6 +1437,16 @@ pub struct FirstFrameCounts {
     /// Frames that left work whose next frame drew the same frame again: a
     /// window renders a frame that changes nothing.
     pub redundant_next_frames: u64,
+    /// Frames that applied a theme switch, and of those, frames whose next
+    /// frame drew the same frame again (counted in `redundant_next_frames`
+    /// too).
+    pub theme_frames: u64,
+    pub theme_redundant: u64,
+    /// Frames that applied a wheel scroll.
+    pub scroll_frames: u64,
+    /// Of those, frames that differed from the fresh build (inside the
+    /// scrollbars and hover rects only).
+    pub scroll_late: u64,
 }
 
 impl Side {
@@ -1289,13 +1466,27 @@ impl Side {
 /// The window rects of the elements `ids` names, as the current tree lays
 /// them out; ids no longer in the tree are skipped.
 fn element_rects(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<Rect> {
+    element_rects_where(h, &|element| ids.contains(&element.element_id()))
+}
+
+/// The window rects of the scroll view's scrollbars, as the current tree
+/// lays them out.
+fn scrollbar_rects(h: &mut Harness) -> Vec<Rect> {
+    element_rects_where(h, &|element| {
+        short_type_name(element.oracle_type_name()).starts_with("Scrollbar")
+    })
+}
+
+/// The window rects of the elements `wanted` picks, as the current tree
+/// lays them out.
+fn element_rects_where(h: &mut Harness, wanted: &dyn Fn(&dyn AnyElement) -> bool) -> Vec<Rect> {
     fn walk(
         element: &dyn AnyElement,
         rect: Rect,
-        ids: &[kui::interaction::ElementId],
+        wanted: &dyn Fn(&dyn AnyElement) -> bool,
         out: &mut Vec<Rect>,
     ) {
-        if ids.contains(&element.element_id()) {
+        if wanted(element) {
             out.push(rect);
         }
         let bounds = element.cached_child_bounds();
@@ -1308,14 +1499,14 @@ fn element_rects(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<Re
                 ),
                 local.size,
             );
-            walk(child.as_element(), child_rect, ids, out);
+            walk(child.as_element(), child_rect, wanted, out);
         }
     }
     let container = h.container_mut();
     let size = container.size();
     let mut out = Vec::new();
     if let Some(root) = container.reconciler().root() {
-        walk(root, Rect::new(Point::ZERO, size), ids, &mut out);
+        walk(root, Rect::new(Point::ZERO, size), wanted, &mut out);
     }
     out
 }
@@ -1349,6 +1540,7 @@ impl Incremental {
                     live,
                     first: None,
                     first_counts: FirstFrameCounts::default(),
+                    notes: Vec::new(),
                 }
             })
             .collect();
@@ -1360,10 +1552,11 @@ impl Incremental {
     }
 
     /// Apply `op` to the model and to every side. An operation that must be
-    /// final in one frame gets exactly one pump first, whose frame, hover
-    /// change and leftover work are kept for the comparison (and, when it
-    /// left work, one more frame shows whether that work changed anything);
-    /// then every side settles.
+    /// final in one frame, and a wheel scroll, get exactly one pump first,
+    /// whose frame, hover change and leftover work are kept for the
+    /// comparison (and, when a one-frame operation's frame left work, one
+    /// more frame shows whether that work changed anything); then every side
+    /// settles. Every frame goes through `Driven::pump`.
     pub fn apply(&mut self, op: &Op) {
         const FRAME_TICK: Duration = Duration::from_millis(16);
         op.apply_to_model(&mut self.model);
@@ -1374,7 +1567,8 @@ impl Incremental {
             incremental_oracle::set_recompute_on_hit(side.checks);
             op.write(&self.model, &side.live, &mut side.driven.harness);
             side.first = None;
-            if op.final_in_one_frame() {
+            let one_frame = op.final_in_one_frame();
+            if one_frame || op.scroll_first_frame() {
                 let hovered = side.driven.harness.hovered();
                 side.driven.pump();
                 let frame = side.driven.frame();
@@ -1382,26 +1576,51 @@ impl Incremental {
                 let hovered_now = side.driven.harness.hovered();
                 let hover_moved = hovered_now != hovered;
                 let hover_ids: Vec<_> = [hovered, hovered_now].into_iter().flatten().collect();
-                let hover_rects = if hover_moved {
+                let mut late_rects = if hover_moved {
                     element_rects(&mut side.driven.harness, &hover_ids)
                 } else {
                     Vec::new()
                 };
+                if !one_frame {
+                    late_rects.extend(scrollbar_rects(&mut side.driven.harness));
+                }
                 let left_work = side.driven.pending_work();
-                let next_frame_same = left_work.as_ref().map(|_| {
+                let next_frame_same = left_work.as_ref().filter(|_| one_frame).map(|_| {
                     side.driven.harness.advance_time(FRAME_TICK);
                     side.driven.pump();
                     diff_frames(&side.driven.frame(), &frame).is_none()
                 });
                 let counts = &mut side.first_counts;
-                counts.frames += 1;
-                counts.hover_moved += u64::from(hover_moved);
-                counts.redundant_next_frames += u64::from(next_frame_same == Some(true));
+                if one_frame {
+                    counts.frames += 1;
+                    counts.hover_moved += u64::from(hover_moved);
+                    counts.redundant_next_frames += u64::from(next_frame_same == Some(true));
+                    if matches!(op, Op::Theme { .. }) {
+                        counts.theme_frames += 1;
+                        counts.theme_redundant += u64::from(next_frame_same == Some(true));
+                    }
+                } else {
+                    counts.scroll_frames += 1;
+                }
+                if next_frame_same == Some(true) {
+                    side.notes.push(format!(
+                        "the frame that applied it left work ({}) whose next frame drew the same \
+                         frame again{}",
+                        left_work.as_deref().unwrap_or_default(),
+                        if hover_moved {
+                            "; hover moved under the still pointer"
+                        } else {
+                            ""
+                        },
+                    ));
+                }
                 side.first = Some(FirstFrame {
                     frame,
                     scroll,
-                    hover_rects,
+                    late_rects,
                     hover_moved,
+                    scrolled: !one_frame,
+                    theme: matches!(op, Op::Theme { .. }),
                     left_work,
                     next_frame_same,
                 });
@@ -1424,12 +1643,21 @@ impl Incremental {
         let mut problems = String::new();
         if let Some(first) = &side.first {
             if let Some(diff) = diff_frames(&first.frame, expected) {
-                let late_hover = first.hover_moved
+                let may_differ = first.hover_moved || first.scrolled;
+                let late = may_differ
                     && first.frame.layout == expected.layout
-                    && outside_rects(&first.frame, expected, &first.hover_rects, &measurer)
+                    && outside_rects(&first.frame, expected, &first.late_rects, &measurer)
                         .is_none();
-                if late_hover {
+                if late && first.scrolled {
+                    side.first_counts.scroll_late += 1;
+                } else if late {
                     side.first_counts.hover_late += 1;
+                    side.notes.push(format!(
+                        "hover moved under the still pointer and the frame that applied it \
+                         differed from a fresh build inside the hover rects {:?} only (the hover \
+                         reaction came a frame late)",
+                        first.late_rects
+                    ));
                 } else {
                     let _ = write!(
                         problems,
@@ -1437,13 +1665,18 @@ impl Incremental {
                          state:\n{}",
                         diff.summary
                     );
-                    if first.hover_moved {
+                    if may_differ {
                         let _ = writeln!(
                             problems,
-                            "  hover moved in that frame (hover rects {:?}); the difference \
+                            "  it may differ only inside the {} rects {:?}; the difference \
                              reaches past them: {}",
-                            first.hover_rects,
-                            outside_rects(&first.frame, expected, &first.hover_rects, &measurer)
+                            if first.scrolled {
+                                "scrollbar and hover"
+                            } else {
+                                "hover"
+                            },
+                            first.late_rects,
+                            outside_rects(&first.frame, expected, &first.late_rects, &measurer)
                                 .unwrap_or_else(|| "in the layout rows".to_owned()),
                         );
                     }
@@ -1457,8 +1690,11 @@ impl Incremental {
                     first.scroll
                 );
             }
+            let known_theme_frame = first.theme && first.next_frame_same == Some(true);
             if let Some(work) = &first.left_work
                 && !first.hover_moved
+                && !first.scrolled
+                && !known_theme_frame
             {
                 let _ = writeln!(
                     problems,
@@ -1540,10 +1776,17 @@ impl Drop for FreshScope {
 
 /// The reference frame for `model`: a new harness built from the model with
 /// every kui cache bypassed, the scroll offset and pointer position copied
-/// in (a full relayout after the offset, no rebuild), then one frame with
-/// nothing to apply, whose output and layout are the reference. Every view
-/// in it came from `View::build`; no `View::rebuild` ran after the build
-/// except for what the pointer move changed (a button's hover).
+/// in (a full relayout after the offset), then one frame that rebuilds
+/// nothing and lays the whole tree out again from scratch, whose output and
+/// layout are the reference.
+///
+/// So the reference is: `View::build` of the whole tree, the mount pass's
+/// rebuild of every element (each is born rebuild-dirty), whatever the
+/// pointer move changed (a button's hover), then a cache-free full layout
+/// and a re-record of every primitive. The last frame is checked: it runs
+/// no `View::rebuild` and lays out at least every node of the tree, so its
+/// layout does not rest on what the settle rounds' incremental relayout
+/// left in place.
 pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) -> CanonicalFrame {
     let _fresh = FreshScope::enter();
     let (mut h, _live) = build_harness(model);
@@ -1565,9 +1808,35 @@ pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) 
         h.move_mouse(pointer.x, pointer.y);
         settle(&mut h);
     }
+    let nodes = node_count(&mut h);
+    h.container_mut().force_full_relayout();
+    incremental_oracle::reset_visits();
     let frame = pumped_frame(&mut h);
+    let visits = incremental_oracle::visits();
+    assert_eq!(
+        visits.rebuild_runs, 0,
+        "A5: the fresh reference frame ran View::rebuild ({visits:?})"
+    );
+    assert!(
+        visits.layout_runs >= nodes,
+        "A5: the fresh reference frame laid out {} elements of {nodes}: it must lay out the \
+         whole tree from scratch ({visits:?})",
+        visits.layout_runs,
+    );
     drop(h);
     frame
+}
+
+/// Elements in `h`'s tree, counted from the root.
+pub fn node_count(h: &mut Harness) -> u64 {
+    fn count(element: &dyn AnyElement) -> u64 {
+        1 + element
+            .children()
+            .iter()
+            .map(|child| count(child.as_element()))
+            .sum::<u64>()
+    }
+    h.container_mut().reconciler().root().map_or(0, count)
 }
 
 /// Fresh frames for one model state, built once per (scroll offset, pointer)

@@ -128,23 +128,27 @@ impl<V: View + PartialEq + Clone + 'static> View for Memo<V> {
             // through the reconciler — dirty-skip keeps this O(dirty
             // path); React.memo and SwiftUI EquatableView likewise
             // never block internal updates (audit C-002).
+            let mut outcome = RebuildOutcome::NoChange;
             if let Some(inner) = element.inner.first_mut() {
                 let inner_dirty = inner
                     .dirty_flags_mut()
                     .is_some_and(|flags| flags.any_rebuild_dirty());
                 if inner_dirty {
-                    let (outcome, type_matched) =
+                    let (dirty_outcome, type_matched) =
                         Reconciler::reconcile_any_with_outcome(&self.view, inner.as_mut(), ctx);
                     if type_matched {
-                        return outcome;
+                        outcome = dirty_outcome;
                     }
                 }
             }
+            // Both arms skip on `V: PartialEq`: a clean inner skips whole,
+            // a dirty one skips its clean parts through dirty-skip. Check
+            // either (A5).
             #[cfg(feature = "incremental-oracle")]
             if crate::incremental_oracle::recompute_on_hit() {
                 Self::recompute_skip(&self.view, element, ctx);
             }
-            return RebuildOutcome::NoChange;
+            return outcome;
         }
 
         metrics::metrics().inc_memo_rebuild();
@@ -192,6 +196,12 @@ impl<V: View + PartialEq + Clone + 'static> Memo<V> {
     /// inner subtree dirty and reconcile it against `view`) and panic unless
     /// it reports `NoChange`. A change means the skip hid one: `V`'s
     /// `PartialEq` ignores something the inner subtree shows.
+    ///
+    /// It runs on both arms of the skip. With a clean inner the skip
+    /// reconciled nothing; with a dirty inner it reconciled the dirty path
+    /// and dirty-skipped the clean parts, so the forced pass, run after the
+    /// first, still has nothing left to change unless a clean part was
+    /// stale.
     ///
     /// The forced marks would leave every element below dirty for layout and
     /// paint, which the skip never does, so the subtree's dirty flags are
@@ -1470,5 +1480,114 @@ mod tests {
         crate::incremental_oracle::set_recompute_on_hit(true);
         // Equal by key, so the skip is taken; the shown field changed.
         let _ = Memo::new(Shown { key: 1, shown: 2 }).rebuild_outcome(&mut element, &mut ctx);
+    }
+
+    /// For the A5 dirty-inner tests: equal by `key`, and the second rect of
+    /// its `VStack` shows `shown`, so an equal skip can hide a change in a
+    /// clean child while a dirty sibling is reconciled.
+    #[cfg(feature = "incremental-oracle")]
+    #[derive(Debug, Clone)]
+    struct KeyedSwatches {
+        key: i32,
+        shown: i32,
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl PartialEq for KeyedSwatches {
+        fn eq(&self, other: &Self) -> bool {
+            self.key == other.key
+        }
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl KeyedSwatches {
+        fn stack(&self) -> crate::component::layout::VStack<(RectView, RectView)> {
+            crate::component::layout::VStack::new((
+                RectView::filled(Color::RED).size(4.0, 4.0),
+                RectView::filled(Color::BLUE).size(4.0 + self.shown as f32, 4.0),
+            ))
+        }
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl View for KeyedSwatches {
+        type Element = crate::component::layout::VStackElement;
+
+        fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+            self.stack().build(ctx)
+        }
+
+        fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+            self.stack().rebuild(element, ctx)
+        }
+
+        fn rebuild_outcome(
+            &self,
+            element: &mut Self::Element,
+            ctx: &mut BuildContext,
+        ) -> RebuildOutcome {
+            self.stack().rebuild_outcome(element, ctx)
+        }
+    }
+
+    /// A `Memo<KeyedSwatches>` whose inner stack is clean except its first
+    /// rect, which is rebuild-dirty: the state a reactive write inside the
+    /// memoized subtree leaves (a dirty path, not a whole-subtree mark).
+    #[cfg(feature = "incremental-oracle")]
+    fn memo_with_one_dirty_child(ctx: &mut BuildContext) -> MemoElement<KeyedSwatches> {
+        let mut element = Memo::new(KeyedSwatches { key: 1, shown: 1 }).build(ctx);
+        let inner = element.inner.first_mut().expect("Memo has its inner");
+        clear_subtree_flags(inner.as_element_mut());
+        inner
+            .as_element_mut()
+            .children_mut()
+            .first_mut()
+            .expect("the stack's first rect")
+            .dirty_flags_mut()
+            .expect("a rect tracks its dirty flags")
+            .mark_rebuild();
+        inner
+            .dirty_flags_mut()
+            .expect("a stack tracks its dirty flags")
+            .mark_descendant_dirty();
+        element
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    fn oracle_recompute_checks_the_dirty_inner_skip() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let mut element = memo_with_one_dirty_child(&mut ctx);
+
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        let before = crate::incremental_oracle::checked_hits().memo;
+        let outcome =
+            Memo::new(KeyedSwatches { key: 1, shown: 1 }).rebuild_outcome(&mut element, &mut ctx);
+        let checked = crate::incremental_oracle::checked_hits().memo - before;
+        crate::incremental_oracle::set_recompute_on_hit(false);
+
+        assert_eq!(outcome, RebuildOutcome::NoChange);
+        assert_eq!(
+            checked, 1,
+            "an equal skip whose inner had a dirty child must be recomputed too"
+        );
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    #[should_panic(expected = "stale Memo")]
+    fn oracle_recompute_reports_a_dirty_inner_skip_that_hid_a_change() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let mut element = memo_with_one_dirty_child(&mut ctx);
+
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        // Equal by key: the dirty first rect is reconciled, the clean second
+        // one is dirty-skipped and keeps showing 1 where the view says 2.
+        let _ =
+            Memo::new(KeyedSwatches { key: 1, shown: 2 }).rebuild_outcome(&mut element, &mut ctx);
     }
 }

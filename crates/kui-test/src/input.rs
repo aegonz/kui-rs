@@ -2,18 +2,21 @@
 //!
 //! All inputs are constructed with monotonically-incrementing
 //! [`EventTimestamp`]s so tests are reproducible across runs and machines.
-//! Every dispatching method except the `*_settle_once` helpers and
-//! [`crate::Harness::scroll_momentum`] automatically calls
+//! Every dispatching method except the `*_settle_once` and `*_unpumped`
+//! helpers and [`crate::Harness::scroll_momentum`] automatically calls
 //! [`crate::Harness::pump_until_idle`] after dispatch so assertions observe
-//! the post-event state; those run exactly one frame
-//! ([`crate::Harness::pump`]) per event instead.
+//! the post-event state; the `*_settle_once` helpers run exactly one frame
+//! ([`crate::Harness::pump`]) per event instead, and the `*_unpumped` ones
+//! run none.
 //!
 //! Press/release pairing mirrors the existing `click_left` helper at
 //! `crates/kui/src/view_host/container/tests.rs:177-194` so behavior under
 //! the framework's pointer-session machinery matches what users actually
 //! see in production.
 
-use kui::component::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
+use kui::component::{
+    EventOutcome, EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent,
+};
 use kui::event::{
     PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
     WheelSequenceKind,
@@ -135,6 +138,25 @@ impl Harness {
     pub fn move_mouse_settle_once(&mut self, x: f32, y: f32) {
         let timestamp = self.next_timestamp();
         self.dispatch_settle_once(InputEvent::MouseMoved { x, y, timestamp });
+    }
+
+    /// `move_mouse` that runs no frame: the caller drives every frame the
+    /// move causes ([`crate::Harness::dispatch_unpumped`]).
+    pub fn move_mouse_unpumped(&mut self, x: f32, y: f32) -> EventOutcome {
+        let timestamp = self.next_timestamp();
+        self.dispatch_unpumped(InputEvent::MouseMoved { x, y, timestamp })
+    }
+
+    /// `scroll` that runs no frame: the caller drives every frame the wheel
+    /// sample causes ([`crate::Harness::dispatch_pointer_signal_unpumped`]).
+    pub fn scroll_unpumped(&mut self, dx: f64, dy: f64, at_x: f32, at_y: f32) -> EventOutcome {
+        let timestamp = self.next_timestamp();
+        self.dispatch_pointer_signal_unpumped(PointerSignalEvent::Scroll {
+            delta: ScrollDelta::Pixels { x: dx, y: dy },
+            x: at_x,
+            y: at_y,
+            timestamp,
+        })
     }
 
     /// `scroll` that runs exactly one frame instead of pumping until
