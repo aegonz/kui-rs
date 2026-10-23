@@ -536,6 +536,46 @@ mod tests {
         assert_eq!(frame.class_at(3, 9), PixelClass::Edge, "the later stroke");
     }
 
+    /// A clip hides a line's fringe with the line, so the pixels past the
+    /// clip are compared. Inside a blur the fringe spreads past the clip
+    /// by the kernel's reach, one pixel here, and no further.
+    #[test]
+    fn a_line_s_fringe_is_marked_only_where_its_clip_lets_it_show() {
+        let line = |y: f32| {
+            Primitive::line(
+                Point::new(0.0, y),
+                Point::new(8.0, y),
+                Stroke::new(Color::BLACK, 1.0),
+            )
+        };
+        let rows_0_to_2 = Rect::from_xywh(0.0, 0.0, 8.0, 3.0);
+
+        let clipped = Primitive::clipped_group(vec![line(4.0)], rows_0_to_2);
+        let frame = render(&[clipped], 8, 8);
+        assert_eq!(frame.class_at(3, 2), PixelClass::Fringe, "inside the clip");
+        assert_eq!(
+            frame.class_at(3, 5),
+            PixelClass::Interior,
+            "past the clip, where kui draws nothing of the line"
+        );
+
+        let blurred = Primitive::blur_group(
+            vec![Primitive::clipped_group(vec![line(3.0)], rows_0_to_2)],
+            1.0,
+        );
+        let frame = render(&[blurred], 8, 12);
+        assert_eq!(
+            frame.class_at(3, 3),
+            PixelClass::Fringe,
+            "one row past the clip, within the blur's reach"
+        );
+        assert_eq!(
+            frame.class_at(3, 4),
+            PixelClass::Edge,
+            "two rows past the clip, beyond the blur's reach"
+        );
+    }
+
     #[test]
     fn a_clip_takes_every_pixel_it_touches() {
         let clipped = Primitive::clipped_group(

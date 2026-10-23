@@ -201,9 +201,14 @@ pub(super) fn stroke_path(path: &Path, width: f32, stroke: &Stroke) -> Option<Pa
 /// A line inside a blur is spread by the blur's reach. With `spread` above
 /// zero the band grows by it on every side, past the ends too, and takes
 /// the stroke, since the blur mixes the fringe into it.
+///
+/// Only pixels in `within` are marked: the line's clip, outset by
+/// `spread`. A clip hides the fringe with the line, so kui draws nothing
+/// of either past it.
 pub(super) fn mark_line_fringe(
     fringe: &mut [bool],
     frame: PixelRect,
+    within: PixelRect,
     from: [f32; 2],
     to: [f32; 2],
     half_width: f32,
@@ -223,7 +228,8 @@ pub(super) fn mark_line_fringe(
         from[0].max(to[0]) + outer,
         from[1].max(to[1]) + outer,
     ])
-    .intersect(frame);
+    .intersect(frame)
+    .intersect(within);
     for y in area.top..area.bottom {
         for x in area.left..area.right {
             let offset = (x as f32 + 0.5 - from[0], y as f32 + 0.5 - from[1]);
@@ -405,7 +411,7 @@ mod tests {
         let frame = PixelRect::frame(8, 8);
         let mark = |from: [f32; 2], to: [f32; 2], spread: f32| {
             let mut fringe = vec![false; 64];
-            mark_line_fringe(&mut fringe, frame, from, to, 0.5, spread);
+            mark_line_fringe(&mut fringe, frame, frame, from, to, 0.5, spread);
             fringe
         };
         let column = |fringe: &[bool], x: usize| -> Vec<usize> {

@@ -188,6 +188,7 @@ impl<'a> Painter<'a> {
         mark_line_fringe(
             self.fringe,
             self.frame,
+            clip.outset(self.fringe_spread.ceil() as i32),
             from,
             to,
             width / 2.0,
