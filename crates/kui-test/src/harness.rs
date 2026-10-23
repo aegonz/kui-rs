@@ -17,7 +17,7 @@ use kui::component::{
 use kui::composites::{GridDiagnosticsSnapshot, GridPosition, TableIndex};
 use kui::environment::Environment;
 use kui::event::WheelSequenceEvent;
-use kui::frame::{ActivityState, FOREGROUND, FrameDemand, FrameInfo, FrameKind, SlotIndex};
+use kui::frame::{ActivityState, FOREGROUND, FrameDemand, FrameInfo, FrameKind, Lane, SlotIndex};
 use kui::input::CursorStyle;
 use kui::interaction::ElementId;
 use kui::layout::{
@@ -73,6 +73,8 @@ pub struct Harness {
     fake_clock: FakeAnimationClock,
     /// Slot counter for the `FrameInfo` each pump fires.
     frame_slot: u64,
+    /// Frames rendered so far: one per pump, whichever method ran it.
+    frames_rendered: u64,
     /// The activity reported to the frame policy: a key window by default.
     activity: ActivityState,
     /// The lanes that fired in the most recent pump.
@@ -296,6 +298,7 @@ impl HarnessBuilder {
             runtime,
             fake_clock,
             frame_slot: 0,
+            frames_rendered: 0,
             activity: FOREGROUND,
             last_fired_lanes: FrameDemand::EMPTY,
             timestamps,
@@ -405,6 +408,12 @@ impl Harness {
     /// code relies on a redraw signal to wake the render loop in that
     /// case, and the harness has no such loop.
     ///
+    /// It also runs when the slot fired the `Rebuild` lane: a request that
+    /// marks nothing dirty (a theme controller's `set_mode`, the container's
+    /// own hover/focus/press redraw request) and relies on
+    /// `ViewContainer::rebuild` running in the frame, which production
+    /// `FrameStep` calls on every frame it produces.
+    ///
     /// Mirrors production `FrameStep::run` (`kui::app::frame_step`):
     /// `set_animation_time` + `binding.fire(&info, &activity)` open the frame,
     /// and rebuild + layout + render run inside it. The harness pumps
@@ -468,18 +477,21 @@ impl Harness {
             kind: FrameKind::Animation,
         };
         self.frame_slot = self.frame_slot.wrapping_add(1);
+        self.frames_rendered += 1;
         // The binding marks every fired target on the container's registry.
         let fired = scheduler.fire(&info, &self.activity);
         self.last_fired_lanes = fired.lanes;
+        let rebuild_requested = fired.lanes.contains(Lane::Rebuild);
         scheduler.recycle(fired);
         let registry_dirty = self.container.dirty_registry().has_dirty();
         let rebuild_start = Instant::now();
-        let tree_or_overlay_changed = if self.container.needs_rebuild() || registry_dirty {
-            self.feed_dirty_observers();
-            self.container.rebuild()
-        } else {
-            false
-        };
+        let tree_or_overlay_changed =
+            if self.container.needs_rebuild() || registry_dirty || rebuild_requested {
+                self.feed_dirty_observers();
+                self.container.rebuild()
+            } else {
+                false
+            };
         let rebuild = rebuild_start.elapsed();
         // Always run layout — `ViewContainer::layout` is the only path
         // that prunes completed exit transitions, and it short-circuits
@@ -724,6 +736,32 @@ impl Harness {
         let outcome = self.container.handle_input_outcome(event);
         self.pump_until_idle();
         outcome
+    }
+
+    /// Dispatch an input event and run no frame: the caller drives every
+    /// frame itself (with [`Self::pump`] or [`Self::pump_with`]), so it sees
+    /// each frame the event causes. The KUI v2 A5 oracle uses this to feed
+    /// every rendered frame to its damage check.
+    pub fn dispatch_unpumped(&mut self, event: InputEvent) -> EventOutcome {
+        let _runtime_guard = self.runtime.runtime.enter();
+        self.container.handle_input_outcome(event)
+    }
+
+    /// Pointer-signal (wheel / precision-scroll) counterpart to
+    /// [`Self::dispatch_unpumped`]: dispatch and run no frame.
+    pub fn dispatch_pointer_signal_unpumped(&mut self, event: PointerSignalEvent) -> EventOutcome {
+        let _runtime_guard = self.runtime.runtime.enter();
+        self.container.handle_pointer_signal_input(event)
+    }
+
+    /// Frames this harness has rendered: one per pump, whichever method
+    /// ran it ([`Self::pump`], [`Self::pump_with`], or the pumps inside
+    /// [`Self::pump_until_idle`] and the dispatching helpers). A test that
+    /// drives every frame itself can compare it with its own count to prove
+    /// no helper rendered a frame behind its back.
+    #[must_use]
+    pub fn frames_rendered(&self) -> u64 {
+        self.frames_rendered
     }
 
     /// Dispatch an input event and run exactly ONE frame, instead of

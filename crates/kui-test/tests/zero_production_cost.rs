@@ -15,7 +15,10 @@
 //!
 //! The same file gates kui's test-only `incremental-oracle` feature (the
 //! hooks behind `kui::incremental_oracle`, KUI v2 A5): it may be turned on
-//! only from a `[dev-dependencies]` section. kui-canary and kui-perf-harness
+//! only from a `[dev-dependencies]` section, and only of a package that
+//! builds no benches (no `[[bench]]`, no `benches/` directory), since
+//! `cargo bench -p <package>`, which perfcheck runs, builds the package's
+//! dev-dependencies into its bench binaries. kui-canary and kui-perf-harness
 //! depend on kui-test normally, so an edit that moved the feature into
 //! kui-test's `[dependencies]`, into kui's `default` list or into any other
 //! feature would compile the visit counters into the perf binaries and shift
@@ -64,17 +67,30 @@ fn incremental_oracle_is_only_enabled_from_dev_dependencies() {
             }
         };
         let declares = path.ends_with("crates/kui/Cargo.toml");
-        for hit in oracle_feature_hits(&body, declares) {
+        let dev_allowed = !has_benches(&body, path.parent());
+        for hit in oracle_feature_hits(&body, declares, dev_allowed) {
             offenders.push(format!("{}: {hit}", path.display()));
         }
     }
 
     assert!(
         offenders.is_empty(),
-        "`{ORACLE_FEATURE}` may be enabled only from a [dev-dependencies] section, so no \
-         release binary compiles the oracle hooks. Offenders:\n{}",
+        "`{ORACLE_FEATURE}` may be enabled only from a [dev-dependencies] section of a package \
+         that builds no benches, so no release binary and no `cargo bench` target (perfcheck \
+         runs `cargo bench -p <package>`) compiles the oracle hooks. Offenders:\n{}",
         offenders.join("\n"),
     );
+}
+
+/// Whether the package `body` describes builds bench targets: a `[[bench]]`
+/// table, or a `benches/` directory beside its manifest, which Cargo
+/// discovers on its own. `cargo bench -p <package>` builds that package's
+/// dev-dependencies into its benches, so a dev-dependency there that enables
+/// the oracle feature would put the hooks into a perf binary.
+fn has_benches(body: &str, manifest_dir: Option<&Path>) -> bool {
+    body.lines()
+        .any(|line| strip_comment(line).starts_with("[[bench]]"))
+        || manifest_dir.is_some_and(|dir| dir.join("benches").is_dir())
 }
 
 /// Whether `body` declares the oracle feature as a key under `[features]`.
@@ -93,12 +109,14 @@ fn oracle_feature_declared(body: &str) -> bool {
     false
 }
 
-/// Every line of `body` that mentions the oracle feature outside a
-/// dev-dependency section, as `line N: [section] text`. `declares` is true
-/// for kui's own manifest, whose `[features]` key declaring the feature is
-/// allowed. Comments are ignored. Line-oriented, so a feature listed on the
-/// continuation line of a multi-line array is still caught under its section.
-fn oracle_feature_hits(body: &str, declares: bool) -> Vec<String> {
+/// Every line of `body` that mentions the oracle feature where it may not,
+/// as `line N: [section] text`: outside a dev-dependency section, or inside
+/// one when `dev_allowed` is false (the package builds benches, see
+/// [`has_benches`]). `declares` is true for kui's own manifest, whose
+/// `[features]` key declaring the feature is allowed. Comments are ignored.
+/// Line-oriented, so a feature listed on the continuation line of a
+/// multi-line array is still caught under its section.
+fn oracle_feature_hits(body: &str, declares: bool, dev_allowed: bool) -> Vec<String> {
     let mut hits = Vec::new();
     let mut section = String::new();
     for (index, line) in body.lines().enumerate() {
@@ -107,7 +125,16 @@ fn oracle_feature_hits(body: &str, declares: bool) -> Vec<String> {
             section = header;
             continue;
         }
-        if !code.contains(ORACLE_FEATURE) || is_dev_dependency_section(&section) {
+        if !code.contains(ORACLE_FEATURE) {
+            continue;
+        }
+        if is_dev_dependency_section(&section) {
+            if !dev_allowed {
+                hits.push(format!(
+                    "line {}: [{section}] {code} (a package with benches)",
+                    index + 1
+                ));
+            }
             continue;
         }
         if declares && section == "features" && is_oracle_feature_key(code) {
@@ -507,14 +534,14 @@ kui = { path = "crates/kui", features = ["incremental-oracle"] }
     #[test]
     fn oracle_declaration_and_dev_dependency_use_pass() {
         assert!(oracle_feature_declared(ORACLE_KUI_OK));
-        assert!(oracle_feature_hits(ORACLE_KUI_OK, true).is_empty());
-        assert!(oracle_feature_hits(ORACLE_CONSUMER_DEV, false).is_empty());
+        assert!(oracle_feature_hits(ORACLE_KUI_OK, true, true).is_empty());
+        assert!(oracle_feature_hits(ORACLE_CONSUMER_DEV, false, true).is_empty());
     }
 
     #[test]
     fn oracle_in_kuis_default_list_is_caught() {
         assert_eq!(
-            oracle_feature_hits(ORACLE_KUI_DEFAULT, true),
+            oracle_feature_hits(ORACLE_KUI_DEFAULT, true, true),
             vec![r#"line 6: [features] default = ["incremental-oracle"]"#.to_string()]
         );
     }
@@ -522,7 +549,7 @@ kui = { path = "crates/kui", features = ["incremental-oracle"] }
     #[test]
     fn oracle_implied_by_another_feature_is_caught() {
         assert_eq!(
-            oracle_feature_hits(ORACLE_KUI_IMPLIED, true),
+            oracle_feature_hits(ORACLE_KUI_IMPLIED, true, true),
             vec![r#"line 8: [features] "incremental-oracle","#.to_string()]
         );
     }
@@ -530,24 +557,73 @@ kui = { path = "crates/kui", features = ["incremental-oracle"] }
     #[test]
     fn oracle_in_production_dependencies_is_caught() {
         assert_eq!(
-            oracle_feature_hits(ORACLE_CONSUMER_PROD, false),
+            oracle_feature_hits(ORACLE_CONSUMER_PROD, false, true),
             vec![r#"line 8: [dependencies] "incremental-oracle","#.to_string()]
         );
     }
 
     #[test]
     fn oracle_forwarded_by_a_consumer_feature_is_caught() {
-        assert_eq!(oracle_feature_hits(ORACLE_CONSUMER_FORWARD, false).len(), 1);
+        assert_eq!(
+            oracle_feature_hits(ORACLE_CONSUMER_FORWARD, false, true).len(),
+            1
+        );
     }
 
     #[test]
     fn oracle_in_a_workspace_declaration_is_caught() {
-        assert_eq!(oracle_feature_hits(ORACLE_WORKSPACE_DECL, false).len(), 1);
+        assert_eq!(
+            oracle_feature_hits(ORACLE_WORKSPACE_DECL, false, true).len(),
+            1
+        );
     }
 
     #[test]
     fn oracle_declared_only_in_kuis_manifest() {
         // The declaration key is allowed in kui's own manifest only.
-        assert_eq!(oracle_feature_hits(ORACLE_KUI_OK, false).len(), 1);
+        assert_eq!(oracle_feature_hits(ORACLE_KUI_OK, false, true).len(), 1);
+    }
+
+    const ORACLE_BENCHED_DEV: &str = r#"
+[package]
+name = "kui-perf-harness"
+
+[dev-dependencies]
+kui = { path = "../kui", features = ["incremental-oracle"] }
+
+[[bench]]
+name = "frame_steady_state"
+harness = false
+"#;
+
+    #[test]
+    fn oracle_enabled_from_the_dev_dependencies_of_a_benched_package_is_caught() {
+        // `cargo bench -p kui-perf-harness` would build the dev-dependency's
+        // features into the bench binary perfcheck times.
+        let dev_allowed = !has_benches(ORACLE_BENCHED_DEV, None);
+        assert!(
+            !dev_allowed,
+            "a [[bench]] table means the package builds benches"
+        );
+        assert_eq!(
+            oracle_feature_hits(ORACLE_BENCHED_DEV, false, dev_allowed),
+            vec![
+                r#"line 6: [dev-dependencies] kui = { path = "../kui", features = ["incremental-oracle"] } (a package with benches)"#
+                    .to_string()
+            ]
+        );
+        // The same dev-dependency in a package without benches passes.
+        assert!(!has_benches(ORACLE_CONSUMER_DEV, None));
+        assert!(oracle_feature_hits(ORACLE_CONSUMER_DEV, false, true).is_empty());
+    }
+
+    #[test]
+    fn a_benches_directory_counts_as_benches() {
+        let kui_dir = workspace_root().join("crates/kui");
+        assert!(
+            kui_dir.join("benches").is_dir(),
+            "kui has a benches/ directory; update this self-test if it moved"
+        );
+        assert!(has_benches("[package]\nname = \"kui\"\n", Some(&kui_dir)));
     }
 }

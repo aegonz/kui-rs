@@ -239,9 +239,11 @@ pub struct CheckedHits {
     pub boundary_replay: u64,
     /// Of those, replays moved by a translate-only `replay_delta`.
     pub boundary_replay_moved: u64,
-    /// Of those, replays under a clip narrower than the captured one,
-    /// checked as "every primitive the fresh record draws, the replay draws
-    /// the same; what the replay adds lies outside the clip".
+    /// Of those, replays under a clip narrower than the captured one. They
+    /// are checked like every replay: one to one against a fresh record made
+    /// under the clip the capture was recorded under, moved by the delta.
+    /// What such a replay shows on screen is the frame comparison's job
+    /// ([`visible_primitive`]).
     pub boundary_replay_clipped: u64,
 }
 
@@ -666,17 +668,19 @@ pub fn primitive_damage(primitive: &Primitive, measurer: Option<&TextMeasurer>) 
     crate::damage::oracle_primitive_damage(primitive, measurer)
 }
 
-/// How far, in px, a primitive must reach into its effective clip on both
-/// axes to count as shown in [`visible_primitive`].
+/// How far, in px, a primitive the clip cuts must reach into its effective
+/// clip on both axes to count as shown in [`visible_primitive`].
 pub const VISIBLE_EDGE: f32 = 1.0;
 
 /// The form of `primitive` that reaches the screen under the clip `clip`.
 ///
 /// `clip` is the effective clip around it (`None`: unclipped). Each plain or
-/// clipped group gets the clip around it intersected into its own, and a
-/// primitive whose damage bounds reach less than [`VISIBLE_EDGE`] px into
-/// its effective clip on either axis is dropped, as is a group left empty.
-/// `None` when nothing shows.
+/// clipped group gets the clip around it intersected into its own. A
+/// primitive whose damage bounds lie wholly inside its effective clip
+/// (within [`COORDINATE_TOLERANCE`]) is kept, however thin; one the clip
+/// cuts is dropped when it reaches no more than [`VISIBLE_EDGE`] px into the
+/// clip on either axis, and a group left empty is dropped. `None` when
+/// nothing shows.
 ///
 /// Two frames can draw the same pixels through different clip nesting: a
 /// repaint boundary replayed under a narrower clip than it was captured under
@@ -684,8 +688,9 @@ pub const VISIBLE_EDGE: f32 = 1.0;
 /// the old clip showed, while a fresh record intersects the nested clips with
 /// the new clip and culls what it hides. Their visible forms are equal. Text
 /// needs `measurer` for its bounds; without one it is never dropped. An
-/// effect group is kept or dropped whole, by its own bounds. A primitive
-/// showing at most [`VISIBLE_EDGE`] px is invisible to the comparison.
+/// effect group is kept or dropped whole, by its own bounds. A primitive the
+/// clip cuts down to at most [`VISIBLE_EDGE`] px is invisible to the
+/// comparison; a 1 px separator or caret wholly inside its clip is not.
 #[must_use]
 pub fn visible_primitive(
     primitive: &Primitive,
@@ -719,6 +724,15 @@ pub fn visible_primitive(
     };
     match primitive_damage(primitive, measurer) {
         PrimitiveDamage::Rect(bounds) => {
+            // Nothing clipped: the primitive shows whole, however thin.
+            let slack = COORDINATE_TOLERANCE as f32;
+            let unclipped = bounds.origin.x >= clip.origin.x - slack
+                && bounds.origin.y >= clip.origin.y - slack
+                && bounds.max_x() <= clip.max_x() + slack
+                && bounds.max_y() <= clip.max_y() + slack;
+            if unclipped {
+                return Some(primitive.clone());
+            }
             let width = bounds.max_x().min(clip.max_x()) - bounds.origin.x.max(clip.origin.x);
             let height = bounds.max_y().min(clip.max_y()) - bounds.origin.y.max(clip.origin.y);
             (width > VISIBLE_EDGE && height > VISIBLE_EDGE).then(|| primitive.clone())
@@ -795,6 +809,40 @@ mod tests {
             )
             .is_none(),
             "a primitive wholly outside its clip does not show"
+        );
+    }
+
+    #[test]
+    fn a_hairline_wholly_inside_its_clip_shows_and_a_cut_sliver_does_not() {
+        use crate::layout::Point;
+        use crate::style::Color;
+
+        let rect = |x: f32, y: f32, w: f32, h: f32| Rect::new(Point::new(x, y), Size::new(w, h));
+        let fill = |bounds: Rect| {
+            let mut ctx = crate::render::RenderContext::new();
+            ctx.fill_rect(bounds, Color::RED);
+            ctx.into_primitives().remove(0)
+        };
+        let clip = rect(0.0, 0.0, 200.0, 85.0);
+        // A 1 px separator inside a scroll view: the clip cuts nothing.
+        let separator = fill(rect(10.0, 40.0, 180.0, 1.0));
+        assert_eq!(
+            primitive_damage(&separator, None),
+            PrimitiveDamage::Rect(rect(10.0, 40.0, 180.0, 1.0)),
+            "a plain fill's damage bounds are its rect, with no outset"
+        );
+        assert!(
+            visible_primitive(&separator, Some(clip), None).is_some(),
+            "a 1 px primitive wholly inside its clip shows"
+        );
+        let in_group = Primitive::clipped_group(vec![separator], clip);
+        let visible = visible_primitive(&in_group, None, None).expect("the group shows");
+        assert_eq!(canonical_debug(&visible), canonical_debug(&in_group));
+        // A rect the clip's bottom edge cuts to its top 0.5 px.
+        let sliver = fill(rect(10.0, 84.5, 180.0, 10.0));
+        assert!(
+            visible_primitive(&sliver, Some(clip), None).is_none(),
+            "a primitive the clip cuts to half a pixel does not show"
         );
     }
 
