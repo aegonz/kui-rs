@@ -432,15 +432,19 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
-    /// A recorded clip in physical pixels: every pixel it touches, with a
-    /// bottom above the surface raised to the surface's top edge as
-    /// kui's `physical_clip` raises it.
+    /// A recorded clip in physical pixels: every pixel it touches.
+    ///
+    /// A bottom above the frame stays where it is. kui's `physical_clip`
+    /// raises a negative bottom to its pass's top edge only so that it is
+    /// not read as no clip, which leaves the clip empty in that pass; a
+    /// blur's layer here reaches above the frame, where the clip still
+    /// holds pixels.
     fn clip_rect(&self, clip: Rect) -> PixelRect {
         PixelRect::touched_by([
             clip.left() * self.scale,
             clip.top() * self.scale,
             clip.right() * self.scale,
-            (clip.bottom() * self.scale).max(0.0),
+            clip.bottom() * self.scale,
         ])
     }
 
