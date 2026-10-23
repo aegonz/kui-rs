@@ -32,7 +32,7 @@
 //! ([`GoldenFixture::oracle`]), and `tests/pixel_oracle.rs` holds every
 //! fixture without a known defect to it, and every fixture with one to
 //! failing it. The oracle does not compare the fringe kui's line pipeline
-//! draws past a line, so a golden of a frame composited from a boundary's
+//! draws beside a line, so a golden of a frame composited from a boundary's
 //! raster snapshot is also held to the same primitives drawn with no slice
 //! (`pixel_goldens.rs`): a snapshot must show what the frame shows.
 

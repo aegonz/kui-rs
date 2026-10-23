@@ -10,7 +10,10 @@ use super::canvas::PixelRect;
 /// line past either side of its stroke: kui's `LINE_AA_LUT_RANGE`.
 ///
 /// tiny-skia draws no such fringe, so the oracle marks those pixels and does
-/// not compare them (K4b-q).
+/// not compare them (K4b-q). LineAA feathers no end, so outside a blur the
+/// pixels at a line's ends are compared, and match only where an end lies
+/// on a pixel edge
+/// ([`OracleTolerance::LINE_EDGES`](super::OracleTolerance::LINE_EDGES)).
 pub const LINE_FRINGE_PX: f32 = 1.5;
 
 /// The control-point distance of a cubic that draws a quarter circle, per
@@ -196,7 +199,10 @@ pub(super) fn stroke_path(path: &Path, width: f32, stroke: &Stroke) -> Option<Pa
 /// (`half_width` from the line) and between its ends, but outside the
 /// stroke. LineAA's quad stops at the end points, and its cap distances
 /// (`d_cap_a`, `d_cap_b`) are fully inside at every vertex, so a line ends
-/// hard, whatever its cap, and nothing is feathered past an end.
+/// hard, whatever its cap, and nothing is feathered past an end. An end
+/// off the pixel grid is compared all the same, and there the two differ:
+/// LineAA cuts the end where pixel centres fall, and tiny-skia covers the
+/// end's pixels by area.
 ///
 /// A line inside a blur is spread by the blur's reach. With `spread` above
 /// zero the band grows by it on every side, past the ends too, and takes
