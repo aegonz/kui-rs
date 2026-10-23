@@ -696,8 +696,9 @@ mod tests {
 
     /// A blur group whose clip lies past the frame's right edge shows
     /// nothing. Its line, at x = 8.5, would mark columns 5 to 7 if the
-    /// group drew a layer from the clip outset by the blur's reach. What
-    /// such a group holds is not drawn, so it is never unsupported.
+    /// group drew a layer from the clip outset by the blur's reach. What a
+    /// group clipped off the frame holds is not drawn, whether the group
+    /// has an effect or not, so it is never unsupported.
     #[test]
     fn a_group_clipped_off_the_frame_draws_and_marks_nothing() {
         let off_the_frame = Rect::from_xywh(10.0, 0.0, 2.0, 8.0);
@@ -717,13 +718,23 @@ mod tests {
             }
         }
 
-        let shadow = Primitive::Shadow(ShadowPrimitive::new(
-            Rect::from_xywh(2.0, 2.0, 4.0, 4.0),
-            CornerRadii::ZERO,
-            Shadow::new(0.0, 0.0, 4.0, Color::BLACK),
-        ));
-        let hidden = Primitive::clipped_group(vec![shadow], off_the_frame);
-        assert_eq!(unsupported(&hidden), None);
+        let shadow = || {
+            Primitive::Shadow(ShadowPrimitive::new(
+                Rect::from_xywh(2.0, 2.0, 4.0, 4.0),
+                CornerRadii::ZERO,
+                Shadow::new(0.0, 0.0, 4.0, Color::BLACK),
+            ))
+        };
+        let hidden = Primitive::clipped_group(vec![shadow()], off_the_frame);
+        assert_eq!(unsupported(&hidden), None, "in a plain group");
+        let blurred = GroupPrimitive::with_primitives(vec![shadow()])
+            .clip(off_the_frame)
+            .effect(GroupEffect::Blur(1.0));
+        assert_eq!(
+            unsupported(&Primitive::Group(blurred)),
+            None,
+            "in a blur group"
+        );
     }
 
     #[test]
