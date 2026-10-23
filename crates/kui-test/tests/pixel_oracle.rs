@@ -6,6 +6,10 @@
 //! that lists one does not: a fixed defect must be cleared from
 //! `known_defects` in the PR that fixes it. Mirrored frames fail.
 //!
+//! A golden re-baseline writes no frame the oracle rejects, unless the
+//! fixture lists a known defect. The tests of that rule draw no GPU frame,
+//! so they run on every platform.
+//!
 //! macOS only where kui's frames are compared: the goldens are Metal
 //! output.
 
