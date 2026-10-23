@@ -19,20 +19,21 @@ use crate::window::{DisplayInfo, PresentCaps};
 /// An entry in the window manager containing a window and its event channel.
 ///
 /// `WindowEntry` is minimal - it only holds what's needed for event routing
-/// on the main thread. All rendering resources (Surface, Container, Renderer)
-/// are owned by the async WindowTask.
+/// on the main thread. No rendering resource lives there: the container is
+/// the window's `WindowTask`'s, on the window's UI thread, and the surface
+/// and renderer are its render thread's.
 ///
 /// # Architecture
 ///
 /// ```text
-/// Main Thread                         Async Runtime (Tokio)
+/// Main Thread                         UI Thread (one per window)
 /// ┌─────────────────────────┐        ┌─────────────────────────────────┐
 /// │ WindowEntry             │        │ WindowTask                      │
-/// │ ├── window: Arc<Window> │        │ ├── surface: WindowSurface      │
-/// │ └── event_tx ───────────────────►│ ├── container: ViewContainer    │
-/// │     (fire & forget)     │        │ ├── renderer: GpuRenderer       │
-/// └─────────────────────────┘        │ └── event_rx                    │
-///                                    │     (owns all rendering)        │
+/// │ ├── window: Arc<Window> │        │ ├── container: ViewContainer    │
+/// │ └── event_tx ───────────────────►│ ├── event_rx                    │
+/// │     (fire & forget)     │        │ └── render thread handle        │
+/// └─────────────────────────┘        │     (surface and renderer live  │
+///                                    │      on the render thread)      │
 ///                                    └─────────────────────────────────┘
 /// ```
 pub(crate) struct WindowEntry {
@@ -42,8 +43,10 @@ pub(crate) struct WindowEntry {
     /// Sender for this window's event channel.
     ///
     /// Used by the main thread to send events (mouse, keyboard, resize)
-    /// to the async WindowTask. When this sender is dropped (on window close),
-    /// the receiver returns `None` and the task terminates.
+    /// to the window's loop on its UI thread; each admitted send wakes it.
+    /// Once this sender and the entry's other senders are dropped (on window
+    /// close), the loop's `try_recv` reports the disconnect and the loop
+    /// ends.
     pub event_tx: WindowEventTx,
 
     /// AccessKit platform adapter for this window.
@@ -166,7 +169,7 @@ impl WindowManager {
     ///
     /// This removes both the window entry and the winit ID mapping.
     /// The returned entry's event_tx will be dropped, closing the channel
-    /// and causing the async WindowTask to terminate.
+    /// and ending the window's loop on its UI thread.
     pub fn remove(&mut self, id: WindowId) -> Option<WindowEntry> {
         if let Some(entry) = self.windows.remove(&id) {
             self.winit_to_id.remove(&entry.window.id());
