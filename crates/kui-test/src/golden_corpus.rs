@@ -349,8 +349,9 @@ pub fn oracle_renderer() -> OracleRenderer {
 ///
 /// # Errors
 ///
-/// The oracle's report when the frame differs from the oracle's, or why the
-/// oracle cannot draw the fixture.
+/// The oracle's report when the frame differs from the oracle's, both sizes
+/// when the frame is not the size of the oracle's, or why the oracle cannot
+/// draw the fixture.
 pub fn oracle_verdict(
     fixture: &GoldenFixture,
     scale: f32,
@@ -362,6 +363,16 @@ pub fn oracle_verdict(
     let oracle = oracle_renderer()
         .render(&fixture.primitives, fixture.logical_size, scale)
         .map_err(|error| error.to_string())?;
+    // `compare` asserts the two sizes agree. A frame of another size is
+    // refused here instead, so the refusal names the golden it keeps.
+    let (width, height) = frame.dimensions();
+    let (oracle_width, oracle_height) = oracle.image().dimensions();
+    if (width, height) != (oracle_width, oracle_height) {
+        return Err(format!(
+            "it is {width}x{height} pixels, and the CPU oracle's frame is \
+             {oracle_width}x{oracle_height}"
+        ));
+    }
     let report = oracle.compare(frame, fixture.oracle);
     if report.passed {
         Ok(())
