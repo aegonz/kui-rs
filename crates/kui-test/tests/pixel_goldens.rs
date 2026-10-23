@@ -10,10 +10,22 @@
 
 #![cfg(all(feature = "pixels", target_os = "macos"))]
 
+use image::RgbaImage;
 use kui_test::golden_corpus::{
-    GOLDEN_SCALES, asymmetric_corpus, golden_id, golden_renderer, render_fixture,
+    GOLDEN_SCALES, GoldenFixture, asymmetric_corpus, golden_id, golden_renderer, render_fixture,
 };
 use kui_test::goldens::{PixelTolerance, assert_pixel_golden, diff_images};
+use kui_test::pixels::PixelRenderer;
+
+/// One frame of `fixture` at `scale`, drawn by `renderer`.
+fn render_frame(renderer: &mut PixelRenderer, fixture: &GoldenFixture, scale: f32) -> RgbaImage {
+    renderer.render_to_image(
+        &fixture.primitives,
+        &fixture.boundary_slices,
+        fixture.logical_size,
+        scale,
+    )
+}
 
 #[test]
 fn asymmetric_corpus_matches_pixel_goldens() {
@@ -67,9 +79,11 @@ fn adjacent_cached_slices_show_what_the_same_primitives_show_unsliced() {
 /// The arbiter for the `raster_promotion` goldens: a raster snapshot must
 /// not change what a frame shows. The fixture's boundary is populated, hit
 /// three times (the third hit captures its snapshot) and composited from the
-/// snapshot in the frames after that, the last of which is captured. That
-/// frame shows what the same primitives show with no slice at all, within
-/// one step of a channel at the line's antialiased pixels, at both scales.
+/// snapshot in the frames after that, the last of which is compared. That
+/// frame is composited from the snapshot: the renderer's
+/// `raster_composites` rises by one across it (K4b-o). It shows what the
+/// same primitives show with no slice at all, within one step of a channel
+/// at the line's antialiased pixels, at both scales.
 #[test]
 fn a_promoted_boundary_shows_what_the_same_primitives_show_unsliced() {
     let fixture = asymmetric_corpus()
@@ -81,7 +95,17 @@ fn a_promoted_boundary_shows_what_the_same_primitives_show_unsliced() {
         "the fixture reaches a composited frame"
     );
     for scale in GOLDEN_SCALES {
-        let composited = render_fixture(&mut golden_renderer(), &fixture, scale);
+        let mut renderer = golden_renderer();
+        for _ in 1..fixture.frames {
+            let _ = render_frame(&mut renderer, &fixture, scale);
+        }
+        let before = renderer.raster_composites();
+        let composited = render_frame(&mut renderer, &fixture, scale);
+        assert_eq!(
+            renderer.raster_composites() - before,
+            1,
+            "at {scale}x the compared frame is composited from the snapshot"
+        );
         let unsliced = golden_renderer().render_to_image(
             &fixture.primitives,
             &[],

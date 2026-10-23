@@ -781,6 +781,10 @@ pub struct UnifiedRenderer {
     /// tests that say "measured once" count them.
     #[cfg(test)]
     boundary_snapshot_measures: u64,
+    /// How many `RasterCacheComposite` batches have reached the main passes
+    /// ([`Self::raster_composites`]).
+    #[cfg(any(test, feature = "test-introspection"))]
+    raster_composites: u64,
     /// Main-pass GPU timer (`gpu-timing`). Inert until a surface frame
     /// calls `begin_gpu_timing_frame`.
     #[cfg(feature = "gpu-timing")]
@@ -995,6 +999,17 @@ impl UnifiedRenderer {
     /// Clear the glyph cache.
     pub fn clear_cache(&mut self) {
         self.atlas.clear();
+    }
+
+    /// How many batches the main passes have composited from a boundary's
+    /// raster snapshot since this renderer was made: one per
+    /// `RasterCacheComposite` batch of every frame that reached its main
+    /// passes, whether or not the frame's damage scissors leave it a pixel
+    /// to draw. A test reads it before and after a frame to tell a frame
+    /// composited from a snapshot from one that replayed geometry.
+    #[cfg(any(test, feature = "test-introspection"))]
+    pub const fn raster_composites(&self) -> u64 {
+        self.raster_composites
     }
 
     /// Get atlas statistics.

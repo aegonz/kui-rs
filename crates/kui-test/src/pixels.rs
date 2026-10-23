@@ -362,6 +362,13 @@ impl PixelRenderer {
         )
     }
 
+    /// How many batches this renderer's frames have composited from a
+    /// boundary's raster snapshot ([`UnifiedRenderer::raster_composites`]).
+    #[must_use]
+    pub fn raster_composites(&self) -> u64 {
+        self.renderer.raster_composites()
+    }
+
     /// Mutable access to the underlying text system so tests can load
     /// a deterministic font.
     pub fn text_system(&self) -> Arc<Mutex<TextSystem>> {

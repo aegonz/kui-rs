@@ -626,3 +626,26 @@ fn a_boundary_whose_snapshot_was_evicted_replays_its_geometry() {
     assert_eq!(renderer.boundary_populations, 3);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+/// `raster_composites` counts the batches the main passes composited from a
+/// raster snapshot, so a test can tell which path drew a frame (K4b-o). The
+/// boundary is populated, replayed three times (the third replay captures
+/// the snapshot) and then composited from the snapshot twice: the count
+/// stays at zero for four frames, then rises by one a frame.
+#[test]
+fn raster_composites_counts_the_snapshot_composites_the_main_passes_drew() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+    let primitives = rects_between_pixels(0.0, 0.0);
+    let slice = hit_slice(0..primitives.len());
+    let mut counts = Vec::new();
+    for _ in 0..6 {
+        let before = renderer.raster_composites();
+        render_drift_frame(&fixture, &mut renderer, &primitives, &[slice]);
+        let after = renderer.raster_composites();
+        counts.push((after - before, after));
+    }
+    assert_eq!(counts, [(0, 0), (0, 0), (0, 0), (0, 0), (1, 1), (1, 2)]);
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}

@@ -972,6 +972,16 @@ impl UnifiedRenderer {
             },
         };
 
+        // One composite job per `RasterCacheComposite` batch: the job is
+        // queued with its batch in `emit_raster_cache_composite`, whose
+        // caller culled a clip with no pixels first, and the list is
+        // cleared at the end of this function. Its length is this frame's
+        // count: O(1), and nothing for a frame with no main pass.
+        #[cfg(any(test, feature = "test-introspection"))]
+        {
+            self.raster_composites += self.scratch_boundary_raster_composite_jobs.len() as u64;
+        }
+
         // ADR-002: capture all pending boundary raster snapshot jobs
         // BEFORE anything else. Each job renders the boundary's
         // retained tessellation into a scratch texture, then inserts
