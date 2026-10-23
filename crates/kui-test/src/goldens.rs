@@ -10,6 +10,10 @@
 //!   Update mode rewrites a golden only when it is missing, unreadable, a
 //!   different size, or beyond the tolerance. A golden within tolerance stays
 //!   byte-identical, so a re-baseline touches exactly the goldens that drifted.
+//! - [`assert_pixel_golden_gated`] asks a gate before it writes a golden,
+//!   missing or refreshed. A gate that refuses fails the assertion and leaves
+//!   the golden as it was. The corpus gates on the CPU oracle
+//!   ([`crate::golden_corpus::assert_corpus_golden`]).
 //! - On drift or a size change the live frame is written to
 //!   `<temp_dir>/kui-pixel-golden-failures-<pid>/<id>.actual.png`, one
 //!   directory per test process so concurrent worktrees and sessions never
@@ -130,6 +134,42 @@ pub fn assert_pixel_golden_in(
     check_pixel_golden(dir, &failure_dir(), id, actual, tolerance, update);
 }
 
+/// A check a frame must pass before it is written as a golden: `Ok(())`
+/// to write it, `Err(reason)` to refuse.
+type Gate<'a> = &'a dyn Fn(&RgbaImage) -> Result<(), String>;
+
+/// [`assert_pixel_golden`], asking `gate` before any golden is written.
+///
+/// A golden is written when it is missing, and under `KUI_UPDATE_GOLDEN`
+/// when the frame does not match it. Before either write, `gate(actual)`
+/// must return `Ok(())`. On `Err(reason)` the assertion fails with the
+/// reason and the golden is left as it was. A frame that matches its golden
+/// never asks the gate.
+#[track_caller]
+pub fn assert_pixel_golden_gated(
+    id: &str,
+    actual: &RgbaImage,
+    tolerance: PixelTolerance,
+    gate: &dyn Fn(&RgbaImage) -> Result<(), String>,
+) {
+    let update = std::env::var_os(UPDATE_GOLDEN_ENV).is_some();
+    assert_pixel_golden_gated_in(&golden_dir(), id, actual, tolerance, update, gate);
+}
+
+/// [`assert_pixel_golden_gated`] with an explicit golden directory and
+/// update mode.
+#[track_caller]
+pub fn assert_pixel_golden_gated_in(
+    dir: &Path,
+    id: &str,
+    actual: &RgbaImage,
+    tolerance: PixelTolerance,
+    update: bool,
+    gate: &dyn Fn(&RgbaImage) -> Result<(), String>,
+) {
+    check_pixel_golden_gated(dir, &failure_dir(), id, actual, tolerance, update, gate);
+}
+
 /// `<temp_dir>/kui-pixel-golden-failures-<pid>`: per test process, so
 /// concurrent worktrees and sessions keep their own failure artifacts.
 fn failure_dir() -> PathBuf {
@@ -170,8 +210,22 @@ fn check_pixel_golden(
     tolerance: PixelTolerance,
     update: bool,
 ) {
+    check_pixel_golden_gated(dir, failure_dir, id, actual, tolerance, update, &|_| Ok(()));
+}
+
+#[track_caller]
+fn check_pixel_golden_gated(
+    dir: &Path,
+    failure_dir: &Path,
+    id: &str,
+    actual: &RgbaImage,
+    tolerance: PixelTolerance,
+    update: bool,
+    gate: Gate<'_>,
+) {
     let path = dir.join(format!("{id}.png"));
     if !path.exists() {
+        refuse_unless_gated(id, actual, gate);
         write_golden(dir, &path, actual);
         assert!(
             update,
@@ -184,6 +238,7 @@ fn check_pixel_golden(
         return;
     };
     if update {
+        refuse_unless_gated(id, actual, gate);
         write_golden(dir, &path, actual);
         return;
     }
@@ -215,6 +270,14 @@ fn check_pixel_golden(
                 path.display(),
             );
         }
+    }
+}
+
+/// Panic, writing nothing, unless `gate` accepts `actual` as golden `id`.
+#[track_caller]
+fn refuse_unless_gated(id: &str, actual: &RgbaImage, gate: Gate<'_>) {
+    if let Err(reason) = gate(actual) {
+        panic!("Refusing to write pixel golden `{id}`: {reason}");
     }
 }
 
@@ -520,5 +583,96 @@ mod tests {
         let path = dir.join("missing_parent/golden.png");
         assert!(message.contains("write pixel golden"), "{message}");
         assert!(message.contains(&path.display().to_string()), "{message}");
+    }
+
+    /// A gate that refuses every frame, and says why.
+    fn refuse(_: &RgbaImage) -> Result<(), String> {
+        Err("the oracle rejects it".to_owned())
+    }
+
+    #[test]
+    fn a_refusing_gate_keeps_a_drifted_golden() {
+        let dir = scratch_dir("gate-drift");
+        let golden = solid(8, 8, [0, 0, 255, 255]);
+        assert_pixel_golden_in(&dir, "gated", &golden, PixelTolerance::GPU, true);
+        let mirrored = top_half_red(&golden);
+        let message = panic_message(|| {
+            assert_pixel_golden_gated_in(
+                &dir,
+                "gated",
+                &mirrored,
+                PixelTolerance::GPU,
+                true,
+                &refuse,
+            );
+        });
+        assert!(
+            message.contains("Refusing to write pixel golden `gated`: the oracle rejects it"),
+            "{message}"
+        );
+        assert_eq!(read_png(&dir.join("gated.png")), golden);
+    }
+
+    #[test]
+    fn a_refusing_gate_writes_no_missing_golden() {
+        let dir = scratch_dir("gate-missing");
+        let frame = solid(4, 4, [9, 9, 9, 255]);
+        for update in [false, true] {
+            let message = panic_message(|| {
+                assert_pixel_golden_gated_in(
+                    &dir,
+                    "unborn",
+                    &frame,
+                    PixelTolerance::GPU,
+                    update,
+                    &refuse,
+                );
+            });
+            assert!(
+                message.contains("Refusing to write pixel golden `unborn`"),
+                "{message}"
+            );
+            assert!(!dir.join("unborn.png").exists(), "update {update}");
+        }
+    }
+
+    #[test]
+    fn a_frame_that_matches_its_golden_never_asks_the_gate() {
+        let dir = scratch_dir("gate-match");
+        let golden = solid(6, 6, [1, 2, 3, 255]);
+        assert_pixel_golden_in(&dir, "steady", &golden, PixelTolerance::EXACT, true);
+        let asked = std::cell::Cell::new(0_u32);
+        let gate = |_: &RgbaImage| {
+            asked.set(asked.get() + 1);
+            Err("asked".to_owned())
+        };
+        for update in [false, true] {
+            assert_pixel_golden_gated_in(
+                &dir,
+                "steady",
+                &golden,
+                PixelTolerance::EXACT,
+                update,
+                &gate,
+            );
+        }
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
+    fn an_accepting_gate_lets_update_mode_rewrite_a_drifted_golden() {
+        let dir = scratch_dir("gate-accept");
+        let golden = solid(8, 8, [0, 0, 255, 255]);
+        assert_pixel_golden_in(&dir, "accepted", &golden, PixelTolerance::GPU, true);
+        let mirrored = top_half_red(&golden);
+        assert_pixel_golden_gated_in(
+            &dir,
+            "accepted",
+            &mirrored,
+            PixelTolerance::GPU,
+            true,
+            &|_| Ok(()),
+        );
+        assert_eq!(read_png(&dir.join("accepted.png")), mirrored);
     }
 }
