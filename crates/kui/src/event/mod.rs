@@ -81,7 +81,7 @@ pub(crate) mod wake_queue;
 
 pub(crate) use channel::MOMENTUM_PHASE_HANDOFF_WINDOW;
 pub(crate) use channel::{
-    AppCommandTx, AppControlEvent, ControlChannelsTx, create_control_channels,
+    AppCommandTx, AppControlEvent, ControlChannelsTx, QueueWaker, create_control_channels,
     create_window_channel,
 };
 pub use channel::{

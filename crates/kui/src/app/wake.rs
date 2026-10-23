@@ -9,7 +9,13 @@
 //!   (`RECLAIM`, which carries no render demand);
 //! - the link thread, on every link tick ([`LinkSink::tick`]) and armed
 //!   deadline ([`LinkSink::deadline`], which keeps the deadline's instant);
-//! - the render thread, on a transient present skip (`RETRY`).
+//! - the render thread, on a transient present skip (`RETRY`);
+//! - the window's event channel, on every admitted event and when its last
+//!   sender drops (`EVENT`), the devtools channel on every request
+//!   (`DEVTOOLS`), and the host at app exit (`SHUTDOWN`, which stays set).
+//!   The loop takes `EVENT` and `DEVTOOLS` at the top of an iteration,
+//!   before it drains what they announce ([`WakeSlot::take_channels`]), and
+//!   the other bits after it handled events ([`WakeSlot::take`]).
 //!
 //! Bits coalesce, so a burst of requests costs one wake, and only a signal
 //! that sets a new bit notifies. `wait` returns at once while any bit is
@@ -80,6 +86,17 @@ impl WakeReason {
     /// Cancelled frame callbacks need host-owned reclamation, without demand.
     pub const RECLAIM: Self = Self(1 << 8);
 
+    /// The window's event channel admitted an event, or its last sender
+    /// dropped (the window closed). The loop takes it with
+    /// [`WakeSlot::take_channels`] before it drains the channel.
+    pub const EVENT: Self = Self(1 << 9);
+    /// A devtools request is queued for the window (`devtools`). Taken with
+    /// [`WakeSlot::take_channels`].
+    pub const DEVTOOLS: Self = Self(1 << 10);
+    /// The app is exiting: the loop ends at the top of its next iteration.
+    /// Once signalled it stays set.
+    pub const SHUTDOWN: Self = Self(1 << 11);
+
     /// The reason bit of `lane`.
     pub const fn from_lane(lane: Lane) -> Self {
         match lane {
@@ -120,6 +137,9 @@ impl WakeReason {
         demand
     }
 }
+
+/// The bits [`WakeSlot::take`] leaves for [`WakeSlot::take_channels`].
+const CHANNEL_BITS: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0 | WakeReason::SHUTDOWN.0;
 
 /// The newest presented feedback, handed from the render thread to the
 /// window task without a lock (PF-14).
@@ -500,13 +520,30 @@ impl WakeSlot {
         }
     }
 
-    /// Drain the pending reasons.
+    /// Drain the pending reasons, except the channel bits (`EVENT`,
+    /// `DEVTOOLS`) and `SHUTDOWN`, which [`Self::take_channels`] reads.
     pub fn take(&self) -> WakeReason {
         #[cfg(test)]
         if let Some(hook) = self.before_take.take() {
             hook(self);
         }
-        WakeReason(self.reasons.swap(0, Ordering::AcqRel))
+        WakeReason(self.reasons.fetch_and(CHANNEL_BITS, Ordering::AcqRel) & !CHANNEL_BITS)
+    }
+
+    /// Drain `EVENT` and `DEVTOOLS`, and report `SHUTDOWN`, which stays set.
+    ///
+    /// The loop calls it at the top of an iteration, before it drains the
+    /// channels these bits announce: a send after this take sets its bit
+    /// again, so the loop never waits with an event or a request queued.
+    pub fn take_channels(&self) -> WakeReason {
+        const TAKEN: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0;
+        WakeReason(self.reasons.fetch_and(!TAKEN, Ordering::AcqRel) & CHANNEL_BITS)
+    }
+
+    /// The pending reasons, without taking them (`testing`).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pending(&self) -> WakeReason {
+        WakeReason(self.reasons.load(Ordering::Acquire))
     }
 
     /// Run `hook` once, inside the next [`Self::take`], just before it
@@ -631,6 +668,12 @@ impl LinkSink for WakeSlot {
         self.deadline
             .store([offset_ns(self.origin, at).cast_unsigned()]);
         self.signal(WakeReason::DEADLINE);
+    }
+}
+
+impl crate::event::QueueWaker for WakeSlot {
+    fn wake(&self) {
+        self.signal(WakeReason::EVENT);
     }
 }
 
@@ -1201,5 +1244,102 @@ mod tests {
         assert!(wake.take().contains(WakeReason::DEADLINE));
         assert_eq!(wake.take_deadline(), Some(early));
         assert_eq!(wake.take_deadline(), None, "take_deadline drains");
+    }
+
+    #[test]
+    fn the_channel_bits_survive_a_frame_take() {
+        let wake = WakeSlot::new();
+        wake.signal(
+            WakeReason::EVENT
+                .union(WakeReason::DEVTOOLS)
+                .union(WakeReason::SHUTDOWN)
+                .union(WakeReason::PAINT),
+        );
+        let frame = wake.take();
+        assert!(frame.contains(WakeReason::PAINT));
+        for bit in [
+            WakeReason::EVENT,
+            WakeReason::DEVTOOLS,
+            WakeReason::SHUTDOWN,
+        ] {
+            assert!(!frame.contains(bit), "take leaves {bit:?}");
+        }
+        let channels = wake.take_channels();
+        assert!(
+            channels.contains(
+                WakeReason::EVENT
+                    .union(WakeReason::DEVTOOLS)
+                    .union(WakeReason::SHUTDOWN)
+            )
+        );
+        assert!(!channels.contains(WakeReason::PAINT));
+        let again = wake.take_channels();
+        assert!(again.contains(WakeReason::SHUTDOWN), "SHUTDOWN stays set");
+        assert!(
+            !again.contains(WakeReason::EVENT) && !again.contains(WakeReason::DEVTOOLS),
+            "EVENT and DEVTOOLS were taken"
+        );
+        assert!(wake.take().is_empty());
+    }
+
+    #[test]
+    fn the_new_bits_are_distinct_and_request_no_lane() {
+        let all = [
+            WakeReason::LINK,
+            WakeReason::DEADLINE,
+            WakeReason::RETRY,
+            WakeReason::PAINT,
+            WakeReason::LAYOUT,
+            WakeReason::REBUILD,
+            WakeReason::STATE,
+            WakeReason::RECLAIM,
+            WakeReason::EVENT,
+            WakeReason::DEVTOOLS,
+            WakeReason::SHUTDOWN,
+        ];
+        for (index, a) in all.iter().enumerate() {
+            for b in &all[index + 1..] {
+                assert!(!a.contains(*b) && !b.contains(*a), "{a:?} overlaps {b:?}");
+            }
+        }
+        for bit in [
+            WakeReason::EVENT,
+            WakeReason::DEVTOOLS,
+            WakeReason::SHUTDOWN,
+        ] {
+            assert!(bit.lanes().is_empty(), "{bit:?} requests no lane");
+        }
+    }
+
+    #[test]
+    fn pending_reads_without_taking() {
+        let wake = WakeSlot::new();
+        assert!(wake.pending().is_empty());
+        wake.signal(WakeReason::PAINT);
+        assert!(wake.pending().contains(WakeReason::PAINT));
+        assert!(
+            wake.take().contains(WakeReason::PAINT),
+            "pending took nothing"
+        );
+    }
+
+    /// The window channel wakes the slot on every admitted event and when
+    /// its last sender drops (the window closed).
+    #[test]
+    fn a_window_channel_send_signals_event() {
+        let wake = WakeSlot::new();
+        let (events, mut receiver) = crate::event::create_window_channel(
+            Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>
+        );
+        events
+            .send(crate::event::WindowEvent::RedrawRequested)
+            .expect("admitted");
+        assert!(wake.take_channels().contains(WakeReason::EVENT));
+        drop(events);
+        assert!(
+            wake.take_channels().contains(WakeReason::EVENT),
+            "the last sender's drop signals EVENT"
+        );
+        assert!(receiver.try_recv().is_ok());
     }
 }

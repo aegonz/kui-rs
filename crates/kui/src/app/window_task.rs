@@ -234,7 +234,7 @@ pub struct WindowTask {
     timings: Arc<crate::metrics::WindowTimings>,
 
     /// Receiver for devtools commands injected by the debug socket server.
-    /// Attached after construction via [`attach_devtools`] (only when the
+    /// Opened after construction by `open_devtools` (only when the
     /// `devtools` feature is on); `None` until the event loop wires it up.
     /// Each request executes against the live [`ViewContainer`] and replies on
     /// its bundled `oneshot`.
@@ -458,13 +458,13 @@ impl WindowTask {
         self.park_delay = park_delay;
     }
 
-    /// Attach a devtools command receiver after construction. The event loop
-    /// calls this once the debug socket server is wired up; until then the
-    /// select-loop arm parks on a never-ready future. Prefer this over
-    /// threading a constructor parameter to keep the construction site stable.
+    /// Open this window's devtools request channel and return the sender the
+    /// debug socket server holds. Each request wakes the loop (`DEVTOOLS`).
     #[cfg(feature = "devtools")]
-    pub(crate) fn attach_devtools(&mut self, rx: crate::devtools::DevtoolsRequestRx) {
+    pub(crate) fn open_devtools(&mut self) -> crate::devtools::DevtoolsRequestTx {
+        let (tx, rx) = crate::devtools::request_channel(Arc::clone(&self.wake));
         self.devtools_rx = Some(rx);
+        tx
     }
 
     /// Execute one devtools request against the live container and reply on
@@ -641,6 +641,15 @@ impl WindowTask {
             if std::mem::take(&mut woke) {
                 self.note_loop_wake(now);
             }
+            // The channel bits first: a send after this take sets its bit
+            // again, so no wait misses a queued event or request.
+            let channels = self.wake.take_channels();
+            #[cfg(feature = "devtools")]
+            if channels.contains(WakeReason::DEVTOOLS) {
+                self.serve_pending_devtools();
+            }
+            #[cfg(not(feature = "devtools"))]
+            let _ = channels;
             let first = match stashed.take() {
                 Some(event) => Some(event),
                 None => match self.event_rx.try_recv() {
@@ -729,11 +738,10 @@ impl WindowTask {
         self.wake.signal(WakeReason::REBUILD);
     }
 
-    /// Serve one queued devtools request without waiting (an overrunning
-    /// loop does not reach `select!`).
+    /// Serve every queued devtools request without waiting.
     fn serve_pending_devtools(&mut self) {
         #[cfg(feature = "devtools")]
-        if let Some(request) = self.devtools_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
+        while let Some(request) = self.devtools_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
             self.serve_devtools(request);
         }
     }
@@ -1286,7 +1294,7 @@ type DevtoolsRequestRx = std::convert::Infallible;
 
 /// Await the next devtools request, parking forever when no receiver is
 /// attached. The select-loop arm uses this so the branch is inert until the
-/// debug socket server wires a receiver in via [`WindowTask::attach_devtools`].
+/// debug socket server opens the channel via [`WindowTask::open_devtools`].
 ///
 /// Once the channel closes (`recv()` returns `None`), the receiver is dropped
 /// to `None` so subsequent polls park on `pending()` instead of immediately
@@ -1641,7 +1649,9 @@ mod tests {
                 runtime.handle().clone(),
                 Arc::clone(&wake),
             );
-            let (events, event_rx) = crate::event::create_window_channel();
+            let (events, event_rx) = crate::event::create_window_channel(
+                Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>
+            );
             let (control, _control_rx) = crate::event::create_control_channels(Arc::new(NoWaker));
             let id = WindowId::next();
             let session_id = WindowSessionId::next();

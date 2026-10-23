@@ -58,7 +58,7 @@ use crate::environment::{SystemColorScheme, ThemeMode};
 use crate::event::wake_queue::{HostClosed, HostWaker};
 use crate::event::{
     AppCommand, AppControlEvent, ControlChannelsTx, MOMENTUM_PHASE_HANDOFF_WINDOW,
-    PointerMomentumEvent, PointerMomentumPhase, WheelSequenceEvent, WheelSequenceId,
+    PointerMomentumEvent, PointerMomentumPhase, QueueWaker, WheelSequenceEvent, WheelSequenceId,
     WheelSequenceKind, WindowEvent, WindowGeometry, create_window_channel,
 };
 use crate::graphics::{GraphicsContext, WindowSurface};
@@ -361,7 +361,11 @@ impl AppHandler {
         let window = Self::create_native_window(event_loop, attrs, &options, &resolved_placement);
         let id = WindowId::next();
 
-        let (event_tx, event_rx) = create_window_channel();
+        // The window's one wake transport (KUI v2): the scheduler binding,
+        // the render thread, the link thread and the window's event channel
+        // all signal it.
+        let wake = WakeSlot::new();
+        let (event_tx, event_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         #[cfg(feature = "testing")]
         crate::window::injector::register(session_id, event_tx.clone(), window.clone());
         // Per-window AT-activation latch (audit G7): starts inactive; the
@@ -397,9 +401,6 @@ impl AppHandler {
         // period seeds the window's period below.
         self.read_display(id);
 
-        // The window's one wake transport (KUI v2 V1): the scheduler binding,
-        // the render thread and the link thread all signal it.
-        let wake = WakeSlot::new();
         let (period, vsync) = window_vsync(&mut self.windows, id, &window, &wake);
         let (mut container, size) = self.build_view_container(
             ViewContainerInputs {
@@ -834,11 +835,10 @@ impl AppHandler {
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                let (dtx, drx) = tokio::sync::mpsc::unbounded_channel();
+                let dtx = task.open_devtools();
                 let sock = std::env::var_os("KUI_DEVTOOLS_SOCK").map(std::path::PathBuf::from);
                 // `serve()` calls `tokio::spawn`; this runs on the winit thread
-                // outside any runtime, so enter the same runtime handle used to
-                // spawn the window task before calling it.
+                // outside any runtime, so enter the app runtime's handle first.
                 let _enter = self.runtime_context.handle().enter();
                 match crate::devtools::serve(dtx, sock) {
                     Ok(path) => {
@@ -846,7 +846,6 @@ impl AppHandler {
                     }
                     Err(e) => tracing::warn!(error = %e, "devtools serve failed"),
                 }
-                task.attach_devtools(drx);
             }
         }
     }

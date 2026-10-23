@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 use winit::window::{CursorGrabMode, CursorIcon};
 
 use crate::event::{
-    ControlChannelsTx, WindowEvent, WindowEventTx, create_control_channels, create_window_channel,
+    ControlChannelsTx, QueueWaker, WindowEvent, WindowEventTx, create_control_channels,
+    create_window_channel,
 };
 use crate::graphics::{SkipReason, SurfaceFrameOutcome};
 use crate::layout::Size;
@@ -244,7 +245,8 @@ impl LoopHarness {
         let container =
             ViewContainer::new(view, runtime.handle().clone(), Arc::clone(&config.wake));
         let scheduler = Arc::clone(container.scheduler());
-        let (events, event_rx) = create_window_channel();
+        let (events, event_rx) =
+            create_window_channel(Arc::clone(&config.wake) as Arc<dyn QueueWaker>);
         let (control, _control_rx) =
             create_control_channels(Arc::new(crate::event::wake_queue::NoHost));
         let presented = Arc::new(Mutex::new(Vec::new()));
@@ -293,11 +295,7 @@ impl LoopHarness {
         });
         task.attach_probe(Arc::clone(&probe), config.park_delay);
         #[cfg(feature = "devtools")]
-        let devtools = {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            task.attach_devtools(rx);
-            tx
-        };
+        let devtools = task.open_devtools();
         let shutdown = CancellationToken::new();
         let join = runtime.spawn(Box::pin(task.run(shutdown.clone())));
         Self {

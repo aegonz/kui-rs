@@ -33,4 +33,5 @@ pub use present_override::PresentModeOverride;
 /// window task can place the overlay marker at the same point the executor
 /// injects synthetic input.
 pub(crate) use query::resolve_point;
-pub use server::{DevtoolsRequest, DevtoolsRequestRx, DevtoolsRequestTx, serve};
+pub(crate) use server::request_channel;
+pub use server::{DevtoolsClosed, DevtoolsRequest, DevtoolsRequestRx, DevtoolsRequestTx, serve};

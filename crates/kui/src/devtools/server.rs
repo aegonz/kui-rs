@@ -1,17 +1,54 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
 use super::command::{DevtoolsCommand, DevtoolsResponse};
+use crate::app::wake::{WakeReason, WakeSlot};
 
 /// One in-flight devtools request: command + a reply channel.
 pub type DevtoolsRequest = (DevtoolsCommand, oneshot::Sender<DevtoolsResponse>);
-/// Sender held by the socket server; receiver lives in the `WindowTask`.
-pub type DevtoolsRequestTx = mpsc::UnboundedSender<DevtoolsRequest>;
-/// Receiver polled inside the `WindowTask` select loop.
+/// Sender held by the socket server. Each send queues the request for the
+/// window's UI thread and wakes it (`WakeReason::DEVTOOLS`).
+#[derive(Clone)]
+pub struct DevtoolsRequestTx {
+    tx: mpsc::UnboundedSender<DevtoolsRequest>,
+    wake: Arc<WakeSlot>,
+}
+
+impl std::fmt::Debug for DevtoolsRequestTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevtoolsRequestTx").finish_non_exhaustive()
+    }
+}
+
+/// The window's loop has ended; the request was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevtoolsClosed;
+
+impl DevtoolsRequestTx {
+    /// Queue `request` for the window and wake its UI thread.
+    ///
+    /// # Errors
+    ///
+    /// [`DevtoolsClosed`] when the window's loop has ended.
+    pub fn send(&self, request: DevtoolsRequest) -> Result<(), DevtoolsClosed> {
+        self.tx.send(request).map_err(|_| DevtoolsClosed)?;
+        self.wake.signal(WakeReason::DEVTOOLS);
+        Ok(())
+    }
+}
+
+/// Receiver drained on the window's UI thread when `DEVTOOLS` is pending.
 pub type DevtoolsRequestRx = mpsc::UnboundedReceiver<DevtoolsRequest>;
+
+/// A request channel for one window whose sends wake `wake`.
+pub(crate) fn request_channel(wake: Arc<WakeSlot>) -> (DevtoolsRequestTx, DevtoolsRequestRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (DevtoolsRequestTx { tx, wake }, rx)
+}
 
 /// Spawn the devtools socket server. Returns the bound socket path. Each line
 /// on a connection is one JSON `DevtoolsCommand`; the reply is one JSON
@@ -80,5 +117,38 @@ async fn handle_conn(stream: tokio::net::UnixStream, tx: DevtoolsRequestTx) {
         if write.write_all(&buf).await.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::app::wake::{WakeReason, WakeSlot};
+
+    #[test]
+    fn a_devtools_request_signals_devtools() {
+        let wake = WakeSlot::new();
+        let (tx, mut rx) = request_channel(Arc::clone(&wake));
+        let (reply, _response) = oneshot::channel();
+        tx.send((DevtoolsCommand::Tree, reply)).expect("queued");
+        assert!(wake.take_channels().contains(WakeReason::DEVTOOLS));
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_send_after_the_window_ended_reports_closed() {
+        let wake = WakeSlot::new();
+        let (tx, rx) = request_channel(Arc::clone(&wake));
+        drop(rx);
+        let (reply, _response) = oneshot::channel();
+        assert_eq!(tx.send((DevtoolsCommand::Tree, reply)), Err(DevtoolsClosed));
+        assert!(
+            wake.take_channels().is_empty(),
+            "a refused request wakes nobody"
+        );
     }
 }
