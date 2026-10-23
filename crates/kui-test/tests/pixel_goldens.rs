@@ -4,6 +4,8 @@
 //! `kui_test::golden_corpus` for what each fixture covers and which goldens
 //! encode known defects. Refresh after review with
 //! `KUI_UPDATE_GOLDEN=1 cargo test -p kui-test --features pixels --test pixel_goldens`.
+//! A refresh writes no golden the CPU oracle rejects, unless its fixture
+//! lists a known defect (`golden_corpus::oracle_verdict`).
 //!
 //! macOS only: the goldens are Metal output. Other backends (lavapipe,
 //! WARP) rasterize edges differently.
@@ -12,9 +14,10 @@
 
 use image::RgbaImage;
 use kui_test::golden_corpus::{
-    GOLDEN_SCALES, GoldenFixture, asymmetric_corpus, golden_id, golden_renderer, render_fixture,
+    GOLDEN_SCALES, GoldenFixture, assert_corpus_golden, asymmetric_corpus, golden_renderer,
+    render_fixture,
 };
-use kui_test::goldens::{PixelTolerance, assert_pixel_golden, diff_images};
+use kui_test::goldens::{PixelTolerance, diff_images};
 use kui_test::pixels::PixelRenderer;
 
 /// One frame of `fixture` at `scale`, drawn by `renderer`.
@@ -32,7 +35,7 @@ fn asymmetric_corpus_matches_pixel_goldens() {
     for fixture in asymmetric_corpus() {
         for scale in GOLDEN_SCALES {
             let frame = render_fixture(&mut golden_renderer(), &fixture, scale);
-            assert_pixel_golden(&golden_id(&fixture, scale), &frame, PixelTolerance::GPU);
+            assert_corpus_golden(&fixture, scale, &frame);
         }
     }
 }

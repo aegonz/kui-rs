@@ -31,11 +31,14 @@
 //! tolerance class its frame must meet against the oracle's
 //! ([`GoldenFixture::oracle`]), and `tests/pixel_oracle.rs` holds every
 //! fixture without a known defect to it, and every fixture with one to
-//! failing it. The oracle does not compare the fringe kui's line pipeline
+//! failing it. A golden is written only through [`assert_corpus_golden`],
+//! which refuses a frame the oracle rejects unless the fixture lists a known
+//! defect. The oracle does not compare the fringe kui's line pipeline
 //! draws beside a line, so a golden of a frame composited from a boundary's
 //! raster snapshot is also held to the same primitives drawn with no slice
 //! (`pixel_goldens.rs`): a snapshot must show what the frame shows.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use kui::interaction::ElementId;
@@ -47,6 +50,7 @@ use kui::render::{
 use kui::style::{Color, Stroke, TextStyle};
 use kui::{GraphicDocument, GraphicFit, GraphicIntent, GraphicQuality};
 
+use crate::goldens::{PixelTolerance, assert_pixel_golden_gated, assert_pixel_golden_gated_in};
 use crate::oracle::{OracleRenderer, OracleTolerance};
 use crate::pixels::PixelRenderer;
 
@@ -332,6 +336,73 @@ pub fn golden_renderer() -> PixelRenderer {
 #[must_use]
 pub fn oracle_renderer() -> OracleRenderer {
     OracleRenderer::new(Arc::new(Mutex::new(crate::fonts::text_system())))
+}
+
+/// Whether `frame`, `fixture`'s frame at `scale`, may be written as its
+/// golden.
+///
+/// A fixture that lists a known defect encodes that defect on purpose, and
+/// its frame is written as it is. Any other fixture's frame must match the
+/// CPU oracle within the fixture's tolerance class. Clearing an id from
+/// `known_defects` therefore takes an oracle pass before the golden can
+/// change.
+///
+/// # Errors
+///
+/// The oracle's report when the frame differs from the oracle's, or why the
+/// oracle cannot draw the fixture.
+pub fn oracle_verdict(
+    fixture: &GoldenFixture,
+    scale: f32,
+    frame: &image::RgbaImage,
+) -> Result<(), String> {
+    if !fixture.known_defects.is_empty() {
+        return Ok(());
+    }
+    let oracle = oracle_renderer()
+        .render(&fixture.primitives, fixture.logical_size, scale)
+        .map_err(|error| error.to_string())?;
+    let report = oracle.compare(frame, fixture.oracle);
+    if report.passed {
+        Ok(())
+    } else {
+        Err(format!("it differs from the CPU oracle: {report}"))
+    }
+}
+
+/// Assert that `frame` matches `fixture`'s golden at `scale` within
+/// [`PixelTolerance::GPU`].
+///
+/// A golden is written, missing or refreshed under `KUI_UPDATE_GOLDEN`,
+/// only when [`oracle_verdict`] accepts the frame.
+#[track_caller]
+pub fn assert_corpus_golden(fixture: &GoldenFixture, scale: f32, frame: &image::RgbaImage) {
+    assert_pixel_golden_gated(
+        &golden_id(fixture, scale),
+        frame,
+        PixelTolerance::GPU,
+        &|candidate| oracle_verdict(fixture, scale, candidate),
+    );
+}
+
+/// [`assert_corpus_golden`] with an explicit golden directory and update
+/// mode.
+#[track_caller]
+pub fn assert_corpus_golden_in(
+    dir: &Path,
+    fixture: &GoldenFixture,
+    scale: f32,
+    frame: &image::RgbaImage,
+    update: bool,
+) {
+    assert_pixel_golden_gated_in(
+        dir,
+        &golden_id(fixture, scale),
+        frame,
+        PixelTolerance::GPU,
+        update,
+        &|candidate| oracle_verdict(fixture, scale, candidate),
+    );
 }
 
 /// Render `fixture.frames` frames at `scale` with `renderer`; return the last.

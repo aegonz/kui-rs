@@ -11,10 +11,18 @@
 
 #![cfg(feature = "pixels")]
 
+use std::path::{Path, PathBuf};
+
+use image::RgbaImage;
+use image::imageops::flip_vertical;
+use kui::layout::{Rect, Size};
+use kui::render::Primitive;
+use kui::style::Color;
 use kui_test::golden_corpus::{
-    GOLDEN_SCALES, GoldenFixture, asymmetric_corpus, golden_id, oracle_renderer,
+    GOLDEN_SCALES, GoldenFixture, assert_corpus_golden_in, asymmetric_corpus, golden_id,
+    oracle_renderer,
 };
-use kui_test::oracle::OracleFrame;
+use kui_test::oracle::{OracleFrame, OracleTolerance};
 
 fn oracle_frame(fixture: &GoldenFixture, scale: f32) -> OracleFrame {
     oracle_renderer()
@@ -46,11 +54,118 @@ fn every_corpus_fixture_renders_in_the_oracle() {
     }
 }
 
+/// A scratch golden directory of this test process, emptied first.
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kui-oracle-gate-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// Run `f`, which must panic, and return its panic message.
+fn panic_message(f: impl FnOnce()) -> String {
+    let payload =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("expected a panic");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn read_png(path: &Path) -> RgbaImage {
+    image::open(path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+        .to_rgba8()
+}
+
+fn flat_fixture() -> GoldenFixture {
+    asymmetric_corpus()
+        .into_iter()
+        .find(|fixture| fixture.id == "flat")
+        .expect("the corpus has the flat fixture")
+}
+
+/// A re-baseline writes no golden the oracle rejects. The flat fixture's
+/// golden is written from the oracle's own frame; a vertically mirrored
+/// frame is refused and leaves that golden as it was.
+#[test]
+fn a_refresh_refuses_a_frame_the_oracle_rejects() {
+    let fixture = flat_fixture();
+    let dir = scratch_dir("refresh");
+    let good = oracle_frame(&fixture, 1.0).image().clone();
+    assert_corpus_golden_in(&dir, &fixture, 1.0, &good, true);
+    let mirrored = flip_vertical(&good);
+    let message = panic_message(|| assert_corpus_golden_in(&dir, &fixture, 1.0, &mirrored, true));
+    assert!(
+        message.contains("Refusing to write pixel golden `flat@1x`"),
+        "{message}"
+    );
+    assert!(message.contains("differs from the CPU oracle"), "{message}");
+    assert_eq!(read_png(&dir.join("flat@1x.png")), good);
+}
+
+/// Nor is a missing golden written from a frame the oracle rejects, with or
+/// without update mode.
+#[test]
+fn a_missing_golden_is_not_written_from_a_frame_the_oracle_rejects() {
+    let fixture = flat_fixture();
+    let dir = scratch_dir("missing");
+    let mirrored = flip_vertical(oracle_frame(&fixture, 1.0).image());
+    for update in [false, true] {
+        let message =
+            panic_message(|| assert_corpus_golden_in(&dir, &fixture, 1.0, &mirrored, update));
+        assert!(
+            message.contains("Refusing to write pixel golden `flat@1x`"),
+            "{message}"
+        );
+        assert!(!dir.join("flat@1x.png").exists(), "update {update}");
+    }
+}
+
+/// A fixture that lists a known defect encodes it on purpose, so its golden
+/// is refreshed without the oracle. Once the id is cleared, a frame the
+/// oracle rejects is refused.
+#[test]
+fn clearing_a_known_defect_takes_an_oracle_pass() {
+    let fixture = GoldenFixture {
+        id: "oracle_gate_known_defect",
+        logical_size: Size::new(8.0, 8.0),
+        frames: 1,
+        primitives: vec![Primitive::filled_rect(
+            Rect::from_xywh(0.0, 0.0, 8.0, 4.0),
+            Color::RED,
+        )],
+        boundary_slices: Vec::new(),
+        oracle: OracleTolerance::EXACT,
+        known_defects: &["GATE-TEST"],
+    };
+    let dir = scratch_dir("known-defect");
+    let golden = dir.join("oracle_gate_known_defect@1x.png");
+    let mirrored = flip_vertical(oracle_frame(&fixture, 1.0).image());
+    assert_corpus_golden_in(&dir, &fixture, 1.0, &mirrored, true);
+    assert_eq!(read_png(&golden), mirrored, "written without the oracle");
+
+    let cleared = GoldenFixture {
+        known_defects: &[],
+        ..fixture
+    };
+    let blank = RgbaImage::new(8, 8);
+    let message = panic_message(|| assert_corpus_golden_in(&dir, &cleared, 1.0, &blank, true));
+    assert!(
+        message.contains("Refusing to write pixel golden `oracle_gate_known_defect@1x`"),
+        "{message}"
+    );
+    assert_eq!(read_png(&golden), mirrored, "the golden is left as it was");
+}
+
 #[cfg(target_os = "macos")]
 mod against_kui {
-    use image::imageops::{flip_horizontal, flip_vertical};
+    use image::imageops::flip_horizontal;
     use kui_test::golden_corpus::{golden_renderer, render_fixture};
-    use kui_test::oracle::OracleTolerance;
 
     use super::*;
 
