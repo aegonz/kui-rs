@@ -33,6 +33,7 @@ use rustc_hash::FxHashMap;
 use crate::window::WindowId;
 
 use super::wake::{WakeReason, WakeSlot};
+use super::window_task::WindowTask;
 
 /// How long app exit waits for every UI thread to end, in all (D4). A
 /// thread still running then is detached and the process exits around it.
@@ -50,6 +51,24 @@ pub(crate) struct UiThread {
 }
 
 impl UiThread {
+    /// Spawn the thread and run `task`'s frame loop on it. With `metrics`,
+    /// the loop's first act records whether the thread got its QoS class
+    /// (DLH-j).
+    ///
+    /// # Errors
+    ///
+    /// The OS refused to create the thread.
+    pub(crate) fn spawn(self, task: WindowTask) -> std::io::Result<UiThreadHandle> {
+        let wake = Arc::clone(task.wake());
+        self.spawn_with(wake, move |qos_ok| {
+            #[cfg(feature = "metrics")]
+            task.note_ui_thread_qos(qos_ok);
+            #[cfg(not(feature = "metrics"))]
+            let _ = qos_ok;
+            task.run();
+        })
+    }
+
     /// Spawn the thread and run `body` on it, at user-interactive QoS and
     /// inside the runtime. `body` receives whether the QoS class was set.
     /// `wake` is the slot `body`'s loop parks on: the handle signals
@@ -347,10 +366,8 @@ mod tests {
             let observed = Arc::clone(&wake);
             let handle = ui_thread(&format!("kui-ui-exit-test-{n}"), &runtime)
                 .spawn_with(wake, move |_| {
-                    // A window's loop parks on its slot here; a poll keeps
-                    // this test independent of the parker.
-                    while !observed.pending().contains(WakeReason::SHUTDOWN) {
-                        std::thread::sleep(Duration::from_millis(1));
+                    while !observed.take_channels().contains(WakeReason::SHUTDOWN) {
+                        observed.wait();
                     }
                 })
                 .expect("spawn");

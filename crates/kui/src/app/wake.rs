@@ -1,7 +1,7 @@
 //! `WakeSlot`: the one wake transport into a window's frame loop (KUI v2 V1).
 //!
 //! Everything that needs the window task to run sets a [`WakeReason`] bit and
-//! notifies one tokio [`Notify`]:
+//! unparks the window's UI thread:
 //! - the scheduler binding, on a lane request's clear-to-pending edge (a
 //!   lane bit), on registration changes (except additions covered by the
 //!   current frame), or on a dirty-registry edge
@@ -18,13 +18,17 @@
 //!   the other bits after it handled events ([`WakeSlot::take`]).
 //!
 //! Bits coalesce, so a burst of requests costs one wake, and only a signal
-//! that sets a new bit notifies. `wait` returns at once while any bit is
-//! pending; otherwise it awaits the notify, whose stored permit makes a
-//! signal between the check and the await impossible to lose. A signal
-//! raised while the task is not parked leaves such a permit behind; `wait`
-//! re-checks the bits after every notification, so it absorbs that permit
-//! and returns only when a reason is pending: no empty iterations. The
-//! window task drains the bits with `take` at the top of each iteration.
+//! that sets a new bit unparks. The window's UI thread is the slot's one
+//! waiter, registered by its first [`WakeSlot::wait`]. `wait` returns at
+//! once while any bit is pending; otherwise it parks. A signal pairs its
+//! `fetch_or` with the waiter's registration through two `SeqCst` fences,
+//! so a signal between the check and the park unparks the thread, whose
+//! park then returns at once. A signal raised while the thread runs leaves
+//! a park token behind; `wait` re-checks the bits after every unpark, so it
+//! absorbs that token and returns only when a reason is pending: no empty
+//! iterations. A signal never takes a lock and never blocks, whatever the
+//! waiter is doing (PF-14). The loop drains the bits at the top of each
+//! iteration.
 //!
 //! The slot also carries values the render thread stores without a wake,
 //! because no decision waits on them: its last render cost
@@ -43,12 +47,12 @@
 //! descheduled while it takes one never parks the thread that delivers
 //! every window's ticks.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented};
-use tokio::sync::Notify;
 
 use crate::graphics::GpuCostSample;
 
@@ -455,10 +459,15 @@ pub struct WakeSlot {
     /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
     /// ns.
     gpu_cost_ns: AtomicU64,
-    notify: Notify,
-    /// `notify_one` calls, for tests.
+    /// The window's UI thread, registered by its first wait. One thread
+    /// waits on a slot.
+    waiter: OnceLock<Thread>,
+    /// Signals that set a new bit (each unparks the waiter), for tests.
     #[cfg(test)]
     notifies: std::sync::atomic::AtomicUsize,
+    /// Runs inside the next signal that would unpark the waiter (tests).
+    #[cfg(test)]
+    signal_hook: SignalHook,
     /// `signal` calls that carried `WakeReason::RETRY`, for tests: two
     /// signals whose bits merged before a take still count twice.
     #[cfg(test)]
@@ -479,9 +488,11 @@ impl WakeSlot {
             presented: PresentedCell::new(),
             render_cost_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
-            notify: Notify::new(),
+            waiter: OnceLock::new(),
             #[cfg(test)]
             notifies: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            signal_hook: SignalHook::default(),
             #[cfg(test)]
             retry_signals: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -489,34 +500,96 @@ impl WakeSlot {
         })
     }
 
-    /// Set `reason` and wake the window task. Safe from any thread; never
-    /// awaits.
+    /// Set `reason` and unpark the window's UI thread. Safe from any
+    /// thread; never blocks and takes no lock (PF-14).
     ///
-    /// A signal whose bits were all pending skips the notify. That is safe:
-    /// only `signal` sets bits, so the signal that set them notifies after
-    /// its own `fetch_or`, and they stay set until the window task takes
-    /// them. A waiter that saw no bit is therefore notified by that setter,
-    /// and one that sees a bit returns without waiting.
+    /// A signal whose bits were all pending skips the unpark. That is safe:
+    /// only `signal` sets bits, so the signal that set them unparked after
+    /// its own `fetch_or`, and they stay set until the loop takes them. A
+    /// waiter that saw no bit is therefore unparked by that setter, and one
+    /// that sees a bit returns without parking.
     pub fn signal(&self, reason: WakeReason) {
+        // Every call that carries RETRY counts, before the early return, so
+        // merged bits still count twice (tests).
         #[cfg(test)]
         if reason.contains(WakeReason::RETRY) {
             self.retry_signals.fetch_add(1, Ordering::Relaxed);
         }
-        let prev = self.reasons.fetch_or(reason.0, Ordering::AcqRel);
+        let prev = self.reasons.fetch_or(reason.0, Ordering::SeqCst);
         if prev & reason.0 == reason.0 {
             return;
         }
         #[cfg(test)]
-        self.notifies.fetch_add(1, Ordering::Relaxed);
-        self.notify.notify_one();
+        {
+            self.notifies.fetch_add(1, Ordering::Relaxed);
+            self.run_signal_hook();
+        }
+        // Pairs with the fence in `register_waiter`: either the waiter's
+        // next read of the bits sees this `fetch_or`, or this read sees the
+        // waiter registered.
+        fence(Ordering::SeqCst);
+        if let Some(waiter) = self.waiter.get() {
+            waiter.unpark();
+        }
     }
 
-    /// Wait until a reason is pending. Returns at once when one already is.
-    /// A notify permit left by a signal that found no waiter is absorbed:
-    /// `wait` returns only when a reason is pending.
-    pub async fn wait(&self) {
+    /// Park the calling thread, the window's UI thread, until a reason is
+    /// pending. Returns at once when one already is.
+    ///
+    /// A park token left by a signal that found the thread running is
+    /// absorbed: `wait` re-checks the bits after every unpark and returns
+    /// only when a reason is pending, so the loop runs no empty iteration.
+    pub fn wait(&self) {
+        self.register_waiter();
         while self.reasons.load(Ordering::Acquire) == 0 {
-            self.notify.notified().await;
+            std::thread::park();
+        }
+    }
+
+    /// Register the calling thread as the slot's waiter (the first wait
+    /// does), then order that before this wait's reads of the bits.
+    fn register_waiter(&self) {
+        let waiter = self.waiter.get_or_init(std::thread::current);
+        debug_assert_eq!(
+            waiter.id(),
+            std::thread::current().id(),
+            "one thread waits on a wake slot"
+        );
+        fence(Ordering::SeqCst);
+    }
+
+    /// [`Self::wait`], giving up after `timeout`. Whether a reason is
+    /// pending (tests).
+    #[cfg(test)]
+    pub(crate) fn wait_for(&self, timeout: Duration) -> bool {
+        self.register_waiter();
+        let end = Instant::now() + timeout;
+        loop {
+            if self.reasons.load(Ordering::Acquire) != 0 {
+                return true;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::park_timeout(left);
+        }
+    }
+
+    /// Run `hook` once, inside the next signal that would unpark the
+    /// waiter: a test's stand-in for a parked thread that handles the wake
+    /// at once (tests).
+    #[cfg(test)]
+    pub(crate) fn on_next_signal(&self, hook: impl FnOnce(&Self) + Send + 'static) {
+        *self.signal_hook.0.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_signal_hook(&self) {
+        // Taken in a statement of its own: the hook may signal again.
+        let hook = self.signal_hook.0.lock().take();
+        if let Some(hook) = hook {
+            hook(self);
         }
     }
 
@@ -658,6 +731,23 @@ impl WakeSlot {
     }
 }
 
+/// A closure that [`WakeSlot::signal`] runs once, with the slot, where it
+/// would unpark the waiter. Tests arm it.
+#[cfg(test)]
+type OnSignal = Box<dyn FnOnce(&WakeSlot) + Send>;
+
+/// The hook [`WakeSlot::on_next_signal`] stores (tests).
+#[cfg(test)]
+#[derive(Default)]
+struct SignalHook(parking_lot::Mutex<Option<OnSignal>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for SignalHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignalHook")
+    }
+}
+
 impl LinkSink for WakeSlot {
     fn tick(&self, tick: LinkTick) {
         self.link.store(tick_words(self.origin, tick));
@@ -679,9 +769,7 @@ impl crate::event::QueueWaker for WakeSlot {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
     use std::sync::Arc;
-    use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
 
     use kui_frame::{Lane, LinkSink, LinkTick, Presented};
@@ -709,8 +797,8 @@ mod tests {
         assert!(wake.take().is_empty(), "take drains the slot");
     }
 
-    /// A signal whose bits are all pending skips the notify: the signal
-    /// that set them notified after its own `fetch_or`, and the bits stay
+    /// A signal whose bits are all pending skips the unpark: the signal
+    /// that set them unparked after its own `fetch_or`, and the bits stay
     /// set until the window task takes them.
     #[test]
     fn a_reason_already_pending_does_not_notify_again() {
@@ -776,13 +864,11 @@ mod tests {
     }
 
     /// PF-14 (present-path decision 11): presented feedback has no consumer
-    /// that waits on it, so storing it must not cost the window task a wake.
+    /// that waits on it, so storing it must not unpark the window's UI
+    /// thread.
     #[test]
     fn presented_feedback_is_stored_without_a_wake() {
         let wake = WakeSlot::new();
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut waiting = pin!(wake.wait());
-        assert!(waiting.as_mut().poll(&mut cx).is_pending());
         let presented = Presented {
             frame_id: 7,
             at: Instant::now(),
@@ -792,13 +878,9 @@ mod tests {
         assert_eq!(
             wake.notifies.load(Ordering::Relaxed),
             0,
-            "presented feedback notifies nobody"
+            "presented feedback unparks nobody"
         );
-        assert!(
-            waiting.as_mut().poll(&mut cx).is_pending(),
-            "a parked window task stays parked"
-        );
-        assert!(wake.take().is_empty(), "it sets no reason");
+        assert!(wake.pending().is_empty(), "it sets no reason");
         assert_eq!(wake.take_presented(), Some(presented));
         assert!(wake.take_presented().is_none(), "take_presented drains");
     }
@@ -1066,71 +1148,92 @@ mod tests {
         assert_eq!(wake.gpu_cost(), GpuCostSample::Unmeasured);
     }
 
+    /// A signal before the first wait (no waiter registered yet) is not
+    /// lost: the wait sees the bit and never parks.
     #[test]
     fn a_pending_signal_never_parks_the_waiter() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
         let wake = WakeSlot::new();
         wake.signal(WakeReason::RETRY);
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(1), wake.wait())
-                .await
-                .expect("a pending signal must not park");
-        });
+        let waiter = Arc::clone(&wake);
+        assert!(
+            returns_at_once(move || waiter.wait()).is_some(),
+            "a pending signal must not park"
+        );
     }
 
     #[test]
     fn a_pending_signal_satisfies_every_wait_until_taken() {
         let wake = WakeSlot::new();
-        let mut cx = Context::from_waker(Waker::noop());
         wake.signal(WakeReason::PAINT);
-        assert!(pin!(wake.wait()).poll(&mut cx).is_ready());
+        let waiter = Arc::clone(&wake);
         assert!(
-            pin!(wake.wait()).poll(&mut cx).is_ready(),
-            "the bit, not the notify permit, is what satisfies a wait"
+            returns_at_once(move || {
+                waiter.wait();
+                waiter.wait();
+            })
+            .is_some(),
+            "the bit, not a park token, is what satisfies a wait"
         );
-    }
-
-    #[test]
-    fn a_leftover_permit_never_returns_an_empty_wait() {
-        let wake = WakeSlot::new();
-        let mut cx = Context::from_waker(Waker::noop());
-        // No waiter is registered, so the notify stores a permit that the
-        // fast path leaves behind.
-        wake.signal(WakeReason::PAINT);
-        assert!(pin!(wake.wait()).poll(&mut cx).is_ready());
         assert!(wake.take().contains(WakeReason::PAINT));
-        let mut waiting = pin!(wake.wait());
-        assert!(
-            waiting.as_mut().poll(&mut cx).is_pending(),
-            "a wait with no reason pending must park, whatever permit is left"
-        );
-        wake.signal(WakeReason::LAYOUT);
-        assert!(waiting.as_mut().poll(&mut cx).is_ready());
-        assert!(wake.take().contains(WakeReason::LAYOUT));
     }
 
+    /// A signal while the waiter runs leaves a park token behind. The next
+    /// wait absorbs it and parks again: no empty iteration.
     #[test]
-    fn a_signal_from_another_thread_wakes_a_parked_waiter() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+    fn a_stale_park_token_never_returns_an_empty_wait() {
         let wake = WakeSlot::new();
+        assert!(!wake.wait_for(Duration::ZERO), "registers this thread");
+        wake.signal(WakeReason::PAINT);
+        assert!(wake.take().contains(WakeReason::PAINT));
+        assert!(
+            !wake.wait_for(Duration::from_millis(50)),
+            "a wait with no reason pending parks, whatever token is left"
+        );
         let signaller = Arc::clone(&wake);
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            signaller.signal(WakeReason::PAINT);
+            signaller.signal(WakeReason::LAYOUT);
         });
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), wake.wait())
-                .await
-                .expect("the signal must wake the waiter");
-        });
+        assert!(wake.wait_for(BLOCKED), "the signal unparks the waiter");
+        assert!(wake.take().contains(WakeReason::LAYOUT));
         thread.join().expect("signaller");
-        assert!(wake.take().contains(WakeReason::PAINT));
+    }
+
+    #[test]
+    fn a_signal_from_another_thread_unparks_a_parked_waiter() {
+        let wake = WakeSlot::new();
+        let waiter = Arc::clone(&wake);
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            waiter.wait();
+            let _ = taken_tx.send(waiter.take());
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        wake.signal(WakeReason::PAINT);
+        let taken = taken_rx
+            .recv_timeout(BLOCKED)
+            .expect("the signal unparked the waiter");
+        assert!(taken.contains(WakeReason::PAINT));
+        thread.join().expect("waiter");
+    }
+
+    /// The test seam that stands in for a parked thread: the hook runs once,
+    /// inside the next signal that would unpark the waiter.
+    #[test]
+    fn a_signal_hook_runs_once_where_the_waiter_would_be_unparked() {
+        let wake = WakeSlot::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        wake.on_next_signal(move |slot| {
+            let _ = tx.send(slot.take());
+        });
+        wake.signal(WakeReason::PAINT);
+        assert_eq!(
+            rx.try_recv().map(|taken| taken.contains(WakeReason::PAINT)),
+            Ok(true),
+            "the hook ran inside signal"
+        );
+        wake.signal(WakeReason::PAINT);
+        assert!(rx.try_recv().is_err(), "the hook runs once");
     }
 
     const REFRESH: Duration = Duration::from_micros(8_333);

@@ -323,9 +323,12 @@ async fn mounted_focused_field_requests_periodic_redraw_for_blinking() {
     element.on_mount(&mut mount_ctx);
     let wait = duration_until_next_caret_blink_transition(element.blink_epoch, Instant::now())
         + Duration::from_millis(100);
-    tokio::time::timeout(wait, rx.wait())
+    // The blink one-shot runs on this test's runtime, so the wait parks a
+    // blocking thread, not the runtime's.
+    let woken = tokio::task::spawn_blocking(move || rx.wait_for(wait))
         .await
-        .expect("focused text field should request blink redraw");
+        .expect("the wait ran");
+    assert!(woken, "focused text field should request blink redraw");
     let lifecycle_ctx = crate::lifecycle::LifecycleContext::new(
         Instant::now(),
         mount_ctx.runtime_context().clone(),

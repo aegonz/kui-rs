@@ -48,6 +48,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
+use super::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreads};
 use super::wake::WakeSlot;
 use super::window_task::{WindowTask, WindowTaskConfig};
 use crate::accessibility::AccessKitWinitAdapter;
@@ -129,8 +130,14 @@ pub struct AppHandler {
     /// Control plane channels for app-level communication.
     channels: ControlChannelsTx,
 
-    /// KUI runtime context for spawning window tasks and mounted view work.
+    /// KUI runtime context: mounted view work spawns on it, and each
+    /// window's UI thread enters its handle.
     runtime_context: RuntimeContext,
+
+    /// Every window's UI thread, and each closed window's `Arc<Window>`
+    /// until its thread ended. App exit joins them before the handler drops
+    /// (D4).
+    ui_threads: UiThreads,
 
     /// Window sessions waiting to be created on next `resumed` event.
     pending_windows: Vec<PendingWindowOpen>,
@@ -303,6 +310,7 @@ impl AppHandler {
             window_controller,
             channels,
             runtime_context,
+            ui_threads: UiThreads::default(),
             pending_windows: initial_windows
                 .into_iter()
                 .map(|request| PendingWindowOpen {
@@ -634,20 +642,43 @@ impl AppHandler {
         self.notify_session_observer();
     }
 
-    /// Launch the per-window `tokio` task that drives the render loop,
-    /// supervised by the app's [`RuntimeContext`].
-    fn spawn_window_task(&self, task: WindowTask, id: WindowId) {
-        self.runtime_context.spawn_supervised(
-            format!("kui-window-task-{id:?}"),
-            move |shutdown| async move {
-                // `WindowTask::run` is a large future (the full per-window
-                // render loop), past clippy's `large_futures` threshold
-                // (16 KiB on stable). `Box::pin` moves it to the heap so the
-                // outer supervised task stays small and the lint stays clean.
-                Box::pin(task.run(shutdown)).await;
-                Ok::<(), String>(())
-            },
-        );
+    /// Run the window's frame loop on a UI thread of its own (MOD-01):
+    /// `kui-ui-<id>`, at user-interactive QoS, inside the app's runtime.
+    fn spawn_window_task(&mut self, task: WindowTask, id: WindowId) {
+        let handle = UiThread {
+            name: format!("kui-ui-{id:?}"),
+            runtime: self.runtime_context.handle().clone(),
+        }
+        .spawn(task)
+        .expect("spawn the window's UI thread");
+        self.ui_threads.insert(id, handle);
+    }
+
+    /// Remove window `id` and release its UI thread without waiting. The
+    /// window is hidden at once. Dropping the entry drops its event
+    /// sender, which disconnects the channel and ends the loop; the host
+    /// keeps the window's `Arc<Window>` until the UI thread ended, so the
+    /// `NSWindow` closes on the main thread, in `UiThreads::prune` on a
+    /// later turn or in `shutdown_ui_threads` at exit (D4).
+    fn release_window(&mut self, id: WindowId) {
+        if let Some(entry) = self.windows.remove(id) {
+            entry.window.set_visible(false);
+            self.ui_threads.release(id, entry.window);
+        }
+    }
+
+    /// App exit: signal every window's loop `SHUTDOWN` and join its UI
+    /// thread, open windows' and closing ones', within
+    /// [`UI_THREAD_EXIT_TIMEOUT`] in all (D4). `App::run` calls it after
+    /// the event loop returned and before the handler drops.
+    pub(super) fn shutdown_ui_threads(&mut self) {
+        let detached = self.ui_threads.shutdown_all(UI_THREAD_EXIT_TIMEOUT);
+        if detached > 0 {
+            tracing::warn!(
+                detached,
+                "window UI threads still running at exit were detached"
+            );
+        }
     }
 
     fn modifiers_after_key_event(
@@ -1161,6 +1192,9 @@ impl ApplicationHandler<HostWake> for AppHandler {
         }
         // Drain without re-arming; a pending wake then finds an empty queue.
         self.drain_commands(event_loop);
+        // Close the windows whose UI thread has ended since (D4). The list
+        // is empty unless a window closed moments ago.
+        self.ui_threads.prune();
     }
 }
 
@@ -1312,17 +1346,17 @@ impl AppHandler {
         }
     }
 
-    /// Window close requested (X button, Alt+F4, etc.). Removes the window
-    /// from the manager (drops `event_tx`, closes the channel, prompting the
-    /// `WindowTask` to exit) and signals the async runtime. Exits the event
-    /// loop if this was the last window.
+    /// Window close requested (X button, Alt+F4, etc.). Removes and hides
+    /// the window and releases its UI thread (`release_window`), and
+    /// signals the async runtime. Exits the event loop if this was the last
+    /// window.
     fn handle_close_requested(
         &mut self,
         event_loop: &ActiveEventLoop,
         id: WindowId,
         session_id: WindowSessionId,
     ) {
-        self.windows.remove(id);
+        self.release_window(id);
         #[cfg(feature = "testing")]
         crate::window::injector::unregister(session_id);
         self.cursor_positions.remove(&id);
@@ -1820,7 +1854,7 @@ impl AppHandler {
 
     fn close_session(&mut self, session_id: WindowSessionId) -> Result<(), WindowError> {
         let id = self.session_window_id(session_id)?;
-        self.windows.remove(id);
+        self.release_window(id);
         #[cfg(feature = "testing")]
         crate::window::injector::unregister(session_id);
         self.cursor_positions.remove(&id);

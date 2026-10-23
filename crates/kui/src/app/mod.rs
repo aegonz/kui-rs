@@ -70,10 +70,6 @@ mod render_thread;
 mod runtime;
 #[cfg(feature = "testing")]
 pub mod testing;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TH1 Task 6 spawns every window's loop on it")
-)]
 pub(crate) mod ui_thread;
 pub(crate) mod vsync_select;
 pub mod wake;
@@ -148,9 +144,19 @@ type RuntimeEnvFactory = Box<dyn FnOnce(&RuntimeContext) -> EnvEntry + Send>;
 ///
 /// # Thread Model
 ///
-/// - **Main Thread**: Runs the winit event loop (required by the OS)
-/// - **Tokio Workers**: Handle async business logic and I/O
-/// - **Communication**: Via async MPSC channels
+/// - **Main thread**: runs the winit event loop (required by the OS) and
+///   routes OS events to each window's channel.
+/// - **UI threads**: one per window, `kui-ui-<id>`, at user-interactive
+///   QoS. Each runs its window's frame loop, parks on the window's wake
+///   slot between iterations, and enters the tokio runtime so view code
+///   can spawn onto it.
+/// - **Render threads**: one per window; the GPU surface lives there.
+/// - **Link threads**: the process display-link threads that tick every
+///   window.
+/// - **Tokio workers**: async business logic and I/O.
+/// - **Communication**: bounded channels whose sends wake their receiver
+///   (a window channel signals the window's wake slot; host commands wake
+///   the event loop).
 pub struct App {
     /// Registered window scene factories by app-defined kind.
     window_scenes: FxHashMap<WindowKind, WindowSceneDefinition>,
@@ -551,6 +557,14 @@ impl App {
 
         // Enter event loop (blocks until exit)
         event_loop.run_app(&mut handler).expect("Event loop error");
+
+        // End every window's loop and join its UI thread, of open windows
+        // and of windows still closing, while the handler still holds each
+        // window's `Arc<Window>` (D4): winit's macOS `Window` drop waits on
+        // the main thread, which runs no event loop now, so a UI thread
+        // must not drop the last one. A loop that has not ended within
+        // 250 ms in all is detached.
+        handler.shutdown_ui_threads();
 
         // Drop the handler first so windows, event senders, and app environment
         // handles are released before runtime task draining begins.

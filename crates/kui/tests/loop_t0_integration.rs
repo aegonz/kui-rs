@@ -42,7 +42,9 @@
 //! - with `metrics`, every link tick the loop takes and every occlusion
 //!   change reaches the window's hub (V1-D21);
 //! - an overrunning loop (every step longer than its slot) still sees
-//!   shutdown and a closed event channel.
+//!   `SHUTDOWN` and a closed event channel;
+//! - the loop runs on its window's own UI thread, at user-interactive QoS,
+//!   inside the app's runtime (MOD-01).
 //!
 //! Run: `cargo test -p kui --features testing --test loop_t0_integration`.
 //! With `KUI_T0_SEQUENCE_OUT=<path>` the scripted 1000 Hz scenario writes its
@@ -106,15 +108,10 @@ fn empty() -> Box<dyn AnyView> {
     Box::new(Empty)
 }
 
-/// Polling and dropping a waiter observes pending reasons without taking
-/// them or sending a wake; pair it with the probe's locked parked snapshot.
-/// Polling may consume a stale notify permit; `wait` rechecks the reason bits.
+/// Whether no reason is pending on the slot, read without taking one; pair
+/// it with the probe's locked parked snapshot.
 fn wake_slot_is_empty(wake: &WakeSlot) -> bool {
-    use std::future::Future;
-    use std::task::{Context, Waker};
-    std::pin::pin!(wake.wait())
-        .poll(&mut Context::from_waker(Waker::noop()))
-        .is_pending()
+    wake.pending().is_empty()
 }
 
 /// Even `n`: a pointer move. Odd `n`: the pointer leaves the window, which
@@ -1347,10 +1344,9 @@ fn a_presented_baseline_counts_a_frame_still_on_its_way_to_the_presenter() {
     run.harness.shutdown();
 }
 
-/// A harness torn down by an abort, or joined after its task panicked, while
-/// a test still holds the presenter. The task's drop joins the render
-/// thread, which sits in the held present, so both teardown paths release
-/// the hold first.
+/// A harness joined after its loop panicked while a test still holds the
+/// presenter. The loop's unwind joins the render thread, which sits in the
+/// held present, so the teardown releases the hold first.
 fn teardown_releases_a_held_present(teardown: Teardown) {
     let mut run = Manual::start(Box::new(empty));
     run.steps(16); // slot 2's tick: a free slot
@@ -1377,11 +1373,6 @@ fn teardown_releases_a_held_present(teardown: Teardown) {
     );
     worker.join().expect("the teardown thread");
     drop(hold);
-}
-
-#[test]
-fn an_aborted_harness_releases_a_held_present() {
-    teardown_releases_a_held_present(Teardown::Abort);
 }
 
 #[test]
@@ -1472,6 +1463,82 @@ fn a_presented_frame_costs_the_window_task_no_wake() {
         "presented feedback is not demand"
     );
     run.harness.shutdown();
+}
+
+/// MOD-01: the loop runs on its window's own UI thread, named for the
+/// window, at user-interactive QoS (ADR-047 rule 6), inside the app's
+/// runtime.
+#[test]
+fn the_loop_runs_on_its_ui_thread_at_user_interactive_qos() {
+    let run = Manual::start(Box::new(empty));
+    // A fresh unused slot lets the registration's wake produce at once.
+    run.clock.advance(Duration::from_secs(1));
+    let (tx, rx) = mpsc::channel();
+    let _registration =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                let _ = tx.send((
+                    std::thread::current().name().map(str::to_owned),
+                    kui_frame::qos::current_thread_is_user_interactive(),
+                    tokio::runtime::Handle::try_current().is_ok(),
+                ));
+                ControlFlow::Break
+            });
+    let (name, interactive, in_runtime) = rx.recv_timeout(SETTLE).expect("the registration fired");
+    let name = name.expect("the UI thread is named");
+    assert!(
+        name.starts_with("kui-ui-"),
+        "the loop runs on its UI thread, not on {name}"
+    );
+    assert_eq!(
+        interactive,
+        cfg!(target_os = "macos"),
+        "the UI thread runs at user-interactive QoS"
+    );
+    assert!(in_runtime, "the UI thread enters the app's runtime");
+    run.harness.shutdown();
+}
+
+/// The last sender drops while an event is still queued, before the
+/// iteration that drains it takes its `EVENT` bit. The batch drains the
+/// event and then meets the disconnect; the loop must still end at once,
+/// not park on a closed channel with no bit set. (The parked loop wakes
+/// only on bits, so the batch's `Disconnected` arm must set one.)
+#[test]
+fn a_disconnect_drained_inside_an_event_batch_ends_the_loop() {
+    let mut run = Manual::start(Box::new(empty));
+    // A fresh unused slot lets the registration's wake produce at once.
+    run.clock.advance(Duration::from_secs(1));
+    let (inside_tx, inside) = mpsc::channel();
+    let (go, go_rx) = mpsc::channel::<()>();
+    let _held =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                let _ = inside_tx.send(());
+                // Holds the UI thread inside this frame while the test queues an
+                // event and drops the sender behind it.
+                let _ = go_rx.recv_timeout(SETTLE);
+                ControlFlow::Break
+            });
+    inside
+        .recv_timeout(SETTLE)
+        .expect("the loop is inside the frame");
+    // Occlusion stops frames, so after the batch the scheduler answers
+    // `Idle` and the loop waits: the case that parked.
+    run.harness.send(WindowEvent::Occluded { occluded: true });
+    run.harness.close_channel();
+    go.send(()).expect("the frame waits for the go");
+    let (done, joined) = mpsc::channel();
+    let harness = run.harness;
+    std::thread::spawn(move || {
+        harness.close();
+        let _ = done.send(());
+    });
+    joined
+        .recv_timeout(SETTLE)
+        .expect("the loop ended on the disconnect its batch drained");
 }
 
 /// PF-14: the last frame of an animation leaves no wake behind. Its
@@ -2614,7 +2681,6 @@ fn an_overrunning_loop_still_sees_its_window_close() {
 enum Teardown {
     Shutdown,
     Close,
-    Abort,
     Panic,
 }
 
@@ -2623,7 +2689,6 @@ impl Teardown {
         match self {
             Self::Shutdown => run.harness.shutdown(),
             Self::Close => run.harness.close(),
-            Self::Abort => run.harness.abort(),
             Self::Panic => {
                 // A fresh unused slot lets the registration's wake produce
                 // immediately, without a deadline supplied by this test.
@@ -2755,18 +2820,8 @@ fn window_close_drops_a_registration_created_during_unmount() {
 }
 
 #[test]
-fn aborted_window_task_drops_a_registration_that_owns_its_binding() {
-    self_binding_capture_drops_on_teardown(Teardown::Abort);
-}
-
-#[test]
 fn panicked_window_task_drops_a_registration_that_owns_its_binding() {
     self_binding_capture_drops_on_teardown(Teardown::Panic);
-}
-
-#[test]
-fn aborted_window_task_drops_a_registration_created_during_unmount() {
-    unmount_registration_drops_on_teardown(Teardown::Abort);
 }
 
 #[test]

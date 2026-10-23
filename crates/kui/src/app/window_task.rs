@@ -1,19 +1,21 @@
-//! Per-window async task for event handling and frame production.
+//! The window's frame loop, run on the window's UI thread.
 //!
-//! This module provides [`WindowTask`], which runs on a tokio task and owns
-//! the component tree, layout, input, and primitive recording for a window.
-//! It does *not* own the GPU surface: that lives on a dedicated per-window
-//! render thread (see [`render_thread`](super::render_thread)). The main
-//! winit thread stays free for event routing only.
+//! This module provides [`WindowTask`], which runs on a `std::thread` of its
+//! own (`app::ui_thread`, MOD-01) and owns the component tree, layout,
+//! input, and primitive recording for a window. It does *not* own the GPU
+//! surface: that lives on a dedicated per-window render thread (see
+//! [`render_thread`](super::render_thread)). The main winit thread stays
+//! free for event routing only.
 //!
-//! # Architecture (KUI v2 V1)
+//! # Architecture (KUI v2 V2)
 //!
 //! ```text
 //! link thread ──tick/deadline──┐        render thread ──RETRY───────┐
-//! scheduler binding ──edges────┼──▶ WakeSlot (bits + Notify) ◀──────┘
+//! scheduler binding ──edges────┼──▶ WakeSlot (bits + parker) ◀──────┘
 //!                              │    WakeSlot (stored, no wake) ◀── render
 //!                              │      thread: render cost, GPU cost sample,
 //!                              │      presented feedback
+//! event channel, devtools, host exit ──EVENT/DEVTOOLS/SHUTDOWN──▶ WakeSlot
 //! WindowTask::run, per iteration:
 //!   now = clock.now()                       (the one clock sample)
 //!   events + wake bits + stored presented feedback
@@ -33,6 +35,8 @@
 //! - One frame per link slot; clean steps publish nothing; the link stops
 //!   after 2 idle slots, and idle windows render nothing. An idle loop
 //!   disarms the deadline it armed, so no stale deadline wakes it.
+//! - The loop parks on the wake slot with `std::thread::park`; it never
+//!   awaits, so a tokio worker never hosts it (`render_cadence_gate`).
 //!
 //! # Thread Safety
 //!
@@ -50,15 +54,15 @@ use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, LATCH_RESERVE, Lane,
     LinkSink, Produce, SchedulerConfig, SchedulerEvent, VsyncSource,
 };
-use tokio::sync::mpsc::error::TryRecvError;
-use tokio_util::sync::CancellationToken;
 use winit::window::Window;
 
 use wgpu::PresentMode;
 
 use crate::component::InputEvent;
 use crate::damage::FullDamageReason;
-use crate::event::{AppCommandTx, CoalescedWindowEventDrain, WindowEvent, WindowEventRx};
+use crate::event::{
+    AppCommandTx, CoalescedWindowEventDrain, TryRecvError, WindowEvent, WindowEventRx,
+};
 use crate::graphics::{Compositor, GpuCostSample, WindowSurface, select_present_mode};
 use crate::layout::Size;
 use crate::metrics::metrics;
@@ -140,9 +144,9 @@ pub(crate) struct WindowTaskParts {
     pub timings: Arc<crate::metrics::WindowTimings>,
 }
 
-/// Async task that produces frames for one window.
+/// The frame loop of one window.
 ///
-/// Each window gets its own `WindowTask` running on the tokio runtime.
+/// Each window gets its own `WindowTask`, run on the window's UI thread.
 /// Events are processed immediately to update state; each frame's primitives
 /// are recorded into an owned [`FrameSnapshot`][crate::render::FrameSnapshot]
 /// and published to the window's render thread, which presents at vsync. The
@@ -161,10 +165,11 @@ pub(crate) struct WindowTaskParts {
 /// 2. `WindowSurface` created on main thread (macOS requirement).
 /// 3. The surface is wrapped in a `Compositor` and moved onto the render
 ///    thread in `WindowTask::new`, and the window's vsync source is
-///    registered with the process link thread; the task is then moved to
-///    tokio via `runtime.spawn_supervised(...)`.
-/// 4. Task runs until the event channel closes or shutdown is cancelled.
-/// 5. On every exit, including panic or task abortion, the container drops
+///    registered with the process link thread; the task then moves to the
+///    window's UI thread (`UiThread::spawn`).
+/// 4. The loop runs until the event channel disconnects or the host signals
+///    `SHUTDOWN`.
+/// 5. On every exit, including an unwind, the container drops
 ///    and unmounts its elements before a final drop guard drains every
 ///    callback, including those registered by unmount hooks. The render
 ///    thread shuts down and joins when the task's frame step drops.
@@ -233,16 +238,12 @@ pub struct WindowTask {
     #[cfg(feature = "metrics")]
     timings: Arc<crate::metrics::WindowTimings>,
 
-    /// Receiver for devtools commands injected by the debug socket server.
-    /// Opened after construction by `open_devtools` (only when the
-    /// `devtools` feature is on); `None` until the event loop wires it up.
-    /// Each request executes against the live [`ViewContainer`] and replies on
-    /// its bundled `oneshot`.
-    ///
-    /// The field is present in both feature states so the `select!` arm parses
-    /// identically; with `devtools` off the receiver type is uninhabited and
-    /// the channel can never yield a request.
-    devtools_rx: Option<DevtoolsRequestRx>,
+    /// Devtools requests from the debug socket server, opened by
+    /// [`Self::open_devtools`]; `None` until the event loop wires a window
+    /// up. Each request executes against the live [`ViewContainer`] and
+    /// replies on its bundled `oneshot`. Every send signals `DEVTOOLS`.
+    #[cfg(feature = "devtools")]
+    devtools_rx: Option<crate::devtools::DevtoolsRequestRx>,
 
     /// Shared live GPU handles for the offscreen screenshotter, stored from
     /// the config. `Some` once the app wired them up (always, today). Held so
@@ -268,7 +269,8 @@ pub struct WindowTask {
 
     /// Must remain the last field: Rust drops fields in declaration order,
     /// so every container unmount runs before the final registry drain.
-    /// This also covers panic, cancellation and a never-polled run future.
+    /// This also covers an unwind, and a task dropped before it ran (a UI
+    /// thread that failed to spawn).
     _registry_shutdown: RegistryShutdownGuard,
 }
 
@@ -435,6 +437,7 @@ impl WindowTask {
             _timings_registration: crate::metrics::register_window_timings(&parts.timings),
             #[cfg(feature = "metrics")]
             timings: parts.timings,
+            #[cfg(feature = "devtools")]
             devtools_rx: None,
             #[cfg(feature = "devtools")]
             screenshot_gpu: None,
@@ -473,108 +476,110 @@ impl WindowTask {
         tx
     }
 
-    /// Execute one devtools request against the live container and reply on
-    /// its bundled `oneshot`. With the `devtools` feature off the request type
-    /// is uninhabited, so the `match` has no reachable arms and the call is
-    /// never made — the method exists only to keep the `select!` arm valid in
-    /// both feature states.
-    fn handle_devtools_request(&mut self, request: DevtoolsRequest) {
-        #[cfg(feature = "devtools")]
-        {
-            use crate::devtools::{DevtoolsCommand, DevtoolsResponse};
+    /// The window's wake slot. The UI thread's handle signals `SHUTDOWN` on
+    /// it.
+    pub(crate) const fn wake(&self) -> &Arc<WakeSlot> {
+        &self.wake
+    }
 
-            let (command, reply) = request;
-            let response = match &command {
-                // Screenshot renders on the UI thread via a second
-                // `UnifiedRenderer` that shares the live device/queue/text
-                // system — `execute` returns "unimplemented" for it. Handled
-                // here because it needs the window task's GPU handles, size,
-                // and scale factor, none of which the container-only executor
-                // sees.
-                DevtoolsCommand::Screenshot { path } => {
-                    let Some(gpu) = self.screenshot_gpu.as_ref() else {
-                        let _ = reply.send(DevtoolsResponse::Error {
-                            message: "screenshot gpu unavailable".into(),
-                        });
-                        return;
-                    };
-                    if self.screenshotter.is_none() {
-                        self.screenshotter = Some(crate::devtools::Screenshotter::new(
-                            Arc::clone(&gpu.device),
-                            Arc::clone(&gpu.queue),
-                            Arc::clone(&gpu.text_system),
-                            &gpu.shader_registry,
-                        ));
-                    }
-                    // Reading the current frame off the present cycle is
-                    // desync-safe: `render_recorded()` clears only per-element
-                    // paint flags, while the authoritative marks live in the
-                    // dirty_registry (re-drained by the next real rebuild) and
-                    // the damage differ's `previous` is owned by the render
-                    // thread, which never sees this unpublished snapshot. The
-                    // single-threaded select! loop also forbids interleaving
-                    // with a real `FrameStep::run`.
-                    let mut snap = self.step.container.render_owned_snapshot_reusing(None);
-                    // Append the visible devtools cursor marker so a captured
-                    // frame shows where the synthetic pointer is, matching the
-                    // live window. The screenshot builds its own snapshot off
-                    // the present cycle, so the live frame-production overlay
-                    // append does not reach it — mirror it here.
-                    for (prim, _id) in self.step.devtools_cursor.primitives(self.step.frame_id) {
-                        snap.primitives.push(prim);
-                    }
-                    let shooter = self
-                        .screenshotter
-                        .as_mut()
-                        .expect("screenshotter built above");
-                    match shooter.capture(
-                        &snap.primitives,
-                        &snap.boundary_slices,
-                        self.step.size,
-                        self.step.scale_factor as f32,
-                    ) {
-                        Ok(img) => {
-                            let (width, height) = (img.width(), img.height());
-                            match img.save(path) {
-                                Ok(()) => DevtoolsResponse::Wrote {
-                                    path: path.clone(),
-                                    width,
-                                    height,
-                                },
-                                Err(e) => DevtoolsResponse::Error {
-                                    message: format!("save {path}: {e}"),
-                                },
-                            }
+    /// Record whether the window's UI thread set user-interactive QoS
+    /// (DLH-j): the first thing the thread does with its task.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_ui_thread_qos(&self, set: bool) {
+        self.timings.note_qos(set);
+    }
+
+    /// Execute one devtools request against the live container and reply on
+    /// its bundled `oneshot`.
+    #[cfg(feature = "devtools")]
+    fn handle_devtools_request(&mut self, request: crate::devtools::DevtoolsRequest) {
+        use crate::devtools::{DevtoolsCommand, DevtoolsResponse};
+
+        let (command, reply) = request;
+        let response = match &command {
+            // Screenshot renders on the UI thread via a second
+            // `UnifiedRenderer` that shares the live device/queue/text
+            // system — `execute` returns "unimplemented" for it. Handled
+            // here because it needs the window task's GPU handles, size,
+            // and scale factor, none of which the container-only executor
+            // sees.
+            DevtoolsCommand::Screenshot { path } => {
+                let Some(gpu) = self.screenshot_gpu.as_ref() else {
+                    let _ = reply.send(DevtoolsResponse::Error {
+                        message: "screenshot gpu unavailable".into(),
+                    });
+                    return;
+                };
+                if self.screenshotter.is_none() {
+                    self.screenshotter = Some(crate::devtools::Screenshotter::new(
+                        Arc::clone(&gpu.device),
+                        Arc::clone(&gpu.queue),
+                        Arc::clone(&gpu.text_system),
+                        &gpu.shader_registry,
+                    ));
+                }
+                // Reading the current frame off the present cycle is
+                // desync-safe: `render_recorded()` clears only per-element
+                // paint flags, while the authoritative marks live in the
+                // dirty_registry (re-drained by the next real rebuild) and
+                // the damage differ's `previous` is owned by the render
+                // thread, which never sees this unpublished snapshot. The
+                // single-threaded select! loop also forbids interleaving
+                // with a real `FrameStep::run`.
+                let mut snap = self.step.container.render_owned_snapshot_reusing(None);
+                // Append the visible devtools cursor marker so a captured
+                // frame shows where the synthetic pointer is, matching the
+                // live window. The screenshot builds its own snapshot off
+                // the present cycle, so the live frame-production overlay
+                // append does not reach it — mirror it here.
+                for (prim, _id) in self.step.devtools_cursor.primitives(self.step.frame_id) {
+                    snap.primitives.push(prim);
+                }
+                let shooter = self
+                    .screenshotter
+                    .as_mut()
+                    .expect("screenshotter built above");
+                match shooter.capture(
+                    &snap.primitives,
+                    &snap.boundary_slices,
+                    self.step.size,
+                    self.step.scale_factor as f32,
+                ) {
+                    Ok(img) => {
+                        let (width, height) = (img.width(), img.height());
+                        match img.save(path) {
+                            Ok(()) => DevtoolsResponse::Wrote {
+                                path: path.clone(),
+                                width,
+                                height,
+                            },
+                            Err(e) => DevtoolsResponse::Error {
+                                message: format!("save {path}: {e}"),
+                            },
                         }
-                        Err(message) => DevtoolsResponse::Error { message },
                     }
+                    Err(message) => DevtoolsResponse::Error { message },
                 }
-                // A focus change moves the window's key state first, through
-                // the `set_key` the window's focus events use, so the
-                // ambient policy and the scheduler see it; the container
-                // dispatch and its reply stay the executor's.
-                DevtoolsCommand::WindowFocus { focused } => {
-                    self.set_key(*focused);
-                    crate::devtools::execute(&mut self.step.container, &command)
-                }
-                _ => {
-                    // Position the visible cursor overlay at the same point
-                    // the executor will inject input, so a human watching the
-                    // window sees where the synthetic pointer lands. Drag uses
-                    // its destination point. Resolution failure leaves the
-                    // overlay where it was; `execute` still reports the error.
-                    self.update_devtools_cursor(&command);
-                    crate::devtools::execute(&mut self.step.container, &command)
-                }
-            };
-            let _ = reply.send(response);
-        }
-        #[cfg(not(feature = "devtools"))]
-        {
-            // `request` is uninhabited; silence the unused binding and prove
-            // unreachability to the compiler.
-            match request {}
-        }
+            }
+            // A focus change moves the window's key state first, through
+            // the `set_key` the window's focus events use, so the
+            // ambient policy and the scheduler see it; the container
+            // dispatch and its reply stay the executor's.
+            DevtoolsCommand::WindowFocus { focused } => {
+                self.set_key(*focused);
+                crate::devtools::execute(&mut self.step.container, &command)
+            }
+            _ => {
+                // Position the visible cursor overlay at the same point
+                // the executor will inject input, so a human watching the
+                // window sees where the synthetic pointer lands. Drag uses
+                // its destination point. Resolution failure leaves the
+                // overlay where it was; `execute` still reports the error.
+                self.update_devtools_cursor(&command);
+                crate::devtools::execute(&mut self.step.container, &command)
+            }
+        };
+        let _ = reply.send(response);
     }
 
     /// Update the visible cursor overlay for a synthetic-input command.
@@ -608,36 +613,40 @@ impl WindowTask {
         self.step.set_scale_factor(scale_factor);
     }
 
-    /// Run the window's frame loop until the event channel closes or the app
-    /// shuts down, then join the render thread.
+    /// Run the window's frame loop on the calling thread, the window's UI
+    /// thread, until the event channel disconnects (the window closed) or
+    /// the host signals `SHUTDOWN` (app exit); then stop the link and join
+    /// the render thread.
     ///
-    /// Each iteration takes one clock sample, handles what woke it (window
-    /// events, then wake bits: link ticks, deadlines, lane-request edges,
-    /// `STATE`, render retries), feeds the scheduler the presented feedback
-    /// the render thread stored meanwhile (it raises no wake of its own),
-    /// reads the registry's pending lane requests (content demand, which
-    /// waits for L(k)) and the registrations' next wake, and asks the frame
-    /// scheduler. `Produce` runs the frame step at once and loops.
-    /// `WaitUntil` arms on the link thread the earlier of its instant and
-    /// the due instant of a present retry still owed (H-3). `Idle` arms an
-    /// owed retry's due instant, else disarms a deadline the loop no longer
-    /// waits for.
-    /// The loop waits only when the scheduler has nothing due, so it never
-    /// parks with a due frame (HOST-15), and nothing on the frame path waits
-    /// on a millisecond-rounded tokio timer (MR-01).
+    /// Each iteration takes one clock sample, then the channel bits
+    /// (`EVENT`, `DEVTOOLS`, `SHUTDOWN`) and drains what they announce:
+    /// devtools requests, then one bounded event batch. It then handles the
+    /// other wake bits (link ticks, deadlines, lane-request edges, `STATE`,
+    /// render retries), feeds the scheduler the presented feedback the
+    /// render thread stored meanwhile (it raises no wake of its own), reads
+    /// the registry's pending lane requests (content demand, which waits for
+    /// L(k)) and the registrations' next wake, and asks the frame scheduler.
+    /// `Produce` runs the frame step at once and loops. `WaitUntil` arms on
+    /// the link thread the earlier of its instant and the due instant of a
+    /// present retry still owed (H-3). `Idle` arms an owed retry's due
+    /// instant, else disarms a deadline the loop no longer waits for. The
+    /// loop parks on the wake slot only when the scheduler has nothing due,
+    /// so it never parks with a due frame (HOST-15), and nothing on the
+    /// frame path waits on a timer (MR-01) or awaits (`render_cadence_gate`).
     ///
-    /// A `Produce` loops without reaching `select!`, so an overrunning window
-    /// (every step longer than its slot) could run `Produce` forever. Each
-    /// `Produce` therefore checks shutdown, a closed event channel ends the
-    /// loop from `try_recv` too, and a second `Produce` with no wait since
-    /// the first yields to the runtime and serves a pending devtools request
-    /// first. A steady window goes `Produce`, `WaitUntil`, wait, and never
-    /// yields.
-    pub async fn run(mut self, shutdown: CancellationToken) {
-        let mut stashed: Option<WindowEvent> = None;
+    /// A `Produce` loops to the top without parking, so an overrunning
+    /// window (every step longer than its slot) still sees `SHUTDOWN`, a
+    /// disconnected channel and devtools requests on every iteration. The
+    /// thread is the window's own: the loop yields to nothing.
+    ///
+    /// An event sent between the channel take and the drain is handled by
+    /// the drain and leaves its `EVENT` bit set, so the next park returns at
+    /// once into one iteration with no event: the price of taking the bit
+    /// before the drain, which is what makes a lost event impossible. A
+    /// disconnect the batch drains sets `EVENT` again for the same reason
+    /// (`process_event_batch`), so the next iteration ends the loop.
+    pub fn run(mut self) {
         let mut woke = false;
-        // A `Produce` ran since the loop last waited.
-        let mut produced = false;
         loop {
             let now = self.clock.now();
             #[cfg(feature = "testing")]
@@ -648,26 +657,23 @@ impl WindowTask {
                 self.note_loop_wake(now);
             }
             // The channel bits first: a send after this take sets its bit
-            // again, so no wait misses a queued event or request.
+            // again, so no park misses a queued event or request.
             let channels = self.wake.take_channels();
+            if channels.contains(WakeReason::SHUTDOWN) {
+                break;
+            }
             #[cfg(feature = "devtools")]
             if channels.contains(WakeReason::DEVTOOLS) {
                 self.serve_pending_devtools();
             }
-            #[cfg(not(feature = "devtools"))]
-            let _ = channels;
-            let first = match stashed.take() {
-                Some(event) => Some(event),
-                None => match self.event_rx.try_recv() {
-                    Ok(event) => Some(event),
-                    Err(TryRecvError::Empty) => None,
-                    // Every sender dropped: the window closed.
-                    Err(TryRecvError::Disconnected) => break,
-                },
-            };
-            if let Some(first) = first {
-                self.step.container.scheduler().resume_reclaim();
-                self.process_event_batch(first, now);
+            match self.event_rx.try_recv() {
+                Ok(first) => {
+                    self.step.container.scheduler().resume_reclaim();
+                    self.process_event_batch(first, now);
+                }
+                Err(TryRecvError::Empty) => {}
+                // Every sender dropped: the window closed.
+                Err(TryRecvError::Disconnected) => break,
             }
             self.observe_presented();
             self.observe_wake(now);
@@ -675,16 +681,6 @@ impl WindowTask {
             self.observe_registrations(now);
             match self.scheduler.step(now) {
                 Decision::Produce(produce) => {
-                    if std::mem::replace(&mut produced, true) {
-                        // The last step overran its slot. Let this worker's
-                        // other tasks run before the next one; the step keeps
-                        // this iteration's sample, so the yield counts in u.
-                        tokio::task::yield_now().await;
-                        self.serve_pending_devtools();
-                    }
-                    if shutdown.is_cancelled() {
-                        break;
-                    }
                     self.produce(&produce, now);
                     continue;
                 }
@@ -707,34 +703,21 @@ impl WindowTask {
                     self.step.container.shrink_idle_capacity(now);
                 }
             }
-            produced = false;
             self.sync_link();
             self.before_park(now);
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                event = self.event_rx.recv() => match event {
-                    Some(event) => stashed = Some(event),
-                    None => break,
-                },
-                () = self.wake.wait() => {}
-                // The arm is always present so `select!` parses identically in
-                // both feature states; without `devtools` it never fires.
-                Some(request) = recv_devtools(&mut self.devtools_rx) => {
-                    self.serve_devtools(request);
-                }
-            }
+            self.wake.wait();
             woke = true;
         }
         self.link.stop();
         self.step.shutdown();
         // Field-drop order unmounts the container before the registry guard
-        // drains it, on this path and on panic or task cancellation.
+        // drains it, on this path and on an unwind.
     }
 
     /// Execute a devtools request. Injected commands can change the view
     /// invisibly to the registry, so it forces a Rebuild-lane frame.
-    fn serve_devtools(&mut self, request: DevtoolsRequest) {
+    #[cfg(feature = "devtools")]
+    fn serve_devtools(&mut self, request: crate::devtools::DevtoolsRequest) {
         // Outside activity for a parked destructor chain, like an event. The
         // lane below is posted on the wake slot directly, not through the
         // binding, and an occluded window produces no frame to reset the
@@ -745,8 +728,8 @@ impl WindowTask {
     }
 
     /// Serve every queued devtools request without waiting.
+    #[cfg(feature = "devtools")]
     fn serve_pending_devtools(&mut self) {
-        #[cfg(feature = "devtools")]
         while let Some(request) = self.devtools_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
             self.serve_devtools(request);
         }
@@ -770,8 +753,29 @@ impl WindowTask {
                     drain.push(event);
                     drained += 1;
                 }
-                Err(_) => break,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The last sender dropped, and its `EVENT` bit was taken
+                    // at the top of this iteration with the bits of the
+                    // events this batch drained. Set it again, so the next
+                    // wait returns at once and the next iteration's
+                    // `try_recv` sees the disconnect and ends the loop: a
+                    // closed channel never leaves the loop parked with no
+                    // bit set.
+                    self.wake.signal(WakeReason::EVENT);
+                    break;
+                }
             }
+        }
+        if drained == max_events {
+            // The budget may have left events queued, or a disconnect
+            // behind the last event it drained, which no `try_recv` here
+            // saw. The bits their sends and the last sender's drop set were
+            // taken at the top of this iteration, so wake the next one.
+            // When the queue is empty and open, that iteration finds
+            // nothing; the budget is rarely reached (under `Balanced` it
+            // exceeds the channel's capacity).
+            self.wake.signal(WakeReason::EVENT);
         }
         let (mut events, stats): (Vec<WindowEvent>, crate::event::EventDrainStats) = drain.finish();
         metrics().record_event_drain(
@@ -1288,49 +1292,6 @@ impl WindowTask {
     }
 }
 
-// Devtools request/receiver aliases used by the `select!` arm. Defined in both
-// feature states so the arm and its helpers parse identically (this tokio
-// version rejects `#[cfg]` on a `select!` arm). With `devtools` off the request
-// type is uninhabited and the receiver is `()`, so the arm can never fire.
-#[cfg(feature = "devtools")]
-type DevtoolsRequest = crate::devtools::DevtoolsRequest;
-#[cfg(feature = "devtools")]
-type DevtoolsRequestRx = crate::devtools::DevtoolsRequestRx;
-
-/// Uninhabited stand-in for a devtools request when the feature is off. No
-/// value of this type can be constructed, so the `select!` arm's body is
-/// statically unreachable.
-#[cfg(not(feature = "devtools"))]
-enum DevtoolsRequest {}
-#[cfg(not(feature = "devtools"))]
-type DevtoolsRequestRx = std::convert::Infallible;
-
-/// Await the next devtools request, parking forever when no receiver is
-/// attached. The select-loop arm uses this so the branch is inert until the
-/// debug socket server opens the channel via [`WindowTask::open_devtools`].
-///
-/// Once the channel closes (`recv()` returns `None`), the receiver is dropped
-/// to `None` so subsequent polls park on `pending()` instead of immediately
-/// resolving — otherwise the select loop would busy-spin on a dead channel.
-#[cfg(feature = "devtools")]
-async fn recv_devtools(rx: &mut Option<DevtoolsRequestRx>) -> Option<DevtoolsRequest> {
-    let got = match rx {
-        Some(r) => r.recv().await,
-        None => return std::future::pending().await,
-    };
-    if got.is_none() {
-        *rx = None; // channel closed — stop polling it
-    }
-    got
-}
-
-/// Feature-off variant: there is no receiver, so always park. The signature
-/// matches the enabled variant so the `select!` arm compiles unchanged.
-#[cfg(not(feature = "devtools"))]
-async fn recv_devtools(_rx: &mut Option<DevtoolsRequestRx>) -> Option<DevtoolsRequest> {
-    std::future::pending().await
-}
-
 /// Whether an input outcome needs a produced frame.
 fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
     outcome.needs_redraw()
@@ -1644,13 +1605,18 @@ mod tests {
         session_id: WindowSessionId,
         /// Holds the receiver of the commands the task sends the host.
         control: crate::event::ControlChannelsTx,
-        _events: crate::event::WindowEventTx,
+        /// The window channel's only sender; `None` once a test dropped it.
+        events: Option<crate::event::WindowEventTx>,
         /// Dropped last: the container spawns on it.
         _runtime: tokio::runtime::Runtime,
     }
 
     impl Rig {
         fn new() -> Self {
+            Self::with_profile(LatencyProfile::default())
+        }
+
+        fn with_profile(latency_profile: LatencyProfile) -> Self {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("test runtime");
@@ -1694,7 +1660,7 @@ mod tests {
                 period: PERIOD,
                 command_tx: control.command_tx.clone(),
                 size: Size::new(400.0, 300.0),
-                latency_profile: LatencyProfile::default(),
+                latency_profile,
                 #[cfg(feature = "metrics")]
                 timings,
             });
@@ -1703,7 +1669,7 @@ mod tests {
                 wake,
                 session_id,
                 control,
-                _events: events,
+                events: Some(events),
                 _runtime: runtime,
             }
         }
@@ -1906,5 +1872,51 @@ mod tests {
         assert_eq!(rig.native_period_reports(), [t60], "the next tick sent it");
         tick(&mut rig, t60);
         assert!(rig.native_period_reports().is_empty(), "and only that one");
+    }
+
+    /// The window channel's `EVENT` bits are taken at the top of an
+    /// iteration, before its event batch drains the channel. A batch that
+    /// reaches its budget wakes the next iteration: events it left queued
+    /// are drained there, and so is a disconnect behind the last event it
+    /// drained, whose bit the top of this iteration took. A closed channel
+    /// never leaves the loop parked with no bit set.
+    #[test]
+    fn a_batch_that_reaches_its_budget_wakes_the_next_iteration() {
+        let profile = LatencyProfile::LowLatency;
+        let budget = profile.max_events_per_frame();
+        assert!(
+            budget < crate::event::channel::WINDOW_EVENT_CHANNEL_CAPACITY,
+            "the channel holds one budget and more"
+        );
+        for (queued, close) in [(budget + 1, false), (budget, true)] {
+            let mut rig = Rig::with_profile(profile);
+            let events = rig.events.take().expect("the rig's sender");
+            for _ in 0..queued {
+                events.send(WindowEvent::RedrawRequested).expect("admitted");
+            }
+            if close {
+                drop(events);
+            } else {
+                rig.events = Some(events);
+            }
+            // What `run` does at the top of an iteration, then its batch.
+            assert!(rig.wake.take_channels().contains(WakeReason::EVENT));
+            let first = rig.task.event_rx.try_recv().expect("an event is queued");
+            rig.task.process_event_batch(first, Instant::now());
+            assert!(
+                rig.wake.pending().contains(WakeReason::EVENT),
+                "{queued} events queued, closed: {close}: the batch wakes the next iteration"
+            );
+            let next = rig.task.event_rx.try_recv();
+            if close {
+                assert_eq!(
+                    next.err(),
+                    Some(TryRecvError::Disconnected),
+                    "the next iteration meets the disconnect and ends the loop"
+                );
+            } else {
+                assert!(next.is_ok(), "the next iteration drains what was left");
+            }
+        }
     }
 }
