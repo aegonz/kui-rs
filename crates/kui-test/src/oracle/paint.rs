@@ -3,7 +3,7 @@
 //! Each shape takes tiny-skia's coverage (`raster`) and blends it in kui's
 //! colour model (`canvas`). Positions are physical pixels: logical ones
 //! times the scale. Where kui's code and its intent differ, this draws the
-//! intent and the plan's open questions record the difference:
+//! intent:
 //! - a group's clip intersects the one it is drawn under (kui replaces it);
 //! - an effect group applies its own clip (kui ignores it);
 //! - a mask group multiplies its content by the mask's alpha (kui draws the
