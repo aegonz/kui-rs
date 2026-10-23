@@ -6,9 +6,11 @@
 //! Animation, so the scheduler does not park them behind background work
 //! while a frame is due. macOS applies the class to the calling thread only,
 //! so each thread calls [`set_current_thread_user_interactive`] as its first
-//! action.
+//! action. A failure is counted ([`failure_count`]); `WindowTimings::qos_ok`
+//! reports it.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Why the calling thread's QoS class was not set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,29 @@ impl fmt::Display for QosError {
 
 impl std::error::Error for QosError {}
 
+/// Failed [`set_current_thread_user_interactive`] calls in this process, on
+/// any frame thread (DLH-j). `Unsupported` is not counted: a platform
+/// without QoS classes has nothing to fail.
+static FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// How many [`set_current_thread_user_interactive`] calls have failed in
+/// this process: the render threads, the link threads and the UI threads.
+/// `kui::metrics::WindowTimings::qos_ok` reads it (DLH-j).
+pub fn failure_count() -> u32 {
+    FAILURES.load(Ordering::Relaxed)
+}
+
+/// `pthread_set_qos_class_self_np`'s status as a result, counting a failure.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn status_result(status: i32) -> Result<(), QosError> {
+    if status == 0 {
+        Ok(())
+    } else {
+        FAILURES.fetch_add(1, Ordering::Relaxed);
+        Err(QosError::Os(status))
+    }
+}
+
 /// Run the calling thread at user-interactive QoS.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)] // FFI; the crate root denies unsafe_code.
@@ -42,11 +67,7 @@ pub fn set_current_thread_user_interactive() -> Result<(), QosError> {
     let status = unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
     };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(QosError::Os(status))
-    }
+    status_result(status)
 }
 
 /// Run the calling thread at user-interactive QoS.
@@ -115,5 +136,17 @@ mod tests {
             QosError::Unsupported.to_string(),
             "thread QoS classes are not supported on this platform"
         );
+    }
+
+    /// DLH-j: a failed call is counted for `WindowTimings::qos_ok`; a
+    /// successful one is not. Other tests run alongside, so the count is
+    /// read as a difference.
+    #[test]
+    fn a_failed_qos_call_is_counted() {
+        let before = failure_count();
+        assert_eq!(status_result(0), Ok(()));
+        assert_eq!(failure_count(), before, "success is not a failure");
+        assert_eq!(status_result(22), Err(QosError::Os(22)));
+        assert!(failure_count() > before, "the failure is counted");
     }
 }

@@ -37,6 +37,9 @@ pub struct WindowTimings {
     occluded_since: Mutex<Option<Instant>>,
     /// The last link tick's period in nanoseconds; 0 before the first tick.
     link_period_ns: AtomicU64,
+    /// The window UI thread's QoS: 0 before the thread recorded it, 1 set,
+    /// 2 not set (DLH-j).
+    qos: AtomicU8,
 }
 
 impl WindowTimings {
@@ -57,6 +60,7 @@ impl WindowTimings {
             gpu_status: AtomicU8::new(GpuTimingStatus::NotCompiled.as_u8()),
             occluded_since: Mutex::new(None),
             link_period_ns: AtomicU64::new(0),
+            qos: AtomicU8::new(0),
         }
     }
 
@@ -178,6 +182,26 @@ impl WindowTimings {
     pub fn link_period(&self) -> Option<Duration> {
         NonZeroU64::new(self.link_period_ns.load(Ordering::Relaxed))
             .map(|period_ns| Duration::from_nanos(period_ns.get()))
+    }
+
+    /// Whether this window's frame threads run at user-interactive QoS
+    /// (DLH-j): its UI thread set the class, and no frame thread in the
+    /// process (render, link or UI) failed to set it. `None` until the UI
+    /// thread records its own result. `Some(false)` on a platform without
+    /// QoS classes.
+    pub fn qos_ok(&self) -> Option<bool> {
+        match self.qos.load(Ordering::Relaxed) {
+            0 => None,
+            state => Some(state == 1 && kui_frame::qos::failure_count() == 0),
+        }
+    }
+
+    /// Recorder: whether the window's UI thread set user-interactive QoS
+    /// (the UI thread, as it starts).
+    #[doc(hidden)]
+    pub fn note_qos(&self, ui_thread_set: bool) {
+        self.qos
+            .store(if ui_thread_set { 1 } else { 2 }, Ordering::Relaxed);
     }
 
     /// Recorder: commit a terminal frame record (render thread, or
@@ -535,5 +559,17 @@ mod tests {
             None,
             "the slot grid's 120 Hz stand-in is not the link's period"
         );
+    }
+
+    /// DLH-j: `qos_ok` is `None` until the window's UI thread records its
+    /// own result, then folds in every frame thread's failures.
+    #[test]
+    fn qos_ok_reads_the_ui_thread_and_the_process_failures() {
+        let timings = window_timings_for_test();
+        assert_eq!(timings.qos_ok(), None, "nothing recorded yet");
+        timings.note_qos(false);
+        assert_eq!(timings.qos_ok(), Some(false));
+        timings.note_qos(true);
+        assert_eq!(timings.qos_ok(), Some(kui_frame::qos::failure_count() == 0));
     }
 }

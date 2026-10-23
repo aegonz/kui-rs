@@ -70,6 +70,11 @@ mod render_thread;
 mod runtime;
 #[cfg(feature = "testing")]
 pub mod testing;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TH1 Task 6 spawns every window's loop on it")
+)]
+pub(crate) mod ui_thread;
 pub(crate) mod vsync_select;
 pub mod wake;
 mod window_activity;
