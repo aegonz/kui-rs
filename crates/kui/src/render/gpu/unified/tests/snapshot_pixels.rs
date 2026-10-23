@@ -649,3 +649,51 @@ fn raster_composites_counts_the_snapshot_composites_the_main_passes_drew() {
     assert_eq!(counts, [(0, 0), (0, 0), (0, 0), (0, 0), (1, 1), (1, 2)]);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+/// A composite is counted when a main pass receives its batch, not when it
+/// is queued: a frame that runs no main pass draws no composite and counts
+/// none. `render` queues none in such a frame today, so the job is queued by
+/// hand after the boundary is promoted, the way a hit of it queues one, and
+/// the frame after it has a viewport with no height.
+#[test]
+fn raster_composites_counts_nothing_for_a_frame_without_a_main_pass() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+    let primitives = rects_between_pixels(0.0, 0.0);
+    let slice = hit_slice(0..primitives.len());
+    for _ in 0..5 {
+        render_drift_frame(&fixture, &mut renderer, &primitives, &[slice]);
+    }
+    assert_eq!(
+        renderer.raster_composites(),
+        1,
+        "the fifth frame composited"
+    );
+
+    let (width, height) = DRIFT_VIEWPORT;
+    let mut batches = Vec::new();
+    assert!(renderer.emit_raster_cache_composite(
+        &slice,
+        [0.0, 0.0],
+        UnifiedVertex::NO_CLIP,
+        Size::new(width as f32, height as f32),
+        &mut batches,
+    ));
+    let (texture, view) = scissor_test_target(&fixture, width, height);
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &primitives,
+        &[slice],
+        Size::new(width as f32, 0.0),
+    );
+    assert!(
+        renderer.scratch_boundary_raster_composite_jobs.is_empty(),
+        "the frame without a main pass dropped the job"
+    );
+    assert_eq!(renderer.raster_composites(), 1);
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
