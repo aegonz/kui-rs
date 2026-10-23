@@ -1,8 +1,8 @@
 //! Event system for communication between threads.
 //!
-//! This module defines the event types and channel infrastructure for
-//! bidirectional communication between the main winit thread and the
-//! async tokio runtime.
+//! This module defines the event types and channel infrastructure between
+//! the main winit thread, each window's UI thread and the async tokio
+//! runtime.
 //!
 //! # Architecture: Control Plane + Data Plane
 //!
@@ -25,10 +25,10 @@
 //!          │            │            │                   │
 //!          ▼            ▼            ▼                   ▼
 //!     ┌─────────┐  ┌─────────┐  ┌─────────┐    ┌──────────────────────┐
-//!     │ Task 1  │  │ Task 2  │  │ Task 3  │    │   Control Task       │
+//!     │UI thread│  │UI thread│  │UI thread│    │   Control Task       │
 //!     │(window) │  │(window) │  │(window) │    │ (spawn/cleanup)      │
 //!     └─────────┘  └─────────┘  └─────────┘    └──────────────────────┘
-//!                    Async Runtime (tokio)
+//!          one std::thread per window           Async Runtime (tokio)
 //! ```
 //!
 //! # Control Plane
