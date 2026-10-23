@@ -31,13 +31,17 @@
 //! (present-path decision 11). They are atomics, not locks: the render
 //! thread never waits for the window task to store them, and the window
 //! task never waits for the render thread to read them.
+//!
+//! The link tick and the fired deadline are sequence-locked too (DLH-d):
+//! the link thread stores them without a lock, so a window whose thread is
+//! descheduled while it takes one never parks the thread that delivers
+//! every window's ticks.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented};
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::graphics::GpuCostSample;
@@ -240,6 +244,148 @@ fn instant_at(origin: Instant, offset_ns: i64) -> Instant {
     .unwrap_or(origin)
 }
 
+/// A sequence lock over `N` words, taken by one thread and stored by any,
+/// where neither side ever parks (DLH-d).
+///
+/// It is [`PresentedCell`]'s protocol with one addition: a store claims the
+/// odd `seq` with a compare-exchange before it writes, so two storing
+/// threads never interleave their words. In production the stores come
+/// from the window's current link source, on whichever thread delivers its
+/// ticks: the view link's `kui-link-rl` run-loop thread, CoreVideo's
+/// callback thread on the CVDisplayLink fallback, or the grid's `kui-link`
+/// thread. Around a source switch two of them can briefly store into the
+/// same window, and the claim makes that overlap safe; a test that ticks a
+/// window by hand beside the process link thread does the same. A losing
+/// store spins for the length of the other, a few word stores. A take
+/// never waits: it reads `seq`, the words and `seq` again, and returns
+/// nothing when a store raced it. Every store here is followed by a
+/// signal, which wakes the next iteration to take it.
+///
+/// Orderings are [`PresentedCell`]'s: words are stored with `Release` and
+/// loaded with `Acquire`, so a take that reads a word of a later store has
+/// observed that store's odd `seq`, and its second read of `seq` differs.
+#[derive(Debug)]
+struct SeqWords<const N: usize> {
+    seq: AtomicU64,
+    words: [AtomicU64; N],
+    /// `seq` of the store the reader took last. Only the reader touches it.
+    taken: AtomicU64,
+}
+
+impl<const N: usize> SeqWords<N> {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            words: [const { AtomicU64::new(0) }; N],
+            taken: AtomicU64::new(0),
+        }
+    }
+
+    /// Store `words` over the last store. Never parks.
+    fn store(&self, words: [u64; N]) {
+        self.store_with(words, || {});
+    }
+
+    /// [`Self::store`], with `mid_store` run after the first word: where a
+    /// take can find a store in progress. Tests take there.
+    #[inline]
+    fn store_with(&self, words: [u64; N], mid_store: impl FnOnce()) {
+        let mut seq = self.seq.load(Ordering::Relaxed);
+        loop {
+            if seq & 1 == 1 {
+                // Another store holds the claim.
+                std::hint::spin_loop();
+                seq = self.seq.load(Ordering::Relaxed);
+                continue;
+            }
+            match self.seq.compare_exchange_weak(
+                seq,
+                seq.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => seq = current,
+            }
+        }
+        let mut mid_store = Some(mid_store);
+        for (cell, word) in self.words.iter().zip(words) {
+            cell.store(word, Ordering::Release);
+            if let Some(mid_store) = mid_store.take() {
+                mid_store();
+            }
+        }
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The words stored since the last take, if a whole store can be read
+    /// now. One thread takes. Never waits.
+    fn take(&self) -> Option<[u64; N]> {
+        self.take_with(|| {})
+    }
+
+    /// [`Self::take`], with `mid_take` run after the first word: where a
+    /// store can race it. Tests store there.
+    #[inline]
+    fn take_with(&self, mid_take: impl FnOnce()) -> Option<[u64; N]> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & 1 == 1 || seq == self.taken.load(Ordering::Relaxed) {
+            // A store is in progress, or nothing was stored since the last
+            // take.
+            return None;
+        }
+        let mut mid_take = Some(mid_take);
+        let mut words = [0; N];
+        for (word, cell) in words.iter_mut().zip(&self.words) {
+            *word = cell.load(Ordering::Acquire);
+            if let Some(mid_take) = mid_take.take() {
+                mid_take();
+            }
+        }
+        if self.seq.load(Ordering::Relaxed) != seq {
+            // A store began since the first read.
+            return None;
+        }
+        self.taken.store(seq, Ordering::Relaxed);
+        Some(words)
+    }
+}
+
+/// A link tick as [`SeqWords`]: V(k) and V(k+1) as signed nanoseconds from
+/// `origin`, then the cadence and the native period in nanoseconds. The
+/// pattern names every field, so a field added to `LinkTick` fails to
+/// compile here until the cell carries it.
+fn tick_words(origin: Instant, tick: LinkTick) -> [u64; 4] {
+    let LinkTick {
+        timestamp,
+        target,
+        period,
+        native_period,
+    } = tick;
+    [
+        offset_ns(origin, timestamp).cast_unsigned(),
+        offset_ns(origin, target).cast_unsigned(),
+        nanos(period),
+        nanos(native_period),
+    ]
+}
+
+/// Inverse of [`tick_words`].
+fn tick_from_words(origin: Instant, words: [u64; 4]) -> LinkTick {
+    let [timestamp, target, period, native_period] = words;
+    LinkTick {
+        timestamp: instant_at(origin, timestamp.cast_signed()),
+        target: instant_at(origin, target.cast_signed()),
+        period: Duration::from_nanos(period),
+        native_period: Duration::from_nanos(native_period),
+    }
+}
+
+/// `duration` in nanoseconds, saturating.
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// [`WakeSlot`]'s encoding of [`GpuCostSample::Unmeasured`].
 const GPU_COST_UNMEASURED: u64 = 0;
 /// [`WakeSlot`]'s encoding of [`GpuCostSample::Stale`].
@@ -254,7 +400,7 @@ type BeforeTake = Box<dyn FnOnce(&WakeSlot) + Send>;
 /// The [`BeforeTake`] armed for the next [`WakeSlot::take`], if any.
 #[cfg(test)]
 #[derive(Default)]
-struct TakeHook(Mutex<Option<BeforeTake>>);
+struct TakeHook(parking_lot::Mutex<Option<BeforeTake>>);
 
 #[cfg(test)]
 impl TakeHook {
@@ -276,8 +422,13 @@ impl std::fmt::Debug for TakeHook {
 #[derive(Debug)]
 pub struct WakeSlot {
     reasons: AtomicU32,
-    link: Mutex<Option<LinkTick>>,
-    deadline: Mutex<Option<Instant>>,
+    /// Origin of the tick and deadline offsets. Any instant serves.
+    origin: Instant,
+    /// The newest link tick ([`tick_words`]); the link thread stores it
+    /// without a lock (DLH-d).
+    link: SeqWords<4>,
+    /// The last deadline to come due, as one offset from `origin`.
+    deadline: SeqWords<1>,
     presented: PresentedCell,
     render_cost_ns: AtomicU64,
     /// The render thread's last [`GpuCostSample`], encoded: 0 is
@@ -302,8 +453,9 @@ impl WakeSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             reasons: AtomicU32::new(0),
-            link: Mutex::new(None),
-            deadline: Mutex::new(None),
+            origin: Instant::now(),
+            link: SeqWords::new(),
+            deadline: SeqWords::new(),
             presented: PresentedCell::new(),
             render_cost_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
@@ -364,17 +516,25 @@ impl WakeSlot {
         *self.before_take.0.lock() = Some(Box::new(hook));
     }
 
-    /// The newest link tick since the last call, if any.
+    /// The newest link tick since the last call, if a whole one can be read
+    /// now. Only the window's UI thread calls it. It never waits for the
+    /// link thread: a call that a store races returns `None`, and that
+    /// store's own `LINK` signal wakes the next iteration, which takes it.
     pub fn take_link(&self) -> Option<LinkTick> {
-        self.link.lock().take()
+        self.link
+            .take()
+            .map(|words| tick_from_words(self.origin, words))
     }
 
     /// The instant of the last deadline to come due since the last call, if
     /// any. The window task clears the deadline it armed only when this
     /// matches it: an earlier deadline that came due before a re-arm
-    /// replaced it leaves the new one armed. Only the window task reads it.
+    /// replaced it leaves the new one armed. Only the window's UI thread
+    /// reads it, and, like [`Self::take_link`], it never waits.
     pub(crate) fn take_deadline(&self) -> Option<Instant> {
-        self.deadline.lock().take()
+        self.deadline
+            .take()
+            .map(|[at]| instant_at(self.origin, at.cast_signed()))
     }
 
     /// Store presented feedback from the render thread: `Queue::present`
@@ -463,12 +623,13 @@ impl WakeSlot {
 
 impl LinkSink for WakeSlot {
     fn tick(&self, tick: LinkTick) {
-        *self.link.lock() = Some(tick);
+        self.link.store(tick_words(self.origin, tick));
         self.signal(WakeReason::LINK);
     }
 
     fn deadline(&self, at: Instant) {
-        *self.deadline.lock() = Some(at);
+        self.deadline
+            .store([offset_ns(self.origin, at).cast_unsigned()]);
         self.signal(WakeReason::DEADLINE);
     }
 }
@@ -927,5 +1088,118 @@ mod tests {
         });
         thread.join().expect("signaller");
         assert!(wake.take().contains(WakeReason::PAINT));
+    }
+
+    const REFRESH: Duration = Duration::from_micros(8_333);
+
+    fn tick_at(timestamp: Instant, period: Duration, native_period: Duration) -> LinkTick {
+        LinkTick {
+            timestamp,
+            target: timestamp + period,
+            period,
+            native_period,
+        }
+    }
+
+    /// DLH-d: the tick cell carries every field, instants before the slot's
+    /// origin included.
+    #[test]
+    fn a_link_tick_round_trips_every_field() {
+        let wake = WakeSlot::new();
+        let early = wake
+            .origin
+            .checked_sub(Duration::from_millis(3))
+            .unwrap_or(wake.origin);
+        let tick = tick_at(early, Duration::from_micros(16_667), REFRESH);
+        wake.tick(tick);
+        assert_eq!(wake.take_link(), Some(tick));
+        assert_eq!(wake.take_link(), None, "take_link drains");
+        let late = tick_at(wake.origin + Duration::from_secs(5), REFRESH, REFRESH);
+        wake.tick(late);
+        assert_eq!(wake.take_link(), Some(late));
+    }
+
+    /// DLH-d: a take finds a store in progress and returns at once.
+    #[test]
+    fn a_take_never_waits_for_a_tick_store_in_progress() {
+        let wake = WakeSlot::new();
+        let tick = tick_at(Instant::now(), REFRESH, REFRESH);
+        wake.link.store_with(tick_words(wake.origin, tick), || {
+            assert_eq!(
+                wake.take_link(),
+                None,
+                "a store in progress reads as nothing"
+            );
+        });
+        assert_eq!(wake.take_link(), Some(tick));
+    }
+
+    /// A take that a store races returns nothing; the store's own `LINK`
+    /// signal wakes the next iteration, which takes the newer tick.
+    #[test]
+    fn a_tick_stored_during_a_take_is_taken_next() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        let first = tick_at(at, REFRESH, REFRESH);
+        let second = tick_at(at + REFRESH, REFRESH, REFRESH);
+        wake.tick(first);
+        assert!(wake.take().contains(WakeReason::LINK));
+        let raced = wake.link.take_with(|| wake.tick(second));
+        assert_eq!(raced, None, "a take that a store raced returns nothing");
+        assert!(
+            wake.take().contains(WakeReason::LINK),
+            "the racing store signalled LINK again"
+        );
+        assert_eq!(wake.take_link(), Some(second));
+    }
+
+    /// The claim keeps two storing threads (a test's hand-fed ticks beside
+    /// the process link thread) from interleaving their words.
+    #[test]
+    fn two_tick_writers_never_tear_a_tick() {
+        fn whole(base: Instant, n: u64) -> LinkTick {
+            let period = Duration::from_nanos(1_000_000 + n);
+            tick_at(base + Duration::from_micros(n), period, period)
+        }
+        fn check(base: Instant, tick: LinkTick) {
+            let n = u64::try_from(tick.period.as_nanos() - 1_000_000).expect("n fits");
+            assert_eq!(tick, whole(base, n), "a torn tick");
+        }
+        let wake = WakeSlot::new();
+        let base = Instant::now();
+        let writers: Vec<_> = (0..2_u64)
+            .map(|writer| {
+                let wake = Arc::clone(&wake);
+                std::thread::spawn(move || {
+                    for n in 0..20_000_u64 {
+                        wake.tick(whole(base, n * 2 + writer));
+                    }
+                })
+            })
+            .collect();
+        while writers.iter().any(|writer| !writer.is_finished()) {
+            if let Some(tick) = wake.take_link() {
+                check(base, tick);
+            }
+        }
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+        if let Some(tick) = wake.take_link() {
+            check(base, tick);
+        }
+    }
+
+    #[test]
+    fn a_deadline_before_the_origin_round_trips() {
+        let wake = WakeSlot::new();
+        let early = wake
+            .origin
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or(wake.origin);
+        wake.deadline(early);
+        assert!(wake.take().contains(WakeReason::DEADLINE));
+        assert_eq!(wake.take_deadline(), Some(early));
+        assert_eq!(wake.take_deadline(), None, "take_deadline drains");
     }
 }
