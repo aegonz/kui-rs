@@ -554,10 +554,18 @@ mod tests {
         let key = TextKey::new("alpha", &style, None);
         let shaped = Arc::new(fresh(&system, "alpha", &style, None));
         cache.insert(key, "alpha", &style, shaped, cache.generation());
+        // A bounded request is served from the `Unbounded` entry when the
+        // label fits, so that probe compares the content too.
+        let bounded = TextKey::new("alpha", &style, Some(400.0));
         assert!(cache.get(key, "alpha", &style).is_some());
-        // The same key with other content stands for a hash collision.
+        assert!(
+            cache.get(bounded, "alpha", &style).is_some(),
+            "anchor: alpha fits at 400"
+        );
+        // The same keys with other content stand for a hash collision.
         assert!(cache.get(key, "omega", &style).is_none());
-        assert_eq!((cache.hit_count(), cache.miss_count()), (1, 1));
+        assert!(cache.get(bounded, "omega", &style).is_none());
+        assert_eq!((cache.hit_count(), cache.miss_count()), (2, 2));
     }
 
     #[test]
@@ -565,12 +573,23 @@ mod tests {
         let system = system();
         let cache = ShapedTextCache::new();
         let style = TextStyle::default();
-        let key = TextKey::new("stale", &style, None);
         let generation = cache.generation();
         cache.invalidate();
-        let shaped = Arc::new(fresh(&system, "stale", &style, None));
-        cache.insert(key, "stale", &style, shaped, generation);
-        assert!(cache.get(key, "stale", &style).is_none());
+        // An unbounded shape, and a wrapped one that also goes under its
+        // laid-out width: no lane takes a shape from the old font db.
+        let wrapping = "the quick brown fox jumps over the lazy dog";
+        for (text, width) in [("stale", None), (wrapping, Some(140.0))] {
+            let key = TextKey::new(text, &style, width);
+            let shaped = Arc::new(fresh(&system, text, &style, width));
+            if let Some(width) = width {
+                assert!(
+                    shaped.laid_out_alias(&style, width).is_some(),
+                    "anchor: {text:?} has a laid-out alias at {width}"
+                );
+            }
+            cache.insert(key, text, &style, shaped, generation);
+            assert!(cache.get(key, text, &style).is_none(), "{text:?}");
+        }
         assert!(cache.is_empty());
         assert_eq!(cache.generation(), generation + 1);
     }
