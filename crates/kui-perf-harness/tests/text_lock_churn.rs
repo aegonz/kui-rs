@@ -13,25 +13,30 @@ use kui_perf_harness::scenes::text_lock_churn::{LABELS, TextLockChurnScene};
 const FRAMES: u64 = 5;
 
 #[test]
-fn text_lock_churn_shapes_and_locks_every_frame() {
-    let samples = run_offscreen(Arc::new(TextLockChurnScene::one_x()), FRAMES);
-    assert_eq!(samples.len(), FRAMES as usize);
-    for sample in &samples {
-        // A reproduction: layout shapes every new label, and the render
-        // side shapes most of them again under its own key. With one key
-        // and one cache shared by layout and render, this is exactly
-        // LABELS.
-        assert!(
-            sample.shape_invocations >= LABELS as u64,
-            "frame {}: {} shapes",
-            sample.frame,
-            sample.shape_invocations
-        );
-        assert!(
-            sample.text_lock_acquisitions >= LABELS as u64,
-            "frame {}: {} text locks",
-            sample.frame,
-            sample.text_lock_acquisitions
-        );
+fn text_lock_churn_shapes_each_changed_label_once_per_scale() {
+    // 1x: layout shapes each new label once; render hits its entry.
+    // 2x: render shapes again at physical size until it shapes at logical
+    // size. Sequential in one test: FrameMetrics is process-wide.
+    for (scene, expected) in [
+        (TextLockChurnScene::one_x(), LABELS as u64),
+        (TextLockChurnScene::two_x(), 2 * LABELS as u64),
+    ] {
+        let samples = run_offscreen(Arc::new(scene), FRAMES);
+        assert_eq!(samples.len(), FRAMES as usize);
+        for sample in &samples {
+            assert_eq!(
+                sample.shape_invocations, expected,
+                "frame {}: shapes",
+                sample.frame
+            );
+            // Atlas preparation's glyph raster loop takes the text lock
+            // once per text primitive.
+            assert!(
+                sample.text_lock_acquisitions >= LABELS as u64,
+                "frame {}: {} text locks",
+                sample.frame,
+                sample.text_lock_acquisitions
+            );
+        }
     }
 }

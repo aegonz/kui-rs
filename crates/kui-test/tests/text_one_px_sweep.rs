@@ -4,7 +4,8 @@
 //! Every step changes each label's width constraint by 1 px. A label that
 //! fits lays out the same at every width, so no step should shape
 //! anything. Counted with `TextCounters::this_thread()`: layout runs on
-//! this test's thread, and other tests' shaping cannot disturb it.
+//! this test's thread, and other tests' shaping cannot disturb it. The
+//! count is 0.
 
 use kui::component::AnyView;
 use kui::component::layout::VStack;
@@ -45,8 +46,9 @@ fn sweep_shapes() -> u64 {
 fn a_one_px_sweep_over_labels_that_fit() {
     let shapes = sweep_shapes();
     println!("1 px sweep: {shapes} shape requests over {STEPS} steps x {LABELS} labels");
-    // A reproduction: every 1 px step lands in a new width bin, so every
-    // label reshapes. Once a label that fits is cached independently of
-    // its width, this becomes `assert_eq!(shapes, 0)`.
-    assert!(shapes > 0, "the sweep reshapes today; got {shapes}");
+    // G11: a label that fits is one Unbounded entry for every width.
+    assert_eq!(
+        shapes, 0,
+        "a 1 px sweep over labels that fit shapes nothing"
+    );
 }
