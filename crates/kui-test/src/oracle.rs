@@ -146,7 +146,7 @@ mod tests {
         StaticGraphicPrimitive,
     };
     use kui::style::{Color, DashPattern, GradientStop, Paint, Shadow, Stroke, TextStyle};
-    use kui::{GraphicDocument, GraphicIntent};
+    use kui::{GraphicDocument, GraphicFit, GraphicIntent, GraphicQuality};
 
     use super::*;
 
@@ -332,6 +332,25 @@ mod tests {
         assert_eq!(pixel(&even_odd, 3, 3), CLEAR, "the inner square is a hole");
     }
 
+    /// A 2 px stroke of the open path from (1, 4) to (7, 4): centred on
+    /// it, so rows 3 and 4, and cut square at its ends.
+    #[test]
+    fn a_path_s_stroke_is_centred_on_it() {
+        let path = PathPrimitive::open(vec![Point::new(1.0, 4.0), Point::new(7.0, 4.0)])
+            .stroke(Stroke::new(Color::BLACK, 2.0));
+        let frame = render(&[Primitive::Path(path)], 8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                let inside = (1..7).contains(&x) && (3..5).contains(&y);
+                assert_eq!(
+                    pixel(&frame, x, y),
+                    if inside { BLACK } else { CLEAR },
+                    "({x}, {y})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_translucent_rect_blends_in_linear_light() {
         let frame = render(
@@ -466,6 +485,64 @@ mod tests {
             [0, 0, 255, 255],
             "three rows above the red"
         );
+    }
+
+    fn graphic(svg: &str) -> Arc<GraphicDocument> {
+        Arc::new(GraphicDocument::from_svg(svg, GraphicIntent::Artwork).expect("the SVG parses"))
+    }
+
+    /// The document's left half is red and its right half blue, texels 0
+    /// to 3 and 4 to 7 of the 8 x 8 texture. Bounds at x = 0.5 put pixel
+    /// 4's centre on the edge between texels 3 and 4, where bilinear
+    /// sampling would mix the halves.
+    #[test]
+    fn a_pixelated_graphic_takes_the_nearest_texel_at_its_opacity() {
+        let halves = graphic(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="2" height="4" fill="red"/><rect x="2" width="2" height="4" fill="blue"/></svg>"#,
+        );
+        let drawn = StaticGraphicPrimitive::new(halves, Rect::from_xywh(0.5, 0.0, 8.0, 8.0))
+            .quality(GraphicQuality::Pixelated)
+            .opacity(0.5);
+        let frame = render(&[Primitive::StaticGraphic(drawn)], 9, 8);
+        assert_eq!(pixel(&frame, 3, 4), [188, 0, 0, 128], "red at half opacity");
+        assert_eq!(
+            pixel(&frame, 4, 4),
+            [0, 0, 188, 128],
+            "blue at half opacity, unmixed"
+        );
+    }
+
+    /// A 4 x 2 document in 8 x 8 bounds at 2x, so a 16 x 16 texture:
+    /// `Contain` scales it by 4 and centres it, `Cover` scales it by 8,
+    /// `Fill` stretches it, and `None` scales it by the device scale from
+    /// the top-left corner.
+    #[test]
+    fn each_fit_places_the_document_as_kui_does() {
+        let wide = graphic(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><rect width="4" height="2" fill="red"/></svg>"#,
+        );
+        let fits = [
+            (GraphicFit::Contain, (0..16, 4..12)),
+            (GraphicFit::Cover, (0..16, 0..16)),
+            (GraphicFit::Fill, (0..16, 0..16)),
+            (GraphicFit::None, (0..8, 0..4)),
+        ];
+        for (fit, (columns, rows)) in fits {
+            let drawn =
+                StaticGraphicPrimitive::new(Arc::clone(&wide), Rect::from_xywh(0.0, 0.0, 8.0, 8.0))
+                    .fit(fit);
+            let frame = render_at(&[Primitive::StaticGraphic(drawn)], 8, 8, 2.0);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let inside = columns.contains(&x) && rows.contains(&y);
+                    assert_eq!(
+                        pixel(&frame, x, y),
+                        if inside { RED } else { CLEAR },
+                        "{fit:?} at ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
