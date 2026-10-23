@@ -261,6 +261,11 @@ pub struct WindowTask {
     #[cfg(feature = "devtools")]
     gpu_cost_source: crate::devtools::GpuCostSource,
 
+    /// The last event batch's storage, handed back to the next batch so a
+    /// batch allocates nothing once it has grown to the drain budget
+    /// (`LatencyProfile::max_events_per_frame`, H-5).
+    event_batch: Vec<WindowEvent>,
+
     /// Must remain the last field: Rust drops fields in declaration order,
     /// so every container unmount runs before the final registry drain.
     /// This also covers panic, cancellation and a never-polled run future.
@@ -443,6 +448,7 @@ impl WindowTask {
             park_delay: Duration::ZERO,
             #[cfg(any(feature = "metrics", feature = "testing"))]
             demand_pending: false,
+            event_batch: Vec::new(),
             _registry_shutdown: registry_shutdown,
         }
     }
@@ -747,8 +753,14 @@ impl WindowTask {
     }
 
     /// Process one event and a bounded number of queued events.
+    #[allow(
+        clippy::iter_with_drain,
+        reason = "`drain(..)` keeps the batch's storage for the next batch; \
+                  `into_iter()` would free it and the next batch would allocate"
+    )]
     fn process_event_batch(&mut self, first_event: WindowEvent, now: Instant) {
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain =
+            CoalescedWindowEventDrain::with_output(std::mem::take(&mut self.event_batch));
         drain.push(first_event);
         let max_events = self.latency_profile.max_events_per_frame().max(1);
         let mut drained = 1;
@@ -761,7 +773,7 @@ impl WindowTask {
                 Err(_) => break,
             }
         }
-        let (events, stats): (Vec<WindowEvent>, crate::event::EventDrainStats) = drain.finish();
+        let (mut events, stats): (Vec<WindowEvent>, crate::event::EventDrainStats) = drain.finish();
         metrics().record_event_drain(
             stats.input_events as u64,
             stats.output_events as u64,
@@ -771,9 +783,10 @@ impl WindowTask {
         if let Some(probe) = &self.probe {
             probe.events(stats.input_events as u64);
         }
-        for event in events {
+        for event in events.drain(..) {
             self.process_event(event, now);
         }
+        self.event_batch = events;
     }
 
     /// Feed the render thread's newest presented feedback, if any, to the
