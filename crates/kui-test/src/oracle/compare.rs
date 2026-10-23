@@ -13,7 +13,7 @@ pub enum PixelClass {
     Interior,
     /// Some neighbour differs: an antialiased or a colour edge.
     Edge,
-    /// Inside the soft fringe kui's line pipeline draws past a line, which
+    /// Inside the soft fringe kui's line pipeline draws beside a line, which
     /// tiny-skia does not draw ([`LINE_FRINGE_PX`](super::LINE_FRINGE_PX)).
     /// Not compared.
     Fringe,
@@ -51,8 +51,14 @@ impl OracleTolerance {
         edge: 0,
         edge_outliers: 0,
     };
-    /// Lines and sharp strokes: kui's LineAA ramp against tiny-skia's box
-    /// coverage at the stroke's edges.
+    /// Lines and sharp rects' strokes: the ramp kui draws along a stroke's
+    /// sides (LineAA's beside a line, the unified pipeline's feather on a
+    /// sharp rect's stroke) against tiny-skia's box coverage.
+    ///
+    /// It holds only for lines whose ends lie on pixel edges. LineAA cuts
+    /// an end where pixel centres fall, with no ramp, and tiny-skia covers
+    /// the end's pixels by area, so an end off the pixel grid, as a
+    /// diagonal line's ends are, differs there by up to about 128 levels.
     ///
     /// Calibrated on `raster_promotion` at 1x and 2x (measured worst
     /// interior 0, and edge 39 at 2x, on 2026-10-17).
