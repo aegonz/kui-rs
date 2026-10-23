@@ -181,6 +181,14 @@ enum QueueCoalesceKey {
     DisplayCaps,
 }
 
+/// Wakes a receiver that polls with `try_recv` instead of awaiting: the
+/// window channel's UI thread. Called after every admitted send and when
+/// the last sender drops.
+pub(crate) trait QueueWaker: Send + Sync + 'static {
+    /// Wake the receiver.
+    fn wake(&self);
+}
+
 struct BoundedQueueInner<T> {
     queue: std::sync::Mutex<VecDeque<T>>,
     notify: Notify,
@@ -188,10 +196,16 @@ struct BoundedQueueInner<T> {
     receiver_alive: AtomicBool,
     capacity: usize,
     coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
+    /// Woken with `notify` (the window channel's `WakeSlot`).
+    waker: Option<Arc<dyn QueueWaker>>,
 }
 
 impl<T> BoundedQueueInner<T> {
-    fn new(capacity: usize, coalesce_key: fn(&T) -> Option<QueueCoalesceKey>) -> Self {
+    fn new(
+        capacity: usize,
+        coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
+        waker: Option<Arc<dyn QueueWaker>>,
+    ) -> Self {
         assert!(capacity > 0, "bounded queue capacity must be non-zero");
         Self {
             queue: std::sync::Mutex::new(VecDeque::with_capacity(capacity)),
@@ -200,6 +214,7 @@ impl<T> BoundedQueueInner<T> {
             receiver_alive: AtomicBool::new(true),
             capacity,
             coalesce_key,
+            waker,
         }
     }
 }
@@ -237,6 +252,9 @@ impl<T> Drop for BoundedEventSender<T> {
             // consumes — the disconnect wakeup can never be lost. Only one
             // receiver exists per channel, so one permit suffices.
             self.inner.notify.notify_one();
+            if let Some(waker) = &self.inner.waker {
+                waker.wake();
+            }
         }
     }
 }
@@ -294,6 +312,9 @@ impl<T> BoundedEventSender<T> {
             Ok(depth) => {
                 metrics().record_event_queue_depth(depth as u64);
                 self.inner.notify.notify_one();
+                if let Some(waker) = &self.inner.waker {
+                    waker.wake();
+                }
                 Ok(())
             }
             Err(error) => Err(error),
@@ -426,7 +447,17 @@ fn bounded_event_channel<T>(
     capacity: usize,
     coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
 ) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
-    let inner = Arc::new(BoundedQueueInner::new(capacity, coalesce_key));
+    waking_channel(capacity, coalesce_key, None)
+}
+
+/// [`bounded_event_channel`] whose admitted sends and last-sender drop also
+/// call `waker`.
+fn waking_channel<T>(
+    capacity: usize,
+    coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
+    waker: Option<Arc<dyn QueueWaker>>,
+) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
+    let inner = Arc::new(BoundedQueueInner::new(capacity, coalesce_key, waker));
     (
         BoundedEventSender {
             inner: inner.clone(),
@@ -754,22 +785,23 @@ pub enum WindowEvent {
 
 /// Sender half of a per-window event channel.
 ///
-/// Stored in `WindowEntry` on the main thread. Used to send input events to
-/// the async task processing this window. Sending is non-blocking and bounded.
+/// Stored in `WindowEntry` on the main thread. Sending is non-blocking and
+/// bounded, and an admitted send wakes the window's UI thread.
 pub type WindowEventTx = BoundedEventSender<WindowEvent>;
 
-/// Receiver half of a per-window event channel.
-///
-/// Passed to the async runtime when a window is created. A task is spawned to
-/// process events from this receiver.
+/// Receiver half of a per-window event channel, drained with `try_recv` on
+/// the window's UI thread.
 pub type WindowEventRx = BoundedEventReceiver<WindowEvent>;
 
-/// Creates a new bounded per-window event channel.
-///
-/// Called when a new window is created. The sender stays on the main
-/// thread, the receiver is sent to the async runtime.
-pub fn create_window_channel() -> (WindowEventTx, WindowEventRx) {
-    bounded_event_channel(WINDOW_EVENT_CHANNEL_CAPACITY, window_event_coalesce_key)
+/// Creates a bounded per-window event channel whose admitted sends, and the
+/// drop of its last sender, wake `waker` (the window's `WakeSlot`, which
+/// signals `EVENT`).
+pub(crate) fn create_window_channel(waker: Arc<dyn QueueWaker>) -> (WindowEventTx, WindowEventRx) {
+    waking_channel(
+        WINDOW_EVENT_CHANNEL_CAPACITY,
+        window_event_coalesce_key,
+        Some(waker),
+    )
 }
 
 fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
@@ -1078,5 +1110,57 @@ mod tests {
             reduce_motion: false,
         };
         assert!(window_event_coalesce_key(&event).is_none());
+    }
+
+    #[derive(Default)]
+    struct CountingWaker(AtomicUsize);
+
+    impl QueueWaker for CountingWaker {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_waking_channel_wakes_on_each_admitted_send_and_on_its_last_sender_drop() {
+        let waker = Arc::new(CountingWaker::default());
+        let (tx, mut rx) = waking_channel(
+            2,
+            window_event_coalesce_key,
+            Some(Arc::clone(&waker) as Arc<dyn QueueWaker>),
+        );
+        let woken = || waker.0.load(Ordering::SeqCst);
+        tx.send(WindowEvent::RedrawRequested).expect("admitted");
+        assert_eq!(woken(), 1);
+        drop(tx.clone());
+        assert_eq!(woken(), 1, "a sender that is not the last wakes nobody");
+        drop(tx);
+        assert_eq!(woken(), 2, "the last sender's drop wakes the receiver");
+        assert!(matches!(rx.try_recv(), Ok(WindowEvent::RedrawRequested)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn a_refused_send_wakes_nobody() {
+        let waker = Arc::new(CountingWaker::default());
+        let (tx, rx) = waking_channel(
+            1,
+            no_coalescing,
+            Some(Arc::clone(&waker) as Arc<dyn QueueWaker>),
+        );
+        let woken = || waker.0.load(Ordering::SeqCst);
+        tx.send(WindowEvent::RedrawRequested).expect("admitted");
+        assert_eq!(woken(), 1);
+        assert!(matches!(
+            tx.send(WindowEvent::RedrawRequested),
+            Err(TrySendError::Full(_))
+        ));
+        assert_eq!(woken(), 1, "a full queue's refusal wakes nobody");
+        drop(rx);
+        assert!(matches!(
+            tx.send(WindowEvent::RedrawRequested),
+            Err(TrySendError::Closed(_))
+        ));
+        assert_eq!(woken(), 1, "a closed queue's refusal wakes nobody");
     }
 }

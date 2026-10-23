@@ -181,6 +181,7 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
+    use crate::app::wake::WakeSlot;
     use crate::event::create_window_channel;
 
     #[derive(Default)]
@@ -196,7 +197,7 @@ mod tests {
 
     #[test]
     fn injected_input_reaches_the_window_channel_in_order() {
-        let (events, mut receiver) = create_window_channel();
+        let (events, mut receiver) = create_window_channel(WakeSlot::new());
         let session = WindowSessionId::next();
         register(session, events, Arc::new(RecordingResize::default()));
         let injector = window_injector(session).expect("registered session");
@@ -224,7 +225,7 @@ mod tests {
 
     #[test]
     fn unregistering_drops_the_sender_so_the_window_task_can_exit() {
-        let (events, mut receiver) = create_window_channel();
+        let (events, mut receiver) = create_window_channel(WakeSlot::new());
         let session = WindowSessionId::next();
         register(session, events, Arc::new(RecordingResize::default()));
         unregister(session);
@@ -237,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_handle_outliving_its_window_reports_closed() {
-        let (events, _receiver) = create_window_channel();
+        let (events, _receiver) = create_window_channel(WakeSlot::new());
         let session = WindowSessionId::next();
         register(session, events, Arc::new(RecordingResize::default()));
         let injector = window_injector(session).expect("registered session");
@@ -251,7 +252,7 @@ mod tests {
 
     #[test]
     fn resize_requests_go_to_the_native_window() {
-        let (events, _receiver) = create_window_channel();
+        let (events, _receiver) = create_window_channel(WakeSlot::new());
         let session = WindowSessionId::next();
         let native = Arc::new(RecordingResize::default());
         register(session, events, native.clone());
