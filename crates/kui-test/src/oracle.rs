@@ -564,6 +564,32 @@ mod tests {
         assert!(frame.image().pixels().all(|pixel| pixel.0 == CLEAR));
     }
 
+    /// A blur's layer reaches above the frame, so a clip there may end
+    /// above row 0 and still hold pixels. White fills rows -2 and -1; the
+    /// blur's reach is one pixel, so only row -1 reaches row 0.
+    #[test]
+    fn a_clip_that_ends_above_the_frame_keeps_its_bottom_inside_a_blur() {
+        let blurred = |clip_bottom: f32| {
+            let clipped = Primitive::clipped_group(
+                vec![Primitive::filled_rect(
+                    Rect::from_xywh(0.0, -2.0, 8.0, 4.0),
+                    Color::WHITE,
+                )],
+                Rect::from_xywh(0.0, -8.0, 8.0, 8.0 + clip_bottom),
+            );
+            render(&[Primitive::blur_group(vec![clipped], 1.0)], 8, 8)
+        };
+        assert_eq!(
+            pixel(&blurred(0.0), 3, 0),
+            [92, 92, 92, 27],
+            "a clip ending at row 0 keeps row -1, which the blur brings down"
+        );
+        assert!(
+            blurred(-1.0).image().pixels().all(|pixel| pixel.0 == CLEAR),
+            "a clip ending at row -1 keeps only row -2, which the blur does not reach"
+        );
+    }
+
     #[test]
     fn a_clip_inside_a_clip_draws_only_where_both_meet() {
         let inner = Primitive::clipped_group(
