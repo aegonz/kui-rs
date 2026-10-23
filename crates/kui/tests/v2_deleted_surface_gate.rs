@@ -340,6 +340,14 @@ const DELETED: &[(&str, &str)] = &[
         "max_width_key_lane",
         "TX3: WidthKey::for_request is the one width lane",
     ),
+    (
+        "shape_or_get_cached_text",
+        "TX3: shaped_text_for over shape_cached is the render side's one lookup",
+    ),
+    (
+        "compute_metrics_uncached",
+        "TX3: TextMeasurer measures through shape_cached",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
