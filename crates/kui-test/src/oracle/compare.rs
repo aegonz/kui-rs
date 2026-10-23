@@ -25,6 +25,11 @@ pub enum PixelClass {
 /// since the GPU's sRGB encode may round either way. Otherwise alpha's is
 /// the byte difference and a colour channel's is the difference of the two
 /// decoded linear values times 255, rounded.
+///
+/// Near black a linear level spans many stored bytes, so a dark colour
+/// channel has more slack in bytes than a bright one: a stored 0 against
+/// a stored 6 differs by 0 levels, and the 40 levels of `LINE_EDGES` let
+/// a stored 0 become 110.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OracleTolerance {
     /// The largest difference an interior pixel may have.
@@ -253,6 +258,8 @@ mod tests {
         // Near white a stored step is a large linear one; near black a small one.
         assert_eq!(delta([250, 0, 0, 255], [255, 0, 0, 255]), 11);
         assert_eq!(delta([0, 0, 0, 255], [0, 10, 0, 255]), 1);
+        assert_eq!(delta([0, 0, 0, 255], [0, 6, 0, 255]), 0);
+        assert_eq!(delta([0, 0, 0, 255], [0, 110, 0, 255]), 40);
         assert_eq!(delta([128, 0, 0, 255], [130, 0, 0, 255]), 2);
         assert_eq!(delta([0, 0, 0, 200], [0, 0, 0, 210]), 10);
     }
