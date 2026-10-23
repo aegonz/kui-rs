@@ -48,9 +48,16 @@ pub(crate) struct CoalescedWindowEventDrain {
 }
 
 impl CoalescedWindowEventDrain {
-    /// Create an empty drain.
-    pub(crate) fn new() -> Self {
-        Self::default()
+    /// An empty drain that pushes into `output`, cleared first, so a caller
+    /// that hands back the last batch's storage allocates nothing (H-5). A
+    /// drain with no storage of its own yet is `Self::default()`.
+    pub(crate) fn with_output(mut output: Vec<WindowEvent>) -> Self {
+        output.clear();
+        Self {
+            pending: None,
+            output,
+            stats: EventDrainStats::default(),
+        }
     }
 
     /// Push one event into the drain.
@@ -172,7 +179,7 @@ mod tests {
 
     #[test]
     fn coalesces_contiguous_pointer_moves() {
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(mouse_move(1.0));
         drain.push(mouse_move(2.0));
         drain.push(mouse_move(3.0));
@@ -191,7 +198,7 @@ mod tests {
 
     #[test]
     fn flushes_pointer_before_keyboard_and_preserves_keyboard_order() {
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(mouse_move(1.0));
         drain.push(mouse_move(2.0));
         drain.push(keyboard_press(Key::Character('a')));
@@ -229,7 +236,7 @@ mod tests {
 
     #[test]
     fn mouse_buttons_are_never_coalesced() {
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(mouse_move(8.0));
         drain.push(WindowEvent::Input(InputEvent::MouseButton {
             button: MouseButton::Left,
@@ -253,7 +260,7 @@ mod tests {
     #[test]
     fn coalesced_drain_preserves_wheel_sequence_phase_order() {
         let id = WheelSequenceId(42);
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(direct_end(id));
         drain.push(momentum(id, PointerMomentumPhase::Start));
         drain.push(momentum(id, PointerMomentumPhase::Update));
@@ -288,7 +295,7 @@ mod tests {
 
     #[test]
     fn coalesces_resize_and_scale_factor_bursts_to_latest_surface_event() {
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(WindowEvent::Resized {
             geometry: WindowGeometry::from_logical_pixels(640, 480, 1.0),
         });
@@ -318,7 +325,7 @@ mod tests {
         // event per move. Only the final monitor's rate matters; the
         // intermediate values are stale by the time the task processes
         // them.
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(WindowEvent::FrameIntervalChanged {
             interval: std::time::Duration::from_micros(16_666), // 60 Hz
         });
@@ -344,7 +351,7 @@ mod tests {
 
     #[test]
     fn coalesces_display_caps_change_bursts_to_latest_value() {
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(WindowEvent::DisplayCapsChanged {
             safe_for_immediate: false,
         });
@@ -365,7 +372,7 @@ mod tests {
 
     #[test]
     fn os_activity_changes_pass_through_the_drain_uncoalesced() {
-        let mut drain = CoalescedWindowEventDrain::new();
+        let mut drain = CoalescedWindowEventDrain::default();
         drain.push(WindowEvent::OsActivityChanged {
             low_power: true,
             reduce_motion: false,
@@ -390,5 +397,21 @@ mod tests {
                 },
             ]
         ));
+    }
+
+    /// H-5: a drain built on the last batch's storage pushes into it, so a
+    /// batch allocates nothing once the storage has grown to the budget.
+    #[test]
+    fn a_drain_reuses_the_storage_it_was_given() {
+        let mut storage = Vec::with_capacity(8);
+        storage.push(WindowEvent::RedrawRequested);
+        let pointer = storage.as_ptr();
+        let mut drain = CoalescedWindowEventDrain::with_output(storage);
+        drain.push(WindowEvent::RedrawRequested);
+        drain.push(WindowEvent::Occluded { occluded: true });
+        let (events, stats) = drain.finish();
+        assert_eq!(events.as_ptr(), pointer, "the batch reused the storage");
+        assert_eq!(events.capacity(), 8);
+        assert_eq!(stats.output_events, 2, "the old contents were cleared");
     }
 }
