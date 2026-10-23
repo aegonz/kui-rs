@@ -348,6 +348,28 @@ const DELETED: &[(&str, &str)] = &[
         "compute_metrics_uncached",
         "TX3: TextMeasurer measures through shape_cached",
     ),
+    // threads plan (V2, MOD-01): every window's loop runs on its own UI
+    // thread, parks on its wake slot and is never aborted or selected.
+    (
+        "kui-window-task-",
+        "threads TH1: the loop runs on a kui-ui-<id> thread",
+    ),
+    (
+        "recv_devtools(",
+        "threads TH1: devtools requests wake the slot (DEVTOOLS)",
+    ),
+    (
+        "attach_devtools(",
+        "threads TH1: use WindowTask::open_devtools",
+    ),
+    (
+        "harness.abort()",
+        "threads TH1: a UI thread cannot be aborted",
+    ),
+    (
+        "Teardown::Abort",
+        "threads TH1: a UI thread cannot be aborted",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

@@ -13,6 +13,10 @@
 //!    lock-in feedback loop stays gone).
 //! 6. The layout pass never reads scheduler state (PERF-06, demand-api's
 //!    gate, kept through the rewrite).
+//! 7. Nothing on the frame path awaits or selects: the loop runs on the
+//!    window's UI thread (threads plan TH1, MOD-01). The `tokio::` needle is
+//!    a coarse net for waits and spawns; the window channel's `TryRecvError`
+//!    is tokio's, re-exported through `crate::event`, and never waits.
 //!
 //! Every gate reads production code only: `//` comments, each file's
 //! `#[cfg(test)] mod tests` onward, and unit-test files (`tests.rs`, and

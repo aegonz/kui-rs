@@ -73,23 +73,24 @@
 //!
 //! ## Thread Model
 //!
-//! kui uses a dual-thread architecture:
-//!
-//! - **Main Thread**: Runs the winit event loop (required by OS)
-//!   - Handles window creation/destruction
-//!   - Processes OS events
-//!   - Manages GPU surfaces
-//!
-//! - **Async Runtime** (Tokio): Handles application logic
-//!   - Receives events from main thread
-//!   - Processes business logic asynchronously
-//!   - Sends commands back to main thread
-//!
-//! Communication uses async MPSC channels with the following flow:
+//! - **Main thread**: runs the winit event loop (required by the OS) and
+//!   routes OS events to each window's channel.
+//! - **UI threads**: one per window, `kui-ui-<id>`, at user-interactive
+//!   QoS. Each runs its window's frame loop, parks on the window's wake
+//!   slot between iterations, and enters the tokio runtime so view code
+//!   can spawn onto it.
+//! - **Render threads**: one per window; the GPU surface lives there.
+//! - **Link threads**: the process display-link threads that tick every
+//!   window.
+//! - **Tokio workers**: async business logic and I/O.
+//! - **Communication**: bounded channels whose sends wake their receiver
+//!   (a window channel signals the window's wake slot; host commands wake
+//!   the event loop).
 //!
 //! ```text
-//! Main Thread ──── AppEvent ────► Async Runtime
-//! Main Thread ◄─── AppCommand ─── Async Runtime
+//! Main thread ── WindowEvent ──► window channel ── EVENT ──► UI thread (per window)
+//! Main thread ◄── AppCommand ── UI thread ── FrameSnapshot ──► render thread
+//! link thread ── LINK / DEADLINE ──► UI thread's WakeSlot
 //! ```
 //!
 //! ## GPU Features

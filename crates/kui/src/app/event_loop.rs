@@ -6,14 +6,14 @@
 //! # Architecture
 //!
 //! The main thread ONLY handles event routing. All rendering happens
-//! on per-window tokio tasks.
+//! off it: each window's loop runs on a UI thread of its own.
 //!
 //! ```text
-//! Main Thread (winit)                    Tokio Tasks
+//! Main Thread (winit)                    UI Threads (one per window)
 //! ┌─────────────────────┐               ┌─────────────────────┐
 //! │ AppHandler          │               │ WindowTask (per win)│
 //! │                     │               │                     │
-//! │ event_tx.send() ────────────────►   │ event_rx.recv()     │
+//! │ event_tx.send() ────────────────►   │ event_rx.try_recv() │
 //! │ (fire & forget)     │               │ handle_input()      │
 //! │                     │               │ rebuild/layout      │
 //! │ Never blocks on     │               │ render_primitives() │
@@ -98,11 +98,12 @@ impl HostWaker for EventLoopProxy<HostWake> {
 /// Main event handler implementing winit's application handler trait.
 ///
 /// `AppHandler` is minimal - it only routes events to window tasks.
-/// All rendering happens on per-window tokio tasks.
+/// All rendering happens off the main thread: each window's loop runs on
+/// its own UI thread.
 ///
 /// # Responsibilities
 ///
-/// - Create windows and spawn their async tasks
+/// - Create windows and start their UI threads
 /// - Route events to window tasks via channels (fire-and-forget)
 /// - Handle app-level commands (exit, create window)
 ///
@@ -331,13 +332,13 @@ impl AppHandler {
         }
     }
 
-    /// Creates a window and spawns its async task.
+    /// Creates a window and starts its UI thread.
     ///
     /// This method:
     /// 1. Creates a winit window
     /// 2. Creates a GPU surface (must be on main thread for macOS)
     /// 3. Creates event channel
-    /// 4. Spawns WindowTask on tokio (transfers surface ownership)
+    /// 4. Runs the WindowTask on the window's UI thread (transfers surface ownership)
     /// 5. Registers minimal window entry for event routing
     fn create_window(&mut self, event_loop: &ActiveEventLoop, pending: PendingWindowOpen) {
         let PendingWindowOpen { request, response } = pending;
@@ -847,9 +848,9 @@ impl AppHandler {
         observer(snapshot);
     }
 
-    /// Start the devtools socket server (once per process) and wire its
-    /// receiver into `task` so the window task's `select!` loop services
-    /// debug commands.
+    /// Start the devtools socket server (once per process) and open
+    /// `task`'s request channel, whose sends wake the window's loop
+    /// (`DEVTOOLS`).
     ///
     /// Guarded by `KUI_DEVTOOLS`; a process-wide latch ensures only the
     /// first window binds the socket — subsequent windows skip wiring so
@@ -1080,7 +1081,7 @@ impl ApplicationHandler<HostWake> for AppHandler {
 
     /// Handles window-specific events from the OS.
     ///
-    /// All events are forwarded to the window's async task via channel.
+    /// All events are forwarded to the window's loop via its channel.
     /// The main thread never blocks on rendering.
     fn window_event(
         &mut self,

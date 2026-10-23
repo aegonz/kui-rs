@@ -10,6 +10,11 @@ The boundary is:
 - The app owns protocol clients and domain services: HTTP, WebSocket, MQTT,
   gRPC, auth, market data, persistence, and compute services.
 
+Window frame loops do not run on this runtime. Each window's loop runs on a UI
+thread of its own (`kui-ui-<window id>`) that enters the runtime, so a view can
+still `tokio::spawn` or read `Handle::current()`; the loop itself never awaits,
+and an app task never delays a frame by holding a worker.
+
 ## App-wide services
 
 Create long-lived services with `App::env_with_runtime_context`. The service

@@ -2,7 +2,7 @@
 //!
 //! The GPU lives on a dedicated per-window render thread (see
 //! [`render_thread`][crate::app::render_thread]); we never touch it. Instead
-//! this module builds a *second* [`UnifiedRenderer`] on the UI/tokio thread
+//! this module builds a *second* [`UnifiedRenderer`] on the UI thread
 //! that SHARES the live `Arc<Device>` / `Arc<Queue>` / `Arc<Mutex<TextSystem>>`
 //! (all `Send + Sync`; concurrent `queue.submit` is safe). It renders the
 //! container's current primitives into an offscreen `Rgba8UnormSrgb` texture
