@@ -389,8 +389,11 @@ impl UnifiedRenderer {
 
     /// The shaped text for `text` at this frame's `scale_factor`: one
     /// lookup in the shared shaped-text cache, shaping at physical size on
-    /// a miss. Atlas preparation and tessellation both call it, so they
-    /// always draw the same shape.
+    /// a miss. Atlas preparation and tessellation both call it with the
+    /// same key, so tessellation draws the shape whose glyphs atlas
+    /// preparation rasterized, unless a font load or an eviction drops the
+    /// entry in between; tessellation then reshapes and rasterizes the
+    /// glyphs the atlas lacks (`resolve_glyph_sprite`).
     pub(super) fn shaped_text_for(
         &self,
         text: &TextPrimitive,
