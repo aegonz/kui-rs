@@ -307,6 +307,10 @@ const DELETED: &[(&str, &str)] = &[
     ("ShapeCache", "TX3: use kui::text::ShapedTextCache"),
     ("ShapeKey", "TX3: use kui::text::TextKey"),
     ("TextBufferCache", "TX3: use kui::text::ShapedTextCache"),
+    (
+        "CacheStats",
+        "TX3: ShapedTextCache::hit_count and miss_count",
+    ),
     ("shape_cache", "TX3: one shaped-text cache"),
     (
         "shape_cache_hits",
