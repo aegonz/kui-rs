@@ -162,6 +162,30 @@ fn clearing_a_known_defect_takes_an_oracle_pass() {
     assert_eq!(read_png(&golden), mirrored, "the golden is left as it was");
 }
 
+/// A frame that is not the oracle frame's size is refused as one the oracle
+/// rejects is, and the refusal names both sizes.
+#[test]
+fn a_frame_of_another_size_is_refused_with_both_sizes() {
+    let fixture = flat_fixture();
+    let dir = scratch_dir("size");
+    let (width, height) = oracle_frame(&fixture, 1.0).image().dimensions();
+    let narrow = RgbaImage::new(width - 1, height);
+    for update in [false, true] {
+        let message =
+            panic_message(|| assert_corpus_golden_in(&dir, &fixture, 1.0, &narrow, update));
+        assert!(
+            message.contains("Refusing to write pixel golden `flat@1x`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("{}x{height}", width - 1)),
+            "{message}"
+        );
+        assert!(message.contains(&format!("{width}x{height}")), "{message}");
+        assert!(!dir.join("flat@1x.png").exists(), "update {update}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod against_kui {
     use image::imageops::flip_horizontal;
