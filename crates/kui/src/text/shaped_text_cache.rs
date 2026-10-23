@@ -662,6 +662,52 @@ mod tests {
         }
     }
 
+    /// Every line of these fits the width and none wraps, so only the
+    /// ellipsis search's own test, a positive width and at most `max_lines`
+    /// lines, tells the unbounded shape from the shape at the width: the
+    /// search cuts three source lines to two, and an empty line to nothing
+    /// at zero width.
+    #[test]
+    fn a_multi_line_ellipsis_label_the_search_would_cut_is_not_shared() {
+        let system = system();
+        let style = TextStyle::default()
+            .max_lines(2)
+            .overflow(TextOverflow::Ellipsis);
+        for (text, width) in [("one\ntwo\nthree", 400.0), ("\n", 0.0)] {
+            let cache = ShapedTextCache::new();
+            let unbounded = shape_cached(&system, &cache, text, &style, None, 1.0);
+            assert!(
+                !unbounded.fit.wrapped
+                    && !unbounded.fit.truncated
+                    && unbounded.fit.untracked_width <= width,
+                "anchor: {text:?} fits {width} unwrapped: {:?}",
+                unbounded.fit
+            );
+            let reference = fresh(&system, text, &style, Some(width));
+            assert!(
+                reference.fit.truncated,
+                "anchor: the search cuts {text:?} at {width}"
+            );
+            let mut served = None;
+            let shaped = shapes(|| {
+                served = Some(shape_cached(
+                    &system,
+                    &cache,
+                    text,
+                    &style,
+                    Some(width),
+                    1.0,
+                ));
+            });
+            assert_same_layout(
+                &served.expect("served"),
+                &reference,
+                &format!("{text:?} at {width}"),
+            );
+            assert_eq!(shaped, 1, "{text:?} at {width}");
+        }
+    }
+
     #[test]
     fn right_to_left_text_is_never_shared_across_widths() {
         let system = system();
@@ -778,6 +824,50 @@ mod tests {
         let cache = ShapedTextCache::new();
         let _ = shape_cached(&system, &cache, &text, &style, Some(120.0), 1.0);
         assert_eq!(cache.len(), 1);
+    }
+
+    /// Letter spacing widens each line after cosmic-text wrapped it, so a
+    /// tracked shape can lay out wider than the width it wrapped at. The
+    /// wrap is the same only between the widest line and the wrap width;
+    /// at the wider laid-out width more words fit on a line.
+    #[test]
+    fn a_shape_wider_than_its_wrap_width_has_no_alias() {
+        let system = system();
+        let style = TextStyle::default().letter_spacing(8.0);
+        let text = "abcdef mm abcdef";
+        let wrapped = fresh(&system, text, &style, Some(60.0));
+        let laid_out = wrapped.size.width;
+        assert!(
+            wrapped.fit.wrapped && laid_out > 60.0,
+            "anchor: wraps at 60 and lays out at {laid_out}"
+        );
+        let reference = fresh(&system, text, &style, Some(laid_out));
+        assert_ne!(
+            reference.glyph_runs.len(),
+            wrapped.glyph_runs.len(),
+            "anchor: {laid_out} breaks {text:?} into other lines than 60 does"
+        );
+
+        let cache = ShapedTextCache::new();
+        let _ = shape_cached(&system, &cache, text, &style, Some(60.0), 1.0);
+        let mut served = None;
+        let shaped = shapes(|| {
+            served = Some(shape_cached(
+                &system,
+                &cache,
+                text,
+                &style,
+                Some(laid_out),
+                1.0,
+            ));
+        });
+        assert_same_layout(
+            &served.expect("served"),
+            &reference,
+            &format!("{text:?} at its laid-out width {laid_out}"),
+        );
+        assert_eq!(shaped, 1);
+        assert_eq!(wrapped.laid_out_alias(&style, 60.0), None);
     }
 
     /// Text whose unwrapped width lies strictly inside `(lo, hi)`: tiny
