@@ -42,8 +42,7 @@ async fn test_mount_context_request_redraw() {
     ctx.request_redraw(crate::frame::Lane::Rebuild);
 
     // Should receive the redraw request
-    let result = tokio::time::timeout(Duration::from_millis(100), rx.wait()).await;
-    assert!(result.is_ok());
+    assert!(rx.wait_for(Duration::from_millis(100)));
 }
 
 #[tokio::test]
@@ -498,8 +497,7 @@ async fn test_redraw_signal_from_task() {
     handle.await.unwrap();
 
     // Should receive the redraw request
-    let result = tokio::time::timeout(Duration::from_millis(100), rx.wait()).await;
-    assert!(result.is_ok());
+    assert!(rx.wait_for(Duration::from_millis(100)));
 }
 
 #[tokio::test]
@@ -512,8 +510,7 @@ async fn test_multiple_redraw_requests_coalesce() {
     ctx.request_redraw(crate::frame::Lane::Rebuild);
 
     // The requests coalesce in the wake slot's bits; we should get a wake
-    let result = tokio::time::timeout(Duration::from_millis(100), rx.wait()).await;
-    assert!(result.is_ok());
+    assert!(rx.wait_for(Duration::from_millis(100)));
 
     // The key is that we don't block or panic
 }

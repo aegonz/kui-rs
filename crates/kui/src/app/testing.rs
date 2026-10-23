@@ -3,12 +3,14 @@
 //! [`LoopHarness`] runs a real `WindowTask` (its `FrameStep`, `WakeSlot`,
 //! `FrameScheduler` and event channel) with no winit window and no GPU. A
 //! null host takes the winit calls, and a counting presenter stands in for
-//! the compositor on a real render thread. Each present it counts returns a
-//! present-return instant, as the compositor's does, so the render thread
-//! reports presented feedback and a render cost the way production does. The
-//! caller supplies the clock, the wake slot and the link, so a test can
-//! script both (`ManualClock` and its own `LinkControl`) or use the process
-//! link thread.
+//! the compositor on a real render thread. The loop runs on a UI thread of
+//! its own, as production's does, inside a two-worker runtime it enters.
+//! Each present the presenter counts returns a present-return instant, as
+//! the compositor's does, so the render thread reports presented feedback
+//! and a render cost the way production does. The caller supplies the
+//! clock, the wake slot and the link, so a test can script both
+//! (`ManualClock` and its own `LinkControl`) or use the process link
+//! thread.
 //!
 //! The render thread presents on its own schedule. A test that counts
 //! presented frames takes its baseline with
@@ -23,7 +25,6 @@ use std::time::{Duration, Instant};
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, FrameKind, LinkSink, LinkTick};
 use parking_lot::{Condvar, Mutex};
-use tokio_util::sync::CancellationToken;
 use winit::window::{CursorGrabMode, CursorIcon};
 
 use crate::event::{
@@ -39,6 +40,7 @@ use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
 use super::frame_step::WindowHost;
 use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
+use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::WakeSlot;
 use super::window_task::{WindowTask, WindowTaskParts};
 
@@ -213,9 +215,15 @@ struct Sent {
     deadlines: u64,
 }
 
+/// How long a teardown waits for the loop's UI thread. A loop that has not
+/// ended by then fails the test.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A running window frame loop with a null host and a counting presenter.
 pub struct LoopHarness {
-    runtime: tokio::runtime::Runtime,
+    /// The runtime the loop's UI thread enters. It drops with the fields,
+    /// after `Drop` joined the thread.
+    _runtime: tokio::runtime::Runtime,
     /// `None` once [`Self::close`] dropped it.
     events: Option<WindowEventTx>,
     session_id: WindowSessionId,
@@ -225,8 +233,8 @@ pub struct LoopHarness {
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
     transient_skips: Arc<AtomicU32>,
     present_gate: Arc<PresentGate>,
-    shutdown: CancellationToken,
-    join: Option<tokio::task::JoinHandle<()>>,
+    /// The loop's UI thread; `None` once joined.
+    thread: Option<UiThreadHandle>,
     _control: ControlChannelsTx,
     sent: Sent,
     #[cfg(feature = "devtools")]
@@ -234,8 +242,9 @@ pub struct LoopHarness {
 }
 
 impl LoopHarness {
-    /// Build the window task for `view` and spawn its loop on a two-worker
-    /// multi-thread runtime, as production does.
+    /// Build the window task for `view` and run its loop on a UI thread of
+    /// its own, inside a two-worker multi-thread runtime, as production
+    /// does.
     pub fn start(config: LoopHarnessConfig, view: ViewFactory) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -296,10 +305,14 @@ impl LoopHarness {
         task.attach_probe(Arc::clone(&probe), config.park_delay);
         #[cfg(feature = "devtools")]
         let devtools = task.open_devtools();
-        let shutdown = CancellationToken::new();
-        let join = runtime.spawn(Box::pin(task.run(shutdown.clone())));
+        let thread = UiThread {
+            name: format!("kui-ui-{id:?}"),
+            runtime: runtime.handle().clone(),
+        }
+        .spawn(task)
+        .expect("spawn the loop's UI thread");
         Self {
-            runtime,
+            _runtime: runtime,
             events: Some(events),
             session_id,
             wake: config.wake,
@@ -308,8 +321,7 @@ impl LoopHarness {
             presented,
             transient_skips,
             present_gate,
-            shutdown,
-            join: Some(join),
+            thread: Some(thread),
             _control: control,
             sent: Sent::default(),
             #[cfg(feature = "devtools")]
@@ -500,54 +512,64 @@ impl LoopHarness {
         }
     }
 
-    /// Stop the loop and join it (the render thread joins inside).
+    /// Stop the loop (`SHUTDOWN`, as app exit does) and join its UI thread;
+    /// the render thread joins inside.
     pub fn shutdown(mut self) {
-        self.shutdown.cancel();
         self.present_gate.set_held(false);
-        if let Some(join) = self.join.take() {
-            self.runtime.block_on(join).expect("window task");
-        }
+        let thread = self.thread.take().expect("the loop's UI thread");
+        thread.request_shutdown();
+        assert_eq!(
+            thread.join_within(JOIN_TIMEOUT),
+            UiThreadExit::Returned,
+            "the loop ended at SHUTDOWN"
+        );
     }
 
-    /// Abort the window task, as supervised task shutdown does after a timeout,
-    /// and wait for its captured values to finish dropping.
-    pub fn abort(mut self) {
-        let join = self.join.take().expect("window task");
-        // The task's drop joins the render thread: a present a test still
-        // holds would keep it, and so this join, waiting.
-        self.present_gate.set_held(false);
-        join.abort();
-        let error = self.runtime.block_on(join).expect_err("task was aborted");
-        assert!(error.is_cancelled(), "window task did not abort: {error}");
-    }
-
-    /// Join a task intentionally made to panic by a test, including teardown.
+    /// Join a loop intentionally made to panic by a test, including
+    /// teardown.
     pub fn join_panicked(mut self) {
-        let join = self.join.take().expect("window task");
-        // As in `abort`: the unwinding task joins the render thread.
+        // The unwinding loop joins the render thread: a held present would
+        // keep it waiting.
         self.present_gate.set_held(false);
-        let error = self.runtime.block_on(join).expect_err("task panicked");
-        assert!(error.is_panic(), "window task did not panic: {error}");
+        let thread = self.thread.take().expect("the loop's UI thread");
+        assert_eq!(
+            thread.join_within(JOIN_TIMEOUT),
+            UiThreadExit::Panicked,
+            "the loop panicked"
+        );
+    }
+
+    /// Drop the window's event sender, as the main thread does when the
+    /// window closes, without joining the loop. [`Self::close`] joins it.
+    pub fn close_channel(&mut self) {
+        self.events = None;
     }
 
     /// Close the window's event channel, as the main thread does when the
-    /// window closes, and join the loop without cancelling it.
+    /// window closes, and join the loop without signalling `SHUTDOWN`.
     pub fn close(mut self) {
-        self.events = None;
+        self.close_channel();
         self.present_gate.set_held(false);
-        if let Some(join) = self.join.take() {
-            self.runtime.block_on(join).expect("window task");
-        }
+        let thread = self.thread.take().expect("the loop's UI thread");
+        assert_eq!(
+            thread.join_within(JOIN_TIMEOUT),
+            UiThreadExit::Returned,
+            "the loop ended on its disconnected channel"
+        );
     }
 }
 
 impl Drop for LoopHarness {
     fn drop(&mut self) {
-        self.shutdown.cancel();
-        // The window task joins the render thread when it ends, and the
-        // runtime's drop waits for the worker it ends on: a present still
+        // The loop joins the render thread when it ends: a present still
         // held would keep both waiting.
         self.present_gate.set_held(false);
+        if let Some(thread) = self.thread.take() {
+            thread.request_shutdown();
+            // Joined (or detached) before the runtime the thread entered
+            // drops with the fields.
+            let _ = thread.join_within(JOIN_TIMEOUT);
+        }
     }
 }
 

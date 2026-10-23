@@ -90,6 +90,12 @@ pub use channel::{
 };
 pub(crate) use coalescing::{CoalescedWindowEventDrain, EventDrainStats};
 pub use dispatch_stage::{DISPATCH_ORDER, EventDispatchStage};
+/// What `try_recv` on a window channel reports. This is tokio's enum,
+/// re-exported so the frame loop's files name no `tokio::` path
+/// (`render_cadence_gate::the_frame_path_never_awaits`). That gate forbids
+/// waits, not tokio types: `try_recv` is synchronous and takes only the
+/// queue's std mutex.
+pub(crate) use tokio::sync::mpsc::error::TryRecvError;
 
 use std::time::Duration;
 

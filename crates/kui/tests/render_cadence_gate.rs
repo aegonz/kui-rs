@@ -40,7 +40,7 @@ const DELETED_PACER_SYMBOLS: &[&str] = &[
 #[test]
 fn run_samples_the_clock_once_per_iteration() {
     let src = production(&src_root().join("app/window_task.rs"));
-    let run = extract_function_body(&src, "pub async fn run")
+    let run = extract_function_body(&src, "pub fn run(mut self)")
         .expect("could not locate WindowTask::run in window_task.rs");
     assert_eq!(
         run.matches("self.clock.now()").count(),
@@ -128,6 +128,27 @@ fn the_frame_path_waits_on_no_tokio_timer() {
             !src.contains("tokio::time"),
             "{file}: frame-path waits go through the link thread, never a tokio timer"
         );
+    }
+}
+
+/// MOD-01: the window's loop runs on its own UI thread and parks on
+/// its wake slot. Nothing on the frame path awaits or selects. The gate
+/// forbids waits, not tokio types: the `tokio::` needle is a coarse net for
+/// `yield_now`, `time::sleep`, `select!` and `spawn` written in these files.
+/// The window channel's `TryRecvError` is still tokio's, re-exported through
+/// `crate::event`, and `try_recv` never waits (it takes the queue's std
+/// mutex); the channel's internal tokio `Notify` stays for the control
+/// channel's async `recv`, which the loop never calls.
+#[test]
+fn the_frame_path_never_awaits() {
+    for file in ["app/window_task.rs", "app/frame_step.rs", "app/wake.rs"] {
+        let src = production(&src_root().join(file));
+        for forbidden in ["tokio::", ".await", "async fn", "select!"] {
+            assert!(
+                !src.contains(forbidden),
+                "{file}: the frame path runs on the UI thread and never awaits (`{forbidden}`)"
+            );
+        }
     }
 }
 

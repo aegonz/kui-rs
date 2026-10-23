@@ -5,18 +5,21 @@
 //!
 //! # Supervised Runtime Architecture
 //!
-//! The main thread creates windows and spawns per-window runtime tasks. KUI
-//! tracks named framework and app tasks in a runtime task group so shutdown can
-//! cancel them, drain them, and report failures.
+//! The main thread creates windows. KUI tracks named framework and app
+//! tasks in a runtime task group so shutdown can cancel them, drain them,
+//! and report failures.
 //!
 //! ```text
 //! Async Runtime (tokio)
 //!   TaskGroup
 //!     kui-control-task
-//!     kui-window-task-*
 //!     app service tasks from RuntimeContext::spawn_supervised
 //!     one-shot tasks from RuntimeContext::spawn_logged
 //! ```
+//!
+//! Window frame loops do not run here: each runs on its window's UI thread
+//! (`app::ui_thread`), which enters this runtime so view code can spawn
+//! onto it.
 
 use std::time::Duration;
 

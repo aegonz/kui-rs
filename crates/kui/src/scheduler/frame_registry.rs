@@ -1015,7 +1015,6 @@ fn slot_begin_after(info: &FrameInfo, slots: u64) -> Instant {
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Weak, mpsc};
-    use std::task::{Context, Wake, Waker};
     use std::thread;
 
     use super::*;
@@ -2402,19 +2401,6 @@ mod tests {
 
     #[test]
     fn k3_kill_a_handle_marks_its_cell_dead_before_it_requests_the_pass() {
-        struct Host {
-            wake: Arc<WakeSlot>,
-            registry: Weak<FrameRegistry>,
-        }
-        impl Wake for Host {
-            fn wake(self: Arc<Self>) {
-                if let Some(registry) = self.registry.upgrade()
-                    && !self.wake.take().is_empty()
-                {
-                    registry.reclaim();
-                }
-            }
-        }
         let (wake, registry) = registry();
         let freed = Arc::new(AtomicBool::new(false));
         struct Flag(Arc<AtomicBool>);
@@ -2434,13 +2420,16 @@ mod tests {
                 ControlFlow::Continue
             },
         );
-        let waker = Waker::from(Arc::new(Host {
-            wake: Arc::clone(&wake),
-            registry: Arc::downgrade(&registry),
-        }));
-        let mut cx = Context::from_waker(&waker);
-        let mut parked = std::pin::pin!(wake.wait());
-        assert!(parked.as_mut().poll(&mut cx).is_pending(), "the host parks");
+        // A parked host that handles the next wake as it is signalled.
+        let host = Arc::downgrade(&registry);
+        wake.on_next_signal(move |wake| {
+            if let Some(registry) = host.upgrade()
+                && !wake.take().is_empty()
+            {
+                registry.reclaim();
+            }
+        });
+        assert!(wake.pending().is_empty(), "the host parks");
         drop(handle);
         // Whatever the interleaving, the capture is freed once the host has
         // handled its last wake.
