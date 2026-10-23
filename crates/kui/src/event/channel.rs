@@ -508,14 +508,14 @@ fn eviction_index<T>(
 /// Control events sent from main thread to async runtime.
 ///
 /// These are app-level lifecycle events, not per-window input events.
-/// In the fire-and-forget architecture, each window's async task is spawned
-/// directly by the main thread, so these events are primarily informational.
+/// In the fire-and-forget architecture, the main thread starts each window's
+/// UI thread directly, so these events are primarily informational.
 #[derive(Debug)]
 pub(crate) enum AppControlEvent {
     /// A new window was created.
     ///
-    /// This is informational - the main thread spawns the window's async
-    /// task directly. This event allows the control task to track window
+    /// This is informational - the main thread starts the window's UI
+    /// thread directly. This event allows the control task to track window
     /// lifecycle for logging and coordination.
     WindowCreated {
         /// The session's stable identifier. Carried for protocol
@@ -527,7 +527,7 @@ pub(crate) enum AppControlEvent {
 
     /// A window was closed.
     ///
-    /// The window's event channel has been closed, so the async task
+    /// The window's event channel has been closed, so the window's loop
     /// will naturally terminate. This event is informational.
     WindowClosed {
         /// The session that was closed. Carried for protocol completeness;
@@ -680,7 +680,7 @@ pub(crate) const MOMENTUM_PHASE_HANDOFF_WINDOW: std::time::Duration =
 pub enum WindowEvent {
     /// The window was resized.
     ///
-    /// The async task should resize the surface and re-render.
+    /// The window task should resize the surface and re-render.
     Resized {
         /// New logical window size plus the current display scale.
         geometry: WindowGeometry,
@@ -688,7 +688,7 @@ pub enum WindowEvent {
 
     /// The window's scale factor changed (HiDPI changes).
     ///
-    /// The async task should update scale-dependent rendering and resize
+    /// The window task should update scale-dependent rendering and resize
     /// the surface to the new physical size.
     ScaleFactorChanged {
         /// Preserved logical window size plus the new display scale.
@@ -704,7 +704,7 @@ pub enum WindowEvent {
     ///
     /// `occluded == true` means the window is fully covered by other
     /// windows / off-screen / minimized — the OS will not present any
-    /// frames we submit. The async task suspends rendering while
+    /// frames we submit. The window task suspends rendering while
     /// occluded so the loop doesn't spin on `surface.get_current_texture`
     /// returning `Outdated` / `Occluded` and self-re-requesting a
     /// redraw every iteration. `occluded == false` means visibility has

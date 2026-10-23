@@ -149,12 +149,12 @@ const CHANNEL_BITS: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0 | WakeRea
 /// window task without a lock (PF-14).
 ///
 /// The render thread stores at user-interactive QoS. The window task takes
-/// on a tokio worker, at the top of every loop iteration. A lock between
-/// them would park the render thread, on the frame path, whenever the
-/// system preempted the worker inside its take: a `parking_lot` lock names
-/// no owner the system could lend the render thread's priority to. So this
-/// is a sequence lock over atomics, for one writer and one reader, and
-/// neither side ever waits.
+/// on the window's UI thread, at the top of every loop iteration. A lock
+/// between them would park the render thread, on the frame path, whenever
+/// the system preempted the UI thread inside its take: a `parking_lot`
+/// lock names no owner the system could lend the render thread's priority
+/// to. So this is a sequence lock over atomics, for one writer and one
+/// reader, and neither side ever waits.
 ///
 /// `seq` only grows. It is odd while a store is in progress and even
 /// otherwise, and an even `seq` names the store that finished last. A take
@@ -926,9 +926,9 @@ mod tests {
     }
 
     /// PF-14 (a): the render thread stores at user-interactive QoS, and the
-    /// window task takes on a tokio worker that the system can preempt in
+    /// window task takes on its UI thread, which the system can preempt in
     /// the middle of a take. The store must return regardless: a lock here
-    /// would park the render thread, on the frame path, until the worker
+    /// would park the render thread, on the frame path, until the UI thread
     /// runs again. The take that the store raced reads nothing, never half
     /// of each present, and the next take delivers the new present once.
     #[test]

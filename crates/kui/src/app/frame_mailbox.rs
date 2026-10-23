@@ -1,6 +1,6 @@
 //! Single-slot, latest-wins handoff from the UI thread to the render thread.
 //!
-//! The UI (tokio) thread produces a [`FrameSnapshot`] per frame and
+//! The UI thread produces a [`FrameSnapshot`] per frame and
 //! [`publishes`](FrameMailbox::publish) it without ever blocking on the GPU.
 //! The dedicated render thread parks in
 //! [`wait_for_publication`](FrameMailbox::wait_for_publication) until a

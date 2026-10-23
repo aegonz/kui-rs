@@ -1,6 +1,6 @@
 //! Per-window render thread: owns the [`Compositor`] and presents frames.
 //!
-//! The UI (tokio) thread produces [`FrameSnapshot`]s and hands them off via a
+//! The UI thread produces [`FrameSnapshot`]s and hands them off via a
 //! latest-wins [`FrameMailbox`] without blocking on the GPU. This dedicated
 //! `std::thread` runs at user-interactive QoS and, per publication, waits,
 //! applies pending surface riders (present mode, resize), acquires a

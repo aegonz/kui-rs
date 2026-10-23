@@ -524,8 +524,8 @@ impl WindowTask {
                 // dirty_registry (re-drained by the next real rebuild) and
                 // the damage differ's `previous` is owned by the render
                 // thread, which never sees this unpublished snapshot. The
-                // single-threaded select! loop also forbids interleaving
-                // with a real `FrameStep::run`.
+                // single-threaded loop also forbids interleaving with a real
+                // `FrameStep::run`.
                 let mut snap = self.step.container.render_owned_snapshot_reusing(None);
                 // Append the visible devtools cursor marker so a captured
                 // frame shows where the synthetic pointer is, matching the
