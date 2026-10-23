@@ -9,7 +9,7 @@ use super::boundary_blocks::{
 };
 use super::*;
 use crate::layout::{CornerRadii, Point, Rect, Transform2D};
-use crate::render::primitives::{PathCommand, PathPrimitive, RectPrimitive};
+use crate::render::primitives::{GroupPrimitive, PathCommand, PathPrimitive, RectPrimitive};
 use crate::style::{Color, Stroke};
 
 /// A red rect whose bounds lie a quarter of a pixel off the pixel grid, with
@@ -695,5 +695,85 @@ fn raster_composites_counts_nothing_for_a_frame_without_a_main_pass() {
         "the frame without a main pass dropped the job"
     );
     assert_eq!(renderer.raster_composites(), 1);
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// [`render_drift_frame`] with `damage`: the main passes draw only inside the
+/// damage rects' scissors.
+fn render_damaged_drift_frame(
+    fixture: &test_gpu_fixture::TestGpuFixture,
+    renderer: &mut UnifiedRenderer,
+    primitives: &[Primitive],
+    slices: &[crate::render::BoundarySlice],
+    damage: &[Rect],
+) -> Vec<u8> {
+    let (width, height) = DRIFT_VIEWPORT;
+    let (texture, view) = scissor_test_target(fixture, width, height);
+    let mut encoder = fixture
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kui damaged drift frame encoder"),
+        });
+    renderer.render(
+        &mut encoder,
+        &view,
+        &texture,
+        primitives,
+        Size::new(width as f32, height as f32),
+        1.0,
+        Some(damage),
+        slices,
+    );
+    fixture.queue.submit(std::iter::once(encoder.finish()));
+    let _ = fixture.device.poll(wgpu::PollType::wait_indefinitely());
+    renderer.finalize_frame();
+    read_target_rgba(fixture, &texture, width, height)
+}
+
+/// A composite is counted when a main pass receives its batch, whether or
+/// not the frame's damage leaves it a pixel to draw. The boundary sits under
+/// a clip, so its composite is scissored to the clip. The sixth frame's one
+/// damage rect lies below the clip: the frame queues the composite, draws
+/// none of it, and counts it.
+#[test]
+fn raster_composites_counts_a_composite_the_damage_leaves_undrawn() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+    let primitives = vec![Primitive::Group(
+        GroupPrimitive::with_primitives(rects_between_pixels(0.0, 0.0))
+            .clip(Rect::from_xywh(50.0, 0.0, 40.0, 40.0)),
+    )];
+    let slice = hit_slice(0..primitives.len());
+    let width = DRIFT_VIEWPORT.0;
+    let mut rgba = Vec::new();
+    for _ in 0..5 {
+        rgba = render_drift_frame(&fixture, &mut renderer, &primitives, &[slice]);
+    }
+    assert_eq!(
+        renderer.raster_composites(),
+        1,
+        "the fifth frame composited"
+    );
+    assert_eq!(paint_at(&rgba, width, 70, 15), Paint::Red);
+
+    let rgba = render_damaged_drift_frame(
+        &fixture,
+        &mut renderer,
+        &primitives,
+        &[slice],
+        &[Rect::from_xywh(0.0, 80.0, 20.0, 20.0)],
+    );
+    assert_eq!(
+        composited_and_replayed_batches(&renderer),
+        (1, 0),
+        "the damaged frame queued the composite"
+    );
+    assert_eq!(
+        paint_at(&rgba, width, 70, 15),
+        Paint::Neither,
+        "the damaged frame drew none of it"
+    );
+    assert_eq!(renderer.raster_composites(), 2);
     assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
