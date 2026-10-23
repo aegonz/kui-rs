@@ -347,8 +347,8 @@ mod tests {
             let observed = Arc::clone(&wake);
             let handle = ui_thread(&format!("kui-ui-exit-test-{n}"), &runtime)
                 .spawn_with(wake, move |_| {
-                    // Task 6 parks here; a poll keeps this test independent
-                    // of the parker.
+                    // A window's loop parks on its slot here; a poll keeps
+                    // this test independent of the parker.
                     while !observed.pending().contains(WakeReason::SHUTDOWN) {
                         std::thread::sleep(Duration::from_millis(1));
                     }
