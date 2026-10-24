@@ -53,6 +53,11 @@ pub(super) fn build_pipelines(
     text_system: Arc<Mutex<TextSystem>>,
     registry: &ShaderRegistry,
 ) -> ColdSample {
+    // The headless device keeps wgpu's own uncaptured-error handler,
+    // which panics, so no handler moves this count (as PixelRenderer). It
+    // is made outside the span: a live device's count exists before any
+    // renderer is built on it.
+    let gpu_errors = kui::graphics::GpuErrorCount::default();
     let probe = ColdProbe::start(ColdTransition::ColdPipelines);
     let started = Instant::now();
     let renderer = UnifiedRenderer::new(
@@ -61,9 +66,7 @@ pub(super) fn build_pipelines(
         TARGET_FORMAT,
         text_system,
         registry,
-        // The headless device keeps wgpu's own uncaptured-error handler,
-        // which panics, so no handler moves this count (as PixelRenderer).
-        kui::graphics::GpuErrorCount::default(),
+        gpu_errors,
     );
     let render_ns = ns(started);
     drop(renderer);
