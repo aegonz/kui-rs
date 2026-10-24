@@ -22,6 +22,17 @@ pub struct GridDiagnosticsSnapshot {
     pub range_updates: usize,
     pub duplicate_identities: usize,
     pub latest_duplicate_error: Option<GridIdentityError>,
+    /// `layout_child` calls on realized cells, summed over every layout.
+    pub cell_layouts: usize,
+    /// Layouts that realized the visible window before any overscan. Nothing
+    /// records it yet, so it reads zero.
+    pub visible_first_frames: usize,
+    /// Overscan widenings deferred to a later frame. Nothing records it yet,
+    /// so it reads zero.
+    pub overscan_deferred: usize,
+    /// Realized cells described again by a dirty mark or a forced
+    /// re-describe pass. Nothing records it yet, so it reads zero.
+    pub redescribed_cells: usize,
 }
 
 /// Per-grid counters. The production configuration is zero-sized; atomics are
@@ -44,6 +55,10 @@ struct GridDiagnosticsInner {
     full_window_resets: AtomicUsize,
     range_updates: AtomicUsize,
     duplicate_identities: AtomicUsize,
+    cell_layouts: AtomicUsize,
+    visible_first_frames: AtomicUsize,
+    overscan_deferred: AtomicUsize,
+    redescribed_cells: AtomicUsize,
     latest_duplicate_error: Mutex<Option<GridIdentityError>>,
 }
 
@@ -74,6 +89,13 @@ impl GridDiagnostics {
         self.inner
             .reconciled_cells
             .fetch_add(count, Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-introspection", feature = "bench-internals")))]
+        let _ = count;
+    }
+
+    pub(crate) fn note_cell_layouts(&self, count: usize) {
+        #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
+        self.inner.cell_layouts.fetch_add(count, Ordering::Relaxed);
         #[cfg(not(any(test, feature = "test-introspection", feature = "bench-internals")))]
         let _ = count;
     }
@@ -124,6 +146,10 @@ impl GridDiagnostics {
             range_updates: self.inner.range_updates.load(Ordering::Relaxed),
             duplicate_identities: self.inner.duplicate_identities.load(Ordering::Relaxed),
             latest_duplicate_error: self.inner.latest_duplicate_error.lock().clone(),
+            cell_layouts: self.inner.cell_layouts.load(Ordering::Relaxed),
+            visible_first_frames: self.inner.visible_first_frames.load(Ordering::Relaxed),
+            overscan_deferred: self.inner.overscan_deferred.load(Ordering::Relaxed),
+            redescribed_cells: self.inner.redescribed_cells.load(Ordering::Relaxed),
         }
     }
 }

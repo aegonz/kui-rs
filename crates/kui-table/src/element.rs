@@ -577,6 +577,7 @@ where
 struct RetiredTopologyDiagnostics {
     body_mounts: u64,
     body_unmounts: u64,
+    body_cell_layouts: u64,
     header_mounts: u64,
     header_unmounts: u64,
 }
@@ -2439,6 +2440,9 @@ where
             self.diagnostics.body_unmounts = self.retired_diagnostics.body_unmounts
                 + scrolling.unmounts as u64
                 + frozen.as_ref().map_or(0, |grid| grid.unmounts as u64);
+            self.diagnostics.body_cell_layouts = self.retired_diagnostics.body_cell_layouts
+                + scrolling.cell_layouts as u64
+                + frozen.as_ref().map_or(0, |grid| grid.cell_layouts as u64);
             let row_axis = self.row_axis.snapshot();
             self.diagnostics.sparse_metric_nodes = row_axis
                 .sparse_node_count()
@@ -2527,6 +2531,10 @@ where
             .body_unmounts
             .checked_add(snapshot.unmounts as u64)
             .expect("retired Table body unmount counter exhausted");
+        retired.body_cell_layouts = retired
+            .body_cell_layouts
+            .checked_add(snapshot.cell_layouts as u64)
+            .expect("retired Table body cell-layout counter exhausted");
     }
 
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]

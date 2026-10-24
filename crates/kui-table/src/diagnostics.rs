@@ -12,6 +12,9 @@ pub struct TableDiagnosticsSnapshot {
     pub header_unmounts: u64,
     pub body_mounts: u64,
     pub body_unmounts: u64,
+    /// `layout_child` calls on realized body cells, summed over every
+    /// layout and over retired bodies.
+    pub body_cell_layouts: u64,
     pub reconciled_body_cells: u64,
     pub source_row_reads: u64,
     pub source_cell_reads: u64,

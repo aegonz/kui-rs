@@ -2795,6 +2795,7 @@ impl VirtualGridElement {
         self.pending_column_intrinsic_measurements.clear();
         let column_snapshot = self.column_snapshot.clone();
         let mut row_snapshot = self.row_snapshot.clone();
+        let mut cell_layouts = 0_usize;
         // Cell layout never mutates the slot map, so copy each tiny vicinity
         // before borrowing the parallel child vector. This avoids rebuilding
         // an O(realized-cells) address snapshot on every scroll layout.
@@ -2820,6 +2821,7 @@ impl VirtualGridElement {
                     BoxConstraints::tight(Size::new(col_width, row_height)),
                     true,
                 );
+                cell_layouts += 1;
             } else {
                 // Estimate → measure: natural height, tight width. The
                 // estimate selects the virtualization window; it is not a cap
@@ -2829,6 +2831,7 @@ impl VirtualGridElement {
                     Size::new(col_width, f32::INFINITY),
                 );
                 let measured = ctx.layout_child(node, constraints, true).height;
+                cell_layouts += 1;
                 let prior_height = if row_known {
                     let Some(height) = snapshot_extent_f32(&row_snapshot, cell.row) else {
                         continue;
@@ -2892,8 +2895,10 @@ impl VirtualGridElement {
                     BoxConstraints::tight(Size::new(col_width, row_height)),
                     true,
                 );
+                cell_layouts += 1;
             }
         }
+        self.diagnostics.note_cell_layouts(cell_layouts);
         self.row_measure_scratch.clear();
         if published_measurements {
             self.cells_pending_measure.clear();
@@ -5934,6 +5939,41 @@ mod tests {
              got {} allocations ({} bytes)",
             delta.allocs, delta.alloc_bytes,
         );
+    }
+
+    #[test]
+    fn cell_layouts_counts_every_realized_cell_on_an_unchanged_frame() {
+        let env = crate::environment::Environment::new();
+        let harness = crate::test_redraw::test_redraw_harness();
+        let mut build_ctx = harness.build_context(&env);
+        let view = deterministic_grid(
+            AxisExtents::uniform(TableIndex::new(100), 20.0).expect("valid uniform test axis"),
+            AxisExtents::uniform(TableIndex::new(10), 50.0).expect("valid uniform test axis"),
+            |_cell| {
+                Some(Box::new(crate::component::primitives::RectView::new()) as Box<dyn AnyView>)
+            },
+        );
+        let mut element = View::build(&view, &mut build_ctx);
+        let constraints = BoxConstraints::tight(Size::new(500.0, 200.0));
+        let mut owner = crate::layout::LayoutOwner::new();
+        let transaction = crate::animation::Transaction::default();
+        let mut layout_ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+
+        Element::layout(&mut element, constraints, &mut layout_ctx);
+        let before = element.diagnostics_snapshot();
+        Element::layout(&mut element, constraints, &mut layout_ctx);
+        let after = element.diagnostics_snapshot();
+
+        assert!(after.realized_cells > 0);
+        // An unchanged frame still lays out every realized cell once. This
+        // pins that cost, so skipping unchanged frames shows up here as zero.
+        assert_eq!(
+            after.cell_layouts - before.cell_layouts,
+            after.realized_cells
+        );
+        assert_eq!(after.visible_first_frames, 0);
+        assert_eq!(after.overscan_deferred, 0);
+        assert_eq!(after.redescribed_cells, 0);
     }
 
     #[test]
