@@ -19,12 +19,11 @@ use crate::component::ElementNode;
 use crate::component::context::LayoutCtx;
 use crate::component::{
     AnyElement, AnyView, BuildContext, DirtyFlags, Element, EventContext, EventHandler,
-    EventOutcome, InputEvent, OverlayProvider, RebuildOutcome, View,
+    EventOutcome, InputEvent, RebuildOutcome, View,
 };
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, Point, Rect, Size, Transform2D};
 use crate::overlay::layer::{OverlayLayer, OverlayLayerElement};
-use crate::overlay::types::OverlayRequest;
 use crate::reconciler::Reconciler;
 use crate::render::RenderContext;
 
@@ -97,6 +96,13 @@ impl View for OverlayHost {
 /// Element backing `OverlayHost`. Two children: the user view and the
 /// overlay layer. Acts purely as a structural pass-through — no
 /// focus/cursor/accessibility contributions of its own.
+///
+/// Nor is it an overlay provider: the declarative overlay collection
+/// reaches the user view's providers on its own, through the provider
+/// registry or the whole-tree walk that descends through the host.
+/// Forwarding collection to the children here would emit the request of a
+/// provider at the root of the user view a second time, and the overlay
+/// sync would build that overlay's content twice.
 pub struct OverlayHostElement {
     id: ElementId,
     children: Vec<ElementNode>,
@@ -205,14 +211,6 @@ impl Element for OverlayHostElement {
         Some(self)
     }
 
-    fn as_overlay_provider(&self) -> Option<&dyn OverlayProvider> {
-        Some(self)
-    }
-
-    fn as_overlay_provider_mut(&mut self) -> Option<&mut dyn OverlayProvider> {
-        Some(self)
-    }
-
     fn children(&self) -> &[ElementNode] {
         &self.children
     }
@@ -235,17 +233,6 @@ impl Element for OverlayHostElement {
 
     fn element_id(&self) -> ElementId {
         self.id
-    }
-}
-
-impl OverlayProvider for OverlayHostElement {
-    fn collect_overlay_requests(&self, requests: &mut Vec<OverlayRequest>) {
-        // Forward to children. The user view emits requests via its
-        // declarative `Modal<V>` / `Popup<V, C>` / `Tooltip<V>` wrappers;
-        // the layer never emits requests (it consumes them).
-        for child in &self.children {
-            child.collect_overlay_requests(requests);
-        }
     }
 }
 

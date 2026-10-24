@@ -342,7 +342,10 @@ fn idle_shrink_releases_a_large_frame_before_single_target_layout() {
 
 #[test]
 fn layout_without_open_overlays_prunes_retired_provider_ids() {
-    let mut container = test_container();
+    let (handle, tx) = test_runtime_and_channel();
+    // An un-hovered tooltip: a live provider that emits no request.
+    let view_factory: ViewFactory = Box::new(|| Box::new(TextView::new("Hover").tooltip("Help")));
+    let mut container = ViewContainer::new(view_factory, handle, tx);
     container.resize(Size::new(200.0, 200.0));
     container.rebuild();
     container.layout();
@@ -353,6 +356,13 @@ fn layout_without_open_overlays_prunes_retired_provider_ids() {
         .expect("mounted root")
         .element_id();
     let mut providers = Vec::new();
+    container.overlay_providers.snapshot_into(&mut providers);
+    assert_eq!(
+        providers.len(),
+        1,
+        "precondition: the tooltip is the only registered overlay provider"
+    );
+    let live_id = providers[0];
 
     for _ in 0..64 {
         // Layout-time virtualizers can retire a mounted provider without a
@@ -365,8 +375,8 @@ fn layout_without_open_overlays_prunes_retired_provider_ids() {
 
         assert!(!providers.contains(&retired_id));
         assert!(
-            providers.contains(&root_id),
-            "the live host stays registered"
+            providers.contains(&live_id),
+            "the live tooltip stays registered"
         );
         assert_eq!(providers.len(), 1, "retired providers must not accumulate");
     }
