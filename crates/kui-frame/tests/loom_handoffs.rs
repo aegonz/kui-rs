@@ -2,8 +2,12 @@
 //! wake word the thread parks on ([`WakeBits`]) and the sequence lock the
 //! link tick and the fired deadline travel in ([`SeqWords`]). loom runs each
 //! model under every interleaving up to the preemption bound, including
-//! every value a weak load may read, and reports a thread parked forever as
-//! a deadlock, so a lost wake fails the model.
+//! the older stores a load may read, and reports a thread parked forever as
+//! a deadlock, so a lost wake fails the model. Two of its limits (loom's
+//! README): it treats `SeqCst` accesses as `AcqRel`, which can only add
+//! false alarms, and it does not explore load buffering, so a green run
+//! does not rule out a bug that needs it. It does model `SeqCst` fences,
+//! which the wake word's pairing of signal and waiter rests on.
 //!
 //! The crate compiles only under `cfg(loom)`; the normal test build sees an
 //! empty file. It includes `src/sync.rs` and `src/handoff.rs` by path, so in
@@ -36,6 +40,9 @@
 //!   write (the wake models deadlock).
 //! - `wait_skips_recheck`: `wait` returns after one park without checking
 //!   the bits again, so a stale park token ends it with nothing set.
+//! - `signal_always_unparks`: a signal unparks even when its bits were all
+//!   set, so unparks outnumber the bits' clear-to-set transitions (the
+//!   unpark bound of the wake models fails).
 //! - `take_skips_seq_recheck`: a take keeps its words without reading `seq`
 //!   again, so it can return half of each of two stores.
 //! - `relaxed_word_stores`: a store writes its words `Relaxed`, so a take
@@ -86,7 +93,8 @@ fn take_channels(wake: &WakeBits) -> u32 {
 /// a missing fence or ordering.
 #[derive(Default)]
 struct Tally {
-    /// Signals that set a clear bit and went on to unpark the waiter.
+    /// Signals that set a clear bit, each of which unparks the waiter when
+    /// one is registered: the signals that reach the unpark.
     unparks: AtomicUsize,
     /// Takes of each bit position.
     taken: [AtomicUsize; 32],
@@ -218,6 +226,12 @@ fn writer_requests_paint(wake: &WakeBits, tally: &Tally) {
 /// empty, each clear-to-set transition of a bit is taken exactly once
 /// (never lost, never twice), and a signal unparks only when it set a
 /// clear bit, so unparks never outnumber the transitions.
+///
+/// The unpark bound counts transitions per bit, because `WakeBits` unparks
+/// per bit (its doc says why): when LINK and PAINT race onto an empty word,
+/// both signals unpark, for one empty-to-set transition of the word. The
+/// `signal_always_unparks` mutant fails the bound when the two LINK signals
+/// coalesce.
 fn racing_bits(first: First) {
     loom::model(move || {
         let (wake, tally) = run(
@@ -232,9 +246,9 @@ fn racing_bits(first: First) {
             tally.taken(LINK),
             wake.pending() & LINK != 0,
         );
+        let paint_transitions = transitions(&tally, &wake, PAINT);
         assert_eq!(
-            transitions(&tally, &wake, PAINT),
-            1,
+            paint_transitions, 1,
             "one PAINT signal is taken exactly once"
         );
         assert_eq!(
@@ -242,11 +256,11 @@ fn racing_bits(first: First) {
             0,
             "no bit appears that nobody signalled"
         );
+        let all_transitions = link_transitions + paint_transitions;
         assert!(
-            tally.unparks() <= link_transitions + 1,
-            "{} unparks for {} clear-to-set transitions",
+            tally.unparks() <= all_transitions,
+            "{} unparks for {all_transitions} clear-to-set transitions",
             tally.unparks(),
-            link_transitions + 1,
         );
     });
 }
@@ -280,27 +294,37 @@ fn link_ticks_once(wake: &WakeBits, tally: &Tally) {
     tally.signal(wake, LINK);
 }
 
-/// The host closes the window: the event channel's last sender drops
-/// (`EVENT`), then the host asks the loop to end (`SHUTDOWN`).
+/// The host closes the window: a last event arrives and the event channel's
+/// last sender drops (`EVENT` twice, back to back), then the host asks the
+/// loop to end (`SHUTDOWN`).
 fn host_closes(wake: &WakeBits, tally: &Tally) {
+    tally.signal(wake, EVENT);
     tally.signal(wake, EVENT);
     tally.signal(wake, SHUTDOWN);
 }
 
 /// The host asks the loop to end while the link thread ticks. The loop ends
 /// at the first iteration that reports `SHUTDOWN`, which survives every
-/// take, a racing `fetch_or` included. Every other bit is still delivered
-/// exactly once or left pending, and unparks never outnumber the
-/// clear-to-set transitions.
+/// take, a racing `fetch_or` included. Every clear-to-set transition of the
+/// other bits is still taken exactly once or left pending, and unparks never
+/// outnumber the transitions: where the two `EVENT` signals coalesce, the
+/// `signal_always_unparks` mutant fails that bound.
 fn shutdown(first: First) {
     loom::model(move || {
         let (wake, tally) = run(first, ui_until_shutdown, [link_ticks_once, host_closes]);
-        assert_eq!(transitions(&tally, &wake, LINK), 1, "LINK delivered once");
-        assert_eq!(transitions(&tally, &wake, EVENT), 1, "EVENT delivered once");
-        assert_ne!(wake.pending() & SHUTDOWN, 0, "SHUTDOWN stays set");
+        let link_transitions = transitions(&tally, &wake, LINK);
+        assert_eq!(link_transitions, 1, "LINK delivered once");
+        let event_transitions = transitions(&tally, &wake, EVENT);
         assert!(
-            tally.unparks() <= 3,
-            "{} unparks for 3 clear-to-set transitions",
+            (1..=2).contains(&event_transitions),
+            "two EVENT signals made {event_transitions} transitions"
+        );
+        assert_ne!(wake.pending() & SHUTDOWN, 0, "SHUTDOWN stays set");
+        // `SHUTDOWN` is signalled once and never cleared: one transition.
+        let all_transitions = link_transitions + event_transitions + 1;
+        assert!(
+            tally.unparks() <= all_transitions,
+            "{} unparks for {all_transitions} clear-to-set transitions",
             tally.unparks()
         );
     });
