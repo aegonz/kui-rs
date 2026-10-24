@@ -30,7 +30,7 @@ use super::super::types::{
     BlurUniforms, LineAAUniforms, ShaderEngineUniforms, StaticGraphicUniforms, Uniforms,
 };
 
-use super::scratch_textures::{ScratchTexture, ScratchTextureKey};
+use super::scratch_textures::ScratchTexture;
 use super::support::{DrawBatch, GeometryPipeline, ScissorRect};
 use super::{
     BlurJob, BlurOutput, GeometryPipelineVariant, PipelineKind, ShaderEffectJob,
@@ -306,7 +306,8 @@ impl UnifiedRenderer {
         job: &BlurJob,
     ) -> BlurOutput {
         let key =
-            ScratchTextureKey::quantise(job.scratch_width, job.scratch_height, self.scratch_format);
+            self.scratch_textures
+                .key(job.scratch_width, job.scratch_height, self.scratch_format);
         let scratch_a = self.scratch_textures.acquire(key);
         let scratch_b = self.scratch_textures.acquire(key);
 
@@ -580,7 +581,7 @@ impl UnifiedRenderer {
         let mut outputs = Vec::with_capacity(jobs.len());
 
         for job in jobs {
-            let key = ScratchTextureKey::quantise(
+            let key = self.scratch_textures.key(
                 job.scratch_width,
                 job.scratch_height,
                 self.scratch_format,

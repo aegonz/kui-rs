@@ -37,7 +37,7 @@ use super::boundary_cache::CacheVersion;
 use super::draw_order;
 use super::jobs::full_screen_blur_uniforms;
 use super::occlusion;
-use super::scratch_textures::{ScratchTexture, ScratchTextureKey};
+use super::scratch_textures::ScratchTexture;
 use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect, physical_clip};
 use super::upload_cache;
 use super::{
@@ -2028,7 +2028,8 @@ impl UnifiedRenderer {
         profiling::scope!("unified::backdrop_blur_composite");
         // Acquire ping-pong scratch textures sized for the source rect.
         let key =
-            ScratchTextureKey::quantise(job.scratch_width, job.scratch_height, self.scratch_format);
+            self.scratch_textures
+                .key(job.scratch_width, job.scratch_height, self.scratch_format);
         let scratch_a = self.scratch_textures.acquire(key);
         let scratch_b = self.scratch_textures.acquire(key);
 

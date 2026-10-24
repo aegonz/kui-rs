@@ -1346,6 +1346,48 @@ fn a_presented_baseline_counts_a_frame_still_on_its_way_to_the_presenter() {
     run.harness.shutdown();
 }
 
+/// PPD-4: the presenter stays held until every hold is dropped. Two holds
+/// are taken, a frame is published into the held presenter, and the first
+/// hold is dropped: the frame waits for the second. A gate that keeps one
+/// flag clears it at the first drop, while the second hold is alive, and
+/// lets the frame through.
+#[test]
+fn a_presenter_held_twice_stays_held_until_both_holds_drop() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(16); // slot 2's tick: a free slot
+    let before = run.presented_count();
+    let first = run.harness.hold_presents();
+    let second = run.harness.hold_presents();
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(401, 300, 1.0),
+    }); // renders at once in slot 2
+    let state = run.harness.probe();
+    let frame = *state.frames.last().expect("a frame");
+    assert_eq!(
+        (frame.kind, frame.published),
+        (FrameKind::Resize, true),
+        "the resize publishes a frame into the held presenter: {:?}",
+        state.frames
+    );
+
+    drop(first);
+    assert_eq!(
+        run.harness
+            .presented_until(Duration::from_millis(250), |frames| frames.len() > before)
+            .len(),
+        before,
+        "one hold is still alive, so the presenter has not received the frame"
+    );
+
+    drop(second);
+    assert_eq!(
+        run.presented_count(),
+        before + 1,
+        "both holds are dropped, so the frame is presented"
+    );
+    run.harness.shutdown();
+}
+
 /// A harness joined after its loop panicked while a test still holds the
 /// presenter. The loop's unwind joins the render thread, which sits in the
 /// held present, so the teardown releases the hold first.

@@ -399,10 +399,11 @@ impl LoopHarness {
     /// published meanwhile stays pending. This is what a descheduled render
     /// thread looks like to the loop and to a test.
     ///
+    /// Holds count: the presents wait until every hold taken is dropped.
     /// [`Self::shutdown`] and [`Self::close`] join the render thread, so
-    /// they release a hold that is still alive.
+    /// they let the presents through with holds still alive.
     pub fn hold_presents(&self) -> PresentHold {
-        self.present_gate.set_held(true);
+        self.present_gate.hold();
         PresentHold(Arc::clone(&self.present_gate))
     }
 
@@ -537,7 +538,7 @@ impl LoopHarness {
     /// Stop the loop (`SHUTDOWN`, as app exit does) and join its UI thread;
     /// the render thread joins inside.
     pub fn shutdown(mut self) {
-        self.present_gate.set_held(false);
+        self.present_gate.open();
         let thread = self.thread.take().expect("the loop's UI thread");
         thread.request_shutdown();
         assert_eq!(
@@ -552,7 +553,7 @@ impl LoopHarness {
     pub fn join_panicked(mut self) {
         // The unwinding loop joins the render thread: a held present would
         // keep it waiting.
-        self.present_gate.set_held(false);
+        self.present_gate.open();
         let thread = self.thread.take().expect("the loop's UI thread");
         assert_eq!(
             thread.join_within(JOIN_TIMEOUT),
@@ -571,7 +572,7 @@ impl LoopHarness {
     /// window closes, and join the loop without signalling `SHUTDOWN`.
     pub fn close(mut self) {
         self.close_channel();
-        self.present_gate.set_held(false);
+        self.present_gate.open();
         let thread = self.thread.take().expect("the loop's UI thread");
         assert_eq!(
             thread.join_within(JOIN_TIMEOUT),
@@ -585,7 +586,7 @@ impl Drop for LoopHarness {
     fn drop(&mut self) {
         // The loop joins the render thread when it ends: a present still
         // held would keep both waiting.
-        self.present_gate.set_held(false);
+        self.present_gate.open();
         if let Some(thread) = self.thread.take() {
             thread.request_shutdown();
             // Joined (or detached) before the runtime the thread entered
@@ -597,25 +598,50 @@ impl Drop for LoopHarness {
 
 /// Where the counting presenter waits while a test holds it
 /// ([`LoopHarness::hold_presents`]).
+///
+/// Each hold counts, and a present waits until every hold is released, so
+/// dropping one of two holds keeps the presents stopped. Teardown opens the
+/// gate for good: it joins the render thread, which a held present would
+/// keep waiting.
 #[derive(Default)]
 struct PresentGate {
-    held: Mutex<bool>,
+    state: Mutex<GateState>,
     released: Condvar,
 }
 
+/// The holds a [`PresentGate`] counts, and whether teardown opened it.
+#[derive(Default)]
+struct GateState {
+    holds: u32,
+    open: bool,
+}
+
 impl PresentGate {
-    fn set_held(&self, held: bool) {
-        *self.held.lock() = held;
-        if !held {
+    /// Stop the presents until this hold, and every other, is released.
+    fn hold(&self) {
+        self.state.lock().holds += 1;
+    }
+
+    /// Release one hold, and let the presents through once none is left.
+    fn release(&self) {
+        let mut state = self.state.lock();
+        state.holds = state.holds.saturating_sub(1);
+        if state.holds == 0 {
             self.released.notify_all();
         }
     }
 
-    /// Return once no test holds the presenter.
+    /// Let every present through from now on, held or not.
+    fn open(&self) {
+        self.state.lock().open = true;
+        self.released.notify_all();
+    }
+
+    /// Return once no test holds the presenter, or teardown opened it.
     fn pass(&self) {
-        let mut held = self.held.lock();
-        while *held {
-            self.released.wait(&mut held);
+        let mut state = self.state.lock();
+        while state.holds > 0 && !state.open {
+            self.released.wait(&mut state);
         }
     }
 }
@@ -627,7 +653,7 @@ pub struct PresentHold(Arc<PresentGate>);
 
 impl Drop for PresentHold {
     fn drop(&mut self) {
-        self.0.set_held(false);
+        self.0.release();
     }
 }
 

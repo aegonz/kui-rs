@@ -7647,6 +7647,46 @@ fn a_rounded_backdrop_blur_covers_each_pixel_by_the_box_filter_of_its_sdf() {
     );
 }
 
+// ---------- PPD-4: scratch textures the device allows ----------
+
+/// PPD-4: a blur group's scratch texture is no larger than the device
+/// allows. The fixture's device allows 2,048 px a side. A blur group 2,100
+/// px wide asks for a 2,104 px scratch (its content and the radius on each
+/// side). A pool that clamps only to its own 4,096 px cap rounds that up to
+/// 2,112, a texture the device rejects with a validation error, and with it
+/// the frame's whole encoder.
+#[test]
+fn a_blur_group_wider_than_the_device_allows_renders_without_a_gpu_error() {
+    use crate::layout::Rect;
+    use crate::style::Color;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    assert!(
+        fixture.device.limits().max_texture_dimension_2d < 2_104,
+        "the device must allow less than the blur's scratch, or the test is vacuous"
+    );
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let wide = vec![Primitive::blur_group(
+        vec![Primitive::filled_rect(
+            Rect::from_xywh(0.0, 20.0, 2_100.0, 60.0),
+            Color::RED,
+        )],
+        2.0,
+    )];
+
+    let rgba = render_drift_frame(&fixture, &mut renderer, &wide, &[]);
+
+    assert_eq!(errors.get(), 0, "the scratch texture fits the device");
+    assert_eq!(
+        paint_at(&rgba, DRIFT_VIEWPORT.0, 100, 30),
+        Paint::Red,
+        "the blurred rect is drawn"
+    );
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod population_measure;

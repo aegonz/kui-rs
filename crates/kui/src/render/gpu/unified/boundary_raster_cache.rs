@@ -27,7 +27,6 @@ use crate::style::{LineCap, LineJoin};
 use super::super::line_aa::LINE_AA_LUT_RANGE;
 use super::super::tessellation::FEATHERING;
 use super::boundary_cache::CachedSegment;
-use super::scratch_textures::ScratchTextureKey;
 use super::shapes::SDF_ROUNDED_RECT_PADDING;
 use super::support::{GeometryPipeline, ScissorRect};
 
@@ -549,7 +548,9 @@ impl super::UnifiedRenderer {
         // A job is queued only for bounds that fit a scratch texture
         // (`snapshot_fits`), so the key below is not a clamped one.
         let (used_w, used_h) = snapshot_size(job.capture_bounds, job.scale_factor);
-        let key = ScratchTextureKey::quantise(used_w, used_h, self.scratch_format);
+        let key = self
+            .scratch_textures
+            .key(used_w, used_h, self.scratch_format);
         let scratch = self.scratch_textures.acquire(key);
 
         // Capture-pass uniforms: pseudo-viewport sized to the scratch,
