@@ -870,8 +870,8 @@ fn overlay_collect_visits_do_not_scale_with_tree_size() {
     }
 
     let visits = container.overlay_collect_visit_count() - visits_before;
-    // Budget: a handful of providers (overlay host + tooltip + overlay
-    // content) resolved at O(depth) each, twice per frame. The wide
+    // Budget: a handful of providers (tooltip + overlay content)
+    // resolved at O(depth) each, twice per frame. The wide
     // tree's LEAVES elements must not be visited: a full walk costs
     // 300+ visits per pass, 600+ per frame.
     let budget = FRAMES * 40;

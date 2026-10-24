@@ -73,9 +73,8 @@ fn plain_tree() -> ViewFactory {
 }
 
 /// A plain retained tree (stacks, text, a button, a scroll view): a frame
-/// with no dirt takes the catch-all overlay sync, which resolves the one
-/// provider every window has (the synthetic overlay host) and finds no
-/// request, and must allocate nothing.
+/// with no dirt takes the catch-all overlay sync, which finds no registered
+/// overlay provider and so no request, and must allocate nothing.
 #[test]
 fn clean_frame_rebuild_allocates_nothing_on_a_plain_tree() {
     let (handle, tx) = test_runtime_and_channel();
@@ -149,9 +148,8 @@ fn clean_frame_rebuild_allocates_nothing_with_a_silent_overlay_provider() {
     container.overlay_providers.snapshot_into(&mut providers);
     assert_eq!(
         providers.len(),
-        2,
-        "precondition: the synthetic overlay host and the tooltip both \
-         register as overlay providers"
+        1,
+        "precondition: the tooltip is the only registered overlay provider"
     );
     assert!(
         container.declarative_overlays.is_empty(),

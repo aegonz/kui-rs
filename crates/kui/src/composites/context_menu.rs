@@ -524,8 +524,11 @@ impl Element for ContextMenuElement {
 }
 
 impl OverlayProvider for ContextMenuElement {
+    /// Emit only the menu's own request. The wrapped content's providers
+    /// are collected by the collection pass itself, which descends through
+    /// this element; forwarding to the child here would emit its request a
+    /// second time, and the overlay sync would build its content twice.
     fn collect_overlay_requests(&self, requests: &mut Vec<OverlayRequest>) {
-        self.child.collect_overlay_requests(requests);
         if let Some(trigger) = self.trigger() {
             requests.push(self.build_overlay_request(trigger));
         }
