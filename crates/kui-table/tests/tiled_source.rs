@@ -8525,3 +8525,72 @@ async fn dropping_paused_prepared_completion_resumes_worker_and_allows_later_rea
         TableLoadState::Ready(value) if value == "drop-paused-second:1:10"
     ));
 }
+
+#[cfg(feature = "bench-internals")]
+#[tokio::test]
+async fn reused_completion_gate_holds_each_completion_until_it_is_published() {
+    let (start_tx, mut start_rx) = mpsc::channel(1);
+    let source = prepared_gate_source(start_tx);
+    let gate = source.tile_completion_gate();
+    let lease = source.open_demand();
+    for (row, label) in [(0_u64, "reused-gate-first"), (1, "reused-gate-second")] {
+        lease
+            .publish(exact_demand(row..row + 1, 0..1, row + 1, 1))
+            .unwrap();
+        let pending = start_rx.recv().await.expect("one loader request starts");
+        gate.arm().unwrap();
+        assert_eq!(
+            gate.arm().unwrap_err().kind,
+            kui_table::TableErrorKind::WouldBlock,
+            "an armed gate holds one completion at a time",
+        );
+        assert!(
+            pending
+                .respond
+                .send(Ok(vec![ready_tile(&pending.batch.requests[0], label, 1)]))
+                .is_ok()
+        );
+        tokio::time::timeout(Duration::from_secs(1), gate.wait_until_prepared())
+            .await
+            .expect("the armed gate holds the loader's completion")
+            .unwrap();
+        let paused = source.snapshot().revisions();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(source.snapshot().revisions(), paused);
+        assert_eq!(source.diagnostics().in_flight, 1);
+
+        tokio::time::timeout(Duration::from_secs(1), gate.publish_and_wait())
+            .await
+            .expect("the released completion finishes its transaction")
+            .unwrap();
+        assert_eq!(source.snapshot().revisions().content, paused.content + 1);
+        let expected = format!("{label}:{row}:10");
+        assert!(matches!(
+            source.snapshot().cell(TableIndex::new(row), TableIndex::ZERO, &10),
+            TableLoadState::Ready(value) if value == expected.as_str()
+        ));
+    }
+}
+
+#[cfg(feature = "bench-internals")]
+#[tokio::test]
+async fn reused_completion_gate_ends_its_wait_when_the_worker_stops() {
+    let (start_tx, _start_rx) = mpsc::channel(1);
+    let source = prepared_gate_source(start_tx);
+    let gate = source.tile_completion_gate();
+    assert!(
+        gate.publish_and_wait().await.is_err(),
+        "an idle gate holds nothing to release",
+    );
+    gate.arm().unwrap();
+
+    drop(source);
+
+    let result = tokio::time::timeout(Duration::from_secs(1), gate.wait_until_prepared())
+        .await
+        .expect("a stopped worker ends the wait");
+    assert!(result.is_err());
+    assert!(gate.arm().is_err());
+}

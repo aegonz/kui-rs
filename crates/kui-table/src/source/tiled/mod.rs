@@ -1,4 +1,6 @@
 mod cache;
+#[cfg(feature = "bench-internals")]
+mod completion_gate;
 mod diagnostics;
 mod persistent;
 mod request;
@@ -23,6 +25,8 @@ use super::{
     TableLoadState, TableRetryRequest, TableViewportDemand, table_demand_channel,
 };
 
+#[cfg(feature = "bench-internals")]
+pub use completion_gate::TileCompletionGate;
 use diagnostics::AtomicTiledSourceDiagnostics;
 pub use diagnostics::TiledSourceDiagnostics;
 pub use request::*;
@@ -350,6 +354,8 @@ struct SourceInner<CellInput, RowKey: TableKey, ColumnKey: TableKey> {
     active_retry_intents: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
     prepared_completion_reserved: Arc<AtomicBool>,
+    #[cfg(feature = "bench-internals")]
+    tile_completion_gate: TileCompletionGate,
 }
 
 pub(super) struct AdmittedRetry<ColumnKey> {
@@ -419,6 +425,8 @@ where
         let (commands, receiver) = mpsc::channel(config.max_queued);
         #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
         let prepared_completion_reserved = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "bench-internals")]
+        let (tile_completion_gate, worker_completion_gate) = completion_gate::completion_gate();
         let worker = Worker::new(WorkerDependencies {
             row_count,
             data_generation: initial_data_generation,
@@ -435,6 +443,8 @@ where
             snapshot: Arc::clone(&snapshot),
             changes: changes.clone(),
             revisions: initial_revisions,
+            #[cfg(feature = "bench-internals")]
+            tile_completion_gate: worker_completion_gate,
         });
         runtime.spawn_supervised("kui-table-tiled-worker", move |runtime_cancel| async move {
             worker.run(runtime_cancel).await
@@ -454,6 +464,8 @@ where
                 active_retry_intents: Arc::new(AtomicUsize::new(0)),
                 #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
                 prepared_completion_reserved,
+                #[cfg(feature = "bench-internals")]
+                tile_completion_gate,
             }),
         })
     }
@@ -688,6 +700,13 @@ where
             reservation: Some(reservation),
             prepared: false,
         })
+    }
+
+    /// The source's reusable completion gate, allocated once with the source.
+    #[cfg(feature = "bench-internals")]
+    #[must_use]
+    pub fn tile_completion_gate(&self) -> TileCompletionGate {
+        self.inner.tile_completion_gate.clone()
     }
 
     #[cfg(feature = "test-introspection")]

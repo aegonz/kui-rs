@@ -99,6 +99,9 @@ trait ErasedTableModel: Element + EventHandler + Lifecycle + Accessible + Send +
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
     fn published_demand_epoch(&self) -> u64;
 
+    #[cfg(feature = "bench-internals")]
+    fn pin_published_demand_for_bench(&self) -> Option<crate::source::TableDemandPin>;
+
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
     fn apply_row_measurements_for_test(
         &mut self,
@@ -231,6 +234,14 @@ impl TableElement {
     #[must_use]
     pub fn published_demand_epoch(&self) -> u64 {
         self.model.published_demand_epoch()
+    }
+
+    /// Pin the demand state this Table published last into its data source's
+    /// demand lease, or `None` while it holds no lease.
+    #[cfg(feature = "bench-internals")]
+    #[must_use]
+    pub fn pin_published_demand_for_bench(&self) -> Option<crate::source::TableDemandPin> {
+        self.model.pin_published_demand_for_bench()
     }
 
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
@@ -8129,6 +8140,13 @@ where
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
     fn published_demand_epoch(&self) -> u64 {
         self.demand_epoch
+    }
+
+    #[cfg(feature = "bench-internals")]
+    fn pin_published_demand_for_bench(&self) -> Option<crate::source::TableDemandPin> {
+        self.demand_lease
+            .as_ref()
+            .map(TableDemandLease::pin_current_for_bench)
     }
 
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]

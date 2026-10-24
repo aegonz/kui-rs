@@ -15,6 +15,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::cache::{CacheInsert, CacheInsertCursor, TileCache};
+#[cfg(feature = "bench-internals")]
+use super::completion_gate::{GateCompletionSignal, WorkerCompletionGate};
 use super::diagnostics::AtomicTiledSourceDiagnostics;
 use super::persistent::{PersistentHashMap, PersistentOrderedMap, hash_map, ordered_map};
 use super::request::{
@@ -118,6 +120,8 @@ struct CompletionWork<CellInput, RowKey: TableKey, ColumnKey: TableKey> {
     passed_prepared_completion_gate: bool,
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
     prepared_completion_completed: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(feature = "bench-internals")]
+    tile_completion_signal: Option<GateCompletionSignal>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -239,6 +243,8 @@ pub(super) struct WorkerDependencies<CellInput, RowKey: TableKey, ColumnKey: Tab
     pub(super) snapshot: Arc<ArcSwap<TiledSnapshot<CellInput, RowKey, ColumnKey>>>,
     pub(super) changes: ChangeBroadcaster<TableChangeSet<ColumnKey>>,
     pub(super) revisions: DataRevisions,
+    #[cfg(feature = "bench-internals")]
+    pub(super) tile_completion_gate: WorkerCompletionGate,
 }
 
 struct ActiveBatch<ColumnKey> {
@@ -1051,6 +1057,10 @@ pub(super) struct Worker<CellInput, RowKey: TableKey, ColumnKey: TableKey> {
     active_mutation_barrier: Option<ActiveMutationBarrier>,
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
     prepared_completion_gate: Option<PreparedCompletionGate>,
+    /// Declared after `completion`, so a held completion reports its end
+    /// before the gate closes when the worker drops.
+    #[cfg(feature = "bench-internals")]
+    tile_completion_gate: WorkerCompletionGate,
 }
 
 impl<CellInput, RowKey: TableKey, ColumnKey: TableKey> Worker<CellInput, RowKey, ColumnKey>
@@ -1074,6 +1084,8 @@ where
             snapshot,
             changes,
             revisions,
+            #[cfg(feature = "bench-internals")]
+            tile_completion_gate,
         } = dependencies;
         let cache = TileCache::new(&config);
         let policy_revision = Arc::new(());
@@ -1127,6 +1139,8 @@ where
             active_mutation_barrier: None,
             #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
             prepared_completion_gate: None,
+            #[cfg(feature = "bench-internals")]
+            tile_completion_gate,
         }
     }
 
@@ -1181,6 +1195,17 @@ where
                     () = self.source_cancel.cancelled() => true,
                     () = runtime_cancel.cancelled() => true,
                     _ = gate.release => false,
+                };
+                if stop {
+                    break;
+                }
+            }
+            #[cfg(feature = "bench-internals")]
+            if self.tile_completion_gate.is_triggered() {
+                let stop = tokio::select! {
+                    () = self.source_cancel.cancelled() => true,
+                    () = runtime_cancel.cancelled() => true,
+                    () = self.tile_completion_gate.enter_and_wait_for_release() => false,
                 };
                 if stop {
                     break;
@@ -2160,6 +2185,27 @@ where
         true
     }
 
+    #[cfg(feature = "bench-internals")]
+    fn trigger_tile_completion_gate(&mut self) -> bool {
+        let at_validation = self.completion.as_ref().is_some_and(|completion| {
+            matches!(completion.phase, CompletionPhase::PrepareValidation)
+                && !completion.passed_prepared_completion_gate
+        });
+        if !at_validation {
+            return false;
+        }
+        let Some(signal) = self.tile_completion_gate.trigger() else {
+            return false;
+        };
+        let completion = self
+            .completion
+            .as_mut()
+            .expect("gated completion work exists");
+        completion.passed_prepared_completion_gate = true;
+        completion.tile_completion_signal = Some(signal);
+        true
+    }
+
     fn advance_worker_turn(&mut self) {
         if !self.pending_completions.is_empty()
             && self.planning_commit.as_ref().is_some_and(|commit| {
@@ -2187,6 +2233,10 @@ where
             for _ in 0..self.config.max_work_units_per_turn {
                 #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
                 if self.trigger_prepared_completion_gate() {
+                    return;
+                }
+                #[cfg(feature = "bench-internals")]
+                if self.trigger_tile_completion_gate() {
                     return;
                 }
                 self.diagnostics
@@ -2301,6 +2351,8 @@ where
                 passed_prepared_completion_gate: false,
                 #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
                 prepared_completion_completed: None,
+                #[cfg(feature = "bench-internals")]
+                tile_completion_signal: None,
             });
         }
         let mut completion = self.completion.take().expect("completion work exists");
@@ -2532,6 +2584,10 @@ where
                 #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
                 if let Some(completed) = completion.prepared_completion_completed.take() {
                     let _ = completed.send(());
+                }
+                #[cfg(feature = "bench-internals")]
+                if let Some(signal) = completion.tile_completion_signal.take() {
+                    signal.complete();
                 }
                 if !self.live_leases.is_empty() {
                     self.planning = Some(PlanningSession::new());
