@@ -190,9 +190,18 @@ impl WindowTimings {
     /// thread records its own result. `Some(false)` on a platform without
     /// QoS classes.
     pub fn qos_ok(&self) -> Option<bool> {
-        match self.qos.load(Ordering::Relaxed) {
+        Self::qos_from(
+            self.qos.load(Ordering::Relaxed),
+            kui_frame::qos::failure_count(),
+        )
+    }
+
+    /// [`Self::qos_ok`] from the UI thread's recorded QoS state and the
+    /// process's count of failed QoS calls.
+    const fn qos_from(state: u8, failures: u32) -> Option<bool> {
+        match state {
             0 => None,
-            state => Some(state == 1 && kui_frame::qos::failure_count() == 0),
+            state => Some(state == 1 && failures == 0),
         }
     }
 
@@ -562,7 +571,10 @@ mod tests {
     }
 
     /// DLH-j: `qos_ok` is `None` until the window's UI thread records its
-    /// own result, then folds in every frame thread's failures.
+    /// own result, then folds in every frame thread's failures. The
+    /// process's count is whatever this test binary's threads produced, so
+    /// the fold is also checked on the recorded state with counts the test
+    /// chooses.
     #[test]
     fn qos_ok_reads_the_ui_thread_and_the_process_failures() {
         let timings = window_timings_for_test();
@@ -571,5 +583,16 @@ mod tests {
         assert_eq!(timings.qos_ok(), Some(false));
         timings.note_qos(true);
         assert_eq!(timings.qos_ok(), Some(kui_frame::qos::failure_count() == 0));
+        let recorded = timings.qos.load(Ordering::Relaxed);
+        assert_eq!(
+            WindowTimings::qos_from(recorded, 0),
+            Some(true),
+            "the UI thread set its class and no frame thread failed"
+        );
+        assert_eq!(
+            WindowTimings::qos_from(recorded, 1),
+            Some(false),
+            "a frame thread failed to set its class"
+        );
     }
 }
