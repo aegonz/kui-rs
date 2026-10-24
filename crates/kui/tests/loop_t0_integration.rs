@@ -43,6 +43,8 @@
 //!   change reaches the window's hub (V1-D21);
 //! - an overrunning loop (every step longer than its slot) still sees
 //!   `SHUTDOWN` and a closed event channel;
+//! - a closed window's UI thread fires its exit notice once as it ends,
+//!   before anything joins it;
 //! - the loop runs on its window's own UI thread, at user-interactive QoS,
 //!   inside the app's runtime (MOD-01).
 //!
@@ -2675,6 +2677,50 @@ fn an_overrunning_loop_still_sees_shutdown() {
 fn an_overrunning_loop_still_sees_its_window_close() {
     let harness = overrunning();
     joins_within(Duration::from_secs(5), move || harness.close());
+}
+
+/// A closed window's loop ends on its disconnected channel alone, and its
+/// UI thread then fires its exit notice once, by itself: nothing signals
+/// `SHUTDOWN` and nothing has joined the thread yet. The host wakes on that
+/// notice and drops the window.
+#[test]
+fn a_closed_window_s_ui_thread_fires_its_exit_notice_before_any_join() {
+    let wake = WakeSlot::new();
+    let (notice_tx, notice) = mpsc::channel();
+    let mut harness = LoopHarness::start_with_exit_notice(
+        LoopHarnessConfig {
+            clock: Arc::new(SystemClock),
+            wake: Arc::clone(&wake),
+            link: Box::new(NullLink),
+            period: PERIOD,
+            size: size(),
+            park_delay: Duration::ZERO,
+        },
+        Box::new(empty),
+        Box::new(move || {
+            let _ = notice_tx.send(());
+        }),
+    );
+    harness.settle(SETTLE);
+    assert_eq!(
+        notice.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "no notice while the window is open"
+    );
+    harness.close_channel();
+    notice
+        .recv_timeout(SETTLE)
+        .expect("the loop ended on its disconnect and the thread sent its exit notice");
+    assert!(
+        !wake.pending().contains(WakeReason::SHUTDOWN),
+        "the loop ended without SHUTDOWN"
+    );
+    harness.close();
+    assert_eq!(
+        notice.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected),
+        "the notice fired once"
+    );
 }
 
 #[derive(Clone, Copy)]

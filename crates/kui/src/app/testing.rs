@@ -244,8 +244,27 @@ pub struct LoopHarness {
 impl LoopHarness {
     /// Build the window task for `view` and run its loop on a UI thread of
     /// its own, inside a two-worker multi-thread runtime, as production
-    /// does.
+    /// does. The thread has no exit notice.
     pub fn start(config: LoopHarnessConfig, view: ViewFactory) -> Self {
+        Self::launch(config, view, None)
+    }
+
+    /// [`Self::start`] with an exit notice on the loop's UI thread: `notice`
+    /// runs once on that thread as its last act, once the thread has ended,
+    /// where production's notice wakes the host.
+    pub fn start_with_exit_notice(
+        config: LoopHarnessConfig,
+        view: ViewFactory,
+        notice: Box<dyn FnOnce() + Send>,
+    ) -> Self {
+        Self::launch(config, view, Some(notice))
+    }
+
+    fn launch(
+        config: LoopHarnessConfig,
+        view: ViewFactory,
+        on_exit: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -308,6 +327,7 @@ impl LoopHarness {
         let thread = UiThread {
             name: format!("kui-ui-{id:?}"),
             runtime: runtime.handle().clone(),
+            on_exit,
         }
         .spawn(task)
         .expect("spawn the loop's UI thread");

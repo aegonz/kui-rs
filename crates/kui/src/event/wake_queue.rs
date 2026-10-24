@@ -110,7 +110,9 @@ impl<T> HostSender<T> {
         })
     }
 
-    /// The second half of [`Self::send`] (exposed for the protocol tests).
+    /// The second half of [`Self::send`]: a wake with nothing enqueued
+    /// (exposed for the protocol tests). A window's UI thread also wakes the
+    /// host with it as it ends.
     #[doc(hidden)]
     pub fn wake(&self) -> Result<(), HostSendError> {
         self.latch
