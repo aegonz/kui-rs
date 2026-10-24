@@ -47,12 +47,12 @@ impl Drop for PreparedCompletionReservation {
 
 /// Opaque orchestration handle for one real tiled-loader completion.
 ///
-/// This type exists only for tests and internal benchmarks. It carries no
-/// tile payload and has no publication path of its own: after
-/// [`Self::wait_until_prepared`] observes the worker paused immediately before
-/// completion validation, [`Self::publish_prepared_completion`] only releases
-/// that pause. The worker then executes its unchanged production validation,
-/// cache, snapshot, accounting, and change-delivery state machine.
+/// This type exists only for tests. It carries no tile payload and has no
+/// publication path of its own: after [`Self::wait_until_prepared`] observes
+/// the worker paused immediately before completion validation,
+/// [`Self::publish_prepared_completion`] only releases that pause. The worker
+/// then executes its unchanged production validation, cache, snapshot,
+/// accounting, and change-delivery state machine.
 #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
 #[must_use = "dropping the handle releases the paused production completion"]
 pub struct PreparedTileCompletion {
