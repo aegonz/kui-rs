@@ -348,26 +348,25 @@ impl RepaintBoundaryElement {
         let replayed_text: Vec<String> = replayed.iter().map(canonical_debug).collect();
         let fresh_text: Vec<String> = fresh.iter().map(canonical_debug).collect();
         let same = |a: &str, b: &str| a == b || debug_text_matches(a, b, COORDINATE_TOLERANCE);
-        let problem = (0..replayed_text.len().max(fresh_text.len()))
-            .find(
-                |&index| match (replayed_text.get(index), fresh_text.get(index)) {
+        let problem: Option<usize> =
+            (0..replayed_text.len().max(fresh_text.len())).find(|&index| {
+                match (replayed_text.get(index), fresh_text.get(index)) {
                     (Some(a), Some(b)) => !same(a, b),
                     _ => true,
-                },
-            )
-            .map(|index| (index, index));
-        if let Some((replayed_index, fresh_index)) = problem {
+                }
+            });
+        if let Some(index) = problem {
             panic!(
                 "incremental-oracle: stale repaint-boundary replay on {:?} at {size:?} \
                  (clip {current_clip:?}, captured under {:?}, delta {delta:?}): the capture \
-                 holds {} primitives, a fresh record {}; first difference at replayed \
-                 {replayed_index}, fresh {fresh_index}:\n  replayed: {:?}\n  fresh:    {:?}",
+                 holds {} primitives, a fresh record {}; first difference at index \
+                 {index}:\n  replayed: {:?}\n  fresh:    {:?}",
                 self.id,
                 cache.captured_clip,
                 replayed.len(),
                 fresh.len(),
-                replayed_text.get(replayed_index),
-                fresh_text.get(fresh_index),
+                replayed_text.get(index),
+                fresh_text.get(index),
             );
         }
     }
@@ -598,7 +597,10 @@ impl Element for RepaintBoundaryElement {
             // only for a root-level slice; under an open clip the slice
             // would be wrapped in a clip group of the replay's clip, which
             // must not move. The audit C-020 branch above captures again
-            // instead, so this holds; pin it for every oracle run.
+            // instead, so this holds. Pin it whenever the feature is
+            // compiled in (every kui-test run, and every workspace test
+            // build through feature unification), so lifting C-020 fails at
+            // the replay with this message instead of as an oracle mismatch.
             #[cfg(feature = "incremental-oracle")]
             assert!(
                 delta.is_none() || ctx.current_clip().is_none(),

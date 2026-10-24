@@ -1462,8 +1462,10 @@ pub struct Side {
 /// for a relayout of its scroll view and fades in from the next frame on).
 /// So when hover moved, the frame may leave the work those reactions leave
 /// and no other, and it and the frame after it may differ from the fresh
-/// build only inside the rects of the elements that lost or gained hover;
-/// the layout and everything else must already be final. Second, a theme
+/// build only inside the rects of the elements that lost or gained hover
+/// and have a known hover reaction (an element with none, such as a row
+/// background, draws nothing late, so its rect tolerates nothing); the
+/// layout and everything else must already be final. Second, a theme
 /// switch may leave a scheduler wake (it asks for one more frame from
 /// inside the frame that applies it; see
 /// `theme_switch_leaves_no_frame_behind.rs`).
@@ -1476,8 +1478,9 @@ pub struct FirstFrame {
     pub frame: CanonicalFrame,
     pub scroll: ScrollOffset,
     /// Window rects, after the frame, of the elements that lost or gained
-    /// hover in it, plus, after a wheel scroll, the scroll view's
-    /// scrollbars: where the frame may differ from the fresh build.
+    /// hover in it and have a known hover reaction ([`hover_reaction`]),
+    /// plus, after a wheel scroll, the scroll view's scrollbars: where the
+    /// frame may differ from the fresh build.
     pub late_rects: Vec<Rect>,
     pub hover_moved: bool,
     /// Short type names of the elements that lost or gained hover and are
@@ -1637,10 +1640,17 @@ impl Side {
     }
 }
 
-/// The window rects of the elements `ids` names, as the current tree lays
-/// them out; ids no longer in the tree are skipped.
-fn element_rects(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<Rect> {
-    element_rects_where(h, &|element| ids.contains(&element.element_id()))
+/// The window rects, as the current tree lays them out, of the elements `ids`
+/// names whose type has a known hover reaction ([`hover_reaction`]); ids no
+/// longer in the tree are skipped. Only such an element may draw its hover
+/// late, so only its rect is a place a first frame may differ from the fresh
+/// build: a hover change onto a row background or a spacer tolerates
+/// nothing.
+fn reacting_element_rects(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<Rect> {
+    element_rects_where(h, &|element| {
+        ids.contains(&element.element_id())
+            && hover_reaction(&short_type_name(element.oracle_type_name())).is_some()
+    })
 }
 
 /// The short type names of the elements `ids` names in the current tree;
@@ -1857,7 +1867,7 @@ impl Incremental {
                 let hover_ids: Vec<_> = [hovered, hovered_now].into_iter().flatten().collect();
                 let (mut late_rects, hover_types) = if hover_moved {
                     (
-                        element_rects(&mut side.driven.harness, &hover_ids),
+                        reacting_element_rects(&mut side.driven.harness, &hover_ids),
                         element_types(&mut side.driven.harness, &hover_ids),
                     )
                 } else {
@@ -2099,27 +2109,32 @@ fn outside_rects(
 /// (`incremental_oracle::visited_ids`), for [`fresh_frame`]'s checks.
 pub struct FreshScope {
     recompute: bool,
+    bypass: bool,
     record_ids: bool,
 }
 
 impl FreshScope {
     pub fn enter() -> Self {
         let recompute = incremental_oracle::recompute_on_hit();
+        let bypass = incremental_oracle::bypass_caches();
         let record_ids = incremental_oracle::record_visit_ids();
         incremental_oracle::set_recompute_on_hit(false);
         incremental_oracle::set_bypass_caches(true);
         incremental_oracle::set_record_visit_ids(true);
         Self {
             recompute,
+            bypass,
             record_ids,
         }
     }
 }
 
+/// Puts back the three switches as they were at [`FreshScope::enter`], so a
+/// scope opened inside another leaves the outer one's bypass on.
 impl Drop for FreshScope {
     fn drop(&mut self) {
         incremental_oracle::set_record_visit_ids(self.record_ids);
-        incremental_oracle::set_bypass_caches(false);
+        incremental_oracle::set_bypass_caches(self.bypass);
         incremental_oracle::set_recompute_on_hit(self.recompute);
     }
 }
@@ -2136,13 +2151,15 @@ impl Drop for FreshScope {
 /// bypass switch does not reach), then a cache-free full layout and a
 /// re-record of every primitive. Both are checked element by element, by
 /// id, not by a count that a two-pass parent's repeat calls could fill:
-/// the full reconcile runs the rebuild of every element a view describes,
-/// and the last frame runs no `View::rebuild`, hits no layout-cache entry
-/// (which holds while the bypass switch is on) and calls `layout_child` for
-/// exactly the tree's elements that a `layout_child` call lays out (the
-/// root included; see [`laid_out_through_layout_child`]). So its layout
-/// does not rest on what the settle rounds' incremental relayouts left in
-/// place.
+/// the frame that runs the full reconcile runs the rebuild of every element
+/// a view describes, and the last frame runs no `View::rebuild`, runs its
+/// child's `layout` on every `layout_child` call, and calls `layout_child`
+/// for exactly the tree's elements that a `layout_child` call lays out (the
+/// root included; see [`laid_out_through_layout_child`]). (It also counts no
+/// layout-cache hit, which holds by construction while the bypass switch is
+/// on: that only pins that the switch still reaches the layout owner.) So
+/// its layout does not rest on what the settle rounds' incremental relayouts
+/// left in place.
 pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) -> CanonicalFrame {
     let _fresh = FreshScope::enter();
     let (mut h, _live) = build_harness(model);
@@ -2170,17 +2187,21 @@ pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) 
 }
 
 /// The checked tail of [`fresh_frame`], for a settled harness built under a
-/// [`FreshScope`]: a full-tree reconcile, then one frame that rebuilds
-/// nothing and lays the whole tree out from scratch, with both checked by
-/// element id. Panics naming the elements a pass skipped.
+/// [`FreshScope`]: a full-tree reconcile, checked by element id in the one
+/// frame that runs it, a settle, then one frame that rebuilds nothing and
+/// lays the whole tree out from scratch, checked by element id too. Panics
+/// naming the elements a pass skipped.
 pub fn checked_reference_frame(h: &mut Harness) -> CanonicalFrame {
     assert!(
         incremental_oracle::bypass_caches() && incremental_oracle::record_visit_ids(),
         "A5: a reference frame is built under a FreshScope"
     );
+    // The forced reconcile runs in the next frame's rebuild: check that one
+    // frame's rebuilds alone, before the settle's frames add their own.
     h.container_mut().force_full_tree_reconcile();
     incremental_oracle::reset_visits();
-    settle(h);
+    h.advance_time(Duration::from_millis(16));
+    h.pump();
     let rebuilt = incremental_oracle::visited_ids().rebuilt;
     let unreconciled = element_names_where(h, &|element| {
         described_by_a_view(element) && !rebuilt.contains(&element.element_id())
@@ -2191,6 +2212,7 @@ pub fn checked_reference_frame(h: &mut Harness) -> CanonicalFrame {
          describe ({} elements rebuilt): {unreconciled:?}",
         rebuilt.len(),
     );
+    settle(h);
     h.container_mut().force_full_relayout();
     incremental_oracle::reset_visits();
     let frame = pumped_frame(h);
@@ -2200,9 +2222,22 @@ pub fn checked_reference_frame(h: &mut Harness) -> CanonicalFrame {
         visits.rebuild_runs, 0,
         "A5: the fresh reference frame ran View::rebuild ({visits:?})"
     );
+    // Under the bypass `layout_child` reads no owner entry, so this holds by
+    // construction: it pins that the bypass still reaches the layout owner.
+    // The check after it is the one that can fail on its own: every
+    // `layout_child` call ran its child's `layout`.
     assert_eq!(
         visits.layout_hits, 0,
-        "A5: the fresh reference frame hit the layout cache ({visits:?})"
+        "A5: the bypass no longer reaches the layout owner: the fresh reference frame counted a \
+         layout-cache hit ({visits:?})"
+    );
+    assert!(
+        visits.layout_runs >= visits.layout_visits,
+        "A5: a layout_child call in the fresh reference frame returned without running its \
+         child's layout ({} layout_child calls, {} layout runs): a skip the bypass does not \
+         reach ({visits:?})",
+        visits.layout_visits,
+        visits.layout_runs,
     );
     let expected = element_ids_where(h, &laid_out_through_layout_child).len();
     let skipped = element_names_where(h, &|element| {
