@@ -75,8 +75,11 @@ pub(super) fn full_screen_blur_uniforms(
 /// region onto the main viewport at `job.dest_rect`. The scratch
 /// texture may be larger than `job.scratch_width × job.scratch_height`
 /// due to size quantisation, so `uv_max` samples only the in-use
-/// sub-region. Corner radii are zero (group blur emits a sharp rect
-/// with AA at the edges).
+/// sub-region. A request past the device's limit gets a smaller texture
+/// (`ScratchTexturePool::key` clamps it), so `uv_max` is then above 1 and
+/// the dest past the texture's extent samples its edge (the sampler
+/// clamps to the edge). Corner radii are zero (group blur emits a sharp
+/// rect with AA at the edges).
 fn build_blur_composite_uniforms(
     viewport: Size,
     scratch_a: &ScratchTexture,
@@ -736,9 +739,12 @@ impl UnifiedRenderer {
     }
 
     /// Build the three composite bind groups for a shader-effect job:
-    /// engine uniforms (dest rect in NDC + uv_rect clamping the in-use
+    /// engine uniforms (dest rect in NDC + uv_rect selecting the in-use
     /// scratch sub-region), user uniforms (job-supplied bytes), and the
-    /// scratch-texture sampler.
+    /// scratch-texture sampler. A request past the device's limit gets a
+    /// smaller texture (`ScratchTexturePool::key` clamps it), so `uv_rect`
+    /// then reaches past 1 and the dest past the texture's extent samples
+    /// its edge (the sampler clamps to the edge).
     fn build_shader_effect_composite_bind_groups(
         &mut self,
         scratch: &super::scratch_textures::ScratchTexture,
