@@ -15,6 +15,10 @@
 //! late"). This test fails until the scrollbar shows its hover in the frame
 //! that hovers it.
 
+#[allow(
+    dead_code,
+    reason = "the shared A5 fixture; this test uses part of it, and the oracle test checks the rest"
+)]
 mod incremental_oracle_support;
 
 use incremental_oracle_support::{FreshFrames, Incremental, Model, Op, Rng, diff_frames};

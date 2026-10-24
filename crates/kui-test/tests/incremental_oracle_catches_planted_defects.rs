@@ -9,16 +9,22 @@
 //! and, for the stale replay, the damage check. The `Memo<V>` and the two
 //! shape-cache checks are planted the same way in `kui`'s own unit tests
 //! (`component::memo`, `text::measurer`, `component::primitives::text`),
-//! where a stale entry can be put in place directly.
+//! where a stale entry can be put in place directly. The oracle's per-write
+//! check that a price write reaches its row's `Memo` on the dirty-inner arm
+//! must fail when no such skip is taken.
 
+#[allow(
+    dead_code,
+    reason = "the shared A5 fixture; this test uses part of it, and the oracle test checks the rest"
+)]
 mod incremental_oracle_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use incremental_oracle_support::{
-    CanonicalFrame, Drawn, Driven, FreshScope, Model, Rng, check_damage, diff_frames, fresh_frame,
-    measurer_of, pumped_frame, settle,
+    CanonicalFrame, Drawn, Driven, FreshScope, Incremental, Model, Op, Rng, check_damage,
+    diff_frames, fresh_frame, measurer_of, pumped_frame, settle,
 };
 use kui::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View};
 use kui::incremental_oracle;
@@ -48,6 +54,23 @@ fn the_frame_comparison_sees_a_one_cent_price_change() {
         "the price text is drawn, so the display lists differ:\n{}",
         diff.summary
     );
+}
+
+/// The oracle asserts, per price write on a checked harness, that the frame
+/// applying it checked a `Memo` skip kui took with a dirty inner. Planted
+/// here: the caches are bypassed while the write is applied, so the row's
+/// `Memo<Quote>` rebuilds instead of skipping, and the check must fire.
+#[test]
+#[should_panic(expected = "checked no Memo skip taken with a dirty inner")]
+fn the_memo_check_fails_when_a_price_write_takes_no_memo_skip() {
+    let model = Model::initial(&mut Rng::new(1));
+    let row = model.rows[0].clone();
+    let mut incremental = Incremental::new(model, &[true]);
+    let _no_memo_skip = FreshScope::enter();
+    incremental.apply(&Op::Price {
+        id: row.id,
+        cents: row.price + 1,
+    });
 }
 
 // ---------------------------------------------------------------------------

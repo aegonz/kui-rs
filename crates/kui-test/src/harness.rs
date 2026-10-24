@@ -17,7 +17,7 @@ use kui::component::{
 use kui::composites::{GridDiagnosticsSnapshot, GridPosition, TableIndex};
 use kui::environment::Environment;
 use kui::event::WheelSequenceEvent;
-use kui::frame::{ActivityState, FOREGROUND, FrameDemand, FrameInfo, FrameKind, Lane, SlotIndex};
+use kui::frame::{ActivityState, FOREGROUND, FrameDemand, FrameInfo, FrameKind, SlotIndex};
 use kui::input::CursorStyle;
 use kui::interaction::ElementId;
 use kui::layout::{
@@ -398,21 +398,18 @@ impl Harness {
         panic!("{msg}");
     }
 
-    /// Run one rebuild + layout pass if either is currently needed, and
-    /// drive the scheduler binding's frame loop so any active frame
-    /// registrations (caret blink, `AnimationController`, spinner, …) fire.
+    /// Run one frame: drive the scheduler binding's frame loop so any active
+    /// frame registrations (caret blink, `AnimationController`, spinner, …)
+    /// fire, then rebuild, lay out and render.
     ///
-    /// Rebuild is also triggered when the dirty registry has any pending
-    /// marks (e.g., from an external `Observable::set`) even if the
-    /// container's internal `needs_rebuild` flag is not set — production
-    /// code relies on a redraw signal to wake the render loop in that
-    /// case, and the harness has no such loop.
-    ///
-    /// It also runs when the slot fired the `Rebuild` lane: a request that
-    /// marks nothing dirty (a theme controller's `set_mode`, the container's
-    /// own hover/focus/press redraw request) and relies on
-    /// `ViewContainer::rebuild` running in the frame, which production
-    /// `FrameStep` calls on every frame it produces.
+    /// `ViewContainer::rebuild` runs on every pump, as production
+    /// `FrameStep` calls it on every frame it produces: it reconciles only
+    /// when something is dirty (registry marks from an external
+    /// `Observable::set`, a full-tree request), and on a clean frame it still
+    /// does the per-frame work a window does (the theme-controller sync, the
+    /// long-press deadline, the overlay sync, pending paint-only marks). So
+    /// a request that marks nothing dirty (a theme controller's `set_mode`)
+    /// is applied in the frame it asked for, as in a window.
     ///
     /// Mirrors production `FrameStep::run` (`kui::app::frame_step`):
     /// `set_animation_time` + `binding.fire(&info, &activity)` open the frame,
@@ -481,17 +478,12 @@ impl Harness {
         // The binding marks every fired target on the container's registry.
         let fired = scheduler.fire(&info, &self.activity);
         self.last_fired_lanes = fired.lanes;
-        let rebuild_requested = fired.lanes.contains(Lane::Rebuild);
         scheduler.recycle(fired);
-        let registry_dirty = self.container.dirty_registry().has_dirty();
         let rebuild_start = Instant::now();
-        let tree_or_overlay_changed =
-            if self.container.needs_rebuild() || registry_dirty || rebuild_requested {
-                self.feed_dirty_observers();
-                self.container.rebuild()
-            } else {
-                false
-            };
+        // Every frame, as production `FrameStep::rebuild_layout_and_accessibility`
+        // does: `rebuild` decides itself whether there is anything to reconcile.
+        self.feed_dirty_observers();
+        let tree_or_overlay_changed = self.container.rebuild();
         let rebuild = rebuild_start.elapsed();
         // Always run layout — `ViewContainer::layout` is the only path
         // that prunes completed exit transitions, and it short-circuits

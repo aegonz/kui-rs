@@ -16,6 +16,10 @@
 //! `KUI_A5_SEED=27 KUI_A5_SIDEBAR=1`, minimised here to six operations. This
 //! test fails until F-10 is fixed.
 
+#[allow(
+    dead_code,
+    reason = "the shared A5 fixture; this test uses part of it, and the oracle test checks the rest"
+)]
 mod incremental_oracle_support;
 
 use incremental_oracle_support::{FreshFrames, Incremental, Model, Op, Rng};

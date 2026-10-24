@@ -8,8 +8,11 @@
 //! subscription, a theme controller or a text system with the incremental
 //! one. Interaction state that the model does not hold (the scroll offset,
 //! the pointer position) is copied across when the fresh harness is built.
-
-#![allow(dead_code)]
+//!
+//! Dead code: the oracle (`incremental_frame_matches_fresh_build.rs`)
+//! includes this module with the lint on, so a helper it does not use fails
+//! the build unless the item says which sibling test reads it. The sibling
+//! tests use parts of the module and include it with `dead_code` allowed.
 
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -546,25 +549,6 @@ fn find_scroll_view_mut(element: &mut dyn AnyElement) -> Option<&mut ScrollViewE
         .find_map(|child| find_scroll_view_mut(child.as_element_mut()))
 }
 
-fn find_scroll_rect(element: &dyn AnyElement, origin: Point, size: Size) -> Option<Rect> {
-    if element.as_any().is::<ScrollViewElement>() {
-        return Some(Rect::new(origin, size));
-    }
-    let bounds = element.cached_child_bounds();
-    element
-        .children()
-        .iter()
-        .enumerate()
-        .find_map(|(index, child)| {
-            let local = bounds.get(index).copied().unwrap_or(Rect::ZERO);
-            find_scroll_rect(
-                child.as_element(),
-                Point::new(origin.x + local.origin.x, origin.y + local.origin.y),
-                local.size,
-            )
-        })
-}
-
 /// The watchlist's scroll offset.
 pub fn scroll_offset(h: &mut Harness) -> ScrollOffset {
     let root = h
@@ -595,17 +579,6 @@ pub fn scroll_area(model: &Model) -> Rect {
         Point::new(left, top),
         Size::new((right - left).max(1.0), (bottom - top).max(1.0)),
     )
-}
-
-/// The watchlist's window rect.
-pub fn scroll_rect(h: &mut Harness) -> Rect {
-    let container = h.container_mut();
-    let size = container.size();
-    let root = container
-        .reconciler()
-        .root()
-        .expect("the oracle tree is mounted");
-    find_scroll_rect(root, Point::ZERO, size).expect("the oracle tree has a ScrollView")
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +898,18 @@ impl Drawn {
         let mut moved_replays = 0;
         for slice in recorded.boundary_slices() {
             if let Some(delta) = slice.replay_delta {
+                // The delta moves every primitive of the slice, clip groups
+                // included, as the renderer draws a moved slice (PF-8 in
+                // `render/gpu/unified/boundary_slice.rs`: under a delta a
+                // lone clip group is the boundary's own content and its
+                // clip moves with it). That holds because kui sends a delta
+                // for a root-level boundary only (audit C-020): under an
+                // open clip a drifted boundary captures again, so no moved
+                // slice is a `clipped_group` wrapper carrying the clip of
+                // the replay, which must not move. kui asserts that at the
+                // replay under the `incremental-oracle` feature
+                // (`RepaintBoundaryElement::render`), so an oracle run
+                // stops if it changes.
                 moved_replays += 1;
                 for entry in deltas.iter_mut().take(slice.end).skip(slice.start) {
                     *entry = Some(delta);
@@ -1220,6 +1205,12 @@ pub struct Driven {
     pub frames_before: u64,
     pub frames: u64,
     pub damage_checked: u64,
+    /// Frames whose damage covered the whole window (the first frame, a
+    /// resize, a full reconcile): on those the damage check cannot fail.
+    pub full_damage_frames: u64,
+    /// Of `damage_checked`, the changed primitives checked against a damage
+    /// smaller than the window.
+    pub damage_checked_partial: u64,
     pub moved_replays: u64,
 }
 
@@ -1246,6 +1237,8 @@ impl Driven {
             frames_before,
             frames: 0,
             damage_checked: 0,
+            full_damage_frames: 0,
+            damage_checked_partial: 0,
             moved_replays: 0,
         };
         driven.settle();
@@ -1271,9 +1264,17 @@ impl Driven {
             let region = damage.diff(recorded, viewport);
             (drawn, region)
         });
+        let window = Rect::from_xywh(0.0, 0.0, viewport.width, viewport.height);
+        let full_window = incremental_oracle::uncovered(window, &region).is_empty();
+        self.full_damage_frames += u64::from(full_window);
         if let Some(previous) = &self.last {
             match check_damage(previous, &drawn, &region, viewport, Some(&self.measurer)) {
-                Ok(checked) => self.damage_checked += checked,
+                Ok(checked) => {
+                    self.damage_checked += checked;
+                    if !full_window {
+                        self.damage_checked_partial += checked;
+                    }
+                }
                 Err(problem) => panic!("A5 damage check, frame {}: {problem}", self.frames),
             }
         }
@@ -1302,18 +1303,15 @@ impl Driven {
     /// registry dirt, or a scheduler wake (a lane request such as an
     /// attributed relayout, or an animation or timer registration). `None`
     /// when a window would render nothing more.
-    pub fn pending_work(&mut self) -> Option<String> {
+    pub fn pending_work(&mut self) -> Option<PendingWork> {
         let container = self.harness.container_mut();
-        let rebuild = container.needs_rebuild();
-        let layout = container.needs_layout();
-        let registry = container.dirty_registry().has_dirty();
-        let wake = container.scheduler().next_wake().is_some();
-        (rebuild || layout || registry || wake).then(|| {
-            format!(
-                "needs_rebuild {rebuild}, needs_layout {layout}, registry dirt {registry}, \
-                 scheduler wake {wake}"
-            )
-        })
+        let work = PendingWork {
+            rebuild: container.needs_rebuild(),
+            layout: container.needs_layout(),
+            registry: container.dirty_registry().has_dirty(),
+            wake: container.scheduler().next_wake().is_some(),
+        };
+        work.any().then_some(work)
     }
 
     /// `Harness::pump_until_idle`, with every frame through [`Self::pump`],
@@ -1367,6 +1365,71 @@ impl Driven {
     }
 }
 
+/// Work a container has left for a next frame ([`Driven::pending_work`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingWork {
+    pub rebuild: bool,
+    pub layout: bool,
+    pub registry: bool,
+    pub wake: bool,
+}
+
+impl PendingWork {
+    pub fn any(self) -> bool {
+        self.rebuild || self.layout || self.registry || self.wake
+    }
+
+    /// The work in `self` that `allowed` does not allow, if any.
+    fn beyond(self, allowed: Self) -> Option<Self> {
+        let rest = Self {
+            rebuild: self.rebuild && !allowed.rebuild,
+            layout: self.layout && !allowed.layout,
+            registry: self.registry && !allowed.registry,
+            wake: self.wake && !allowed.wake,
+        };
+        rest.any().then_some(rest)
+    }
+}
+
+impl std::fmt::Display for PendingWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "needs_rebuild {}, needs_layout {}, registry dirt {}, scheduler wake {}",
+            self.rebuild, self.layout, self.registry, self.wake
+        )
+    }
+}
+
+/// The work an element's hover reaction may leave for the frames after the
+/// one that hovered it, by element type, or `None` for a type whose
+/// reaction the oracle does not know (which fails the run, naming it, so a
+/// new hoverable element is described here before it is tolerated):
+///
+/// - a `ScrollbarElement` asks its scroll view for a relayout and fades its
+///   expanded track in through a scheduler registration (layout and a
+///   wake);
+/// - a `Button`'s hover handler writes its hover binding, which marks the
+///   button for a rebuild (registry dirt and a rebuild); the hover itself
+///   is painted in the frame.
+fn hover_reaction(type_name: &str) -> Option<PendingWork> {
+    if type_name.starts_with("Scrollbar") {
+        Some(PendingWork {
+            layout: true,
+            wake: true,
+            ..PendingWork::default()
+        })
+    } else if type_name.starts_with("Button") {
+        Some(PendingWork {
+            rebuild: true,
+            registry: true,
+            ..PendingWork::default()
+        })
+    } else {
+        None
+    }
+}
+
 /// One incremental harness of the oracle: plain, or with the
 /// recompute-on-hit checks on while it is driven.
 pub struct Side {
@@ -1378,6 +1441,9 @@ pub struct Side {
     pub first: Option<FirstFrame>,
     /// Counts over the first frames this side checked.
     pub first_counts: FirstFrameCounts,
+    /// The `Memo` check on each price write this side applied with the
+    /// recompute checks on.
+    pub memo_writes: MemoWriteCounts,
     /// What the first-frame checks tolerated since the caller last took
     /// them (a hover reaction after the frame, a frame that changed
     /// nothing), one line each, for the run's log.
@@ -1388,15 +1454,19 @@ pub struct Side {
 /// to judge it.
 ///
 /// Such a frame must already equal a fresh build of the state and leave no
-/// work for a next frame, with one exception: when the operation moved a
-/// different element under a stationary pointer, the post-layout hover
-/// refresh hovers it inside the frame, and its hover reaction may take more
-/// frames. A `Button` paints the new hover in the same frame but its binding
-/// write leaves a rebuild; a scrollbar asks for a relayout of its scroll view
-/// and fades in from the next frame on. So when hover moved, the frame may
-/// leave work, and may differ from the fresh build only inside the rects of
-/// the elements that lost or gained hover; the layout and everything else
-/// must already be final.
+/// work for a next frame, with two exceptions. First, when the operation
+/// moved a different element under a stationary pointer, the post-layout
+/// hover refresh hovers it inside the frame, and its hover reaction may
+/// take more frames ([`hover_reaction`]: a `Button` paints the new hover in
+/// the same frame but its binding write leaves a rebuild; a scrollbar asks
+/// for a relayout of its scroll view and fades in from the next frame on).
+/// So when hover moved, the frame may leave the work those reactions leave
+/// and no other, and it and the frame after it may differ from the fresh
+/// build only inside the rects of the elements that lost or gained hover;
+/// the layout and everything else must already be final. Second, a theme
+/// switch may leave a scheduler wake (it asks for one more frame from
+/// inside the frame that applies it; see
+/// `theme_switch_leaves_no_frame_behind.rs`).
 ///
 /// The frame that applies a wheel scroll gets a weaker check
 /// ([`Op::scroll_first_frame`]): its scroll offset and layout must be
@@ -1410,18 +1480,68 @@ pub struct FirstFrame {
     /// scrollbars: where the frame may differ from the fresh build.
     pub late_rects: Vec<Rect>,
     pub hover_moved: bool,
+    /// Short type names of the elements that lost or gained hover and are
+    /// still in the tree.
+    pub hover_types: Vec<String>,
     /// The frame applied a wheel scroll (the weaker check).
     pub scrolled: bool,
-    /// The frame applied a theme switch. Today that frame asks for one more
-    /// frame, which draws the same frame again (see
-    /// `theme_switch_leaves_no_frame_behind.rs`): tolerated when the next
-    /// frame is the same, counted and logged.
+    /// The frame applied a theme switch.
     pub theme: bool,
     /// Work the frame left for a next frame (`Driven::pending_work`).
-    pub left_work: Option<String>,
+    pub left_work: Option<PendingWork>,
     /// When a one-frame operation's frame left work: whether the next frame
     /// drew the same frame again.
+    #[allow(dead_code, reason = "read by the frame-timing reproducers' messages")]
     pub next_frame_same: Option<bool>,
+    /// That next frame, when it drew something else: compared with the
+    /// fresh build too.
+    pub next_frame: Option<CanonicalFrame>,
+}
+
+impl FirstFrame {
+    /// The work a one-frame operation's frame left that neither the hover
+    /// reactions of the elements whose hover it changed nor a theme
+    /// switch's request for one more frame explains, described; `None`
+    /// when it left none, or when it applied a wheel scroll (which may
+    /// leave work).
+    fn unexplained_work(&self) -> Option<String> {
+        let work = self.left_work.filter(|_| !self.scrolled)?;
+        let mut allowed = PendingWork {
+            wake: self.theme,
+            ..PendingWork::default()
+        };
+        let mut unknown = Vec::new();
+        for type_name in self.hover_types.iter().filter(|_| self.hover_moved) {
+            match hover_reaction(type_name) {
+                Some(reaction) => {
+                    allowed.rebuild |= reaction.rebuild;
+                    allowed.layout |= reaction.layout;
+                    allowed.registry |= reaction.registry;
+                    allowed.wake |= reaction.wake;
+                }
+                None => unknown.push(type_name.as_str()),
+            }
+        }
+        let rest = work.beyond(allowed)?;
+        Some(format!(
+            "the frame that applied the operation left work for a next frame ({work}); beyond \
+             what {} explains: {rest}{}",
+            match (self.hover_moved, self.theme) {
+                (true, true) => "the theme switch and the hover change",
+                (true, false) => "the hover change",
+                (false, true) => "the theme switch",
+                (false, false) => "nothing",
+            },
+            if self.hover_moved {
+                format!(
+                    " (hover changed on {:?}; no known hover reaction for {unknown:?})",
+                    self.hover_types
+                )
+            } else {
+                String::new()
+            },
+        ))
+    }
 }
 
 /// What the first frames of a run did, for the summary.
@@ -1437,6 +1557,12 @@ pub struct FirstFrameCounts {
     /// Frames that left work whose next frame drew the same frame again: a
     /// window renders a frame that changes nothing.
     pub redundant_next_frames: u64,
+    /// Frames that left work whose next frame drew something else; each
+    /// such next frame is compared with the fresh build.
+    pub next_frames_compared: u64,
+    /// Of those, next frames that differed from the fresh build inside the
+    /// hover rects only.
+    pub next_frames_late: u64,
     /// Frames that applied a theme switch, and of those, frames whose next
     /// frame drew the same frame again (counted in `redundant_next_frames`
     /// too).
@@ -1447,6 +1573,54 @@ pub struct FirstFrameCounts {
     /// Of those, frames that differed from the fresh build (inside the
     /// scrollbars and hover rects only).
     pub scroll_late: u64,
+}
+
+impl FirstFrameCounts {
+    pub fn add(&mut self, other: &Self) {
+        self.frames += other.frames;
+        self.hover_moved += other.hover_moved;
+        self.hover_late += other.hover_late;
+        self.redundant_next_frames += other.redundant_next_frames;
+        self.next_frames_compared += other.next_frames_compared;
+        self.next_frames_late += other.next_frames_late;
+        self.theme_frames += other.theme_frames;
+        self.theme_redundant += other.theme_redundant;
+        self.scroll_frames += other.scroll_frames;
+        self.scroll_late += other.scroll_late;
+    }
+}
+
+/// The `Memo` check per price write: how many skips kui took on the
+/// dirty-inner arm (`CheckedHits::memo_dirty_inner`) in the frame that
+/// applied each write that changed a price, on a checked harness.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemoWriteCounts {
+    /// Price writes that changed a price, applied with the checks on.
+    pub writes: u64,
+    /// The fewest and most dirty-inner `Memo` checks one such write's frame
+    /// made (`None` before the first write).
+    pub min: Option<u64>,
+    pub max: u64,
+}
+
+impl MemoWriteCounts {
+    fn record(&mut self, dirty_inner_checks: u64) {
+        self.writes += 1;
+        self.min = Some(
+            self.min
+                .map_or(dirty_inner_checks, |min| min.min(dirty_inner_checks)),
+        );
+        self.max = self.max.max(dirty_inner_checks);
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        self.writes += other.writes;
+        self.min = match (self.min, other.min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.max = self.max.max(other.max);
+    }
 }
 
 impl Side {
@@ -1467,6 +1641,25 @@ impl Side {
 /// them out; ids no longer in the tree are skipped.
 fn element_rects(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<Rect> {
     element_rects_where(h, &|element| ids.contains(&element.element_id()))
+}
+
+/// The short type names of the elements `ids` names in the current tree;
+/// ids no longer in the tree are skipped (an unmounted element reacts to
+/// nothing).
+fn element_types(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<String> {
+    fn walk(element: &dyn AnyElement, ids: &[kui::interaction::ElementId], out: &mut Vec<String>) {
+        if ids.contains(&element.element_id()) {
+            out.push(short_type_name(element.oracle_type_name()));
+        }
+        for child in element.children() {
+            walk(child.as_element(), ids, out);
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(root) = h.container_mut().reconciler().root() {
+        walk(root, ids, &mut out);
+    }
+    out
 }
 
 /// The window rects of the scroll view's scrollbars, as the current tree
@@ -1540,6 +1733,7 @@ impl Incremental {
                     live,
                     first: None,
                     first_counts: FirstFrameCounts::default(),
+                    memo_writes: MemoWriteCounts::default(),
                     notes: Vec::new(),
                 }
             })
@@ -1557,60 +1751,100 @@ impl Incremental {
     /// comparison (and, when a one-frame operation's frame left work, one
     /// more frame shows whether that work changed anything); then every side
     /// settles. Every frame goes through `Driven::pump`.
+    ///
+    /// On a checked side, the frame that applies a price write that changes
+    /// the price must check at least one `Memo` skip kui took with a dirty
+    /// inner (`CheckedHits::memo_dirty_inner`): the write marks only the
+    /// row's price scope, under the row's equal `Memo<Quote>`. It panics
+    /// otherwise.
     pub fn apply(&mut self, op: &Op) {
         const FRAME_TICK: Duration = Duration::from_millis(16);
+        // `Observable::set` notifies only on a change, so only a write that
+        // changes the price reaches the tree.
+        let price_changes = match op {
+            Op::Price { id, cents } => self
+                .model
+                .rows
+                .iter()
+                .any(|row| row.id == *id && row.price != *cents),
+            _ => false,
+        };
         op.apply_to_model(&mut self.model);
         if let Op::Pointer { x, y } = op {
             self.pointer = Some(Point::new(*x, *y));
         }
         for side in &mut self.sides {
             incremental_oracle::set_recompute_on_hit(side.checks);
+            let memo_dirty_inner_before = incremental_oracle::checked_hits().memo_dirty_inner;
             op.write(&self.model, &side.live, &mut side.driven.harness);
             side.first = None;
             let one_frame = op.final_in_one_frame();
             if one_frame || op.scroll_first_frame() {
                 let hovered = side.driven.harness.hovered();
                 side.driven.pump();
+                if side.checks && price_changes {
+                    let dirty_inner = incremental_oracle::checked_hits().memo_dirty_inner
+                        - memo_dirty_inner_before;
+                    side.memo_writes.record(dirty_inner);
+                    assert!(
+                        dirty_inner >= 1,
+                        "A5: the frame that applied {op:?} checked no Memo skip taken with a dirty \
+                         inner: the write marks only the row's price scope, so the reconciler \
+                         should reach the row's equal Memo<Quote> through a dirty path"
+                    );
+                }
                 let frame = side.driven.frame();
                 let scroll = scroll_offset(&mut side.driven.harness);
                 let hovered_now = side.driven.harness.hovered();
                 let hover_moved = hovered_now != hovered;
                 let hover_ids: Vec<_> = [hovered, hovered_now].into_iter().flatten().collect();
-                let mut late_rects = if hover_moved {
-                    element_rects(&mut side.driven.harness, &hover_ids)
+                let (mut late_rects, hover_types) = if hover_moved {
+                    (
+                        element_rects(&mut side.driven.harness, &hover_ids),
+                        element_types(&mut side.driven.harness, &hover_ids),
+                    )
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 };
                 if !one_frame {
                     late_rects.extend(scrollbar_rects(&mut side.driven.harness));
                 }
                 let left_work = side.driven.pending_work();
-                let next_frame_same = left_work.as_ref().filter(|_| one_frame).map(|_| {
+                let next = left_work.filter(|_| one_frame).map(|_| {
                     side.driven.harness.advance_time(FRAME_TICK);
                     side.driven.pump();
-                    diff_frames(&side.driven.frame(), &frame).is_none()
+                    side.driven.frame()
                 });
+                let next_frame_same = next
+                    .as_ref()
+                    .map(|next| diff_frames(next, &frame).is_none());
+                let next_frame = next.filter(|_| next_frame_same == Some(false));
+                let theme = matches!(op, Op::Theme { .. });
                 let counts = &mut side.first_counts;
                 if one_frame {
                     counts.frames += 1;
                     counts.hover_moved += u64::from(hover_moved);
                     counts.redundant_next_frames += u64::from(next_frame_same == Some(true));
-                    if matches!(op, Op::Theme { .. }) {
+                    counts.next_frames_compared += u64::from(next_frame.is_some());
+                    if theme {
                         counts.theme_frames += 1;
                         counts.theme_redundant += u64::from(next_frame_same == Some(true));
                     }
                 } else {
                     counts.scroll_frames += 1;
                 }
-                if next_frame_same == Some(true) {
+                if let (Some(work), Some(same)) = (left_work, next_frame_same) {
                     side.notes.push(format!(
-                        "the frame that applied it left work ({}) whose next frame drew the same \
-                         frame again{}",
-                        left_work.as_deref().unwrap_or_default(),
-                        if hover_moved {
-                            "; hover moved under the still pointer"
+                        "the frame that applied it left work ({work}) whose next frame drew {}{}",
+                        if same {
+                            "the same frame again"
                         } else {
-                            ""
+                            "a different frame (compared with the fresh build)"
+                        },
+                        if hover_moved {
+                            format!("; hover moved under the still pointer, on {hover_types:?}")
+                        } else {
+                            String::new()
                         },
                     ));
                 }
@@ -1619,10 +1853,12 @@ impl Incremental {
                     scroll,
                     late_rects,
                     hover_moved,
+                    hover_types,
                     scrolled: !one_frame,
-                    theme: matches!(op, Op::Theme { .. }),
+                    theme,
                     left_work,
                     next_frame_same,
+                    next_frame,
                 });
             }
             side.driven.settle();
@@ -1632,7 +1868,8 @@ impl Incremental {
 
     /// Compare `side`'s frames after the last operation with fresh builds:
     /// the frame that applied it, when it must be final in one frame (see
-    /// [`FirstFrame`]), and the settled frame. `None` when all hold.
+    /// [`FirstFrame`]), the frame after it when that one drew something
+    /// else, and the settled frame. `None` when all hold.
     pub fn mismatch(&mut self, side: usize, fresh: &mut FreshFrames) -> Option<String> {
         let pointer = self.pointer;
         let side = &mut self.sides[side];
@@ -1642,42 +1879,81 @@ impl Incremental {
         let measurer = side.driven.measurer.clone();
         let mut problems = String::new();
         if let Some(first) = &side.first {
+            let may_differ = first.hover_moved || first.scrolled;
             if let Some(diff) = diff_frames(&first.frame, expected) {
-                let may_differ = first.hover_moved || first.scrolled;
-                let late = may_differ
-                    && first.frame.layout == expected.layout
-                    && outside_rects(&first.frame, expected, &first.late_rects, &measurer)
-                        .is_none();
-                if late && first.scrolled {
-                    side.first_counts.scroll_late += 1;
-                } else if late {
-                    side.first_counts.hover_late += 1;
-                    side.notes.push(format!(
-                        "hover moved under the still pointer and the frame that applied it \
-                         differed from a fresh build inside the hover rects {:?} only (the hover \
-                         reaction came a frame late)",
-                        first.late_rects
-                    ));
-                } else {
-                    let _ = write!(
-                        problems,
-                        "the frame that applied the operation differs from a fresh build of the \
-                         state:\n{}",
-                        diff.summary
-                    );
-                    if may_differ {
+                let inside = may_differ.then(|| {
+                    differs_only_inside(&first.frame, expected, &first.late_rects, &measurer)
+                });
+                match inside {
+                    Some(Ok(())) if first.scrolled => side.first_counts.scroll_late += 1,
+                    Some(Ok(())) => {
+                        side.first_counts.hover_late += 1;
+                        side.notes.push(format!(
+                            "hover moved under the still pointer and the frame that applied it \
+                             differed from a fresh build inside the hover rects {:?} only (the \
+                             hover reaction came a frame late)",
+                            first.late_rects
+                        ));
+                    }
+                    Some(Err(reach)) => {
+                        let _ = write!(
+                            problems,
+                            "the frame that applied the operation differs from a fresh build of \
+                             the state:\n{}",
+                            diff.summary
+                        );
                         let _ = writeln!(
                             problems,
                             "  it may differ only inside the {} rects {:?}; the difference \
-                             reaches past them: {}",
+                             reaches past them: {reach}",
                             if first.scrolled {
                                 "scrollbar and hover"
                             } else {
                                 "hover"
                             },
                             first.late_rects,
-                            outside_rects(&first.frame, expected, &first.late_rects, &measurer)
-                                .unwrap_or_else(|| "in the layout rows".to_owned()),
+                        );
+                    }
+                    None => {
+                        let _ = write!(
+                            problems,
+                            "the frame that applied the operation differs from a fresh build of \
+                             the state:\n{}",
+                            diff.summary
+                        );
+                    }
+                }
+            }
+            if let Some(next) = &first.next_frame
+                && let Some(diff) = diff_frames(next, expected)
+            {
+                let inside = first
+                    .hover_moved
+                    .then(|| differs_only_inside(next, expected, &first.late_rects, &measurer));
+                match inside {
+                    Some(Ok(())) => {
+                        side.first_counts.next_frames_late += 1;
+                        side.notes.push(format!(
+                            "the frame after the one that applied it differed from a fresh \
+                             build inside the hover rects {:?} only",
+                            first.late_rects
+                        ));
+                    }
+                    Some(Err(reach)) => {
+                        let _ = write!(
+                            problems,
+                            "the frame after the one that applied the operation differs from a \
+                             fresh build of the state:\n{}  it may differ only inside the hover \
+                             rects {:?}; the difference reaches past them: {reach}\n",
+                            diff.summary, first.late_rects,
+                        );
+                    }
+                    None => {
+                        let _ = write!(
+                            problems,
+                            "the frame after the one that applied the operation differs from a \
+                             fresh build of the state:\n{}",
+                            diff.summary
                         );
                     }
                 }
@@ -1690,16 +1966,8 @@ impl Incremental {
                     first.scroll
                 );
             }
-            let known_theme_frame = first.theme && first.next_frame_same == Some(true);
-            if let Some(work) = &first.left_work
-                && !first.hover_moved
-                && !first.scrolled
-                && !known_theme_frame
-            {
-                let _ = writeln!(
-                    problems,
-                    "the frame that applied the operation left work for a next frame: {work}"
-                );
+            if let Some(unexplained) = first.unexplained_work() {
+                let _ = writeln!(problems, "{unexplained}");
             }
         }
         if let Some(diff) = diff_frames(&settled, expected) {
@@ -1711,6 +1979,22 @@ impl Incremental {
         }
         (!problems.is_empty()).then_some(problems)
     }
+}
+
+/// Whether `frame` differs from `expected` only inside `rects` (grown by
+/// 1 px): its layout rows match within the coordinate tolerance, and every
+/// primitive one draws and the other does not lies inside one of `rects`.
+/// `Err` says what reaches past them.
+fn differs_only_inside(
+    frame: &CanonicalFrame,
+    expected: &CanonicalFrame,
+    rects: &[Rect],
+    measurer: &TextMeasurer,
+) -> Result<(), String> {
+    if let Some(layout) = diff_lists("layout rects", &frame.layout, &expected.layout) {
+        return Err(format!("in the layout rows:\n{layout}"));
+    }
+    outside_rects(frame, expected, rects, measurer).map_or(Ok(()), Err)
 }
 
 /// The first primitive one of `a` and `b` draws and the other does not (as
@@ -1776,17 +2060,19 @@ impl Drop for FreshScope {
 
 /// The reference frame for `model`: a new harness built from the model with
 /// every kui cache bypassed, the scroll offset and pointer position copied
-/// in (a full relayout after the offset), then one frame that rebuilds
-/// nothing and lays the whole tree out again from scratch, whose output and
-/// layout are the reference.
+/// in (a full relayout after the offset), then a full-tree reconcile, then
+/// one frame that rebuilds nothing and lays the whole tree out again from
+/// scratch, whose output and layout are the reference.
 ///
-/// So the reference is: `View::build` of the whole tree, the mount pass's
-/// rebuild of every element (each is born rebuild-dirty), whatever the
-/// pointer move changed (a button's hover), then a cache-free full layout
-/// and a re-record of every primitive. The last frame is checked: it runs
-/// no `View::rebuild` and lays out at least every node of the tree, so its
-/// layout does not rest on what the settle rounds' incremental relayout
-/// left in place.
+/// So the reference is: `View::build` of the whole tree, a reconcile of
+/// every element against the final state (the hover the pointer move set
+/// included: no subtree is dirty-skipped, the one incremental skip the
+/// bypass switch does not reach), then a cache-free full layout and a
+/// re-record of every primitive. Both are checked: the full reconcile
+/// rebuilds at least every element a view describes, and the last frame
+/// runs no `View::rebuild`, hits no layout-cache entry and calls
+/// `layout_child` for every node but the root, so its layout does not rest
+/// on what the settle rounds' incremental relayouts left in place.
 pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) -> CanonicalFrame {
     let _fresh = FreshScope::enter();
     let (mut h, _live) = build_harness(model);
@@ -1809,6 +2095,17 @@ pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) 
         settle(&mut h);
     }
     let nodes = node_count(&mut h);
+    let described = described_count(&mut h);
+    h.container_mut().force_full_tree_reconcile();
+    incremental_oracle::reset_visits();
+    settle(&mut h);
+    let reconciled = incremental_oracle::visits();
+    assert!(
+        reconciled.rebuild_runs >= described,
+        "A5: the fresh harness's full-tree reconcile rebuilt {} elements of the {described} its \
+         views describe ({nodes} nodes): it must reconcile every one ({reconciled:?})",
+        reconciled.rebuild_runs,
+    );
     h.container_mut().force_full_relayout();
     incremental_oracle::reset_visits();
     let frame = pumped_frame(&mut h);
@@ -1817,14 +2114,33 @@ pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) 
         visits.rebuild_runs, 0,
         "A5: the fresh reference frame ran View::rebuild ({visits:?})"
     );
+    assert_eq!(
+        visits.layout_hits, 0,
+        "A5: the fresh reference frame hit the layout cache ({visits:?})"
+    );
     assert!(
-        visits.layout_runs >= nodes,
-        "A5: the fresh reference frame laid out {} elements of {nodes}: it must lay out the \
-         whole tree from scratch ({visits:?})",
-        visits.layout_runs,
+        visits.layout_visits + 1 >= nodes,
+        "A5: the fresh reference frame laid out {} children for {nodes} nodes: it must lay out \
+         every node but the root through layout_child ({visits:?})",
+        visits.layout_visits,
     );
     drop(h);
     frame
+}
+
+/// Elements in `h`'s tree that a view describes: every element but the
+/// container's overlay host (the root) and overlay layer, and the
+/// scrollbars a `ScrollViewElement` builds and reconciles itself. Those are
+/// built without a view, so no reconcile reaches them.
+fn described_count(h: &mut Harness) -> u64 {
+    let viewless = element_rects_where(h, &|element| {
+        let name = short_type_name(element.oracle_type_name());
+        name.starts_with("OverlayHost")
+            || name.starts_with("OverlayLayer")
+            || name.starts_with("Scrollbar")
+    })
+    .len() as u64;
+    node_count(h) - viewless
 }
 
 /// Elements in `h`'s tree, counted from the root.

@@ -1749,6 +1749,8 @@ impl<'a> LayoutCtx<'a> {
         if let Some(size) = cached {
             crate::component::layout::cache::record_cache_hit();
             #[cfg(feature = "incremental-oracle")]
+            crate::incremental_oracle::count_layout_hit();
+            #[cfg(feature = "incremental-oracle")]
             if crate::incremental_oracle::recompute_on_hit() {
                 self.recompute_layout_hit(child, constraints, env, size);
             }

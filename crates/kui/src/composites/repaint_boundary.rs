@@ -593,6 +593,21 @@ impl Element for RepaintBoundaryElement {
                 self.invalidate_cache();
                 return self.render(ctx, size);
             };
+            // A5: the oracle moves a whole moved slice by its delta, clip
+            // groups included, as the renderer does (PF-8). That is right
+            // only for a root-level slice; under an open clip the slice
+            // would be wrapped in a clip group of the replay's clip, which
+            // must not move. The audit C-020 branch above captures again
+            // instead, so this holds; pin it for every oracle run.
+            #[cfg(feature = "incremental-oracle")]
+            assert!(
+                delta.is_none() || ctx.current_clip().is_none(),
+                "incremental-oracle: {:?} replays with the delta {delta:?} under the clip {:?}; \
+                 the A5 oracle (and the renderer's PF-8 slice handling) assume a moved slice is \
+                 root-level (audit C-020)",
+                self.id,
+                ctx.current_clip(),
+            );
             #[cfg(feature = "incremental-oracle")]
             if crate::incremental_oracle::recompute_on_hit() {
                 self.recompute_replay(ctx, size, &cache, delta);

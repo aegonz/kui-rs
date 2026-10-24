@@ -129,10 +129,16 @@ impl<V: View + PartialEq + Clone + 'static> View for Memo<V> {
             // path); React.memo and SwiftUI EquatableView likewise
             // never block internal updates (audit C-002).
             let mut outcome = RebuildOutcome::NoChange;
+            #[cfg(feature = "incremental-oracle")]
+            let mut dirty_inner = false;
             if let Some(inner) = element.inner.first_mut() {
                 let inner_dirty = inner
                     .dirty_flags_mut()
                     .is_some_and(|flags| flags.any_rebuild_dirty());
+                #[cfg(feature = "incremental-oracle")]
+                {
+                    dirty_inner = inner_dirty;
+                }
                 if inner_dirty {
                     let (dirty_outcome, type_matched) =
                         Reconciler::reconcile_any_with_outcome(&self.view, inner.as_mut(), ctx);
@@ -146,7 +152,7 @@ impl<V: View + PartialEq + Clone + 'static> View for Memo<V> {
             // either (A5).
             #[cfg(feature = "incremental-oracle")]
             if crate::incremental_oracle::recompute_on_hit() {
-                Self::recompute_skip(&self.view, element, ctx);
+                Self::recompute_skip(&self.view, element, ctx, dirty_inner);
             }
             return outcome;
         }
@@ -208,8 +214,17 @@ impl<V: View + PartialEq + Clone + 'static> Memo<V> {
     /// put back afterwards. A `NoChange` reconcile does not change the tree's
     /// shape, so the pre-order walk that restores them meets the elements it
     /// saved.
+    ///
+    /// `dirty_inner` names the arm kui took. It is counted apart
+    /// (`CheckedHits::memo_dirty_inner`) unless this check runs inside
+    /// another memo's forced pass, which marks every nested inner dirty.
     #[cold]
-    fn recompute_skip(view: &V, element: &mut MemoElement<V>, ctx: &mut BuildContext) {
+    fn recompute_skip(
+        view: &V,
+        element: &mut MemoElement<V>,
+        ctx: &mut BuildContext,
+        dirty_inner: bool,
+    ) {
         fn save(element: &dyn crate::component::AnyElement, saved: &mut Vec<DirtyFlags>) {
             saved.push(element.dirty_flags());
             for child in element.children() {
@@ -234,10 +249,12 @@ impl<V: View + PartialEq + Clone + 'static> Memo<V> {
         };
         let mut saved = Vec::new();
         save(inner.as_element(), &mut saved);
-        Reconciler::mark_tree_dirty(inner.as_element_mut());
-        let (outcome, type_matched) =
-            Reconciler::reconcile_any_with_outcome(view, inner.as_mut(), ctx);
-        crate::incremental_oracle::count_checked_memo();
+        let (outcome, type_matched) = {
+            let _nested = crate::incremental_oracle::MemoRecomputeScope::enter();
+            Reconciler::mark_tree_dirty(inner.as_element_mut());
+            Reconciler::reconcile_any_with_outcome(view, inner.as_mut(), ctx)
+        };
+        crate::incremental_oracle::count_checked_memo(dirty_inner);
         assert!(
             type_matched && outcome == RebuildOutcome::NoChange,
             "incremental-oracle: stale Memo<{}> skip on {:?}: an equal view rebuilt \
@@ -1354,13 +1371,22 @@ mod tests {
         let mut element = Memo::new(Shown { key: 1, shown: 1 }).build(&mut ctx);
 
         crate::incremental_oracle::set_recompute_on_hit(true);
-        let before = crate::incremental_oracle::checked_hits().memo;
+        let before = crate::incremental_oracle::checked_hits();
         let outcome = Memo::new(Shown { key: 1, shown: 1 }).rebuild_outcome(&mut element, &mut ctx);
-        let checked = crate::incremental_oracle::checked_hits().memo - before;
+        let after = crate::incremental_oracle::checked_hits();
         crate::incremental_oracle::set_recompute_on_hit(false);
 
         assert_eq!(outcome, RebuildOutcome::NoChange);
-        assert_eq!(checked, 1, "the equal skip must have been recomputed");
+        assert_eq!(
+            after.memo - before.memo,
+            1,
+            "the equal skip must have been recomputed"
+        );
+        assert_eq!(
+            after.memo_dirty_inner - before.memo_dirty_inner,
+            0,
+            "an untracked inner is the clean arm"
+        );
     }
 
     /// For the A5 restore test: an equal-comparable view whose element is a
@@ -1453,13 +1479,22 @@ mod tests {
         );
 
         crate::incremental_oracle::set_recompute_on_hit(true);
-        let checked_before = crate::incremental_oracle::checked_hits().memo;
+        let checked_before = crate::incremental_oracle::checked_hits();
         let outcome = Memo::new(Swatches { key: 1 }).rebuild_outcome(&mut element, &mut ctx);
-        let checked = crate::incremental_oracle::checked_hits().memo - checked_before;
+        let checked_after = crate::incremental_oracle::checked_hits();
         crate::incremental_oracle::set_recompute_on_hit(false);
 
         assert_eq!(outcome, RebuildOutcome::NoChange);
-        assert_eq!(checked, 1, "the equal skip must have been recomputed");
+        assert_eq!(
+            checked_after.memo - checked_before.memo,
+            1,
+            "the equal skip must have been recomputed"
+        );
+        assert_eq!(
+            checked_after.memo_dirty_inner - checked_before.memo_dirty_inner,
+            0,
+            "a clean inner is the clean arm"
+        );
         let mut after = Vec::new();
         subtree_flags(element.inner[0].as_element(), &mut after);
         assert_eq!(
@@ -1562,16 +1597,118 @@ mod tests {
         let mut element = memo_with_one_dirty_child(&mut ctx);
 
         crate::incremental_oracle::set_recompute_on_hit(true);
-        let before = crate::incremental_oracle::checked_hits().memo;
+        let before = crate::incremental_oracle::checked_hits();
         let outcome =
             Memo::new(KeyedSwatches { key: 1, shown: 1 }).rebuild_outcome(&mut element, &mut ctx);
-        let checked = crate::incremental_oracle::checked_hits().memo - before;
+        let after = crate::incremental_oracle::checked_hits();
         crate::incremental_oracle::set_recompute_on_hit(false);
 
         assert_eq!(outcome, RebuildOutcome::NoChange);
         assert_eq!(
-            checked, 1,
+            after.memo - before.memo,
+            1,
             "an equal skip whose inner had a dirty child must be recomputed too"
+        );
+        assert_eq!(
+            after.memo_dirty_inner - before.memo_dirty_inner,
+            1,
+            "and counted as the dirty-inner arm"
+        );
+    }
+
+    /// For the A5 nesting test: an equal view whose inner stack holds a
+    /// plain rect and a memoized one, so a memo recompute's forced pass
+    /// meets a nested memo.
+    #[cfg(feature = "incremental-oracle")]
+    #[derive(Debug, Clone, PartialEq)]
+    struct Nested {
+        key: i32,
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl Nested {
+        fn stack(&self) -> crate::component::layout::VStack<(RectView, Memo<RectView>)> {
+            crate::component::layout::VStack::new((
+                RectView::filled(Color::RED).size(4.0, 4.0),
+                Memo::new(RectView::filled(Color::BLUE).size(4.0 + self.key as f32, 4.0)),
+            ))
+        }
+    }
+
+    #[cfg(feature = "incremental-oracle")]
+    impl View for Nested {
+        type Element = crate::component::layout::VStackElement;
+
+        fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+            self.stack().build(ctx)
+        }
+
+        fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+            self.stack().rebuild(element, ctx)
+        }
+
+        fn rebuild_outcome(
+            &self,
+            element: &mut Self::Element,
+            ctx: &mut BuildContext,
+        ) -> RebuildOutcome {
+            self.stack().rebuild_outcome(element, ctx)
+        }
+    }
+
+    /// The dirty-inner count names the arm kui took, so a memo met inside
+    /// another memo's forced pass (whose inner the pass marked dirty) is
+    /// checked and counted as a memo hit, never as a dirty-inner one.
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    fn oracle_recompute_counts_the_dirty_inner_arm_kui_took_only() {
+        let env = Environment::new();
+        let _harness = crate::test_redraw::test_redraw_harness();
+        let mut ctx = _harness.build_context(&env);
+        let mut element = Memo::new(Nested { key: 1 }).build(&mut ctx);
+        let inner = element.inner.first_mut().expect("Memo has its inner");
+        clear_subtree_flags(inner.as_element_mut());
+
+        crate::incremental_oracle::set_recompute_on_hit(true);
+        // Clean arm: the outer check's forced pass reaches the nested memo.
+        let before = crate::incremental_oracle::checked_hits();
+        let outcome = Memo::new(Nested { key: 1 }).rebuild_outcome(&mut element, &mut ctx);
+        let clean = crate::incremental_oracle::checked_hits();
+        // Dirty arm: one plain rect dirty, as a reactive write leaves it.
+        let inner = element.inner.first_mut().expect("Memo has its inner");
+        clear_subtree_flags(inner.as_element_mut());
+        inner
+            .as_element_mut()
+            .children_mut()
+            .first_mut()
+            .expect("the stack's first rect")
+            .dirty_flags_mut()
+            .expect("a rect tracks its dirty flags")
+            .mark_rebuild();
+        inner
+            .dirty_flags_mut()
+            .expect("a stack tracks its dirty flags")
+            .mark_descendant_dirty();
+        let dirty_outcome = Memo::new(Nested { key: 1 }).rebuild_outcome(&mut element, &mut ctx);
+        let dirty = crate::incremental_oracle::checked_hits();
+        crate::incremental_oracle::set_recompute_on_hit(false);
+
+        assert_eq!(outcome, RebuildOutcome::NoChange);
+        assert_eq!(dirty_outcome, RebuildOutcome::NoChange);
+        assert!(
+            clean.memo - before.memo >= 2,
+            "the outer skip and the nested one are both checked ({} checks)",
+            clean.memo - before.memo
+        );
+        assert_eq!(
+            clean.memo_dirty_inner - before.memo_dirty_inner,
+            0,
+            "the nested memo's inner was dirty only because the forced pass marked it"
+        );
+        assert_eq!(
+            dirty.memo_dirty_inner - clean.memo_dirty_inner,
+            1,
+            "the outer skip took the dirty-inner arm; the nested check does not count"
         );
     }
 

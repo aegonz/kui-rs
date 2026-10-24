@@ -125,13 +125,14 @@ fn measured_pump(h: &mut Harness) -> FrameCost {
 fn report(label: &str, nodes: u64, cost: &FrameCost) {
     let v = cost.visits;
     eprintln!(
-        "[a5-t0] {label}: nodes {nodes}; reconcile visits {}, rebuilds {}; layout visits {}, \
-         layout runs {}; render visits {}; paint-mark visits {}, paint-clear visits {}; \
-         routing-walk visits {}, spatial-walk visits {}, dirty-path-walk visits {}; \
+        "[a5-t0] {label}: nodes {nodes}; reconcile visits {}, rebuilds {}; layout visits {} \
+         ({} cache hits), layout runs {}; render visits {}; paint-mark visits {}, paint-clear \
+         visits {}; routing-walk visits {}, spatial-walk visits {}, dirty-path-walk visits {}; \
          full relayouts {}",
         v.reconcile_visits,
         v.rebuild_runs,
         v.layout_visits,
+        v.layout_hits,
         v.layout_runs,
         v.render_visits,
         cost.paint_mark_visits,

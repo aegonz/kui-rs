@@ -1404,6 +1404,22 @@ impl ViewContainer {
         self.needs_full_relayout = true;
     }
 
+    /// Make the next frame reconcile the whole tree: every element is marked
+    /// rebuild-dirty (repaint-boundary captures revoked), so no subtree is
+    /// dirty-skipped and every view's `rebuild` runs against the current
+    /// state. It is the path an environment change takes
+    /// (`request_full_tree_reconcile`), and asks for a frame the same way.
+    ///
+    /// Test-only (`incremental-oracle`). The A5 oracle's fresh harness calls
+    /// it after copying in the pointer position, so the hover the move
+    /// changed reaches every view through a full reconcile, not through the
+    /// reconciler's dirty-path skip, the one incremental skip that
+    /// `kui::incremental_oracle::set_bypass_caches` does not reach.
+    #[cfg(feature = "incremental-oracle")]
+    pub fn force_full_tree_reconcile(&mut self) {
+        self.request_full_tree_reconcile(FullTreeReconcileReason::Environment);
+    }
+
     #[cfg(feature = "test-introspection")]
     fn collect_virtual_grids<'a>(
         element: &'a dyn AnyElement,

@@ -14,6 +14,10 @@
 //! hover moved under the still pointer"). This test fails until the hover
 //! write stops leaving work behind a frame that already shows it.
 
+#[allow(
+    dead_code,
+    reason = "the shared A5 fixture; this test uses part of it, and the oracle test checks the rest"
+)]
 mod incremental_oracle_support;
 
 use incremental_oracle_support::{Incremental, Model, Op, Rng};
