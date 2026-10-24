@@ -16,10 +16,14 @@
 //! so one test turning a switch on cannot change what a test beside it under
 //! the parallel runner measures.
 //!
-//! - [`set_bypass_caches`]: every hooked cache misses without reading or
-//!   writing an entry (the layout owner, the shape cache, `Memo<V>`'s equal
-//!   skip, a repaint boundary's replay). A harness built and driven with it on
-//!   produces the "fresh" frame the oracle compares against.
+//! - [`set_bypass_caches`]: no hooked cache is read, so every one misses
+//!   (the layout owner, the shape caches, `Memo<V>`'s equal skip, a repaint
+//!   boundary's replay). What a miss writes is still written, except into the
+//!   shared shape cache: the layout owner records each result, a
+//!   `TextElement` keeps its per-element metrics, a `Memo` stores the view it
+//!   rebuilt from, and a boundary captures what it recorded. Nothing reads
+//!   those entries while the switch is on. A harness built and driven with
+//!   it on produces the "fresh" frame the oracle compares against.
 //! - [`set_recompute_on_hit`]: every hooked cache hit is recomputed with the
 //!   caches bypassed and the result compared with what the cache returned; a
 //!   difference panics at the hit, naming the element.
@@ -40,6 +44,7 @@ thread_local! {
     static BYPASS_CACHES: Cell<bool> = const { Cell::new(false) };
     static VISITS: VisitCells = const { VisitCells::new() };
     static CHECKED: CheckedCells = const { CheckedCells::new() };
+    static MEMO_RECOMPUTE_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Turn the recompute-on-hit checks on or off for the calling thread.
@@ -54,8 +59,11 @@ pub fn recompute_on_hit() -> bool {
     RECOMPUTE_ON_HIT.get()
 }
 
-/// Make every hooked cache miss on the calling thread, without reading or
-/// writing an entry.
+/// Make every hooked cache miss on the calling thread: no entry is read.
+///
+/// A miss still records what it computed (the layout owner, a
+/// `TextElement`'s metrics, a `Memo`'s view, a boundary's capture), except
+/// the shared shape cache, which is neither read nor written.
 pub fn set_bypass_caches(on: bool) {
     BYPASS_CACHES.set(on);
 }
@@ -107,6 +115,9 @@ pub struct Visits {
     pub rebuild_runs: u64,
     /// `LayoutCtx::layout_child*` calls, cache hits included.
     pub layout_visits: u64,
+    /// Of those, layout-owner cache hits: the call returned the cached size
+    /// and ran no layout.
+    pub layout_hits: u64,
     /// Element `layout` executions: misses, plus recomputes when checking.
     pub layout_runs: u64,
     /// Element `render` calls. A replayed boundary's subtree is not called.
@@ -128,6 +139,7 @@ struct VisitCells {
     reconcile_visits: Cell<u64>,
     rebuild_runs: Cell<u64>,
     layout_visits: Cell<u64>,
+    layout_hits: Cell<u64>,
     layout_runs: Cell<u64>,
     render_visits: Cell<u64>,
     routing_walk_visits: Cell<u64>,
@@ -141,6 +153,7 @@ impl VisitCells {
             reconcile_visits: Cell::new(0),
             rebuild_runs: Cell::new(0),
             layout_visits: Cell::new(0),
+            layout_hits: Cell::new(0),
             layout_runs: Cell::new(0),
             render_visits: Cell::new(0),
             routing_walk_visits: Cell::new(0),
@@ -157,6 +170,7 @@ pub fn visits() -> Visits {
         reconcile_visits: cells.reconcile_visits.get(),
         rebuild_runs: cells.rebuild_runs.get(),
         layout_visits: cells.layout_visits.get(),
+        layout_hits: cells.layout_hits.get(),
         layout_runs: cells.layout_runs.get(),
         render_visits: cells.render_visits.get(),
         routing_walk_visits: cells.routing_walk_visits.get(),
@@ -171,6 +185,7 @@ pub fn reset_visits() {
         cells.reconcile_visits.set(0);
         cells.rebuild_runs.set(0);
         cells.layout_visits.set(0);
+        cells.layout_hits.set(0);
         cells.layout_runs.set(0);
         cells.render_visits.set(0);
         cells.routing_walk_visits.set(0);
@@ -197,6 +212,11 @@ pub(crate) fn count_rebuild_run() {
 #[inline]
 pub(crate) fn count_layout_visit() {
     VISITS.with(|cells| bump(&cells.layout_visits));
+}
+
+#[inline]
+pub(crate) fn count_layout_hit() {
+    VISITS.with(|cells| bump(&cells.layout_hits));
 }
 
 #[inline]
@@ -233,8 +253,15 @@ pub struct CheckedHits {
     pub layout: u64,
     /// Shape-cache hits shaped again.
     pub shape: u64,
-    /// `Memo<V>` equal skips reconciled again.
+    /// `Memo<V>` equal skips reconciled again, on either arm, those met
+    /// inside another memo's recompute included.
     pub memo: u64,
+    /// Of those, skips kui took with a dirty inner subtree (the arm a
+    /// reactive write under an equal memo takes: the skip reconciled the
+    /// dirty path and dirty-skipped the clean parts), counted only outside
+    /// another memo's recompute, whose forced pass marks every nested
+    /// memo's inner dirty.
+    pub memo_dirty_inner: u64,
     /// Repaint-boundary replays recorded again (every kind below included).
     pub boundary_replay: u64,
     /// Of those, replays moved by a translate-only `replay_delta`.
@@ -251,6 +278,7 @@ struct CheckedCells {
     layout: Cell<u64>,
     shape: Cell<u64>,
     memo: Cell<u64>,
+    memo_dirty_inner: Cell<u64>,
     boundary_replay: Cell<u64>,
     boundary_replay_moved: Cell<u64>,
     boundary_replay_clipped: Cell<u64>,
@@ -262,6 +290,7 @@ impl CheckedCells {
             layout: Cell::new(0),
             shape: Cell::new(0),
             memo: Cell::new(0),
+            memo_dirty_inner: Cell::new(0),
             boundary_replay: Cell::new(0),
             boundary_replay_moved: Cell::new(0),
             boundary_replay_clipped: Cell::new(0),
@@ -276,6 +305,7 @@ pub fn checked_hits() -> CheckedHits {
         layout: cells.layout.get(),
         shape: cells.shape.get(),
         memo: cells.memo.get(),
+        memo_dirty_inner: cells.memo_dirty_inner.get(),
         boundary_replay: cells.boundary_replay.get(),
         boundary_replay_moved: cells.boundary_replay_moved.get(),
         boundary_replay_clipped: cells.boundary_replay_clipped.get(),
@@ -288,6 +318,7 @@ pub fn reset_checked_hits() {
         cells.layout.set(0);
         cells.shape.set(0);
         cells.memo.set(0);
+        cells.memo_dirty_inner.set(0);
         cells.boundary_replay.set(0);
         cells.boundary_replay_moved.set(0);
         cells.boundary_replay_clipped.set(0);
@@ -302,8 +333,35 @@ pub(crate) fn count_checked_shape() {
     CHECKED.with(|cells| bump(&cells.shape));
 }
 
-pub(crate) fn count_checked_memo() {
-    CHECKED.with(|cells| bump(&cells.memo));
+/// Count one checked `Memo` skip. `dirty_inner`: kui took the skip with a
+/// dirty inner subtree. Inside another memo's recompute (a
+/// [`MemoRecomputeScope`] is open) the arm is the forced pass's doing, not
+/// kui's, so only [`CheckedHits::memo`] counts it.
+pub(crate) fn count_checked_memo(dirty_inner: bool) {
+    let nested = MEMO_RECOMPUTE_DEPTH.get() > 0;
+    CHECKED.with(|cells| {
+        bump(&cells.memo);
+        if dirty_inner && !nested {
+            bump(&cells.memo_dirty_inner);
+        }
+    });
+}
+
+/// Open while a `Memo` recompute forces its inner subtree through
+/// reconcile, so the memos that pass meets count as nested.
+pub(crate) struct MemoRecomputeScope(());
+
+impl MemoRecomputeScope {
+    pub(crate) fn enter() -> Self {
+        MEMO_RECOMPUTE_DEPTH.set(MEMO_RECOMPUTE_DEPTH.get() + 1);
+        Self(())
+    }
+}
+
+impl Drop for MemoRecomputeScope {
+    fn drop(&mut self) {
+        MEMO_RECOMPUTE_DEPTH.set(MEMO_RECOMPUTE_DEPTH.get() - 1);
+    }
 }
 
 pub(crate) fn count_checked_boundary_replay(moved: bool, clipped: bool) {

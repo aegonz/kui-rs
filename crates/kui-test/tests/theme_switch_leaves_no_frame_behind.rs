@@ -17,6 +17,10 @@
 //! logs each case. This test fails until the theme sync stops asking for a
 //! frame from inside the frame that applies it.
 
+#[allow(
+    dead_code,
+    reason = "the shared A5 fixture; this test uses part of it, and the oracle test checks the rest"
+)]
 mod incremental_oracle_support;
 
 use incremental_oracle_support::{Incremental, Model, Op, Rng};

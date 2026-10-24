@@ -31,8 +31,9 @@
 //! Every seed drives two incremental harnesses through the same operations:
 //! a plain one, and one with the recompute-on-hit checks on, so a stale
 //! layout-owner entry, shape-cache entry, `Memo<V>` skip or boundary replay
-//! panics at the hit (every price write reaches a row's memoized quote cell,
-//! and the run asserts the `Memo` check fired for each). The plain one gives
+//! panics at the hit (every price write reaches a row's memoized quote cell
+//! through a dirty path, and the frame that applies it must check a `Memo`
+//! skip taken with a dirty inner, or the run fails). The plain one gives
 //! the full-strength comparison: a check repairs what it recomputes (the
 //! layout check lays the subtree out again), which could hide a stale
 //! placement from the frames. The operations are generated from the model
@@ -147,11 +148,15 @@ struct Totals {
     /// through `Driven::pump` and so damage-checked.
     frames: u64,
     damage_checked: u64,
+    full_damage_frames: u64,
+    damage_checked_partial: u64,
     moved_replays: u64,
-    /// Price writes applied to a harness with the recompute checks on: each
-    /// reaches a row's `Memo<Quote>` through a dirty path under an equal
-    /// view, so each must add at least one checked memo hit.
+    /// Price writes on a harness with the recompute checks on: every one,
+    /// and in `memo` those that changed a price, each of which checked at
+    /// least one `Memo` skip taken with a dirty inner in the frame that
+    /// applied it (`Incremental::apply` asserts it per write).
     price_writes_checked: u64,
+    memo: incremental_oracle_support::MemoWriteCounts,
     first: incremental_oracle_support::FirstFrameCounts,
 }
 
@@ -216,15 +221,11 @@ fn run_seed(seed: u64, run: Run, totals: &mut Totals) {
         side.driven.assert_every_frame_driven();
         totals.frames += side.driven.harness.frames_rendered();
         totals.damage_checked += side.driven.damage_checked;
+        totals.full_damage_frames += side.driven.full_damage_frames;
+        totals.damage_checked_partial += side.driven.damage_checked_partial;
         totals.moved_replays += side.driven.moved_replays;
-        totals.first.frames += side.first_counts.frames;
-        totals.first.hover_moved += side.first_counts.hover_moved;
-        totals.first.hover_late += side.first_counts.hover_late;
-        totals.first.redundant_next_frames += side.first_counts.redundant_next_frames;
-        totals.first.theme_frames += side.first_counts.theme_frames;
-        totals.first.theme_redundant += side.first_counts.theme_redundant;
-        totals.first.scroll_frames += side.first_counts.scroll_frames;
-        totals.first.scroll_late += side.first_counts.scroll_late;
+        totals.first.add(&side.first_counts);
+        totals.memo.add(&side.memo_writes);
     }
 }
 
@@ -273,20 +274,29 @@ fn incremental_frames_match_a_fresh_build_after_every_operation() {
         started.elapsed(),
     );
     eprintln!(
-        "[a5] damage: {} frames rendered, every one through the oracle's damage check; {} \
-         changed primitives each covered by its frame's damage; {} boundary slices replayed \
-         with a translate-only delta",
-        totals.frames, totals.damage_checked, totals.moved_replays,
+        "[a5] damage: {} frames rendered, every one through the oracle's damage check, {} of them \
+         with damage covering the whole window; {} changed primitives each covered by its \
+         frame's damage, {} of them under a damage smaller than the window; {} boundary slices \
+         replayed with a translate-only delta",
+        totals.frames,
+        totals.full_damage_frames,
+        totals.damage_checked,
+        totals.damage_checked_partial,
+        totals.moved_replays,
     );
     eprintln!(
         "[a5] frames that applied a one-frame operation: {}; hover moved under the still pointer \
          in {}, and in {} of those the hover reaction came after the frame (it differed from the \
          fresh build inside the hover rects only); {} left work whose next frame drew the same \
-         frame again; {} applied a theme switch, {} of them followed by such a frame",
+         frame again; {} left work whose next frame drew something else, compared with the \
+         fresh build ({} of them differed from it inside the hover rects only); {} applied a \
+         theme switch, {} of them followed by a same frame",
         totals.first.frames,
         totals.first.hover_moved,
         totals.first.hover_late,
         totals.first.redundant_next_frames,
+        totals.first.next_frames_compared,
+        totals.first.next_frames_late,
         totals.first.theme_frames,
         totals.first.theme_redundant,
     );
@@ -296,22 +306,27 @@ fn incremental_frames_match_a_fresh_build_after_every_operation() {
         totals.first.scroll_frames, totals.first.scroll_late,
     );
     eprintln!(
-        "[a5] hits recomputed: layout {}, shape {}, memo {}, boundary replay {} (moved by a \
-         delta {}, under a narrower clip {}); price writes on a checked harness {}",
+        "[a5] hits recomputed: layout {}, shape {}, memo {} ({} of them skips kui took with a \
+         dirty inner), boundary replay {} (moved by a delta {}, under a narrower clip {})",
         checked.layout,
         checked.shape,
         checked.memo,
+        checked.memo_dirty_inner,
         checked.boundary_replay,
         checked.boundary_replay_moved,
         checked.boundary_replay_clipped,
-        totals.price_writes_checked,
     );
-    // Each price write reaches its row's `Memo<Quote>` under an equal view
-    // with a dirty inner, so on a checked harness the memo check must fire.
-    assert!(
-        checked.memo >= totals.price_writes_checked,
-        "the Memo recompute-on-hit check fired {} times for {} price writes on a checked harness",
-        checked.memo,
+    eprintln!(
+        "[a5] price writes on a checked harness: {}, {} of which changed a price; the frame that \
+         applied each of those checked {}-{} Memo skips taken with a dirty inner",
         totals.price_writes_checked,
+        totals.memo.writes,
+        totals.memo.min.unwrap_or(0),
+        totals.memo.max,
+    );
+    // `Incremental::apply` asserts it per write; this guards the count.
+    assert!(
+        totals.memo.min.is_none_or(|min| min >= 1),
+        "a price write's frame checked no dirty-inner Memo skip"
     );
 }
