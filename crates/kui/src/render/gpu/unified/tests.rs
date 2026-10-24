@@ -7550,6 +7550,126 @@ fn a_composited_group_shows_what_its_children_show_without_it() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// A rounded backdrop blur covers each pixel by the box filter of its
+/// rounded-rect SDF: `clamp(0.5 - dist / width, 0, 1)` at the pixel's
+/// centre, where `width` is the L1 norm of the SDF's gradient there. That
+/// norm is 1 along a straight edge and n.x + n.y across a corner's arc of
+/// unit normal n, so the arc's pixels ramp over a wider band than the
+/// edges' pixels do.
+///
+/// The backdrop is one translucent blue, so its blur is that blue again and
+/// the premultiplied composite leaves a pixel's alpha at
+/// `a + coverage * a * (1 - a)`, `a` the backdrop's alpha. Every pixel of
+/// the dest, and of a margin around it the composite must leave alone, is
+/// held to that within one stored byte. The width is measured from the SDF
+/// by central differences, not taken from the shader's own case split.
+#[test]
+fn a_rounded_backdrop_blur_covers_each_pixel_by_the_box_filter_of_its_sdf() {
+    use crate::layout::CornerRadii;
+    use crate::render::primitives::BackdropBlurPrimitive;
+
+    /// The dest: a 48 px square at (10, 10), its corners of radius 16.
+    const ORIGIN: u32 = 10;
+    const SIDE: u32 = 48;
+    const RADIUS: f64 = 16.0;
+    /// The pixels around the dest that the check covers too.
+    const MARGIN: u32 = 2;
+
+    /// The dest's signed distance at `p`, measured from its centre:
+    /// negative inside, positive outside.
+    fn dest_sdf(p: (f64, f64)) -> f64 {
+        let half = f64::from(SIDE) / 2.0;
+        let inset = (p.0.abs() - half + RADIUS, p.1.abs() - half + RADIUS);
+        inset.0.max(inset.1).min(0.0) + inset.0.max(0.0).hypot(inset.1.max(0.0)) - RADIUS
+    }
+
+    /// The L1 norm of [`dest_sdf`]'s gradient at `p`, by central
+    /// differences.
+    fn dest_sdf_l1_gradient(p: (f64, f64)) -> f64 {
+        const STEP: f64 = 1e-4;
+        let along_x = (dest_sdf((p.0 + STEP, p.1)) - dest_sdf((p.0 - STEP, p.1))) / (2.0 * STEP);
+        let along_y = (dest_sdf((p.0, p.1 + STEP)) - dest_sdf((p.0, p.1 - STEP))) / (2.0 * STEP);
+        along_x.abs() + along_y.abs()
+    }
+
+    /// The box filter's coverage of the pixel centred at `p`.
+    fn box_filter_coverage(p: (f64, f64)) -> f64 {
+        (0.5 - dest_sdf(p) / dest_sdf_l1_gradient(p)).clamp(0.0, 1.0)
+    }
+
+    /// Tolerance of the check's own arithmetic, far below a stored byte.
+    const NOISE: f64 = 1e-6;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (width, height) = DRIFT_VIEWPORT;
+    let rgba = boundary_blocks::reference(
+        &fixture,
+        &[
+            Primitive::filled_rect(
+                Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
+                crate::style::Color::BLUE.with_alpha(128),
+            ),
+            Primitive::BackdropBlur(BackdropBlurPrimitive::new(
+                Rect::from_xywh(ORIGIN as f32, ORIGIN as f32, SIDE as f32, SIDE as f32),
+                CornerRadii::all(RADIUS as f32),
+                1.0,
+            )),
+        ],
+    );
+    let alpha_at = |x: u32, y: u32| rgba[((y * width + x) * 4 + 3) as usize];
+
+    // Far from the dest the frame holds the backdrop as drawn. An alpha of
+    // about one half makes the composite's term `a * (1 - a)` a quarter,
+    // so coverage 0 to 1 spans 64 stored levels.
+    let backdrop_alpha = alpha_at(150, 50);
+    assert!(
+        (127..=128).contains(&backdrop_alpha),
+        "the backdrop's alpha is about one half, got {backdrop_alpha}"
+    );
+    let backdrop = f64::from(backdrop_alpha) / 255.0;
+
+    let centre = f64::from(ORIGIN) + f64::from(SIDE) / 2.0;
+    let pixel = |x: u32, y: u32| (f64::from(x) + 0.5 - centre, f64::from(y) + 0.5 - centre);
+    // The check's own anchors: the dest's corner pixel lies outside the
+    // arc, and the pixel halfway down its left edge is fully inside.
+    assert!(box_filter_coverage(pixel(ORIGIN, ORIGIN)) < NOISE);
+    assert!(box_filter_coverage(pixel(ORIGIN, ORIGIN + SIDE / 2)) > 1.0 - NOISE);
+
+    let span = ORIGIN - MARGIN..ORIGIN + SIDE + MARGIN;
+    let mut ramped_on_an_arc = 0_u32;
+    let mut failures = Vec::new();
+    for y in span.clone() {
+        for x in span.clone() {
+            let coverage = box_filter_coverage(pixel(x, y));
+            if coverage > NOISE
+                && coverage < 1.0 - NOISE
+                && dest_sdf_l1_gradient(pixel(x, y)) > 1.0 + NOISE
+            {
+                ramped_on_an_arc += 1;
+            }
+            let want = 255.0 * (backdrop + coverage * backdrop * (1.0 - backdrop));
+            let got = alpha_at(x, y);
+            if (f64::from(got) - want).abs() > 1.0 {
+                failures.push(format!(
+                    "({x}, {y}): alpha {got}, want {want:.2} at coverage {coverage:.3}"
+                ));
+            }
+        }
+    }
+    assert!(
+        ramped_on_an_arc > 0,
+        "the check covers pixels the arcs cover in part"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} pixels differ: {failures:#?}",
+        failures.len()
+    );
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod population_measure;
