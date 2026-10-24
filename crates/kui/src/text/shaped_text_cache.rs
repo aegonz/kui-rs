@@ -365,8 +365,19 @@ pub(crate) fn shape_cached(
     max_width: Option<f32>,
     scale: f32,
 ) -> Arc<ShapedText> {
+    // The oracle's fresh frame neither reads nor fills the cache (A5).
+    #[cfg(feature = "incremental-oracle")]
+    if crate::incremental_oracle::bypass_caches() {
+        return Arc::new(oracle_shape_uncached(
+            system, content, style, max_width, scale,
+        ));
+    }
     let key = TextKey::scaled(content, style, max_width, scale);
     if let Some(shaped) = cache.get(key, content, style) {
+        #[cfg(feature = "incremental-oracle")]
+        if crate::incremental_oracle::recompute_on_hit() {
+            oracle_recompute_hit(system, content, style, max_width, scale, &shaped);
+        }
         return shaped;
     }
     let (style, max_width): (Cow<'_, TextStyle>, Option<f32>) =
@@ -386,6 +397,49 @@ pub(crate) fn shape_cached(
     let shaped = Arc::new(ShapedText::from_buffer(&buffer));
     cache.insert(key, content, &style, Arc::clone(&shaped), generation);
     shaped
+}
+
+/// What [`shape_cached`]'s miss path shapes for this request, with no cache
+/// read or written (A5): the scaled style, then one shape under the text
+/// lock.
+#[cfg(feature = "incremental-oracle")]
+fn oracle_shape_uncached(
+    system: &Mutex<TextSystem>,
+    content: &str,
+    style: &TextStyle,
+    max_width: Option<f32>,
+    scale: f32,
+) -> ShapedText {
+    let mut scaled = style.clone();
+    scaled.font_size *= scale;
+    scaled.letter_spacing *= scale;
+    let max_width = max_width.map(|width| width * scale);
+    ShapedText::from_buffer(&lock_text_system(system).create_buffer(content, &scaled, max_width))
+}
+
+/// Debug recompute of a shaped-text cache hit (A5): shape the request again
+/// uncached and panic unless its metrics equal the hit's exactly. Shaping
+/// one string twice against one font system is deterministic, so a
+/// difference means the key, or a canonicalization that served another
+/// width lane's entry, missed an input the shape reads.
+#[cfg(feature = "incremental-oracle")]
+#[cold]
+fn oracle_recompute_hit(
+    system: &Mutex<TextSystem>,
+    content: &str,
+    style: &TextStyle,
+    max_width: Option<f32>,
+    scale: f32,
+    cached: &ShapedText,
+) {
+    let recomputed = oracle_shape_uncached(system, content, style, max_width, scale).metrics();
+    crate::incremental_oracle::count_checked_shape();
+    assert_eq!(
+        recomputed,
+        cached.metrics(),
+        "incremental-oracle: stale shape-cache hit for {content:?} at max_width {max_width:?}, \
+         scale {scale}, under {style:?}"
+    );
 }
 
 #[cfg(test)]

@@ -207,18 +207,26 @@ mod tests {
         assert!(size.height > 0.0); // Has line height
     }
 
-    /// A5: the shape-cache hit check must fail on a stale entry. The entry
-    /// planted here holds metrics no shaping of its key produces.
+    /// A5: the shaped-text cache's hit check must fail on a stale entry. The
+    /// entry planted under "Hello"'s key holds the shape of a longer string,
+    /// metrics no shaping of the key produces.
     #[cfg(feature = "incremental-oracle")]
     #[test]
     #[should_panic(expected = "stale shape-cache hit")]
     fn oracle_recompute_reports_a_stale_shape_cache_entry() {
         let measurer = TextMeasurer::new();
         let style = TextStyle::default();
-        let wrong = TextMetrics::new(Size::new(999.0, 3.0), Some(1.0), Some(1.0));
-        let _ = measurer
-            .shape_cache
-            .get_or_insert_with(ShapeKey::new("Hello", &style, None), || wrong);
+        let cache = measurer.shaped_text_cache();
+        let wrong = crate::text::ShapedText::from_buffer(
+            &lock_text_system(&measurer.shared()).create_buffer("Hello, wider", &style, None),
+        );
+        cache.insert(
+            crate::text::TextKey::new("Hello", &style, None),
+            "Hello",
+            &style,
+            Arc::new(wrong),
+            cache.generation(),
+        );
         crate::incremental_oracle::set_recompute_on_hit(true);
         let _ = measurer.measure_with_metrics("Hello", &style, None);
     }
@@ -237,6 +245,26 @@ mod tests {
         crate::incremental_oracle::set_recompute_on_hit(false);
         assert_eq!(hit, first);
         assert_eq!(checked, 1);
+    }
+
+    /// With the bypass on, a measure neither reads nor fills the shared
+    /// cache: no lookup is counted and no entry is stored.
+    #[cfg(feature = "incremental-oracle")]
+    #[test]
+    fn oracle_bypass_neither_reads_nor_fills_the_shaped_text_cache() {
+        let measurer = TextMeasurer::new();
+        let style = TextStyle::default();
+        let cache = measurer.shaped_text_cache();
+        let cached = measurer.measure_with_metrics("Hello", &style, None);
+        let (hits, misses) = (cache.hit_count(), cache.miss_count());
+        crate::incremental_oracle::set_bypass_caches(true);
+        let fresh = measurer.measure_with_metrics("Hello", &style, None);
+        let other = measurer.measure_with_metrics("not cached", &style, None);
+        crate::incremental_oracle::set_bypass_caches(false);
+        assert_eq!(fresh, cached);
+        assert!(other.size.width > 0.0);
+        assert_eq!((cache.hit_count(), cache.miss_count()), (hits, misses));
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]

@@ -17,13 +17,16 @@
 //! the parallel runner measures.
 //!
 //! - [`set_bypass_caches`]: no hooked cache is read, so every one misses
-//!   (the layout owner, the shape caches, `Memo<V>`'s equal skip, a repaint
-//!   boundary's replay). What a miss writes is still written, except into the
-//!   shared shape cache: the layout owner records each result, a
-//!   `TextElement` keeps its per-element metrics, a `Memo` stores the view it
-//!   rebuilt from, and a boundary captures what it recorded. Nothing reads
-//!   those entries while the switch is on. A harness built and driven with
-//!   it on produces the "fresh" frame the oracle compares against.
+//!   (the layout owner, the shared shaped-text cache `text::shape_cached`
+//!   serves layout, damage and render from, a `TextElement`'s per-element
+//!   metrics, `Memo<V>`'s equal skip, a repaint boundary's replay). What a
+//!   miss writes is still written, except into the shared shaped-text
+//!   cache, which a bypassed shape neither reads nor fills: the layout owner
+//!   records each result, a `TextElement` keeps its per-element metrics, a
+//!   `Memo` stores the view it rebuilt from, and a boundary captures what it
+//!   recorded. Nothing reads those entries while the switch is on. A harness
+//!   built and driven with it on produces the "fresh" frame the oracle
+//!   compares against.
 //! - [`set_recompute_on_hit`]: every hooked cache hit is recomputed with the
 //!   caches bypassed and the result compared with what the cache returned; a
 //!   difference panics at the hit, naming the element.
@@ -71,7 +74,8 @@ pub fn recompute_on_hit() -> bool {
 ///
 /// A miss still records what it computed (the layout owner, a
 /// `TextElement`'s metrics, a `Memo`'s view, a boundary's capture), except
-/// the shared shape cache, which is neither read nor written.
+/// the shared shaped-text cache (`text::shape_cached`), which is neither
+/// read nor written.
 pub fn set_bypass_caches(on: bool) {
     BYPASS_CACHES.set(on);
 }
@@ -309,7 +313,9 @@ pub(crate) fn count_dirty_path_walk_visit() {
 pub struct CheckedHits {
     /// Layout-owner hits re-laid out.
     pub layout: u64,
-    /// Shape-cache hits shaped again.
+    /// Shape hits shaped again: hits in the shared shaped-text cache
+    /// (`text::shape_cached`, at any scale) and `TextElement` per-element
+    /// metrics hits.
     pub shape: u64,
     /// `Memo<V>` equal skips reconciled again, on either arm, those met
     /// inside another memo's recompute included.
