@@ -137,6 +137,14 @@ criterion = "0.8"
 
 [workspace.lints.rust]
 warnings = "deny"
+# kui-frame's loom models (`crates/kui-frame/tests/loom_handoffs.rs`) build
+# with `--cfg loom`, and their mutants with `--cfg loom_mutant="..."`. Cargo
+# refuses a crate's own `[lints.rust]` beside `lints.workspace = true`, so
+# the two cfgs are declared here.
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(loom)',
+    'cfg(loom_mutant, values("signal_skips_unpark", "signal_skips_fence", "wait_skips_recheck", "take_skips_seq_recheck", "relaxed_word_stores"))',
+] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

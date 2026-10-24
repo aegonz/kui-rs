@@ -17,6 +17,11 @@
 //!   [`qos`] are the only modules that may relax `unsafe_code` (denied
 //!   here, not forbidden).
 //! - [`timings`]: the FrameTimings record types and their stamp clock.
+//! - [`WakeBits`] and [`SeqWords`]: the lock-free hand-offs into a window's
+//!   UI thread, its wake word and the sequence-locked link tick and fired
+//!   deadline. They are written against a `sync` shim that loom replaces in
+//!   `tests/loom_handoffs.rs`, which models them under every interleaving
+//!   (`RUSTFLAGS="--cfg loom"`; the commands are in that file).
 //!
 //! The crate depends only on `serde` (the timing records derive
 //! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]), the objc2
@@ -41,12 +46,14 @@
 mod activity;
 mod clock;
 mod demand;
+mod handoff;
 mod info;
 mod latch;
 pub mod link_thread;
 pub mod qos;
 mod scheduler;
 mod slot;
+mod sync;
 pub mod timings;
 pub mod vsync;
 
@@ -55,6 +62,7 @@ pub use activity::{ActivityPolicy, ActivityState, Admission};
 pub use clock::ManualClock;
 pub use clock::{Clock, SystemClock};
 pub use demand::{Activity, ControlFlow, FrameDemand, Lane};
+pub use handoff::{SeqWords, WakeBits};
 pub use info::{FrameInfo, FrameKind, SlotIndex};
 pub use latch::{
     HANDOFF_AND_ACQUIRE, LATCH_RESERVE, MIN_STAGE_COST_SAMPLES, REFERENCE_PERIOD,
