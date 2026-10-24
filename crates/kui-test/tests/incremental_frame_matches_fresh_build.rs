@@ -32,8 +32,9 @@
 //! a plain one, and one with the recompute-on-hit checks on, so a stale
 //! layout-owner entry, shape-cache entry, `Memo<V>` skip or boundary replay
 //! panics at the hit (every price write reaches a row's memoized quote cell
-//! through a dirty path, and the frame that applies it must check a `Memo`
-//! skip taken with a dirty inner, or the run fails). The plain one gives
+//! through a dirty path, and the frame that applies it must check the skip
+//! taken with a dirty inner on that row's own `Memo<Quote>`, named by id, or
+//! the run fails). The plain one gives
 //! the full-strength comparison: a check repairs what it recomputes (the
 //! layout check lays the subtree out again), which could hide a stale
 //! placement from the frames. The operations are generated from the model
@@ -318,7 +319,8 @@ fn incremental_frames_match_a_fresh_build_after_every_operation() {
     );
     eprintln!(
         "[a5] price writes on a checked harness: {}, {} of which changed a price; the frame that \
-         applied each of those checked {}-{} Memo skips taken with a dirty inner",
+         applied each of those checked {}-{} Memo skips taken with a dirty inner, the written \
+         row's own Memo<Quote> among them",
         totals.price_writes_checked,
         totals.memo.writes,
         totals.memo.min.unwrap_or(0),

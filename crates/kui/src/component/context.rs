@@ -1736,7 +1736,7 @@ impl<'a> LayoutCtx<'a> {
         let id = child.element_id();
         let child_depth = self.node_depth + 1;
         #[cfg(feature = "incremental-oracle")]
-        crate::incremental_oracle::count_layout_visit();
+        crate::incremental_oracle::count_layout_visit(id);
         // The oracle's fresh frame reads no cache entry (A5).
         #[cfg(feature = "incremental-oracle")]
         let cached = if crate::incremental_oracle::bypass_caches() {

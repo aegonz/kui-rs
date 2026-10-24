@@ -73,7 +73,8 @@ pub struct Harness {
     fake_clock: FakeAnimationClock,
     /// Slot counter for the `FrameInfo` each pump fires.
     frame_slot: u64,
-    /// Frames rendered so far: one per pump, whichever method ran it.
+    /// Frames rendered so far: one per pump, whichever method ran it, and
+    /// one per render outside a pump (`Self::frames_rendered`).
     frames_rendered: u64,
     /// The activity reported to the frame policy: a key window by default.
     activity: ActivityState,
@@ -599,6 +600,7 @@ impl Harness {
     /// Render the current frame and return a snapshot of the resulting
     /// primitive list.
     pub fn render(&mut self) -> Vec<kui::render::Primitive> {
+        self.frames_rendered += 1;
         self.container.render().to_vec()
     }
 
@@ -619,6 +621,7 @@ impl Harness {
         Vec<kui::render::PrimitiveId>,
         Vec<kui::render::BoundarySlice>,
     ) {
+        self.frames_rendered += 1;
         let recorded = self.container.render_recorded();
         (
             recorded.primitives().to_vec(),
@@ -689,6 +692,7 @@ impl Harness {
         // path always wins). Both ADR-002 (B5 raster cache GPU path)
         // and ADR-003 Phase 4 (translate-only snapshot reuse) depend
         // on these annotations.
+        self.frames_rendered += 1;
         let (primitives, boundary_slices) = {
             let recorded = self.container.render_recorded();
             (
@@ -748,9 +752,12 @@ impl Harness {
 
     /// Frames this harness has rendered: one per pump, whichever method
     /// ran it ([`Self::pump`], [`Self::pump_with`], or the pumps inside
-    /// [`Self::pump_until_idle`] and the dispatching helpers). A test that
-    /// drives every frame itself can compare it with its own count to prove
-    /// no helper rendered a frame behind its back.
+    /// [`Self::pump_until_idle`] and the dispatching helpers), plus one per
+    /// render of the current frame outside a pump ([`Self::render`],
+    /// [`Self::snapshot`], [`Self::render_owned_recording`] and the pixel
+    /// renders), each of which records the frame again through the
+    /// container. A test that drives every frame itself can compare it with
+    /// its own count to prove no helper rendered a frame behind its back.
     #[must_use]
     pub fn frames_rendered(&self) -> u64 {
         self.frames_rendered

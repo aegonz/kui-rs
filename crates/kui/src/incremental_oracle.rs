@@ -27,14 +27,19 @@
 //! - [`set_recompute_on_hit`]: every hooked cache hit is recomputed with the
 //!   caches bypassed and the result compared with what the cache returned; a
 //!   difference panics at the hit, naming the element.
-//! - [`visits`]: per-pass node visit counters for the T0 visit-count test.
+//! - [`visits`]: per-pass node visit counters for the T0 visit-count test,
+//!   and, while [`set_record_visit_ids`] is on, the distinct elements the
+//!   layout and rebuild passes reached ([`visited_ids`]).
 //! - [`FrameDamage`]: the damage a window's compositor would scissor for each
 //!   frame, computed headless, so the oracle can check it covers every
 //!   change.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+use rustc_hash::FxHashSet;
 
 use crate::damage::{DamageRegion, FullDamageReason, PrimitiveDamageTracker};
+use crate::interaction::ElementId;
 use crate::layout::{Rect, Size};
 use crate::render::{LayerTreeDiffer, Primitive, RecordedPrimitives};
 use crate::text::TextMeasurer;
@@ -43,7 +48,10 @@ thread_local! {
     static RECOMPUTE_ON_HIT: Cell<bool> = const { Cell::new(false) };
     static BYPASS_CACHES: Cell<bool> = const { Cell::new(false) };
     static VISITS: VisitCells = const { VisitCells::new() };
+    static RECORD_VISIT_IDS: Cell<bool> = const { Cell::new(false) };
+    static VISIT_IDS: RefCell<VisitedIds> = RefCell::new(VisitedIds::default());
     static CHECKED: CheckedCells = const { CheckedCells::new() };
+    static MEMO_DIRTY_INNER_IDS: RefCell<Vec<ElementId>> = const { RefCell::new(Vec::new()) };
     static MEMO_RECOMPUTE_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -179,7 +187,7 @@ pub fn visits() -> Visits {
     })
 }
 
-/// Zero the calling thread's visit counters.
+/// Zero the calling thread's visit counters and empty its [`visited_ids`].
 pub fn reset_visits() {
     VISITS.with(|cells| {
         cells.reconcile_visits.set(0);
@@ -192,6 +200,46 @@ pub fn reset_visits() {
         cells.spatial_walk_visits.set(0);
         cells.dirty_path_walk_visits.set(0);
     });
+    VISIT_IDS.with_borrow_mut(|ids| {
+        ids.laid_out.clear();
+        ids.rebuilt.clear();
+    });
+}
+
+/// The distinct elements the layout and rebuild passes reached on the
+/// calling thread since the last [`reset_visits`], recorded only while
+/// [`set_record_visit_ids`] is on.
+///
+/// A count can be met by reaching some elements twice and others never (a
+/// two-pass stack calls `layout_child` two or more times per child); these
+/// sets name the elements reached, so a check can require every element of
+/// a tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisitedIds {
+    /// Elements `LayoutCtx::layout_child*` was called for
+    /// ([`Visits::layout_visits`]), cache hits included.
+    pub laid_out: FxHashSet<ElementId>,
+    /// Elements whose view's rebuild the reconciler ran
+    /// ([`Visits::rebuild_runs`]).
+    pub rebuilt: FxHashSet<ElementId>,
+}
+
+/// Record the distinct elements the layout and rebuild passes reach on the
+/// calling thread ([`visited_ids`]). Off by default.
+pub fn set_record_visit_ids(on: bool) {
+    RECORD_VISIT_IDS.set(on);
+}
+
+/// Whether [`visited_ids`] is being recorded on the calling thread.
+#[must_use]
+pub fn record_visit_ids() -> bool {
+    RECORD_VISIT_IDS.get()
+}
+
+/// The calling thread's [`VisitedIds`].
+#[must_use]
+pub fn visited_ids() -> VisitedIds {
+    VISIT_IDS.with_borrow(Clone::clone)
 }
 
 #[inline]
@@ -205,13 +253,23 @@ pub(crate) fn count_reconcile_visit() {
 }
 
 #[inline]
-pub(crate) fn count_rebuild_run() {
+pub(crate) fn count_rebuild_run(id: ElementId) {
     VISITS.with(|cells| bump(&cells.rebuild_runs));
+    if RECORD_VISIT_IDS.get() {
+        VISIT_IDS.with_borrow_mut(|ids| {
+            ids.rebuilt.insert(id);
+        });
+    }
 }
 
 #[inline]
-pub(crate) fn count_layout_visit() {
+pub(crate) fn count_layout_visit(id: ElementId) {
     VISITS.with(|cells| bump(&cells.layout_visits));
+    if RECORD_VISIT_IDS.get() {
+        VISIT_IDS.with_borrow_mut(|ids| {
+            ids.laid_out.insert(id);
+        });
+    }
 }
 
 #[inline]
@@ -312,7 +370,8 @@ pub fn checked_hits() -> CheckedHits {
     })
 }
 
-/// Zero the calling thread's checked-hit counters.
+/// Zero the calling thread's checked-hit counters and empty its list of
+/// [`take_checked_memo_dirty_inner_ids`].
 pub fn reset_checked_hits() {
     CHECKED.with(|cells| {
         cells.layout.set(0);
@@ -323,6 +382,16 @@ pub fn reset_checked_hits() {
         cells.boundary_replay_moved.set(0);
         cells.boundary_replay_clipped.set(0);
     });
+    MEMO_DIRTY_INNER_IDS.with_borrow_mut(Vec::clear);
+}
+
+/// Take the `MemoElement`s whose dirty-inner skips the calling thread checked.
+///
+/// One entry per [`CheckedHits::memo_dirty_inner`] count, in order, since
+/// the last call or [`reset_checked_hits`]; taking them empties the list.
+#[must_use]
+pub fn take_checked_memo_dirty_inner_ids() -> Vec<ElementId> {
+    MEMO_DIRTY_INNER_IDS.with_borrow_mut(std::mem::take)
 }
 
 pub(crate) fn count_checked_layout() {
@@ -333,18 +402,23 @@ pub(crate) fn count_checked_shape() {
     CHECKED.with(|cells| bump(&cells.shape));
 }
 
-/// Count one checked `Memo` skip. `dirty_inner`: kui took the skip with a
-/// dirty inner subtree. Inside another memo's recompute (a
+/// Count one checked `Memo` skip on the `MemoElement` `id`. `dirty_inner`:
+/// kui took the skip with a dirty inner subtree, and `id` joins
+/// [`take_checked_memo_dirty_inner_ids`]. Inside another memo's recompute (a
 /// [`MemoRecomputeScope`] is open) the arm is the forced pass's doing, not
 /// kui's, so only [`CheckedHits::memo`] counts it.
-pub(crate) fn count_checked_memo(dirty_inner: bool) {
+pub(crate) fn count_checked_memo(id: ElementId, dirty_inner: bool) {
     let nested = MEMO_RECOMPUTE_DEPTH.get() > 0;
+    let kui_dirty_inner = dirty_inner && !nested;
     CHECKED.with(|cells| {
         bump(&cells.memo);
-        if dirty_inner && !nested {
+        if kui_dirty_inner {
             bump(&cells.memo_dirty_inner);
         }
     });
+    if kui_dirty_inner {
+        MEMO_DIRTY_INNER_IDS.with_borrow_mut(|ids| ids.push(id));
+    }
 }
 
 /// Open while a `Memo` recompute forces its inner subtree through
@@ -1016,6 +1090,32 @@ mod tests {
             uncovered(Rect::from_xywh(20.0, 0.0, 1.0, 1.0), &DamageRegion::new()),
             vec![Rect::from_xywh(20.0, 0.0, 1.0, 1.0)]
         );
+    }
+
+    #[test]
+    fn visit_ids_are_recorded_only_while_switched_on() {
+        let (a, b) = (ElementId::new(), ElementId::new());
+        reset_visits();
+        count_layout_visit(a);
+        assert!(
+            visited_ids().laid_out.is_empty(),
+            "off by default: the visit is counted, not recorded"
+        );
+        set_record_visit_ids(true);
+        count_layout_visit(a);
+        count_layout_visit(a);
+        count_rebuild_run(b);
+        set_record_visit_ids(false);
+        let ids = visited_ids();
+        assert_eq!(visits().layout_visits, 3);
+        assert_eq!(
+            ids.laid_out.len(),
+            1,
+            "an element laid out twice is one element"
+        );
+        assert!(ids.laid_out.contains(&a) && ids.rebuilt.contains(&b));
+        reset_visits();
+        assert_eq!(visited_ids(), VisitedIds::default());
     }
 
     #[test]

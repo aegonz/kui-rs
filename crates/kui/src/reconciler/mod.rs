@@ -1315,7 +1315,7 @@ impl Reconciler {
             return (RebuildOutcome::NoChange, true);
         }
         #[cfg(feature = "incremental-oracle")]
-        crate::incremental_oracle::count_rebuild_run();
+        crate::incremental_oracle::count_rebuild_run(element.element_id());
 
         let prev_id = ctx.current_element_id();
         ctx.set_current_element(Some(element.element_id()));
