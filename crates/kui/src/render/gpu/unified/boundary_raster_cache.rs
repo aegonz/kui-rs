@@ -366,9 +366,10 @@ fn path_stroke_reach(path: &PathPrimitive) -> f32 {
 /// The origin is even, so where the first pixel the body can colour is odd
 /// the snapshot holds a column or a row more than the body colours. A
 /// rounded rect's edge does not depend on it: its antialiasing width is the
-/// gradient of its distance to the edge at the pixel itself, so the capture
-/// pass draws that edge as the frame does, within a level of a channel,
-/// whichever pixel the snapshot begins on.
+/// L1 norm of the gradient of its distance to the edge at the pixel itself
+/// (`aa_width` in `rounded_rect.wgsl`), so the capture pass draws that edge
+/// as the frame does, within a level of a channel, whichever pixel the
+/// snapshot begins on.
 pub(super) fn snapshot_origin(capture_bounds: Rect, scale_factor: f32) -> [f32; 2] {
     let first = |from: f32| 2.0 * ((from * scale_factor - GEOMETRY_REACH_PX) / 2.0).floor();
     [first(capture_bounds.left()), first(capture_bounds.top())]
@@ -421,9 +422,9 @@ pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u3
 /// a snapshot is composited only after a move by an even number of physical
 /// pixels on both axes, and the caller replays the geometry after an odd
 /// one. That costs a replay and never a pixel: a rounded rect's
-/// antialiasing width is the gradient of its distance to the edge at the
-/// pixel itself, so its edge is drawn the same, within a level of a
-/// channel, at any whole-pixel offset, in the snapshot as in the frame.
+/// antialiasing width is the L1 norm of the gradient of its distance to the
+/// edge at the pixel itself, so its edge is drawn the same, within a level
+/// of a channel, at any whole-pixel offset, in the snapshot as in the frame.
 pub(super) fn composite_origin(
     origin: [f32; 2],
     captured: Rect,
