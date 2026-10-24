@@ -17,8 +17,10 @@
 //!   signalled and the host's dropped event sender disconnects the channel,
 //!   so the loop ends on its own. The host hides the window at once and
 //!   hands its `Arc<Window>` to [`UiThreads::release`], which keeps it until
-//!   the thread has ended; [`UiThreads::prune`] (each host turn) then drops
-//!   it on the main thread, which closes the `NSWindow`.
+//!   the thread has ended. The thread's last act wakes the host
+//!   ([`UiThread::on_exit`]), and [`UiThreads::prune`] on that turn drops
+//!   the `Arc` on the main thread, which closes the `NSWindow` at once, not
+//!   at the next OS event.
 //! - App exit signals every loop `SHUTDOWN` and joins every UI thread, of
 //!   open windows and of windows still closing, within one
 //!   [`UI_THREAD_EXIT_TIMEOUT`], before the host's handler drops its own
@@ -48,6 +50,25 @@ pub(crate) struct UiThread {
     pub(crate) name: String,
     /// The app's runtime. The thread enters it for its whole life.
     pub(crate) runtime: tokio::runtime::Handle,
+    /// Called once on the thread as its last act, on return and on unwind,
+    /// when [`UiThreadHandle::has_finished`] already reads `true`. The
+    /// host's notice wakes its event loop, whose turn then prunes the closed
+    /// window ([`UiThreads::prune`]). It may run during an unwind, so it
+    /// must not panic.
+    pub(crate) on_exit: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Calls a UI thread's exit notice once, when it drops: on return and on
+/// unwind. `spawn_with` declares it before the completion signal, so it
+/// drops after it.
+struct ExitGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        if let Some(notice) = self.0.take() {
+            notice();
+        }
+    }
 }
 
 impl UiThread {
@@ -82,13 +103,21 @@ impl UiThread {
         wake: Arc<WakeSlot>,
         body: impl FnOnce(bool) + Send + 'static,
     ) -> std::io::Result<UiThreadHandle> {
-        let Self { name, runtime } = self;
+        let Self {
+            name,
+            runtime,
+            on_exit,
+        } = self;
         // Nothing is sent: the thread drops the only sender as it ends, by
         // return or by unwind, so the handle sees a disconnect.
         let (done, finished) = mpsc::sync_channel::<()>(0);
         let join = std::thread::Builder::new().name(name).spawn(move || {
-            // Declared first, dropped last: after the body, the window task
-            // it consumed and the runtime guard.
+            // Declared first, so it drops after every other local: the
+            // notice fires once the handle reads the thread as ended, so the
+            // host turn it wakes prunes.
+            let _exit = ExitGuard(on_exit);
+            // Dropped after the body, the window task it consumed and the
+            // runtime guard.
             let _done = done;
             // macOS applies the class to the calling thread only, so the
             // thread sets it before anything else runs.
@@ -268,6 +297,7 @@ mod tests {
         UiThread {
             name: name.to_owned(),
             runtime: runtime.handle().clone(),
+            on_exit: None,
         }
     }
 
@@ -454,6 +484,115 @@ mod tests {
             dropped.try_recv().map(|(thread, _)| thread),
             Ok(std::thread::current().id()),
             "dropped by prune, on the host's thread"
+        );
+    }
+
+    /// Spawn a UI thread whose exit notice reads, as it fires, whether the
+    /// handle sees the thread as ended, and run `body` on it once the
+    /// handle is stored. Returns that reading and how the thread ended.
+    fn finished_at_exit_notice(
+        name: &str,
+        body: impl FnOnce() + Send + 'static,
+    ) -> (bool, UiThreadExit) {
+        let runtime = runtime();
+        let stored: Arc<parking_lot::Mutex<Option<UiThreadHandle>>> = Arc::default();
+        let (seen_tx, seen) = std_mpsc::channel();
+        let (start, started) = std_mpsc::channel::<()>();
+        let mut thread = ui_thread(name, &runtime);
+        thread.on_exit = Some(Box::new({
+            let stored = Arc::clone(&stored);
+            move || {
+                let finished = stored.lock().as_ref().map(UiThreadHandle::has_finished);
+                let _ = seen_tx.send(finished);
+            }
+        }));
+        let handle = thread
+            .spawn_with(WakeSlot::new(), move |_| {
+                // The notice reads the handle, so the body waits until it
+                // is stored.
+                let _ = started.recv();
+                body();
+            })
+            .expect("spawn");
+        *stored.lock() = Some(handle);
+        drop(start);
+        let finished = seen
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the exit notice fired")
+            .expect("the notice read the stored handle");
+        let handle = stored.lock().take().expect("the stored handle");
+        let exit = handle.join_within(Duration::from_secs(2));
+        assert_eq!(
+            seen.try_recv(),
+            Err(std_mpsc::TryRecvError::Disconnected),
+            "the notice fired once"
+        );
+        (finished, exit)
+    }
+
+    /// A returning thread's exit notice fires once, when the handle already
+    /// reads the thread as ended, so the host turn it wakes prunes the
+    /// closed window.
+    #[test]
+    fn the_exit_notice_fires_after_a_returning_thread_reads_as_ended() {
+        assert_eq!(
+            finished_at_exit_notice("kui-ui-exit-notice-test", || {}),
+            (true, UiThreadExit::Returned)
+        );
+    }
+
+    /// The same on an unwind: the notice fires during the unwind, after
+    /// the thread reads as ended, and the join still reports the panic.
+    #[test]
+    fn the_exit_notice_fires_after_a_panicking_thread_reads_as_ended() {
+        assert_eq!(
+            finished_at_exit_notice("kui-ui-exit-notice-panic-test", || {
+                panic!("intentional UI-thread panic for exit-notice coverage")
+            }),
+            (true, UiThreadExit::Panicked)
+        );
+    }
+
+    /// The host's turn that the exit notice wakes may run while the UI
+    /// thread is still inside the notice; one `prune` then drops the
+    /// closed window, with no later turn needed.
+    #[test]
+    fn one_prune_on_the_exit_notice_drops_the_closing_window() {
+        let runtime = runtime();
+        let (release, released) = std_mpsc::channel::<()>();
+        let (notice_tx, notice) = std_mpsc::channel();
+        let (resume, resumed) = std_mpsc::channel::<()>();
+        let mut thread = ui_thread("kui-ui-notice-prune-test", &runtime);
+        thread.on_exit = Some(Box::new(move || {
+            let _ = notice_tx.send(());
+            // Stays inside the notice until the host's prune ran.
+            let _ = resumed.recv();
+        }));
+        let handle = thread
+            .spawn_with(WakeSlot::new(), move |_| {
+                let _ = released.recv();
+            })
+            .expect("spawn");
+        let mut threads = UiThreads::default();
+        let id = WindowId::next();
+        threads.insert(id, handle);
+        let (dropped_tx, dropped) = std_mpsc::channel();
+        threads.release(id, DropProbe(dropped_tx));
+        drop(release);
+        notice
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the exit notice fired");
+        threads.prune();
+        let pruned = threads.closing.is_empty();
+        drop(resume);
+        assert!(
+            pruned,
+            "the prune on the notice's wake found the thread ended"
+        );
+        assert_eq!(
+            dropped.try_recv().map(|(thread, _)| thread),
+            Ok(std::thread::current().id()),
+            "the window dropped in that prune, on the host's thread"
         );
     }
 

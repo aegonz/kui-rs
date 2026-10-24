@@ -646,9 +646,17 @@ impl AppHandler {
     /// Run the window's frame loop on a UI thread of its own (MOD-01):
     /// `kui-ui-<id>`, at user-interactive QoS, inside the app's runtime.
     fn spawn_window_task(&mut self, task: WindowTask, id: WindowId) {
+        let commands = self.channels.command_tx.clone();
         let handle = UiThread {
             name: format!("kui-ui-{id:?}"),
             runtime: self.runtime_context.handle().clone(),
+            // The ended thread wakes the host, whose `about_to_wait` then
+            // prunes the closed window at once instead of at the next OS
+            // event. After `run_app` returned (the exit join) the wake reads
+            // `Closed`, which is harmless: the join drops the window itself.
+            on_exit: Some(Box::new(move || {
+                let _ = commands.wake();
+            })),
         }
         .spawn(task)
         .expect("spawn the window's UI thread");
@@ -659,8 +667,8 @@ impl AppHandler {
     /// window is hidden at once. Dropping the entry drops its event
     /// sender, which disconnects the channel and ends the loop; the host
     /// keeps the window's `Arc<Window>` until the UI thread ended, so the
-    /// `NSWindow` closes on the main thread, in `UiThreads::prune` on a
-    /// later turn or in `shutdown_ui_threads` at exit (D4).
+    /// `NSWindow` closes on the main thread, in `UiThreads::prune` on the
+    /// turn the ended thread wakes or in `shutdown_ui_threads` at exit (D4).
     fn release_window(&mut self, id: WindowId) {
         if let Some(entry) = self.windows.remove(id) {
             entry.window.set_visible(false);
@@ -1193,8 +1201,9 @@ impl ApplicationHandler<HostWake> for AppHandler {
         }
         // Drain without re-arming; a pending wake then finds an empty queue.
         self.drain_commands(event_loop);
-        // Close the windows whose UI thread has ended since (D4). The list
-        // is empty unless a window closed moments ago.
+        // Close the windows whose UI thread has ended since (D4); an ending
+        // thread wakes the host for this. The list is empty unless a window
+        // closed moments ago.
         self.ui_threads.prune();
     }
 }
