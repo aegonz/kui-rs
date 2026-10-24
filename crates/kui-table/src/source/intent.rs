@@ -340,6 +340,8 @@ mod tests {
         let (settler, pending) = IntentCompletion::channel();
         assert_eq!(pending, pending.clone());
         assert_ne!(pending, IntentCompletion::resolved(IntentState::Committed));
+        let (_other_settler, other_pending) = IntentCompletion::channel();
+        assert_ne!(pending, other_pending);
         settler.settle(IntentState::Committed);
         assert_eq!(pending, IntentCompletion::resolved(IntentState::Committed));
         assert_ne!(
