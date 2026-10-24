@@ -16,7 +16,8 @@
 //! different element under it, that element's hover reaction may come in
 //! later frames (a scrollbar fades in), so that frame may leave work and
 //! differ from the fresh build inside the rects of the elements that lost or
-//! gained hover, and nowhere else (`incremental_oracle_support::FirstFrame`);
+//! gained hover and have a known hover reaction (a button, a scrollbar), and
+//! nowhere else (`incremental_oracle_support::FirstFrame`);
 //! those frames are counted and logged. The frame that applies a wheel
 //! scroll must already show the settled scroll offset and layout, and may
 //! differ from the fresh build only inside the scrollbars and hover rects.

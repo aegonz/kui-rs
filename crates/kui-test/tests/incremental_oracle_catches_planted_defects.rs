@@ -6,7 +6,9 @@
 //! element that reads state no write marks dirty must trip the frame
 //! comparison, the recompute-on-hit check of the cache that hides it (the
 //! layout owner for a hidden size, a repaint boundary for a hidden colour)
-//! and, for the stale replay, the damage check. The `Memo<V>` and the two
+//! and, for the stale replay, the damage check, both as a predicate and as
+//! the oracle's pump runs it on every frame. A frame a helper renders behind
+//! the oracle's back must stop the run. The `Memo<V>` and the two
 //! shape-cache checks are planted the same way in `kui`'s own unit tests
 //! (`component::memo`, `text::measurer`, `component::primitives::text`),
 //! where a stale entry can be put in place directly. The oracle's per-write
@@ -467,4 +469,58 @@ fn the_damage_check_sees_a_replayed_colour_the_damage_misses() {
         problem.contains("drawn now") && problem.contains(&blue),
         "the miss is the planted element's new colour:\n{problem}"
     );
+}
+
+/// The damage check as the oracle runs it, inside `Driven::pump`, must stop
+/// the run on a miss. Planted here: the frame `Driven` keeps as the last one
+/// is swapped for a fresh build that draws the planted element blue, while
+/// the harness keeps drawing it red. The next frame applies nothing, so the
+/// compositor's damage for it covers nothing, and against the swapped frame
+/// the red rect is a change that damage misses.
+#[test]
+fn the_damage_check_in_the_oracles_pump_fails_on_a_miss() {
+    let label = Observable::new("label".to_owned());
+    let hidden = Hidden::new(40);
+    let mut driven = Driven::new(planted_harness(&label, &hidden, false));
+    hidden.blue.store(1, Ordering::Relaxed);
+    let blue_frame = {
+        let _fresh = FreshScope::enter();
+        let mut h = planted_harness(&Observable::new("label".to_owned()), &hidden, false);
+        let measurer = measurer_of(&h);
+        h.pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
+    };
+    hidden.blue.store(0, Ordering::Relaxed);
+    let red_frame = driven
+        .last
+        .replace(blue_frame.clone())
+        .expect("the harness has rendered");
+    assert_ne!(
+        red_frame.display, blue_frame.display,
+        "the swapped frame must draw something else"
+    );
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driven.pump()))
+        .expect_err("the damage misses the red rect, so the pump must panic");
+    let message = caught
+        .downcast_ref::<String>()
+        .map_or("<not a string>", String::as_str);
+    let red = format!("{:?}", Color::RED);
+    assert!(
+        message.contains("A5 damage check, frame")
+            && message.contains("drawn now")
+            && message.contains(&red),
+        "the pump panics on the red rect the damage misses:\n{message}"
+    );
+}
+
+/// Every frame of a driven harness must go through `Driven::pump`, or its
+/// damage goes unchecked. Planted here: a dispatching helper that pumps one
+/// frame itself; the next `Driven::pump` must refuse to run.
+#[test]
+#[should_panic(expected = "a frame was rendered outside Driven::pump")]
+fn the_every_frame_check_fails_on_a_frame_a_helper_rendered() {
+    let label = Observable::new("label".to_owned());
+    let hidden = Hidden::new(40);
+    let mut driven = Driven::new(planted_harness(&label, &hidden, false));
+    driven.harness.move_mouse_settle_once(10.0, 10.0);
+    driven.pump();
 }
