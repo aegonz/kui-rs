@@ -46,8 +46,6 @@ struct VertexOutput {
     @location(6) secondary_radii: vec4<f32>,
 }
 
-const MIN_EDGE_AA_WIDTH: f32 = 0.75;
-
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     // `origin_offset` is zero on the main pass; nonzero only during
@@ -102,21 +100,39 @@ fn rounded_rect_sdf(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-fn aa_width(dist: f32) -> f32 {
-    // Use the full distance derivative instead of a half-width ramp. The
-    // narrower ramp looked effectively aliased on 1x displays around small
-    // rounded borders, while Retina/HiDPI had enough physical pixels to hide
-    // it. This keeps coverage in physical-pixel units.
-    return max(fwidth(dist), MIN_EDGE_AA_WIDTH);
+// How far `rounded_rect_sdf` changes across one physical pixel at `p`: the
+// L1 norm of its gradient, which is what `fwidth` estimates. Inside the
+// rect and past a straight edge the gradient is an axis, so the width is 1.
+// Past a corner's arc it is the arc's unit normal n, so n.x + n.y, up to
+// √2 on the diagonal. The ramp keeps the full width on each side of the
+// edge: the narrower half-width ramp looks aliased around small rounded
+// borders on 1x displays.
+//
+// The width depends on `p` alone, so the same rect drawn a whole number of
+// physical pixels over shows the same pixels that many pixels over (K4b-k).
+// `fwidth(dist)` does not give that: the GPU takes it across the two-by-two
+// quad it shades a pixel in, and the quads begin on the target's even
+// pixels, so one physical pixel over, a corner's pixels come out tens of
+// levels of a channel apart (up to 76 for the shapes of
+// `rounded_rect_parity.rs`, measured at a47e7430); and where a quad
+// straddles the middle of a thin rect, its differences cancel.
+fn aa_width(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    let radius = rounded_rect_radius_at(p, rect, radii);
+    let center = (rect.xy + rect.zw) * 0.5;
+    let half_size = max((rect.zw - rect.xy) * 0.5, vec2<f32>(0.0, 0.0));
+    let q = abs(p - center) - (half_size - vec2<f32>(radius, radius));
+    if (q.x > 0.0 && q.y > 0.0) {
+        let n = normalize(q);
+        return n.x + n.y;
+    }
+    return 1.0;
 }
 
-fn fill_coverage(dist: f32) -> f32 {
-    let aa = aa_width(dist);
+fn fill_coverage(dist: f32, aa: f32) -> f32 {
     return 1.0 - smoothstep(-aa, aa, dist);
 }
 
-fn stroke_coverage(dist: f32, stroke_width: f32) -> f32 {
-    let aa = aa_width(dist);
+fn stroke_coverage(dist: f32, stroke_width: f32, aa: f32) -> f32 {
     let outer = 1.0 - smoothstep(-aa, aa, dist);
     let inner = smoothstep(-stroke_width - aa, -stroke_width + aa, dist);
     return outer * inner;
@@ -131,8 +147,8 @@ fn inset_coverage(
 ) -> f32 {
     let outer_dist = rounded_rect_sdf(p, outer_rect, outer_radii);
     let inner_dist = rounded_rect_sdf(p, inner_rect, inner_radii);
-    let outer_aa = aa_width(outer_dist);
-    let inner_aa = aa_width(inner_dist);
+    let outer_aa = aa_width(p, outer_rect, outer_radii);
+    let inner_aa = aa_width(p, inner_rect, inner_radii);
     let outer = 1.0 - smoothstep(-outer_aa, outer_aa, outer_dist);
     let inner_hole = smoothstep(-inner_aa, inner_aa, inner_dist);
     return outer * inner_hole;
@@ -143,9 +159,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let dist = rounded_rect_sdf(in.position, in.rect, in.radii);
     var coverage: f32;
     if (in.params.x < 1.5) {
-        coverage = fill_coverage(dist);
+        coverage = fill_coverage(dist, aa_width(in.position, in.rect, in.radii));
     } else if (in.params.x < 2.5) {
-        coverage = stroke_coverage(dist, max(in.params.y, 0.0));
+        let aa = aa_width(in.position, in.rect, in.radii);
+        coverage = stroke_coverage(dist, max(in.params.y, 0.0), aa);
     } else {
         coverage = inset_coverage(
             in.position,
