@@ -29,6 +29,7 @@ mod accessibility_gate;
 mod auto_focus;
 mod capture_revocation;
 mod children_built_during_a_rebuild;
+mod clean_rebuild_allocations;
 mod cursor_pipeline;
 mod event_path_id_verification;
 mod exclusive_session_conformance;

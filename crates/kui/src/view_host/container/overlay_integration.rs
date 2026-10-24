@@ -66,8 +66,12 @@ impl ViewContainer {
 
         // Resolve every registered id to its cached tree path. A single
         // miss sends the whole pass to the fallback — the missing
-        // provider may hold a request the fast path cannot see.
-        let mut resolved: Vec<(Arc<[usize]>, ElementId)> = Vec::with_capacity(ids.len());
+        // provider may hold a request the fast path cannot see. The
+        // resolved list lives in a retained buffer, emptied before every
+        // return, so a pass whose providers emit no request allocates
+        // nothing.
+        let mut resolved = std::mem::take(&mut self.overlay_provider_paths);
+        resolved.reserve(ids.len());
         let mut consistent = true;
         for &id in &ids {
             if let Some(path) = self.id_to_path.get(&id) {
@@ -101,10 +105,14 @@ impl ViewContainer {
                 }
             }
             if consistent {
+                resolved.clear();
+                self.overlay_provider_paths = resolved;
                 self.overlay_provider_scratch = ids;
                 return requests;
             }
         }
+        resolved.clear();
+        self.overlay_provider_paths = resolved;
 
         // The whole-tree fallback preserves exact behavior on
         // inconsistency frames (provider birth/death, sibling churn).
@@ -226,7 +234,26 @@ impl ViewContainer {
         }
     }
 
-    /// Synchronize declarative overlay requests with the runtime overlay layer.
+    /// First half of the declarative overlay sync: collect the current
+    /// overlay requests and drop the bookkeeping of overlays whose layer
+    /// entries disappeared. It needs no build or mount context, so
+    /// `rebuild()` runs it first and builds those contexts for
+    /// [`Self::sync_declarative_overlays`] only when a request or a live
+    /// declarative overlay leaves something to reconcile.
+    pub(super) fn collect_declarative_overlay_requests(&mut self) -> Vec<OverlayRequest> {
+        #[cfg(any(test, feature = "test-introspection"))]
+        {
+            self.overlay_collect_walks += 1;
+        }
+        let requests = self.collect_overlay_requests();
+
+        self.cleanup_missing_declarative_overlays();
+        requests
+    }
+
+    /// Synchronize declarative overlay requests, as collected by
+    /// [`Self::collect_declarative_overlay_requests`], with the runtime
+    /// overlay layer.
     ///
     /// Returns the merged [`OverlayChange`] across every add / remove /
     /// update this sync performed (audit C-019): shows and dismissals
@@ -238,18 +265,11 @@ impl ViewContainer {
     /// path — see [`Self::run_overlay_sync`] for the frame-class split.
     pub(super) fn sync_declarative_overlays(
         &mut self,
+        requests: Vec<OverlayRequest>,
         build_ctx: &mut BuildContext,
         mount_ctx: &mut MountContext,
         gate_content_refresh: bool,
     ) -> OverlayChange {
-        #[cfg(any(test, feature = "test-introspection"))]
-        {
-            self.overlay_collect_walks += 1;
-        }
-        let requests = self.collect_overlay_requests();
-
-        self.cleanup_missing_declarative_overlays();
-
         let mut active_keys = HashSet::with_capacity(requests.len());
         let mut changed = OverlayChange::NONE;
 

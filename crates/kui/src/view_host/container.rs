@@ -602,6 +602,11 @@ pub struct ViewContainer {
     /// Reusable id snapshot buffer for the registry-based overlay
     /// collection (cleared and refilled per pass, capacity retained).
     overlay_provider_scratch: Vec<ElementId>,
+    /// Reusable buffer for the same collection's providers resolved to
+    /// their tree paths and sorted into walk order. Emptied after each
+    /// pass so it holds no path between passes; its capacity is kept, so
+    /// a pass whose providers emit no request allocates nothing.
+    overlay_provider_paths: Vec<(Arc<[usize]>, ElementId)>,
     /// Whether the next post-render paint-flag clear may take the
     /// aggregate-gated scoped walk (audit I2) instead of the full tree
     /// walk. `true` only while every `needs_paint` set since the last
@@ -862,6 +867,7 @@ impl ViewContainer {
             overlay_sync_pending: false,
             overlay_providers: crate::component::OverlayProviderRegistry::new(),
             overlay_provider_scratch: Vec::new(),
+            overlay_provider_paths: Vec::new(),
             scoped_paint_clear_ok: true,
             auto_focus_generation_seen: 0,
             focus_request_generation_seen: 0,
@@ -1037,6 +1043,7 @@ impl ViewContainer {
             overlay_sync_pending: false,
             overlay_providers: crate::component::OverlayProviderRegistry::new(),
             overlay_provider_scratch: Vec::new(),
+            overlay_provider_paths: Vec::new(),
             scoped_paint_clear_ok: true,
             auto_focus_generation_seen: 0,
             focus_request_generation_seen: 0,
