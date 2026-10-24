@@ -250,8 +250,10 @@ impl LoopHarness {
     }
 
     /// [`Self::start`] with an exit notice on the loop's UI thread: `notice`
-    /// runs once on that thread as its last act, once the thread has ended,
-    /// where production's notice wakes the host.
+    /// runs once on that thread as its last act, on return and on unwind,
+    /// once the host's handle reads the thread as ended
+    /// (`UiThreadHandle::has_finished`), outside the runtime. Production's
+    /// notice wakes the host there.
     pub fn start_with_exit_notice(
         config: LoopHarnessConfig,
         view: ViewFactory,
