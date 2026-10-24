@@ -127,14 +127,14 @@ impl IntentCompletion {
     }
 
     /// A completion that is already settled, for an intent a source commits
-    /// or rejects at admission.
+    /// or rejects at admission. `Pending` can never settle here, so it reads
+    /// `Rejected`, like a channel whose settler dropped unsettled.
     pub fn resolved(state: IntentState) -> Self {
-        debug_assert!(
-            state.is_settled(),
-            "a resolved completion carries a terminal state"
-        );
         Self {
-            inner: CompletionInner::Resolved(state),
+            inner: CompletionInner::Resolved(terminal(
+                state,
+                "the source resolved this intent to Pending, which is not a terminal state",
+            )),
         }
     }
 
@@ -186,8 +186,8 @@ impl PartialEq for IntentCompletion {
 impl Eq for IntentCompletion {}
 
 /// The source's half of a pending [`IntentCompletion`]. Settling consumes
-/// it; dropping it unsettled settles the completion `Rejected`, so no
-/// completion waits for ever.
+/// it; dropping it unsettled, or settling it to `Pending`, settles the
+/// completion `Rejected`, so no completion waits for ever.
 #[derive(Debug)]
 pub struct IntentSettler {
     sender: Option<watch::Sender<IntentState>>,
@@ -195,12 +195,23 @@ pub struct IntentSettler {
 
 impl IntentSettler {
     pub fn settle(mut self, state: IntentState) {
-        debug_assert!(
-            state.is_settled(),
-            "an intent settles to Committed, Superseded or Rejected"
-        );
         if let Some(sender) = self.sender.take() {
-            sender.send_replace(state);
+            sender.send_replace(terminal(
+                state,
+                "the source settled this intent to Pending, which is not a terminal state",
+            ));
+        }
+    }
+}
+
+/// `state` when it is terminal. A completion handed `Pending` as its final
+/// state would never settle, so it reads `Rejected` instead.
+fn terminal(state: IntentState, misuse: &'static str) -> IntentState {
+    if state.is_settled() {
+        state
+    } else {
+        IntentState::Rejected {
+            error: TableDataError::invalid(misuse),
         }
     }
 }
@@ -332,6 +343,32 @@ mod tests {
         assert!(matches!(
             runtime().block_on(completion.settled()),
             IntentState::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn a_completion_resolved_pending_reads_rejected() {
+        let completion = IntentCompletion::resolved(IntentState::Pending);
+        assert!(completion.is_settled());
+        assert!(matches!(
+            completion.state(),
+            IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+        ));
+        assert_eq!(completion, completion.clone());
+        assert!(matches!(
+            runtime().block_on(completion.settled()),
+            IntentState::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn settling_to_pending_rejects_the_completion() {
+        let (settler, completion) = IntentCompletion::channel();
+        settler.settle(IntentState::Pending);
+        assert!(completion.is_settled());
+        assert!(matches!(
+            completion.state(),
+            IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
         ));
     }
 
