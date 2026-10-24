@@ -1176,9 +1176,11 @@ impl super::UnifiedRenderer {
             // The snapshot holds whole pixels of the frame its body was
             // captured in, and is composited only where each of its texels
             // is a pixel of this frame: a whole number of physical pixels
-            // from there, and an even number for a snapshot that holds a
-            // rounded rect's edge. A hit that stands anywhere else replays
-            // the retained geometry, which draws the body where it is.
+            // from there. A snapshot that holds a rounded rect's edge is
+            // composited only after an even number of them, which costs a
+            // replay and never a pixel (`composite_origin`). Any other hit
+            // replays the retained geometry, which draws the body where it
+            // is.
             decision.emit_composite_at =
                 captured_bounds
                     .zip(entry.paint_bounds)
