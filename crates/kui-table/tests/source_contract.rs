@@ -276,19 +276,15 @@ impl TableDataSource<String, RowKey, ColumnKey> for ExternalSource {
     }
 
     fn request_sort(&self, request: SortRequest<ColumnKey>) -> IntentReceipt {
-        IntentReceipt::Accepted {
-            token: request.token,
-        }
+        IntentReceipt::committed(request.token)
     }
 
     fn refresh(&self, token: IntentToken) -> IntentReceipt {
-        IntentReceipt::Accepted { token }
+        IntentReceipt::committed(token)
     }
 
     fn retry(&self, request: TableRetryRequest<ColumnKey>) -> IntentReceipt {
-        IntentReceipt::Accepted {
-            token: request.token,
-        }
+        IntentReceipt::committed(request.token)
     }
 }
 

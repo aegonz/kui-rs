@@ -30,6 +30,7 @@ use super::{
     TableErrorKind, TableKey, TableLoadState, TableTileLoader, TableViewportDemand,
     TiledSourceConfig,
 };
+use crate::source::{IntentSettler, IntentState};
 
 type BatchLoadResult<CellInput, RowKey, ColumnKey> =
     Result<Vec<LoadedTile<CellInput, RowKey, ColumnKey>>, TableDataError>;
@@ -42,8 +43,8 @@ pub(super) struct DemandUpdate<ColumnKey> {
 
 pub(super) enum WorkerCommand<CellInput, RowKey: TableKey, ColumnKey: TableKey> {
     Demand(DemandUpdate<ColumnKey>),
-    Refresh,
-    Retry(AdmittedRetry<ColumnKey>),
+    Refresh(IntentSettler),
+    Retry(AdmittedRetry<ColumnKey>, IntentSettler),
     BatchFinished(BatchCompletion<CellInput, RowKey, ColumnKey>),
     #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
     InstallPreparedCompletionGate {
@@ -1319,8 +1320,8 @@ where
             self.command_burst = self.command_burst.saturating_add(1);
             match command {
                 WorkerCommand::Demand(update) => self.handle_demand(update),
-                WorkerCommand::Refresh => self.handle_refresh(),
-                WorkerCommand::Retry(request) => self.handle_retry(request),
+                WorkerCommand::Refresh(settler) => self.handle_refresh(settler),
+                WorkerCommand::Retry(request, settler) => self.handle_retry(request, settler),
                 WorkerCommand::BatchFinished(completion) => {
                     self.enqueue_batch_completion(completion);
                 }
@@ -1659,11 +1660,17 @@ where
         }
     }
 
-    fn handle_refresh(&mut self) {
+    fn handle_refresh(&mut self, settler: IntentSettler) {
         self.note_policy_change();
         if self.publication_exhausted {
+            settler.settle(IntentState::Rejected {
+                error: TableDataError::invalid("tiled source publication is exhausted"),
+            });
             return;
         }
+        let generation_exhausted = || IntentState::Rejected {
+            error: TableDataError::invalid("tiled source data generation is exhausted"),
+        };
         let Some(data_generation) = self.data_generation.checked_add(1) else {
             if let Some((sequence, revisions)) = self.next_content_transition() {
                 self.enter_terminal(
@@ -1672,6 +1679,7 @@ where
                     revisions,
                 );
             }
+            settler.settle(generation_exhausted());
             return;
         };
         if data_generation == u64::MAX {
@@ -1682,9 +1690,13 @@ where
                     revisions,
                 );
             }
+            settler.settle(generation_exhausted());
             return;
         }
         let Some((sequence, revisions)) = self.next_content_transition() else {
+            settler.settle(IntentState::Rejected {
+                error: TableDataError::invalid("tiled source cannot publish another change"),
+            });
             return;
         };
         self.data_generation = data_generation;
@@ -1719,13 +1731,23 @@ where
                 revisions,
                 kind: DataChangeKind::Reset,
             }));
+        settler.settle(IntentState::Committed);
     }
 
-    fn handle_retry(&mut self, admitted: AdmittedRetry<ColumnKey>) {
+    fn handle_retry(&mut self, admitted: AdmittedRetry<ColumnKey>, settler: IntentSettler) {
         if self.publication_exhausted {
+            settler.settle(IntentState::Rejected {
+                error: TableDataError::invalid("tiled source publication is exhausted"),
+            });
             return;
         }
         if admitted.request.data_generation != self.data_generation {
+            settler.settle(IntentState::Rejected {
+                error: TableDataError::new(
+                    TableErrorKind::StaleIntent,
+                    "retry targets a stale tiled data generation",
+                ),
+            });
             return;
         }
         self.manual_retries.push_back(ManualRetryCursor::new(
@@ -1736,6 +1758,7 @@ where
             Arc::clone(&self.policy_revision),
             !Arc::ptr_eq(&self.desired_policy_revision, &self.policy_revision),
         ));
+        settler.settle(IntentState::Committed);
     }
 
     fn retain_manual_retry_request(

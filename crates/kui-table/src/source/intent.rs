@@ -215,27 +215,48 @@ impl Drop for IntentSettler {
     }
 }
 
+/// A source's answer at admission. `Accepted` carries the completion that
+/// settles when the intent commits, is superseded or is rejected later.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IntentReceipt {
     Accepted {
         token: IntentToken,
+        completion: IntentCompletion,
     },
     Rejected {
         token: IntentToken,
         error: TableDataError,
     },
-    Superseded {
-        token: IntentToken,
-        by: IntentToken,
-    },
 }
 
 impl IntentReceipt {
+    /// Accepted and already committed: the source applied the intent at
+    /// admission. Allocates nothing.
+    pub fn committed(token: IntentToken) -> Self {
+        Self::Accepted {
+            token,
+            completion: IntentCompletion::resolved(IntentState::Committed),
+        }
+    }
+
+    pub const fn rejected(token: IntentToken, error: TableDataError) -> Self {
+        Self::Rejected { token, error }
+    }
+
     pub const fn token(&self) -> IntentToken {
         match self {
-            Self::Accepted { token }
-            | Self::Rejected { token, .. }
-            | Self::Superseded { token, .. } => *token,
+            Self::Accepted { token, .. } | Self::Rejected { token, .. } => *token,
+        }
+    }
+
+    pub const fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+
+    pub const fn completion(&self) -> Option<&IntentCompletion> {
+        match self {
+            Self::Accepted { completion, .. } => Some(completion),
+            Self::Rejected { .. } => None,
         }
     }
 }
@@ -325,5 +346,32 @@ mod tests {
             pending,
             IntentCompletion::resolved(IntentState::Superseded { by: token(9) })
         );
+    }
+
+    #[test]
+    fn receipts_expose_token_acceptance_and_completion() {
+        let committed = IntentReceipt::committed(token(3));
+        assert_eq!(committed.token(), token(3));
+        assert!(committed.is_accepted());
+        assert_eq!(
+            committed.completion().map(IntentCompletion::state),
+            Some(IntentState::Committed)
+        );
+        let rejected = IntentReceipt::rejected(token(4), TableDataError::invalid("no"));
+        assert_eq!(rejected.token(), token(4));
+        assert!(!rejected.is_accepted());
+        assert!(rejected.completion().is_none());
+    }
+
+    #[test]
+    fn a_pending_receipt_equals_a_committed_one_only_after_it_commits() {
+        let (settler, completion) = IntentCompletion::channel();
+        let pending = IntentReceipt::Accepted {
+            token: token(5),
+            completion,
+        };
+        assert_ne!(pending, IntentReceipt::committed(token(5)));
+        settler.settle(IntentState::Committed);
+        assert_eq!(pending, IntentReceipt::committed(token(5)));
     }
 }

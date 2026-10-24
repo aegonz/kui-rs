@@ -19,12 +19,12 @@ use kui::state::Observable;
 use kui::{DynView, Reactive, ReactiveContext};
 use kui_table::{
     ChangedColumns, ColumnCapabilities, ColumnWidth, DataChangeKind, DataRevisions,
-    DemandDirection, DemandPriority, IntentReceipt, IntentToken, JitterSource, LoadedTile,
-    SyntheticTableColumnSource, Table, TableChangeSet, TableClock, TableColumnDescriptor,
-    TableColumnSource, TableDataError, TableDataSource, TableDelayFuture, TableDemandLease,
-    TableDemandWindow, TableElement, TableLoadState, TableRetryRequest, TableSelectionController,
-    TableTileLoader, TableViewportDemand, TileCoordinate, TileLoadFuture, TileRequest,
-    TileRequestBatch, TileShape, TiledSourceConfig, TiledTableDataSource,
+    DemandDirection, DemandPriority, IntentReceipt, IntentState, IntentToken, JitterSource,
+    LoadedTile, SyntheticTableColumnSource, Table, TableChangeSet, TableClock,
+    TableColumnDescriptor, TableColumnSource, TableDataError, TableDataSource, TableDelayFuture,
+    TableDemandLease, TableDemandWindow, TableElement, TableLoadState, TableRetryRequest,
+    TableSelectionController, TableTileLoader, TableViewportDemand, TileCoordinate, TileLoadFuture,
+    TileRequest, TileRequestBatch, TileShape, TiledSourceConfig, TiledTableDataSource,
     tile_memory_accounting_for_test,
 };
 use kui_test::Harness;
@@ -1604,6 +1604,15 @@ async fn older_attempt_cannot_overwrite_newer_retry_in_one_generation() {
         columns: ChangedColumns::Keys(smallvec![10]),
     });
     assert!(matches!(receipt, IntentReceipt::Accepted { .. }));
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            receipt.completion().expect("accepted").settled()
+        )
+        .await
+        .expect("the retry settles"),
+        IntentState::Committed
+    );
     let second = start_rx.recv().await.expect("retry attempt");
     assert_eq!(first.batch.requests[0].attempt_generation, 1);
     assert_eq!(second.batch.requests[0].attempt_generation, 2);
@@ -7096,10 +7105,8 @@ async fn generation_max_is_reserved_terminal_and_followup_refresh_is_rejected() 
     )
     .unwrap();
     let retained_lease = source.open_demand();
-    assert!(matches!(
-        source.refresh(IntentToken::new(431).unwrap()),
-        IntentReceipt::Accepted { .. }
-    ));
+    let receipt = source.refresh(IntentToken::new(431).unwrap());
+    assert!(matches!(receipt, IntentReceipt::Accepted { .. }));
     tokio::time::timeout(Duration::from_secs(1), async {
         while source.diagnostics().terminal_failures == 0 {
             tokio::task::yield_now().await;
@@ -7107,6 +7114,16 @@ async fn generation_max_is_reserved_terminal_and_followup_refresh_is_rejected() 
     })
     .await
     .expect("the reserved generation sentinel publishes terminal state");
+    let state = tokio::time::timeout(
+        Duration::from_secs(1),
+        receipt.completion().expect("accepted").settled(),
+    )
+    .await
+    .expect("the exhausted refresh settles");
+    assert!(matches!(
+        state,
+        IntentState::Rejected { error } if error.kind == kui_table::TableErrorKind::InvalidSource
+    ));
     assert_eq!(source.snapshot().demand_generation(), u64::MAX - 1);
     assert_eq!(source.diagnostics().terminal_failures, 1);
     assert_eq!(source.diagnostics().budget_rejections, 0);
@@ -7127,6 +7144,32 @@ async fn generation_max_is_reserved_terminal_and_followup_refresh_is_rejected() 
         IntentReceipt::Rejected { error, .. }
             if error.kind == kui_table::TableErrorKind::InvalidSource
     ));
+}
+
+#[tokio::test]
+async fn refresh_completion_commits_once_the_reset_publishes() {
+    let (start_tx, _start_rx) = mpsc::channel(1);
+    let source = TiledTableDataSource::<String, u64, u64>::new(
+        TableIndex::new(10),
+        DataRevisions::default(),
+        1,
+        RuntimeContext::new(tokio::runtime::Handle::current()),
+        Arc::new(ControlledLoader { starts: start_tx }),
+        Arc::new(ImmediateClock),
+        Arc::new(ZeroJitter),
+        test_config(1, 1),
+    )
+    .unwrap();
+    let receipt = source.refresh(IntentToken::new(432).unwrap());
+    let completion = receipt
+        .completion()
+        .expect("the tiled source accepts a refresh")
+        .clone();
+    let state = tokio::time::timeout(Duration::from_secs(1), completion.settled())
+        .await
+        .expect("the refresh settles");
+    assert_eq!(state, IntentState::Committed);
+    assert_eq!(source.snapshot().demand_generation(), 2);
 }
 
 #[tokio::test]

@@ -18,6 +18,8 @@ use super::{ColumnMetricDamage, IntentReceipt, IntentToken, TableDataError, Tabl
 
 mod columns;
 mod data;
+mod query;
+mod worker;
 
 pub use columns::{InMemoryColumnSnapshot, InMemoryTableColumnControls, InMemoryTableColumnSource};
 pub use data::{InMemoryDataSnapshot, InMemoryTableControls, InMemoryTableDataSource};

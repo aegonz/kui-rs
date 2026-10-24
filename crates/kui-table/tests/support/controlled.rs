@@ -602,14 +602,12 @@ impl TableDataSource<TestCell, TestRowKey, TestColumnKey> for SparseDataSource {
     }
 
     fn refresh(&self, token: IntentToken) -> IntentReceipt {
-        IntentReceipt::Accepted { token }
+        IntentReceipt::committed(token)
     }
 
     fn retry(&self, request: TableRetryRequest<TestColumnKey>) -> IntentReceipt {
         self.inner.retry_requests.lock().push(request.clone());
-        IntentReceipt::Accepted {
-            token: request.token,
-        }
+        IntentReceipt::committed(request.token)
     }
 }
 

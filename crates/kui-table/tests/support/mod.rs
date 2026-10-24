@@ -23,11 +23,11 @@ use kui_table::{
     ColumnCapabilities, ColumnMeasurement, ColumnMeasurementBatch, ColumnMeasurementOrigin,
     ColumnRevisions, ColumnWidth, DataChangeKind, DataRevisions, InMemoryFilter,
     InMemoryTableColumnSource, InMemoryTableControls, InMemoryTableDataSource, IntentReceipt,
-    IntentToken, PageRequest, PatternedTableColumnClass, PatternedTableColumnSource, RowHeight,
-    SelectionRevisions, Table, TableColumnDescriptor, TableColumnSnapshot, TableColumnSource,
-    TableDataError, TableDataSnapshot, TableDataSource, TableElement, TableHarnessDiagnostics,
-    TableLoadState, TablePlaceholderKind, TableRetryRequest, TableSelectionController,
-    TableViewportDemand,
+    IntentState, IntentToken, PageRequest, PatternedTableColumnClass, PatternedTableColumnSource,
+    RowHeight, SelectionRevisions, Table, TableColumnDescriptor, TableColumnSnapshot,
+    TableColumnSource, TableDataError, TableDataSnapshot, TableDataSource, TableElement,
+    TableHarnessDiagnostics, TableLoadState, TablePlaceholderKind, TableRetryRequest,
+    TableSelectionController, TableViewportDemand,
 };
 use kui_test::Harness;
 
@@ -886,31 +886,31 @@ impl InMemorySourceFixture {
         &self,
         predicate: impl Fn(&TestRow) -> bool + Send + Sync + 'static,
     ) {
-        let before = self.data_revisions();
         let token = self.next_token();
-        assert_eq!(
-            self.controls
-                .request_filter(token, Some(Arc::new(predicate) as InMemoryFilter<TestRow>)),
-            IntentReceipt::Accepted { token }
-        );
-        self.runtime.block_on(
-            self.data
-                .wait_for_revision(|revisions| revisions.universe > before.universe),
-        );
+        let receipt = self
+            .controls
+            .request_filter(token, Some(Arc::new(predicate) as InMemoryFilter<TestRow>));
+        self.settle(token, &receipt);
     }
 
     pub fn request_page_and_wait(&self, index: u64, size: NonZeroU64) {
-        let before = self.data_revisions();
         let token = self.next_token();
+        let receipt = self
+            .controls
+            .request_page(PageRequest { token, index, size });
+        self.settle(token, &receipt);
+    }
+
+    /// Block until an in-memory intent commits.
+    fn settle(&self, token: IntentToken, receipt: &IntentReceipt) {
+        assert_eq!(receipt.token(), token);
+        let completion = receipt
+            .completion()
+            .expect("the in-memory source accepts this intent");
         assert_eq!(
-            self.controls
-                .request_page(PageRequest { token, index, size }),
-            IntentReceipt::Accepted { token }
+            self.runtime.block_on(completion.settled()),
+            IntentState::Committed
         );
-        self.runtime
-            .block_on(self.data.wait_for_revision(|revisions| {
-                revisions.universe > before.universe || revisions.ordering > before.ordering
-            }));
     }
 
     pub fn last_demand(&self) -> Arc<TableViewportDemand<TestColumnKey>> {

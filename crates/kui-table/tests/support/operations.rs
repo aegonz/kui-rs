@@ -49,20 +49,20 @@ pub enum ReceiptBehavior {
 
 fn receipt(behavior: ReceiptBehavior, token: IntentToken) -> IntentReceipt {
     match behavior {
-        ReceiptBehavior::Accept => IntentReceipt::Accepted { token },
-        ReceiptBehavior::Reject => IntentReceipt::Rejected {
+        ReceiptBehavior::Accept => IntentReceipt::committed(token),
+        ReceiptBehavior::Reject => IntentReceipt::rejected(
             token,
-            error: TableDataError::invalid("controlled operation rejected"),
-        },
+            TableDataError::invalid("controlled operation rejected"),
+        ),
         ReceiptBehavior::MismatchedToken => {
             let mismatched = token
                 .get()
                 .checked_add(1)
                 .filter(|value| *value != 0)
                 .unwrap_or(1);
-            IntentReceipt::Accepted {
-                token: IntentToken::new(mismatched).expect("mismatched token is nonzero"),
-            }
+            IntentReceipt::committed(
+                IntentToken::new(mismatched).expect("mismatched token is nonzero"),
+            )
         }
     }
 }
@@ -227,13 +227,11 @@ impl TableDataSource<String, u64, u64> for OperationDataSource {
     }
 
     fn refresh(&self, token: IntentToken) -> IntentReceipt {
-        IntentReceipt::Accepted { token }
+        IntentReceipt::committed(token)
     }
 
     fn retry(&self, request: TableRetryRequest<u64>) -> IntentReceipt {
-        IntentReceipt::Accepted {
-            token: request.token,
-        }
+        IntentReceipt::committed(request.token)
     }
 }
 

@@ -338,13 +338,11 @@ where
     }
 
     fn refresh(&self, token: IntentToken) -> IntentReceipt {
-        IntentReceipt::Accepted { token }
+        IntentReceipt::committed(token)
     }
 
     fn retry(&self, request: TableRetryRequest<ColumnKey>) -> IntentReceipt {
-        IntentReceipt::Accepted {
-            token: request.token,
-        }
+        IntentReceipt::committed(request.token)
     }
 }
 

@@ -518,9 +518,7 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> TableColumnSource<Ce
             .get(slot.get())
             .is_some_and(|overridden| overridden.width == width)
         {
-            return IntentReceipt::Accepted {
-                token: request.token,
-            };
+            return IntentReceipt::committed(request.token);
         }
         let mut revisions = old.revisions;
         revisions.metrics = match checked_next(revisions.metrics, "column metrics revision") {
@@ -588,9 +586,7 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> TableColumnSource<Ce
         self.inner
             .changes
             .publish_after_unlock(TableChangeSet::Columns(change), mutation_guard);
-        IntentReceipt::Accepted {
-            token: request.token,
-        }
+        IntentReceipt::committed(request.token)
     }
 
     fn request_reorder(&self, request: ReorderRequest<ColumnKey>) -> IntentReceipt {
@@ -627,9 +623,7 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> TableColumnSource<Ce
             None => None,
         };
         if request.before.as_ref() == Some(&request.column) {
-            return IntentReceipt::Accepted {
-                token: request.token,
-            };
+            return IntentReceipt::committed(request.token);
         }
         let old_rank = old.index.rank_of(slot);
         let index = match old.index.move_before(slot, before) {
@@ -637,9 +631,7 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> TableColumnSource<Ce
             Err(error) => return rejection(request.token, error),
         };
         if index.rank_of(slot) == old_rank {
-            return IntentReceipt::Accepted {
-                token: request.token,
-            };
+            return IntentReceipt::committed(request.token);
         }
         let mut revisions = old.revisions;
         revisions.order = match checked_next(revisions.order, "column order revision") {
@@ -664,9 +656,7 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> TableColumnSource<Ce
         self.inner
             .changes
             .publish_after_unlock(TableChangeSet::Columns(change), mutation_guard);
-        IntentReceipt::Accepted {
-            token: request.token,
-        }
+        IntentReceipt::committed(request.token)
     }
 
     fn try_submit_measurements(
