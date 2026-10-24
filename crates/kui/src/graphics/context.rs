@@ -11,28 +11,41 @@ use wgpu::{Adapter, Device, Features, Instance, Queue};
 
 use crate::text::TextSystem;
 
-/// Process-wide count of uncaptured wgpu errors seen by the handler
-/// [`GraphicsContext`] installs on its device
-/// ([`install_gpu_error_handlers`]).
+/// The count of uncaptured wgpu errors on one device, kept by the handler
+/// [`install_gpu_error_handlers`] puts on it.
 ///
-/// The unified renderer reads it when a frame begins, and a count that
-/// moved since its last frame makes it drop what it retained for its
-/// boundaries: that frame's encoder may have been rejected, and with it
-/// the copies that fill the retained geometry and the passes that draw
-/// the raster snapshots. The handler must therefore stay installed on
-/// every device a renderer draws with; on a device whose handler was
-/// replaced the count does not move, and a rejected frame's geometry is
-/// replayed as if it had been filled. Tests and debug tooling also read
-/// the count to assert the handler is live.
-static GPU_UNCAPTURED_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// The unified renderer reads the count of the device it draws with when a
+/// frame begins, and a count that moved since its last frame makes it drop
+/// what it retained for its boundaries: that frame's encoder may have been
+/// rejected, and with it the copies that fill the retained geometry and the
+/// passes that draw the raster snapshots. An error on another device leaves
+/// it alone. The handler must therefore stay installed on every device a
+/// renderer draws with; on a device whose handler was replaced the count
+/// does not move, and a rejected frame's geometry is replayed as if it had
+/// been filled.
+///
+/// Clones share one count. A default count is moved by no handler: it is
+/// for a renderer on a device that keeps wgpu's own handler, which panics on
+/// the first uncaptured error, so no frame follows one.
+#[derive(Clone, Debug, Default)]
+pub struct GpuErrorCount(Arc<AtomicU64>);
 
-/// Number of uncaptured wgpu errors observed since process start.
-pub fn gpu_uncaptured_error_count() -> u64 {
-    GPU_UNCAPTURED_ERRORS.load(Ordering::Relaxed)
+impl GpuErrorCount {
+    /// How many uncaptured errors the device has reported since the handler
+    /// that keeps this count was installed.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Count one uncaptured error.
+    fn record(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Replace wgpu's default uncaptured-error and device-lost handlers
-/// (audit C-068).
+/// (audit C-068), and return the count of `device`'s uncaptured errors.
 ///
 /// wgpu 30's default uncaptured-error handler is `panic!`, and this
 /// workspace ships `panic = "abort"` in release — without this hook any
@@ -46,9 +59,18 @@ pub fn gpu_uncaptured_error_count() -> u64 {
 /// requires rebuilding every surface and cache above this layer); it is
 /// logged loudly so the failure is diagnosable rather than a silent
 /// abort.
-pub(crate) fn install_gpu_error_handlers(device: &Device) {
-    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
-        GPU_UNCAPTURED_ERRORS.fetch_add(1, Ordering::Relaxed);
+///
+/// A device has one uncaptured-error handler, so a second call replaces
+/// the first, and the count the first call returned stops moving. Every
+/// renderer on the device must be given the count of the last call:
+/// [`GraphicsContext::new`] calls this once and keeps the count in
+/// [`GraphicsContext::gpu_errors`].
+#[must_use = "every renderer on this device needs the count"]
+pub fn install_gpu_error_handlers(device: &Device) -> GpuErrorCount {
+    let count = GpuErrorCount::default();
+    let sink = count.clone();
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        sink.record();
         tracing::error!(
             target: "kui::gpu",
             %error,
@@ -63,6 +85,7 @@ pub(crate) fn install_gpu_error_handlers(device: &Device) {
             "wgpu device lost — rendering cannot continue on this device"
         );
     }));
+    count
 }
 
 /// Shared graphics context providing GPU access for all windows.
@@ -320,6 +343,15 @@ pub struct GraphicsContext {
     ///
     /// If set, this is used when text doesn't specify an explicit font family.
     pub default_font_family: Option<String>,
+
+    /// The count of uncaptured errors on [`Self::device`], kept by the
+    /// handler [`install_gpu_error_handlers`] put on it.
+    ///
+    /// Every renderer that draws with the device is given a clone: the
+    /// windows' renderers and their devtools screenshotter. A count that
+    /// moved since a renderer's last frame makes it drop what it retained
+    /// for its boundaries.
+    pub gpu_errors: GpuErrorCount,
 }
 
 impl GraphicsContext {
@@ -448,7 +480,7 @@ impl GraphicsContext {
             .await
             .expect("Failed to create device");
 
-        install_gpu_error_handlers(&device);
+        let gpu_errors = install_gpu_error_handlers(&device);
 
         // Create shared text system and load custom fonts
         let mut text_system = TextSystem::new();
@@ -464,6 +496,7 @@ impl GraphicsContext {
             queue: Arc::new(queue),
             text_system: Arc::new(Mutex::new(text_system)),
             default_font_family,
+            gpu_errors,
         }
     }
 }
@@ -472,33 +505,60 @@ impl GraphicsContext {
 mod tests {
     use super::*;
 
+    /// Make `device` report an uncaptured validation error: a buffer larger
+    /// than its `max_buffer_size` limit.
+    fn provoke_a_validation_error(device: &wgpu::Device) {
+        let _oversized = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kui_test_oversized_buffer"),
+            size: device.limits().max_buffer_size + 1,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let _ = device.poll(wgpu::PollType::Poll);
+    }
+
     /// Audit C-068 pin: wgpu 30's default uncaptured-error handler
     /// panics — under `panic = "abort"` any transient GPU validation
     /// error would kill the process. The installed handler must route
-    /// the error into a counter + log instead.
+    /// the error into the device's count + log instead.
     #[test]
     fn uncaptured_gpu_errors_are_counted_not_fatal() {
         let Some(fixture) = crate::render::TestGpuFixture::try_new() else {
             return; // no adapter available (CI) — skip
         };
-        install_gpu_error_handlers(&fixture.device);
+        let errors = install_gpu_error_handlers(&fixture.device);
 
-        let before = gpu_uncaptured_error_count();
-        // Provoke a deterministic validation error: request a buffer
-        // larger than the device's max_buffer_size limit.
-        let _oversized = fixture.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kui_test_oversized_buffer"),
-            size: fixture.device.limits().max_buffer_size + 1,
-            usage: wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: false,
-        });
-        let _ = fixture.device.poll(wgpu::PollType::Poll);
+        provoke_a_validation_error(&fixture.device);
 
         assert!(
-            gpu_uncaptured_error_count() > before,
+            errors.get() > 0,
             "the installed handler must observe the validation error (and \
              reaching this assert at all proves the default panicking \
              handler was replaced)"
+        );
+    }
+
+    /// K4b-m: an error on one device moves that device's count and no
+    /// other. A renderer drops what it retained only for its own device's
+    /// errors.
+    #[test]
+    fn each_device_counts_its_own_uncaptured_errors() {
+        let (Some(first), Some(second)) = (
+            crate::render::TestGpuFixture::try_new(),
+            crate::render::TestGpuFixture::try_new(),
+        ) else {
+            return; // no adapter available (CI) — skip
+        };
+        let first_errors = install_gpu_error_handlers(&first.device);
+        let second_errors = install_gpu_error_handlers(&second.device);
+
+        provoke_a_validation_error(&first.device);
+
+        assert!(first_errors.get() > 0, "the first device counts its error");
+        assert_eq!(
+            second_errors.get(),
+            0,
+            "an error on the first device is not the second device's"
         );
     }
 

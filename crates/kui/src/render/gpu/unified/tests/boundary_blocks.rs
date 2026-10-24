@@ -361,7 +361,7 @@ fn a_population_takes_one_block_per_pipeline_and_one_for_its_indices() {
             (0, 0),
             "{what}: a replay takes nothing and copies nothing"
         );
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -463,7 +463,7 @@ fn every_way_an_entry_is_dropped_returns_all_its_blocks() {
             subject_retained,
             "{route}"
         );
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -620,7 +620,7 @@ fn a_block_that_starts_before_its_slice_did_draws_with_a_negative_base_vertex() 
                     );
                 }
             }
-            assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(errors.get(), 0);
         }
     }
 }
@@ -761,7 +761,7 @@ fn a_recapture_allocates_no_segment_list() {
         );
         end_frame(&mut renderer);
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- Exhaustion part-way through a population ----------
@@ -811,7 +811,7 @@ fn a_population_that_finds_a_buffer_exhausted_part_way_copies_nothing() {
             assert_eq!(renderer.boundary_geometry_cache.len(), 2, "{exhausted}");
         }
         assert_eq!(renderer.boundary_populations, 3, "{exhausted}");
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -869,7 +869,7 @@ fn a_frame_that_found_a_buffer_exhausted_populates_nothing_more() {
         assert_eq!(renderer.boundary_geometry_cache.len(), 3, "{frame}");
     }
     assert_eq!(renderer.boundary_populations, 4);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// One frame of `primitives` into a [`DRIFT_VIEWPORT`] target of its own,
@@ -932,7 +932,7 @@ fn the_frame_after_an_exhausted_one_populates_without_a_finalize() {
         assert_same_frame(&got, &want, frame);
         assert_eq!(renderer.boundary_populations, 1, "{frame}");
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- A buffer that grows part-way through a population ----------
@@ -994,7 +994,7 @@ fn a_buffer_that_grows_part_way_through_a_population_keeps_every_block() {
             buffers.line_aa.capacity_bytes > CAPACITY,
             "{context}: the line buffer grew for the second population"
         );
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -1056,7 +1056,7 @@ fn a_population_a_buffer_grew_for_teaches_the_gate_nothing() {
         (sampled, capacity),
         "the next one fits the grown buffer: a sample again"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// The gate's clock is read around a population's work only for a
@@ -1113,7 +1113,7 @@ fn the_clock_is_read_around_a_population_s_work_only_for_a_sample() {
         reads, 2,
         "not handed to the gate: gated, and timed no further than the taking of its blocks"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- A cacheable body tessellates to geometry batches only ----------

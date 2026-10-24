@@ -971,6 +971,7 @@ fn pipeline_classifier_matches_tessellation_target_for_every_variant() {
         TextureFormat::Rgba8UnormSrgb,
         text_system,
         &crate::render::ShaderRegistry::new(),
+        crate::graphics::GpuErrorCount::default(),
     );
 
     for (name, prim) in cross_check_cases() {
@@ -1126,6 +1127,7 @@ fn text_only_boundary_promotes_with_text_aware_paint_bounds() {
         TextureFormat::Rgba8UnormSrgb,
         text_system,
         &crate::render::ShaderRegistry::new(),
+        crate::graphics::GpuErrorCount::default(),
     );
 
     let mut text = TextPrimitive::new("1,234.56", crate::layout::Point::new(20.0, 20.0));
@@ -1230,6 +1232,7 @@ fn clip_wrapped_boundary_slice_replays_retained_geometry_with_clip_scissor() {
         TextureFormat::Rgba8UnormSrgb,
         text_system,
         &crate::render::ShaderRegistry::new(),
+        crate::graphics::GpuErrorCount::default(),
     );
 
     // The pop_clip wrapper shape: content overflows the 100x50 clip.
@@ -1331,41 +1334,31 @@ fn clip_wrapped_boundary_slice_replays_retained_geometry_with_clip_scissor() {
 
 // ---------- audit C-020 regression: scissors must stay inside the pass attachment ----------
 
-/// Build a renderer on the fixture device with a device-local
-/// uncaptured-error counter installed.
+/// Build a renderer on the fixture device with the production error handler
+/// installed ([`crate::graphics::install_gpu_error_handlers`]: count, log,
+/// continue), and return the device's count.
 ///
-/// The counter is device-local rather than the process-wide
-/// [`crate::graphics::gpu_uncaptured_error_count`] seam because the
-/// C-068 pin test (`graphics::context`) deliberately fires an
-/// uncaptured error in this same test process — an equality assertion
-/// against the global counter would race with it under the parallel
-/// test runner. The handler shape matches the production v0.22.5
-/// log-and-degrade handler: count, log, continue.
+/// The count is the fixture device's own, so the C-068 pin tests
+/// (`graphics::context`), which fire uncaptured errors on devices of their
+/// own in this same test process, never move it.
 ///
-/// The renderer reads that counter where a window's reads the process-wide
-/// one: an error the device reports makes its next frame drop what it
-/// retained. A device has one handler, so the renderer built here last is
-/// the one whose counter the device's errors reach.
+/// The renderer reads that count as a window's renderer reads its device's:
+/// an error the device reports makes its next frame drop what it retained.
+/// A device has one handler, so the renderer built here last is the one
+/// whose count the device's errors reach.
 fn renderer_with_error_counter(
     fixture: &test_gpu_fixture::TestGpuFixture,
-) -> (UnifiedRenderer, Arc<std::sync::atomic::AtomicU64>) {
-    let errors = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let sink = Arc::clone(&errors);
-    fixture
-        .device
-        .on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            sink.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("uncaptured wgpu error: {error}");
-        }));
+) -> (UnifiedRenderer, crate::graphics::GpuErrorCount) {
+    let errors = crate::graphics::install_gpu_error_handlers(&fixture.device);
     let text_system = Arc::new(Mutex::new(TextSystem::new()));
-    let mut renderer = UnifiedRenderer::new(
+    let renderer = UnifiedRenderer::new(
         Arc::clone(&fixture.device),
         Arc::clone(&fixture.queue),
         TextureFormat::Rgba8UnormSrgb,
         text_system,
         &crate::render::ShaderRegistry::new(),
+        errors.clone(),
     );
-    renderer.gpu_errors_for_test = Some(Arc::clone(&errors));
     (renderer, errors)
 }
 
@@ -1530,7 +1523,7 @@ fn promoted_clipped_boundary_capture_pass_keeps_scissors_inside_snapshot_target(
          snapshot the zero-error assertion below is vacuous",
     );
     assert_eq!(
-        errors.load(std::sync::atomic::Ordering::Relaxed),
+        errors.get(),
         0,
         "the raster capture pass must clamp viewport-space segment \
          scissors to the snapshot attachment; every escaped scissor \
@@ -1581,7 +1574,7 @@ fn retained_boundary_replay_to_smaller_target_keeps_scissors_inside_attachment()
         "the baseline frames retained the boundary's geometry",
     );
     assert_eq!(
-        errors.load(std::sync::atomic::Ordering::Relaxed),
+        errors.get(),
         0,
         "baseline frames at matched viewport/attachment sizes must be clean",
     );
@@ -1600,7 +1593,7 @@ fn retained_boundary_replay_to_smaller_target_keeps_scissors_inside_attachment()
         viewport,
     );
     assert_eq!(
-        errors.load(std::sync::atomic::Ordering::Relaxed),
+        errors.get(),
         0,
         "replaying retained boundary geometry to a smaller attachment \
          must clamp scissors at encode time instead of failing \
@@ -1737,6 +1730,7 @@ fn a_boundary_recaptured_in_a_skipped_frame_is_not_replayed_from_stale_geometry(
         TextureFormat::Rgba8UnormSrgb,
         text_system,
         &crate::render::ShaderRegistry::new(),
+        crate::graphics::GpuErrorCount::default(),
     );
 
     let recaptured_id = ElementId::next_unique();
@@ -1907,7 +1901,7 @@ fn a_hit_of_a_capture_the_renderer_never_saw_draws_the_new_geometry() {
     );
     assert_eq!(body_spots(&rgba), (Paint::Neither, Paint::Blue));
     assert_eq!(boundary_slots(&renderer, id), slots);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-1 route (c), PF-2: the compositor skips a frame whose damage is
@@ -1954,7 +1948,7 @@ fn a_boundary_recaptured_inline_in_a_skipped_frame_draws_the_new_geometry() {
         (Paint::Neither, Paint::Blue),
         "two skipped frames hid the re-capture; the capture id did not"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A boundary child for the end-to-end tests: one 40x40 red rect at the
@@ -2067,7 +2061,7 @@ fn a_boundary_recaptured_inside_a_blur_is_drawn_where_it_moved_to() {
             "frame {frame} after the move"
         );
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A boundary child whose rect carries a transform of its own: a 10x10
@@ -2185,7 +2179,7 @@ fn a_boundary_under_an_animated_scale_is_drawn_at_the_current_scale() {
                 );
             }
         }
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -2321,7 +2315,7 @@ fn a_stale_capture_is_not_replayed_while_its_repopulation_is_deferred() {
             "frame {frame}: the stale entry is gone and nothing replaced it"
         );
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-1, the raster-promotion path: a promoted boundary is composited from
@@ -2375,7 +2369,7 @@ fn a_promoted_boundary_does_not_composite_another_captures_snapshot() {
     let entry = &renderer.boundary_geometry_cache[&id];
     assert!(!entry.raster_promoted);
     assert_eq!(entry.consecutive_cache_hits, 0, "promotion starts over");
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-1: a raster capture job copies the segments of the capture that
@@ -2419,7 +2413,7 @@ fn a_raster_capture_job_of_another_capture_is_dropped() {
     );
     assert!(!renderer.boundary_geometry_cache[&id].raster_promoted);
     assert!(renderer.scratch_boundary_raster_capture_jobs.is_empty());
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// MR-07 (V1-D18): a first cache-hit frame whose population would overrun
@@ -2444,6 +2438,7 @@ fn over_budget_boundary_population_renders_uncached_then_populates_later() {
         TextureFormat::Rgba8UnormSrgb,
         text_system,
         &crate::render::ShaderRegistry::new(),
+        crate::graphics::GpuErrorCount::default(),
     );
     let primitives = vec![Primitive::filled_rect(
         crate::layout::Rect::from_xywh(0.0, 0.0, 80.0, 40.0),
@@ -2775,7 +2770,7 @@ fn four_thousand_rects_populate_at_both_refresh_rates() {
             "{rate}: 4,000 rects fit the {budget:?} budget"
         );
         assert_eq!(retained_upload(&renderer, slice.boundary_id).0, 1);
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -2848,7 +2843,7 @@ fn the_heavy_chart_scene_populates_at_both_refresh_rates() {
             retained_after(&mut renderer, budget - estimate + Duration::from_nanos(1)).is_none(),
             "{rate}: the frame had a nanosecond less than the estimate of {estimate:?} left"
         );
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -2971,7 +2966,7 @@ fn the_heavy_chart_scene_is_retained_by_the_first_frame_it_fits_and_replayed_aft
             }
         }
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-12: the gate is asked about exactly what the population retains, the
@@ -3056,7 +3051,7 @@ fn a_population_is_gated_on_exactly_the_segments_it_retains() {
             .contains_key(&slice.boundary_id),
         "the estimate of {estimate:?} fits a budget of exactly that"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// V1-D18: the gate's cost model learns from the populations it admits, and
@@ -3135,7 +3130,7 @@ fn an_admitted_population_teaches_each_term_its_share() {
             "{what}: a replay is not a population"
         );
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-12: a deferred population retained nothing, so there is no cost to
@@ -3274,7 +3269,7 @@ fn a_body_that_tessellates_to_nothing_keeps_its_entry_and_teaches_nothing() {
             "frame {frame}: an upload of nothing is not a sample"
         );
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// V1-D18: a frame that is handed no render stage start runs its budget from
@@ -3682,7 +3677,7 @@ fn a_populated_drifting_boundary_replays_at_its_current_position() {
             slots,
             "{count} rects: the drifted frame replayed the geometry retained at rest"
         );
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -3725,7 +3720,7 @@ fn a_deferred_drifting_boundary_is_drawn_at_its_current_position() {
         "the population stayed deferred"
     );
     assert_eq!(drift_spots(&rgba), (Paint::Neither, Paint::Red));
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// The frame that populates a boundary draws it from the freshly tessellated
@@ -3773,7 +3768,7 @@ fn a_boundary_populated_while_drifting_is_drawn_at_its_current_position() {
             (Paint::Neither, Paint::Red),
             "{count} rects, the replay"
         );
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -3853,7 +3848,7 @@ fn a_deferred_drifting_boundary_moves_every_geometry_pipeline() {
             "{pipeline}"
         );
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// Slices drawn uncached back to back share a pipeline, so nothing but the
@@ -3900,7 +3895,7 @@ fn deferred_boundaries_drawn_back_to_back_each_keep_their_own_delta() {
     assert_eq!(row(15), [Paint::Red, Paint::Neither, Paint::Neither]);
     assert_eq!(row(50), [Paint::Neither, Paint::Neither, Paint::Blue]);
     assert_eq!(row(85), [Paint::Neither, Paint::Red, Paint::Neither]);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A boundary whose body holds a group is never geometry-cached: it is drawn
@@ -3960,7 +3955,7 @@ fn an_uncacheable_drifting_boundary_is_drawn_at_its_current_position() {
         Paint::Neither,
         "the clip moved with the content it cuts"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- PF-10: slices drawn in one frame do not leak state into each other ----------
@@ -4054,7 +4049,7 @@ fn a_resting_slice_drawn_after_a_drifting_one_is_not_moved_by_its_offset() {
         );
         assert_no_slice_state_survives_the_frame(&renderer, "after the frame");
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-10 (M2, M3): a drifting plain slice, then a drifting slice whose
@@ -4119,7 +4114,7 @@ fn a_drifting_group_slice_after_a_drifting_plain_slice_moves_by_its_own_delta() 
             }
             assert_no_slice_state_survives_the_frame(&renderer, label);
         }
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -4189,7 +4184,7 @@ fn an_uncacheable_drifting_boundary_moves_a_scaled_rect_on_the_world_side() {
         (Paint::Neither, Paint::Blue),
         "the doubled rect beside the group moved by the delta"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-10: the budget clock is read again for every slice. A population
@@ -4426,7 +4421,7 @@ fn a_population_s_sample_is_its_split_its_preparation_and_the_recording_of_its_c
         Some((two_rects, Duration::from_micros(9 + 3 + 2))),
         "the same of a population that split a batch"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A population is a sample once its copies are recorded, and not before:
@@ -4478,7 +4473,7 @@ fn a_population_whose_copies_are_never_recorded_is_no_sample() {
         renderer.population_gate.last_sample().is_some(),
         "the frame that recorded the copies is the sample"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- PF-11: a frame that draws nothing leaves no uniform override behind ----------
@@ -4545,7 +4540,7 @@ fn a_frame_that_draws_nothing_leaves_no_uniform_override_for_the_next() {
         "the rect is drawn 100 px to the right in this frame's viewport"
     );
     assert_eq!(left_behind, 0, "the empty frame's override outlived it");
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- PF-9: adjacent slices each keep their retained geometry ----------
@@ -4600,7 +4595,7 @@ fn adjacent_slices_populated_in_one_frame_each_retain_their_geometry() {
             "frame {frame}: each retains its own geometry"
         );
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- Every path that draws a boundary slice shows the same pixels ----------
@@ -4880,12 +4875,8 @@ fn check_table_row(
         renderer.set_population_budget(budget);
         (renderer, errors)
     };
-    let no_gpu_errors = |errors: &std::sync::atomic::AtomicU64, path: &str| {
-        assert_eq!(
-            errors.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "{row}: {path}"
-        );
+    let no_gpu_errors = |errors: &crate::graphics::GpuErrorCount, path: &str| {
+        assert_eq!(errors.get(), 0, "{row}: {path}");
     };
 
     // Room to populate: the first frame populates what it can retain, and
@@ -5191,6 +5182,7 @@ fn reference_renderer(fixture: &test_gpu_fixture::TestGpuFixture) -> UnifiedRend
         TextureFormat::Rgba8UnormSrgb,
         Arc::new(Mutex::new(TextSystem::new())),
         &crate::render::ShaderRegistry::new(),
+        crate::graphics::GpuErrorCount::default(),
     )
 }
 
@@ -5201,7 +5193,7 @@ struct SquaresScene {
     boundary: crate::composites::RepaintBoundaryElement,
     renderer: UnifiedRenderer,
     reference: UnifiedRenderer,
-    errors: Arc<std::sync::atomic::AtomicU64>,
+    errors: crate::graphics::GpuErrorCount,
 }
 
 /// What one frame of a [`SquaresScene`] recorded, drew and left retained.
@@ -5283,11 +5275,7 @@ impl SquaresScene {
     }
 
     fn assert_no_gpu_errors(&self, context: &str) {
-        assert_eq!(
-            self.errors.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "{context}"
-        );
+        assert_eq!(self.errors.get(), 0, "{context}");
     }
 }
 
@@ -5734,7 +5722,7 @@ struct WindowScene {
     child_x: f32,
     renderer: UnifiedRenderer,
     reference: UnifiedRenderer,
-    errors: Arc<std::sync::atomic::AtomicU64>,
+    errors: crate::graphics::GpuErrorCount,
 }
 
 /// What one frame of a [`WindowScene`] recorded and drew.
@@ -5837,11 +5825,7 @@ impl WindowScene {
     }
 
     fn assert_no_gpu_errors(&self, context: &str) {
-        assert_eq!(
-            self.errors.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "{context}"
-        );
+        assert_eq!(self.errors.get(), 0, "{context}");
     }
 }
 
@@ -6120,11 +6104,7 @@ fn a_boundary_too_large_for_a_snapshot_is_not_promoted() {
                 "{label}: no capture job is left queued"
             );
             assert_eq!(renderer.boundary_populations, 1, "{label}");
-            assert_eq!(
-                errors.load(std::sync::atomic::Ordering::Relaxed),
-                0,
-                "{label}"
-            );
+            assert_eq!(errors.get(), 0, "{label}");
         }
     }
 }
@@ -6217,11 +6197,7 @@ fn a_boundary_too_large_for_a_snapshot_is_measured_once() {
         );
         assert_eq!(renderer.boundary_raster_captures, 0, "{label}");
         assert_eq!(renderer.boundary_populations, 1, "{label}");
-        assert_eq!(
-            errors.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "{label}"
-        );
+        assert_eq!(errors.get(), 0, "{label}");
     }
 }
 
@@ -6323,7 +6299,7 @@ fn a_boundary_promoted_while_displaced_is_composited_where_it_is() {
              geometry's reach past them on each side"
         );
         assert_eq!(renderer.boundary_populations, 1, "{label}");
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -6442,7 +6418,7 @@ fn a_boundary_promoted_while_displaced_is_composited_where_it_is_at_scale_two() 
              the geometry's reach past them on each side"
         );
         assert_eq!(renderer.boundary_populations, 1, "{label}");
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -6540,7 +6516,7 @@ fn a_cache_version_drift_returns_the_retained_slots() {
         capacities,
         "no buffer had to grow"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// PF-23, where the leak ends: with the buffers at their maximum size and
@@ -6577,7 +6553,7 @@ fn a_cache_version_drift_frees_full_buffers_for_the_next_population() {
         );
     }
     assert_eq!(renderer.boundary_populations, 4);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- PF-24: a raster capture job goes with the frame that queued it ----------
@@ -6690,7 +6666,7 @@ fn a_raster_capture_job_does_not_outlive_a_frame_without_a_main_pass() {
         !entry.raster_promoted && !renderer.boundary_raster_cache.contains(id),
         "no snapshot was made from the segments of the entry before this one"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// The other job a boundary queues for the main pass: a promoted boundary's
@@ -6757,7 +6733,7 @@ fn a_raster_composite_job_does_not_outlive_a_frame_without_a_main_pass() {
         renderer.scratch_boundary_raster_composite_jobs.is_empty(),
         "the job went with the frame that could not draw it"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- A raster capture job goes with the entry it copied ----------
@@ -6855,7 +6831,7 @@ fn a_raster_capture_job_does_not_outlive_the_entry_it_copied() {
         "promoted: the last frame was composited"
     );
     assert_eq!(renderer.boundary_populations, 2);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- PF-25: exhausting the boundary buffers drops the raster snapshots too ----------
@@ -6912,7 +6888,7 @@ fn exhausting_the_boundary_buffers_drops_the_raster_snapshots_too() {
         0,
         "and the snapshots made from them"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- A raster snapshot is composited only over the body it was made from ----------
@@ -7409,7 +7385,7 @@ fn a_culled_hit_of_another_capture_does_not_keep_the_entry() {
         "and its slots went back"
     );
     assert_eq!(renderer.boundary_populations, 1);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- The text seam kui-test's oracle draws text through ----------

@@ -516,6 +516,7 @@ impl WindowTask {
                         Arc::clone(&gpu.queue),
                         Arc::clone(&gpu.text_system),
                         &gpu.shader_registry,
+                        gpu.gpu_errors.clone(),
                     ));
                 }
                 // Reading the current frame off the present cycle is

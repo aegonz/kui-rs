@@ -1,19 +1,19 @@
-//! A GPU error that went uncaptured makes the renderer's next frame drop
-//! what it retained for its boundaries.
+//! A GPU error on another device leaves the harness's renderer replaying
+//! what it retained.
 //!
 //! A device that finds one command of a frame's encoder invalid runs none of
 //! them, the copies that fill a population's blocks among them, and reports
 //! it to its error handler. The renderer cannot ask whether an encoder ran.
-//! It reads the count the handler of `kui::graphics::GraphicsContext` keeps
-//! for the whole process, and a count that moved since its last frame makes
-//! it drop every boundary's retained geometry and raster snapshot: the frame
-//! draws them uncached and retains them again.
+//! It reads the count of uncaptured errors on its own device, and a count
+//! that moved since its last frame makes it drop every boundary's retained
+//! geometry and raster snapshot.
 //!
-//! The renderer's own tests reject the encoder of a frame and compare the
-//! pixels, with a count of their own in place of the process's. This test
-//! moves the count a window's renderer reads. It is the only test of its
-//! binary, so no other test's device adds to that count, or to the
-//! process-wide render metrics its frames are told apart by.
+//! An error on another device says nothing about this renderer's encoders.
+//! This test makes another `kui::graphics::GraphicsContext`'s device report
+//! one while the harness's renderer has a boundary retained, and holds that
+//! the renderer's next frames still replay it. The renderer's own tests
+//! reject the encoder of one of its frames and compare the pixels
+//! (`renderer_with_error_counter` in kui's unified renderer tests).
 
 use kui::component::layout::HStack;
 use kui::component::primitives::RectView;
@@ -38,14 +38,16 @@ fn red_and_blue_row() -> impl View {
     .spacing(60.0)
 }
 
-/// Make a device report an error to the handler `GraphicsContext` installs:
-/// an encoder with a render pass that has no attachment, which the device
-/// rejects when the encoder is finished and submitted.
-fn report_a_gpu_error() {
+/// Make another device report an error to the handler `GraphicsContext`
+/// installs on it: an encoder with a render pass that has no attachment,
+/// which the device rejects when the encoder is finished and submitted.
+/// Returns how many errors that device reported.
+fn report_a_gpu_error() -> u64 {
     let gpu = pollster::block_on(kui::graphics::GraphicsContext::new(Vec::new(), None));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     drop(encoder.begin_render_pass(&Default::default()));
     gpu.queue.submit(std::iter::once(encoder.finish()));
+    gpu.gpu_errors.get()
 }
 
 /// Render frames until one draws the boundary from what was retained, and
@@ -67,7 +69,7 @@ fn frames_until_one_replays(frame: &mut impl FnMut(&str) -> u64, when: &str) -> 
 }
 
 #[test]
-fn a_gpu_error_makes_the_next_frame_draw_its_boundaries_uncached() {
+fn a_gpu_error_on_another_device_leaves_the_harness_replaying() {
     const WINDOW: (f32, f32) = (300.0, 100.0);
 
     let mut bare = kui_test::Harness::builder()
@@ -115,24 +117,17 @@ fn a_gpu_error_makes_the_next_frame_draw_its_boundaries_uncached() {
         assert_eq!(frame("retained"), OUTSIDE, "replay {replay}");
     }
 
-    let errors = kui::graphics::gpu_uncaptured_error_count();
-    report_a_gpu_error();
-    let reported = kui::graphics::gpu_uncaptured_error_count();
     assert!(
-        reported > errors,
-        "the device reported the encoder it rejected"
+        report_a_gpu_error() > 0,
+        "the other device reported the encoder it rejected"
     );
 
-    assert!(
-        frames_until_one_replays(&mut frame, "after the error") >= 1,
-        "the frame after the error draws the whole row: what was retained is dropped"
-    );
-    for replay in 1..3 {
-        assert_eq!(frame("retained again"), OUTSIDE, "replay {replay}");
+    for replay in 1..4 {
+        assert_eq!(
+            frame("after another device's error"),
+            OUTSIDE,
+            "replay {replay}: the harness's renderer counts its own device's \
+             errors, and its device reported none"
+        );
     }
-    assert_eq!(
-        kui::graphics::gpu_uncaptured_error_count(),
-        reported,
-        "the frames themselves reported none"
-    );
 }

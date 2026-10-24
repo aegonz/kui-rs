@@ -91,6 +91,7 @@ fn gpu() -> Gpu {
         wgpu::TextureFormat::Rgba8UnormSrgb,
         Arc::new(Mutex::new(TextSystem::new())),
         &ShaderRegistry::new(),
+        kui::graphics::GpuErrorCount::default(),
     );
     Gpu {
         device,

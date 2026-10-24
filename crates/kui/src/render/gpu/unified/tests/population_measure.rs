@@ -383,7 +383,7 @@ fn frames_measure() {
                 summary(&mut populating_submitted)
             );
         }
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 
@@ -507,7 +507,7 @@ fn preparation_measure() {
             println!("  recording the copies  {}", summary(&mut recorded));
         }
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A populating frame and the first hit after it, with 200 kB of unrelated
@@ -620,7 +620,7 @@ fn surrounded_measure() {
         println!("  frame, first hit  {}", summary(&mut first_hit));
         println!("  gate sample       {}", summary(&mut gate_sample));
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// What the gate is told each of a renderer's first populations took, in
@@ -674,7 +674,7 @@ fn cold_start_measure() {
         }
         println!("  populations  1 to 30  {}", summary(&mut samples[..30]));
         println!("  populations 31 to 60  {}", summary(&mut samples[30..]));
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
 }
 

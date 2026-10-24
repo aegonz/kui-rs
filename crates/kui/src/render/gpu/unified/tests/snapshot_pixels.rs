@@ -193,7 +193,7 @@ fn a_snapshot_is_composited_only_where_its_texels_are_the_frame_s_pixels() {
             "{what}: the snapshot the third replay made, kept through the moves"
         );
         assert_eq!(renderer.boundary_populations, 1, "{what}");
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -258,7 +258,7 @@ fn at_scale_two_a_snapshot_is_composited_after_a_move_by_half_a_logical_pixel() 
         );
     }
     assert_eq!(renderer.boundary_populations, 1);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A red path of two segments, stroked 3 px wide, `(dx, dy)` from where the
@@ -379,7 +379,7 @@ fn a_snapshot_holds_what_its_body_draws_past_its_paint_bounds() {
                 }
             }
             assert_eq!(renderer.boundary_populations, 1, "{what} at {scale}x");
-            assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(errors.get(), 0);
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -449,7 +449,7 @@ fn a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on() {
             }
         }
         assert_eq!(renderer.boundary_populations, 1, "at {scale}x");
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -545,7 +545,7 @@ fn a_snapshot_of_a_rounded_rect_is_composited_only_an_even_number_of_pixels_away
         }
         assert_eq!(renderer.boundary_populations, 1, "at {scale}x");
         assert_eq!(renderer.boundary_raster_captures, 1, "at {scale}x");
-        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(errors.get(), 0);
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -624,7 +624,7 @@ fn a_boundary_whose_snapshot_was_evicted_replays_its_geometry() {
         "no new snapshot is captured"
     );
     assert_eq!(renderer.boundary_populations, 3);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// `raster_composites` counts the batches the main passes composited from a
@@ -647,7 +647,7 @@ fn raster_composites_counts_the_snapshot_composites_the_main_passes_drew() {
         counts.push((after - before, after));
     }
     assert_eq!(counts, [(0, 0), (0, 0), (0, 0), (0, 0), (1, 1), (1, 2)]);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A composite is counted when a main pass receives its batch, not when it
@@ -695,7 +695,7 @@ fn raster_composites_counts_nothing_for_a_frame_without_a_main_pass() {
         "the frame without a main pass dropped the job"
     );
     assert_eq!(renderer.raster_composites(), 1);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// [`render_drift_frame`] with `damage`: the main passes draw only inside the
@@ -775,5 +775,5 @@ fn raster_composites_counts_a_composite_the_damage_leaves_undrawn() {
         "the damaged frame drew none of it"
     );
     assert_eq!(renderer.raster_composites(), 2);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }

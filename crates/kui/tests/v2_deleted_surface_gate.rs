@@ -375,6 +375,18 @@ const DELETED: &[(&str, &str)] = &[
         "GPU_15",
         "oracle OR3: GPU-15 is fixed; its fixtures list no known defect",
     ),
+    (
+        "gpu_uncaptured_error_count",
+        "oracle OR4: read GraphicsContext::gpu_errors, the device's own count",
+    ),
+    (
+        "GPU_UNCAPTURED_ERRORS",
+        "oracle OR4: GPU errors are counted per device (GpuErrorCount)",
+    ),
+    (
+        "gpu_errors_for_test",
+        "oracle OR4: UnifiedRenderer::new takes the device's GpuErrorCount",
+    ),
     // tables plan (one group; later tables PRs append under their own
     // sub-comment at the end of this group).
     // TB1 (EXT-09): supersession settles the completion, and the in-memory
