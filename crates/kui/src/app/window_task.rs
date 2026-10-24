@@ -1919,4 +1919,38 @@ mod tests {
             }
         }
     }
+
+    /// H-5: the loop keeps an event batch's storage for the next batch, so
+    /// a batch that fits in it allocates nothing.
+    #[test]
+    fn an_event_batch_drains_into_the_last_batch_storage() {
+        fn batch(rig: &mut Rig) {
+            let events = rig.events.as_ref().expect("the rig's sender");
+            for _ in 0..2 {
+                // Not coalesced: both reach the batch's storage.
+                events
+                    .send(WindowEvent::Occluded { occluded: false })
+                    .expect("admitted");
+            }
+            assert!(rig.wake.take_channels().contains(WakeReason::EVENT));
+            let first = rig.task.event_rx.try_recv().expect("an event is queued");
+            rig.task.process_event_batch(first, Instant::now());
+        }
+        let mut rig = Rig::new();
+        batch(&mut rig);
+        let kept = (
+            rig.task.event_batch.as_ptr(),
+            rig.task.event_batch.capacity(),
+        );
+        assert!(kept.1 >= 2, "the batch's storage is kept for the next one");
+        batch(&mut rig);
+        assert_eq!(
+            (
+                rig.task.event_batch.as_ptr(),
+                rig.task.event_batch.capacity()
+            ),
+            kept,
+            "the next batch drained into the same storage"
+        );
+    }
 }
