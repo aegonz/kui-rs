@@ -588,6 +588,29 @@ pub struct TableDemandLease<ColumnKey> {
     slot: Arc<DemandSlot<ColumnKey>>,
 }
 
+/// A reference to one published demand state, held by internal benchmarks.
+///
+/// Each publish retires the lease's previous state. The publishing thread and
+/// a source relay that observed that state on a worker release their
+/// references in either order, and whichever is last frees the state on its
+/// own thread. A benchmark that holds this pin across its measured frame
+/// keeps that free out of the frame.
+#[cfg(feature = "bench-internals")]
+#[must_use = "dropping the pin releases the demand state at once"]
+pub struct TableDemandPin {
+    _state: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[cfg(feature = "bench-internals")]
+impl<ColumnKey: TableKey> TableDemandLease<ColumnKey> {
+    /// Pin the state this lease published last.
+    pub(crate) fn pin_current_for_bench(&self) -> TableDemandPin {
+        TableDemandPin {
+            _state: self.slot.state.load_full(),
+        }
+    }
+}
+
 /// Create the public producer/consumer pair used by third-party table data
 /// sources. The lease is UI-owned and the receiver is source-worker-owned.
 ///
@@ -772,6 +795,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn a_bench_pin_keeps_the_retired_demand_alive_until_it_drops() {
+        let (lease, receiver) = table_demand_channel(TableDemandRetentionPolicy::Unbounded);
+        lease.publish(demand(1)).unwrap();
+        let first = Arc::downgrade(&receiver.latest().unwrap());
+        let pin = lease.pin_current_for_bench();
+
+        lease.publish(demand(2)).unwrap();
+        assert_eq!(receiver.latest().unwrap().epoch(), 2);
+        assert!(first.upgrade().is_some());
+
+        drop(pin);
+        assert!(first.upgrade().is_none());
     }
 
     #[test]

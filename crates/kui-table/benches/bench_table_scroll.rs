@@ -20,12 +20,12 @@ use kui::lifecycle::RuntimeContext;
 use kui_table::{
     ColumnCapabilities, ColumnResizeBounds, ColumnWidth, DataRevisions, InMemoryTableColumnSource,
     IntentToken, JitterSource, LoadedTile, PatternedTableColumnClass, PatternedTableColumnSource,
-    PreparedTileCompletion, ReorderRequest, ResizeRequest, RowHeight, SelectionRevisions,
-    SyntheticTableColumnSource, SyntheticTableDataSource, Table, TableClock, TableColumnDescriptor,
-    TableColumnSnapshot, TableColumnSource, TableDataError, TableDataSource, TableDelayFuture,
-    TableDiagnosticsSnapshot, TableElement, TableLoadState, TableSelectionController,
-    TableTileLoader, TileLoadFuture, TileRequest, TileRequestBatch, TileShape, TiledSourceConfig,
-    TiledTableDataSource,
+    ReorderRequest, ResizeRequest, RowHeight, SelectionRevisions, SyntheticTableColumnSource,
+    SyntheticTableDataSource, Table, TableClock, TableColumnDescriptor, TableColumnSnapshot,
+    TableColumnSource, TableDataError, TableDataSnapshot, TableDataSource, TableDelayFuture,
+    TableDemandPin, TableDiagnosticsSnapshot, TableElement, TableLoadState,
+    TableSelectionController, TableTileLoader, TileCompletionGate, TileLoadFuture, TileRequest,
+    TileRequestBatch, TileShape, TiledSourceConfig, TiledTableDataSource,
 };
 use kui_test::Harness;
 use tokio::sync::{mpsc, oneshot};
@@ -432,7 +432,20 @@ struct TiledBenchHarness {
     source: Arc<TiledTableDataSource<String, u64, u64>>,
     starts: mpsc::Receiver<PendingTileBatch>,
     table: TableBenchHarness,
-    prepared: Option<PreparedTileCompletion>,
+    /// Holds each real completion before validation until the measured
+    /// publication releases it. It is allocated once with the source, so the
+    /// handshake allocates and frees nothing per publication.
+    completion_gate: TileCompletionGate,
+    prepared: bool,
+    /// The snapshot the prepared publication retires. The Table and the tile
+    /// worker both release it during the measured publication, in either
+    /// order, and whichever releases it last frees it on its own thread.
+    /// Holding it until the next Prepare keeps that free out of the sample.
+    retired_snapshot: Option<Arc<dyn TableDataSnapshot<String, u64, u64>>>,
+    /// The demand state the measured frame's demand publish retires. The
+    /// Table and the source's demand relay release it in either order, so it
+    /// is held until the next Prepare for the same reason.
+    retired_demand: Option<TableDemandPin>,
     next_row: u64,
     publication_before: Option<TilePublicationBefore>,
     validated_publications: u64,
@@ -502,6 +515,7 @@ impl TiledBenchHarness {
             });
         use_production_accessibility_state(&mut harness);
         harness.pump();
+        let completion_gate = source.tile_completion_gate();
         Self {
             runtime,
             source,
@@ -510,7 +524,10 @@ impl TiledBenchHarness {
                 harness,
                 root_factory_runs,
             },
-            prepared: None,
+            completion_gate,
+            prepared: false,
+            retired_snapshot: None,
+            retired_demand: None,
             next_row: 0,
             publication_before: None,
             validated_publications: 0,
@@ -549,8 +566,10 @@ impl TiledBenchHarness {
     }
 
     fn prepare(&mut self) {
+        self.retired_snapshot = None;
+        self.retired_demand = None;
         self.validate_last_publication();
-        assert!(self.prepared.is_none());
+        assert!(!self.prepared);
         // Forward the previous measured frame's demand before this iteration
         // publishes the next epoch.
         self.wait_for_demand_relay();
@@ -581,10 +600,7 @@ impl TiledBenchHarness {
         // Forward this frame's demand before the measured completion frame
         // publishes the next epoch.
         self.wait_for_demand_relay();
-        let mut prepared = self
-            .runtime
-            .block_on(self.source.prepare_next_tile_completion())
-            .unwrap();
+        self.completion_gate.arm().unwrap();
         let tiles = pending
             .batch
             .requests
@@ -596,23 +612,25 @@ impl TiledBenchHarness {
             "benchmark tile worker must retain its response receiver",
         );
         self.runtime
-            .block_on(prepared.wait_until_prepared())
+            .block_on(self.completion_gate.wait_until_prepared())
             .unwrap();
         self.publication_before = Some(TilePublicationBefore {
             table: grid_snapshot(&mut self.table.harness).table,
             revisions: self.source.snapshot().revisions(),
             completion_steps: self.source.diagnostics().completion_steps,
         });
-        self.prepared = Some(prepared);
+        self.prepared = true;
+        self.retired_snapshot = Some(self.source.snapshot());
+        self.retired_demand = Some(table_published_demand_pin(&mut self.table.harness));
     }
 
     fn publish(&mut self) {
-        let Some(prepared) = self.prepared.take() else {
+        if !std::mem::take(&mut self.prepared) {
             return;
-        };
+        }
         let _ = self
             .runtime
-            .block_on(prepared.publish_prepared_completion_and_wait());
+            .block_on(self.completion_gate.publish_and_wait());
         // Completion validation, snapshot publication, and dirty delivery are
         // now settled; one production-equivalent Table frame consumes them.
         self.table.harness.pump();
@@ -622,7 +640,7 @@ impl TiledBenchHarness {
         let Some(before) = self.publication_before.take() else {
             return;
         };
-        assert!(self.prepared.is_none());
+        assert!(!self.prepared);
         let diagnostics = self.source.diagnostics();
         let completion_steps = diagnostics
             .completion_steps
@@ -678,7 +696,7 @@ impl TiledBenchHarness {
 
     fn reset_publication_observations(&mut self) {
         assert!(self.publication_before.is_none());
-        assert!(self.prepared.is_none());
+        assert!(!self.prepared);
         self.validated_publications = 0;
         self.intersecting_reconciles = 0;
     }
@@ -809,6 +827,18 @@ fn table_published_demand_epoch(harness: &mut Harness) -> u64 {
     find_table(root)
         .expect("benchmark tree contains a Table")
         .published_demand_epoch()
+}
+
+fn table_published_demand_pin(harness: &mut Harness) -> TableDemandPin {
+    let root = harness
+        .container_mut()
+        .reconciler()
+        .root()
+        .expect("benchmark tree has a root");
+    find_table(root)
+        .expect("benchmark tree contains a Table")
+        .pin_published_demand_for_bench()
+        .expect("the benchmark Table holds a demand lease")
 }
 
 fn table_position(harness: &mut Harness) -> GridPosition {
