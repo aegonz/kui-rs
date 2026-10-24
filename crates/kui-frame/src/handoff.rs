@@ -26,13 +26,20 @@ use crate::sync::{
 /// handles ([`Self::clear`]). What each bit means is the owner's.
 ///
 /// Bits coalesce, so a burst of signals costs one wake, and only a signal
-/// that sets a clear bit unparks. A signal pairs its `fetch_or` with the
-/// waiter's registration through two `SeqCst` fences, so a signal between
-/// the waiter's check and its park unparks the thread, whose park then
-/// returns at once. A signal raised while the waiter runs leaves a park
-/// token behind; `wait` re-checks the bits after every unpark, so it absorbs
-/// that token and returns only when a bit is set. A signal never takes a
-/// lock and never blocks, whatever the waiter is doing.
+/// that sets a clear bit unparks. The rule is per bit, not per word: a
+/// signal that sets a clear bit unparks even when other bits are set. A
+/// signaller descheduled between its `fetch_or` and its unpark therefore
+/// delays only later signals of the bits it set, which skip their unpark,
+/// and never a signal of another bit. The price is a second unpark when two
+/// bits race onto an empty word.
+///
+/// A signal pairs its `fetch_or` with the waiter's registration through two
+/// `SeqCst` fences, so a signal between the waiter's check and its park
+/// unparks the thread, whose park then returns at once. A signal raised
+/// while the waiter runs leaves a park token behind; `wait` re-checks the
+/// bits after every unpark, so it absorbs that token and returns only when
+/// a bit is set. A signal never takes a lock and never blocks, whatever the
+/// waiter is doing.
 #[derive(Debug)]
 pub struct WakeBits {
     bits: AtomicU32,
@@ -74,7 +81,8 @@ impl WakeBits {
     #[inline]
     pub fn signal_with(&self, bits: u32, before_unpark: impl FnOnce()) {
         let prev = self.bits.fetch_or(bits, Ordering::SeqCst);
-        if prev & bits == bits {
+        // A mutant unparks even when every bit was set already.
+        if prev & bits == bits && !cfg!(loom_mutant = "signal_always_unparks") {
             return;
         }
         before_unpark();

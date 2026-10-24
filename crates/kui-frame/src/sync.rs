@@ -5,10 +5,14 @@
 //!
 //! The models (`tests/loom_handoffs.rs`) include this file and
 //! `handoff.rs` by path, so loom explores the shipped source. loom is a
-//! dev-dependency under `cfg(loom)`, which only a test crate sees; the
-//! library itself, even built with `--cfg loom`, gets std's types. Every
-//! name has the same shape in both builds, so the hand-offs compile to
-//! std's atomics with the orderings they spell, and nothing else.
+//! dev-dependency under `cfg(loom)`, which only test targets see. The
+//! library's non-test build, the one the models' crate links against, gets
+//! std's types even with `--cfg loom`. The library's own unit-test target
+//! under `--cfg loom` gets loom's, because `all(test, loom)` holds there
+//! too: a unit test of the hand-offs must therefore be `cfg(not(loom))` or
+//! run inside `loom::model`. Every name has the same shape in both builds,
+//! so the hand-offs compile to std's atomics with the orderings they spell,
+//! and nothing else.
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::{
