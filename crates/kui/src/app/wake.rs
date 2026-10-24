@@ -29,7 +29,10 @@
 //! absorbs that token and returns only when a reason is pending: no empty
 //! iterations. A signal never takes a lock and never blocks, whatever the
 //! waiter is doing (PF-14). The loop drains the bits at the top of each
-//! iteration.
+//! iteration. The word, its waiter and that protocol are kui-frame's
+//! [`WakeBits`]; this slot names the bits and decides which ones a take
+//! leaves set. kui-frame's loom models check the protocol under every
+//! interleaving (`crates/kui-frame/tests/loom_handoffs.rs`).
 //!
 //! The slot also carries values the render thread stores without a wake,
 //! because no decision waits on them: its last render cost
@@ -43,17 +46,16 @@
 //! thread never waits for the window task to store them, and the window
 //! task never waits for the render thread to read them.
 //!
-//! The link tick and the fired deadline are sequence-locked too (DLH-d):
-//! the link thread stores them without a lock, so a window whose thread is
-//! descheduled while it takes one never parks the thread that delivers
-//! every window's ticks.
+//! The link tick and the fired deadline are sequence-locked too (DLH-d),
+//! in kui-frame's [`SeqWords`]: the link thread stores them without a lock,
+//! so a window whose thread is descheduled while it takes one never parks
+//! the thread that delivers every window's ticks.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, OnceLock};
-use std::thread::Thread;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented};
+use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented, SeqWords, WakeBits};
 
 use crate::graphics::GpuCostSample;
 
@@ -270,113 +272,6 @@ fn instant_at(origin: Instant, offset_ns: i64) -> Instant {
     .unwrap_or(origin)
 }
 
-/// A sequence lock over `N` words, taken by one thread and stored by any,
-/// where neither side ever parks (DLH-d).
-///
-/// It is [`PresentedCell`]'s protocol with one addition: a store claims the
-/// odd `seq` with a compare-exchange before it writes, so two storing
-/// threads never interleave their words. In production the stores come
-/// from the window's current link source, on whichever thread delivers its
-/// ticks: the view link's `kui-link-rl` run-loop thread, CoreVideo's
-/// callback thread on the CVDisplayLink fallback, or the grid's `kui-link`
-/// thread. Around a source switch two of them can briefly store into the
-/// same window, and the claim makes that overlap safe; a test that ticks a
-/// window by hand beside the process link thread does the same. A losing
-/// store spins for the length of the other, a few word stores. A take
-/// never waits: it reads `seq`, the words and `seq` again, and returns
-/// nothing when a store raced it. Every store here is followed by a
-/// signal, which wakes the next iteration to take it.
-///
-/// Orderings are [`PresentedCell`]'s: words are stored with `Release` and
-/// loaded with `Acquire`, so a take that reads a word of a later store has
-/// observed that store's odd `seq`, and its second read of `seq` differs.
-#[derive(Debug)]
-struct SeqWords<const N: usize> {
-    seq: AtomicU64,
-    words: [AtomicU64; N],
-    /// `seq` of the store the reader took last. Only the reader touches it.
-    taken: AtomicU64,
-}
-
-impl<const N: usize> SeqWords<N> {
-    const fn new() -> Self {
-        Self {
-            seq: AtomicU64::new(0),
-            words: [const { AtomicU64::new(0) }; N],
-            taken: AtomicU64::new(0),
-        }
-    }
-
-    /// Store `words` over the last store. Never parks.
-    fn store(&self, words: [u64; N]) {
-        self.store_with(words, || {});
-    }
-
-    /// [`Self::store`], with `mid_store` run after the first word: where a
-    /// take can find a store in progress. Tests take there.
-    #[inline]
-    fn store_with(&self, words: [u64; N], mid_store: impl FnOnce()) {
-        let mut seq = self.seq.load(Ordering::Relaxed);
-        loop {
-            if seq & 1 == 1 {
-                // Another store holds the claim.
-                std::hint::spin_loop();
-                seq = self.seq.load(Ordering::Relaxed);
-                continue;
-            }
-            match self.seq.compare_exchange_weak(
-                seq,
-                seq.wrapping_add(1),
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(current) => seq = current,
-            }
-        }
-        let mut mid_store = Some(mid_store);
-        for (cell, word) in self.words.iter().zip(words) {
-            cell.store(word, Ordering::Release);
-            if let Some(mid_store) = mid_store.take() {
-                mid_store();
-            }
-        }
-        self.seq.store(seq.wrapping_add(2), Ordering::Release);
-    }
-
-    /// The words stored since the last take, if a whole store can be read
-    /// now. One thread takes. Never waits.
-    fn take(&self) -> Option<[u64; N]> {
-        self.take_with(|| {})
-    }
-
-    /// [`Self::take`], with `mid_take` run after the first word: where a
-    /// store can race it. Tests store there.
-    #[inline]
-    fn take_with(&self, mid_take: impl FnOnce()) -> Option<[u64; N]> {
-        let seq = self.seq.load(Ordering::Acquire);
-        if seq & 1 == 1 || seq == self.taken.load(Ordering::Relaxed) {
-            // A store is in progress, or nothing was stored since the last
-            // take.
-            return None;
-        }
-        let mut mid_take = Some(mid_take);
-        let mut words = [0; N];
-        for (word, cell) in words.iter_mut().zip(&self.words) {
-            *word = cell.load(Ordering::Acquire);
-            if let Some(mid_take) = mid_take.take() {
-                mid_take();
-            }
-        }
-        if self.seq.load(Ordering::Relaxed) != seq {
-            // A store began since the first read.
-            return None;
-        }
-        self.taken.store(seq, Ordering::Relaxed);
-        Some(words)
-    }
-}
-
 /// A link tick as [`SeqWords`]: V(k) and V(k+1) as signed nanoseconds from
 /// `origin`, then the cadence and the native period in nanoseconds. The
 /// pattern names every field, so a field added to `LinkTick` fails to
@@ -447,7 +342,9 @@ impl std::fmt::Debug for TakeHook {
 /// thread's last render cost and GPU cost sample.
 #[derive(Debug)]
 pub struct WakeSlot {
-    reasons: AtomicU32,
+    /// The reason bits and the window's UI thread, registered by its first
+    /// wait as their one waiter.
+    reasons: WakeBits,
     /// Origin of the tick and deadline offsets. Any instant serves.
     origin: Instant,
     /// The newest link tick ([`tick_words`]); the link thread stores it
@@ -461,9 +358,6 @@ pub struct WakeSlot {
     /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
     /// ns.
     gpu_cost_ns: AtomicU64,
-    /// The window's UI thread, registered by its first wait. One thread
-    /// waits on a slot.
-    waiter: OnceLock<Thread>,
     /// Signals that set a new bit (each unparks the waiter), for tests.
     #[cfg(test)]
     notifies: std::sync::atomic::AtomicUsize,
@@ -483,14 +377,13 @@ impl WakeSlot {
     /// An empty slot.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            reasons: AtomicU32::new(0),
+            reasons: WakeBits::new(),
             origin: Instant::now(),
             link: SeqWords::new(),
             deadline: SeqWords::new(),
             presented: PresentedCell::new(),
             render_cost_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
-            waiter: OnceLock::new(),
             #[cfg(test)]
             notifies: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -517,22 +410,13 @@ impl WakeSlot {
         if reason.contains(WakeReason::RETRY) {
             self.retry_signals.fetch_add(1, Ordering::Relaxed);
         }
-        let prev = self.reasons.fetch_or(reason.0, Ordering::SeqCst);
-        if prev & reason.0 == reason.0 {
-            return;
-        }
-        #[cfg(test)]
-        {
-            self.notifies.fetch_add(1, Ordering::Relaxed);
-            self.run_signal_hook();
-        }
-        // Pairs with the fence in `register_waiter`: either the waiter's
-        // next read of the bits sees this `fetch_or`, or this read sees the
-        // waiter registered.
-        fence(Ordering::SeqCst);
-        if let Some(waiter) = self.waiter.get() {
-            waiter.unpark();
-        }
+        self.reasons.signal_with(reason.0, || {
+            #[cfg(test)]
+            {
+                self.notifies.fetch_add(1, Ordering::Relaxed);
+                self.run_signal_hook();
+            }
+        });
     }
 
     /// Park the calling thread, the window's UI thread, until a reason is
@@ -542,32 +426,17 @@ impl WakeSlot {
     /// absorbed: `wait` re-checks the bits after every unpark and returns
     /// only when a reason is pending, so the loop runs no empty iteration.
     pub fn wait(&self) {
-        self.register_waiter();
-        while self.reasons.load(Ordering::Acquire) == 0 {
-            std::thread::park();
-        }
-    }
-
-    /// Register the calling thread as the slot's waiter (the first wait
-    /// does), then order that before this wait's reads of the bits.
-    fn register_waiter(&self) {
-        let waiter = self.waiter.get_or_init(std::thread::current);
-        debug_assert_eq!(
-            waiter.id(),
-            std::thread::current().id(),
-            "one thread waits on a wake slot"
-        );
-        fence(Ordering::SeqCst);
+        self.reasons.wait();
     }
 
     /// [`Self::wait`], giving up after `timeout`. Whether a reason is
     /// pending (tests).
     #[cfg(test)]
     pub(crate) fn wait_for(&self, timeout: Duration) -> bool {
-        self.register_waiter();
+        self.reasons.register_waiter();
         let end = Instant::now() + timeout;
         loop {
-            if self.reasons.load(Ordering::Acquire) != 0 {
+            if self.reasons.pending() != 0 {
                 return true;
             }
             let left = end.saturating_duration_since(Instant::now());
@@ -602,7 +471,7 @@ impl WakeSlot {
         if let Some(hook) = self.before_take.take() {
             hook(self);
         }
-        WakeReason(self.reasons.fetch_and(CHANNEL_BITS, Ordering::AcqRel) & !CHANNEL_BITS)
+        WakeReason(self.reasons.clear(!CHANNEL_BITS) & !CHANNEL_BITS)
     }
 
     /// Drain `EVENT` and `DEVTOOLS`, and report `SHUTDOWN`, which stays set.
@@ -612,13 +481,13 @@ impl WakeSlot {
     /// again, so the loop never waits with an event or a request queued.
     pub fn take_channels(&self) -> WakeReason {
         const TAKEN: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0;
-        WakeReason(self.reasons.fetch_and(!TAKEN, Ordering::AcqRel) & CHANNEL_BITS)
+        WakeReason(self.reasons.clear(TAKEN) & CHANNEL_BITS)
     }
 
     /// The pending reasons, without taking them (`testing`).
     #[cfg(any(test, feature = "testing"))]
     pub fn pending(&self) -> WakeReason {
-        WakeReason(self.reasons.load(Ordering::Acquire))
+        WakeReason(self.reasons.pending())
     }
 
     /// Run `hook` once, inside the next [`Self::take`], just before it
