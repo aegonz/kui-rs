@@ -153,7 +153,11 @@ fn vs_composite(@builtin(vertex_index) vid: u32) -> VertexOutput {
     // wgpu/winit uses Y-down screen; NDC is Y-up. Negate Y to keep the
     // composite right-side-up.
     out.clip_position = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
-    out.uv = mix(uniforms.uv_min, uniforms.uv_max, vec2<f32>(uv01.x, 1.0 - uv01.y));
+    // `uv01.y` runs down the dest from its top edge, and the scratch
+    // texture's v runs down from its top row, so the sample needs no flip.
+    // Flipping it here as well would draw every composite upside down
+    // within its dest.
+    out.uv = mix(uniforms.uv_min, uniforms.uv_max, uv01);
     // `dest_uv` interpolates from (0,0) at the dest rect's top-left to
     // (1,1) at the bottom-right. The fragment SDF uses it for rounded-
     // corner masking; values always sit in [0,1] now that the geometry
@@ -178,6 +182,29 @@ fn rounded_rect_sdf(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
 }
 
+// How far `rounded_rect_sdf` changes across one pixel at `p`: the L1 norm
+// of its gradient. On a straight edge the gradient is an axis, so 1. Across
+// a corner's arc it is the arc's unit normal n, so n.x + n.y. A pixel's
+// coverage is then the share of the pixel inside the shape, for a box
+// filter: `clamp(0.5 - dist / width, 0, 1)`. A pixel whose centre lies
+// half a pixel inside a straight edge is fully covered, and one half a
+// pixel outside is not covered at all. Across an arc the ramp is linear
+// over that width, the box filter's reach along the arc's normal.
+fn rounded_rect_sdf_l1_gradient(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
+    var r: f32;
+    if p.x < 0.0 {
+        r = select(radii.w, radii.x, p.y < 0.0);
+    } else {
+        r = select(radii.z, radii.y, p.y < 0.0);
+    }
+    let q = abs(p) - half_size + vec2<f32>(r, r);
+    if q.x > 0.0 && q.y > 0.0 {
+        let n = normalize(q);
+        return n.x + n.y;
+    }
+    return 1.0;
+}
+
 @fragment
 fn fs_composite(in: VertexOutput) -> @location(0) vec4<f32> {
     let sample = textureSample(src_texture, src_sampler, in.uv);
@@ -187,13 +214,22 @@ fn fs_composite(in: VertexOutput) -> @location(0) vec4<f32> {
     // past each corner radius (visible as a wedge protruding from the
     // pill's right edge in the OHLC overlay). For sharp rectangles
     // (group blur composite) `corner_radii_px == 0` and the SDF reduces
-    // to a plain rect, which still benefits from the AA edge.
+    // to a plain rect: a dest on whole pixels composites every pixel at
+    // full coverage, and a dest between pixels covers an edge pixel whose
+    // centre it holds by the share of that pixel on the dest's side of the
+    // edge (at a corner pixel, the smaller of its two edges' shares). The
+    // quad reaches no pixel whose centre lies outside the dest.
     let pixel_pos = in.dest_uv * uniforms.dest_size_px;
     let half_size = uniforms.dest_size_px * 0.5;
     let p = pixel_pos - half_size;
     let dist = rounded_rect_sdf(p, half_size, uniforms.corner_radii_px);
-    let aa = max(fwidth(dist), 1e-4);
-    let coverage = 1.0 - smoothstep(-aa, aa, dist);
+    // The analytic box filter, not `smoothstep` over `fwidth(dist)`: that
+    // ramp dims every pixel along a pixel-aligned dest's straight edges to
+    // 215/255 (about 0.843), and the diagonal neighbours of its corner
+    // pixels to 244/255 (about 0.957), while fine derivatives leave the
+    // corner pixels themselves undimmed.
+    let aa = rounded_rect_sdf_l1_gradient(p, half_size, uniforms.corner_radii_px);
+    let coverage = clamp(0.5 - dist / aa, 0.0, 1.0);
 
     return sample * coverage;
 }

@@ -79,15 +79,22 @@ impl OracleTolerance {
         edge_outliers: 0,
     };
     /// Offscreen composites of flat content: groups, masks, supersampling.
+    ///
+    /// Calibrated on `compositing_group`, `drawing_group`, `mask_group`,
+    /// `vector_supersample` and `text_compositing_group` at 1x and 2x
+    /// (measured worst interior 0 and edge 0, on 2026-10-23).
     pub const COMPOSITE: Self = Self {
         interior: 0,
-        edge: 2,
+        edge: 0,
         edge_outliers: 0,
     };
     /// Blurs: the gaussian's sums, rounded at each of its two stores.
+    ///
+    /// Calibrated on `blur_group` and `backdrop_blur` at 1x and 2x
+    /// (measured worst interior 0 and edge 0, on 2026-10-23).
     pub const BLUR: Self = Self {
-        interior: 2,
-        edge: 6,
+        interior: 0,
+        edge: 0,
         edge_outliers: 0,
     };
 }
