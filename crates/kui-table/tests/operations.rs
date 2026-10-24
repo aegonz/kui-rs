@@ -984,3 +984,24 @@ fn frozen_body_and_header_input_forward_once_to_the_authoritative_body() {
         },
     );
 }
+
+#[test]
+fn body_cell_layouts_follow_realized_body_cells() {
+    let fixture = OperationFixture::new(200, 6);
+    let mut harness = fixture.harness(Size::new(320.0, 180.0), 0);
+    harness.pump();
+    let settled = harness.table_diagnostics();
+    assert!(settled.realized_body_cells > 0);
+    assert!(
+        settled.body_cell_layouts >= settled.realized_body_cells,
+        "the first layout visits every realized body cell at least once",
+    );
+
+    harness.set_table_position(GridPosition {
+        rows: AxisPosition::new(TableIndex::new(1), 0.0).unwrap(),
+        columns: AxisPosition::START,
+    });
+    harness.pump();
+    let scrolled = harness.table_diagnostics();
+    assert!(scrolled.body_cell_layouts > settled.body_cell_layouts);
+}
