@@ -4,6 +4,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use kui::RuntimeContext;
 use kui_table::*;
@@ -2483,4 +2484,57 @@ async fn dropping_a_source_with_paused_dequeue_does_not_keep_inner_alive() {
         completion.settled().await,
         IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_stopped_by_shutdown_rejects_its_pending_intent_and_every_later_one() {
+    let runtime = async_runtime();
+    let source = InMemoryTableDataSource::<Row, RowKey, Col>::new_with_paused_worker(
+        runtime.clone(),
+        vec![(RowKey(1), row("A")), (RowKey(2), row("B"))],
+    )
+    .unwrap();
+    let controls = source.controls();
+    let receipt = controls.request_filter(IntentToken::new(72).unwrap(), Some(Arc::new(|_| false)));
+    assert_eq!(pending_state(&receipt), IntentState::Pending);
+    runtime.shutdown_token().cancel();
+    let state = tokio::time::timeout(Duration::from_secs(5), settled(&receipt))
+        .await
+        .expect("a stopped worker settles the intent it left pending");
+    assert!(matches!(
+        state,
+        IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+    ));
+    assert_eq!(source.pending_intent_count(), 0);
+    let later = controls.request_filter(IntentToken::new(73).unwrap(), Some(Arc::new(|_| false)));
+    assert!(!later.is_accepted());
+    // The desired query rolled back to the committed one, so a replacement
+    // does not apply the rejected filter.
+    source
+        .replace(vec![
+            (RowKey(1), row("A")),
+            (RowKey(2), row("B")),
+            (RowKey(3), row("C")),
+        ])
+        .unwrap();
+    assert_eq!(source.snapshot().row_count(), TableIndex::new(3));
+}
+
+#[test]
+fn a_runtime_that_drops_the_worker_rejects_its_pending_intent() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime builds");
+    let source = two_row_source_on(RuntimeContext::new(runtime.handle().clone()));
+    let receipt = source
+        .controls()
+        .request_filter(IntentToken::new(74).unwrap(), Some(Arc::new(|_| false)));
+    assert_eq!(pending_state(&receipt), IntentState::Pending);
+    // The worker task was never polled; shutting the runtime down drops it.
+    drop(runtime);
+    assert!(matches!(
+        pending_state(&receipt),
+        IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+    ));
+    assert_eq!(source.pending_intent_count(), 0);
 }

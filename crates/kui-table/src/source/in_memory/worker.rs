@@ -37,13 +37,15 @@ pub(super) struct PendingIntent {
 
 /// A source's intent bookkeeping. Serials order admissions. `desired` is the
 /// query every admitted intent composed into; the published snapshot holds
-/// the query admitted at `committed_serial`.
+/// the query admitted at `committed_serial`. `closed` is set once the worker
+/// has stopped: from then on no intent can wait for it.
 pub(super) struct IntentLedger<CellInput, ColumnKey> {
     pub(super) next_serial: u64,
     pub(super) desired: QueryConfig<CellInput, ColumnKey>,
     pub(super) desired_serial: u64,
     pub(super) committed_serial: u64,
     pub(super) pending: Option<PendingIntent>,
+    pub(super) closed: bool,
 }
 
 impl<CellInput, ColumnKey> Default for IntentLedger<CellInput, ColumnKey> {
@@ -54,6 +56,7 @@ impl<CellInput, ColumnKey> Default for IntentLedger<CellInput, ColumnKey> {
             desired_serial: 0,
             committed_serial: 0,
             pending: None,
+            closed: false,
         }
     }
 }
@@ -86,6 +89,42 @@ impl<CellInput, ColumnKey> IntentLedger<CellInput, ColumnKey> {
     }
 }
 
+/// Closes the ledger when the worker stops. The worker task owns it, so it
+/// drops however the task ends: cancellation, runtime shutdown, or a runtime
+/// that drops the task before polling it. Admission reads `closed` under the
+/// same locks, so an intent is either rejected at admission or rolled back
+/// and rejected here; none waits for a worker that is gone.
+pub(super) struct WorkerExit<
+    CellInput: Send + Sync + 'static,
+    RowKey: TableKey,
+    ColumnKey: TableKey,
+> {
+    pub(super) inner: Weak<DataInner<CellInput, RowKey, ColumnKey>>,
+}
+
+impl<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> Drop
+    for WorkerExit<CellInput, RowKey, ColumnKey>
+{
+    fn drop(&mut self) {
+        // A source that is gone took its ledger with it, and dropping the
+        // pending settler settled that intent `Rejected`.
+        let Some(source) = self.inner.upgrade() else {
+            return;
+        };
+        let mutation_guard = source.mutation.lock();
+        let committed = source.snapshot.load_full();
+        let mut ledger = source.intents.lock();
+        ledger.closed = true;
+        let settler = ledger.roll_back(committed.query.clone());
+        drop(ledger);
+        drop(mutation_guard);
+        reject(
+            settler,
+            TableDataError::invalid("in-memory source worker is closed"),
+        );
+    }
+}
+
 struct QueryJob<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> {
     serial: u64,
     config: QueryConfig<CellInput, ColumnKey>,
@@ -102,6 +141,7 @@ struct ComputedJob<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey
 
 pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     inner: Weak<DataInner<CellInput, RowKey, ColumnKey>>,
+    _exit: WorkerExit<CellInput, RowKey, ColumnKey>,
     mut wake: watch::Receiver<u64>,
     blocking: Handle,
     cancellation: CancellationToken,
