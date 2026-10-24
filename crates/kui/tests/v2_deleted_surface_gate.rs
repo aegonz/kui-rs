@@ -370,7 +370,9 @@ const DELETED: &[(&str, &str)] = &[
         "Teardown::Abort",
         "threads TH1: a UI thread cannot be aborted",
     ),
-    // oracle plan (V2: OR3, OR4): the GPU-15 known-defect marker.
+    // oracle plan (V2: OR3, OR4): the GPU-15 known-defect marker, the
+    // process-wide GPU error count with its reader and its test seam, and
+    // the scratch key's constructor that clamped to a fixed limit.
     (
         "GPU_15",
         "oracle OR3: GPU-15 is fixed; its fixtures list no known defect",
