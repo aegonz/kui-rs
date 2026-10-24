@@ -1880,8 +1880,8 @@ mod tests {
     /// still queued are drained there, and so is a disconnect behind the
     /// last event it drained, whose bit the top of this iteration took. A
     /// closed channel never leaves the loop parked with no bit set. A batch
-    /// that drained an open channel to empty wakes nothing: no iteration
-    /// runs with nothing to handle.
+    /// that drained an open channel to empty wakes nothing: the batch itself
+    /// adds no iteration with nothing to handle.
     #[test]
     fn a_batch_that_reaches_its_budget_wakes_the_next_iteration_for_what_it_left() {
         let profile = LatencyProfile::LowLatency;
