@@ -2384,14 +2384,17 @@ async fn refresh_keeps_a_pending_job_valid() {
     let entered = Arc::new(std::sync::Barrier::new(2));
     let release = Arc::new(std::sync::Barrier::new(2));
     let blocked = Arc::new(AtomicBool::new(false));
-    let (filter_entered, filter_release, filter_blocked) = (
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (filter_entered, filter_release, filter_blocked, filter_calls) = (
         Arc::clone(&entered),
         Arc::clone(&release),
         Arc::clone(&blocked),
+        Arc::clone(&calls),
     );
     let receipt = controls.request_filter(
         IntentToken::new(68).unwrap(),
         Some(Arc::new(move |row: &Row| {
+            filter_calls.fetch_add(1, Ordering::Relaxed);
             if !filter_blocked.swap(true, Ordering::AcqRel) {
                 filter_entered.wait();
                 filter_release.wait();
@@ -2404,6 +2407,9 @@ async fn refresh_keeps_a_pending_job_valid() {
     assert_eq!(source.refresh(refresh), IntentReceipt::committed(refresh));
     release.wait();
     assert_eq!(settled(&receipt).await, IntentState::Committed);
+    // One pass over the two rows: the job that ran across the refresh
+    // committed, with no recompute.
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     let snapshot = source.snapshot();
     assert_eq!(snapshot.demand_generation(), initial_generation + 2);
     assert_eq!(snapshot.row_count(), TableIndex::new(1));
