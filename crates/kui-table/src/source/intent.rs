@@ -2,6 +2,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::sync::watch;
+
 use super::{TableDataError, TableErrorKind};
 
 static NEXT_INTENT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +74,147 @@ pub struct ReorderRequest<ColumnKey> {
     pub before: Option<ColumnKey>,
 }
 
+/// Where an admitted intent ended. `Pending` until the source settles it to
+/// exactly one terminal state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IntentState {
+    Pending,
+    /// The source published a snapshot that carries the intent.
+    Committed,
+    /// A newer intent of the same source replaced it before it committed.
+    Superseded {
+        by: IntentToken,
+    },
+    /// The source gave up on it; the committed state is unchanged.
+    Rejected {
+        error: TableDataError,
+    },
+}
+
+impl IntentState {
+    pub const fn is_settled(&self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// How an accepted intent ends. Readable without waiting (`state`) and
+/// awaitable (`settled`); every clone observes the same settlement.
+#[derive(Clone, Debug)]
+pub struct IntentCompletion {
+    inner: CompletionInner,
+}
+
+#[derive(Clone, Debug)]
+enum CompletionInner {
+    /// Settled when it was created. Allocates nothing.
+    Resolved(IntentState),
+    /// Settled later through the paired [`IntentSettler`].
+    Channel(watch::Receiver<IntentState>),
+}
+
+impl IntentCompletion {
+    /// A pending completion and the settler that ends it.
+    pub fn channel() -> (IntentSettler, Self) {
+        let (sender, receiver) = watch::channel(IntentState::Pending);
+        (
+            IntentSettler {
+                sender: Some(sender),
+            },
+            Self {
+                inner: CompletionInner::Channel(receiver),
+            },
+        )
+    }
+
+    /// A completion that is already settled, for an intent a source commits
+    /// or rejects at admission.
+    pub fn resolved(state: IntentState) -> Self {
+        debug_assert!(
+            state.is_settled(),
+            "a resolved completion carries a terminal state"
+        );
+        Self {
+            inner: CompletionInner::Resolved(state),
+        }
+    }
+
+    pub fn state(&self) -> IntentState {
+        match &self.inner {
+            CompletionInner::Resolved(state) => state.clone(),
+            CompletionInner::Channel(receiver) => receiver.borrow().clone(),
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        match &self.inner {
+            CompletionInner::Resolved(state) => state.is_settled(),
+            CompletionInner::Channel(receiver) => receiver.borrow().is_settled(),
+        }
+    }
+
+    /// Wait for the terminal state. Returns at once when it is already
+    /// settled, including before this call started.
+    pub async fn settled(&self) -> IntentState {
+        let mut receiver = match &self.inner {
+            CompletionInner::Resolved(state) => return state.clone(),
+            CompletionInner::Channel(receiver) => receiver.clone(),
+        };
+        match receiver.wait_for(IntentState::is_settled).await {
+            Ok(state) => state.clone(),
+            Err(_) => IntentState::Rejected {
+                error: TableDataError::invalid("intent completion closed before it settled"),
+            },
+        }
+    }
+}
+
+impl PartialEq for IntentCompletion {
+    /// Two completions are equal when they observe the same channel, or when
+    /// both are settled to the same state.
+    fn eq(&self, other: &Self) -> bool {
+        if let (CompletionInner::Channel(left), CompletionInner::Channel(right)) =
+            (&self.inner, &other.inner)
+            && left.same_channel(right)
+        {
+            return true;
+        }
+        let state = self.state();
+        state.is_settled() && state == other.state()
+    }
+}
+
+impl Eq for IntentCompletion {}
+
+/// The source's half of a pending [`IntentCompletion`]. Settling consumes
+/// it; dropping it unsettled settles the completion `Rejected`, so no
+/// completion waits for ever.
+#[derive(Debug)]
+pub struct IntentSettler {
+    sender: Option<watch::Sender<IntentState>>,
+}
+
+impl IntentSettler {
+    pub fn settle(mut self, state: IntentState) {
+        debug_assert!(
+            state.is_settled(),
+            "an intent settles to Committed, Superseded or Rejected"
+        );
+        if let Some(sender) = self.sender.take() {
+            sender.send_replace(state);
+        }
+    }
+}
+
+impl Drop for IntentSettler {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            sender.send_replace(IntentState::Rejected {
+                error: TableDataError::invalid("the source dropped this intent before it settled"),
+            });
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IntentReceipt {
     Accepted {
@@ -113,5 +256,74 @@ impl<ColumnKey> ReorderRequest<ColumnKey> {
             column,
             before: Some(before),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(value: u64) -> IntentToken {
+        IntentToken::new(value).expect("test tokens are nonzero")
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime builds")
+    }
+
+    #[test]
+    fn a_resolved_completion_reports_its_state_without_waiting() {
+        let completion = IntentCompletion::resolved(IntentState::Committed);
+        assert!(completion.is_settled());
+        assert_eq!(completion.state(), IntentState::Committed);
+        assert_eq!(
+            runtime().block_on(completion.settled()),
+            IntentState::Committed
+        );
+    }
+
+    #[test]
+    fn settling_wakes_a_waiting_clone() {
+        let (settler, completion) = IntentCompletion::channel();
+        assert_eq!(completion.state(), IntentState::Pending);
+        assert!(!completion.is_settled());
+        let waiter = completion.clone();
+        let state = runtime().block_on(async move {
+            let waiting = tokio::spawn(async move { waiter.settled().await });
+            tokio::task::yield_now().await;
+            settler.settle(IntentState::Superseded { by: token(2) });
+            waiting.await.expect("waiter task completes")
+        });
+        assert_eq!(state, IntentState::Superseded { by: token(2) });
+        assert_eq!(completion.state(), IntentState::Superseded { by: token(2) });
+    }
+
+    #[test]
+    fn dropping_an_unsettled_settler_rejects_the_completion() {
+        let (settler, completion) = IntentCompletion::channel();
+        drop(settler);
+        assert!(matches!(
+            completion.state(),
+            IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+        ));
+        assert!(matches!(
+            runtime().block_on(completion.settled()),
+            IntentState::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn completions_compare_by_channel_then_by_settled_state() {
+        let (settler, pending) = IntentCompletion::channel();
+        assert_eq!(pending, pending.clone());
+        assert_ne!(pending, IntentCompletion::resolved(IntentState::Committed));
+        settler.settle(IntentState::Committed);
+        assert_eq!(pending, IntentCompletion::resolved(IntentState::Committed));
+        assert_ne!(
+            pending,
+            IntentCompletion::resolved(IntentState::Superseded { by: token(9) })
+        );
     }
 }
