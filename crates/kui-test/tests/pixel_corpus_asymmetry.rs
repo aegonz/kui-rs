@@ -52,7 +52,7 @@ fn corpus_ids_are_unique_and_file_name_safe() {
     assert_eq!(
         corpus.len(),
         14,
-        "the corpus has V0's 13 fixtures and the oracle plan's rounded rect"
+        "the corpus has V0's 13 fixtures and `rounded_rect`"
     );
     for id in ids {
         assert!(
