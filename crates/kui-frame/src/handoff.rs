@@ -16,14 +16,44 @@
 //! sets that cfg, so every other build compiles the code as written.
 
 use crate::sync::{
-    AtomicU32, AtomicU64, OnceLock, Ordering, Thread, current, fence, park, spin_loop, zeroed_words,
+    AtomicU32, AtomicU64, OnceLock, Ordering, Thread, current, park, spin_loop, zeroed_words,
+};
+
+/// Bit 31 of a wake word, the word's own: set by the waiter's first
+/// registration and never cleared. No value a caller reads carries it, and
+/// callers' bits are 0 to 30.
+const REGISTERED: u32 = 1 << 31;
+
+/// How a signal sets its bits. The release half publishes what the caller
+/// stored before signalling to the waiter, which reads the bit with
+/// `Acquire`. The acquire half, when the signal reads bit 31, makes the
+/// registered waiter's `Thread` visible. `SeqCst` would add nothing: the
+/// pairing needs no order beyond the word's own modification order. A
+/// mutant drops the acquire half.
+const SIGNAL: Ordering = if cfg!(loom_mutant = "signal_skips_acquire") {
+    Ordering::Release
+} else {
+    Ordering::AcqRel
+};
+
+/// How the waiter's first registration sets bit 31. The release half makes
+/// the waiter's `Thread` visible to a signal that reads the bit. The acquire
+/// half makes visible what a signaller published before a bit this reads,
+/// because the first wait checks the word as this read it. A mutant sets the
+/// bit `Relaxed`, so a signal that reads it need not see the `Thread`.
+const REGISTER: Ordering = if cfg!(loom_mutant = "relaxed_registration") {
+    Ordering::Relaxed
+} else {
+    Ordering::AcqRel
 };
 
 /// A word of wake bits with one parked waiter.
 ///
 /// Any thread sets bits ([`Self::signal`]). One thread, registered by its
 /// first [`Self::wait`], parks until a bit is set, then clears the bits it
-/// handles ([`Self::clear`]). What each bit means is the owner's.
+/// handles ([`Self::clear`]). What each of bits 0 to 30 means is the
+/// owner's. Bit 31 is reserved: the word keeps the waiter's registration
+/// there, and no value a caller reads carries it.
 ///
 /// Bits coalesce, so a burst of signals costs one wake, and only a signal
 /// that sets a clear bit unparks. The rule is per bit, not per word: a
@@ -33,17 +63,35 @@ use crate::sync::{
 /// and never a signal of another bit. The price is a second unpark when two
 /// bits race onto an empty word.
 ///
-/// A signal pairs its `fetch_or` with the waiter's registration through two
-/// `SeqCst` fences, so a signal between the waiter's check and its park
-/// unparks the thread, whose park then returns at once. A signal raised
-/// while the waiter runs leaves a park token behind; `wait` re-checks the
-/// bits after every unpark, so it absorbs that token and returns only when
-/// a bit is set. A signal never takes a lock and never blocks, whatever the
-/// waiter is doing.
+/// A signal and the waiter's registration pair through the word itself.
+/// The waiter's first registration publishes its `Thread`, then sets bit 31
+/// with an `AcqRel` `fetch_or`. A signal sets its bits with an `AcqRel`
+/// `fetch_or`, and unparks the waiter only when the word it replaced has
+/// bit 31. Both are read-modify-writes of one location, so the word's
+/// modification order orders them, and each reads the last value before it
+/// in that order:
+/// - A signal after the registration reads bit 31, which synchronizes it
+///   with the registration, so it sees the waiter's `Thread` and unparks it.
+/// - A signal before the registration leaves its bit in the value the
+///   registration reads, so the waiter's next read of the word sees the bit
+///   (coherence: a thread never reads a value older than one it wrote) and
+///   it does not park.
+///
+/// A later wait reads the word once. A signal that read missed comes after
+/// the registration in the word's order, so it unparks the thread, whose
+/// park then returns at once. No fence takes part, so ThreadSanitizer sees
+/// the pairing and loom checks it exactly.
+///
+/// A signal raised while the waiter runs leaves a park token behind; `wait`
+/// re-checks the bits after every unpark, so it absorbs that token and
+/// returns only when a bit is set. A signal never takes a lock and never
+/// blocks, whatever the waiter is doing.
 #[derive(Debug)]
 pub struct WakeBits {
+    /// The caller bits, and bit 31 once the waiter has registered.
     bits: AtomicU32,
-    /// The waiting thread, registered by its first wait. One thread waits.
+    /// The waiting thread, published by its first wait before bit 31 is set.
+    /// One thread waits.
     waiter: OnceLock<Thread>,
 }
 
@@ -63,85 +111,143 @@ impl WakeBits {
     }
 
     /// Set `bits` and unpark the waiter if this set a clear bit. Safe from
-    /// any thread; never blocks and takes no lock.
+    /// any thread; never blocks and takes no lock. `bits` names bits 0 to 30
+    /// only: bit 31 is the word's own, which a debug assertion checks.
     #[inline]
     pub fn signal(&self, bits: u32) {
         self.signal_with(bits, || {});
     }
 
     /// [`Self::signal`], with `before_unpark` run when the signal set a clear
-    /// bit, just before it unparks the waiter: where a test can stand in for
-    /// a waiter that handles the wake at once.
+    /// bit, just before it unparks the waiter, whether or not a waiter has
+    /// registered yet: where a test can stand in for a waiter that handles
+    /// the wake at once.
     ///
     /// A signal whose bits were all set skips the unpark. That is safe: only
-    /// a signal sets bits, so the signal that set them unparked after its
-    /// own `fetch_or`, and they stay set until the waiter clears them. A
-    /// waiter that saw no bit is therefore unparked by that setter, and one
-    /// that sees a bit returns without parking.
+    /// a signal sets bits, and they stay set until the waiter clears them.
+    /// The signal that set them either found the waiter registered and
+    /// unparked it after its own `fetch_or`, or came before the
+    /// registration, which then read them. A waiter that saw no bit is
+    /// therefore unparked by that setter, and one that sees a bit returns
+    /// without parking.
     #[inline]
     pub fn signal_with(&self, bits: u32, before_unpark: impl FnOnce()) {
-        let prev = self.bits.fetch_or(bits, Ordering::SeqCst);
+        debug_assert_eq!(bits & REGISTERED, 0, "bit 31 of a wake word is reserved");
+        let prev = self.bits.fetch_or(bits, SIGNAL);
         // A mutant unparks even when every bit was set already.
         if prev & bits == bits && !cfg!(loom_mutant = "signal_always_unparks") {
             return;
         }
         before_unpark();
-        // Pairs with the fence in `register_waiter`: either the waiter's
-        // next read of the bits sees this `fetch_or`, or this read sees the
-        // waiter registered.
-        #[cfg(not(loom_mutant = "signal_skips_fence"))]
-        fence(Ordering::SeqCst);
+        // With bit 31 in the word this replaced, the registration came
+        // first in the word's modification order, and this `fetch_or`, by
+        // reading the bit, synchronized with it: the waiter's `Thread` is
+        // visible here. Without it, the registration comes after this
+        // `fetch_or` and reads these bits, so the waiter does not park on
+        // them and needs no unpark.
         #[cfg(not(loom_mutant = "signal_skips_unpark"))]
-        if let Some(waiter) = self.waiter.get() {
+        if prev & REGISTERED != 0
+            && let Some(waiter) = self.waiter.get()
+        {
             waiter.unpark();
         }
     }
 
     /// Park the calling thread, the waiter, until a bit is set. Returns at
-    /// once when one already is.
+    /// once when one already is. The first wait registers the thread
+    /// ([`Self::register_waiter`]).
     ///
     /// A park token left by a signal that found the thread running is
     /// absorbed: `wait` re-checks the bits after every unpark and returns
     /// only when a bit is set.
     #[inline]
     pub fn wait(&self) {
-        self.register_waiter();
+        // One read serves both checks: bit 31 says whether this thread has
+        // registered, the other bits whether it parks.
+        let mut word = self.bits.load(Ordering::Acquire);
+        if word & REGISTERED == 0 {
+            // The first wait checks the word as its registration read it,
+            // not as this earlier read did: a signal between the two found
+            // no waiter to unpark, and the registration reads its bit. A
+            // mutant checks the earlier read.
+            let registered = self.register();
+            word = if cfg!(loom_mutant = "wait_checks_before_registering") {
+                word
+            } else {
+                registered
+            };
+        } else {
+            debug_assert!(self.is_waiter(), "one thread waits on a wake word");
+        }
         #[cfg(not(loom_mutant = "wait_skips_recheck"))]
-        while self.bits.load(Ordering::Acquire) == 0 {
+        while word & !REGISTERED == 0 {
             park();
+            word = self.bits.load(Ordering::Acquire);
         }
         #[cfg(loom_mutant = "wait_skips_recheck")]
-        if self.bits.load(Ordering::Acquire) == 0 {
+        if word & !REGISTERED == 0 {
             park();
         }
     }
 
-    /// Register the calling thread as the waiter (the first wait does), then
-    /// order that before this thread's next reads of the bits. A timed wait
-    /// built on [`Self::pending`] calls it before its first read.
+    /// Register the calling thread as the waiter, unless it has registered
+    /// already (the first wait does). A timed wait built on
+    /// [`Self::pending`] calls it before its first read, so every signal
+    /// that read misses unparks the thread.
+    ///
+    /// Only the first registration writes the word. A later one reads bit
+    /// 31, which this thread's own registration set and nothing clears; a
+    /// thread never reads a value older than one it wrote, so it finds the
+    /// bit set and does nothing more, with no read-modify-write and no
+    /// fence. It reads the word rather than the registered `Thread` because
+    /// a wait reads the word anyway: there the check costs no extra read.
     #[inline]
     pub fn register_waiter(&self) {
+        if self.bits.load(Ordering::Relaxed) & REGISTERED == 0 {
+            self.register();
+        } else {
+            debug_assert!(self.is_waiter(), "one thread waits on a wake word");
+        }
+    }
+
+    /// The first registration: publish the calling thread as the waiter,
+    /// then set bit 31 ([`REGISTER`] says why it is `AcqRel`). Returns the
+    /// word as the registration left it.
+    #[cold]
+    fn register(&self) -> u32 {
         let waiter = self.waiter.get_or_init(current);
         debug_assert_eq!(
             waiter.id(),
             current().id(),
             "one thread waits on a wake word"
         );
-        fence(Ordering::SeqCst);
+        // A signal whose `fetch_or` comes after this one in the word's
+        // modification order reads bit 31, sees `waiter` and unparks it. One
+        // that came before left its bits in the value this reads, which the
+        // first wait checks and no later read by this thread predates, so
+        // the waiter does not park on them.
+        self.bits.fetch_or(REGISTERED, REGISTER) | REGISTERED
     }
 
-    /// The bits set now, without clearing them.
+    /// Whether the calling thread is the registered waiter (debug checks).
+    fn is_waiter(&self) -> bool {
+        self.waiter
+            .get()
+            .is_some_and(|waiter| waiter.id() == current().id())
+    }
+
+    /// The bits set now, without clearing them. Never bit 31.
     #[inline]
     pub fn pending(&self) -> u32 {
-        self.bits.load(Ordering::Acquire)
+        self.bits.load(Ordering::Acquire) & !REGISTERED
     }
 
-    /// Clear `bits` and return the word as it was before. Only the waiter
-    /// clears: a bit it leaves set stays set, and keeps every later wait
-    /// from parking.
+    /// Clear `bits` and return the word as it was before, without bit 31,
+    /// which stays set whatever `bits` names. Only the waiter clears: a bit
+    /// it leaves set stays set, and keeps every later wait from parking.
     #[inline]
     pub fn clear(&self, bits: u32) -> u32 {
-        self.bits.fetch_and(!bits, Ordering::AcqRel)
+        self.bits.fetch_and(!bits | REGISTERED, Ordering::AcqRel) & !REGISTERED
     }
 }
 
@@ -274,5 +380,71 @@ impl<const N: usize> SeqWords<N> {
         }
         self.taken.store(seq, Ordering::Relaxed);
         Some(words)
+    }
+}
+
+// Under `--cfg loom` this module's atomics are loom's, which only run inside
+// `loom::model`; the loom models check the hand-offs there.
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use super::{REGISTERED, WakeBits};
+
+    /// How long a parked waiter waits for a signal's unpark before the test
+    /// counts it lost. A delivered unpark ends the park at once, so only a
+    /// failing run spends it.
+    const LOST: Duration = Duration::from_secs(5);
+
+    /// The registration bit never reaches a caller. Once a wait has
+    /// registered the thread, `pending` and the word `clear` returns leave
+    /// bit 31 out, and a full `clear` leaves the registration in place: a
+    /// later signal still unparks the thread, which parks without
+    /// registering again, as a timed wait built on `pending` does between
+    /// its reads.
+    #[test]
+    fn the_registration_bit_never_reaches_a_caller() {
+        const LOW: u32 = 1 << 0;
+        const HIGH: u32 = 1 << 30;
+        let wake = Arc::new(WakeBits::new());
+        let registered = |wake: &WakeBits| wake.bits.load(Ordering::Relaxed) & REGISTERED != 0;
+        wake.signal(LOW);
+        // Returns at once on the pending bit, and registers this thread.
+        wake.wait();
+        assert!(registered(&wake), "the first wait sets bit 31");
+        assert_eq!(wake.pending(), LOW, "pending leaves bit 31 out");
+        assert_eq!(wake.clear(!0), LOW, "clear returns the word without bit 31");
+        assert_eq!(wake.pending(), 0, "a full clear clears every caller bit");
+        assert_eq!(wake.clear(!0), 0, "an empty word reads as empty");
+        assert!(registered(&wake), "a full clear leaves bit 31 set");
+        let signaller = {
+            let wake = Arc::clone(&wake);
+            std::thread::spawn(move || {
+                // Most runs signal while this thread is parked below.
+                std::thread::sleep(Duration::from_millis(20));
+                wake.signal(HIGH);
+            })
+        };
+        let end = Instant::now() + LOST;
+        while wake.pending() == 0 {
+            std::thread::park_timeout(end.saturating_duration_since(Instant::now()));
+            assert!(
+                Instant::now() < end,
+                "a signal after a full clear did not unpark the registered waiter"
+            );
+        }
+        assert_eq!(wake.clear(!0), HIGH, "the later signal's bit, alone");
+        signaller.join().expect("signaller");
+    }
+
+    /// Bit 31 is the word's own, so a signal that names it is a caller's
+    /// bug, which a debug assertion catches.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "bit 31 of a wake word is reserved")]
+    fn a_signal_of_the_reserved_bit_fails_a_debug_assertion() {
+        WakeBits::new().signal(REGISTERED);
     }
 }

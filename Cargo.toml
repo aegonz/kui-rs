@@ -143,7 +143,7 @@ warnings = "deny"
 # the two cfgs are declared here.
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
-    'cfg(loom_mutant, values("signal_skips_unpark", "signal_skips_fence", "wait_skips_recheck", "signal_always_unparks", "take_skips_seq_recheck", "relaxed_word_stores"))',
+    'cfg(loom_mutant, values("signal_skips_unpark", "relaxed_registration", "signal_skips_acquire", "wait_checks_before_registering", "wait_skips_recheck", "signal_always_unparks", "take_skips_seq_recheck", "relaxed_word_stores"))',
 ] }
 
 [workspace.lints.clippy]

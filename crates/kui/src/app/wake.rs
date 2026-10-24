@@ -22,12 +22,17 @@
 //! that sets a new bit unparks. The window's UI thread is the slot's one
 //! waiter, registered by its first [`WakeSlot::wait`]. `wait` returns at
 //! once while any bit is pending; otherwise it parks. A signal pairs its
-//! `fetch_or` with the waiter's registration through two `SeqCst` fences,
-//! so a signal between the check and the park unparks the thread, whose
-//! park then returns at once. A signal raised while the thread runs leaves
-//! a park token behind; `wait` re-checks the bits after every unpark, so it
-//! absorbs that token and returns only when a reason is pending: no empty
-//! iterations. A signal never takes a lock and never blocks, whatever the
+//! `fetch_or` with the waiter's registration through the word itself. The
+//! first wait publishes the thread, then sets bit 31 (kui-frame reserves it
+//! for this) with a `fetch_or` of its own, and a signal unparks only when
+//! the word it replaced has bit 31. The word's modification order puts one
+//! of the two first: either the signal reads the registration and unparks
+//! the thread, or the registration reads the signal's bit and the thread
+//! does not park. A signal between the check and the park therefore
+//! unparks the thread, whose park then returns at once. A signal raised
+//! while the thread runs leaves a park token behind; `wait` re-checks the
+//! bits after every unpark, so it absorbs that token and returns only when
+//! a reason is pending: no empty iterations. A signal never takes a lock and never blocks, whatever the
 //! waiter is doing (PF-14). The loop drains the bits at the top of each
 //! iteration. The word, its waiter and that protocol are kui-frame's
 //! [`WakeBits`]; this slot names the bits and decides which ones a take
@@ -60,6 +65,10 @@ use kui_frame::{FrameDemand, Lane, LinkSink, LinkTick, Presented, SeqWords, Wake
 use crate::graphics::GpuCostSample;
 
 /// Why a window's frame loop was woken. A set of bits.
+///
+/// The bits are bits 0 to 30 of kui-frame's [`WakeBits`] word. Bit 31 is
+/// reserved: the word keeps its waiter's registration there, so no reason
+/// may take it, and a signal that names it fails a debug assertion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReason(u32);
 
@@ -1272,6 +1281,7 @@ mod tests {
             WakeReason::SHUTDOWN,
         ];
         for (index, a) in all.iter().enumerate() {
+            assert_eq!(a.0 & (1 << 31), 0, "{a:?} takes the reserved bit 31");
             for b in &all[index + 1..] {
                 assert!(!a.contains(*b) && !b.contains(*a), "{a:?} overlaps {b:?}");
             }
