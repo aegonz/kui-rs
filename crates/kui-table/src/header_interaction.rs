@@ -557,7 +557,7 @@ impl<RowKey: TableKey, ColumnKey: TableKey> TableInteraction<RowKey, ColumnKey> 
                 session.preview.base_metrics_revision = revisions.metrics;
                 *self = Self::idle_with(Some(session.preview));
             }
-            IntentReceipt::Rejected { .. } | IntentReceipt::Superseded { .. } => {
+            IntentReceipt::Rejected { .. } => {
                 effects.geometry_changed = true;
             }
         }
@@ -1699,9 +1699,7 @@ mod tests {
         state
             .finish_resize(&snapshot, TableIndex::ZERO, &tokens(8), |request| {
                 assert_eq!(request.width, 24.0);
-                IntentReceipt::Accepted {
-                    token: request.token,
-                }
+                IntentReceipt::committed(request.token)
             })
             .unwrap();
     }
@@ -1730,9 +1728,7 @@ mod tests {
             .finish_resize(&base, TableIndex::new(1), &tokens(9), |request| {
                 assert_eq!(request.column, 2);
                 assert_eq!(request.width, 140.0);
-                IntentReceipt::Accepted {
-                    token: request.token,
-                }
+                IntentReceipt::committed(request.token)
             })
             .unwrap();
         assert_eq!(end.unpin.as_ref().map(|pin| pin.key), Some(2));
@@ -1893,7 +1889,7 @@ mod tests {
         let mut request = None;
         state.finish_reorder(&snapshot, TableIndex::new(1), &tokens(17), |value| {
             request = Some(value.clone());
-            IntentReceipt::Accepted { token: value.token }
+            IntentReceipt::committed(value.token)
         });
         let request = request.expect("non-noop reorder dispatches");
         assert_eq!(request.column, 3);
@@ -1931,9 +1927,7 @@ mod tests {
         let mut frozen_request = None;
         frozen.finish_reorder(&snapshot, TableIndex::new(2), &fresh, |request| {
             frozen_request = Some(request.clone());
-            IntentReceipt::Accepted {
-                token: request.token,
-            }
+            IntentReceipt::committed(request.token)
         });
         assert_eq!(frozen_request.unwrap().before, Some(3));
 
@@ -1969,9 +1963,7 @@ mod tests {
         let mut scrolling_request = None;
         scrolling.finish_reorder(&snapshot, TableIndex::new(2), &tokens(32), |request| {
             scrolling_request = Some(request.clone());
-            IntentReceipt::Accepted {
-                token: request.token,
-            }
+            IntentReceipt::committed(request.token)
         });
         assert_eq!(scrolling_request.unwrap().before, None);
     }
@@ -2001,44 +1993,32 @@ mod tests {
     }
 
     #[test]
-    fn immediate_resize_rejection_or_supersession_clears_the_preview() {
+    fn immediate_resize_rejection_clears_the_preview() {
         let snapshot = Snapshot::new(Arc::<[u64]>::from([1, 2, 3]));
-        for superseded in [false, true] {
-            let mut state = TableInteraction::<(), u64>::idle();
-            state
-                .begin_resize(
-                    target(2, 1, HeaderSegment::Scrolling),
-                    100.0,
-                    &snapshot,
-                    snapshot.layout_for(240.0).unwrap(),
-                )
-                .unwrap();
-            state
-                .update_resize(
-                    130.0,
-                    &snapshot.layout_for(240.0).unwrap(),
-                    &snapshot,
-                    TableIndex::new(1),
-                )
-                .unwrap();
-            let effects = state
-                .finish_resize(&snapshot, TableIndex::new(1), &tokens(50), |request| {
-                    if superseded {
-                        IntentReceipt::Superseded {
-                            token: request.token,
-                            by: IntentToken::new(99).unwrap(),
-                        }
-                    } else {
-                        IntentReceipt::Rejected {
-                            token: request.token,
-                            error: TableDataError::invalid("read only"),
-                        }
-                    }
-                })
-                .unwrap();
-            assert!(effects.geometry_changed);
-            assert!(state.resize_preview().is_none());
-        }
+        let mut state = TableInteraction::<(), u64>::idle();
+        state
+            .begin_resize(
+                target(2, 1, HeaderSegment::Scrolling),
+                100.0,
+                &snapshot,
+                snapshot.layout_for(240.0).unwrap(),
+            )
+            .unwrap();
+        state
+            .update_resize(
+                130.0,
+                &snapshot.layout_for(240.0).unwrap(),
+                &snapshot,
+                TableIndex::new(1),
+            )
+            .unwrap();
+        let effects = state
+            .finish_resize(&snapshot, TableIndex::new(1), &tokens(50), |request| {
+                IntentReceipt::rejected(request.token, TableDataError::invalid("read only"))
+            })
+            .unwrap();
+        assert!(effects.geometry_changed);
+        assert!(state.resize_preview().is_none());
     }
 
     #[test]
@@ -2063,9 +2043,7 @@ mod tests {
                 .unwrap();
             state
                 .finish_resize(&base, TableIndex::new(1), &tokens(60), |request| {
-                    IntentReceipt::Accepted {
-                        token: request.token,
-                    }
+                    IntentReceipt::committed(request.token)
                 })
                 .unwrap();
         };
@@ -2232,9 +2210,7 @@ mod tests {
             .unwrap();
         state
             .finish_resize(&snapshot, TableIndex::new(1), &tokens(70), |request| {
-                IntentReceipt::Accepted {
-                    token: request.token,
-                }
+                IntentReceipt::committed(request.token)
             })
             .unwrap();
         assert!(state.resize_preview().is_some());

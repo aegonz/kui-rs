@@ -17,10 +17,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ChangeBroadcaster, ChangedColumns, DataChangeKind, DataChangeSet, DataRevisions,
-    DemandPriority, IntentReceipt, IntentToken, SortRequest, TableChangeListener, TableChangeSet,
-    TableDataBinding, TableDataError, TableDataSnapshot, TableDataSource, TableDemandLease,
-    TableDemandReceiver, TableDemandRetentionPolicy, TableErrorKind, TableKey, TableLoadState,
-    TableRetryRequest, TableViewportDemand, table_demand_channel,
+    DemandPriority, IntentCompletion, IntentReceipt, IntentToken, SortRequest, TableChangeListener,
+    TableChangeSet, TableDataBinding, TableDataError, TableDataSnapshot, TableDataSource,
+    TableDemandLease, TableDemandReceiver, TableDemandRetentionPolicy, TableErrorKind, TableKey,
+    TableLoadState, TableRetryRequest, TableViewportDemand, table_demand_channel,
 };
 
 use diagnostics::AtomicTiledSourceDiagnostics;
@@ -937,8 +937,13 @@ where
                 error: TableDataError::invalid("tiled source is in a terminal state"),
             };
         }
-        match self.inner.commands.try_send(WorkerCommand::Refresh) {
-            Ok(()) => IntentReceipt::Accepted { token },
+        let (settler, completion) = IntentCompletion::channel();
+        match self
+            .inner
+            .commands
+            .try_send(WorkerCommand::Refresh(settler))
+        {
+            Ok(()) => IntentReceipt::Accepted { token, completion },
             Err(mpsc::error::TrySendError::Full(_)) => IntentReceipt::Rejected {
                 token,
                 error: TableDataError::would_block("tiled source worker mailbox is full"),
@@ -998,8 +1003,13 @@ where
                 active_retry_intents: Arc::clone(&self.inner.active_retry_intents),
             },
         };
-        match self.inner.commands.try_send(WorkerCommand::Retry(admitted)) {
-            Ok(()) => IntentReceipt::Accepted { token },
+        let (settler, completion) = IntentCompletion::channel();
+        match self
+            .inner
+            .commands
+            .try_send(WorkerCommand::Retry(admitted, settler))
+        {
+            Ok(()) => IntentReceipt::Accepted { token, completion },
             Err(mpsc::error::TrySendError::Full(_)) => IntentReceipt::Rejected {
                 token,
                 error: TableDataError::would_block("tiled source worker mailbox is full"),

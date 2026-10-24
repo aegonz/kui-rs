@@ -91,6 +91,15 @@ fn two_row_source() -> InMemoryTableDataSource<Row, RowKey, Col> {
     two_row_source_on(sync_runtime())
 }
 
+/// Wait for an accepted intent's terminal state.
+async fn settled(receipt: &IntentReceipt) -> IntentState {
+    receipt
+        .completion()
+        .expect("the source accepted this intent")
+        .settled()
+        .await
+}
+
 #[test]
 fn row_for_key_lookup_work_is_count_invariant_at_one_million_rows() {
     let rows = (0_u64..1_000_000)
@@ -273,9 +282,7 @@ fn row_and_column_keys_survive_source_owned_reorder() {
             column: Col::C,
             before: Some(Col::A),
         }),
-        IntentReceipt::Accepted {
-            token: IntentToken::new(7).unwrap()
-        },
+        IntentReceipt::committed(IntentToken::new(7).unwrap()),
     );
     let snapshot = columns.snapshot();
     assert_eq!(
@@ -368,17 +375,15 @@ async fn sort_uses_stable_column_comparator_and_changes_only_ordering() {
         .unwrap();
     let before = source.snapshot().revisions();
     let token = IntentToken::new(8).unwrap();
-    assert_eq!(
-        source.request_sort(SortRequest::single(
-            Col::A,
-            SortDirection::Descending,
-            token,
-        )),
-        IntentReceipt::Accepted { token }
+    let receipt = source.request_sort(SortRequest::single(
+        Col::A,
+        SortDirection::Descending,
+        token,
+    ));
+    assert!(
+        matches!(receipt, IntentReceipt::Accepted { token: accepted, .. } if accepted == token)
     );
-    source
-        .wait_for_revision(|revisions| revisions.ordering == before.ordering + 1)
-        .await;
+    assert_eq!(settled(&receipt).await, IntentState::Committed);
     let snapshot = source.snapshot();
     assert_eq!(snapshot.revisions().content, before.content);
     assert_eq!(snapshot.revisions().universe, before.universe);
@@ -450,7 +455,7 @@ fn resize_preview_and_commit_share_the_descriptor_owned_minimum_without_a_maximu
             column: Col::A,
             width: 1.0,
         }),
-        IntentReceipt::Accepted { token },
+        IntentReceipt::committed(token),
     );
     let committed = columns.snapshot();
     assert_eq!(
@@ -1595,8 +1600,8 @@ async fn filter_without_display_change_advances_query_generation_only() {
     let controls = source.controls();
     let before = source.snapshot();
     let token = IntentToken::new(12).unwrap();
-    controls.request_filter(token, Some(Arc::new(|_| true)));
-    source.complete_worker(token).await;
+    let filter_receipt = controls.request_filter(token, Some(Arc::new(|_| true)));
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let after = source.snapshot();
     assert_eq!(after.revisions(), before.revisions());
     assert_eq!(after.demand_generation(), before.demand_generation() + 1);
@@ -1611,8 +1616,9 @@ async fn value_replacement_preserves_committed_filter_and_filtered_display() {
     let source = two_row_source_on(async_runtime());
     let controls = source.controls();
     let token = IntentToken::new(13).unwrap();
-    controls.request_filter(token, Some(Arc::new(|row| row.symbol.starts_with('A'))));
-    source.complete_worker(token).await;
+    let filter_receipt =
+        controls.request_filter(token, Some(Arc::new(|row| row.symbol.starts_with('A'))));
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let committed = source.snapshot().committed_state().clone();
     source
         .replace(vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))])
@@ -1631,8 +1637,9 @@ async fn filtered_value_replacement_that_changes_membership_is_structural() {
     let source = two_row_source_on(async_runtime());
     let controls = source.controls();
     let token = IntentToken::new(14).unwrap();
-    controls.request_filter(token, Some(Arc::new(|row| row.symbol.starts_with('A'))));
-    source.complete_worker(token).await;
+    let filter_receipt =
+        controls.request_filter(token, Some(Arc::new(|row| row.symbol.starts_with('A'))));
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let before = source.snapshot();
     source
         .replace(vec![(RowKey(1), row("C")), (RowKey(2), row("B"))])
@@ -1665,8 +1672,9 @@ async fn sorted_value_replacement_that_reorders_display_advances_generation() {
         )
         .unwrap();
     let token = IntentToken::new(15).unwrap();
-    source.request_sort(SortRequest::single(Col::A, SortDirection::Ascending, token));
-    source.complete_worker(token).await;
+    let sort_receipt =
+        source.request_sort(SortRequest::single(Col::A, SortDirection::Ascending, token));
+    assert_eq!(settled(&sort_receipt).await, IntentState::Committed);
     let before = source.snapshot();
     source
         .replace(vec![(RowKey(1), row("Z")), (RowKey(2), row("A"))])
@@ -1693,15 +1701,16 @@ async fn filtered_page_total_pages_uses_pre_page_universe() {
     .unwrap();
     let controls = source.controls();
     let filter = IntentToken::new(16).unwrap();
-    controls.request_filter(filter, Some(Arc::new(|row| row.symbol.starts_with('A'))));
-    source.complete_worker(filter).await;
+    let filter_receipt =
+        controls.request_filter(filter, Some(Arc::new(|row| row.symbol.starts_with('A'))));
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let page = IntentToken::new(17).unwrap();
-    controls.request_page(PageRequest {
+    let page_receipt = controls.request_page(PageRequest {
         token: page,
         index: 0,
         size: NonZeroU64::new(1).unwrap(),
     });
-    source.complete_worker(page).await;
+    assert_eq!(settled(&page_receipt).await, IntentState::Committed);
     assert_eq!(
         source
             .snapshot()
@@ -1719,12 +1728,12 @@ async fn replace_under_page_recomputes_metadata_and_uses_display_change_range() 
     let source = two_row_source_on(async_runtime());
     let controls = source.controls();
     let page = IntentToken::new(18).unwrap();
-    controls.request_page(PageRequest {
+    let page_receipt = controls.request_page(PageRequest {
         token: page,
         index: 0,
         size: NonZeroU64::new(1).unwrap(),
     });
-    source.complete_worker(page).await;
+    assert_eq!(settled(&page_receipt).await, IntentState::Committed);
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&observed);
     let _subscription = source
@@ -1768,6 +1777,8 @@ async fn page_request_from_filter_commit_retains_committed_filter() {
     let page_token = IntentToken::new(25).unwrap();
     let requested = Arc::new(AtomicBool::new(false));
     let callback_requested = Arc::clone(&requested);
+    let page_receipt = Arc::new(std::sync::Mutex::new(None));
+    let callback_receipt = Arc::clone(&page_receipt);
     let _subscription = source
         .subscribe_and_snapshot(Arc::new(move |change| {
             if matches!(
@@ -1778,23 +1789,29 @@ async fn page_request_from_filter_commit_retains_committed_filter() {
                 })
             ) && !callback_requested.swap(true, Ordering::AcqRel)
             {
-                callback_controls.request_page(PageRequest {
+                let receipt = callback_controls.request_page(PageRequest {
                     token: page_token,
                     index: 0,
                     size: NonZeroU64::new(1).unwrap(),
                 });
+                *callback_receipt.lock().unwrap() = Some(receipt);
             }
         }))
         .unwrap()
         .subscription;
     let filter = IntentToken::new(24).unwrap();
-    controls.request_filter(filter, Some(Arc::new(|row| row.symbol.starts_with('A'))));
-    source.complete_worker(filter).await;
-    assert_eq!(
-        source.receipt_for(filter),
-        IntentReceipt::Accepted { token: filter }
-    );
-    source.complete_worker(page_token).await;
+    let filter_receipt =
+        controls.request_filter(filter, Some(Arc::new(|row| row.symbol.starts_with('A'))));
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
+    // The filter settles before listeners run; wait for the listener's page.
+    let page = loop {
+        let receipt = page_receipt.lock().unwrap().clone();
+        if let Some(receipt) = receipt {
+            break receipt;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(settled(&page).await, IntentState::Committed);
     let committed = source.snapshot().committed_state().clone();
     assert_eq!(committed.filter_revision, 1);
     assert_eq!(committed.page.as_ref().unwrap().size, 1);
@@ -1814,17 +1831,18 @@ async fn filter_under_page_tracks_the_full_filtered_universe() {
     .unwrap();
     let controls = source.controls();
     let page = IntentToken::new(26).unwrap();
-    controls.request_page(PageRequest {
+    let page_receipt = controls.request_page(PageRequest {
         token: page,
         index: 0,
         size: NonZeroU64::new(1).unwrap(),
     });
-    source.complete_worker(page).await;
+    assert_eq!(settled(&page_receipt).await, IntentState::Committed);
     let before = source.snapshot();
     let before_key = before.row_key(TableIndex::ZERO);
     let filter = IntentToken::new(27).unwrap();
-    controls.request_filter(filter, Some(Arc::new(|row| row.symbol.as_ref() == "A1")));
-    source.complete_worker(filter).await;
+    let filter_receipt =
+        controls.request_filter(filter, Some(Arc::new(|row| row.symbol.as_ref() == "A1")));
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let after = source.snapshot();
     assert_eq!(after.row_key(TableIndex::ZERO), before_key);
     assert_eq!(after.revisions().ordering, before.revisions().ordering + 1);
@@ -1855,15 +1873,16 @@ async fn filter_can_reorder_without_changing_pre_page_membership() {
         )
         .unwrap();
     let sort = IntentToken::new(28).unwrap();
-    source.request_sort(SortRequest::single(Col::A, SortDirection::Ascending, sort));
-    source.complete_worker(sort).await;
+    let sort_receipt =
+        source.request_sort(SortRequest::single(Col::A, SortDirection::Ascending, sort));
+    assert_eq!(settled(&sort_receipt).await, IntentState::Committed);
     let before = source.snapshot();
     reverse.store(true, Ordering::Release);
     let filter = IntentToken::new(29).unwrap();
-    source
+    let filter_receipt = source
         .controls()
         .request_filter(filter, Some(Arc::new(|_| true)));
-    source.complete_worker(filter).await;
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let after = source.snapshot();
     assert_eq!(after.revisions().ordering, before.revisions().ordering + 1);
     assert_eq!(after.revisions().universe, before.revisions().universe);
@@ -1879,19 +1898,16 @@ async fn identical_page_requests_and_clears_are_snapshot_noops() {
     let controls = source.controls();
     let initial = source.snapshot();
     let clear = IntentToken::new(40).unwrap();
-    assert_eq!(
-        controls.clear_page(clear),
-        IntentReceipt::Accepted { token: clear }
-    );
+    assert_eq!(controls.clear_page(clear), IntentReceipt::committed(clear));
     assert!(Arc::ptr_eq(&initial, &source.snapshot()));
 
     let first = IntentToken::new(41).unwrap();
-    controls.request_page(PageRequest {
+    let first_receipt = controls.request_page(PageRequest {
         token: first,
         index: 0,
         size: NonZeroU64::new(1).unwrap(),
     });
-    source.complete_worker(first).await;
+    assert_eq!(settled(&first_receipt).await, IntentState::Committed);
     let paged = source.snapshot();
     let repeat = IntentToken::new(42).unwrap();
     assert_eq!(
@@ -1900,100 +1916,9 @@ async fn identical_page_requests_and_clears_are_snapshot_noops() {
             index: 0,
             size: NonZeroU64::new(1).unwrap(),
         }),
-        IntentReceipt::Accepted { token: repeat }
+        IntentReceipt::committed(repeat)
     );
     assert!(Arc::ptr_eq(&paged, &source.snapshot()));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn committed_page_noop_supersedes_a_different_pending_page_intent() {
-    let source = two_row_source_on(async_runtime());
-    let controls = source.controls();
-    let initial = source.snapshot();
-    let pending = IntentToken::new(49).unwrap();
-    source.defer_worker_completion(pending);
-    controls.request_page(PageRequest {
-        token: pending,
-        index: 1,
-        size: NonZeroU64::new(1).unwrap(),
-    });
-    let clear = IntentToken::new(50).unwrap();
-    assert_eq!(
-        controls.clear_page(clear),
-        IntentReceipt::Accepted { token: clear }
-    );
-    source.complete_worker(clear).await;
-    assert_eq!(
-        source.receipt_for(pending),
-        IntentReceipt::Superseded {
-            token: pending,
-            by: clear
-        }
-    );
-    assert_eq!(
-        source.receipt_for(clear),
-        IntentReceipt::Accepted { token: clear }
-    );
-    source.complete_worker(pending).await;
-    assert!(Arc::ptr_eq(&initial, &source.snapshot()));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn equal_committed_page_supersedes_a_pending_clear() {
-    let source = two_row_source_on(async_runtime());
-    let controls = source.controls();
-    let page = IntentToken::new(51).unwrap();
-    controls.request_page(PageRequest {
-        token: page,
-        index: 0,
-        size: NonZeroU64::new(1).unwrap(),
-    });
-    source.complete_worker(page).await;
-    let paged = source.snapshot();
-
-    let pending_clear = IntentToken::new(52).unwrap();
-    source.defer_worker_completion(pending_clear);
-    controls.clear_page(pending_clear);
-    let same_page = IntentToken::new(53).unwrap();
-    controls.request_page(PageRequest {
-        token: same_page,
-        index: 0,
-        size: NonZeroU64::new(1).unwrap(),
-    });
-    source.complete_worker(same_page).await;
-    assert_eq!(
-        source.receipt_for(pending_clear),
-        IntentReceipt::Superseded {
-            token: pending_clear,
-            by: same_page
-        }
-    );
-    source.complete_worker(pending_clear).await;
-    assert!(Arc::ptr_eq(&paged, &source.snapshot()));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn duplicate_live_intent_token_is_rejected_without_replacing_original_work() {
-    let source = two_row_source_on(async_runtime());
-    let controls = source.controls();
-    let token = IntentToken::new(54).unwrap();
-    source.defer_worker_completion(token);
-    assert_eq!(
-        controls.request_filter(token, Some(Arc::new(|_| false))),
-        IntentReceipt::Accepted { token }
-    );
-    assert!(matches!(
-        controls.request_filter(token, Some(Arc::new(|_| true))),
-        IntentReceipt::Rejected {
-            token: rejected,
-            error: TableDataError {
-                kind: TableErrorKind::InvalidSource,
-                ..
-            }
-        } if rejected == token
-    ));
-    source.complete_worker(token).await;
-    assert_eq!(source.snapshot().row_count(), TableIndex::ZERO);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2007,7 +1932,7 @@ async fn replacement_retries_against_query_committed_while_filter_runs_off_lock(
     let filter_blocked = Arc::clone(&blocked);
     let filter_rendezvous = Arc::clone(&rendezvous);
     let filter = IntentToken::new(43).unwrap();
-    controls.request_filter(
+    let filter_receipt = controls.request_filter(
         filter,
         Some(Arc::new(move |_| {
             if filter_armed.load(Ordering::Acquire) && !filter_blocked.swap(true, Ordering::AcqRel)
@@ -2018,7 +1943,7 @@ async fn replacement_retries_against_query_committed_while_filter_runs_off_lock(
             true
         })),
     );
-    source.complete_worker(filter).await;
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     armed.store(true, Ordering::Release);
 
     let replacement = source.clone();
@@ -2029,12 +1954,12 @@ async fn replacement_retries_against_query_committed_while_filter_runs_off_lock(
     });
     rendezvous.wait();
     let page = IntentToken::new(44).unwrap();
-    controls.request_page(PageRequest {
+    let page_receipt = controls.request_page(PageRequest {
         token: page,
         index: 1,
         size: NonZeroU64::new(1).unwrap(),
     });
-    source.complete_worker(page).await;
+    assert_eq!(settled(&page_receipt).await, IntentState::Committed);
     rendezvous.wait();
     replace_thread.join().unwrap();
 
@@ -2057,7 +1982,7 @@ async fn replacement_filter_can_reenter_source_mutation_without_deadlock() {
     let callback_armed = Arc::clone(&armed);
     let callback_entered = Arc::clone(&entered);
     let filter = IntentToken::new(45).unwrap();
-    controls.request_filter(
+    let filter_receipt = controls.request_filter(
         filter,
         Some(Arc::new(move |_| {
             if callback_armed.load(Ordering::Acquire)
@@ -2070,7 +1995,7 @@ async fn replacement_filter_can_reenter_source_mutation_without_deadlock() {
             true
         })),
     );
-    source.complete_worker(filter).await;
+    assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     armed.store(true, Ordering::Release);
 
     let replacement = source.clone();
@@ -2089,129 +2014,432 @@ async fn replacement_filter_can_reenter_source_mutation_without_deadlock() {
     assert_eq!(source.snapshot().row_count(), TableIndex::new(2));
 
     let clear = IntentToken::new(46).unwrap();
-    controls.request_filter(clear, None);
-    source.complete_worker(clear).await;
+    let clear_receipt = controls.request_filter(clear, None);
+    assert_eq!(settled(&clear_receipt).await, IntentState::Committed);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_filter_completion_cannot_publish_over_newer_filter() {
-    let source = two_row_source_on(async_runtime());
-    let controls = source.controls();
-    let older = IntentToken::new(20).unwrap();
-    let newer = IntentToken::new(21).unwrap();
-    source.defer_worker_completion(older);
-    controls.request_filter(older, Some(Arc::new(|_| false)));
-    controls.request_filter(newer, Some(Arc::new(|_| true)));
-    source.complete_worker(newer).await;
-    source.complete_worker(older).await;
-    assert_eq!(
-        source.receipt_for(older),
-        IntentReceipt::Superseded {
-            token: older,
-            by: newer
-        }
-    );
-    assert_eq!(source.snapshot().row_count(), TableIndex::new(2));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rejected_mailbox_admission_does_not_supersede_latest_accepted_work() {
-    let source = InMemoryTableDataSource::<Row, RowKey, Col>::new_with_paused_worker(
+fn paused_two_row_source() -> InMemoryTableDataSource<Row, RowKey, Col> {
+    InMemoryTableDataSource::new_with_paused_worker(
         async_runtime(),
         vec![(RowKey(1), row("A")), (RowKey(2), row("B"))],
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn pending_state(receipt: &IntentReceipt) -> IntentState {
+    receipt.completion().expect("accepted").state()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn committed_page_noop_supersedes_a_different_pending_page_intent() {
+    let source = paused_two_row_source();
     let controls = source.controls();
-    let mut latest = IntentToken::new(100).unwrap();
-    for raw in 100_u64..132 {
-        let token = IntentToken::new(raw).unwrap();
-        latest = token;
-        let keep_all = raw != 131;
-        assert_eq!(
-            controls.request_filter(token, Some(Arc::new(move |_| keep_all))),
-            IntentReceipt::Accepted { token }
-        );
-    }
-    let rejected = IntentToken::new(132).unwrap();
+    let initial = source.snapshot();
+    let pending = IntentToken::new(49).unwrap();
+    let pending_receipt = controls.request_page(PageRequest {
+        token: pending,
+        index: 1,
+        size: NonZeroU64::new(1).unwrap(),
+    });
+    assert_eq!(pending_state(&pending_receipt), IntentState::Pending);
+    let clear = IntentToken::new(50).unwrap();
+    assert_eq!(controls.clear_page(clear), IntentReceipt::committed(clear));
+    assert_eq!(
+        pending_state(&pending_receipt),
+        IntentState::Superseded { by: clear }
+    );
+    assert_eq!(source.pending_intent_count(), 0);
+    source.resume_worker_dequeue();
+    assert!(Arc::ptr_eq(&initial, &source.snapshot()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn equal_committed_page_supersedes_a_pending_clear() {
+    let source = paused_two_row_source();
+    let controls = source.controls();
+    let page = IntentToken::new(51).unwrap();
+    let page_receipt = controls.request_page(PageRequest {
+        token: page,
+        index: 0,
+        size: NonZeroU64::new(1).unwrap(),
+    });
+    // The worker is paused; replace computes against the desired query, so
+    // it commits the page and settles its intent.
+    source
+        .replace(vec![(RowKey(1), row("A")), (RowKey(2), row("B"))])
+        .unwrap();
+    assert_eq!(settled(&page_receipt).await, IntentState::Committed);
+    let paged = source.snapshot();
+    assert_eq!(paged.row_count(), TableIndex::new(1));
+
+    let pending_clear = IntentToken::new(52).unwrap();
+    let clear_receipt = controls.clear_page(pending_clear);
+    assert_eq!(pending_state(&clear_receipt), IntentState::Pending);
+    let same_page = IntentToken::new(53).unwrap();
+    assert_eq!(
+        controls.request_page(PageRequest {
+            token: same_page,
+            index: 0,
+            size: NonZeroU64::new(1).unwrap(),
+        }),
+        IntentReceipt::committed(same_page)
+    );
+    assert_eq!(
+        pending_state(&clear_receipt),
+        IntentState::Superseded { by: same_page }
+    );
+    source.resume_worker_dequeue();
+    assert!(Arc::ptr_eq(&paged, &source.snapshot()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_pending_intent_token_is_rejected_without_replacing_the_pending_intent() {
+    let source = paused_two_row_source();
+    let controls = source.controls();
+    let token = IntentToken::new(54).unwrap();
+    let receipt = controls.request_filter(token, Some(Arc::new(|_| false)));
+    assert_eq!(pending_state(&receipt), IntentState::Pending);
     assert!(matches!(
-        controls.request_filter(rejected, Some(Arc::new(|_| true))),
+        controls.request_filter(token, Some(Arc::new(|_| true))),
         IntentReceipt::Rejected {
-            token,
+            token: rejected,
             error: TableDataError {
-                kind: TableErrorKind::Retryable,
+                kind: TableErrorKind::InvalidSource,
                 ..
             }
-        } if token == rejected
+        } if rejected == token
     ));
-    assert_eq!(
-        source.receipt_for(latest),
-        IntentReceipt::Accepted { token: latest }
-    );
-
+    assert_eq!(pending_state(&receipt), IntentState::Pending);
     source.resume_worker_dequeue();
-    source.complete_worker(latest).await;
-    assert_eq!(
-        source.receipt_for(latest),
-        IntentReceipt::Accepted { token: latest }
-    );
+    assert_eq!(settled(&receipt).await, IntentState::Committed);
     assert_eq!(source.snapshot().row_count(), TableIndex::ZERO);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_captured_before_replace_cannot_overwrite_newer_rows() {
+async fn superseded_filter_never_publishes_and_newest_commits() {
+    let source = paused_two_row_source();
+    let controls = source.controls();
+    let older = IntentToken::new(20).unwrap();
+    let newer = IntentToken::new(21).unwrap();
+    let older_receipt = controls.request_filter(older, Some(Arc::new(|_| false)));
+    let newer_receipt = controls.request_filter(newer, Some(Arc::new(|_| true)));
+    assert_eq!(
+        pending_state(&older_receipt),
+        IntentState::Superseded { by: newer }
+    );
+    source.resume_worker_dequeue();
+    assert_eq!(settled(&newer_receipt).await, IntentState::Committed);
+    let snapshot = source.snapshot();
+    assert_eq!(snapshot.row_count(), TableIndex::new(2));
+    assert_eq!(snapshot.committed_state().filter_revision, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_intents_keep_one_pending_and_compute_only_the_newest() {
+    let source = paused_two_row_source();
+    let controls = source.controls();
+    let calls: Arc<Vec<AtomicUsize>> = Arc::new((0..32).map(|_| AtomicUsize::new(0)).collect());
+    let mut receipts = Vec::new();
+    for index in 0..32_usize {
+        let token = IntentToken::new(100 + u64::try_from(index).unwrap()).unwrap();
+        let counter = Arc::clone(&calls);
+        let keep_all = index != 31;
+        let receipt = controls.request_filter(
+            token,
+            Some(Arc::new(move |_| {
+                counter[index].fetch_add(1, Ordering::Relaxed);
+                keep_all
+            })),
+        );
+        assert!(
+            matches!(receipt, IntentReceipt::Accepted { token: accepted, .. } if accepted == token)
+        );
+        receipts.push(receipt);
+    }
+    assert_eq!(source.pending_intent_count(), 1);
+    for (index, receipt) in receipts.iter().enumerate().take(31) {
+        let by = IntentToken::new(101 + u64::try_from(index).unwrap()).unwrap();
+        assert_eq!(pending_state(receipt), IntentState::Superseded { by });
+    }
+    source.resume_worker_dequeue();
+    assert_eq!(settled(&receipts[31]).await, IntentState::Committed);
+    assert_eq!(source.pending_intent_count(), 0);
+    assert!(
+        calls[..31]
+            .iter()
+            .all(|count| count.load(Ordering::Relaxed) == 0)
+    );
+    assert!(calls[31].load(Ordering::Relaxed) > 0);
+    assert_eq!(source.snapshot().row_count(), TableIndex::ZERO);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_filter_applies_to_rows_replaced_while_it_computes() {
     let source = two_row_source_on(async_runtime());
     let controls = source.controls();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let blocked = Arc::new(AtomicBool::new(false));
+    let (filter_entered, filter_release, filter_blocked) = (
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&blocked),
+    );
     let token = IntentToken::new(23).unwrap();
-    source.defer_worker_completion(token);
-    controls.request_filter(token, Some(Arc::new(|_| false)));
-    source.replace(vec![(RowKey(3), row("C"))]).unwrap();
-    let replaced = source.snapshot();
-    source.complete_worker(token).await;
+    let receipt = controls.request_filter(
+        token,
+        Some(Arc::new(move |row: &Row| {
+            if !filter_blocked.swap(true, Ordering::AcqRel) {
+                filter_entered.wait();
+                filter_release.wait();
+            }
+            row.symbol.as_ref() != "B"
+        })),
+    );
+    entered.wait();
+    // The worker is inside the filter. replace computes against the desired
+    // query (this filter) and commits it with the new rows.
+    source
+        .replace(vec![(RowKey(3), row("C")), (RowKey(4), row("B"))])
+        .unwrap();
+    release.wait();
+    assert_eq!(settled(&receipt).await, IntentState::Committed);
     let after = source.snapshot();
-    assert_eq!(after.revisions(), replaced.revisions());
-    assert_eq!(after.demand_generation(), replaced.demand_generation());
     assert_eq!(after.row_count(), TableIndex::new(1));
     assert_eq!(
         after.row_key(TableIndex::ZERO),
         TableLoadState::Ready(RowKey(3))
     );
-    assert!(matches!(
-        source.receipt_for(token),
-        IntentReceipt::Rejected {
-            error: TableDataError {
-                kind: TableErrorKind::StaleIntent,
-                ..
-            },
-            ..
-        }
-    ));
+    assert_eq!(after.committed_state().filter_revision, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completed_operation_receipts_use_bounded_storage() {
+async fn many_committed_intents_leave_no_pending_state() {
     let source = two_row_source_on(async_runtime());
     let controls = source.controls();
     for value in 1_000_u64..1_300 {
         let token = IntentToken::new(value).unwrap();
-        controls.request_filter(token, Some(Arc::new(|_| true)));
-        source.complete_worker(token).await;
+        let receipt = controls.request_filter(token, Some(Arc::new(|_| true)));
+        assert_eq!(settled(&receipt).await, IntentState::Committed);
     }
-    assert!(source.operation_record_count() <= 256);
+    assert_eq!(source.pending_intent_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_completion_release_before_worker_wait_is_not_lost() {
+async fn completion_settled_before_the_wait_starts_is_observed() {
     let source = two_row_source_on(async_runtime());
     let controls = source.controls();
-    let token = IntentToken::new(22).unwrap();
-    source.defer_worker_completion(token);
-    controls.request_filter(token, Some(Arc::new(|_| true)));
-    tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        source.complete_worker(token),
-    )
-    .await
-    .expect("a pre-released deterministic worker gate must remain released");
+    let receipt = controls.request_filter(IntentToken::new(22).unwrap(), Some(Arc::new(|_| true)));
+    let completion = receipt.completion().expect("accepted").clone();
+    while !completion.is_settled() {
+        tokio::task::yield_now().await;
+    }
+    let state = tokio::time::timeout(std::time::Duration::from_millis(250), completion.settled())
+        .await
+        .expect("a settled completion must not wait");
+    assert_eq!(state, IntentState::Committed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filter_then_sort_compose_into_one_desired_query() {
+    let source = paused_two_row_source();
+    source
+        .register_comparator(
+            Col::A,
+            Arc::new(|left, right| left.symbol.cmp(&right.symbol)),
+        )
+        .unwrap();
+    let filter = source.controls().request_filter(
+        IntentToken::new(60).unwrap(),
+        Some(Arc::new(|row| row.symbol.as_ref() == "A")),
+    );
+    let sort_token = IntentToken::new(61).unwrap();
+    let sort = source.request_sort(SortRequest::single(
+        Col::A,
+        SortDirection::Descending,
+        sort_token,
+    ));
+    assert_eq!(
+        pending_state(&filter),
+        IntentState::Superseded { by: sort_token }
+    );
+    source.resume_worker_dequeue();
+    assert_eq!(settled(&sort).await, IntentState::Committed);
+    let snapshot = source.snapshot();
+    assert_eq!(snapshot.committed_state().filter_revision, 1);
+    assert_eq!(snapshot.committed_state().sort[0].column, Col::A);
+    assert_eq!(snapshot.row_count(), TableIndex::new(1));
+    assert_eq!(
+        snapshot.row_key(TableIndex::ZERO),
+        TableLoadState::Ready(RowKey(1))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_comparator_intent_leaves_the_desired_query_unchanged() {
+    let source = paused_two_row_source();
+    let filter = source.controls().request_filter(
+        IntentToken::new(62).unwrap(),
+        Some(Arc::new(|row| row.symbol.as_ref() == "A")),
+    );
+    let rejected = IntentToken::new(63).unwrap();
+    assert!(matches!(
+        source.request_sort(SortRequest::single(Col::Missing, SortDirection::Ascending, rejected)),
+        IntentReceipt::Rejected {
+            token,
+            error: TableDataError { kind: TableErrorKind::InvalidSource, .. }
+        } if token == rejected
+    ));
+    assert_eq!(pending_state(&filter), IntentState::Pending);
+    source.resume_worker_dequeue();
+    assert_eq!(settled(&filter).await, IntentState::Committed);
+    let snapshot = source.snapshot();
+    assert!(snapshot.committed_state().sort.is_empty());
+    assert_eq!(snapshot.row_count(), TableIndex::new(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_intent_while_a_job_runs_recomputes_and_never_rejects() {
+    let source = two_row_source_on(async_runtime());
+    let controls = source.controls();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let blocked = Arc::new(AtomicBool::new(false));
+    let (filter_entered, filter_release, filter_blocked) = (
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&blocked),
+    );
+    let first = controls.request_filter(
+        IntentToken::new(64).unwrap(),
+        Some(Arc::new(move |_| {
+            if !filter_blocked.swap(true, Ordering::AcqRel) {
+                filter_entered.wait();
+                filter_release.wait();
+            }
+            true
+        })),
+    );
+    entered.wait();
+    let newer = IntentToken::new(65).unwrap();
+    let second = controls.request_filter(newer, Some(Arc::new(|row| row.symbol.as_ref() == "B")));
+    assert_eq!(pending_state(&first), IntentState::Superseded { by: newer });
+    release.wait();
+    assert_eq!(settled(&second).await, IntentState::Committed);
+    let snapshot = source.snapshot();
+    assert_eq!(snapshot.row_count(), TableIndex::new(1));
+    assert_eq!(
+        snapshot.row_key(TableIndex::ZERO),
+        TableLoadState::Ready(RowKey(2))
+    );
+    assert_eq!(snapshot.committed_state().filter_revision, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn obsolete_queued_sort_never_calls_its_comparator() {
+    let source = paused_two_row_source();
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let b_calls = Arc::new(AtomicUsize::new(0));
+    let (a_counter, b_counter) = (Arc::clone(&a_calls), Arc::clone(&b_calls));
+    source
+        .register_comparator(
+            Col::A,
+            Arc::new(move |left, right| {
+                a_counter.fetch_add(1, Ordering::Relaxed);
+                left.symbol.cmp(&right.symbol)
+            }),
+        )
+        .unwrap();
+    source
+        .register_comparator(
+            Col::B,
+            Arc::new(move |left, right| {
+                b_counter.fetch_add(1, Ordering::Relaxed);
+                right.symbol.cmp(&left.symbol)
+            }),
+        )
+        .unwrap();
+    let _obsolete = source.request_sort(SortRequest::single(
+        Col::A,
+        SortDirection::Ascending,
+        IntentToken::new(66).unwrap(),
+    ));
+    let newest = source.request_sort(SortRequest::single(
+        Col::B,
+        SortDirection::Ascending,
+        IntentToken::new(67).unwrap(),
+    ));
+    source.resume_worker_dequeue();
+    assert_eq!(settled(&newest).await, IntentState::Committed);
+    assert_eq!(a_calls.load(Ordering::Relaxed), 0);
+    assert!(b_calls.load(Ordering::Relaxed) > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_keeps_a_pending_job_valid() {
+    let source = two_row_source_on(async_runtime());
+    let controls = source.controls();
+    let initial_generation = source.snapshot().demand_generation();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let blocked = Arc::new(AtomicBool::new(false));
+    let (filter_entered, filter_release, filter_blocked) = (
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&blocked),
+    );
+    let receipt = controls.request_filter(
+        IntentToken::new(68).unwrap(),
+        Some(Arc::new(move |row: &Row| {
+            if !filter_blocked.swap(true, Ordering::AcqRel) {
+                filter_entered.wait();
+                filter_release.wait();
+            }
+            row.symbol.as_ref() == "A"
+        })),
+    );
+    entered.wait();
+    let refresh = IntentToken::new(69).unwrap();
+    assert_eq!(source.refresh(refresh), IntentReceipt::committed(refresh));
+    release.wait();
+    assert_eq!(settled(&receipt).await, IntentState::Committed);
+    let snapshot = source.snapshot();
+    assert_eq!(snapshot.demand_generation(), initial_generation + 2);
+    assert_eq!(snapshot.row_count(), TableIndex::new(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_comparator_rejects_its_intent_and_keeps_the_committed_query() {
+    let source = two_row_source_on(async_runtime());
+    source
+        .register_comparator(
+            Col::B,
+            Arc::new(|_, _| panic!("comparator failure (expected by this test)")),
+        )
+        .unwrap();
+    source
+        .register_comparator(
+            Col::A,
+            Arc::new(|left, right| left.symbol.cmp(&right.symbol)),
+        )
+        .unwrap();
+    let failing = source.request_sort(SortRequest::single(
+        Col::B,
+        SortDirection::Ascending,
+        IntentToken::new(70).unwrap(),
+    ));
+    assert!(matches!(
+        settled(&failing).await,
+        IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+    ));
+    assert!(source.snapshot().committed_state().sort.is_empty());
+    let recovered = source.request_sort(SortRequest::single(
+        Col::A,
+        SortDirection::Descending,
+        IntentToken::new(71).unwrap(),
+    ));
+    assert_eq!(settled(&recovered).await, IntentState::Committed);
+    assert_eq!(source.snapshot().committed_state().sort[0].column, Col::A);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2221,7 +2449,6 @@ async fn dropping_last_in_memory_owner_cancels_workers_without_task_leak() {
         let source = two_row_source_on(async_runtime());
         let controls = source.controls();
         probe = source.worker_probe();
-        source.defer_worker_completion(IntentToken::new(30).unwrap());
         controls.request_filter(IntentToken::new(30).unwrap(), Some(Arc::new(|_| true)));
         assert!(probe.in_flight_task_count() > 0);
         drop(controls);
@@ -2234,6 +2461,7 @@ async fn dropping_last_in_memory_owner_cancels_workers_without_task_leak() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_source_with_paused_dequeue_does_not_keep_inner_alive() {
     let probe;
+    let completion;
     {
         let source = InMemoryTableDataSource::<Row, RowKey, Col>::new_with_paused_worker(
             async_runtime(),
@@ -2242,8 +2470,17 @@ async fn dropping_a_source_with_paused_dequeue_does_not_keep_inner_alive() {
         .unwrap();
         probe = source.worker_probe();
         assert_eq!(probe.in_flight_task_count(), 1);
+        let receipt = source
+            .controls()
+            .request_filter(IntentToken::new(31).unwrap(), Some(Arc::new(|_| false)));
+        completion = receipt.completion().expect("accepted").clone();
+        assert_eq!(completion.state(), IntentState::Pending);
         drop(source);
     }
     probe.wait_until_in_flight(0).await;
     assert_eq!(probe.in_flight_task_count(), 0);
+    assert!(matches!(
+        completion.settled().await,
+        IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+    ));
 }

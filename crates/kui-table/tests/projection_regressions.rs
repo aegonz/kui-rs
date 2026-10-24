@@ -247,17 +247,13 @@ fn retryable_row_key_error_uses_exact_generation_row_column_and_fresh_tokens() {
 
     assert_eq!(
         retry.retry().expect("first retry must issue a token"),
-        IntentReceipt::Accepted {
-            token: kui_table::IntentToken::new(41).expect("fixture token is valid")
-        }
+        IntentReceipt::committed(kui_table::IntentToken::new(41).expect("fixture token is valid"))
     );
     assert_eq!(
         retry
             .retry()
             .expect("second retry must issue a fresh token"),
-        IntentReceipt::Accepted {
-            token: kui_table::IntentToken::new(42).expect("fixture token is valid")
-        }
+        IntentReceipt::committed(kui_table::IntentToken::new(42).expect("fixture token is valid"))
     );
 
     let requests = fixture.retry_requests();

@@ -69,7 +69,7 @@ fn sparse_width_overrides_follow_keys_across_a_reverse_reorder() {
                 column: key,
                 width,
             }),
-            IntentReceipt::Accepted { token }
+            IntentReceipt::committed(token)
         );
     }
 
@@ -130,7 +130,7 @@ fn apply_reorder(
             column,
             before,
         }),
-        IntentReceipt::Accepted { token }
+        IntentReceipt::committed(token)
     );
 }
 

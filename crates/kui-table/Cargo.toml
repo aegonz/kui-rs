@@ -12,9 +12,7 @@ publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-futures-util.workspace = true
 kui.workspace = true
-lru.workspace = true
 parking_lot.workspace = true
 rpds.workspace = true
 rustc-hash.workspace = true
