@@ -126,8 +126,8 @@ fn a_gpu_error_on_another_device_leaves_the_harness_replaying() {
         assert_eq!(
             frame("after another device's error"),
             OUTSIDE,
-            "replay {replay}: the harness's renderer counts its own device's \
-             errors, and its device reported none"
+            "replay {replay}: another device's error does not move the count \
+             the harness's renderer reads, so it still replays what it retained"
         );
     }
 }
