@@ -584,8 +584,10 @@ pub struct ViewContainer {
     /// Overlay-bookkeeping changed outside the rebuild flow (audit G8):
     /// the event-path dismissal drain (`process_overlay_dismiss_requests`)
     /// removed declarative entries / started exits, so the next `rebuild()`
-    /// must run `run_overlay_sync` even on a frame with no rebuild-dirty
-    /// work. All other overlay-request mutations happen during recompose
+    /// must still take the declarative overlay sync (collect the requests,
+    /// then `run_overlay_sync` when a request or a live declarative overlay
+    /// remains) even on a frame with no rebuild-dirty work. All other
+    /// overlay-request mutations happen during recompose
     /// (`should_rebuild_tree`), so paint-only frames skip the full-tree
     /// overlay-request collection entirely.
     overlay_sync_pending: bool,

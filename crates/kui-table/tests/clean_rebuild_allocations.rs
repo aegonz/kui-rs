@@ -8,10 +8,6 @@
 //! the input requested), then a frame with no input runs `rebuild()` again.
 //! Both calls must report no change and allocate nothing.
 
-#[global_allocator]
-static TEST_ALLOCATOR: kui::alloc_counter::SystemCountingAllocator =
-    kui::alloc_counter::SystemCountingAllocator::system();
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -27,6 +23,10 @@ use kui_table::{
     SyntheticTableDataSource, Table, TableColumnDescriptor, TableColumnSource, TableDataSource,
 };
 use kui_test::Harness;
+
+#[global_allocator]
+static TEST_ALLOCATOR: kui::alloc_counter::SystemCountingAllocator =
+    kui::alloc_counter::SystemCountingAllocator::system();
 
 const ROWS: u64 = 1_000_000_000;
 const COLUMNS: u64 = 1_000_000_000;
