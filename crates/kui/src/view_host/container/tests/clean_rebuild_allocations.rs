@@ -145,9 +145,13 @@ fn clean_frame_rebuild_allocates_nothing_with_a_silent_overlay_provider() {
     });
     let mut container = ViewContainer::new(view_factory, handle, tx);
     settle(&mut container);
-    assert!(
-        !container.overlay_providers.is_empty(),
-        "precondition: the tooltip registers an overlay provider"
+    let mut providers = Vec::new();
+    container.overlay_providers.snapshot_into(&mut providers);
+    assert_eq!(
+        providers.len(),
+        2,
+        "precondition: the synthetic overlay host and the tooltip both \
+         register as overlay providers"
     );
     assert!(
         container.declarative_overlays.is_empty(),
