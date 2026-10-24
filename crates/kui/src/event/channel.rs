@@ -441,6 +441,11 @@ impl<T> BoundedEventReceiver<T> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Whether every sender has dropped. Events may still be queued.
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.inner.sender_count.load(Ordering::Acquire) == 0
+    }
 }
 
 fn bounded_event_channel<T>(
