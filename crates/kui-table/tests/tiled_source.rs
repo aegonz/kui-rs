@@ -19,8 +19,8 @@ use kui::state::Observable;
 use kui::{DynView, Reactive, ReactiveContext};
 use kui_table::{
     ChangedColumns, ColumnCapabilities, ColumnWidth, DataChangeKind, DataRevisions,
-    DemandDirection, DemandPriority, IntentReceipt, IntentState, IntentToken, JitterSource,
-    LoadedTile, SyntheticTableColumnSource, Table, TableChangeSet, TableClock,
+    DemandDirection, DemandPriority, IntentCompletion, IntentReceipt, IntentState, IntentToken,
+    JitterSource, LoadedTile, SyntheticTableColumnSource, Table, TableChangeSet, TableClock,
     TableColumnDescriptor, TableColumnSource, TableDataError, TableDataSource, TableDelayFuture,
     TableDemandLease, TableDemandWindow, TableElement, TableLoadState, TableRetryRequest,
     TableSelectionController, TableTileLoader, TableViewportDemand, TileCoordinate, TileLoadFuture,
@@ -7160,15 +7160,36 @@ async fn refresh_completion_commits_once_the_reset_publishes() {
         test_config(1, 1),
     )
     .unwrap();
+    // The listener reads the refresh's completion when the reset reaches it.
+    // The worker runs only when this test awaits, after the slot is filled.
+    let in_flight = Arc::new(OnceLock::<IntentCompletion>::new());
+    let state_at_reset = Arc::new(Mutex::new(None));
+    let (listener_in_flight, listener_state) =
+        (Arc::clone(&in_flight), Arc::clone(&state_at_reset));
+    let _subscription = source
+        .subscribe_and_snapshot(Arc::new(move |change| {
+            if let TableChangeSet::Data(data) = change
+                && data.kind == DataChangeKind::Reset
+                && let Some(completion) = listener_in_flight.get()
+            {
+                *listener_state.lock().unwrap() = Some(completion.state());
+            }
+        }))
+        .unwrap()
+        .subscription;
     let receipt = source.refresh(IntentToken::new(432).unwrap());
     let completion = receipt
         .completion()
         .expect("the tiled source accepts a refresh")
         .clone();
+    assert!(in_flight.set(completion.clone()).is_ok());
     let state = tokio::time::timeout(Duration::from_secs(1), completion.settled())
         .await
         .expect("the refresh settles");
     assert_eq!(state, IntentState::Committed);
+    // The reset was delivered while the refresh was still pending: it
+    // commits only after its reset publishes.
+    assert_eq!(*state_at_reset.lock().unwrap(), Some(IntentState::Pending));
     assert_eq!(source.snapshot().demand_generation(), 2);
 }
 
