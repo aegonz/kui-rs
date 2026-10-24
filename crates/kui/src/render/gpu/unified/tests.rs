@@ -7497,6 +7497,59 @@ fn placed_text_glyphs_match_the_tessellated_glyph_quads() {
     }
 }
 
+// ---------- GPU-15: an offscreen composite is upright and unringed ----------
+
+/// GPU-15: an offscreen group composites what its children draw, where
+/// they draw it. Blue, green and red marks at three corners of a 48 px
+/// square, drawn inline, inside a compositing group, a drawing group and a
+/// mask group whose mask covers the frame, give one frame.
+///
+/// Before the fix the composite sampled its scratch texture upside down, so
+/// the marks swapped rows, and its coverage ramp dimmed the pixels along the
+/// group's edges, where the marks lie.
+#[test]
+fn a_composited_group_shows_what_its_children_show_without_it() {
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let marks = || {
+        vec![
+            Primitive::filled_rect(
+                Rect::from_xywh(10.0, 10.0, 8.0, 8.0),
+                crate::style::Color::BLUE,
+            ),
+            Primitive::filled_rect(
+                Rect::from_xywh(50.0, 10.0, 8.0, 8.0),
+                crate::style::Color::GREEN,
+            ),
+            Primitive::filled_rect(
+                Rect::from_xywh(50.0, 50.0, 8.0, 8.0),
+                crate::style::Color::RED,
+            ),
+        ]
+    };
+    let inline = boundary_blocks::reference(&fixture, &marks());
+    let (width, height) = DRIFT_VIEWPORT;
+    let mask = vec![Primitive::filled_rect(
+        Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
+        crate::style::Color::WHITE,
+    )];
+    let groups = [
+        ("a compositing group", Primitive::compositing_group(marks())),
+        ("a drawing group", Primitive::drawing_group(marks(), 7)),
+        ("a mask group", Primitive::mask_group(mask, marks())),
+    ];
+    let failures: Vec<String> = groups
+        .into_iter()
+        .filter_map(|(what, group)| {
+            let grouped = boundary_blocks::reference(&fixture, &[group]);
+            frame_difference(&grouped, &inline).map(|difference| format!("{what}: {difference}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod population_measure;

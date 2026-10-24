@@ -7,15 +7,18 @@
 //! [`crate::goldens::PixelTolerance::GPU`].
 //!
 //! The corpus covers every offscreen path the GPU-15 orientation probe
-//! classified. These were mirrored at `v2-baseline`:
+//! classified. These were mirrored at `v2-baseline`, and their composites
+//! dimmed the pixels along the dest's edges:
 //!
 //! - compositing, blur and drawing groups;
 //! - masks;
 //! - small-symbol vector supersampling;
 //! - backdrop blur.
 //!
-//! These controls were correctly oriented: flat content, raster-cache
-//! promotion and static graphics. The corpus also has a GPU-16 fixture
+//! Both defects are fixed in `blur.wgsl`, and those goldens, re-baselined
+//! under the oracle, are a regression pin. These controls were correctly
+//! oriented throughout: flat content, raster-cache promotion and static
+//! graphics. The corpus also has a GPU-16 fixture
 //! (adjacent cached boundary slices; fixed, so its goldens are a regression
 //! pin) and a GPU-23 fixture (a sharp stroked rect). The raster-promotion
 //! goldens are a regression pin too: GPU-25 (a promoted boundary's
@@ -77,7 +80,6 @@ pub struct GoldenFixture {
 
 const VIEW: Size = Size::new(64.0, 64.0);
 const SMALL_VIEW: Size = Size::new(32.0, 32.0);
-const GPU_15: &[&str] = &["GPU-15"];
 const NO_DEFECTS: &[&str] = &[];
 
 /// Blue top-left, green top-right and red bottom-right marks in a 48x48 area.
@@ -159,28 +161,28 @@ fn group_fixtures() -> Vec<GoldenFixture> {
             VIEW,
             vec![Primitive::compositing_group(corner_marks())],
             OracleTolerance::COMPOSITE,
-            GPU_15,
+            NO_DEFECTS,
         ),
         fixture(
             "blur_group",
             VIEW,
             vec![Primitive::blur_group(corner_marks(), 1.0)],
             OracleTolerance::BLUR,
-            GPU_15,
+            NO_DEFECTS,
         ),
         fixture(
             "drawing_group",
             VIEW,
             vec![Primitive::drawing_group(corner_marks(), 7)],
             OracleTolerance::COMPOSITE,
-            GPU_15,
+            NO_DEFECTS,
         ),
         fixture(
             "mask_group",
             VIEW,
             vec![Primitive::mask_group(mask, corner_marks())],
             OracleTolerance::COMPOSITE,
-            GPU_15,
+            NO_DEFECTS,
         ),
         fixture(
             "vector_supersample",
@@ -190,7 +192,7 @@ fn group_fixtures() -> Vec<GoldenFixture> {
                 VectorSupersamplingPolicy::SMALL_SYMBOLS,
             )],
             OracleTolerance::COMPOSITE,
-            GPU_15,
+            NO_DEFECTS,
         ),
         fixture(
             "text_flat",
@@ -204,7 +206,7 @@ fn group_fixtures() -> Vec<GoldenFixture> {
             VIEW,
             vec![Primitive::compositing_group(text_marks())],
             OracleTolerance::COMPOSITE,
-            GPU_15,
+            NO_DEFECTS,
         ),
     ]
 }
@@ -224,7 +226,7 @@ fn backdrop_blur_fixture() -> GoldenFixture {
             )),
         ],
         OracleTolerance::BLUR,
-        GPU_15,
+        NO_DEFECTS,
     )
 }
 
