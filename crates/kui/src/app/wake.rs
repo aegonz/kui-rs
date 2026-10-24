@@ -12,7 +12,8 @@
 //! - the render thread, on a transient present skip (`RETRY`);
 //! - the window's event channel, on every admitted event and when its last
 //!   sender drops (`EVENT`), the devtools channel on every request
-//!   (`DEVTOOLS`), and the host at app exit (`SHUTDOWN`, which stays set).
+//!   (`DEVTOOLS`), and the host when the window closes or the app exits
+//!   (`SHUTDOWN`, which stays set).
 //!   The loop takes `EVENT` and `DEVTOOLS` at the top of an iteration,
 //!   before it drains what they announce ([`WakeSlot::take_channels`]), and
 //!   the other bits after it handled events ([`WakeSlot::take`]).
@@ -97,8 +98,9 @@ impl WakeReason {
     /// A devtools request is queued for the window (`devtools`). Taken with
     /// [`WakeSlot::take_channels`].
     pub const DEVTOOLS: Self = Self(1 << 10);
-    /// The app is exiting: the loop ends at the top of its next iteration.
-    /// Once signalled it stays set.
+    /// The host asks the loop to end, at the top of its next iteration: the
+    /// window closed (`UiThreads::release`) or the app is exiting. Once
+    /// signalled it stays set.
     pub const SHUTDOWN: Self = Self(1 << 11);
 
     /// The reason bit of `lane`.

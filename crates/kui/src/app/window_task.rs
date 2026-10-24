@@ -614,9 +614,9 @@ impl WindowTask {
     }
 
     /// Run the window's frame loop on the calling thread, the window's UI
-    /// thread, until the event channel disconnects (the window closed) or
-    /// the host signals `SHUTDOWN` (app exit); then stop the link and join
-    /// the render thread.
+    /// thread, until the host signals `SHUTDOWN` (the window closed or the
+    /// app is exiting) or the event channel disconnects (every sender
+    /// dropped); then stop the link and join the render thread.
     ///
     /// Each iteration takes one clock sample, then the channel bits
     /// (`EVENT`, `DEVTOOLS`, `SHUTDOWN`) and drains what they announce:
