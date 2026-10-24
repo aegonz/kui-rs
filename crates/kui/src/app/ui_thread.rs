@@ -271,7 +271,7 @@ mod tests {
         }
     }
 
-    /// TH1: the loop runs on a thread named for its window, inside the
+    /// MOD-01: the loop runs on a thread named for its window, inside the
     /// app's runtime.
     #[test]
     fn a_ui_thread_is_named_and_enters_the_runtime() {
