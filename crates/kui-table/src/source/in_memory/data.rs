@@ -1,9 +1,9 @@
 //! The in-memory data source: one immutable snapshot per published query,
 //! with sorting, filtering and paging computed off the caller's thread.
 
-use std::sync::Arc;
 #[cfg(feature = "test-introspection")]
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use kui::RuntimeContext;
@@ -27,7 +27,7 @@ use crate::source::{
 use crate::source::{TableDemandReceiver, TableViewportDemand};
 
 use super::query::{QueryConfig, comparators_for, prepare_replacement, validate_query};
-use super::worker::{IntentLedger, PendingIntent, data_worker};
+use super::worker::{IntentLedger, PendingIntent, WorkerExit, data_worker};
 use super::{
     InMemoryComparator, InMemoryFilter, InMemoryRowKey, PageRequest, begin_worker, checked_next,
     index_unique_row_keys, rejection, table_index_len,
@@ -289,10 +289,14 @@ where
             worker_dequeue: Arc::clone(&worker_dequeue),
         });
         let weak = Arc::downgrade(&inner);
+        let exit = WorkerExit {
+            inner: Weak::clone(&weak),
+        };
         let blocking = runtime.handle().clone();
         #[cfg(feature = "test-introspection")]
         runtime.spawn(data_worker(
             weak,
+            exit,
             wake_rx,
             blocking,
             cancellation,
@@ -302,6 +306,7 @@ where
         #[cfg(not(feature = "test-introspection"))]
         runtime.spawn(data_worker(
             weak,
+            exit,
             wake_rx,
             blocking,
             cancellation,
@@ -451,7 +456,7 @@ where
         }
         let already_committed = !committed.query.delta(&desired).any();
         if !already_committed {
-            if self.inner.wake.is_closed() {
+            if ledger.closed {
                 return rejection(
                     token,
                     TableDataError::invalid("in-memory source worker is closed"),
