@@ -93,9 +93,7 @@ pub(super) struct BoundaryRasterSnapshot<H = BoundaryGpuHandles> {
     /// Whether the snapshot holds a rounded rect's antialiased edge: the
     /// body draws with [`GeometryPipeline::RoundedRect`], as a rect with
     /// rounded corners, filled or stroked, an inset shadow and a drop shadow
-    /// with rounded corners or a spread do. That edge takes its width from
-    /// how its distance to the edge changes across the two-by-two quad its
-    /// pixel is shaded in, so the snapshot shows the frame's edge pixels
+    /// with rounded corners or a spread do. Such a snapshot is composited
     /// only an even number of physical pixels from where it was captured
     /// ([`composite_origin`]).
     pub(super) rounded_rect_edges: bool,
@@ -365,12 +363,12 @@ fn path_stroke_reach(path: &PathPrimitive) -> f32 {
 /// the composite, which samples between texels, shows every pixel mixed
 /// with its neighbour.
 ///
-/// The GPU shades fragments in two-by-two quads that begin on the even
-/// pixels of the target, and a rounded rect's antialiased edge takes its
-/// width from how its distance to the edge changes across a quad. A
-/// snapshot that begins on an even pixel draws the body in the quads the
-/// frame draws it in, so its edges are the frame's wherever it is
-/// composited an even number of pixels from where it was captured.
+/// The origin is even, so where the first pixel the body can colour is odd
+/// the snapshot holds a column or a row more than the body colours. A
+/// rounded rect's edge does not depend on it: its antialiasing width is the
+/// gradient of its distance to the edge at the pixel itself, so the capture
+/// pass draws that edge as the frame does, within a level of a channel,
+/// whichever pixel the snapshot begins on.
 pub(super) fn snapshot_origin(capture_bounds: Rect, scale_factor: f32) -> [f32; 2] {
     let first = |from: f32| 2.0 * ((from * scale_factor - GEOMETRY_REACH_PX) / 2.0).floor();
     [first(capture_bounds.left()), first(capture_bounds.top())]
@@ -419,14 +417,13 @@ pub(super) fn snapshot_size(capture_bounds: Rect, scale_factor: f32) -> (u32, u3
 /// `now` can fall in another pixel than the snapshot's first one moved.
 ///
 /// `even_moves_only` is the snapshot's
-/// [`rounded_rect_edges`](BoundaryRasterSnapshot::rounded_rect_edges). The
-/// GPU shades fragments in two-by-two quads that begin on the even pixels of
-/// the target, and the snapshot begins on an even pixel
-/// ([`snapshot_origin`]), so a rounded rect's edge in it is the frame's
-/// after a move by an even number of physical pixels on both axes. After an
-/// odd one its texels lie on other quads than the frame draws the body on,
-/// and its edge pixels are up to 27 levels of a channel off what the
-/// geometry draws there: the caller replays the geometry in such a frame.
+/// [`rounded_rect_edges`](BoundaryRasterSnapshot::rounded_rect_edges). Such
+/// a snapshot is composited only after a move by an even number of physical
+/// pixels on both axes, and the caller replays the geometry after an odd
+/// one. That costs a replay and never a pixel: a rounded rect's
+/// antialiasing width is the gradient of its distance to the edge at the
+/// pixel itself, so its edge is drawn the same, within a level of a
+/// channel, at any whole-pixel offset, in the snapshot as in the frame.
 pub(super) fn composite_origin(
     origin: [f32; 2],
     captured: Rect,
@@ -1165,8 +1162,8 @@ mod snapshot_pixel_tests {
 
     /// A snapshot that holds a rounded rect's edge goes only an even number
     /// of physical pixels from where it was captured, on both axes: after an
-    /// odd move its texels lie on other quads than the frame shades the edge
-    /// in.
+    /// odd move on either axis there is no origin, and the caller replays
+    /// the geometry.
     #[test]
     fn a_snapshot_of_a_rounded_rect_is_composited_only_after_an_even_move() {
         let captured = Rect::from_xywh(20.0, 10.0, 20.0, 10.0);

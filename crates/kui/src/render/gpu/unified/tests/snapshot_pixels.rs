@@ -308,9 +308,8 @@ fn line_on_a_whole_coordinate(dx: f32, dy: f32) -> Vec<Primitive> {
 /// the logical one. Its frames are compared with the same primitives drawn
 /// with no boundary: the replays exactly, the composited frames within a
 /// step ([`frame_difference_beyond_a_step`]). The bodies move by an even
-/// number of physical pixels: a rounded rect's antialiased edge depends on
-/// which pixels the GPU shades together, in two-by-two quads, and its
-/// snapshot is composited only after an even move
+/// number of physical pixels, the only move after which a snapshot of a
+/// rounded rect is composited
 /// ([`a_snapshot_of_a_rounded_rect_is_composited_only_an_even_number_of_pixels_away`]).
 #[test]
 fn a_snapshot_holds_what_its_body_draws_past_its_paint_bounds() {
@@ -385,19 +384,16 @@ fn a_snapshot_holds_what_its_body_draws_past_its_paint_bounds() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// A GPU shades a triangle's fragments in two-by-two quads that begin on
-/// the even pixels of the target, and a rounded rect's antialiased edge
-/// takes its width from how its distance to the edge changes across the
-/// quad. A snapshot whose first pixel is odd draws the body in other quads
-/// than the frame does, and its edge pixels come out other than the frame
-/// draws them, by up to 27 levels of a channel, wherever the snapshot is
-/// composited an even number of pixels from where it was captured.
+/// Where the first pixel a body can colour is odd, its snapshot begins on
+/// the pixel before it (`snapshot_origin`), and composited where it was
+/// captured it puts each of the body's pixels back where the frame draws it.
 ///
 /// The rounded rect is captured one physical pixel right of
 /// [`rounded_rect`]'s place, at one and at two physical pixels to the
-/// logical one, and composited there.
+/// logical one, and composited there. The replays are compared exactly, the
+/// composited frame within a step ([`frame_difference_beyond_a_step`]).
 #[test]
-fn a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on() {
+fn a_snapshot_of_a_body_from_an_odd_pixel_is_composited_onto_the_frame_s_pixels() {
     let Some(fixture) = gpu() else { return };
     let (width, height) = DRIFT_VIEWPORT;
     let frame = |renderer: &mut UnifiedRenderer,
@@ -454,14 +450,10 @@ fn a_snapshot_begins_on_a_pixel_the_frame_s_quads_begin_on() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// A snapshot begins on an even pixel, as the quads the GPU shades in do, so
-/// a rounded rect's edge in it is the frame's wherever the snapshot is
-/// composited an even number of physical pixels from where it was captured.
-/// Composited an odd number away, on either axis, its texels lie on other
-/// quads than the frame draws the body on, and the edge pixels differ by up
-/// to 27 levels of a channel. A snapshot that holds a rounded rect is
-/// composited only after an even move, and any other whole move replays the
-/// retained geometry, which draws the edge as the frame does.
+/// A snapshot that holds a rounded rect is composited only after a move by
+/// an even number of physical pixels on both axes, and any other whole move
+/// replays the retained geometry. The frame shows the rect as the geometry
+/// draws it either way.
 ///
 /// [`rounded_rect`] at one and at two physical pixels to the logical one,
 /// moved by even and by odd numbers of physical pixels. The replays are
