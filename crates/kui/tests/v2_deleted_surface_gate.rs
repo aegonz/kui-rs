@@ -375,6 +375,43 @@ const DELETED: &[(&str, &str)] = &[
         "GPU_15",
         "oracle OR3: GPU-15 is fixed; its fixtures list no known defect",
     ),
+    // tables plan (one group; later tables PRs append under their own
+    // sub-comment at the end of this group).
+    // TB1 (EXT-09): supersession settles the completion, and the in-memory
+    // source's test-only receipt log and mailbox worker are gone.
+    (
+        "IntentReceipt::Superseded",
+        "tables TB1: supersession settles IntentCompletion",
+    ),
+    ("receipt_for", "tables TB1: read the receipt's completion"),
+    (
+        "complete_worker",
+        "tables TB1: await IntentCompletion::settled",
+    ),
+    (
+        "defer_worker_completion",
+        "tables TB1: use new_with_paused_worker",
+    ),
+    (
+        "operation_record_count",
+        "tables TB1: use pending_intent_count",
+    ),
+    ("OperationRecord", "tables TB1: in-memory receipt log"),
+    ("CompletionSignal", "tables TB1: in-memory receipt log"),
+    ("OperationState", "tables TB1: in-memory receipt log"),
+    ("CompletionGate", "tables TB1: in-memory receipt log"),
+    ("DataWork", "tables TB1: in-memory mailbox worker"),
+    ("QueryKind", "tables TB1: in-memory mailbox worker"),
+    ("publish_query", "tables TB1: in-memory mailbox worker"),
+    ("fail_operation", "tables TB1: in-memory mailbox worker"),
+    (
+        "mark_operation_complete",
+        "tables TB1: in-memory mailbox worker",
+    ),
+    (
+        "prepare_query_transition",
+        "tables TB1: in-memory mailbox worker",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
