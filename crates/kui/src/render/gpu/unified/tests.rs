@@ -7504,9 +7504,10 @@ fn placed_text_glyphs_match_the_tessellated_glyph_quads() {
 /// square, drawn inline, inside a compositing group, a drawing group and a
 /// mask group whose mask covers the frame, give one frame.
 ///
-/// Before the fix the composite sampled its scratch texture upside down, so
-/// the marks swapped rows, and its coverage ramp dimmed the pixels along the
-/// group's edges, where the marks lie.
+/// A composite that samples its scratch texture upside down swaps the
+/// marks' rows within the group's dest, and one whose coverage ramp dims the
+/// pixels along the dest's edges dims the marks, which lie on them. Either
+/// shows as a difference from the inline frame.
 #[test]
 fn a_composited_group_shows_what_its_children_show_without_it() {
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
