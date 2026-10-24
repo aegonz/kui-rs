@@ -58,7 +58,7 @@ use crate::component::{
 use crate::environment::{SystemColorScheme, ThemeMode};
 use crate::event::wake_queue::{HostClosed, HostWaker};
 use crate::event::{
-    AppCommand, AppControlEvent, ControlChannelsTx, MOMENTUM_PHASE_HANDOFF_WINDOW,
+    AppCommand, AppCommandTx, AppControlEvent, ControlChannelsTx, MOMENTUM_PHASE_HANDOFF_WINDOW,
     PointerMomentumEvent, PointerMomentumPhase, QueueWaker, WheelSequenceEvent, WheelSequenceId,
     WheelSequenceKind, WindowEvent, WindowGeometry, create_window_channel,
 };
@@ -646,17 +646,10 @@ impl AppHandler {
     /// Run the window's frame loop on a UI thread of its own (MOD-01):
     /// `kui-ui-<id>`, at user-interactive QoS, inside the app's runtime.
     fn spawn_window_task(&mut self, task: WindowTask, id: WindowId) {
-        let commands = self.channels.command_tx.clone();
         let handle = UiThread {
             name: format!("kui-ui-{id:?}"),
             runtime: self.runtime_context.handle().clone(),
-            // The ended thread wakes the host, whose `about_to_wait` then
-            // prunes the closed window at once instead of at the next OS
-            // event. After `run_app` returned (the exit join) the wake reads
-            // `Closed`, which is harmless: the join drops the window itself.
-            on_exit: Some(Box::new(move || {
-                let _ = commands.wake();
-            })),
+            on_exit: Some(window_exit_notice(self.channels.command_tx.clone())),
         }
         .spawn(task)
         .expect("spawn the window's UI thread");
@@ -1902,6 +1895,19 @@ impl AppHandler {
     }
 }
 
+/// The exit notice of a window's UI thread: the ended thread wakes the
+/// host, whose `about_to_wait` then prunes the closed window at once
+/// instead of at the next OS event. A latch already pending means the host
+/// has a wake still to handle, and that turn prunes. After `run_app`
+/// returned (the exit join) the wake reads `Closed`, or finds the latch
+/// still pending and does nothing; either is harmless: the join drops the
+/// window itself.
+fn window_exit_notice(commands: AppCommandTx) -> Box<dyn FnOnce() + Send> {
+    Box::new(move || {
+        let _ = commands.wake();
+    })
+}
+
 fn os_activity_event(activity: crate::platform::OsActivity) -> WindowEvent {
     WindowEvent::OsActivityChanged {
         low_power: activity.low_power,
@@ -2327,6 +2333,68 @@ mod tests {
             })
         ));
         assert_eq!(cell.load(), read, "a later window is seeded with the read");
+    }
+
+    /// Counts host wakes; a `closed` one fails each as winit's proxy does
+    /// after `run_app` returned.
+    struct CountingHostWaker {
+        wakes: std::sync::atomic::AtomicUsize,
+        closed: bool,
+    }
+
+    impl CountingHostWaker {
+        fn new(closed: bool) -> Arc<Self> {
+            Arc::new(Self {
+                wakes: std::sync::atomic::AtomicUsize::new(0),
+                closed,
+            })
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl HostWaker for CountingHostWaker {
+        fn wake(&self) -> Result<(), HostClosed> {
+            self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.closed { Err(HostClosed) } else { Ok(()) }
+        }
+    }
+
+    /// A window's exit notice wakes the host once through the command latch
+    /// and enqueues nothing, so the turn it wakes only prunes. A second
+    /// notice while that wake is pending rides on it.
+    #[test]
+    fn a_window_s_exit_notice_wakes_the_host_once_and_enqueues_nothing() {
+        let waker = CountingHostWaker::new(false);
+        let (commands, mut receiver) = crate::event::wake_queue::host_channel::<AppCommand>(
+            1,
+            Arc::clone(&waker) as Arc<dyn HostWaker>,
+        );
+        window_exit_notice(commands.clone())();
+        assert_eq!(waker.wakes(), 1, "one proxy wake");
+        assert!(receiver.try_next().is_none(), "nothing enqueued");
+        window_exit_notice(commands)();
+        assert_eq!(waker.wakes(), 1, "the pending wake covers a second notice");
+    }
+
+    /// After `run_app` returned the notice's wake reads `Closed`: it does
+    /// not panic, and it leaves the latch re-armed rather than pending.
+    #[test]
+    fn a_window_s_exit_notice_after_the_event_loop_closed_leaves_the_latch_armed() {
+        let waker = CountingHostWaker::new(true);
+        let (commands, _receiver) = crate::event::wake_queue::host_channel::<AppCommand>(
+            1,
+            Arc::clone(&waker) as Arc<dyn HostWaker>,
+        );
+        window_exit_notice(commands.clone())();
+        window_exit_notice(commands)();
+        assert_eq!(
+            waker.wakes(),
+            2,
+            "the second notice found the latch re-armed and asked the proxy again"
+        );
     }
 
     /// A drag sends one `Moved` per step, all on the same display.

@@ -51,10 +51,13 @@ pub(crate) struct UiThread {
     /// The app's runtime. The thread enters it for its whole life.
     pub(crate) runtime: tokio::runtime::Handle,
     /// Called once on the thread as its last act, on return and on unwind,
-    /// when [`UiThreadHandle::has_finished`] already reads `true`. The
-    /// host's notice wakes its event loop, whose turn then prunes the closed
-    /// window ([`UiThreads::prune`]). It may run during an unwind, so it
-    /// must not panic.
+    /// when [`UiThreadHandle::has_finished`] already reads `true`. It runs
+    /// after the window task and the runtime guard dropped, so it has no
+    /// ambient tokio runtime (`tokio::spawn` and `Handle::current` would
+    /// panic) and cannot reach the window task. The host's notice wakes its
+    /// event loop, whose turn then prunes the closed window
+    /// ([`UiThreads::prune`]). It may run during an unwind, so it must not
+    /// panic.
     pub(crate) on_exit: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -488,12 +491,13 @@ mod tests {
     }
 
     /// Spawn a UI thread whose exit notice reads, as it fires, whether the
-    /// handle sees the thread as ended, and run `body` on it once the
-    /// handle is stored. Returns that reading and how the thread ended.
+    /// handle sees the thread as ended and whether the thread is outside
+    /// the runtime, and run `body` on it once the handle is stored. Returns
+    /// those readings and how the thread ended.
     fn finished_at_exit_notice(
         name: &str,
         body: impl FnOnce() + Send + 'static,
-    ) -> (bool, UiThreadExit) {
+    ) -> (bool, bool, UiThreadExit) {
         let runtime = runtime();
         let stored: Arc<parking_lot::Mutex<Option<UiThreadHandle>>> = Arc::default();
         let (seen_tx, seen) = std_mpsc::channel();
@@ -503,7 +507,8 @@ mod tests {
             let stored = Arc::clone(&stored);
             move || {
                 let finished = stored.lock().as_ref().map(UiThreadHandle::has_finished);
-                let _ = seen_tx.send(finished);
+                let outside_runtime = tokio::runtime::Handle::try_current().is_err();
+                let _ = seen_tx.send(finished.map(|finished| (finished, outside_runtime)));
             }
         }));
         let handle = thread
@@ -516,7 +521,7 @@ mod tests {
             .expect("spawn");
         *stored.lock() = Some(handle);
         drop(start);
-        let finished = seen
+        let (finished, outside_runtime) = seen
             .recv_timeout(Duration::from_secs(2))
             .expect("the exit notice fired")
             .expect("the notice read the stored handle");
@@ -527,29 +532,30 @@ mod tests {
             Err(std_mpsc::TryRecvError::Disconnected),
             "the notice fired once"
         );
-        (finished, exit)
+        (finished, outside_runtime, exit)
     }
 
     /// A returning thread's exit notice fires once, when the handle already
     /// reads the thread as ended, so the host turn it wakes prunes the
-    /// closed window.
+    /// closed window. It runs outside the runtime the thread had entered.
     #[test]
     fn the_exit_notice_fires_after_a_returning_thread_reads_as_ended() {
         assert_eq!(
             finished_at_exit_notice("kui-ui-exit-notice-test", || {}),
-            (true, UiThreadExit::Returned)
+            (true, true, UiThreadExit::Returned)
         );
     }
 
     /// The same on an unwind: the notice fires during the unwind, after
-    /// the thread reads as ended, and the join still reports the panic.
+    /// the thread reads as ended and outside the runtime, and the join
+    /// still reports the panic.
     #[test]
     fn the_exit_notice_fires_after_a_panicking_thread_reads_as_ended() {
         assert_eq!(
             finished_at_exit_notice("kui-ui-exit-notice-panic-test", || {
                 panic!("intentional UI-thread panic for exit-notice coverage")
             }),
-            (true, UiThreadExit::Panicked)
+            (true, true, UiThreadExit::Panicked)
         );
     }
 
