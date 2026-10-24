@@ -1,4 +1,4 @@
-//! The atomics, fence and parker the lock-free hand-offs
+//! The atomics, `OnceLock` and parker the lock-free hand-offs
 //! ([`crate::handoff`]) are built on: std's in every build, loom's when the
 //! loom models compile this module (`cfg(all(test, loom))`), as tokio's
 //! `src/loom` does.
@@ -19,7 +19,7 @@ pub(crate) use std::{
     hint::spin_loop,
     sync::{
         OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering, fence},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::{Thread, current, park},
 };
@@ -27,7 +27,7 @@ pub(crate) use std::{
 #[cfg(all(test, loom))]
 pub(crate) use loom::{
     hint::spin_loop,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     thread::{Thread, current, park},
 };
 
@@ -58,7 +58,7 @@ mod loom_once {
     /// loom explores a `get` that has not yet seen the registration. The
     /// value lives in a std `OnceLock`, which loom does not see: loom runs
     /// one thread at a time, so it is plain storage, and it adds no
-    /// synchronization that would hide a missing fence.
+    /// synchronization that would hide a missing ordering.
     pub(crate) struct OnceLock<T> {
         value: std::sync::OnceLock<T>,
         set: AtomicBool,

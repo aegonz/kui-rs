@@ -6,14 +6,17 @@
 //! a deadlock, so a lost wake fails the model. Two of its limits (loom's
 //! README): it treats `SeqCst` accesses as `AcqRel`, which can only add
 //! false alarms, and it does not explore load buffering, so a green run
-//! does not rule out a bug that needs it. It does model `SeqCst` fences,
-//! which the wake word's pairing of signal and waiter rests on.
+//! does not rule out a bug that needs it. The hand-offs use no `SeqCst`
+//! access and no fence. The wake word pairs signal and waiter through two
+//! read-modify-writes of one word, and loom orders those as the memory
+//! model does: each reads the last value before it in the word's
+//! modification order, and one that reads a release synchronizes with it.
 //!
 //! The crate compiles only under `cfg(loom)`; the normal test build sees an
 //! empty file. It includes `src/sync.rs` and `src/handoff.rs` by path, so in
 //! this crate `cfg(all(test, loom))` holds and the shim hands the shipped
-//! hand-off source loom's atomics, fence and parker. `--cfg loom` rebuilds
-//! every crate, hence the separate target directory. On the stable
+//! hand-off source loom's atomics, `OnceLock` and parker. `--cfg loom`
+//! rebuilds every crate, hence the separate target directory. On the stable
 //! toolchain, from the workspace root:
 //!
 //! ```text
@@ -35,9 +38,18 @@
 //! `RUSTFLAGS='--cfg loom --cfg loom_mutant="signal_skips_unpark"'`:
 //! - `signal_skips_unpark`: a signal sets its bit and never unparks the
 //!   registered waiter (the wake models deadlock).
-//! - `signal_skips_fence`: a signal reads the waiter's registration without
-//!   its `SeqCst` fence, so it and the waiter can each miss the other's
-//!   write (the wake models deadlock).
+//! - `relaxed_registration`: the waiter's first registration sets bit 31
+//!   `Relaxed`, so a signal that reads the bit need not see the waiter's
+//!   `Thread`, and skips the unpark (the wake models deadlock).
+//! - `signal_skips_acquire`: a signal sets its bits `Release`, so reading
+//!   bit 31 need not make the waiter's `Thread` visible, and it skips the
+//!   unpark (the wake models deadlock).
+//! - `wait_checks_before_registering`: the first wait checks the word as it
+//!   read it before registering, so a signal between that read and the
+//!   registration finds no waiter to unpark, and the waiter parks on its
+//!   stale read (the wake models deadlock). loom then aborts the process
+//!   while it unwinds the model, so the other models report only when run
+//!   one at a time (`-- --exact <test_name>`).
 //! - `wait_skips_recheck`: `wait` returns after one park without checking
 //!   the bits again, so a stale park token ends it with nothing set.
 //! - `signal_always_unparks`: a signal unparks even when its bits were all
@@ -90,7 +102,7 @@ fn take_channels(wake: &WakeBits) -> u32 {
 
 /// What one model's signals and takes did, kept in std atomics: loom does
 /// not see them, so the bookkeeping adds no synchronization that could hide
-/// a missing fence or ordering.
+/// a missing ordering.
 #[derive(Default)]
 struct Tally {
     /// Signals that set a clear bit, each of which unparks the waiter when
