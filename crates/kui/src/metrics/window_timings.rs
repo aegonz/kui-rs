@@ -574,7 +574,9 @@ mod tests {
     /// own result, then folds in every frame thread's failures. The
     /// process's count is whatever this test binary's threads produced, so
     /// the fold is also checked on the recorded state with counts the test
-    /// chooses.
+    /// chooses. Which count `qos_ok` passes is pinned by reading only: no
+    /// QoS call fails in this binary, so passing `0` there instead of
+    /// `failure_count()` would pass this test too.
     #[test]
     fn qos_ok_reads_the_ui_thread_and_the_process_failures() {
         let timings = window_timings_for_test();
