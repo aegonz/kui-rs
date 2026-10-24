@@ -531,6 +531,7 @@ mod tests {
                 format,
                 Arc::new(Mutex::new(TextSystem::new())),
                 &ShaderRegistry::new(),
+                crate::graphics::GpuErrorCount::default(),
             );
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("offscreen_gpu_timing_target"),

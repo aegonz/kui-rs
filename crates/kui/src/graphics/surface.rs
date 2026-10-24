@@ -935,6 +935,7 @@ impl WindowSurface {
             format,
             context.text_system.clone(),
             shader_registry,
+            context.gpu_errors.clone(),
         );
 
         Self {

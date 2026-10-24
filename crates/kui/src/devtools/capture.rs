@@ -27,12 +27,14 @@ use crate::text::TextSystem;
 /// the offscreen renderer rasterizes against the same fonts as the on-screen
 /// frame. `shader_registry` is a shallow clone (a `Vec` of entries each
 /// holding an `Arc<ShaderLayout>`) so each window's screenshotter compiles the
-/// same paint-shader pipelines the live frame uses.
+/// same paint-shader pipelines the live frame uses. `gpu_errors` is the
+/// live device's error count, which the windows' renderers share.
 pub(crate) struct ScreenshotGpu {
     pub(crate) device: Arc<wgpu::Device>,
     pub(crate) queue: Arc<wgpu::Queue>,
     pub(crate) text_system: Arc<Mutex<TextSystem>>,
     pub(crate) shader_registry: ShaderRegistry,
+    pub(crate) gpu_errors: crate::graphics::GpuErrorCount,
 }
 
 /// UI-thread offscreen renderer for devtools screenshots. Shares the live
@@ -50,6 +52,7 @@ impl Screenshotter {
         queue: Arc<wgpu::Queue>,
         text_system: Arc<Mutex<TextSystem>>,
         shader_registry: &ShaderRegistry,
+        gpu_errors: crate::graphics::GpuErrorCount,
     ) -> Self {
         let renderer = UnifiedRenderer::new(
             Arc::clone(&device),
@@ -57,6 +60,7 @@ impl Screenshotter {
             wgpu::TextureFormat::Rgba8UnormSrgb,
             text_system,
             shader_registry,
+            gpu_errors,
         );
         Self {
             device,

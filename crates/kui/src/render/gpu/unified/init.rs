@@ -21,6 +21,7 @@ use wgpu::{Device, Queue, TextureFormat};
 
 use lru::LruCache;
 
+use crate::graphics::GpuErrorCount;
 use crate::render::ShaderRegistry;
 use crate::text::{GlyphRasterCache, TextSystem};
 
@@ -47,6 +48,14 @@ impl UnifiedRenderer {
     const RETIRED_BLOCKS_RESERVED: usize = 8;
 
     /// Create a new unified renderer.
+    ///
+    /// `gpu_errors` is the count of uncaptured errors on `device`, from the
+    /// handler [`crate::graphics::install_gpu_error_handlers`] put on it
+    /// (`GraphicsContext::gpu_errors` for a window's device). A count that
+    /// moved since the renderer's last frame makes its next frame drop what
+    /// it retained for its boundaries. Pass `GpuErrorCount::default()` for a
+    /// device that keeps wgpu's own handler, which panics on the first
+    /// uncaptured error.
     #[allow(
         clippy::too_many_lines,
         reason = "field initializer enumerates the renderer's full field list (vertex/index buffers, \
@@ -59,6 +68,7 @@ impl UnifiedRenderer {
         format: TextureFormat,
         text_system: Arc<Mutex<TextSystem>>,
         shader_registry: &ShaderRegistry,
+        gpu_errors: GpuErrorCount,
     ) -> Self {
         let unified = unified_pipeline::build(&device, &queue, format);
         let rounded_rect =
@@ -182,9 +192,8 @@ impl UnifiedRenderer {
             boundary_populations_closed: false,
             scratch_population_copies: Vec::new(),
             retired_boundary_blocks: Vec::with_capacity(Self::RETIRED_BLOCKS_RESERVED),
-            seen_gpu_errors: 0,
-            #[cfg(test)]
-            gpu_errors_for_test: None,
+            seen_gpu_errors: gpu_errors.get(),
+            gpu_errors,
             frame_counter: 0,
             population_gate: super::population_gate::PopulationGate::default(),
             #[cfg(test)]

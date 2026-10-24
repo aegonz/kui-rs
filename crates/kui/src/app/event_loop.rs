@@ -454,6 +454,7 @@ impl AppHandler {
                 queue: Arc::clone(&self.graphics.queue),
                 text_system: Arc::clone(&self.graphics.text_system),
                 shader_registry: self.shader_registry.clone(),
+                gpu_errors: self.graphics.gpu_errors.clone(),
             }),
         });
         task.set_scale_factor(window.scale_factor());

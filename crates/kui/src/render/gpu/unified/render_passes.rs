@@ -711,38 +711,18 @@ impl UnifiedRenderer {
     /// The encoder is the caller's, so the renderer cannot ask whether it
     /// ran. The count is what it can read, and the device reports the
     /// error while the encoder is finished and submitted: before the next
-    /// frame begins. An error of any other kind moves the count as well,
-    /// and so does one on another renderer's frame. The entries are
-    /// dropped then too: their boundaries are tessellated by this frame
-    /// and populate again, which costs a population each and never a
-    /// wrong pixel.
+    /// frame begins. An error of any other kind on this device moves the
+    /// count as well, and so does one on the frame of another renderer
+    /// that shares the device: the windows of an app and their
+    /// screenshotter do. The entries are dropped then too: their
+    /// boundaries are tessellated by this frame and populate again, which
+    /// costs a population each and never a wrong pixel. An error on
+    /// another device moves another count.
     fn drop_boundary_entries_after_a_gpu_error(&mut self) {
-        let errors = self.uncaptured_gpu_errors();
+        let errors = self.gpu_errors.get();
         if errors != self.seen_gpu_errors {
             self.seen_gpu_errors = errors;
             self.drop_all_boundary_entries();
-        }
-    }
-
-    /// How many GPU errors have gone uncaptured: the count of the handler
-    /// `GraphicsContext` installs, which is the process's. That count is
-    /// all the renderer hears of a rejected encoder: on a device whose
-    /// handler was replaced it does not move, and what the encoder was to
-    /// fill is replayed as if it had run.
-    ///
-    /// A test reads the counter of its own device's handler instead, when
-    /// it has given the renderer one, and no count otherwise: the tests
-    /// share their process with one that provokes an error on purpose.
-    fn uncaptured_gpu_errors(&self) -> u64 {
-        #[cfg(test)]
-        {
-            self.gpu_errors_for_test.as_ref().map_or(0, |errors| {
-                errors.load(std::sync::atomic::Ordering::Relaxed)
-            })
-        }
-        #[cfg(not(test))]
-        {
-            crate::graphics::gpu_uncaptured_error_count()
         }
     }
 

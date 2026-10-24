@@ -298,7 +298,7 @@ mod gpu_completion;
 mod surface;
 
 pub use compositor::Compositor;
-pub use context::{GraphicsContext, gpu_uncaptured_error_count};
+pub use context::{GpuErrorCount, GraphicsContext, install_gpu_error_handlers};
 pub use gpu_completion::GpuCostSample;
 pub(crate) use surface::select_present_mode;
 pub use surface::{

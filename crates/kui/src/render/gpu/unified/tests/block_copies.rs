@@ -81,7 +81,7 @@ fn a_frame_without_a_main_pass_retains_nothing_it_populated() {
         renderer.boundary_buffers.block_copies, 4,
         "one population reached its blocks: three pipelines and the indices"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- A second slice of a boundary the frame has just populated ----------
@@ -137,7 +137,7 @@ fn a_second_slice_of_a_boundary_populated_in_the_frame_draws_from_the_frame_s_bu
     }
     assert_eq!(renderer.boundary_populations, 1);
     assert_eq!(renderer.boundary_buffers.block_copies, 2);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A second slice of the boundary under a clip the entry populated in this
@@ -189,7 +189,7 @@ fn an_entry_replaced_in_the_frame_that_populated_it_takes_its_copies_with_it() {
     assert_eq!(renderer.boundary_populations, 2);
     assert_eq!(renderer.boundary_buffers.block_copies, 2);
     assert_eq!(allocated(&renderer), retained);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- The copy reads the slice where the frame tessellated it ----------
@@ -246,7 +246,7 @@ fn a_population_admitted_after_its_boundary_drifted_is_copied_from_its_place_in_
         assert_eq!(retained, usize::from(index >= 3), "{frame}");
     }
     assert_eq!(renderer.boundary_populations, 1);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- Buffers that grow in the frame that populates ----------
@@ -309,7 +309,7 @@ fn two_populations_in_one_frame_are_copied_between_the_buffers_that_grew_for_the
             && renderer.index_capacity > 1,
         "the frame's own buffers were replaced after the copies were queued"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- Exhaustion in the frame that populates ----------
@@ -373,7 +373,7 @@ fn exhaustion_takes_the_copies_queued_before_it_and_populates_nothing_after_it()
         );
     }
     assert_eq!(renderer.boundary_populations, 4);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- When a population can be replayed ----------
@@ -401,7 +401,7 @@ fn a_renderer_that_is_never_finalized_replays_from_the_frame_after_the_populatio
     }
     assert_eq!(renderer.boundary_populations, 1);
     assert_eq!(renderer.boundary_buffers.block_copies, 4);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// A population whose frame never reached its encoder is gone when the
@@ -445,7 +445,7 @@ fn a_population_no_encoder_took_is_gone_when_the_next_frame_begins() {
         "populated again by a frame that copies it"
     );
     assert_eq!(renderer.boundary_buffers.block_copies, 4);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- A queued copy and the entry it fills ----------
@@ -618,14 +618,11 @@ fn a_population_of_a_frame_the_device_rejected_is_not_replayed() {
     let blocks = renderer.boundary_geometry_cache[&gone.boundary_id].blocks;
     render_drift_frame(&fixture, &mut renderer, &[], &[]);
     assert_eq!(allocated(&renderer), [0; 5]);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 
     let slice = hit_slice(0..1);
     render_frame_the_device_rejects(&fixture, &mut renderer, &red, &[slice]);
-    assert!(
-        errors.load(std::sync::atomic::Ordering::Relaxed) > 0,
-        "the device rejected the frame"
-    );
+    assert!(errors.get() > 0, "the device rejected the frame");
     assert_eq!(renderer.boundary_populations, 2);
     assert_eq!(
         renderer.boundary_geometry_cache[&slice.boundary_id].blocks, blocks,
@@ -724,7 +721,7 @@ fn an_entry_dropped_in_the_frame_that_replayed_it_keeps_its_blocks_until_the_nex
         one_square.map(|bytes| bytes * 2),
         "the wide body alone"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// The blocks a frame keeps for its batches are named by no entry, and an
@@ -779,7 +776,7 @@ fn blocks_kept_for_a_frame_that_then_exhausts_the_buffers_go_back_once() {
             "{frame}"
         );
     }
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// Room for the one rect of [`one_rect_body`] in a boundary buffer (144
@@ -825,7 +822,7 @@ fn a_boundary_captured_again_every_frame_is_populated_into_the_blocks_it_had() {
         renderer.boundary_buffers.unified.capacity_bytes, ROOM_FOR_ONE_RECT,
         "the buffer never held two copies of the boundary"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 /// The same boundary in a renderer whose frames are never finalized (the
@@ -855,7 +852,7 @@ fn a_boundary_captured_again_every_frame_holds_two_copies_at_most_without_finali
         );
     }
     assert_eq!(renderer.boundary_populations, 6);
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }
 
 // ---------- The copies come before the raster capture passes ----------
@@ -952,5 +949,5 @@ fn a_raster_capture_pass_draws_what_the_frame_s_copies_put_in_the_blocks() {
         (Paint::Red, Paint::Neither),
         "the capture pass drew the red square the frame's copies had put in the blocks"
     );
-    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(errors.get(), 0);
 }

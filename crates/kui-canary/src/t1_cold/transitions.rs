@@ -61,6 +61,9 @@ pub(super) fn build_pipelines(
         TARGET_FORMAT,
         text_system,
         registry,
+        // The headless device keeps wgpu's own uncaptured-error handler,
+        // which panics, so no handler moves this count (as PixelRenderer).
+        kui::graphics::GpuErrorCount::default(),
     );
     let render_ns = ns(started);
     drop(renderer);

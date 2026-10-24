@@ -175,6 +175,10 @@ impl PixelRenderer {
             wgpu::TextureFormat::Rgba8UnormSrgb,
             Arc::clone(&text_system),
             shader_registry,
+            // The device keeps wgpu's own uncaptured-error handler, which
+            // panics: a test whose frame the GPU rejects fails there, and no
+            // frame follows it. No handler moves this count.
+            kui::graphics::GpuErrorCount::default(),
         );
 
         Self {
