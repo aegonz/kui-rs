@@ -4476,12 +4476,29 @@ where
     ) -> EventInvalidation {
         let token = request.token;
         let receipt = self.data.request_sort(request);
-        if receipt.token() == token {
+        if receipt.token() != token {
+            self.surface_persistent_error(TableDataError::invalid(
+                "sort source returned a receipt for a different token",
+            ));
+            return EventInvalidation::LAYOUT.union(EventInvalidation::PAINT);
+        }
+        // An accepted sort publishes its snapshot when it commits; the table
+        // redraws from that change.
+        let crate::source::IntentReceipt::Rejected { error, .. } = receipt else {
+            return EventInvalidation::NONE;
+        };
+        tracing::warn!(
+            target: "kui_table::sort",
+            kind = ?error.kind,
+            // Not `message`: the format string below is the event's
+            // implicit `message` field.
+            reason = %error.message,
+            "table sort intent rejected"
+        );
+        if error.kind != TableErrorKind::InvalidSource {
             return EventInvalidation::NONE;
         }
-        self.surface_persistent_error(TableDataError::invalid(
-            "sort source returned a receipt for a different token",
-        ));
+        self.surface_persistent_error(error);
         EventInvalidation::LAYOUT.union(EventInvalidation::PAINT)
     }
 
@@ -8323,6 +8340,44 @@ mod tests {
         }
     }
 
+    /// Rejects every sort with `error`; everything else is the synthetic source.
+    struct SortRejectingDataSource {
+        inner: SyntheticTableDataSource<String, u64, u64>,
+        error: TableDataError,
+    }
+
+    impl crate::TableDataSource<String, u64, u64> for SortRejectingDataSource {
+        fn snapshot(&self) -> Arc<dyn TableDataSnapshot<String, u64, u64>> {
+            self.inner.snapshot()
+        }
+
+        fn subscribe_and_snapshot(
+            &self,
+            listener: TableChangeListener<TableChangeSet<u64>>,
+        ) -> Result<crate::TableDataBinding<String, u64, u64>, TableDataError> {
+            self.inner.subscribe_and_snapshot(listener)
+        }
+
+        fn open_demand(&self) -> TableDemandLease<u64> {
+            self.inner.open_demand()
+        }
+
+        fn request_sort(&self, request: crate::SortRequest<u64>) -> IntentReceipt {
+            IntentReceipt::Rejected {
+                token: request.token,
+                error: self.error.clone(),
+            }
+        }
+
+        fn refresh(&self, token: crate::IntentToken) -> IntentReceipt {
+            self.inner.refresh(token)
+        }
+
+        fn retry(&self, request: TableRetryRequest<u64>) -> IntentReceipt {
+            self.inner.retry(request)
+        }
+    }
+
     impl TableColumnSource<String, u64> for FailOnceColumnBindingSource {
         fn snapshot(&self) -> Arc<dyn TableColumnSnapshot<String, u64>> {
             self.inner.snapshot()
@@ -9154,6 +9209,61 @@ mod tests {
             1,
         );
         assert_eq!(model.presentation_error, Some(expected));
+    }
+
+    #[test]
+    fn rejected_sort_intent_surfaces_the_source_error() {
+        let (table, _calls, _snapshot_calls, _failure, _malformed, _late_calls, _late_fail_at) =
+            probe_table(None);
+        let env = Environment::new();
+        let mut build = BuildContext::new(&env);
+        let mut model = TypedTableModel::new(&table, &mut build, ElementId::new());
+        let token = crate::source::IntentToken::new(7).unwrap();
+        let invalidation = model.dispatch_sort_request(crate::source::SortRequest::single(
+            0,
+            crate::source::SortDirection::Ascending,
+            token,
+        ));
+        assert_eq!(
+            invalidation,
+            EventInvalidation::LAYOUT.union(EventInvalidation::PAINT)
+        );
+        assert_eq!(
+            model.presentation_error,
+            Some(TableDataError::invalid("synthetic source is immutable"))
+        );
+    }
+
+    #[test]
+    fn sort_rejection_other_than_invalid_source_leaves_no_error_on_screen() {
+        for kind in [
+            TableErrorKind::Retryable,
+            TableErrorKind::Permanent,
+            TableErrorKind::StaleIntent,
+            TableErrorKind::BudgetExceeded,
+            TableErrorKind::WouldBlock,
+        ] {
+            let (mut table, _calls, _snapshot_calls, _failure, _malformed, _late, _late_fail_at) =
+                probe_table(None);
+            table.data = Arc::new(SortRejectingDataSource {
+                inner: SyntheticTableDataSource::new(
+                    TableIndex::new(100),
+                    String::from("cell"),
+                    TableIndex::get,
+                ),
+                error: TableDataError::new(kind.clone(), "sort rejected"),
+            });
+            let env = Environment::new();
+            let mut build = BuildContext::new(&env);
+            let mut model = TypedTableModel::new(&table, &mut build, ElementId::new());
+            let invalidation = model.dispatch_sort_request(crate::source::SortRequest::single(
+                0,
+                crate::source::SortDirection::Ascending,
+                crate::source::IntentToken::new(7).unwrap(),
+            ));
+            assert_eq!(invalidation, EventInvalidation::NONE, "{kind:?}");
+            assert_eq!(model.presentation_error, None, "{kind:?}");
+        }
     }
 
     #[test]
