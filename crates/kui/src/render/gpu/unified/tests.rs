@@ -7222,6 +7222,109 @@ fn a_clip_above_the_surface_is_not_mistaken_for_no_clip() {
     );
 }
 
+/// An effect-flavour shader that composites its scratch texture unchanged,
+/// so a shader-effect group shows what a compositing group shows.
+const PASSTHROUGH_EFFECT: &str = "\
+@fragment
+fn fs_effect(in: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(src_texture, src_sampler, in.uv);
+}
+";
+
+/// A clip that ends above the surface hides an effect group under it too,
+/// on each scratch path: a compositing group, a blur group and a
+/// shader-effect group. The group's children are drawn into a scratch
+/// texture with no clip, and its composite is drawn in the main pass under
+/// the clip the group inherits, which `physical_clip` made from the
+/// recorded clip. Scaled as it was recorded, a clip above the surface has a
+/// negative bottom, the tessellators' "no clip", and the composite would
+/// show the whole group wherever it reaches into the surface.
+#[test]
+fn an_effect_group_under_a_clip_above_the_surface_draws_nothing() {
+    use crate::layout::Rect;
+    use crate::render::{ShaderRegistry, ShaderSchema, ShaderSource, ShaderUniforms};
+    use crate::style::Color;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    // `renderer_with_error_counter`, with a passthrough effect registered:
+    // an effect group whose shader is not registered draws nothing at all.
+    let mut registry = ShaderRegistry::new();
+    let passthrough = registry.register(
+        "passthrough_effect",
+        ShaderSource::Wgsl(PASSTHROUGH_EFFECT),
+        ShaderSchema::effect(),
+    );
+    let layout = Arc::clone(&registry.lookup(passthrough).layout);
+    let errors = crate::graphics::install_gpu_error_handlers(&fixture.device);
+    let mut renderer = UnifiedRenderer::new(
+        Arc::clone(&fixture.device),
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        &registry,
+        errors.clone(),
+    );
+    // The squares of `RedAndBlueSquares` under `RAISED`: 30 px above the
+    // surface's top edge, and 10 px into it.
+    let squares = || {
+        vec![
+            Primitive::filled_rect(Rect::from_xywh(0.0, -30.0, 40.0, 40.0), Color::RED),
+            Primitive::filled_rect(Rect::from_xywh(100.0, -30.0, 40.0, 40.0), Color::BLUE),
+        ]
+    };
+    // Wraps the squares in one kind of effect group.
+    type Effect = Box<dyn Fn(Vec<Primitive>) -> Primitive>;
+    let groups: [(&str, Effect); 3] = [
+        (
+            "a compositing group",
+            Box::new(Primitive::compositing_group),
+        ),
+        (
+            "a blur group",
+            Box::new(|children: Vec<Primitive>| Primitive::blur_group(children, 2.0)),
+        ),
+        (
+            "a shader-effect group",
+            Box::new(move |children: Vec<Primitive>| {
+                Primitive::shader_effect_group(
+                    children,
+                    passthrough,
+                    ShaderUniforms::new(Arc::clone(&layout)),
+                )
+            }),
+        ),
+    ];
+    // Every group and clip is drawn before the assertion, so a failure
+    // names each path that drew under the clip, not only the first.
+    let mut failures = Vec::new();
+    for (group, effect) in groups {
+        for (clip, want) in [
+            (CLIP_ABOVE_THE_SURFACE, (Paint::Neither, Paint::Neither)),
+            (CLIP_INTO_THE_SURFACE, (Paint::Red, Paint::Blue)),
+        ] {
+            let frame = vec![Primitive::clipped_group(vec![effect(squares())], clip)];
+            let rgba = render_drift_frame(&fixture, &mut renderer, &frame, &[]);
+            let width = DRIFT_VIEWPORT.0;
+            let got = (
+                paint_at(&rgba, width, 20, 5),
+                paint_at(&rgba, width, 120, 5),
+            );
+            if got != want {
+                failures.push(format!("{group} under {clip:?}: {got:?}, want {want:?}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{failures:#?} (GPU errors: {})",
+        errors.get()
+    );
+    assert_eq!(errors.get(), 0);
+}
+
 // ---------- A slice clipped off the surface keeps the entry it would replay ----------
 
 /// A cache-hit slice whose clip leaves none of it on the surface draws
