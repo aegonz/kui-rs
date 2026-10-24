@@ -1,0 +1,434 @@
+//! loom models of the lock-free hand-offs into a window's UI thread: the
+//! wake word the thread parks on ([`WakeBits`]) and the sequence lock the
+//! link tick and the fired deadline travel in ([`SeqWords`]). loom runs each
+//! model under every interleaving up to the preemption bound, including
+//! every value a weak load may read, and reports a thread parked forever as
+//! a deadlock, so a lost wake fails the model.
+//!
+//! The crate compiles only under `cfg(loom)`; the normal test build sees an
+//! empty file. It includes `src/sync.rs` and `src/handoff.rs` by path, so in
+//! this crate `cfg(all(test, loom))` holds and the shim hands the shipped
+//! hand-off source loom's atomics, fence and parker. `--cfg loom` rebuilds
+//! every crate, hence the separate target directory. On the stable
+//! toolchain, from the workspace root:
+//!
+//! ```text
+//! CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 \
+//!   cargo test --locked --release -p kui-frame --test loom_handoffs
+//! ```
+//!
+//! Replay one failing model with its trace:
+//!
+//! ```text
+//! CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 \
+//!   LOOM_CHECKPOINT_FILE=target/loom/fail.json LOOM_CHECKPOINT_INTERVAL=1 \
+//!   LOOM_LOG=trace LOOM_LOCATION=1 \
+//!   cargo test --locked --release -p kui-frame --test loom_handoffs <test_name>
+//! ```
+//!
+//! Each mutant puts one bug into `src/handoff.rs`, and the models must fail
+//! on every one. Add `--cfg loom_mutant="<name>"` to `RUSTFLAGS`, quoted as
+//! `RUSTFLAGS='--cfg loom --cfg loom_mutant="signal_skips_unpark"'`:
+//! - `signal_skips_unpark`: a signal sets its bit and never unparks the
+//!   registered waiter (the wake models deadlock).
+//! - `signal_skips_fence`: a signal reads the waiter's registration without
+//!   its `SeqCst` fence, so it and the waiter can each miss the other's
+//!   write (the wake models deadlock).
+//! - `wait_skips_recheck`: `wait` returns after one park without checking
+//!   the bits again, so a stale park token ends it with nothing set.
+//! - `take_skips_seq_recheck`: a take keeps its words without reading `seq`
+//!   again, so it can return half of each of two stores.
+//! - `relaxed_word_stores`: a store writes its words `Relaxed`, so a take
+//!   can read a later store's word without seeing its odd `seq`.
+
+#![cfg(loom)]
+
+// The hand-offs' own source, compiled into this crate against loom. Neither
+// module is used whole here, and the library build checks their dead code.
+#[allow(dead_code)]
+#[path = "../src/sync.rs"]
+mod sync;
+
+#[allow(dead_code)]
+#[path = "../src/handoff.rs"]
+mod handoff;
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use handoff::{SeqWords, WakeBits};
+use loom::sync::Arc;
+use loom::thread;
+
+// kui's `WakeReason` bits the wake models signal, and its take policy
+// (`WakeSlot::take` and `WakeSlot::take_channels` in
+// `crates/kui/src/app/wake.rs`), restated over `WakeBits`.
+const LINK: u32 = 1 << 0;
+const PAINT: u32 = 1 << 4;
+const EVENT: u32 = 1 << 9;
+const DEVTOOLS: u32 = 1 << 10;
+const SHUTDOWN: u32 = 1 << 11;
+/// The bits `take` leaves for `take_channels`.
+const CHANNEL_BITS: u32 = EVENT | DEVTOOLS | SHUTDOWN;
+
+/// The frame bits, cleared. The channel bits and `SHUTDOWN` stay set.
+fn take(wake: &WakeBits) -> u32 {
+    wake.clear(!CHANNEL_BITS) & !CHANNEL_BITS
+}
+
+/// `EVENT` and `DEVTOOLS`, cleared, and `SHUTDOWN`, reported and left set.
+fn take_channels(wake: &WakeBits) -> u32 {
+    wake.clear(EVENT | DEVTOOLS) & CHANNEL_BITS
+}
+
+/// What one model's signals and takes did, kept in std atomics: loom does
+/// not see them, so the bookkeeping adds no synchronization that could hide
+/// a missing fence or ordering.
+#[derive(Default)]
+struct Tally {
+    /// Signals that set a clear bit and went on to unpark the waiter.
+    unparks: AtomicUsize,
+    /// Takes of each bit position.
+    taken: [AtomicUsize; 32],
+}
+
+impl Tally {
+    fn signal(&self, wake: &WakeBits, bits: u32) {
+        wake.signal_with(bits, || {
+            self.unparks.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    /// Count the bits a take cleared. `SHUTDOWN` is reported, never taken.
+    fn took(&self, bits: u32) {
+        for (bit, taken) in self.taken.iter().enumerate() {
+            if bits & !SHUTDOWN & (1 << bit) != 0 {
+                taken.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn taken(&self, bit: u32) -> usize {
+        self.taken[bit.trailing_zeros() as usize].load(Ordering::SeqCst)
+    }
+
+    fn unparks(&self) -> usize {
+        self.unparks.load(Ordering::SeqCst)
+    }
+}
+
+/// One wait of the UI loop: wait, take the channel bits, then the frame
+/// bits, as kui's window task does. Returns everything taken or reported.
+/// A wait that returned with no bit set would be an empty iteration.
+fn iterate(wake: &WakeBits, tally: &Tally) -> u32 {
+    wake.wait();
+    let channels = take_channels(wake);
+    tally.took(channels);
+    let frame = take(wake);
+    tally.took(frame);
+    let seen = channels | frame;
+    assert_ne!(seen, 0, "wait returned with no bit set");
+    seen
+}
+
+/// Clear-to-set transitions of `bit` over the model: every one is taken
+/// exactly once, or is still set at the end. A bit is cleared only by a take
+/// that returns it.
+fn transitions(tally: &Tally, wake: &WakeBits, bit: u32) -> usize {
+    tally.taken(bit) + usize::from(wake.pending() & bit != 0)
+}
+
+/// Which side runs first in loom's default schedule.
+///
+/// loom runs the main thread until it blocks, then the spawned threads in
+/// the order they were spawned, and its DPOR then backtracks threads into
+/// that schedule wherever their accesses race. loom 0.7.2 keeps one last
+/// access per atomic, so a race whose earlier access a later load by a
+/// third party hides is not backtracked (a writer's own load of `seq` hides
+/// a reader's earlier load from the writer's compare-exchange: with the
+/// reader first, the sequence-lock models explored one interleaving). The
+/// wake models therefore run from both ends, and the sequence-lock models
+/// with the stores first, where every take races a store already made.
+///
+/// The UI thread is never the main thread: loom's `unpark` wakes a thread
+/// out of any block, a `join` included, so a late signal would break the
+/// main thread's joins. std's park token leaves a `join` alone.
+#[derive(Clone, Copy, Debug)]
+enum First {
+    /// The main thread is the second signaller and signals first.
+    Signaller,
+    /// The main thread only spawns and joins; the UI thread, spawned
+    /// first, runs first and parks.
+    Waiter,
+}
+
+/// One thread's part in a wake model.
+type Role = fn(&WakeBits, &Tally);
+
+/// Run the UI thread and two signallers on one wake word in the order
+/// `first` names, and return the word and the tally once every thread has
+/// finished.
+fn run(first: First, ui: Role, [a, b]: [Role; 2]) -> (Arc<WakeBits>, Arc<Tally>) {
+    let wake = Arc::new(WakeBits::new());
+    let tally = Arc::new(Tally::default());
+    let spawn = |role: Role| {
+        let (wake, tally) = (Arc::clone(&wake), Arc::clone(&tally));
+        thread::spawn(move || role(&wake, &tally))
+    };
+    let threads = match first {
+        First::Signaller => {
+            let threads = vec![spawn(ui), spawn(a)];
+            b(&wake, &tally);
+            threads
+        }
+        First::Waiter => vec![spawn(ui), spawn(a), spawn(b)],
+    };
+    for thread in threads {
+        thread.join().expect("model thread");
+    }
+    (wake, tally)
+}
+
+/// The UI thread loops until it has taken a link tick and a paint request.
+fn ui_until_link_and_paint(wake: &WakeBits, tally: &Tally) {
+    let mut seen = 0;
+    while seen & (LINK | PAINT) != LINK | PAINT {
+        seen |= iterate(wake, tally);
+    }
+}
+
+/// The link thread ticks twice, back to back.
+fn link_ticks_twice(wake: &WakeBits, tally: &Tally) {
+    tally.signal(wake, LINK);
+    tally.signal(wake, LINK);
+}
+
+/// A writer requests a paint.
+fn writer_requests_paint(wake: &WakeBits, tally: &Tally) {
+    tally.signal(wake, PAINT);
+}
+
+/// The UI thread waits for a link tick and a paint request that race each
+/// other, while the link thread ticks twice back to back. Covered: a signal
+/// before the waiter registers; a signal between the waiter's empty check
+/// and its park; a take against a concurrent `fetch_or`; two distinct bits
+/// racing; two signals of one bit coalescing.
+///
+/// No wake is lost (loom reports a deadlock otherwise), no wait returns
+/// empty, each clear-to-set transition of a bit is taken exactly once
+/// (never lost, never twice), and a signal unparks only when it set a
+/// clear bit, so unparks never outnumber the transitions.
+fn racing_bits(first: First) {
+    loom::model(move || {
+        let (wake, tally) = run(
+            first,
+            ui_until_link_and_paint,
+            [link_ticks_twice, writer_requests_paint],
+        );
+        let link_transitions = transitions(&tally, &wake, LINK);
+        assert!(
+            (1..=2).contains(&link_transitions),
+            "two LINK signals made {link_transitions} transitions (taken {}, pending {})",
+            tally.taken(LINK),
+            wake.pending() & LINK != 0,
+        );
+        assert_eq!(
+            transitions(&tally, &wake, PAINT),
+            1,
+            "one PAINT signal is taken exactly once"
+        );
+        assert_eq!(
+            wake.pending() & !(LINK | PAINT),
+            0,
+            "no bit appears that nobody signalled"
+        );
+        assert!(
+            tally.unparks() <= link_transitions + 1,
+            "{} unparks for {} clear-to-set transitions",
+            tally.unparks(),
+            link_transitions + 1,
+        );
+    });
+}
+
+#[test]
+fn wake_racing_bits_signaller_first() {
+    racing_bits(First::Signaller);
+}
+
+#[test]
+fn wake_racing_bits_waiter_first() {
+    racing_bits(First::Waiter);
+}
+
+/// The UI thread loops until an iteration reports `SHUTDOWN`, then checks
+/// that it stays: still pending after a frame take, reported by the next
+/// channel take, and a wait after it returns at once (a park there would
+/// deadlock the model).
+fn ui_until_shutdown(wake: &WakeBits, tally: &Tally) {
+    while iterate(wake, tally) & SHUTDOWN == 0 {}
+    tally.took(take(wake));
+    assert_ne!(wake.pending() & SHUTDOWN, 0, "SHUTDOWN survives a take");
+    let channels = take_channels(wake);
+    tally.took(channels);
+    assert_ne!(channels & SHUTDOWN, 0, "every channel take reports it");
+    wake.wait();
+}
+
+/// The link thread ticks once.
+fn link_ticks_once(wake: &WakeBits, tally: &Tally) {
+    tally.signal(wake, LINK);
+}
+
+/// The host closes the window: the event channel's last sender drops
+/// (`EVENT`), then the host asks the loop to end (`SHUTDOWN`).
+fn host_closes(wake: &WakeBits, tally: &Tally) {
+    tally.signal(wake, EVENT);
+    tally.signal(wake, SHUTDOWN);
+}
+
+/// The host asks the loop to end while the link thread ticks. The loop ends
+/// at the first iteration that reports `SHUTDOWN`, which survives every
+/// take, a racing `fetch_or` included. Every other bit is still delivered
+/// exactly once or left pending, and unparks never outnumber the
+/// clear-to-set transitions.
+fn shutdown(first: First) {
+    loom::model(move || {
+        let (wake, tally) = run(first, ui_until_shutdown, [link_ticks_once, host_closes]);
+        assert_eq!(transitions(&tally, &wake, LINK), 1, "LINK delivered once");
+        assert_eq!(transitions(&tally, &wake, EVENT), 1, "EVENT delivered once");
+        assert_ne!(wake.pending() & SHUTDOWN, 0, "SHUTDOWN stays set");
+        assert!(
+            tally.unparks() <= 3,
+            "{} unparks for 3 clear-to-set transitions",
+            tally.unparks()
+        );
+    });
+}
+
+#[test]
+fn wake_shutdown_survives_take_signaller_first() {
+    shutdown(First::Signaller);
+}
+
+#[test]
+fn wake_shutdown_survives_take_waiter_first() {
+    shutdown(First::Waiter);
+}
+
+/// Store `k` of a sequence-lock model: every word derived from `k`, so a
+/// tuple made of two stores' words is caught. For the link tick the words
+/// stand for V(k), V(k+1), the period and a flag word.
+fn tuple<const N: usize>(k: u64) -> [u64; N] {
+    std::array::from_fn(|word| (word as u64 + 1) * 100 + k)
+}
+
+/// Which store `words` is, failing on a torn tuple.
+fn whole<const N: usize>(words: [u64; N]) -> u64 {
+    let k = words[0] - 100;
+    assert_eq!(words, tuple(k), "a take returned words of two stores");
+    k
+}
+
+/// Check one take of a single-writer cell against `last`, the store taken
+/// last: whole, and newer than `last`.
+fn check_take<const N: usize>(last: &mut u64, taken: Option<[u64; N]>) {
+    if let Some(words) = taken {
+        let k = whole(words);
+        assert!(k > *last, "store {k} taken after store {last}");
+        *last = k;
+    }
+}
+
+/// The link thread stores `STORES` back to back while the UI thread takes
+/// `TAKES` times, then once more after the link thread is quiet. Covered:
+/// a take between any two of the stores' atomic steps; a store between a
+/// take's first `seq`, its words and its second `seq`; back-to-back stores.
+///
+/// A take returns nothing or one whole stored tuple, never two halves;
+/// never the same store twice; takes are monotone; and once the writer is
+/// quiet the next take returns the last store unless it was taken already.
+fn seq_words_model<const N: usize, const STORES: u64, const TAKES: usize>() {
+    loom::model(|| {
+        let cell = Arc::new(SeqWords::<N>::new());
+        let ui = {
+            let cell = Arc::clone(&cell);
+            thread::spawn(move || {
+                let mut last = 0;
+                for _ in 0..TAKES {
+                    check_take(&mut last, cell.take());
+                }
+                last
+            })
+        };
+        // This thread is the link thread, and stores first (see `First`).
+        for k in 1..=STORES {
+            cell.store(tuple(k));
+        }
+        let mut last = ui.join().expect("ui thread");
+        // The UI thread's next take, with the link thread quiet. The join
+        // orders the UI thread's takes before it, so one thread still takes
+        // at a time.
+        let quiet = cell.take();
+        if last < STORES {
+            assert_eq!(
+                quiet,
+                Some(tuple(STORES)),
+                "the last store, once the writer is quiet"
+            );
+        } else {
+            assert_eq!(quiet, None, "store {STORES} was taken already");
+        }
+        check_take(&mut last, quiet);
+        assert_eq!(cell.take(), None, "a quiet cell is taken once");
+    });
+}
+
+/// The link tick: V(k), V(k+1), the period and a flag word.
+#[test]
+fn seq_words_four_words_never_tear() {
+    seq_words_model::<4, 2, 2>();
+}
+
+/// The fired deadline: one word.
+#[test]
+fn seq_words_one_word_never_tears() {
+    seq_words_model::<1, 3, 2>();
+}
+
+/// Two link sources store into one window around a source switch while the
+/// UI thread takes. The claim keeps their words apart, and once both are
+/// quiet the next take returns the store that claimed last, unless the
+/// racing take already returned it.
+#[test]
+fn seq_words_two_writers_never_interleave() {
+    loom::model(|| {
+        let cell = Arc::new(SeqWords::<4>::new());
+        // The order the stores claimed `seq`, recorded while each holds the
+        // claim. A std mutex: loom does not see it, and the claim already
+        // keeps the two pushes apart.
+        let claims = Arc::new(Mutex::new(Vec::new()));
+        // The stores are spawned first, so they run first (see `First`).
+        let writers = [1, 2].map(|k| {
+            let (cell, claims) = (Arc::clone(&cell), Arc::clone(&claims));
+            thread::spawn(move || {
+                cell.store_with(tuple(k), || claims.lock().expect("claims").push(k));
+            })
+        });
+        let ui = {
+            let cell = Arc::clone(&cell);
+            thread::spawn(move || cell.take().map(whole))
+        };
+        for writer in writers {
+            writer.join().expect("link source");
+        }
+        let raced = ui.join().expect("ui thread");
+        let last = *claims.lock().expect("claims").last().expect("two claims");
+        let quiet = cell.take().map(whole);
+        if raced == Some(last) {
+            assert_eq!(quiet, None, "store {last} was taken already");
+        } else {
+            assert_eq!(quiet, Some(last), "the store that claimed last");
+        }
+    });
+}

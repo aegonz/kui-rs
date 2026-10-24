@@ -34,3 +34,9 @@ raw-window-handle = "0.6"
 
 [dev-dependencies]
 kui-frame = { path = ".", features = ["testing"] }
+
+# The loom models of the hand-offs (`tests/loom_handoffs.rs`), which only a
+# `RUSTFLAGS="--cfg loom"` build compiles. `checkpoint` lets a failing model
+# be replayed from its saved trace (`LOOM_CHECKPOINT_FILE`).
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "=0.7.2", features = ["checkpoint"] }
