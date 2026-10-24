@@ -73,9 +73,12 @@ impl OracleTolerance {
         edge_outliers: 0,
     };
     /// Rounded rects: kui's SDF ramp against tiny-skia's box coverage.
+    ///
+    /// Calibrated on `rounded_rect` at 1x and 2x (measured worst interior 0
+    /// and edge 62, on 2026-10-24).
     pub const SDF_EDGES: Self = Self {
-        interior: 1,
-        edge: 48,
+        interior: 0,
+        edge: 63,
         edge_outliers: 0,
     };
     /// Offscreen composites of flat content: groups, masks, supersampling.

@@ -49,7 +49,11 @@ fn corpus_ids_are_unique_and_file_name_safe() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), corpus.len(), "duplicate fixture id");
-    assert_eq!(corpus.len(), 13, "the V0 corpus has 13 fixtures");
+    assert_eq!(
+        corpus.len(),
+        14,
+        "the corpus has V0's 13 fixtures and the oracle plan's rounded rect"
+    );
     for id in ids {
         assert!(
             id.chars()

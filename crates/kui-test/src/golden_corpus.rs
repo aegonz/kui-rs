@@ -20,7 +20,8 @@
 //! oriented throughout: flat content, raster-cache promotion and static
 //! graphics. The corpus also has a GPU-16 fixture
 //! (adjacent cached boundary slices; fixed, so its goldens are a regression
-//! pin) and a GPU-23 fixture (a sharp stroked rect). The raster-promotion
+//! pin), a GPU-23 fixture (a sharp stroked rect) and a rounded-rect fixture
+//! (K4b-k: rounded corners' antialiased edges). The raster-promotion
 //! goldens are a regression pin too: GPU-25 (a promoted boundary's
 //! raster-cache composite misregistered when `paint_bounds × scale` was not
 //! whole device pixels) is fixed, and `pixel_goldens.rs` holds the frame
@@ -47,8 +48,8 @@ use std::sync::{Arc, Mutex};
 use kui::interaction::ElementId;
 use kui::layout::{CornerRadii, Point, Rect, Size};
 use kui::render::{
-    BackdropBlurPrimitive, BoundaryCaptureId, BoundarySlice, Primitive, RenderContext,
-    ShaderRegistry, VectorSupersamplingPolicy,
+    BackdropBlurPrimitive, BoundaryCaptureId, BoundarySlice, Primitive, RectPrimitive,
+    RenderContext, ShaderRegistry, VectorSupersamplingPolicy,
 };
 use kui::style::{Color, Stroke, TextStyle};
 use kui::{GraphicDocument, GraphicFit, GraphicIntent, GraphicQuality};
@@ -306,6 +307,30 @@ fn stroked_sharp_rect_fixture() -> GoldenFixture {
     )
 }
 
+/// A rounded fill between pixels, with four different corners, and a
+/// rounded stroke on whole pixels. They go through `rounded_rect.wgsl`,
+/// whose antialiased edge is arbitrated by the oracle (`SDF_EDGES`).
+fn rounded_rect_fixture() -> GoldenFixture {
+    let mut primitives = corner_marks();
+    primitives.push(Primitive::Rect(
+        RectPrimitive::new(Rect::from_xywh(12.5, 14.25, 25.0, 17.5))
+            .fill(Color::GREEN)
+            .corner_radii(CornerRadii::new(10.0, 2.0, 6.0, 0.0)),
+    ));
+    primitives.push(Primitive::Rect(
+        RectPrimitive::new(Rect::from_xywh(14.0, 36.0, 22.0, 10.0))
+            .stroke(Stroke::new(Color::RED, 3.0))
+            .corner_radii(CornerRadii::all(4.0)),
+    ));
+    fixture(
+        "rounded_rect",
+        VIEW,
+        primitives,
+        OracleTolerance::SDF_EDGES,
+        NO_DEFECTS,
+    )
+}
+
 /// The full asymmetric corpus, in a stable order.
 #[must_use]
 pub fn asymmetric_corpus() -> Vec<GoldenFixture> {
@@ -315,6 +340,7 @@ pub fn asymmetric_corpus() -> Vec<GoldenFixture> {
     corpus.push(static_graphic_fixture());
     corpus.push(adjacent_boundary_slices_fixture());
     corpus.push(stroked_sharp_rect_fixture());
+    corpus.push(rounded_rect_fixture());
     corpus
 }
 
