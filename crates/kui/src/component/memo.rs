@@ -216,7 +216,8 @@ impl<V: View + PartialEq + Clone + 'static> Memo<V> {
     /// saved.
     ///
     /// `dirty_inner` names the arm kui took. It is counted apart
-    /// (`CheckedHits::memo_dirty_inner`) unless this check runs inside
+    /// (`CheckedHits::memo_dirty_inner`), and this memo's id recorded
+    /// (`take_checked_memo_dirty_inner_ids`), unless this check runs inside
     /// another memo's forced pass, which marks every nested inner dirty.
     #[cold]
     fn recompute_skip(
@@ -254,7 +255,7 @@ impl<V: View + PartialEq + Clone + 'static> Memo<V> {
             Reconciler::mark_tree_dirty(inner.as_element_mut());
             Reconciler::reconcile_any_with_outcome(view, inner.as_mut(), ctx)
         };
-        crate::incremental_oracle::count_checked_memo(dirty_inner);
+        crate::incremental_oracle::count_checked_memo(element.id, dirty_inner);
         assert!(
             type_matched && outcome == RebuildOutcome::NoChange,
             "incremental-oracle: stale Memo<{}> skip on {:?}: an equal view rebuilt \
@@ -1670,10 +1671,12 @@ mod tests {
         clear_subtree_flags(inner.as_element_mut());
 
         crate::incremental_oracle::set_recompute_on_hit(true);
+        let _ = crate::incremental_oracle::take_checked_memo_dirty_inner_ids();
         // Clean arm: the outer check's forced pass reaches the nested memo.
         let before = crate::incremental_oracle::checked_hits();
         let outcome = Memo::new(Nested { key: 1 }).rebuild_outcome(&mut element, &mut ctx);
         let clean = crate::incremental_oracle::checked_hits();
+        let clean_ids = crate::incremental_oracle::take_checked_memo_dirty_inner_ids();
         // Dirty arm: one plain rect dirty, as a reactive write leaves it.
         let inner = element.inner.first_mut().expect("Memo has its inner");
         clear_subtree_flags(inner.as_element_mut());
@@ -1691,6 +1694,7 @@ mod tests {
             .mark_descendant_dirty();
         let dirty_outcome = Memo::new(Nested { key: 1 }).rebuild_outcome(&mut element, &mut ctx);
         let dirty = crate::incremental_oracle::checked_hits();
+        let dirty_ids = crate::incremental_oracle::take_checked_memo_dirty_inner_ids();
         crate::incremental_oracle::set_recompute_on_hit(false);
 
         assert_eq!(outcome, RebuildOutcome::NoChange);
@@ -1709,6 +1713,15 @@ mod tests {
             dirty.memo_dirty_inner - clean.memo_dirty_inner,
             1,
             "the outer skip took the dirty-inner arm; the nested check does not count"
+        );
+        assert!(
+            clean_ids.is_empty(),
+            "no dirty-inner skip to name: {clean_ids:?}"
+        );
+        assert_eq!(
+            dirty_ids,
+            vec![element.id],
+            "the dirty-inner skip is named by the outer memo, the one kui skipped"
         );
     }
 

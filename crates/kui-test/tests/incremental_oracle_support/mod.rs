@@ -1647,19 +1647,68 @@ fn element_rects(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<Re
 /// ids no longer in the tree are skipped (an unmounted element reacts to
 /// nothing).
 fn element_types(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<String> {
-    fn walk(element: &dyn AnyElement, ids: &[kui::interaction::ElementId], out: &mut Vec<String>) {
-        if ids.contains(&element.element_id()) {
-            out.push(short_type_name(element.oracle_type_name()));
+    element_names_where(h, &|element| ids.contains(&element.element_id()))
+}
+
+/// The short type names, in pre-order, of the elements of `h`'s tree that
+/// `wanted` picks.
+fn element_names_where(h: &mut Harness, wanted: &dyn Fn(&dyn AnyElement) -> bool) -> Vec<String> {
+    elements_where(h, wanted, &|element| {
+        short_type_name(element.oracle_type_name())
+    })
+}
+
+/// The ids, in pre-order, of the elements of `h`'s tree that `wanted` picks.
+fn element_ids_where(
+    h: &mut Harness,
+    wanted: &dyn Fn(&dyn AnyElement) -> bool,
+) -> Vec<kui::interaction::ElementId> {
+    elements_where(h, wanted, &|element| element.element_id())
+}
+
+/// `take` of each element of `h`'s tree that `wanted` picks, in pre-order.
+fn elements_where<T>(
+    h: &mut Harness,
+    wanted: &dyn Fn(&dyn AnyElement) -> bool,
+    take: &dyn Fn(&dyn AnyElement) -> T,
+) -> Vec<T> {
+    fn walk<T>(
+        element: &dyn AnyElement,
+        wanted: &dyn Fn(&dyn AnyElement) -> bool,
+        take: &dyn Fn(&dyn AnyElement) -> T,
+        out: &mut Vec<T>,
+    ) {
+        if wanted(element) {
+            out.push(take(element));
         }
         for child in element.children() {
-            walk(child.as_element(), ids, out);
+            walk(child.as_element(), wanted, take, out);
         }
     }
     let mut out = Vec::new();
     if let Some(root) = h.container_mut().reconciler().root() {
-        walk(root, ids, &mut out);
+        walk(root, wanted, take, &mut out);
     }
     out
+}
+
+/// The `MemoElement<Quote>` of the row `id` in `model`: each row has one,
+/// and the tree holds the rows in the model's order.
+fn row_quote_memo(h: &mut Harness, model: &Model, id: u64) -> kui::interaction::ElementId {
+    let memos = element_ids_where(h, &|element| {
+        short_type_name(element.oracle_type_name()) == "MemoElement<Quote>"
+    });
+    assert_eq!(
+        memos.len(),
+        model.rows.len(),
+        "A5: the tree must hold one Memo<Quote> per row of the model"
+    );
+    let index = model
+        .rows
+        .iter()
+        .position(|row| row.id == id)
+        .expect("the written row is in the model");
+    memos[index]
 }
 
 /// The window rects of the scroll view's scrollbars, as the current tree
@@ -1753,10 +1802,11 @@ impl Incremental {
     /// settles. Every frame goes through `Driven::pump`.
     ///
     /// On a checked side, the frame that applies a price write that changes
-    /// the price must check at least one `Memo` skip kui took with a dirty
-    /// inner (`CheckedHits::memo_dirty_inner`): the write marks only the
-    /// row's price scope, under the row's equal `Memo<Quote>`. It panics
-    /// otherwise.
+    /// the price must check the skip kui took with a dirty inner
+    /// (`CheckedHits::memo_dirty_inner`) on that row's own `Memo<Quote>`,
+    /// found by id (`incremental_oracle::take_checked_memo_dirty_inner_ids`),
+    /// not on any other memo of the frame: the write marks only the row's
+    /// price scope, under the row's equal `Memo<Quote>`. It panics otherwise.
     pub fn apply(&mut self, op: &Op) {
         const FRAME_TICK: Duration = Duration::from_millis(16);
         // `Observable::set` notifies only on a change, so only a write that
@@ -1775,22 +1825,29 @@ impl Incremental {
         }
         for side in &mut self.sides {
             incremental_oracle::set_recompute_on_hit(side.checks);
-            let memo_dirty_inner_before = incremental_oracle::checked_hits().memo_dirty_inner;
+            // The memo the write's frame must skip on the dirty-inner arm.
+            let written_memo = match op {
+                Op::Price { id, .. } if side.checks && price_changes => {
+                    Some(row_quote_memo(&mut side.driven.harness, &self.model, *id))
+                }
+                _ => None,
+            };
+            let _ = incremental_oracle::take_checked_memo_dirty_inner_ids();
             op.write(&self.model, &side.live, &mut side.driven.harness);
             side.first = None;
             let one_frame = op.final_in_one_frame();
             if one_frame || op.scroll_first_frame() {
                 let hovered = side.driven.harness.hovered();
                 side.driven.pump();
-                if side.checks && price_changes {
-                    let dirty_inner = incremental_oracle::checked_hits().memo_dirty_inner
-                        - memo_dirty_inner_before;
-                    side.memo_writes.record(dirty_inner);
+                if let Some(memo) = written_memo {
+                    let skipped = incremental_oracle::take_checked_memo_dirty_inner_ids();
+                    side.memo_writes.record(skipped.len() as u64);
                     assert!(
-                        dirty_inner >= 1,
+                        skipped.contains(&memo),
                         "A5: the frame that applied {op:?} checked no Memo skip taken with a dirty \
-                         inner: the write marks only the row's price scope, so the reconciler \
-                         should reach the row's equal Memo<Quote> through a dirty path"
+                         inner on the row's Memo<Quote> {memo:?} (it checked that arm on \
+                         {skipped:?}): the write marks only the row's price scope, so the \
+                         reconciler should reach the row's equal Memo<Quote> through a dirty path"
                     );
                 }
                 let frame = side.driven.frame();
@@ -2037,22 +2094,31 @@ fn outside_rects(
 // The fresh build
 
 /// Bypasses kui's caches on this thread until dropped, and keeps the
-/// recompute checks off meanwhile (a bypassed cache has no hit to check).
+/// recompute checks off meanwhile (a bypassed cache has no hit to check). It
+/// also records which elements the layout and rebuild passes reach
+/// (`incremental_oracle::visited_ids`), for [`fresh_frame`]'s checks.
 pub struct FreshScope {
     recompute: bool,
+    record_ids: bool,
 }
 
 impl FreshScope {
     pub fn enter() -> Self {
         let recompute = incremental_oracle::recompute_on_hit();
+        let record_ids = incremental_oracle::record_visit_ids();
         incremental_oracle::set_recompute_on_hit(false);
         incremental_oracle::set_bypass_caches(true);
-        Self { recompute }
+        incremental_oracle::set_record_visit_ids(true);
+        Self {
+            recompute,
+            record_ids,
+        }
     }
 }
 
 impl Drop for FreshScope {
     fn drop(&mut self) {
+        incremental_oracle::set_record_visit_ids(self.record_ids);
         incremental_oracle::set_bypass_caches(false);
         incremental_oracle::set_recompute_on_hit(self.recompute);
     }
@@ -2068,11 +2134,15 @@ impl Drop for FreshScope {
 /// every element against the final state (the hover the pointer move set
 /// included: no subtree is dirty-skipped, the one incremental skip the
 /// bypass switch does not reach), then a cache-free full layout and a
-/// re-record of every primitive. Both are checked: the full reconcile
-/// rebuilds at least every element a view describes, and the last frame
-/// runs no `View::rebuild`, hits no layout-cache entry and calls
-/// `layout_child` for every node but the root, so its layout does not rest
-/// on what the settle rounds' incremental relayouts left in place.
+/// re-record of every primitive. Both are checked element by element, by
+/// id, not by a count that a two-pass parent's repeat calls could fill:
+/// the full reconcile runs the rebuild of every element a view describes,
+/// and the last frame runs no `View::rebuild`, hits no layout-cache entry
+/// (which holds while the bypass switch is on) and calls `layout_child` for
+/// exactly the tree's elements that a `layout_child` call lays out (the
+/// root included; see [`laid_out_through_layout_child`]). So its layout
+/// does not rest on what the settle rounds' incremental relayouts left in
+/// place.
 pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) -> CanonicalFrame {
     let _fresh = FreshScope::enter();
     let (mut h, _live) = build_harness(model);
@@ -2094,22 +2164,38 @@ pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) 
         h.move_mouse(pointer.x, pointer.y);
         settle(&mut h);
     }
-    let nodes = node_count(&mut h);
-    let described = described_count(&mut h);
+    let frame = checked_reference_frame(&mut h);
+    drop(h);
+    frame
+}
+
+/// The checked tail of [`fresh_frame`], for a settled harness built under a
+/// [`FreshScope`]: a full-tree reconcile, then one frame that rebuilds
+/// nothing and lays the whole tree out from scratch, with both checked by
+/// element id. Panics naming the elements a pass skipped.
+pub fn checked_reference_frame(h: &mut Harness) -> CanonicalFrame {
+    assert!(
+        incremental_oracle::bypass_caches() && incremental_oracle::record_visit_ids(),
+        "A5: a reference frame is built under a FreshScope"
+    );
     h.container_mut().force_full_tree_reconcile();
     incremental_oracle::reset_visits();
-    settle(&mut h);
-    let reconciled = incremental_oracle::visits();
+    settle(h);
+    let rebuilt = incremental_oracle::visited_ids().rebuilt;
+    let unreconciled = element_names_where(h, &|element| {
+        described_by_a_view(element) && !rebuilt.contains(&element.element_id())
+    });
     assert!(
-        reconciled.rebuild_runs >= described,
-        "A5: the fresh harness's full-tree reconcile rebuilt {} elements of the {described} its \
-         views describe ({nodes} nodes): it must reconcile every one ({reconciled:?})",
-        reconciled.rebuild_runs,
+        unreconciled.is_empty(),
+        "A5: the fresh harness's full-tree reconcile ran no rebuild for these elements its views \
+         describe ({} elements rebuilt): {unreconciled:?}",
+        rebuilt.len(),
     );
     h.container_mut().force_full_relayout();
     incremental_oracle::reset_visits();
-    let frame = pumped_frame(&mut h);
+    let frame = pumped_frame(h);
     let visits = incremental_oracle::visits();
+    let laid_out = incremental_oracle::visited_ids().laid_out;
     assert_eq!(
         visits.rebuild_runs, 0,
         "A5: the fresh reference frame ran View::rebuild ({visits:?})"
@@ -2118,41 +2204,39 @@ pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) 
         visits.layout_hits, 0,
         "A5: the fresh reference frame hit the layout cache ({visits:?})"
     );
+    let expected = element_ids_where(h, &laid_out_through_layout_child).len();
+    let skipped = element_names_where(h, &|element| {
+        laid_out_through_layout_child(element) && !laid_out.contains(&element.element_id())
+    });
     assert!(
-        visits.layout_visits + 1 >= nodes,
-        "A5: the fresh reference frame laid out {} children for {nodes} nodes: it must lay out \
-         every node but the root through layout_child ({visits:?})",
+        skipped.is_empty() && laid_out.len() == expected,
+        "A5: the fresh reference frame must call layout_child for exactly the {expected} \
+         elements of the tree a layout_child call lays out; it reached {} distinct elements in \
+         {} calls and skipped {skipped:?}",
+        laid_out.len(),
         visits.layout_visits,
     );
-    drop(h);
     frame
 }
 
-/// Elements in `h`'s tree that a view describes: every element but the
+/// Whether a view describes `element`: every element does but the
 /// container's overlay host (the root) and overlay layer, and the
 /// scrollbars a `ScrollViewElement` builds and reconciles itself. Those are
 /// built without a view, so no reconcile reaches them.
-fn described_count(h: &mut Harness) -> u64 {
-    let viewless = element_rects_where(h, &|element| {
-        let name = short_type_name(element.oracle_type_name());
-        name.starts_with("OverlayHost")
-            || name.starts_with("OverlayLayer")
-            || name.starts_with("Scrollbar")
-    })
-    .len() as u64;
-    node_count(h) - viewless
+fn described_by_a_view(element: &dyn AnyElement) -> bool {
+    let name = short_type_name(element.oracle_type_name());
+    !(name.starts_with("OverlayHost")
+        || name.starts_with("OverlayLayer")
+        || name.starts_with("Scrollbar"))
 }
 
-/// Elements in `h`'s tree, counted from the root.
-pub fn node_count(h: &mut Harness) -> u64 {
-    fn count(element: &dyn AnyElement) -> u64 {
-        1 + element
-            .children()
-            .iter()
-            .map(|child| count(child.as_element()))
-            .sum::<u64>()
-    }
-    h.container_mut().reconciler().root().map_or(0, count)
+/// Whether a `layout_child` call lays `element` out: every element is,
+/// the root included (the container lays it out through one), but the
+/// scrollbars a `ScrollViewElement` places itself. Their slots come from the
+/// scroll view's own layout (`refresh_child_bounds`, from its viewport size
+/// and style), which the frame runs, with no `layout_child` call.
+fn laid_out_through_layout_child(element: &dyn AnyElement) -> bool {
+    !short_type_name(element.oracle_type_name()).starts_with("Scrollbar")
 }
 
 /// Fresh frames for one model state, built once per (scroll offset, pointer)

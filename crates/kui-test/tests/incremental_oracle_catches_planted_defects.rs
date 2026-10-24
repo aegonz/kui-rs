@@ -11,7 +11,11 @@
 //! (`component::memo`, `text::measurer`, `component::primitives::text`),
 //! where a stale entry can be put in place directly. The oracle's per-write
 //! check that a price write reaches its row's `Memo` on the dirty-inner arm
-//! must fail when no such skip is taken.
+//! must fail when no such skip is taken, and when only another row's memo
+//! takes one. The fresh reference frame's own checks (the full reconcile
+//! rebuilds every element a view describes, the last frame lays out every
+//! element a `layout_child` call lays out, both by id) must catch a wrapper
+//! that leaves its child out of either pass.
 
 #[allow(
     dead_code,
@@ -24,13 +28,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use incremental_oracle_support::{
     CanonicalFrame, Drawn, Driven, FreshScope, Incremental, Model, Op, Rng, check_damage,
-    diff_frames, fresh_frame, measurer_of, pumped_frame, settle,
+    checked_reference_frame, diff_frames, fresh_frame, measurer_of, pumped_frame, settle,
 };
-use kui::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View};
+use kui::component::{AnyView, BuildContext, DirtyFlags, Element, ElementNode, LayoutCtx, View};
 use kui::incremental_oracle;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size};
 use kui::prelude::{Color, Observable, ScrollOffset, TextView, VStack, VisualModifiers};
+use kui::reconciler::Reconciler;
 use kui::render::RenderContext;
 use kui::text::TextMeasurer;
 use kui::{Reactive, ReactiveContext};
@@ -57,11 +62,12 @@ fn the_frame_comparison_sees_a_one_cent_price_change() {
 }
 
 /// The oracle asserts, per price write on a checked harness, that the frame
-/// applying it checked a `Memo` skip kui took with a dirty inner. Planted
-/// here: the caches are bypassed while the write is applied, so the row's
-/// `Memo<Quote>` rebuilds instead of skipping, and the check must fire.
+/// applying it checked the skip kui took with a dirty inner on the written
+/// row's `Memo<Quote>`. Planted here: the caches are bypassed while the
+/// write is applied, so the row's `Memo<Quote>` rebuilds instead of
+/// skipping, and the check must fire.
 #[test]
-#[should_panic(expected = "checked no Memo skip taken with a dirty inner")]
+#[should_panic(expected = "checked no Memo skip taken with a dirty inner on the row's Memo<Quote>")]
 fn the_memo_check_fails_when_a_price_write_takes_no_memo_skip() {
     let model = Model::initial(&mut Rng::new(1));
     let row = model.rows[0].clone();
@@ -70,6 +76,182 @@ fn the_memo_check_fails_when_a_price_write_takes_no_memo_skip() {
     incremental.apply(&Op::Price {
         id: row.id,
         cents: row.price + 1,
+    });
+}
+
+/// The per-write check names the written row's own `Memo<Quote>`, not any
+/// memo of the frame. Planted here: the side's handle on the row list is
+/// swapped for a copy in which the written row's price is an observable the
+/// tree never subscribed to (the tree keeps reading the old list), so the
+/// write reaches no memo, while a write to another row's price in the same
+/// frame takes a dirty-inner skip on that row's memo. A count of the
+/// frame's dirty-inner skips would pass; the check must fire.
+#[test]
+fn the_memo_check_fails_when_only_another_rows_memo_takes_the_skip() {
+    let model = Model::initial(&mut Rng::new(1));
+    let (written, other) = (model.rows[0].clone(), model.rows[1].clone());
+    let mut incremental = Incremental::new(model, &[true]);
+    let side = &mut incremental.sides[0];
+    let mut rows = side.live.rows.peek();
+    rows[0].price = Observable::new(written.price);
+    side.live.rows = Observable::new(rows);
+    side.live.rows.peek()[1].price.set(other.price + 1);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        incremental.apply(&Op::Price {
+            id: written.id,
+            cents: written.price + 1,
+        });
+    }))
+    .expect_err("the written row's memo took no dirty-inner skip, so the check must fire");
+    let message = caught
+        .downcast_ref::<String>()
+        .map_or("<not a string>", String::as_str);
+    assert!(
+        message.contains("checked no Memo skip taken with a dirty inner on the row's Memo<Quote>")
+            && message.contains("it checked that arm on [ElementId("),
+        "the check fires although another row's memo took the arm in that frame:\n{message}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Planted defect: a reference frame that skips an element
+
+/// A one-child wrapper whose element can leave its child out of a pass: with
+/// `reconciles` off its rebuild never reconciles the child, and with
+/// `lays_out` off its layout sizes itself without laying the child out. The
+/// child stays in the tree either way, so the reference frame's checks see
+/// an element the pass did not reach.
+#[derive(Clone, Copy)]
+struct Wrapper {
+    reconciles: bool,
+    lays_out: bool,
+}
+
+struct WrapperElement {
+    id: ElementId,
+    child: ElementNode,
+    bounds: [Rect; 1],
+    lays_out: bool,
+    dirty: DirtyFlags,
+}
+
+impl Wrapper {
+    fn child() -> TextView {
+        TextView::new("wrapped")
+    }
+}
+
+impl View for Wrapper {
+    type Element = WrapperElement;
+
+    fn build(&self, ctx: &mut BuildContext) -> Self::Element {
+        WrapperElement {
+            id: ElementId::new(),
+            child: Self::child().build_any(ctx),
+            bounds: [Rect::ZERO],
+            lays_out: self.lays_out,
+            dirty: DirtyFlags::needs_rebuild(),
+        }
+    }
+
+    fn rebuild(&self, element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        element.dirty.clear_rebuild();
+        if self.reconciles {
+            let _ = Reconciler::reconcile_any(&Self::child(), element.child.as_mut(), ctx);
+        }
+        false
+    }
+}
+
+impl Element for WrapperElement {
+    fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+        let size = if self.lays_out {
+            ctx.layout_child(&mut self.child, constraints, true)
+        } else {
+            constraints.constrain(Size::new(60.0, 16.0))
+        };
+        self.bounds[0] = Rect::new(Point::ZERO, size);
+        size
+    }
+
+    fn render(&self, ctx: &mut RenderContext, size: Size) {
+        if self.lays_out {
+            self.child.render(ctx, size);
+        }
+    }
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn children(&self) -> &[ElementNode] {
+        std::slice::from_ref(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [ElementNode] {
+        std::slice::from_mut(&mut self.child)
+    }
+
+    fn cached_child_bounds(&self) -> &[Rect] {
+        &self.bounds
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+/// The reference frame of a label above `wrapper`, built under a
+/// [`FreshScope`] and checked as the oracle checks its own.
+fn wrapped_reference_frame(wrapper: Wrapper) -> CanonicalFrame {
+    let _fresh = FreshScope::enter();
+    let mut h = Harness::builder()
+        .size(320.0, 200.0)
+        .deterministic_font()
+        .record_dispatch(false)
+        .build(move || -> Box<dyn AnyView> {
+            Box::new(VStack::new((TextView::new("label"), wrapper)))
+        });
+    settle(&mut h);
+    checked_reference_frame(&mut h)
+}
+
+#[test]
+fn the_reference_checks_pass_a_wrapper_that_reaches_its_child() {
+    let frame = wrapped_reference_frame(Wrapper {
+        reconciles: true,
+        lays_out: true,
+    });
+    assert!(
+        frame.display.iter().any(|entry| entry.contains("wrapped")),
+        "the wrapped label is drawn"
+    );
+}
+
+#[test]
+#[should_panic(expected = "full-tree reconcile ran no rebuild for these elements")]
+fn the_reference_checks_catch_a_child_the_reconcile_skips() {
+    let _ = wrapped_reference_frame(Wrapper {
+        reconciles: false,
+        lays_out: true,
+    });
+}
+
+/// The frame makes five `layout_child` calls for the tree's six elements: a
+/// count that leaves one element for a root laid out some other way (the
+/// round-3 check, `layout_visits + 1 >= nodes`) passes, though the container
+/// lays the root out through `layout_child` too and the wrapped label is the
+/// one skipped. The ids name it.
+#[test]
+#[should_panic(expected = "skipped [\"TextElement\"]")]
+fn the_reference_checks_catch_a_child_the_layout_skips() {
+    let _ = wrapped_reference_frame(Wrapper {
+        reconciles: true,
+        lays_out: false,
     });
 }
 
