@@ -20,6 +20,18 @@ use crate::environment::Environment;
 use crate::interaction::ElementId;
 use crate::lifecycle::MountContext;
 use crate::metrics;
+use crate::overlay::OverlayRequest;
+
+/// What a reconcile pass and a declarative overlay sync build against: the
+/// frame's environment snapshot, its animation transaction, and the mount
+/// context for the elements they mount. `rebuild()` builds it on first use
+/// and shares it between both, so a frame with nothing to reconcile never
+/// clones the environment.
+struct ReconcileInputs {
+    environment: Environment,
+    animation_transaction: Transaction,
+    mount_ctx: MountContext,
+}
 
 impl ViewContainer {
     /// Rebuild the view tree if the widget provides a view.
@@ -43,30 +55,24 @@ impl ViewContainer {
         self.overlay_sync_pending |= self.overlay_providers.take_sync_requested();
         let should_rebuild_tree = self.evaluate_dirty_triggers();
 
-        let animation_policy = self
-            .environment
-            .get::<AnimationPolicy>()
-            .copied()
-            .unwrap_or_default();
+        // Pending explicit transactions are drained on every frame, whether
+        // or not anything reconciles; taking an empty set allocates nothing.
         let pending_transactions = self.dirty_registry.take_pending_transactions();
-        let animation_transaction = Transaction::default().with_policy(animation_policy);
-
-        let environment = self.environment.clone();
-        let mut mount_ctx = MountContext::with_runtime_context_and_services(
-            self.runtime_context.clone(),
-            self.services.clone(),
-        )
-        .with_dirty_registry(self.dirty_registry.clone())
-        .with_overlay_providers(self.overlay_providers.clone());
+        // The environment snapshot, animation transaction and mount context
+        // are built on first use: only the reconcile and an overlay sync
+        // with something to reconcile need them, so a frame with nothing to
+        // reconcile allocates none of them.
+        let mut reconcile_inputs: Option<ReconcileInputs> = None;
 
         let mut pure_paint_frame = false;
         let structural_version_before = self.reconciler.structural_version();
         let (tree_changed, mut session_cancellations) = if should_rebuild_tree {
+            let inputs = reconcile_inputs.insert(self.reconcile_inputs());
             self.run_reconcile(
-                &environment,
-                animation_transaction.clone(),
+                &inputs.environment,
+                inputs.animation_transaction.clone(),
                 pending_transactions.clone(),
-                &mut mount_ctx,
+                &mut inputs.mount_ctx,
             )
         } else {
             // No rebuild-dirty work this frame, but render-only (paint) marks
@@ -129,13 +135,29 @@ impl ViewContainer {
                 // pickup point for mark-free closure drift inside a
                 // request's `build_view` (the tree-clean overlay reconcile
                 // contract, audit G4 routing tests).
-                self.run_overlay_sync(
-                    &environment,
-                    animation_transaction,
-                    pending_transactions,
-                    &mut mount_ctx,
-                    should_rebuild_tree || input_synced,
-                )
+                let requests = self.collect_declarative_overlay_requests();
+                if requests.is_empty() && self.declarative_overlays.is_empty() {
+                    // No request to show or update and no declarative
+                    // overlay left to dismiss: the sync has nothing to
+                    // reconcile, so it builds no context for it.
+                    (crate::overlay::OverlayChange::NONE, SmallVec::new())
+                } else {
+                    let ReconcileInputs {
+                        environment,
+                        animation_transaction,
+                        mut mount_ctx,
+                    } = reconcile_inputs
+                        .take()
+                        .unwrap_or_else(|| self.reconcile_inputs());
+                    self.run_overlay_sync(
+                        requests,
+                        &environment,
+                        animation_transaction,
+                        pending_transactions,
+                        &mut mount_ctx,
+                        should_rebuild_tree || input_synced,
+                    )
+                }
             };
         session_cancellations.extend(overlay_session_cancellations);
         if overlay_change.positional && !overlay_change.structural {
@@ -240,6 +262,26 @@ impl ViewContainer {
         initial_mount || has_dirty_elements || has_full_tree_reason
     }
 
+    /// Snapshot the environment and assemble the mount context for this
+    /// frame's reconcile and overlay sync.
+    fn reconcile_inputs(&self) -> ReconcileInputs {
+        let animation_policy = self
+            .environment
+            .get::<AnimationPolicy>()
+            .copied()
+            .unwrap_or_default();
+        ReconcileInputs {
+            environment: self.environment.clone(),
+            animation_transaction: Transaction::default().with_policy(animation_policy),
+            mount_ctx: MountContext::with_runtime_context_and_services(
+                self.runtime_context.clone(),
+                self.services.clone(),
+            )
+            .with_dirty_registry(self.dirty_registry.clone())
+            .with_overlay_providers(self.overlay_providers.clone()),
+        }
+    }
+
     /// Reconcile the retained root blueprint with the current environment and
     /// pending per-element animation transactions.
     pub(super) fn run_reconcile(
@@ -275,8 +317,9 @@ impl ViewContainer {
         (changed, cancellations)
     }
 
-    /// Sync declarative overlay state with the most-recent overlay
-    /// requests collected from the user view. Mirrors `run_reconcile`'s
+    /// Sync declarative overlay state with the overlay requests just
+    /// collected from the user view (`requests`, from
+    /// `collect_declarative_overlay_requests`). Mirrors `run_reconcile`'s
     /// build-context construction but feeds the overlay-specific path.
     ///
     /// `gate_content_refresh` enables the provider-generation gate
@@ -286,6 +329,7 @@ impl ViewContainer {
     /// passes `false` to keep the unconditional catch-all reconcile.
     pub(super) fn run_overlay_sync(
         &mut self,
+        requests: Vec<OverlayRequest>,
         environment: &Environment,
         animation_transaction: Transaction,
         pending_transactions: FxHashMap<ElementId, Transaction>,
@@ -303,8 +347,12 @@ impl ViewContainer {
         overlay_build_ctx.set_pending_transactions(pending_transactions);
         overlay_build_ctx.set_services(self.services.clone());
         overlay_build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
-        let change =
-            self.sync_declarative_overlays(&mut overlay_build_ctx, mount_ctx, gate_content_refresh);
+        let change = self.sync_declarative_overlays(
+            requests,
+            &mut overlay_build_ctx,
+            mount_ctx,
+            gate_content_refresh,
+        );
         let cancellations = overlay_build_ctx.take_pointer_session_cancellations();
         (change, cancellations)
     }
