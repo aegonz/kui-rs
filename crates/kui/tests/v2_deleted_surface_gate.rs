@@ -387,6 +387,10 @@ const DELETED: &[(&str, &str)] = &[
         "gpu_errors_for_test",
         "oracle OR4: UnifiedRenderer::new takes the device's GpuErrorCount",
     ),
+    (
+        "ScratchTextureKey::quantise",
+        "oracle OR4: ScratchTexturePool::key clamps to the device's limit",
+    ),
     // tables plan (one group; later tables PRs append under their own
     // sub-comment at the end of this group).
     // TB1 (EXT-09): supersession settles the completion, and the in-memory

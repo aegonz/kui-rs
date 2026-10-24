@@ -13,8 +13,10 @@ use wgpu::{Device, Texture, TextureFormat, TextureView};
 /// Quantisation factor (in pixels) for scratch texture sizes.
 const QUANTISE: u32 = 64;
 
-/// Cap to prevent runaway allocations for absurd radii. Texture
-/// dimensions exceeding this are clamped (the resulting blur will sample
+/// The pool's cap on a scratch texture's side, against runaway allocations
+/// for absurd radii. A device that allows less lowers it
+/// ([`ScratchTexturePool::max_dimension`]). A request larger than the cap
+/// is clamped by [`ScratchTexturePool::key`] (the resulting blur samples
 /// clamped UVs, which is acceptable for the rare oversized case).
 const MAX_DIMENSION: u32 = 4096;
 
@@ -31,26 +33,21 @@ pub(super) struct ScratchTextureKey {
     pub(super) format: TextureFormat,
 }
 
-impl ScratchTextureKey {
-    /// Quantise pixel dimensions into a key.
-    pub(super) fn quantise(width: u32, height: u32, format: TextureFormat) -> Self {
-        let qw = quantise(width);
-        let qh = quantise(height);
-        Self {
-            width: qw,
-            height: qh,
-            format,
-        }
-    }
-}
-
-fn quantise(value: u32) -> u32 {
-    let value = value.clamp(1, MAX_DIMENSION);
+/// Round `value` up to a multiple of [`QUANTISE`], within
+/// `1..=max_dimension`.
+///
+/// A side larger than `max_dimension` is clamped to it, and one that rounds
+/// up past it is clamped back, so a texture made from the result is never
+/// larger than the device allows. `max_dimension` need not be a multiple of
+/// 64: a limit of 2,000 px gives 2,000. It must be at least 1 (`clamp`
+/// panics otherwise); every device kui makes allows 2,048 px or more.
+fn quantise(value: u32, max_dimension: u32) -> u32 {
+    let value = value.clamp(1, max_dimension);
     let rem = value % QUANTISE;
     if rem == 0 {
         value
     } else {
-        (value + (QUANTISE - rem)).min(MAX_DIMENSION)
+        (value + (QUANTISE - rem)).min(max_dimension)
     }
 }
 
@@ -176,12 +173,28 @@ impl ScratchTexturePool {
     }
 
     /// The largest side, in pixels, of a texture this pool can hold what
-    /// it was asked for in: the cap [`ScratchTextureKey::quantise`] clamps
-    /// a request to, or the device's own limit when that is lower. A
+    /// it was asked for in: the cap [`Self::key`] clamps a request to,
+    /// [`MAX_DIMENSION`] or the device's own limit when that is lower. A
     /// consumer that cannot use a texture smaller than its request (a
     /// boundary's raster snapshot) asks here before it acquires one.
     pub(super) fn max_dimension(&self) -> u32 {
         self.max_dimension
+    }
+
+    /// The key of a texture for a `width` x `height` request: each side
+    /// rounded up to a multiple of 64, so that similar requests share a
+    /// texture, and clamped to [`Self::max_dimension`].
+    ///
+    /// A texture larger than the device allows is a validation error that
+    /// rejects the frame's whole encoder (PPD-4). A request clamped here
+    /// gets a texture smaller than it asked for, and its passes clamp
+    /// their copies and scissors to the texture.
+    pub(super) fn key(&self, width: u32, height: u32, format: TextureFormat) -> ScratchTextureKey {
+        ScratchTextureKey {
+            width: quantise(width, self.max_dimension),
+            height: quantise(height, self.max_dimension),
+            format,
+        }
     }
 
     /// Acquire a texture matching `key` from the pool, allocating a new
@@ -260,7 +273,7 @@ mod tests {
         });
 
         let mut pool = ScratchTexturePool::new(Arc::clone(&fx.device));
-        let key = ScratchTextureKey::quantise(100, 100, TextureFormat::Rgba8Unorm);
+        let key = pool.key(100, 100, TextureFormat::Rgba8Unorm);
 
         let tex = pool.acquire(key);
         let first = tex.blur_texture_bind_group(&fx.device, &layout, &sampler);
@@ -283,31 +296,53 @@ mod tests {
 
     #[test]
     fn quantise_rounds_up_to_nearest_64() {
-        assert_eq!(quantise(1), 64);
-        assert_eq!(quantise(63), 64);
-        assert_eq!(quantise(64), 64);
-        assert_eq!(quantise(65), 128);
-        assert_eq!(quantise(127), 128);
-        assert_eq!(quantise(128), 128);
+        assert_eq!(quantise(1, MAX_DIMENSION), 64);
+        assert_eq!(quantise(63, MAX_DIMENSION), 64);
+        assert_eq!(quantise(64, MAX_DIMENSION), 64);
+        assert_eq!(quantise(65, MAX_DIMENSION), 128);
+        assert_eq!(quantise(127, MAX_DIMENSION), 128);
+        assert_eq!(quantise(128, MAX_DIMENSION), 128);
     }
 
     #[test]
     fn quantise_clamps_to_max_dimension() {
-        assert_eq!(quantise(99_999), MAX_DIMENSION);
+        assert_eq!(quantise(99_999, MAX_DIMENSION), MAX_DIMENSION);
+        assert_eq!(
+            quantise(2_104, 2_048),
+            2_048,
+            "a device whose limit is below the pool's cap"
+        );
+        assert_eq!(
+            quantise(1_990, 2_000),
+            2_000,
+            "a limit that is not a multiple of 64 is not rounded past"
+        );
     }
 
     #[test]
     fn quantise_handles_zero_input() {
         // Zero should never reach the renderer, but we should still
         // return at least one quantum so the buffer descriptor is valid.
-        assert_eq!(quantise(0), QUANTISE);
+        assert_eq!(quantise(0, MAX_DIMENSION), QUANTISE);
     }
 
+    /// PPD-4: the pool's keys are clamped to the device's limit as well as
+    /// to the pool's own cap.
     #[test]
-    fn key_quantises_via_constructor() {
-        let key = ScratchTextureKey::quantise(100, 200, TextureFormat::Rgba8Unorm);
-        assert_eq!(key.width, 128);
-        assert_eq!(key.height, 256);
-        assert_eq!(key.format, TextureFormat::Rgba8Unorm);
+    fn a_key_fits_the_device() {
+        let Some(fx) = super::super::test_gpu_fixture::TestGpuFixture::try_new() else {
+            return;
+        };
+        let pool = ScratchTexturePool::new(Arc::clone(&fx.device));
+        let limit = fx.device.limits().max_texture_dimension_2d;
+        assert_eq!(pool.max_dimension(), limit.min(MAX_DIMENSION));
+
+        let wide = pool.key(5_000, 100, TextureFormat::Rgba8Unorm);
+        assert_eq!((wide.width, wide.height), (pool.max_dimension(), 128));
+        let key = pool.key(100, 200, TextureFormat::Rgba8Unorm);
+        assert_eq!(
+            (key.width, key.height, key.format),
+            (128, 256, TextureFormat::Rgba8Unorm)
+        );
     }
 }
