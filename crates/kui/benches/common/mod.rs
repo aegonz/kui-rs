@@ -172,8 +172,18 @@ where
     });
 }
 
-/// Run a stateful benchmark with untimed setup and one canonical allocation
-/// record for the complete fixed sample.
+/// Untimed, unsampled iterations before the fixed allocation sample. Eight,
+/// not one: two `ElementId`-keyed maps (the layout owner's node map and the
+/// hit-test id-to-path map) grow once under whole-window churn, on an early
+/// pass that varies with the per-process hash seed (as late as the fourth in
+/// measured runs), and other retained state settles only on the second pass.
+/// The sample must start after both, so it holds steady-state work only and
+/// its totals repeat from run to run.
+const FIXED_SAMPLE_WARMUP_ITERS: usize = 8;
+
+/// Run a stateful benchmark with untimed setup, eight untimed warm-up
+/// iterations and one canonical allocation record for the complete fixed
+/// sample.
 ///
 /// Criterion may invoke a benchmark routine repeatedly while calibrating and
 /// sampling. A per-routine `eprintln!` therefore emits duplicate
@@ -191,9 +201,11 @@ pub fn iter_custom_with_fixed_alloc_sample<F>(
 ) where
     F: FnMut(BenchIterationPhase),
 {
-    iteration(BenchIterationPhase::Prepare);
-    iteration(BenchIterationPhase::Measure);
-    iteration(BenchIterationPhase::After);
+    for _ in 0..FIXED_SAMPLE_WARMUP_ITERS {
+        iteration(BenchIterationPhase::Prepare);
+        iteration(BenchIterationPhase::Measure);
+        iteration(BenchIterationPhase::After);
+    }
 
     let should_report = REPORTED_ALLOC_BUDGETS
         .get_or_init(|| Mutex::new(HashSet::new()))
