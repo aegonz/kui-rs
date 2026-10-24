@@ -767,14 +767,14 @@ impl WindowTask {
                 }
             }
         }
-        if drained == max_events {
-            // The budget may have left events queued, or a disconnect
-            // behind the last event it drained, which no `try_recv` here
-            // saw. The bits their sends and the last sender's drop set were
-            // taken at the top of this iteration, so wake the next one.
-            // When the queue is empty and open, that iteration finds
-            // nothing; the budget is rarely reached (under `Balanced` it
-            // exceeds the channel's capacity).
+        if drained == max_events && (!self.event_rx.is_empty() || self.event_rx.is_disconnected()) {
+            // The budget left events queued, or a disconnect behind the last
+            // event it drained, which no `try_recv` here saw. The bits their
+            // sends and the last sender's drop set were taken at the top of
+            // this iteration, so wake the next one. A drop before that take
+            // is visible to these reads, since the take read its bit; a send
+            // or a drop after it sets `EVENT` itself, so an empty, open
+            // queue needs no wake.
             self.wake.signal(WakeReason::EVENT);
         }
         let (mut events, stats): (Vec<WindowEvent>, crate::event::EventDrainStats) = drain.finish();
@@ -1876,19 +1876,25 @@ mod tests {
 
     /// The window channel's `EVENT` bits are taken at the top of an
     /// iteration, before its event batch drains the channel. A batch that
-    /// reaches its budget wakes the next iteration: events it left queued
-    /// are drained there, and so is a disconnect behind the last event it
-    /// drained, whose bit the top of this iteration took. A closed channel
-    /// never leaves the loop parked with no bit set.
+    /// reaches its budget wakes the next iteration for what it left: events
+    /// still queued are drained there, and so is a disconnect behind the
+    /// last event it drained, whose bit the top of this iteration took. A
+    /// closed channel never leaves the loop parked with no bit set. A batch
+    /// that drained an open channel to empty wakes nothing: no iteration
+    /// runs with nothing to handle.
     #[test]
-    fn a_batch_that_reaches_its_budget_wakes_the_next_iteration() {
+    fn a_batch_that_reaches_its_budget_wakes_the_next_iteration_for_what_it_left() {
         let profile = LatencyProfile::LowLatency;
         let budget = profile.max_events_per_frame();
         assert!(
             budget < crate::event::channel::WINDOW_EVENT_CHANNEL_CAPACITY,
             "the channel holds one budget and more"
         );
-        for (queued, close) in [(budget + 1, false), (budget, true)] {
+        for (queued, close, wakes) in [
+            (budget + 1, false, true),
+            (budget, true, true),
+            (budget, false, false),
+        ] {
             let mut rig = Rig::with_profile(profile);
             let events = rig.events.take().expect("the rig's sender");
             for _ in 0..queued {
@@ -1903,9 +1909,10 @@ mod tests {
             assert!(rig.wake.take_channels().contains(WakeReason::EVENT));
             let first = rig.task.event_rx.try_recv().expect("an event is queued");
             rig.task.process_event_batch(first, Instant::now());
-            assert!(
+            assert_eq!(
                 rig.wake.pending().contains(WakeReason::EVENT),
-                "{queued} events queued, closed: {close}: the batch wakes the next iteration"
+                wakes,
+                "{queued} events queued, closed: {close}: whether the batch wakes the next iteration"
             );
             let next = rig.task.event_rx.try_recv();
             if close {
@@ -1914,8 +1921,14 @@ mod tests {
                     Some(TryRecvError::Disconnected),
                     "the next iteration meets the disconnect and ends the loop"
                 );
-            } else {
+            } else if wakes {
                 assert!(next.is_ok(), "the next iteration drains what was left");
+            } else {
+                assert_eq!(
+                    next.err(),
+                    Some(TryRecvError::Empty),
+                    "the batch left nothing to wake for"
+                );
             }
         }
     }
