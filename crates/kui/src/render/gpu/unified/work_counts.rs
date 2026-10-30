@@ -63,6 +63,11 @@ impl UnifiedRenderer {
     pub(super) fn flush_frame_work(&mut self) {
         let frame = self.frame_work;
         metrics().record_render_prep(frame.tessellated_primitives, frame.occlusion_culled);
+        metrics().record_effect_work(
+            frame.effect_copies,
+            frame.effect_blur_passes,
+            frame.effect_composites,
+        );
         #[cfg(any(test, feature = "test-introspection"))]
         self.work_total.accumulate(frame);
     }

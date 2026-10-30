@@ -94,6 +94,20 @@ pub struct FrameSample {
     pub shape_invocations: u64,
     /// Text-lock acquisitions this frame.
     pub text_lock_acquisitions: u64,
+    /// Primitives the unified renderer tessellated this frame
+    /// (`FrameMetrics::render_tessellated_primitives`).
+    pub tessellated_primitives: u64,
+    /// Top-level primitives occlusion dropped this frame
+    /// (`FrameMetrics::render_occlusion_culled`).
+    pub occlusion_culled: u64,
+    /// Effect source fills this frame (`FrameMetrics::render_effect_copies`).
+    pub effect_copies: u64,
+    /// Separable blur passes this frame
+    /// (`FrameMetrics::render_effect_blur_passes`).
+    pub effect_blur_passes: u64,
+    /// Effect composite draws this frame
+    /// (`FrameMetrics::render_effect_composites`).
+    pub effect_composites: u64,
     /// Animation subsystem counters (A15).
     pub active_controllers: u64,
     pub animator_ticks_fired: u64,
@@ -134,6 +148,11 @@ impl FrameSample {
             text_cache_misses: m.text_cache_misses,
             shape_invocations: m.text.shape_invocations,
             text_lock_acquisitions: m.text.text_lock_acquisitions,
+            tessellated_primitives: m.render_tessellated_primitives,
+            occlusion_culled: m.render_occlusion_culled,
+            effect_copies: m.render_effect_copies,
+            effect_blur_passes: m.render_effect_blur_passes,
+            effect_composites: m.render_effect_composites,
             active_controllers: m.active_controllers,
             animator_ticks_fired: m.animator_ticks_fired,
             tween_samples: m.tween_samples,
@@ -188,6 +207,24 @@ impl FrameSample {
         sample.text_lock_acquisitions = per_present(
             current.text.text_lock_acquisitions,
             previous.text.text_lock_acquisitions,
+        )?;
+        sample.tessellated_primitives = per_present(
+            current.render_tessellated_primitives,
+            previous.render_tessellated_primitives,
+        )?;
+        sample.occlusion_culled = per_present(
+            current.render_occlusion_culled,
+            previous.render_occlusion_culled,
+        )?;
+        sample.effect_copies =
+            per_present(current.render_effect_copies, previous.render_effect_copies)?;
+        sample.effect_blur_passes = per_present(
+            current.render_effect_blur_passes,
+            previous.render_effect_blur_passes,
+        )?;
+        sample.effect_composites = per_present(
+            current.render_effect_composites,
+            previous.render_effect_composites,
         )?;
         sample.animator_ticks_fired =
             per_present(current.animator_ticks_fired, previous.animator_ticks_fired)?;
@@ -589,12 +626,14 @@ pub fn write_timeline_csv(samples: &[FrameSample], path: &std::path::Path) -> st
          render_primitives,render_vertices,layout_cache_hits,layout_cache_misses,\
          atlas_hits,atlas_misses,text_cache_hits,text_cache_misses,\
          shape_invocations,text_lock_acquisitions,\
+         tessellated_primitives,occlusion_culled,\
+         effect_copies,effect_blur_passes,effect_composites,\
          active_controllers,animator_ticks_fired,tween_samples,simulation_evals"
     )?;
     for s in samples {
         writeln!(
             file,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.frame,
             s.wall_ns,
             s.rebuild_ns,
@@ -617,6 +656,11 @@ pub fn write_timeline_csv(samples: &[FrameSample], path: &std::path::Path) -> st
             s.text_cache_misses,
             s.shape_invocations,
             s.text_lock_acquisitions,
+            s.tessellated_primitives,
+            s.occlusion_culled,
+            s.effect_copies,
+            s.effect_blur_passes,
+            s.effect_composites,
             s.active_controllers,
             s.animator_ticks_fired,
             s.tween_samples,
@@ -1206,5 +1250,94 @@ mod tests {
                 "{class}: {read} is outside {earlier} + {own} ..= {later}"
             );
         }
+    }
+
+    /// `FrameMetrics` with the renderer's five work counters at distinct
+    /// values: `base` plus 1, 2, 3, 4 and 5.
+    fn render_work(base: u64) -> FrameMetrics {
+        FrameMetrics {
+            render_tessellated_primitives: base + 1,
+            render_occlusion_culled: base + 2,
+            render_effect_copies: base + 3,
+            render_effect_blur_passes: base + 4,
+            render_effect_composites: base + 5,
+            ..FrameMetrics::default()
+        }
+    }
+
+    /// The five counters of `sample`, in field order.
+    const fn render_work_of(sample: &FrameSample) -> [u64; 5] {
+        [
+            sample.tessellated_primitives,
+            sample.occlusion_culled,
+            sample.effect_copies,
+            sample.effect_blur_passes,
+            sample.effect_composites,
+        ]
+    }
+
+    #[test]
+    fn render_work_counters_split_per_present() {
+        let current = FrameMetrics {
+            render_tessellated_primitives: 1_300,
+            render_occlusion_culled: 500,
+            render_effect_copies: 70,
+            render_effect_blur_passes: 140,
+            render_effect_composites: 210,
+            ..FrameMetrics::default()
+        };
+        let sample = FrameSample::from_cumulative_metrics_interval(
+            0,
+            Duration::from_millis(16),
+            &current,
+            &render_work(0),
+            1,
+        )
+        .expect("one submission");
+        assert_eq!(render_work_of(&sample), [1_299, 498, 67, 136, 205]);
+
+        let offscreen = FrameSample::from_metrics(0, Duration::ZERO, &render_work(10));
+        assert_eq!(render_work_of(&offscreen), [11, 12, 13, 14, 15]);
+
+        let mut backwards = render_work(10);
+        backwards.render_effect_composites = 0;
+        assert!(
+            FrameSample::from_cumulative_metrics_interval(
+                0,
+                Duration::from_millis(16),
+                &backwards,
+                &render_work(10),
+                1,
+            )
+            .is_none(),
+            "a counter that moved backwards rejects the interval"
+        );
+    }
+
+    #[test]
+    fn the_timeline_csv_carries_the_render_work_counters() {
+        let sample = FrameSample::from_metrics(0, Duration::ZERO, &render_work(100));
+        let path = std::env::temp_dir().join(format!(
+            "kui-perf-harness-render-work-{}.csv",
+            std::process::id()
+        ));
+        write_timeline_csv(std::slice::from_ref(&sample), &path).expect("writes the CSV");
+        let text = std::fs::read_to_string(&path).expect("reads the CSV");
+        let _ = std::fs::remove_file(&path);
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().expect("a header").split(',').collect();
+        let row: Vec<&str> = lines.next().expect("a row").split(',').collect();
+        let column = |name: &str| {
+            let index = header
+                .iter()
+                .position(|column| *column == name)
+                .unwrap_or_else(|| panic!("no {name} column: {header:?}"));
+            row[index]
+        };
+        assert_eq!(column("tessellated_primitives"), "101");
+        assert_eq!(column("occlusion_culled"), "102");
+        assert_eq!(column("effect_copies"), "103");
+        assert_eq!(column("effect_blur_passes"), "104");
+        assert_eq!(column("effect_composites"), "105");
     }
 }

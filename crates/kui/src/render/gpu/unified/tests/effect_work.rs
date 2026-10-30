@@ -52,6 +52,47 @@ fn tessellated(n: u64) -> RenderWorkCounts {
     }
 }
 
+/// A frame's effect work: its source fills, blur passes and composite
+/// draws.
+const fn effect_work(work: RenderWorkCounts) -> (u64, u64, u64) {
+    (
+        work.effect_copies,
+        work.effect_blur_passes,
+        work.effect_composites,
+    )
+}
+
+/// Three disjoint pieces of the GPU-12 backdrop's dest rect: x 100-160,
+/// 170-230 and 240-300, over y 100-200. They cover 0.15 of the viewport, so
+/// the renderer keeps them as three damage scissors.
+const THREE_SCISSORS: [Rect; 3] = [
+    Rect::from_xywh(100.0, 100.0, 60.0, 100.0),
+    Rect::from_xywh(170.0, 100.0, 60.0, 100.0),
+    Rect::from_xywh(240.0, 100.0, 60.0, 100.0),
+];
+
+/// The left half of the viewport opaque black and the right half opaque
+/// white, so one edge runs down x = 200, under a backdrop blur of radius 8
+/// over (100, 100, 200, 100).
+fn gpu12_backdrop_scene() -> Vec<Primitive> {
+    let half = VIEWPORT.width / 2.0;
+    vec![
+        Primitive::filled_rect(
+            Rect::from_xywh(0.0, 0.0, half, VIEWPORT.height),
+            Color::BLACK,
+        ),
+        Primitive::filled_rect(
+            Rect::from_xywh(half, 0.0, half, VIEWPORT.height),
+            Color::WHITE,
+        ),
+        Primitive::BackdropBlur(BackdropBlurPrimitive::new(
+            Rect::from_xywh(100.0, 100.0, 200.0, 100.0),
+            CornerRadii::ZERO,
+            8.0,
+        )),
+    ]
+}
+
 /// Encode, submit and finalize one frame of `primitives` at scale 1, wait
 /// for the device, and return the work the renderer counted for it.
 fn render_work_frame(
@@ -342,6 +383,227 @@ fn every_return_path_flushes_its_counts_once() {
     assert_eq!(errors.get(), 0);
 }
 
+/// A frame without damage evaluates each effect once: the blur group and
+/// the backdrop blur each fill their source once, run one pair of blur
+/// passes and draw one composite.
+#[test]
+fn a_full_frame_evaluates_each_effect_once() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let target = target(&fixture);
+    let primitives = vec![
+        Primitive::blur_group(
+            vec![Primitive::filled_rect(
+                Rect::from_xywh(20.0, 20.0, 100.0, 100.0),
+                Color::RED,
+            )],
+            8.0,
+        ),
+        Primitive::BackdropBlur(BackdropBlurPrimitive::new(
+            Rect::from_xywh(200.0, 100.0, 150.0, 100.0),
+            CornerRadii::ZERO,
+            8.0,
+        )),
+    ];
+
+    let work = render_work_frame(
+        &fixture,
+        &mut renderer,
+        &target,
+        &primitives,
+        &[],
+        VIEWPORT,
+        None,
+    );
+    assert_eq!(
+        work,
+        RenderWorkCounts {
+            tessellated_primitives: 2,
+            occlusion_culled: 0,
+            effect_copies: 2,
+            effect_blur_passes: 4,
+            effect_composites: 2,
+        },
+        "the blurred rect and the backdrop, each evaluated once"
+    );
+    assert_eq!(errors.get(), 0);
+}
+
+/// A shader-effect group fills its source once and draws one composite
+/// through its shader, with no blur pass. A compositing group is a blur
+/// job of radius 0, so it runs both blur passes as a blur group does.
+#[test]
+fn a_shader_effect_and_a_compositing_group_each_evaluate_once() {
+    let Some(fixture) = gpu() else { return };
+    let mut registry = ShaderRegistry::new();
+    let passthrough = registry.register(
+        "passthrough_effect",
+        ShaderSource::Wgsl(PASSTHROUGH_EFFECT),
+        ShaderSchema::effect(),
+    );
+    let layout = Arc::clone(&registry.lookup(passthrough).layout);
+    let errors = crate::graphics::install_gpu_error_handlers(&fixture.device);
+    let mut renderer = UnifiedRenderer::new(
+        Arc::clone(&fixture.device),
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        &registry,
+        errors.clone(),
+    );
+    let target = target(&fixture);
+    let groups = [
+        (
+            "a shader-effect group",
+            Primitive::shader_effect_group(
+                vec![square(0, 0, Color::RED)],
+                passthrough,
+                ShaderUniforms::new(layout),
+            ),
+            (1, 0, 1),
+        ),
+        (
+            "a compositing group",
+            Primitive::compositing_group(vec![square(0, 0, Color::RED)]),
+            (1, 2, 1),
+        ),
+    ];
+
+    for (group, primitive, want) in groups {
+        let work = render_work_frame(
+            &fixture,
+            &mut renderer,
+            &target,
+            std::slice::from_ref(&primitive),
+            &[],
+            VIEWPORT,
+            None,
+        );
+        assert_eq!(effect_work(work), want, "{group}: {work:?}");
+    }
+    assert_eq!(errors.get(), 0);
+}
+
+/// GPU-12, row A (`framework-audit-2026-09-rendering.md:109-115`): every
+/// effect job runs before any damage-aware dispatch. A blur group the
+/// damage does not reach still renders its subtree and both blur passes,
+/// and its composite, unclipped and so scissored to the whole viewport,
+/// still draws once in the damage scissor, where its quad has no pixel.
+///
+/// The row asserts the defect on purpose: it passes while GPU-12
+/// reproduces. A23 fixes it (an effect outside the damage runs no offscreen
+/// pass), and the row then fails, saying to flip it to that expectation and
+/// clear GPU-12.
+#[test]
+fn known_defect_gpu12_an_effect_outside_the_damage_runs_offscreen_passes() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let target = target(&fixture);
+    let primitives = vec![
+        Primitive::blur_group(
+            vec![Primitive::filled_rect(
+                Rect::from_xywh(0.0, 0.0, 100.0, 100.0),
+                Color::RED,
+            )],
+            8.0,
+        ),
+        Primitive::filled_rect(Rect::from_xywh(300.0, 200.0, 10.0, 10.0), Color::BLUE),
+    ];
+
+    let full = render_work_frame(
+        &fixture,
+        &mut renderer,
+        &target,
+        &primitives,
+        &[],
+        VIEWPORT,
+        None,
+    );
+    assert_eq!(
+        effect_work(full),
+        (1, 2, 1),
+        "a full frame evaluates the blur group once: {full:?}"
+    );
+    // The damage covers the small rect only, far from the blur group.
+    let damage = [Rect::from_xywh(300.0, 200.0, 10.0, 10.0)];
+    let partial = render_work_frame(
+        &fixture,
+        &mut renderer,
+        &target,
+        &primitives,
+        &[],
+        VIEWPORT,
+        Some(&damage),
+    );
+    match effect_work(partial) {
+        (1, 2, 1) => {}
+        (0, 0, _) => panic!(
+            "GPU-12 no longer reproduces: an effect outside the damage ran no offscreen pass. \
+             Flip this row to its fixed expectation and clear GPU-12 (A23). {partial:?}"
+        ),
+        _ => panic!(
+            "GPU-12 row A reads neither the defect (1 copy, 2 blur passes, 1 composite) nor \
+             the fix (no copy, no blur pass): full frame {full:?}, damaged frame {partial:?}"
+        ),
+    }
+    assert_eq!(errors.get(), 0);
+}
+
+/// GPU-12, row B (`framework-audit-2026-09-rendering.md:109-115`): a
+/// backdrop blur runs its framebuffer copy, its two blur passes and its
+/// composite once per damage scissor that meets it. Three disjoint
+/// scissors over one backdrop copy and blur it three times.
+///
+/// The row asserts the defect on purpose: it passes while GPU-12
+/// reproduces. A23 fixes it (one backdrop touched by several disjoint
+/// scissors runs 1 copy and 1 pair of blur passes; its composites stay one
+/// per scissor and are not checked here), and the row then fails, saying
+/// to flip it to that expectation and clear GPU-12.
+#[test]
+fn known_defect_gpu12_a_backdrop_is_copied_and_blurred_once_per_scissor() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let target = target(&fixture);
+    let primitives = gpu12_backdrop_scene();
+
+    let full = render_work_frame(
+        &fixture,
+        &mut renderer,
+        &target,
+        &primitives,
+        &[],
+        VIEWPORT,
+        None,
+    );
+    assert_eq!(
+        effect_work(full),
+        (1, 2, 1),
+        "a full frame evaluates the backdrop once: {full:?}"
+    );
+    let partial = render_work_frame(
+        &fixture,
+        &mut renderer,
+        &target,
+        &primitives,
+        &[],
+        VIEWPORT,
+        Some(&THREE_SCISSORS),
+    );
+    match effect_work(partial) {
+        (3, 6, 3) => {}
+        (1, 2, _) => panic!(
+            "GPU-12 no longer reproduces: a backdrop under 3 scissors was copied and blurred \
+             once. Flip this row to its fixed expectation and clear GPU-12 (A23). {partial:?}"
+        ),
+        _ => panic!(
+            "GPU-12 row B reads neither the defect (3 copies, 6 blur passes, 3 composites) \
+             nor the fix (1 copy, 2 blur passes): full frame {full:?}, damaged frame \
+             {partial:?}"
+        ),
+    }
+    assert_eq!(errors.get(), 0);
+}
+
 /// A frame's prep counts reach the process-wide collector that
 /// `FrameMetrics` is read from.
 #[test]
@@ -372,5 +634,47 @@ fn a_frame_s_prep_counts_reach_the_frame_collector() {
             && after.render_tessellated_primitives > before.render_tessellated_primitives
     });
     assert!(recorded, "a frame's counts feed FrameMetrics");
+    assert_eq!(errors.get(), 0);
+}
+
+/// A frame's effect work reaches the process-wide collector that
+/// `FrameMetrics` is read from, each count in its own field.
+#[test]
+#[cfg(feature = "metrics")]
+fn a_frame_s_effect_work_reaches_the_frame_collector() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let target = target(&fixture);
+    // Twenty blurred strips, each across all three damage scissors, so each
+    // composite draws once per scissor and the frame's three counts differ:
+    // 20 source fills, 40 blur passes and 60 composite draws.
+    let primitives: Vec<Primitive> = (0..20)
+        .map(|i| {
+            let strip = Rect::from_xywh(100.0, 100.0 + 5.0 * i as f32, 200.0, 4.0);
+            Primitive::blur_group(vec![Primitive::filled_rect(strip, Color::RED)], 2.0)
+        })
+        .collect();
+    // As in `a_frame_s_prep_counts_reach_the_frame_collector`, a few
+    // attempts find a window with no reset from another test. Without this
+    // frame's record, an attempt passes only if other tests do at least as
+    // much effect work within it.
+    let recorded = (0..64).any(|_| {
+        let before = crate::metrics::collect_metrics();
+        let work = render_work_frame(
+            &fixture,
+            &mut renderer,
+            &target,
+            &primitives,
+            &[],
+            VIEWPORT,
+            Some(&THREE_SCISSORS),
+        );
+        assert_eq!(effect_work(work), (20, 40, 60), "{work:?}");
+        let after = crate::metrics::collect_metrics();
+        after.render_effect_copies >= before.render_effect_copies + 20
+            && after.render_effect_blur_passes >= before.render_effect_blur_passes + 40
+            && after.render_effect_composites >= before.render_effect_composites + 60
+    });
+    assert!(recorded, "a frame's effect work feeds FrameMetrics");
     assert_eq!(errors.get(), 0);
 }

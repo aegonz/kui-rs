@@ -316,6 +316,7 @@ impl UnifiedRenderer {
 
         let inner_uniforms = self.build_blur_inner_uniform_bind_groups(&scratch_a);
         self.render_blur_inner_subtree(encoder, &scratch_a, &inner_uniforms, job);
+        self.frame_work.effect_copies += 1;
 
         // Separable Gaussian: H pass (scratch_a → scratch_b), V pass
         // (scratch_b → scratch_a). scratch_b can then return to the pool
@@ -592,6 +593,7 @@ impl UnifiedRenderer {
             let scratch = self.scratch_textures.acquire(key);
             let uniforms = self.build_shader_effect_scratch_uniforms(&scratch);
             self.render_shader_effect_inner_subtree(encoder, &scratch, &uniforms, &job.batches);
+            self.frame_work.effect_copies += 1;
             let (engine_bind_group, user_bind_group, texture_bind_group) =
                 self.build_shader_effect_composite_bind_groups(&scratch, job, viewport);
             outputs.push(ShaderEffectOutput {
@@ -816,6 +818,7 @@ impl UnifiedRenderer {
         dst: &ScratchTexture,
         uniforms: &BlurUniforms,
     ) {
+        self.frame_work.effect_blur_passes += 1;
         let uniform_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
             &self.queue,
             &self.blur_uniform_bind_group_layout,

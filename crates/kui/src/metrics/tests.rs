@@ -755,3 +755,21 @@ fn record_render_prep_accumulates_until_reset() {
     assert_eq!(metrics.render_tessellated_primitives, 0);
     assert_eq!(metrics.render_occlusion_culled, 0);
 }
+
+#[test]
+#[cfg(feature = "metrics")]
+fn record_effect_work_accumulates_until_reset() {
+    let collector = MetricsCollector::new();
+    collector.record_effect_work(3, 6, 3);
+    collector.record_effect_work(1, 2, 4);
+
+    let metrics = collector.collect();
+    assert_eq!(metrics.render_effect_copies, 4);
+    assert_eq!(metrics.render_effect_blur_passes, 8);
+    assert_eq!(metrics.render_effect_composites, 7);
+    collector.reset();
+    let metrics = collector.collect();
+    assert_eq!(metrics.render_effect_copies, 0);
+    assert_eq!(metrics.render_effect_blur_passes, 0);
+    assert_eq!(metrics.render_effect_composites, 0);
+}
