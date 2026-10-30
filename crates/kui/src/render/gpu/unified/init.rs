@@ -8,6 +8,7 @@
 //! builders and assembles the final `UnifiedRenderer`.
 
 mod blur_pipeline;
+mod compile;
 mod line_aa_pipeline;
 mod path_aa_pipeline;
 mod rounded_rect_pipeline;

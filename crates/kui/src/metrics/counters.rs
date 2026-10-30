@@ -198,13 +198,6 @@ impl FontMatchScans {
 /// thread. Only `render::gpu::unified::init::compile` calls it. A compile
 /// on a frame path also logs a warning, once per compile: it is a rule 5
 /// violation, and `warn!` survives release builds.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the tests count compiles until the compile door calls this"
-    )
-)]
 pub(crate) fn note_pipeline_compile() {
     let path = FramePath::current();
     THREAD_COMPILES.with(|cell| {
