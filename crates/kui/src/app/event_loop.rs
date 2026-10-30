@@ -2011,20 +2011,23 @@ impl MouseWheelSequence {
         id
     }
 
+    /// Classify one wheel callback at `at`, the wheel event's time (its
+    /// `EventTimestamp::instant`). The hand-off windows measure it against
+    /// earlier wheel times this classifier kept, never against the clock.
     fn classify(
         &mut self,
         delta: &winit::event::MouseScrollDelta,
         phase: winit::event::TouchPhase,
-        now: std::time::Instant,
+        at: std::time::Instant,
     ) -> MouseWheelDispatch {
-        self.classify_for_platform(delta, phase, now, cfg!(target_os = "macos"))
+        self.classify_for_platform(delta, phase, at, cfg!(target_os = "macos"))
     }
 
     fn classify_for_platform(
         &mut self,
         delta: &winit::event::MouseScrollDelta,
         phase: winit::event::TouchPhase,
-        now: std::time::Instant,
+        at: std::time::Instant,
         has_phase_shaped_momentum: bool,
     ) -> MouseWheelDispatch {
         if !matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_)) {
@@ -2034,12 +2037,12 @@ impl MouseWheelSequence {
 
         match self.state {
             MouseWheelSequenceState::Idle => self.classify_idle(phase),
-            MouseWheelSequenceState::Direct { id } => self.classify_direct(id, phase, now),
+            MouseWheelSequenceState::Direct { id } => self.classify_direct(id, phase, at),
             MouseWheelSequenceState::AwaitingMomentum { id, ended_at } => {
-                self.classify_awaiting_momentum(id, ended_at, phase, now, has_phase_shaped_momentum)
+                self.classify_awaiting_momentum(id, ended_at, phase, at, has_phase_shaped_momentum)
             }
             MouseWheelSequenceState::MomentumTail { id, last_sample_at } => {
-                self.classify_momentum_tail(id, last_sample_at, phase, now)
+                self.classify_momentum_tail(id, last_sample_at, phase, at)
             }
         }
     }
@@ -2065,7 +2068,7 @@ impl MouseWheelSequence {
         &mut self,
         id: WheelSequenceId,
         phase: winit::event::TouchPhase,
-        now: std::time::Instant,
+        at: std::time::Instant,
     ) -> MouseWheelDispatch {
         use winit::event::TouchPhase;
         match phase {
@@ -2075,7 +2078,7 @@ impl MouseWheelSequence {
                 phase: PointerGesturePhase::Update,
             },
             TouchPhase::Ended => {
-                self.state = MouseWheelSequenceState::AwaitingMomentum { id, ended_at: now };
+                self.state = MouseWheelSequenceState::AwaitingMomentum { id, ended_at: at };
                 MouseWheelDispatch::Direct {
                     id,
                     phase: PointerGesturePhase::End,
@@ -2096,12 +2099,12 @@ impl MouseWheelSequence {
         id: WheelSequenceId,
         ended_at: std::time::Instant,
         phase: winit::event::TouchPhase,
-        now: std::time::Instant,
+        at: std::time::Instant,
         has_phase_shaped_momentum: bool,
     ) -> MouseWheelDispatch {
         use winit::event::TouchPhase;
         let in_handoff_window = has_phase_shaped_momentum
-            && now.saturating_duration_since(ended_at) <= MOMENTUM_PHASE_HANDOFF_WINDOW;
+            && at.saturating_duration_since(ended_at) <= MOMENTUM_PHASE_HANDOFF_WINDOW;
         if !in_handoff_window {
             return if phase == TouchPhase::Started {
                 self.start_direct()
@@ -2115,7 +2118,7 @@ impl MouseWheelSequence {
             TouchPhase::Started | TouchPhase::Moved => {
                 self.state = MouseWheelSequenceState::MomentumTail {
                     id,
-                    last_sample_at: now,
+                    last_sample_at: at,
                 };
                 MouseWheelDispatch::Momentum {
                     id,
@@ -2134,14 +2137,14 @@ impl MouseWheelSequence {
         id: WheelSequenceId,
         last_sample_at: std::time::Instant,
         phase: winit::event::TouchPhase,
-        now: std::time::Instant,
+        at: std::time::Instant,
     ) -> MouseWheelDispatch {
         use winit::event::TouchPhase;
         if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
             self.state = MouseWheelSequenceState::Idle;
             return Self::momentum_terminal(id, phase);
         }
-        if now.saturating_duration_since(last_sample_at) > MOMENTUM_PHASE_HANDOFF_WINDOW {
+        if at.saturating_duration_since(last_sample_at) > MOMENTUM_PHASE_HANDOFF_WINDOW {
             return if phase == TouchPhase::Started {
                 self.start_direct()
             } else {
@@ -2154,7 +2157,7 @@ impl MouseWheelSequence {
             TouchPhase::Started | TouchPhase::Moved => {
                 self.state = MouseWheelSequenceState::MomentumTail {
                     id,
-                    last_sample_at: now,
+                    last_sample_at: at,
                 };
                 MouseWheelDispatch::Momentum {
                     id,
@@ -2496,7 +2499,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut sequence = MouseWheelSequence::default();
         let mut classify =
-            |delta, phase, now| sequence.classify_for_platform(delta, phase, now, true);
+            |delta, phase, at| sequence.classify_for_platform(delta, phase, at, true);
         let id = WheelSequenceId(0);
 
         assert_eq!(
