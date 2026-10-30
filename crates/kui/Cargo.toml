@@ -163,6 +163,10 @@ required-features = ["bench-internals"]
 name = "bench_glyph_raster"
 harness = false
 
+[[bench]]
+name = "bench_overlay"
+harness = false
+
 # Offline analyzer for puffin captures. Needs the `puffin` crate, which is
 # only pulled in when `profile-with-puffin` is enabled.
 [[example]]
