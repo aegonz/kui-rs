@@ -650,8 +650,9 @@ pub struct WheelSequenceEvent {
 }
 
 impl WheelSequenceEvent {
-    /// Event-loop receipt timestamp of the wrapped direct-gesture or
-    /// momentum-signal payload.
+    /// Timestamp of the wrapped direct-gesture or momentum-signal payload:
+    /// the wheel event's OS time, or its receive time when the host had none
+    /// it could trust.
     #[inline]
     pub fn timestamp(&self) -> crate::component::EventTimestamp {
         match &self.kind {

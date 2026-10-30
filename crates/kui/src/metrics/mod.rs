@@ -67,7 +67,8 @@
 //! pacing or scheduling. Points that are easy to misread:
 //!
 //! - **Epoch.** `EventTimestamp::now` pins `timing_epoch` before it reads
-//!   the clock, so no input stamp precedes the epoch.
+//!   the clock and `EventTimestamp::from_os` raises an earlier OS event
+//!   time to it, so no input stamp precedes the epoch.
 //! - **Encoded stamp.** `FrameStage::Encoded` is taken after
 //!   `CommandEncoder::finish` returns. wgpu-core does the real encode inside
 //!   `finish`, so `Encoded`→`Submitted` is `Queue::submit` alone.
