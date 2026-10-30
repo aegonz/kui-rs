@@ -63,6 +63,7 @@
 //! ```
 
 mod clipboard;
+mod event_clock;
 mod event_loop;
 pub(crate) mod frame_mailbox;
 mod frame_step;

@@ -17,6 +17,9 @@ use crate::layout::Point;
 /// let later = EventTimestamp::now();
 /// let elapsed = later.duration_since(ts);
 /// ```
+///
+/// Input from the OS uses [`Self::from_os`] with the OS event time; `now` is
+/// the receive time.
 #[derive(Debug, Clone, Copy)]
 pub struct EventTimestamp {
     /// Monotonic time for latency measurement.
@@ -32,6 +35,13 @@ pub struct EventTimestamp {
     pub tick: u64,
 }
 
+/// The next event tick: unique and increasing within the process.
+#[inline]
+fn next_tick() -> u64 {
+    static TICK: AtomicU64 = AtomicU64::new(0);
+    TICK.fetch_add(1, Ordering::Relaxed)
+}
+
 impl EventTimestamp {
     /// Create a new timestamp at the current time.
     ///
@@ -43,12 +53,29 @@ impl EventTimestamp {
     /// first call that costs one `OnceLock` read and never allocates.
     #[inline]
     pub fn now() -> Self {
-        static TICK: AtomicU64 = AtomicU64::new(0);
         #[cfg(feature = "metrics")]
         kui_frame::timings::timing_epoch();
         Self {
             instant: Instant::now(),
-            tick: TICK.fetch_add(1, Ordering::Relaxed),
+            tick: next_tick(),
+        }
+    }
+
+    /// A timestamp at the instant the OS reported for the event, not the
+    /// instant KUI received it. The host's event clock maps
+    /// `NSEvent.timestamp` onto `Instant` and calls this.
+    ///
+    /// Each call takes a new tick, as [`Self::now`] does. With the `metrics`
+    /// feature an instant before the FrameTimings epoch
+    /// ([`kui_frame::timings::timing_epoch`]) is raised to it, so every event
+    /// instant is still at or after the epoch.
+    #[inline]
+    pub fn from_os(instant: Instant) -> Self {
+        #[cfg(feature = "metrics")]
+        let instant = instant.max(kui_frame::timings::timing_epoch());
+        Self {
+            instant,
+            tick: next_tick(),
         }
     }
 
@@ -1459,5 +1486,34 @@ impl PointerGestureEvent {
             | Self::PanZoomEnd { timestamp, .. }
             | Self::PanZoomCancel { timestamp, .. } => *timestamp,
         }
+    }
+}
+
+#[cfg(test)]
+mod from_os_tests {
+    use std::time::Duration;
+
+    use super::EventTimestamp;
+
+    #[test]
+    fn from_os_keeps_the_os_instant_and_takes_a_new_tick() {
+        // `now` pins the FrameTimings epoch (metrics), so `base` and
+        // everything after it are at or after the epoch.
+        let base = EventTimestamp::now();
+        let at = base.instant + Duration::from_millis(1);
+        let stamped = EventTimestamp::from_os(at);
+        assert_eq!(stamped.instant, at);
+        assert!(
+            stamped.tick > base.tick,
+            "ticks stay unique and in call order"
+        );
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn from_os_never_precedes_the_timing_epoch() {
+        let epoch = kui_frame::timings::timing_epoch();
+        let early = epoch.checked_sub(Duration::from_millis(5)).unwrap_or(epoch);
+        assert_eq!(EventTimestamp::from_os(early).instant, epoch);
     }
 }
