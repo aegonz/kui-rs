@@ -17,17 +17,10 @@ use crate::render::gpu::unified::depth_state_for_variant;
 use crate::render::gpu::unified::pipeline_variant::PipelineVariant;
 
 use super::compile::{compile_module, compile_pipeline};
+use super::layouts::SharedLayouts;
 
-pub(super) struct LineAAPipeline {
-    pub(super) pipeline: RenderPipeline,
-    pub(super) pipeline_opaque: RenderPipeline,
-    /// Depth-noop variant (Phase C.1.2.5): alpha blending, no depth
-    /// write, `Always` depth compare. Bound by the boundary-slice
-    /// dispatch (cached + snapshot paths) so cached `depth = 0.0`
-    /// vertices paint regardless of the buffer's contents.
-    pub(super) pipeline_no_depth: RenderPipeline,
-    pub(super) uniform_bind_group_layout: BindGroupLayout,
-    pub(super) lut_bind_group_layout: BindGroupLayout,
+/// A renderer's own line-AA resources.
+pub(super) struct LineAAResources {
     pub(super) uniform_buffer: Buffer,
     pub(super) uniform_bind_group: BindGroup,
     pub(super) lut_bind_group: BindGroup,
@@ -36,82 +29,24 @@ pub(super) struct LineAAPipeline {
     pub(super) vertex_buffer: Buffer,
 }
 
-pub(super) fn build(
-    device: &Arc<Device>,
-    queue: &Arc<Queue>,
-    format: TextureFormat,
-) -> LineAAPipeline {
-    let shader = compile_module(
+/// The line-AA shader module, built once per device.
+pub(super) fn module(device: &Device) -> wgpu::ShaderModule {
+    compile_module(
         device,
         wgpu::ShaderModuleDescriptor {
             label: Some("kui_line_aa_shader"),
             source: wgpu::ShaderSource::Wgsl(shaders::LINE_AA_SHADER.into()),
         },
-    );
-    let uniform_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui_line_aa_uniform_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-    let lut_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("kui_line_aa_lut_layout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D1,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("kui_line_aa_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(&uniform_bind_group_layout),
-            Some(&lut_bind_group_layout),
-        ],
-        immediate_size: 0,
-    });
-    let pipeline = build_line_aa_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::Translucent,
-    );
-    let pipeline_opaque = build_line_aa_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::Opaque,
-    );
-    let pipeline_no_depth = build_line_aa_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::DepthNoop,
-    );
+    )
+}
+
+/// A renderer's line-AA uniform buffer and bind group, its coverage LUT and
+/// its vertex buffer.
+pub(super) fn resources(
+    device: &Arc<Device>,
+    queue: &Arc<Queue>,
+    layouts: &SharedLayouts,
+) -> LineAAResources {
     let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("kui_line_aa_uniform_buffer"),
         size: std::mem::size_of::<LineAAUniforms>() as u64,
@@ -120,25 +55,18 @@ pub(super) fn build(
     });
     let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("kui_line_aa_uniform_bind_group"),
-        layout: &uniform_bind_group_layout,
+        layout: &layouts.line_aa_uniform,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
             resource: uniform_buffer.as_entire_binding(),
         }],
     });
-
-    let lut = build_lut_resources(device, queue, &lut_bind_group_layout);
+    let lut = build_lut_resources(device, queue, &layouts.line_aa_lut);
     let vertex_buffer = UnifiedRenderer::create_line_aa_vertex_buffer(
         device,
         UnifiedRenderer::INITIAL_VERTEX_CAPACITY,
     );
-
-    LineAAPipeline {
-        pipeline,
-        pipeline_opaque,
-        pipeline_no_depth,
-        uniform_bind_group_layout,
-        lut_bind_group_layout,
+    LineAAResources {
         uniform_buffer,
         uniform_bind_group,
         lut_bind_group: lut.bind_group,
@@ -148,7 +76,7 @@ pub(super) fn build(
     }
 }
 
-fn build_line_aa_variant(
+pub(super) fn pipeline(
     device: &Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,

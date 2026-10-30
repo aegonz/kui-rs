@@ -498,9 +498,9 @@ fn vs_effect(@builtin(vertex_index) vid: u32) -> VertexOutput {
 /// Constructed empty inside `App::new()`. Shaders are added via
 /// `App::register_shader` (which forwards to [`Self::register`]).
 /// When `App::run()` is called the registry is wrapped in an `Arc`
-/// and snapshotted into each window's renderer; the renderer
-/// compiles one `RenderPipeline` per shader during its
-/// initialization.
+/// and snapshotted into each window's renderer; the device's
+/// `PipelineSet` builds one `RenderPipeline` per shader and target
+/// format, off the frame path.
 #[derive(Debug, Default, Clone)]
 pub struct ShaderRegistry {
     entries: Vec<RegisteredShader>,
@@ -534,6 +534,13 @@ impl ShaderRegistry {
     #[must_use]
     pub fn entries(&self) -> &[RegisteredShader] {
         &self.entries
+    }
+
+    /// Every registered shader's id, in registration order. The device's
+    /// `PipelineSet` builds one pipeline per id and format.
+    #[must_use]
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = ShaderId> {
+        (0..self.entries.len() as u32).map(ShaderId)
     }
 
     /// Look up a shader by id.
@@ -1091,5 +1098,30 @@ mod tests {
         let layout = Arc::clone(&reg.lookup(id).layout);
         let u = ShaderUniforms::new(Arc::clone(&layout));
         assert_eq!(u.bytes().len(), layout.total_size() as usize);
+    }
+
+    /// The device's pipeline set builds one pipeline per id, so the ids are
+    /// every registered shader's, in registration order.
+    #[test]
+    fn ids_list_every_registered_shader_in_order() {
+        let mut registry = ShaderRegistry::new();
+        let first = registry.register(
+            "first",
+            ShaderSource::Wgsl(
+                "@fragment fn fs_paint() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+            ),
+            ShaderSchema::paint(),
+        );
+        let second = registry.register(
+            "second",
+            ShaderSource::Wgsl(
+                "@fragment fn fs_paint() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+            ShaderSchema::paint(),
+        );
+        let ids = registry.ids();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.collect::<Vec<_>>(), [first, second]);
+        assert_eq!(ShaderRegistry::new().ids().len(), 0);
     }
 }
