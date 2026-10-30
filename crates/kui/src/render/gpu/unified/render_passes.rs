@@ -85,6 +85,11 @@ struct PassDrawState {
     /// accumulation keeps the per-draw hot path out of the atomic
     /// counter — on a 3K-draw frame, the per-`fetch_add` cost adds up.
     draw_calls: u64,
+    /// The pass's effect composite draws (blur-job and shader-effect
+    /// composites), one per damage scissor each composite meets.
+    /// `fill_main_pass` is `&self`, so it returns this count and its
+    /// caller adds it to the frame's work.
+    effect_composites: u64,
 }
 
 impl PassDrawState {
@@ -1342,7 +1347,7 @@ impl UnifiedRenderer {
         #[cfg(not(feature = "gpu-timing"))]
         {
             let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
-            self.fill_main_pass(
+            let composites = self.fill_main_pass(
                 &mut render_pass,
                 batches,
                 scissors,
@@ -1350,21 +1355,29 @@ impl UnifiedRenderer {
                 blur_outputs,
                 shader_effect_outputs,
             );
+            drop(render_pass);
+            self.frame_work.effect_composites += composites;
         }
         // `scoped_render_pass` takes `&self`, so the closure can re-borrow
-        // `self` for `fill_main_pass`.
+        // `self` for `fill_main_pass`. The closure returns nothing, so it
+        // writes the pass's composite count to a local that is added to the
+        // frame's work once both borrows end.
         #[cfg(feature = "gpu-timing")]
-        self.gpu_pass_timer
-            .scoped_render_pass(encoder, pass_descriptor, |render_pass| {
-                self.fill_main_pass(
-                    render_pass,
-                    batches,
-                    scissors,
-                    static_graphic_outputs,
-                    blur_outputs,
-                    shader_effect_outputs,
-                );
-            });
+        {
+            let mut composites = 0_u64;
+            self.gpu_pass_timer
+                .scoped_render_pass(encoder, pass_descriptor, |render_pass| {
+                    composites = self.fill_main_pass(
+                        render_pass,
+                        batches,
+                        scissors,
+                        static_graphic_outputs,
+                        blur_outputs,
+                        shader_effect_outputs,
+                    );
+                });
+            self.frame_work.effect_composites += composites;
+        }
     }
 
     /// Drive one main pass — bind pipelines, set scissors, issue draw calls.
@@ -1373,6 +1386,9 @@ impl UnifiedRenderer {
     /// gpu-timing-off paths share one body. Takes `&self` because every
     /// resource referenced here (pipelines, bind groups, vertex buffers,
     /// shader-paint scratch jobs) is read-only at draw time.
+    ///
+    /// Returns the pass's effect composite draws, which the caller adds to
+    /// the frame's work.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn fill_main_pass(
         &self,
@@ -1382,7 +1398,7 @@ impl UnifiedRenderer {
         static_graphic_outputs: &[StaticGraphicOutput],
         blur_outputs: &[BlurOutput],
         shader_effect_outputs: &[ShaderEffectOutput],
-    ) {
+    ) -> u64 {
         // No entry-point index-buffer bind (audit E9): the first
         // geometry/boundary dispatch binds its source's index buffer
         // via the `needs_index_rebind` transition check; composite
@@ -1392,6 +1408,7 @@ impl UnifiedRenderer {
             source: None,
             boundary_uniform_override: BoundaryOverrideState::Unknown,
             draw_calls: 0,
+            effect_composites: 0,
         };
         // Track pipeline rebinds across the batch loop so the per-pass
         // summary can report how many GPU `set_pipeline` calls the
@@ -1535,6 +1552,7 @@ impl UnifiedRenderer {
         // metrics feature enabled); a single end-of-pass flush keeps the
         // hot path out of the contended counter.
         metrics().inc_render_draw_calls(state.draw_calls);
+        state.effect_composites
     }
 
     /// The slot-0 uniform bind groups of a geometry draw, as
@@ -1849,6 +1867,7 @@ impl UnifiedRenderer {
             draws += 1;
         });
         state.draw_calls += draws;
+        state.effect_composites += draws;
     }
 
     /// Dispatch a raster-cache composite — one textured quad sampling
@@ -1966,6 +1985,7 @@ impl UnifiedRenderer {
             draws += 1;
         });
         state.draw_calls += draws;
+        state.effect_composites += draws;
     }
 
     /// Resolve one batch's scissor against the pass context and invoke
@@ -2034,6 +2054,7 @@ impl UnifiedRenderer {
         let scratch_b = self.scratch_textures.acquire(key);
 
         copy_framebuffer_rect_to_scratch(encoder, target_texture, &scratch_a, source_rect);
+        self.frame_work.effect_copies += 1;
 
         let texel_size = [
             1.0 / scratch_a.key.width as f32,
@@ -2060,6 +2081,7 @@ impl UnifiedRenderer {
             &texture_bg,
             scissor,
         );
+        self.frame_work.effect_composites += 1;
 
         // Return scratch textures to the pool.
         self.scratch_textures.release(scratch_a);
@@ -2991,6 +3013,7 @@ mod tests {
             source: None,
             boundary_uniform_override: BoundaryOverrideState::Unknown,
             draw_calls: 0,
+            effect_composites: 0,
         };
         // Fresh pass: nothing bound — both sources need a bind.
         assert!(state.needs_index_rebind(BufferSource::Dynamic));

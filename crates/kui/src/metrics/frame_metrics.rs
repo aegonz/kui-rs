@@ -115,6 +115,15 @@ pub struct FrameMetrics {
     /// this frame
     /// ([`RenderWorkCounts::occlusion_culled`](crate::render::RenderWorkCounts::occlusion_culled)).
     pub render_occlusion_culled: u64,
+    /// Effect source fills the unified renderer ran this frame
+    /// ([`RenderWorkCounts::effect_copies`](crate::render::RenderWorkCounts::effect_copies)).
+    pub render_effect_copies: u64,
+    /// Separable blur passes the unified renderer ran this frame
+    /// ([`RenderWorkCounts::effect_blur_passes`](crate::render::RenderWorkCounts::effect_blur_passes)).
+    pub render_effect_blur_passes: u64,
+    /// Effect composite draws the unified renderer issued this frame
+    /// ([`RenderWorkCounts::effect_composites`](crate::render::RenderWorkCounts::effect_composites)).
+    pub render_effect_composites: u64,
     /// Shaped-text cache hits: every lookup (layout, damage, atlas
     /// preparation, tessellation) that found a shape.
     pub text_cache_hits: u64,

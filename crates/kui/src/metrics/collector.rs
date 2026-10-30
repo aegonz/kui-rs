@@ -78,6 +78,9 @@ pub struct MetricsCollector {
     render_draw_calls: AtomicU64,
     render_tessellated_primitives: AtomicU64,
     render_occlusion_culled: AtomicU64,
+    render_effect_copies: AtomicU64,
+    render_effect_blur_passes: AtomicU64,
+    render_effect_composites: AtomicU64,
     text_cache_hits: AtomicU64,
     text_cache_misses: AtomicU64,
     shape_invocations: AtomicU64,
@@ -252,6 +255,9 @@ impl MetricsCollector {
             render_draw_calls: AtomicU64::new(0),
             render_tessellated_primitives: AtomicU64::new(0),
             render_occlusion_culled: AtomicU64::new(0),
+            render_effect_copies: AtomicU64::new(0),
+            render_effect_blur_passes: AtomicU64::new(0),
+            render_effect_composites: AtomicU64::new(0),
             text_cache_hits: AtomicU64::new(0),
             text_cache_misses: AtomicU64::new(0),
             shape_invocations: AtomicU64::new(0),
@@ -341,6 +347,9 @@ impl MetricsCollector {
         self.render_tessellated_primitives
             .store(0, Ordering::Relaxed);
         self.render_occlusion_culled.store(0, Ordering::Relaxed);
+        self.render_effect_copies.store(0, Ordering::Relaxed);
+        self.render_effect_blur_passes.store(0, Ordering::Relaxed);
+        self.render_effect_composites.store(0, Ordering::Relaxed);
         self.text_cache_hits.store(0, Ordering::Relaxed);
         self.text_cache_misses.store(0, Ordering::Relaxed);
         self.shape_invocations.store(0, Ordering::Relaxed);
@@ -417,6 +426,9 @@ impl MetricsCollector {
                 .render_tessellated_primitives
                 .load(Ordering::Relaxed),
             render_occlusion_culled: self.render_occlusion_culled.load(Ordering::Relaxed),
+            render_effect_copies: self.render_effect_copies.load(Ordering::Relaxed),
+            render_effect_blur_passes: self.render_effect_blur_passes.load(Ordering::Relaxed),
+            render_effect_composites: self.render_effect_composites.load(Ordering::Relaxed),
             text_cache_hits: self.text_cache_hits.load(Ordering::Relaxed),
             text_cache_misses: self.text_cache_misses.load(Ordering::Relaxed),
             text: crate::text::TextCounters {
@@ -863,6 +875,20 @@ impl MetricsCollector {
             .fetch_add(occlusion_culled, Ordering::Relaxed);
     }
 
+    /// Record one frame's effect work in the unified renderer: its
+    /// source fills, blur passes and effect composite draws (see
+    /// [`crate::render::RenderWorkCounts`]). The renderer calls it once
+    /// per frame.
+    #[inline]
+    pub fn record_effect_work(&self, copies: u64, blur_passes: u64, composites: u64) {
+        self.render_effect_copies
+            .fetch_add(copies, Ordering::Relaxed);
+        self.render_effect_blur_passes
+            .fetch_add(blur_passes, Ordering::Relaxed);
+        self.render_effect_composites
+            .fetch_add(composites, Ordering::Relaxed);
+    }
+
     /// Count one shaped-text cache hit.
     #[inline]
     pub fn inc_text_cache_hit(&self) {
@@ -1233,6 +1259,10 @@ impl MetricsCollector {
     /// Record one frame's prep work (no-op without `metrics` feature).
     #[inline]
     pub fn record_render_prep(&self, _tessellated_primitives: u64, _occlusion_culled: u64) {}
+
+    /// Record one frame's effect work (no-op without `metrics` feature).
+    #[inline]
+    pub fn record_effect_work(&self, _copies: u64, _blur_passes: u64, _composites: u64) {}
 
     /// Count one shaped-text cache hit (no-op without `metrics` feature).
     #[inline]
