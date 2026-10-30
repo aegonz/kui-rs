@@ -1,14 +1,16 @@
-//! `UnifiedRenderer::new` orchestration and idle-buffer shrink helpers.
+//! `UnifiedRenderer` construction from the device's pipeline set, and the
+//! idle-buffer shrink helpers.
 //!
-//! Each render pipeline (unified, rounded-rect, blur, static-graphic,
-//! line-AA, path-AA, user-shader registry) builds its own bind group
-//! layouts, samplers, and resources inside a dedicated sibling module
-//! under `init/`. `new()` is the conductor: it threads shared
-//! infrastructure (the uniform BGL, the blur texture BGL) between
-//! builders and assembles the final `UnifiedRenderer`.
+//! Each sibling module under `init/` holds one pipeline family: its shader
+//! module, its pipeline descriptor and the resources each renderer owns
+//! (uniform buffers, bind groups, samplers, the atlas, the line-AA LUT).
+//! `layouts` holds every bind-group and pipeline layout, built once per
+//! device. `compile` is the one door for compiles. The functions here
+//! dispatch a `PipelineDesc` to its family for the `PipelineSet`.
 
 mod blur_pipeline;
 mod compile;
+pub(super) mod layouts;
 mod line_aa_pipeline;
 mod path_aa_pipeline;
 mod rounded_rect_pipeline;
@@ -16,22 +18,89 @@ mod shader_pipelines;
 mod static_graphic_pipeline;
 mod unified_pipeline;
 
+pub(crate) use shader_pipelines::depth_variant_for_flavor;
+
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use wgpu::{Device, Queue, TextureFormat};
+use wgpu::{Device, Queue, RenderPipeline, ShaderModule, TextureFormat};
 
 use lru::LruCache;
 
 use crate::graphics::GpuErrorCount;
-use crate::render::ShaderRegistry;
+use crate::render::{RegisteredShader, ShaderRegistry};
 use crate::text::{GlyphRasterCache, TextSystem};
 
 use super::UnifiedRenderer;
 use super::boundary_buffers;
 use super::boundary_cache::BoundaryCacheMap;
 use super::frame_arena_pool;
+use super::pipeline_variant::PipelineVariant;
+use super::pipelines::{EngineModule, PipelineDesc, PipelineKind, PipelineSet};
 use super::scratch_textures::ScratchTexturePool;
 use super::upload_cache;
+use layouts::SharedLayouts;
+
+/// Build one engine shader module. The set calls it once per device.
+pub(super) fn build_engine_module(device: &Device, module: EngineModule) -> ShaderModule {
+    match module {
+        EngineModule::Unified => unified_pipeline::module(device),
+        EngineModule::RoundedRect => rounded_rect_pipeline::module(device),
+        EngineModule::LineAA => line_aa_pipeline::module(device),
+        EngineModule::PathAA => path_aa_pipeline::module(device),
+        EngineModule::StaticGraphic => static_graphic_pipeline::module(device),
+        EngineModule::Blur => blur_pipeline::module(device),
+    }
+}
+
+/// Build one user shader's module. The set calls it once per device.
+pub(super) fn build_user_module(device: &Device, shader: &RegisteredShader) -> ShaderModule {
+    shader_pipelines::module(device, shader)
+}
+
+/// Build the pipeline `desc` names from `module`, against the device's
+/// shared layouts.
+pub(super) fn build_pipeline(
+    device: &Device,
+    layouts: &SharedLayouts,
+    registry: &ShaderRegistry,
+    module: &ShaderModule,
+    desc: PipelineDesc,
+) -> RenderPipeline {
+    let (format, variant) = (desc.format(), desc.variant());
+    match desc.kind() {
+        PipelineKind::Unified => {
+            unified_pipeline::pipeline(device, &layouts.unified, module, format, variant)
+        }
+        PipelineKind::RoundedRect => {
+            rounded_rect_pipeline::pipeline(device, &layouts.rounded_rect, module, format, variant)
+        }
+        PipelineKind::LineAA => {
+            line_aa_pipeline::pipeline(device, &layouts.line_aa, module, format, variant)
+        }
+        PipelineKind::PathAA => {
+            path_aa_pipeline::pipeline(device, &layouts.path_aa, module, format, variant)
+        }
+        PipelineKind::StaticGraphic => static_graphic_pipeline::pipeline(
+            device,
+            &layouts.static_graphic,
+            module,
+            format,
+            variant,
+        ),
+        PipelineKind::Blur => blur_pipeline::blur(device, &layouts.blur, module, format),
+        PipelineKind::BlurComposite => {
+            blur_pipeline::composite(device, &layouts.blur, module, format, variant)
+        }
+        PipelineKind::User(shader) => shader_pipelines::pipeline(
+            device,
+            layouts,
+            registry.lookup(shader),
+            module,
+            format,
+            variant,
+        ),
+    }
+}
 
 impl UnifiedRenderer {
     pub(super) const INITIAL_VERTEX_CAPACITY: usize = 16384;
@@ -48,10 +117,32 @@ impl UnifiedRenderer {
     /// frame with more of them grows the list once.
     const RETIRED_BLOCKS_RESERVED: usize = 8;
 
-    /// Create a new unified renderer.
+    /// Create a renderer with its own pipeline set, built now on the calling
+    /// thread. An app's windows use [`Self::with_pipelines`] over the
+    /// device's set instead, so each pipeline is built once per device and
+    /// format.
+    pub fn new(
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        format: TextureFormat,
+        text_system: Arc<Mutex<TextSystem>>,
+        shader_registry: &ShaderRegistry,
+        gpu_errors: GpuErrorCount,
+    ) -> Self {
+        let pipelines = PipelineSet::new(device, Arc::new(shader_registry.clone()));
+        Self::with_pipelines(&pipelines, queue, format, text_system, gpu_errors)
+    }
+
+    /// Create a renderer for `format` whose pipelines come from `pipelines`,
+    /// the device's set.
     ///
-    /// `gpu_errors` is the count of uncaptured errors on `device`, from the
-    /// handler [`crate::graphics::install_gpu_error_handlers`] put on it
+    /// Waits, off the frame path, for every pipeline the renderer draws
+    /// with: the 18 engine pipelines of `format` and one per registered user
+    /// shader (computed). A renderer for a format the set has built compiles
+    /// nothing. The renderer draws on the set's device.
+    ///
+    /// `gpu_errors` is the count of uncaptured errors on the set's device,
+    /// from the handler [`crate::graphics::install_gpu_error_handlers`] put on it
     /// (`GraphicsContext::gpu_errors` for a window's device). A count that
     /// moved since the renderer's last frame makes its next frame drop what
     /// it retained for its boundaries. Pass `GpuErrorCount::default()` for a
@@ -63,38 +154,43 @@ impl UnifiedRenderer {
                   pipeline variants, scratch + cache state); splitting into helpers obscures the \
                   field layout"
     )]
-    pub fn new(
-        device: Arc<Device>,
+    pub fn with_pipelines(
+        pipelines: &Arc<PipelineSet>,
         queue: Arc<Queue>,
         format: TextureFormat,
         text_system: Arc<Mutex<TextSystem>>,
-        shader_registry: &ShaderRegistry,
         gpu_errors: GpuErrorCount,
     ) -> Self {
-        let unified = unified_pipeline::build(&device, &queue, format);
-        let rounded_rect =
-            rounded_rect_pipeline::build(&device, &unified.uniform_bind_group_layout, format);
+        let device = Arc::clone(pipelines.device());
+        let layouts = pipelines.layouts();
+        // Every pipeline this renderer draws with, waited for here, off the
+        // frame path. The set builds each one once per format.
+        let engine = |kind: PipelineKind, variant: PipelineVariant| {
+            pipelines.wait(PipelineDesc::new(kind, variant, format).expect("an engine pipeline"))
+        };
+        let registry = pipelines.registry();
+        let shader_pipelines: Vec<Option<RenderPipeline>> = registry
+            .ids()
+            .map(|shader| {
+                let flavor = registry.lookup(shader).flavor;
+                Some(pipelines.wait(PipelineDesc::user(shader, flavor, format)))
+            })
+            .collect();
+        let unified = unified_pipeline::resources(&device, &queue, layouts);
 
         let vertex_buffer = Self::create_vertex_buffer(&device, Self::INITIAL_VERTEX_CAPACITY);
         let rounded_rect_vertex_buffer =
             Self::create_rounded_rect_vertex_buffer(&device, Self::INITIAL_VERTEX_CAPACITY);
         let index_buffer = Self::create_index_buffer(&device, Self::INITIAL_INDEX_CAPACITY);
 
-        // Build blur + composite pipelines up-front so the first blurred
-        // subtree doesn't pay shader-compile latency.
-        let blur = blur_pipeline::build(&device, format);
-        let static_graphic = static_graphic_pipeline::build(&device, format);
-        let line_aa = line_aa_pipeline::build(&device, &queue, format);
-        let path_aa = path_aa_pipeline::build(&device, &unified.uniform_bind_group_layout, format);
+        let blur_sampler = blur_pipeline::sampler(&device);
+        let (static_graphic_linear_sampler, static_graphic_nearest_sampler) =
+            static_graphic_pipeline::samplers(&device);
+        let line_aa = line_aa_pipeline::resources(&device, &queue, layouts);
+        let path_aa_vertex_buffer =
+            Self::create_path_aa_vertex_buffer(&device, Self::INITIAL_VERTEX_CAPACITY);
 
         let scratch_textures = ScratchTexturePool::new(device.clone());
-
-        let shader = shader_pipelines::build(
-            &device,
-            shader_registry,
-            &blur.blur_texture_bind_group_layout,
-            format,
-        );
 
         let boundary_buffers = boundary_buffers::BoundaryBufferSet::new(&device);
         let frame_arena_pool = frame_arena_pool::BufferPool::new(device.clone());
@@ -105,18 +201,24 @@ impl UnifiedRenderer {
         Self {
             device,
             queue,
-            pipeline: unified.pipeline,
-            pipeline_opaque: unified.pipeline_opaque,
-            pipeline_no_depth: unified.pipeline_no_depth,
-            rounded_rect_pipeline: rounded_rect.translucent,
-            rounded_rect_pipeline_opaque: rounded_rect.opaque,
-            rounded_rect_pipeline_no_depth: rounded_rect.no_depth,
-            line_aa_pipeline: line_aa.pipeline,
-            line_aa_pipeline_opaque: line_aa.pipeline_opaque,
-            line_aa_pipeline_no_depth: line_aa.pipeline_no_depth,
-            path_aa_pipeline: path_aa.pipeline,
-            path_aa_pipeline_opaque: path_aa.pipeline_opaque,
-            path_aa_pipeline_no_depth: path_aa.pipeline_no_depth,
+            pipeline: engine(PipelineKind::Unified, PipelineVariant::Translucent),
+            pipeline_opaque: engine(PipelineKind::Unified, PipelineVariant::Opaque),
+            pipeline_no_depth: engine(PipelineKind::Unified, PipelineVariant::DepthNoop),
+            rounded_rect_pipeline: engine(PipelineKind::RoundedRect, PipelineVariant::Translucent),
+            rounded_rect_pipeline_opaque: engine(
+                PipelineKind::RoundedRect,
+                PipelineVariant::Opaque,
+            ),
+            rounded_rect_pipeline_no_depth: engine(
+                PipelineKind::RoundedRect,
+                PipelineVariant::DepthNoop,
+            ),
+            line_aa_pipeline: engine(PipelineKind::LineAA, PipelineVariant::Translucent),
+            line_aa_pipeline_opaque: engine(PipelineKind::LineAA, PipelineVariant::Opaque),
+            line_aa_pipeline_no_depth: engine(PipelineKind::LineAA, PipelineVariant::DepthNoop),
+            path_aa_pipeline: engine(PipelineKind::PathAA, PipelineVariant::Translucent),
+            path_aa_pipeline_opaque: engine(PipelineKind::PathAA, PipelineVariant::Opaque),
+            path_aa_pipeline_no_depth: engine(PipelineKind::PathAA, PipelineVariant::DepthNoop),
             vertex_buffer,
             vertex_capacity: Self::INITIAL_VERTEX_CAPACITY,
             vertex_buffer_pool: Vec::new(),
@@ -126,7 +228,7 @@ impl UnifiedRenderer {
             line_aa_vertex_buffer: line_aa.vertex_buffer,
             line_aa_vertex_capacity: Self::INITIAL_VERTEX_CAPACITY,
             line_aa_vertex_buffer_pool: Vec::new(),
-            path_aa_vertex_buffer: path_aa.vertex_buffer,
+            path_aa_vertex_buffer,
             path_aa_vertex_capacity: Self::INITIAL_VERTEX_CAPACITY,
             path_aa_vertex_buffer_pool: Vec::new(),
             index_buffer,
@@ -135,7 +237,7 @@ impl UnifiedRenderer {
             atlas: unified.atlas,
             uniform_buffer: unified.uniform_buffer,
             uniform_bind_group: unified.uniform_bind_group,
-            uniform_bind_group_layout: unified.uniform_bind_group_layout,
+            uniform_bind_group_layout: layouts.unified_uniform.clone(),
             raster_cache: GlyphRasterCache::new(),
             // The TextSystem's shaped-text cache: strings layout shaped are
             // render hits at scale 1, and every window's renderer shares it.
@@ -157,21 +259,33 @@ impl UnifiedRenderer {
             scratch_index_highwater: 0,
             scratch_batch_highwater: 0,
             scratch_shrink_window_frames: Self::SCRATCH_SHRINK_WINDOW_FRAMES,
-            blur_pipeline: blur.blur_pipeline,
-            composite_pipeline: blur.composite_pipeline,
-            composite_pipeline_no_depth: blur.composite_pipeline_no_depth,
-            static_graphic_pipeline: static_graphic.pipeline,
-            static_graphic_pipeline_opaque: static_graphic.pipeline_opaque,
-            static_graphic_pipeline_no_depth: static_graphic.pipeline_no_depth,
-            blur_uniform_bind_group_layout: blur.blur_uniform_bind_group_layout,
-            blur_texture_bind_group_layout: blur.blur_texture_bind_group_layout,
-            blur_sampler: blur.blur_sampler,
-            static_graphic_uniform_bind_group_layout: static_graphic.uniform_bind_group_layout,
-            static_graphic_texture_bind_group_layout: static_graphic.texture_bind_group_layout,
-            static_graphic_linear_sampler: static_graphic.linear_sampler,
-            static_graphic_nearest_sampler: static_graphic.nearest_sampler,
-            line_aa_uniform_bind_group_layout: line_aa.uniform_bind_group_layout,
-            line_aa_lut_bind_group_layout: line_aa.lut_bind_group_layout,
+            blur_pipeline: engine(PipelineKind::Blur, PipelineVariant::Translucent),
+            composite_pipeline: engine(PipelineKind::BlurComposite, PipelineVariant::Translucent),
+            composite_pipeline_no_depth: engine(
+                PipelineKind::BlurComposite,
+                PipelineVariant::DepthNoop,
+            ),
+            static_graphic_pipeline: engine(
+                PipelineKind::StaticGraphic,
+                PipelineVariant::Translucent,
+            ),
+            static_graphic_pipeline_opaque: engine(
+                PipelineKind::StaticGraphic,
+                PipelineVariant::Opaque,
+            ),
+            static_graphic_pipeline_no_depth: engine(
+                PipelineKind::StaticGraphic,
+                PipelineVariant::DepthNoop,
+            ),
+            blur_uniform_bind_group_layout: layouts.blur_uniform.clone(),
+            blur_texture_bind_group_layout: layouts.blur_texture.clone(),
+            blur_sampler,
+            static_graphic_uniform_bind_group_layout: layouts.static_graphic_uniform.clone(),
+            static_graphic_texture_bind_group_layout: layouts.static_graphic_texture.clone(),
+            static_graphic_linear_sampler,
+            static_graphic_nearest_sampler,
+            line_aa_uniform_bind_group_layout: layouts.line_aa_uniform.clone(),
+            line_aa_lut_bind_group_layout: layouts.line_aa_lut.clone(),
             line_aa_uniform_buffer: line_aa.uniform_buffer,
             line_aa_uniform_bind_group: line_aa.uniform_bind_group,
             line_aa_lut_bind_group: line_aa.lut_bind_group,
@@ -183,9 +297,10 @@ impl UnifiedRenderer {
                 NonZeroUsize::new(Self::STATIC_GRAPHIC_CACHE_CAPACITY)
                     .expect("static graphic cache capacity must be non-zero"),
             ),
-            shader_engine_bind_group_layout: shader.engine_bind_group_layout,
-            shader_user_bind_group_layout: shader.user_bind_group_layout,
-            shader_pipelines: shader.pipelines,
+            shader_engine_bind_group_layout: layouts.shader_engine.clone(),
+            shader_user_bind_group_layout: layouts.shader_user.clone(),
+            shader_pipelines,
+            pipelines: Arc::clone(pipelines),
             scratch_shader_paint_jobs: Vec::new(),
             scratch_shader_effect_jobs: Vec::new(),
             boundary_geometry_cache: BoundaryCacheMap::default(),
@@ -224,6 +339,11 @@ impl UnifiedRenderer {
             tessellating_boundary_slice_uniform_override: None,
             scratch_materialized_source: Vec::new(),
         }
+    }
+
+    /// The pipeline set this renderer's pipelines come from.
+    pub fn pipelines(&self) -> &Arc<PipelineSet> {
+        &self.pipelines
     }
 
     /// Track per-frame scratch usage and reclaim capacity that has stayed

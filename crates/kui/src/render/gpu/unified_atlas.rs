@@ -151,8 +151,32 @@ impl UnifiedAtlas {
     /// Maximum number of static image sprite records tracked for LRU eviction.
     const IMAGE_SPRITE_CACHE_CAPACITY: usize = 8_192;
 
-    /// Create a new unified atlas.
-    pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
+    /// The atlas bind group's layout entries: a filterable 2D texture at
+    /// binding 0 and a filtering sampler at binding 1, read by the fragment
+    /// stage. The device's `SharedLayouts` builds the one layout every atlas
+    /// on the device binds with.
+    pub(crate) const LAYOUT_ENTRIES: [wgpu::BindGroupLayoutEntry; 2] = [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ];
+
+    /// Create a new unified atlas whose bind groups use `bind_group_layout`,
+    /// built from [`Self::LAYOUT_ENTRIES`] (the device's shared one).
+    pub fn new(device: Arc<Device>, queue: Arc<Queue>, bind_group_layout: BindGroupLayout) -> Self {
         let width = Self::INITIAL_SIZE;
         let height = Self::INITIAL_SIZE;
 
@@ -168,28 +192,6 @@ impl UnifiedAtlas {
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui_unified_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
         });
 
         let bind_group =
@@ -289,11 +291,6 @@ impl UnifiedAtlas {
     #[inline]
     pub fn get_image(&mut self, key: u64) -> Option<GlyphSprite> {
         self.image_sprites.get(&key).copied()
-    }
-
-    /// Get the bind group layout for the atlas texture.
-    pub fn bind_group_layout(&self) -> &BindGroupLayout {
-        &self.bind_group_layout
     }
 
     /// Get the bind group for the atlas texture.
@@ -795,7 +792,13 @@ mod tests {
         else {
             return; // no adapter available (CI) — skip
         };
-        let mut atlas = UnifiedAtlas::new(fixture.device.clone(), fixture.queue.clone());
+        let layout = fixture
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kui_unified_atlas_test_layout"),
+                entries: &UnifiedAtlas::LAYOUT_ENTRIES,
+            });
+        let mut atlas = UnifiedAtlas::new(fixture.device.clone(), fixture.queue.clone(), layout);
         let (width, height) = atlas.dimensions();
 
         assert!(

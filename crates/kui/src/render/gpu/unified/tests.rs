@@ -7828,6 +7828,43 @@ fn a_renderer_counts_twenty_four_compiles_on_a_worker_thread() {
     );
 }
 
+/// A pipeline set with no worker: it builds a descriptor only when a
+/// renderer waits for it, on the waiting thread.
+fn set_without_worker(
+    fixture: &test_gpu_fixture::TestGpuFixture,
+    registry: crate::render::ShaderRegistry,
+) -> Arc<crate::render::PipelineSet> {
+    crate::render::PipelineSet::new(Arc::clone(&fixture.device), Arc::new(registry))
+}
+
+/// Renderers on one set share its pipelines; the second one compiles
+/// nothing (24 = 6 modules and 18 pipelines, computed).
+#[test]
+fn a_second_renderer_on_the_same_set_compiles_nothing() {
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let set = set_without_worker(&fixture, crate::render::ShaderRegistry::new());
+    let renderer = |set: &Arc<crate::render::PipelineSet>| {
+        UnifiedRenderer::with_pipelines(
+            set,
+            Arc::clone(&fixture.queue),
+            TextureFormat::Rgba8UnormSrgb,
+            Arc::new(Mutex::new(TextSystem::new())),
+            crate::graphics::GpuErrorCount::default(),
+        )
+    };
+    let before = crate::metrics::counters::PipelineCompiles::this_thread();
+    let first = renderer(&set);
+    let after_first = crate::metrics::counters::PipelineCompiles::this_thread();
+    let second = renderer(&set);
+    let after_second = crate::metrics::counters::PipelineCompiles::this_thread();
+    assert_eq!(after_first.since(before).worker, 24);
+    assert_eq!(after_second.since(after_first).total(), 0);
+    assert!(Arc::ptr_eq(first.pipelines(), second.pipelines()));
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod effect_work;

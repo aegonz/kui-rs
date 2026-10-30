@@ -35,13 +35,12 @@
 //! depth-noop variant came online with Phase C.1.2.5 (boundary slice
 //! depth-correctness fix).
 
-/// Selector for the blend + depth-write + depth-compare configuration
-/// baked into each pipeline at construction. Implementations of
-/// `build()` in the `init::*_pipeline` modules call
-/// [`Self::blend_state`] and pair it with the matching
-/// `depth_state_for_variant` helper in the parent `unified` module.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PipelineVariant {
+/// A pipeline's blend, depth-write and depth-compare configuration, baked
+/// in at build time (none of the three is dynamic state in wgpu). Part of
+/// every [`PipelineDesc`](crate::render::PipelineDesc).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PipelineVariant {
     /// Premultiplied-alpha blending, no depth write, `GreaterEqual`
     /// depth compare.
     Translucent,

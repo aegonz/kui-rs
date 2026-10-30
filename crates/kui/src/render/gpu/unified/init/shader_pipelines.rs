@@ -1,118 +1,56 @@
-//! User-shader (paint + effect) pipelines compiled from the
-//! `ShaderRegistry`.
-//!
-//! Paint-flavor pipelines bind engine + user uniforms (groups 0/1).
-//! Effect-flavor pipelines additionally bind the subtree scratch
-//! texture + sampler at group 2; we reuse the blur texture
-//! bind-group layout since it already declares the right
-//! `texture_2d<f32>` + `Filtering` sampler shape.
+//! User-shader (paint and effect) modules and pipelines. The device's
+//! `PipelineSet` builds one module per registered shader and one pipeline
+//! per (shader, format).
 
-use std::sync::Arc;
-use wgpu::{BindGroupLayout, ColorTargetState, Device, RenderPipeline, TextureFormat};
+use wgpu::{ColorTargetState, Device, RenderPipeline, TextureFormat};
 
 use crate::render::gpu::unified::depth_state_for_variant;
 use crate::render::gpu::unified::pipeline_variant::PipelineVariant;
-use crate::render::{ShaderFlavor, ShaderRegistry};
+use crate::render::{RegisteredShader, ShaderFlavor};
 
 use super::compile::{compile_module, compile_pipeline};
+use super::layouts::SharedLayouts;
 
-pub(super) struct ShaderPipelines {
-    pub(super) engine_bind_group_layout: BindGroupLayout,
-    pub(super) user_bind_group_layout: BindGroupLayout,
-    pub(super) pipelines: Vec<Option<RenderPipeline>>,
+/// A user shader's module: the engine preamble, the generated
+/// `UserUniforms` struct and the shader's own WGSL. Built once per device.
+pub(super) fn module(device: &Device, shader: &RegisteredShader) -> wgpu::ShaderModule {
+    compile_module(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some(shader.name),
+            source: wgpu::ShaderSource::Wgsl(shader.full_wgsl_source().into()),
+        },
+    )
 }
 
-pub(super) fn build(
-    device: &Arc<Device>,
-    shader_registry: &ShaderRegistry,
-    blur_texture_bind_group_layout: &BindGroupLayout,
+/// A user shader's pipeline for `format` in `variant`.
+///
+/// Paint shaders bind the engine and user uniforms (groups 0 and 1);
+/// effect shaders also bind the subtree texture and sampler (group 2), which
+/// has the blur source's layout. There is no opaque variant:
+/// `Primitive::is_opaque` is false for shader primitives.
+pub(super) fn pipeline(
+    device: &Device,
+    layouts: &SharedLayouts,
+    shader: &RegisteredShader,
+    module: &wgpu::ShaderModule,
     format: TextureFormat,
-) -> ShaderPipelines {
-    let engine_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui_shader_engine_uniform_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-    let user_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui_shader_user_uniform_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-    let paint_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("kui_shader_paint_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(&engine_bind_group_layout),
-            Some(&user_bind_group_layout),
-        ],
-        immediate_size: 0,
-    });
-    let effect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("kui_shader_effect_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(&engine_bind_group_layout),
-            Some(&user_bind_group_layout),
-            Some(blur_texture_bind_group_layout),
-        ],
-        immediate_size: 0,
-    });
-
-    let mut pipelines: Vec<Option<RenderPipeline>> = Vec::with_capacity(shader_registry.len());
-    for shader in shader_registry.entries() {
-        let module = compile_module(
-            device,
-            wgpu::ShaderModuleDescriptor {
-                label: Some(shader.name),
-                source: wgpu::ShaderSource::Wgsl(shader.full_wgsl_source().into()),
-            },
-        );
-        let (layout, vs_entry, fs_entry) = match shader.flavor {
-            ShaderFlavor::Paint => (&paint_pipeline_layout, "vs_paint", "fs_paint"),
-            ShaderFlavor::Effect => (&effect_pipeline_layout, "vs_effect", "fs_effect"),
-        };
-        // Declares a depth-stencil state compatible with the main
-        // pass's depth attachment; the variant depends on flavor (see
-        // `depth_variant_for_flavor`). Not duplicated into an opaque
-        // variant — `Primitive::is_opaque` always returns false for
-        // shader primitives.
-        pipelines.push(Some(build_shader_pipeline(
-            device,
-            &module,
-            shader.name,
-            layout,
-            vs_entry,
-            fs_entry,
-            format,
-            Some(depth_state_for_variant(depth_variant_for_flavor(
-                shader.flavor,
-            ))),
-        )));
-    }
-
-    ShaderPipelines {
-        engine_bind_group_layout,
-        user_bind_group_layout,
-        pipelines,
-    }
+    variant: PipelineVariant,
+) -> RenderPipeline {
+    let (layout, vs_entry, fs_entry) = match shader.flavor {
+        ShaderFlavor::Paint => (&layouts.shader_paint, "vs_paint", "fs_paint"),
+        ShaderFlavor::Effect => (&layouts.shader_effect, "vs_effect", "fs_effect"),
+    };
+    build_shader_pipeline(
+        device,
+        module,
+        shader.name,
+        layout,
+        vs_entry,
+        fs_entry,
+        format,
+        Some(depth_state_for_variant(variant)),
+    )
 }
 
 /// Depth-stencil variant per shader flavor (audit E3).
@@ -133,7 +71,7 @@ pub(super) fn build(
 ///   promoted-boundary composite (audit D5) — painter-order dispatch
 ///   position carries visibility, which E2's barrier-aware draw-order
 ///   resolution guarantees.
-fn depth_variant_for_flavor(flavor: ShaderFlavor) -> PipelineVariant {
+pub(crate) const fn depth_variant_for_flavor(flavor: ShaderFlavor) -> PipelineVariant {
     match flavor {
         ShaderFlavor::Paint => PipelineVariant::Translucent,
         ShaderFlavor::Effect => PipelineVariant::DepthNoop,

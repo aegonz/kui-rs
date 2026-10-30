@@ -1,132 +1,74 @@
-//! Main unified tessellation pipeline + its uniform & atlas infrastructure.
+//! The unified tessellation pipeline, its shader module, and each
+//! renderer's atlas and viewport uniforms.
 
 use std::sync::Arc;
+
 use wgpu::{
-    BindGroup, BindGroupLayout, Buffer, BufferUsages, ColorTargetState, Device, Queue,
-    RenderPipeline, TextureFormat,
+    BindGroup, Buffer, BufferUsages, ColorTargetState, Device, PipelineLayout, Queue,
+    RenderPipeline, ShaderModule, TextureFormat,
 };
 
+use super::compile::{compile_module, compile_pipeline};
+use super::layouts::SharedLayouts;
 use crate::render::gpu::shaders;
 use crate::render::gpu::types::{UnifiedVertex, Uniforms};
 use crate::render::gpu::unified::depth_state_for_variant;
 use crate::render::gpu::unified::pipeline_variant::PipelineVariant;
 use crate::render::gpu::unified_atlas::UnifiedAtlas;
 
-use super::compile::{compile_module, compile_pipeline};
-
-pub(super) struct UnifiedPipeline {
+/// A renderer's own unified-pipeline resources.
+pub(super) struct UnifiedResources {
     pub(super) atlas: UnifiedAtlas,
     pub(super) uniform_buffer: Buffer,
-    pub(super) uniform_bind_group_layout: BindGroupLayout,
     pub(super) uniform_bind_group: BindGroup,
-    /// Translucent variant: alpha blending, no depth write. Bound for
-    /// batches tagged `is_opaque = false` and `no_depth = false`.
-    pub(super) pipeline: RenderPipeline,
-    /// Opaque variant: `Src` blend, depth-write enabled — used by
-    /// `DrawOrderResolver` for batches whose primitives are all
-    /// `Primitive::is_opaque()`.
-    pub(super) pipeline_opaque: RenderPipeline,
-    /// Depth-noop variant: alpha blending, no depth write, `Always`
-    /// depth compare. Bound by the dispatcher for boundary-slice
-    /// replays (cached + snapshot paths) whose vertices carry
-    /// `depth = 0.0` placeholders from the legacy depth-unaware
-    /// tessellator. See Phase C.1.2.5.
-    pub(super) pipeline_no_depth: RenderPipeline,
 }
 
-pub(super) fn build(
-    device: &Arc<Device>,
-    queue: &Arc<Queue>,
-    format: TextureFormat,
-) -> UnifiedPipeline {
-    let shader = compile_module(
+/// The unified shader module, built once per device.
+pub(super) fn module(device: &Device) -> ShaderModule {
+    compile_module(
         device,
         wgpu::ShaderModuleDescriptor {
             label: Some("kui_unified_shader"),
             source: wgpu::ShaderSource::Wgsl(shaders::UNIFIED_SHADER.into()),
         },
-    );
+    )
+}
 
-    let atlas = UnifiedAtlas::new(device.clone(), queue.clone());
-
+/// A renderer's glyph and image atlas, its viewport uniform buffer and that
+/// buffer's bind group.
+pub(super) fn resources(
+    device: &Arc<Device>,
+    queue: &Arc<Queue>,
+    layouts: &SharedLayouts,
+) -> UnifiedResources {
+    let atlas = UnifiedAtlas::new(device.clone(), queue.clone(), layouts.atlas.clone());
     let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("kui_unified_uniform_buffer"),
         size: std::mem::size_of::<Uniforms>() as u64,
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-
-    let uniform_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui_unified_uniform_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
     let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("kui_unified_uniform_bind_group"),
-        layout: &uniform_bind_group_layout,
+        layout: &layouts.unified_uniform,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
             resource: uniform_buffer.as_entire_binding(),
         }],
     });
-
-    // Group 0: Uniforms; Group 1: Atlas texture + sampler.
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("kui_unified_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(&uniform_bind_group_layout),
-            Some(atlas.bind_group_layout()),
-        ],
-        immediate_size: 0,
-    });
-
-    let pipeline = build_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::Translucent,
-    );
-    let pipeline_opaque = build_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::Opaque,
-    );
-    let pipeline_no_depth = build_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::DepthNoop,
-    );
-
-    UnifiedPipeline {
+    UnifiedResources {
         atlas,
         uniform_buffer,
-        uniform_bind_group_layout,
         uniform_bind_group,
-        pipeline,
-        pipeline_opaque,
-        pipeline_no_depth,
     }
 }
 
-fn build_variant(
+/// One variant of the unified pipeline for `format`, over `layout`
+/// (`SharedLayouts::unified`: uniforms in group 0, the atlas in group 1).
+pub(super) fn pipeline(
     device: &Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
+    layout: &PipelineLayout,
+    shader: &ShaderModule,
     format: TextureFormat,
     variant: PipelineVariant,
 ) -> RenderPipeline {

@@ -1,83 +1,30 @@
-//! Path-AA pipeline + its vertex buffer.
+//! Path-AA pipeline and its shader module.
 //!
 //! Shares the unified viewport uniform bind-group layout (group 0).
 //! Smoothstep+fwidth coverage runs entirely off the per-vertex
 //! `signed_distance` attribute.
 
-use std::sync::Arc;
-use wgpu::{BindGroupLayout, Buffer, ColorTargetState, Device, RenderPipeline, TextureFormat};
+use wgpu::{ColorTargetState, Device, RenderPipeline, TextureFormat};
 
 use crate::render::gpu::shaders;
 use crate::render::gpu::types::PathAAVertex;
-use crate::render::gpu::unified::UnifiedRenderer;
 use crate::render::gpu::unified::depth_state_for_variant;
 use crate::render::gpu::unified::pipeline_variant::PipelineVariant;
 
 use super::compile::{compile_module, compile_pipeline};
 
-pub(super) struct PathAAPipeline {
-    pub(super) pipeline: RenderPipeline,
-    pub(super) pipeline_opaque: RenderPipeline,
-    /// Depth-noop variant (Phase C.1.2.5): alpha blending, no depth
-    /// write, `Always` depth compare. Bound by the boundary-slice
-    /// dispatch (cached + snapshot paths) so cached `depth = 0.0`
-    /// vertices paint regardless of the buffer's contents.
-    pub(super) pipeline_no_depth: RenderPipeline,
-    pub(super) vertex_buffer: Buffer,
-}
-
-pub(super) fn build(
-    device: &Arc<Device>,
-    uniform_bind_group_layout: &BindGroupLayout,
-    format: TextureFormat,
-) -> PathAAPipeline {
-    let shader = compile_module(
+/// The path-AA shader module, built once per device.
+pub(super) fn module(device: &Device) -> wgpu::ShaderModule {
+    compile_module(
         device,
         wgpu::ShaderModuleDescriptor {
             label: Some("kui_path_aa_shader"),
             source: wgpu::ShaderSource::Wgsl(shaders::PATH_AA_SHADER.into()),
         },
-    );
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("kui_path_aa_pipeline_layout"),
-        bind_group_layouts: &[Some(uniform_bind_group_layout)],
-        immediate_size: 0,
-    });
-    let pipeline = build_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::Translucent,
-    );
-    let pipeline_opaque = build_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::Opaque,
-    );
-    let pipeline_no_depth = build_variant(
-        device,
-        &pipeline_layout,
-        &shader,
-        format,
-        PipelineVariant::DepthNoop,
-    );
-    let vertex_buffer = UnifiedRenderer::create_path_aa_vertex_buffer(
-        device,
-        UnifiedRenderer::INITIAL_VERTEX_CAPACITY,
-    );
-
-    PathAAPipeline {
-        pipeline,
-        pipeline_opaque,
-        pipeline_no_depth,
-        vertex_buffer,
-    }
+    )
 }
 
-fn build_variant(
+pub(super) fn pipeline(
     device: &Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,

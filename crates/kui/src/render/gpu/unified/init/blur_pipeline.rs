@@ -1,4 +1,4 @@
-//! Blur + composite pipelines (shared bind group layouts and sampler).
+//! Blur + composite pipelines, their shader module and the blur sampler.
 //!
 //! - `blur_pipeline` runs the Gaussian blur on an offscreen scratch
 //!   texture; the scratch pass declares no depth attachment, so this
@@ -9,8 +9,7 @@
 //!   blend mode is the premultiplied-alpha composite that puts the
 //!   blurred scratch back over the framebuffer.
 
-use std::sync::Arc;
-use wgpu::{BindGroupLayout, ColorTargetState, Device, RenderPipeline, Sampler, TextureFormat};
+use wgpu::{ColorTargetState, Device, RenderPipeline, Sampler, TextureFormat};
 
 use crate::render::gpu::shaders;
 use crate::render::gpu::unified::depth_state_for_variant;
@@ -19,80 +18,29 @@ use crate::render::gpu::unified::premultiplied_alpha_blend;
 
 use super::compile::{compile_module, compile_pipeline};
 
-pub(super) struct BlurPipelines {
-    pub(super) blur_pipeline: RenderPipeline,
-    pub(super) composite_pipeline: RenderPipeline,
-    /// Depth-noop variant of [`Self::composite_pipeline`] (`Always`
-    /// compare, no depth write). Bound for the group-blur and
-    /// backdrop-blur composite quads (audit E3): `vs_composite` writes
-    /// `position.z = 0.0` — a placeholder, not a `batch_sort` depth
-    /// slot — so the GreaterEqual variant rejected the quad wherever
-    /// any opaque primitive wrote a positive depth this frame, making
-    /// frosted panels vanish over opaque content. Same mechanism as
-    /// the promoted-boundary composite (audit D5).
-    pub(super) composite_pipeline_no_depth: RenderPipeline,
-    pub(super) blur_uniform_bind_group_layout: BindGroupLayout,
-    pub(super) blur_texture_bind_group_layout: BindGroupLayout,
-    pub(super) blur_sampler: Sampler,
-}
-
-pub(super) fn build(device: &Arc<Device>, format: TextureFormat) -> BlurPipelines {
-    let blur_shader = compile_module(
+/// The blur shader module (blur pass and composite), built once per device.
+pub(super) fn module(device: &Device) -> wgpu::ShaderModule {
+    compile_module(
         device,
         wgpu::ShaderModuleDescriptor {
             label: Some("kui_blur_shader"),
             source: wgpu::ShaderSource::Wgsl(shaders::BLUR_SHADER.into()),
         },
-    );
-    let blur_uniform_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui_blur_uniform_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-    let blur_texture_bind_group_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui_blur_texture_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("kui_blur_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(&blur_uniform_bind_group_layout),
-            Some(&blur_texture_bind_group_layout),
-        ],
-        immediate_size: 0,
-    });
-    // Blur runs in a depth-less scratch pass — no depth state.
-    let blur_pipeline = build_pass_pipeline(
+    )
+}
+
+/// The Gaussian blur pass for `format`. It runs in a depth-less scratch
+/// pass, so it declares no depth state and has one variant.
+pub(super) fn blur(
+    device: &Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: TextureFormat,
+) -> RenderPipeline {
+    build_pass_pipeline(
         device,
-        &pipeline_layout,
-        &blur_shader,
+        layout,
+        shader,
         format,
         PassPipelineConfig {
             label: "kui_blur_pipeline",
@@ -101,45 +49,51 @@ pub(super) fn build(device: &Arc<Device>, format: TextureFormat) -> BlurPipeline
             blend: None,
             depth_stencil: None,
         },
-    );
-    // Composite runs in the main pass — must match its depth attachment.
-    // Translucent variant: composites the blurred scratch over the
-    // framebuffer using premultiplied alpha. Retained for callers that
-    // thread a real batch_sort depth into the quad; the blur dispatch
-    // paths bind the depth-noop variant below (audit E3).
-    let composite_pipeline = build_pass_pipeline(
+    )
+}
+
+/// The composite that puts the blurred scratch back over the frame with
+/// premultiplied alpha. It runs in the main pass, so it declares the shared
+/// depth state.
+///
+/// The group-blur and backdrop-blur dispatch paths bind the `DepthNoop`
+/// variant (audit E3): `vs_composite` writes `position.z = 0.0`, a
+/// placeholder rather than a `batch_sort` depth slot, so the `GreaterEqual`
+/// variant rejected the quad wherever an opaque primitive had written a
+/// positive depth that frame, and frosted panels vanished over opaque
+/// content. The `Translucent` variant stays for callers that thread a real
+/// depth into the quad. There is no `Opaque` variant (`PipelineDesc::new`
+/// rejects it).
+pub(super) fn composite(
+    device: &Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: TextureFormat,
+    variant: PipelineVariant,
+) -> RenderPipeline {
+    build_pass_pipeline(
         device,
-        &pipeline_layout,
-        &blur_shader,
+        layout,
+        shader,
         format,
         PassPipelineConfig {
-            label: "kui_blur_composite_pipeline",
+            label: match variant {
+                PipelineVariant::DepthNoop => "kui_blur_composite_pipeline_no_depth",
+                PipelineVariant::Translucent | PipelineVariant::Opaque => {
+                    "kui_blur_composite_pipeline"
+                }
+            },
             vs_entry: "vs_composite",
             fs_entry: "fs_composite",
             blend: Some(premultiplied_alpha_blend()),
-            depth_stencil: Some(depth_state_for_variant(PipelineVariant::Translucent)),
+            depth_stencil: Some(depth_state_for_variant(variant)),
         },
-    );
-    // Audit E3: the composite quad's `position.z` is hard-coded to 0.0
-    // in `vs_composite` — under the GreaterEqual variant it is depth-
-    // rejected against any opaque content drawn this frame. Group-blur
-    // and backdrop-blur composites bind this depth-noop variant
-    // (`Always` compare, no depth write); painter-order dispatch
-    // position carries visibility, exactly like boundary replays.
-    let composite_pipeline_no_depth = build_pass_pipeline(
-        device,
-        &pipeline_layout,
-        &blur_shader,
-        format,
-        PassPipelineConfig {
-            label: "kui_blur_composite_pipeline_no_depth",
-            vs_entry: "vs_composite",
-            fs_entry: "fs_composite",
-            blend: Some(premultiplied_alpha_blend()),
-            depth_stencil: Some(depth_state_for_variant(PipelineVariant::DepthNoop)),
-        },
-    );
-    let blur_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+    )
+}
+
+/// A renderer's blur sampler.
+pub(super) fn sampler(device: &Device) -> Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("kui_blur_sampler"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
         address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -148,16 +102,7 @@ pub(super) fn build(device: &Arc<Device>, format: TextureFormat) -> BlurPipeline
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Nearest,
         ..Default::default()
-    });
-
-    BlurPipelines {
-        blur_pipeline,
-        composite_pipeline,
-        composite_pipeline_no_depth,
-        blur_uniform_bind_group_layout,
-        blur_texture_bind_group_layout,
-        blur_sampler,
-    }
+    })
 }
 
 struct PassPipelineConfig<'a> {

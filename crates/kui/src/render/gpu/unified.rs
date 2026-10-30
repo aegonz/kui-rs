@@ -44,7 +44,8 @@ mod frame_arena_pool;
 mod init;
 mod jobs;
 mod occlusion;
-mod pipeline_variant;
+pub(super) mod pipeline_variant;
+pub(super) mod pipelines;
 mod population_gate;
 mod render_passes;
 mod scratch_textures;
@@ -710,11 +711,13 @@ pub struct UnifiedRenderer {
     /// Bind group layout for the user-side uniforms bound at
     /// `@group(1)` of every user shader.
     shader_user_bind_group_layout: BindGroupLayout,
-    /// Pipelines for registered user shaders, indexed by `ShaderId::raw()`.
-    /// `None` entries mean the shader's flavor is not yet supported (today:
-    /// effect-flavor shaders, which need the scratch-texture path).
-    /// Declares a depth-stencil state to match the main pass.
+    /// Pipelines for registered user shaders, indexed by `ShaderId::raw()`,
+    /// cloned out of the device's pipeline set. Each declares a
+    /// depth-stencil state matching the main pass (paint: `Translucent`,
+    /// effect: `DepthNoop`).
     shader_pipelines: Vec<Option<RenderPipeline>>,
+    /// The device's pipeline set every pipeline above came from.
+    pipelines: Arc<pipelines::PipelineSet>,
     /// Side data for shader-paint primitives captured during tessellation.
     /// Consumed during the main render pass at each
     /// `DrawBatch::ShaderPaint` boundary.
