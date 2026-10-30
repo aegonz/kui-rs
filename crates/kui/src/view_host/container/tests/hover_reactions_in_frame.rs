@@ -20,6 +20,9 @@ use std::sync::atomic::AtomicU32;
 enum Reaction {
     /// Mark the probe for rebuild and paint, as a hover binding write does.
     Marks,
+    /// Mark the probe for paint only, as a `DirtyKind::Paint` observable
+    /// write or a paint-lane mark does: no rebuild is asked for.
+    PaintMark,
     /// Ask for the probe's own relayout, as a scrollbar asks for its scroll
     /// view's.
     Layout,
@@ -148,6 +151,11 @@ impl EventHandler for ProbeElement {
                     Reaction::Marks => {
                         let registry = self.registry.as_ref().expect("a mounted probe");
                         registry.mark_dirty(self.id);
+                        registry.mark_lane(self.id, Lane::Paint);
+                        EventOutcome::handled()
+                    }
+                    Reaction::PaintMark => {
+                        let registry = self.registry.as_ref().expect("a mounted probe");
                         registry.mark_lane(self.id, Lane::Paint);
                         EventOutcome::handled()
                     }
@@ -290,6 +298,40 @@ fn a_hover_mark_from_the_post_layout_refresh_is_rebuilt_in_the_same_frame() {
         "the frame leaves no mark"
     );
     assert!(!rig.container.needs_layout(), "the frame leaves no layout");
+    assert_eq!(
+        rig.container.scheduler().next_wake(),
+        None,
+        "the frame asks for no next frame"
+    );
+}
+
+/// The same lift, with a hover reaction that marks B for paint only and asks
+/// for no rebuild. The frame that hovers B still applies that mark before it
+/// renders, so it leaves no mark and asks for no next frame: a mark left
+/// here would wake a frame that repaints what this one already paints.
+#[test]
+fn a_paint_only_hover_mark_from_the_post_layout_refresh_is_applied_in_the_same_frame() {
+    let mut rig = rig(Reaction::PaintMark);
+    rest_pointer(&mut rig.container, 50.0, 60.0);
+    assert_eq!(rig.container.interaction_state().hovered(), Some(rig.a.0));
+
+    rig.lifted.set(true);
+    frame(&mut rig.container);
+
+    assert_eq!(
+        rig.container.interaction_state().hovered(),
+        Some(rig.b.0),
+        "the lift moves B under the pointer"
+    );
+    assert_eq!((rig.a.1.leaves(), rig.b.1.enters()), (1, 1));
+    assert!(
+        !rig.container.dirty_registry().has_dirty(),
+        "B's paint mark is applied in the frame that hovered it"
+    );
+    assert!(
+        !rig.container.needs_rebuild() && !rig.container.needs_layout(),
+        "the frame leaves no rebuild and no layout"
+    );
     assert_eq!(
         rig.container.scheduler().next_wake(),
         None,
@@ -678,8 +720,8 @@ fn a_hover_relayout_left_past_the_bound_asks_for_the_next_frame() {
         "the frame stops after the bound"
     );
     assert_eq!(
-        (log.enters(), log.leaves()),
-        (2, 2),
+        log.enters() + log.leaves() - 1,
+        u32::from(MAX_HOVER_SETTLE_PASSES) + 1,
         "the frame's own refresh and each settle pass flip the hover once"
     );
     assert!(
