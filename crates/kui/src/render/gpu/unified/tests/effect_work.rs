@@ -551,8 +551,10 @@ fn known_defect_gpu12_an_effect_outside_the_damage_runs_offscreen_passes() {
 
 /// GPU-12, row B (`framework-audit-2026-09-rendering.md:109-115`): a
 /// backdrop blur runs its framebuffer copy, its two blur passes and its
-/// composite once per damage scissor that meets it. Three disjoint
-/// scissors over one backdrop copy and blur it three times.
+/// composite once per damage scissor that meets its batch scissor: its
+/// clip, or, as here, the whole viewport when it is unclipped, so a
+/// scissor that misses an unclipped backdrop still runs them. Three
+/// disjoint scissors over one backdrop copy and blur it three times.
 ///
 /// The row asserts the defect on purpose: it passes while GPU-12
 /// reproduces. A23 fixes it (one backdrop touched by several disjoint
