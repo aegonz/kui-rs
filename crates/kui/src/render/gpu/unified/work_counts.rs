@@ -16,9 +16,11 @@ use super::UnifiedRenderer;
 /// happens and recorded once per frame into [`crate::metrics::FrameMetrics`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderWorkCounts {
-    /// Primitives the CPU tessellated: geometry leaves and the
-    /// static-graphic, backdrop-blur and shader singletons. A group's
-    /// children count; a cache-hit boundary slice's replay does not.
+    /// Primitives handed to the CPU tessellator, whether or not they
+    /// emitted geometry: geometry leaves and the static-graphic,
+    /// backdrop-blur and shader singletons. A group's children count when
+    /// they reach it and the group itself does not; a cache-hit boundary
+    /// slice's replay counts nothing.
     pub tessellated_primitives: u64,
     /// Top-level primitives occlusion dropped. Always 0 on a frame with
     /// boundary slices, where occlusion does not run.

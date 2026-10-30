@@ -108,7 +108,8 @@ pub struct FrameMetrics {
     /// breaking painter's-algorithm correctness — the metric will
     /// approach 1 draw per primitive in those cases.
     pub render_draw_calls: u64,
-    /// Primitives the unified renderer tessellated this frame
+    /// Primitives the unified renderer handed to its tessellator this
+    /// frame, whether or not they emitted geometry
     /// ([`RenderWorkCounts::tessellated_primitives`](crate::render::RenderWorkCounts::tessellated_primitives)).
     pub render_tessellated_primitives: u64,
     /// Top-level primitives the unified renderer's occlusion pass dropped

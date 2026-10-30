@@ -94,7 +94,8 @@ pub struct FrameSample {
     pub shape_invocations: u64,
     /// Text-lock acquisitions this frame.
     pub text_lock_acquisitions: u64,
-    /// Primitives the unified renderer tessellated this frame
+    /// Primitives the unified renderer handed to its tessellator this
+    /// frame, whether or not they emitted geometry
     /// (`FrameMetrics::render_tessellated_primitives`).
     pub tessellated_primitives: u64,
     /// Top-level primitives occlusion dropped this frame

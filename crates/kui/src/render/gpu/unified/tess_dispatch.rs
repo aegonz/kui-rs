@@ -154,9 +154,10 @@ impl UnifiedRenderer {
         batches: &mut Vec<DrawBatch>,
         cache_version: CacheVersion,
     ) {
-        // The three singletons count as tessellated here. Every other leaf
-        // counts in `tessellate_primitive`, and a group's children count
-        // where they land, so a group adds nothing itself.
+        // The three singletons count as tessellated here, before their own
+        // early returns, as a leaf counts whether or not it emits geometry.
+        // Every other leaf counts in `tessellate_primitive`, and a group's
+        // children count where they land, so a group adds nothing itself.
         match primitive {
             Primitive::StaticGraphic(graphic) => {
                 self.frame_work.tessellated_primitives += 1;
