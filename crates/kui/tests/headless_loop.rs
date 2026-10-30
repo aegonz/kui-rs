@@ -412,6 +412,26 @@ fn a_late_scripted_tick_starts_its_frame_when_it_arrives() {
     );
 }
 
+/// A pump covers one slot after a scripted period change too: it ends on
+/// the script's vsyncs, `PERIOD` apart up to the change and twice that
+/// after it.
+#[test]
+fn a_pump_ends_on_the_vsyncs_after_a_scripted_period_change() {
+    let origin = clock_origin();
+    let script = LinkScript::steady(origin, PERIOD, 64).with_period_change(8, PERIOD * 2);
+    let mut h = Headless::with_link(filled_rect(), origin, HeadlessLink::Script(script));
+    let ends: Vec<Duration> = (0..12)
+        .map(|_| {
+            h.pump();
+            h.frame_loop.now() - origin
+        })
+        .collect();
+    let vsyncs: Vec<Duration> = (1..=12_u32)
+        .map(|k| PERIOD * k.min(8) + PERIOD * 2 * k.saturating_sub(8))
+        .collect();
+    assert_eq!(ends, vsyncs);
+}
+
 /// Counts the captures a registry destroys.
 struct Counted(Arc<AtomicUsize>);
 
