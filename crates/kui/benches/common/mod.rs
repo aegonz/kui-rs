@@ -173,12 +173,19 @@ where
 }
 
 /// Untimed, unsampled iterations before the fixed allocation sample. Eight,
-/// not one: two `ElementId`-keyed maps (the layout owner's node map and the
-/// hit-test id-to-path map) grow once under whole-window churn, on an early
-/// pass that varies with the per-process hash seed (as late as the fourth in
-/// measured runs), and other retained state settles only on the second pass.
-/// The sample must start after both, so it holds steady-state work only and
-/// its totals repeat from run to run.
+/// not one: other retained state settles only on the second pass, and the
+/// sample must start after it. The allocation baselines are seeded with
+/// eight (`docs/perf/v2-baseline-seed.md`), so changing it re-seeds them.
+///
+/// Two `ElementId`-keyed maps (the layout owner's node map and the hit-test
+/// id-to-path map) also grow once under whole-window churn. Their hasher is
+/// fixed, so the pass at which they grow depends on the id values alone and
+/// is the same in every run of a given binary. With eight warm-ups it falls
+/// inside the sample for the four churn rows (`table` and `virtual_grid`,
+/// `deep_jump` and `active_scrollbar_drag`): each holds one doubling per map.
+/// Ids come from a process-wide counter, so a change that mints a different
+/// number of ids before or during these benches can move the doubling into
+/// or out of the sample, by exactly two allocations and the doubling's bytes.
 const FIXED_SAMPLE_WARMUP_ITERS: usize = 8;
 
 /// Run a stateful benchmark with untimed setup, eight untimed warm-up
