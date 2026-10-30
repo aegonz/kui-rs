@@ -32,12 +32,13 @@
 //! unparks the thread, whose park then returns at once. A signal raised
 //! while the thread runs leaves a park token behind; `wait` re-checks the
 //! bits after every unpark, so it absorbs that token and returns only when
-//! a reason is pending: no empty iterations. A signal never takes a lock and never blocks, whatever the
-//! waiter is doing (PF-14). The loop drains the bits at the top of each
-//! iteration. The word, its waiter and that protocol are kui-frame's
-//! [`WakeBits`]; this slot names the bits and decides which ones a take
-//! leaves set. kui-frame's loom models check the protocol under every
-//! interleaving (`crates/kui-frame/tests/loom_handoffs.rs`).
+//! a reason is pending: no empty iterations. A signal never takes a lock
+//! and never blocks, whatever the waiter is doing (PF-14). The loop drains
+//! the bits at the top of each iteration. The word, its waiter and that
+//! protocol are kui-frame's [`WakeBits`]; this slot names the bits and
+//! decides which ones a take leaves set. kui-frame's loom models check the
+//! protocol under every interleaving
+//! (`crates/kui-frame/tests/loom_handoffs.rs`).
 //!
 //! The slot also carries values the render thread stores without a wake,
 //! because no decision waits on them: its last render cost
@@ -408,10 +409,12 @@ impl WakeSlot {
     /// thread; never blocks and takes no lock (PF-14).
     ///
     /// A signal whose bits were all pending skips the unpark. That is safe:
-    /// only `signal` sets bits, so the signal that set them unparked after
-    /// its own `fetch_or`, and they stay set until the loop takes them. A
-    /// waiter that saw no bit is therefore unparked by that setter, and one
-    /// that sees a bit returns without parking.
+    /// only `signal` sets bits, and they stay set until the loop takes them.
+    /// The signal that set them either found the UI thread registered and
+    /// unparked it after its own `fetch_or`, or came before the
+    /// registration, which then read them. A waiter that saw no bit is
+    /// therefore unparked by that setter, and one that sees a bit returns
+    /// without parking.
     pub fn signal(&self, reason: WakeReason) {
         // Every call that carries RETRY counts, before the early return, so
         // merged bits still count twice (tests).

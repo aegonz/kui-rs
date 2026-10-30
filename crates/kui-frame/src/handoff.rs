@@ -28,10 +28,12 @@ const REGISTERED: u32 = 1 << 31;
 /// stored before signalling to the waiter, which reads the bit with
 /// `Acquire`. The acquire half, when the signal reads bit 31, makes the
 /// registered waiter's `Thread` visible. `SeqCst` would add nothing: the
-/// pairing needs no order beyond the word's own modification order. A
-/// mutant drops the acquire half.
+/// pairing needs no order beyond the word's own modification order. One
+/// mutant drops the acquire half, another the release half.
 const SIGNAL: Ordering = if cfg!(loom_mutant = "signal_skips_acquire") {
     Ordering::Release
+} else if cfg!(loom_mutant = "signal_skips_release") {
+    Ordering::Acquire
 } else {
     Ordering::AcqRel
 };
@@ -395,7 +397,11 @@ mod tests {
 
     /// How long a parked waiter waits for a signal's unpark before the test
     /// counts it lost. A delivered unpark ends the park at once, so only a
-    /// failing run spends it.
+    /// failing run spends it. The test judges the clock before it reads the
+    /// word again, because a lost unpark leaves the signal's bit set by the
+    /// time the park times out. The price is a wall-clock bound, not a race:
+    /// a signaller descheduled for about the whole bound after its 20 ms
+    /// sleep signals at the deadline or after it, and fails the test too.
     const LOST: Duration = Duration::from_secs(5);
 
     /// The registration bit never reaches a caller. Once a wait has
