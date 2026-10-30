@@ -7,8 +7,12 @@
 //! does the WHAT, in order: fire lanes → clean check → apply geometry →
 //! rebuild → layout → host sync → accessibility → record → publish.
 //!
-//! kui-test, the perf harness and the grep gate adopt `FrameStep` in V2;
-//! until then kui-test hand-mirrors this order (`Harness::pump_timed`).
+//! Headless, the step publishes into a [`CaptureSink`] instead of a render
+//! thread (`FrameStep::headless`, feature `testing`), and
+//! `kui::app::testing::HeadlessLoop` runs it under the window's scheduler
+//! on a manual clock. kui-test moves onto that loop in the test-harness
+//! plan's PRs 2 to 4; until then it hand-mirrors this order
+//! (`Harness::pump_timed`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -108,7 +112,7 @@ pub(crate) enum FramePublisher {
 
 /// A headless frame consumer (`testing`; map D1 (a)).
 ///
-/// It publishes through a [`FrameMailbox`] of its own, as the render
+/// It publishes through a `FrameMailbox` of its own, as the render
 /// thread's producer handle does, and takes the frame at once, as a render
 /// thread with no backlog would, so publication accounting, the rider fold
 /// and the shell pool run production code. It keeps the newest frame,
