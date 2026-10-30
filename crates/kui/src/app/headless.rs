@@ -27,6 +27,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kui_frame::vsync::sanitize_period;
 use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, Lane, LinkScript,
     LinkSink, LinkTick, ManualClock, Produce, SchedulerEvent, ScriptedLink, TickArrival,
@@ -76,7 +77,8 @@ pub enum HeadlessLink {
     Steady(Duration),
     /// kui-frame's scripted link: jitter, late callbacks, skips and period
     /// changes. Its ticks are built up front (`ScriptedLink::new`), so a
-    /// script covers a bounded span.
+    /// script covers a bounded span. A pump ends on the script's nominal
+    /// vsyncs, which follow its period change.
     Script(LinkScript),
 }
 
@@ -84,7 +86,9 @@ impl HeadlessLink {
     /// 120 Hz steady (map D3).
     pub const DEFAULT: Self = Self::Steady(Duration::from_nanos(8_333_333));
 
-    /// The link's nominal period.
+    /// The link's starting period, which the window's scheduler and
+    /// FrameTimings start on. A script's period change reaches the
+    /// scheduler through its ticks.
     #[must_use]
     pub const fn period(&self) -> Duration {
         match self {
@@ -126,11 +130,14 @@ enum Link {
         origin: Instant,
         next: Option<Instant>,
     },
-    /// The script and its nominal grid (for the end of a pump).
+    /// The script and its nominal vsyncs (for the end of a pump): `period`
+    /// apart from `first_vsync`, and from the vsync a period change starts
+    /// at, that change's period apart.
     Script {
         link: ScriptedLink,
         first_vsync: Instant,
         period: Duration,
+        change: Option<(Instant, Duration)>,
     },
 }
 
@@ -200,8 +207,12 @@ impl Link {
             Self::Script {
                 first_vsync,
                 period,
+                change,
                 ..
-            } => grid_after(*first_vsync, *period, now),
+            } => match *change {
+                Some((at, changed)) if now >= at => grid_after(at, changed, now),
+                _ => grid_after(*first_vsync, *period, now),
+            },
         }
     }
 }
@@ -213,6 +224,22 @@ enum Due {
     Work,
     /// Only `RECLAIM`: the registry's next pass over cancelled captures.
     Reclaim,
+}
+
+/// Where a script's vsyncs change period, and the period from there on, as
+/// `ScriptedLink` lays them out: `None` when the script ends before the
+/// change.
+fn script_period_change(script: &LinkScript) -> Option<(Instant, Duration)> {
+    let (vsync, changed) = script.period_change?;
+    if vsync >= script.vsyncs {
+        return None;
+    }
+    let offset = sanitize_period(script.period).as_nanos() * u128::from(vsync);
+    let offset = u64::try_from(offset).expect("a script shorter than 584 years");
+    Some((
+        script.first_vsync + Duration::from_nanos(offset),
+        sanitize_period(changed),
+    ))
 }
 
 /// The first instant of the grid `origin + k * period` (k ≥ 0) after `at`.
@@ -300,7 +327,8 @@ impl HeadlessLoop {
                     Arc::clone(&wake) as Arc<dyn LinkSink>,
                 ),
                 first_vsync: script.first_vsync,
-                period: script.period,
+                period: sanitize_period(script.period),
+                change: script_period_change(&script),
             },
         };
         Self {
