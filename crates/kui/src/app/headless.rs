@@ -9,14 +9,15 @@
 //! (lane requests, state marks), the registrations' next wake, then
 //! `FrameScheduler::step`. A `Produce` runs [`FrameStep::run`] and reports
 //! the stage costs and the completion the window task reports. Input,
-//! geometry and activity take the window task's event paths.
+//! geometry and activity (occlusion included) take the window task's event
+//! paths.
 //!
 //! Not mirrored: the event channel (the caller hands each event over),
 //! devtools, a render thread (no presented feedback, and no render or GPU
 //! cost unless a test notes one on the wake slot), present retries,
-//! occlusion's full-damage path, link-slot accounting (`metrics`), and
-//! deadlines armed on a link thread (the loop wakes itself at a
-//! `WaitUntil` instant).
+//! link-slot accounting and the occlusion record on the window's timings
+//! (`metrics`), and deadlines armed on a link thread (the loop wakes itself
+//! at a `WaitUntil` instant).
 //!
 //! `the_headless_loop_produces_the_window_tasks_frames`
 //! (`crates/kui/tests/headless_loop.rs`) runs one script through this loop
@@ -461,15 +462,28 @@ impl HeadlessLoop {
 
     /// Change the window's activity, as the window task's `set_activity`
     /// does (focus, the OS flags). A change asks for one produce attempt.
+    /// A change of `occluded` is also the window task's `Occluded` arm:
+    /// covering the window drops the input it consumed, and showing it
+    /// again stages a full repaint (its back buffer is stale), which the
+    /// next frame publishes.
     pub fn set_activity(&mut self, activity: ActivityState) {
         self.registry.0.resume_reclaim();
         let changed = activity != self.activity;
+        let occlusion = activity.occluded != self.activity.occluded;
         self.activity = activity;
         self.step.set_activity(activity);
         self.scheduler.observe(SchedulerEvent::Activity(activity));
         if changed {
             self.scheduler
                 .observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Paint)));
+        }
+        if occlusion {
+            if activity.occluded {
+                self.step.clear_consumed_input();
+            } else {
+                self.step.stage_full_damage(FullDamageReason::InitialFrame);
+                self.scheduler.observe(SchedulerEvent::Geometry);
+            }
         }
         self.woken = true;
     }
@@ -774,5 +788,60 @@ impl HeadlessLoop {
             key,
             ..self.activity
         });
+    }
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use std::time::Instant;
+
+    use kui_frame::ActivityState;
+
+    use super::{HeadlessConfig, HeadlessLink, HeadlessLoop};
+    use crate::app::wake::WakeSlot;
+    use crate::component::{AnyView, RectView};
+    use crate::layout::Size;
+    use crate::style::Color;
+
+    /// Covering the window drops the input it consumed before, as the
+    /// window task's `Occluded` arm does: the span must not reach the frame
+    /// that shows the window again, whose latency would then include the
+    /// time the window was covered.
+    #[test]
+    fn occlusion_drops_the_consumed_input_span() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let start = {
+            let _ = kui_frame::timings::timing_epoch();
+            Instant::now()
+        };
+        let mut frame_loop = HeadlessLoop::new(
+            HeadlessConfig {
+                size: Size::new(400.0, 300.0),
+                link: HeadlessLink::DEFAULT,
+                start,
+                runtime: runtime.handle().clone(),
+                wake: WakeSlot::new(),
+                environment: None,
+                text_measurer: None,
+            },
+            Box::new(|| -> Box<dyn AnyView> { Box::new(RectView::filled(Color::WHITE)) }),
+        );
+        frame_loop.pump(|_| {});
+        // An input that asked for a frame, consumed while the window shows.
+        let now = frame_loop.now();
+        frame_loop.step.note_input(now, now, false);
+        assert!(!frame_loop.step.pending_input.is_empty());
+        let shown = frame_loop.activity();
+        frame_loop.set_activity(ActivityState {
+            occluded: true,
+            ..shown
+        });
+        assert!(
+            frame_loop.step.pending_input.is_empty(),
+            "occlusion dropped the consumed input"
+        );
     }
 }
