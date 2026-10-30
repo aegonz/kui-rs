@@ -12,6 +12,8 @@
 //!   lane in each (STATE-13's probe).
 //! - The rebuild observer sees a frame's marks before its rebuild drains
 //!   them.
+//! - An occluded loop publishes nothing, and showing it again publishes
+//!   one full-damage frame.
 //! - An idle loop drains a cancellation backlog at one instant, one
 //!   reclaim pass per 256 captures, with no frame; a wake bit no iteration
 //!   takes is a spin.
@@ -42,8 +44,8 @@ use kui::style::Color;
 use kui::view_host::ViewFactory;
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{
-    Activity, Clock, ControlFlow, Decision, FrameKind, LATCH_RESERVE, Lane, LinkTick, ManualClock,
-    StageBudgets,
+    Activity, ActivityState, Clock, ControlFlow, Decision, FrameKind, LATCH_RESERVE, Lane,
+    LinkTick, ManualClock, StageBudgets,
 };
 
 /// 120 Hz (map D3).
@@ -288,6 +290,44 @@ fn the_rebuild_observer_sees_marks_before_the_rebuild_drains_them() {
         !h.frame_loop.container().dirty_registry().is_dirty(marked),
         "the frame's rebuild drained it"
     );
+}
+
+/// An occluded window publishes nothing, and showing it again publishes one
+/// frame that repaints it whole, as the window task's `Occluded` arm does:
+/// the swap chain's back buffer is stale, though nothing in the tree
+/// changed.
+#[test]
+fn an_unoccluded_window_publishes_one_full_damage_frame() {
+    let mut h = Headless::start(filled_rect(), clock_origin());
+    h.settle_start();
+    let shown = h.frame_loop.activity();
+    h.frame_loop.set_activity(ActivityState {
+        occluded: true,
+        ..shown
+    });
+    h.pump_n(4);
+    assert!(
+        h.published().is_empty(),
+        "an occluded window publishes nothing: {:?}",
+        h.frame_loop.produced()
+    );
+    h.frame_loop.clear_produced();
+    h.frame_loop.set_activity(shown);
+    h.pump();
+    assert_eq!(
+        h.published().len(),
+        1,
+        "showing the window publishes one frame: {:?}",
+        h.frame_loop.produced()
+    );
+    let frame = h.frame_loop.frame().expect("the frame just published");
+    assert_eq!(
+        frame.force_full_damage,
+        Some(FullDamageReason::InitialFrame),
+        "it repaints the stale back buffer whole"
+    );
+    h.pump_n(4);
+    assert_eq!(h.published().len(), 1, "{:?}", h.frame_loop.produced());
 }
 
 /// Counts the captures a registry destroys.
