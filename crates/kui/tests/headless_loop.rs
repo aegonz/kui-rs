@@ -12,6 +12,7 @@
 //!   lane in each (STATE-13's probe).
 //! - The rebuild observer sees a frame's marks before its rebuild drains
 //!   them.
+//! - A loop whose clock starts before the FrameTimings epoch is refused.
 //! - Parity: one script through `LoopHarness` (the real window task) and
 //!   through `HeadlessLoop` produces the same steps. Only the instant of a
 //!   step placed at the latch may differ: the counting presenter reports a
@@ -50,6 +51,13 @@ fn size() -> Size {
 
 fn filled_rect() -> ViewFactory {
     Box::new(|| -> Box<dyn AnyView> { Box::new(RectView::filled(Color::WHITE)) })
+}
+
+/// The wall clock's reading, taken after the FrameTimings epoch is pinned:
+/// a loop's clock must not start before it (`HeadlessLoop::new`).
+fn clock_origin() -> Instant {
+    let _ = kui_frame::timings::timing_epoch();
+    Instant::now()
 }
 
 /// A headless loop on its own current-thread runtime. The loop is declared
@@ -113,7 +121,7 @@ impl Headless {
 
 #[test]
 fn a_capture_step_publishes_what_the_render_thread_would() {
-    let mut h = Headless::start(filled_rect(), Instant::now());
+    let mut h = Headless::start(filled_rect(), clock_origin());
     h.pump();
     let frame = h
         .frame_loop
@@ -139,7 +147,7 @@ fn a_capture_step_publishes_what_the_render_thread_would() {
 
 #[test]
 fn a_static_tree_publishes_nothing_over_sixty_slots_and_stops_its_link() {
-    let mut h = Headless::start(filled_rect(), Instant::now());
+    let mut h = Headless::start(filled_rect(), clock_origin());
     // The scheduler starts with the link wanted (`link_active: true`, and
     // `window_scheduler` observes `Geometry`), so the initial frame's
     // decision starts the link; the idle slots below must stop it.
@@ -166,7 +174,7 @@ fn a_static_tree_publishes_nothing_over_sixty_slots_and_stops_its_link() {
 
 #[test]
 fn a_lane_request_produces_one_content_frame_inside_its_slot() {
-    let mut h = Headless::start(filled_rect(), Instant::now());
+    let mut h = Headless::start(filled_rect(), clock_origin());
     h.settle_start();
     // Each pump ends on a vsync.
     let slot_start = h.frame_loop.now();
@@ -184,7 +192,7 @@ fn a_lane_request_produces_one_content_frame_inside_its_slot() {
 
 #[test]
 fn a_request_wakes_an_idle_loop_at_once() {
-    let mut h = Headless::start(filled_rect(), Instant::now());
+    let mut h = Headless::start(filled_rect(), clock_origin());
     h.settle_start();
     h.pump_n(4);
     // Idle: the link stopped and no deadline pending, so only the bit the
@@ -205,7 +213,7 @@ fn a_request_wakes_an_idle_loop_at_once() {
 
 #[test]
 fn an_endless_registration_publishes_one_frame_per_slot() {
-    let mut h = Headless::start(filled_rect(), Instant::now());
+    let mut h = Headless::start(filled_rect(), clock_origin());
     h.settle_start();
     let registration =
         h.frame_loop
@@ -244,7 +252,7 @@ fn an_endless_registration_publishes_one_frame_per_slot() {
 
 #[test]
 fn the_rebuild_observer_sees_marks_before_the_rebuild_drains_them() {
-    let mut h = Headless::start(filled_rect(), Instant::now());
+    let mut h = Headless::start(filled_rect(), clock_origin());
     h.settle_start();
     let seen: Arc<Mutex<Vec<ElementId>>> = Arc::default();
     let sink = Arc::clone(&seen);
@@ -276,6 +284,19 @@ fn the_rebuild_observer_sees_marks_before_the_rebuild_drains_them() {
         !h.frame_loop.container().dirty_registry().is_dirty(marked),
         "the frame's rebuild drained it"
     );
+}
+
+/// Every FrameTimings stamp and input receipt is measured from the
+/// process-wide timing epoch, and `InputSpan::note` (`metrics`) rejects a
+/// receipt before it: a loop whose clock starts earlier is refused when it
+/// is built, not at its first input that asks for a frame.
+#[test]
+#[should_panic(expected = "precedes the FrameTimings epoch")]
+fn a_loop_clock_that_starts_before_the_timing_epoch_is_refused() {
+    let before = kui_frame::timings::timing_epoch()
+        .checked_sub(Duration::from_millis(1))
+        .expect("the epoch is pinned well after boot");
+    let _ = Headless::start(filled_rect(), before);
 }
 
 /// How long the windowed driver waits for the window task (wall clock).
@@ -559,7 +580,7 @@ fn play(target: &mut impl ScriptedLoop, origin: Instant) -> Vec<ProducedFrame> {
 
 #[test]
 fn the_headless_loop_produces_the_window_tasks_frames() {
-    let origin = Instant::now();
+    let origin = clock_origin();
     let windowed = play(&mut Windowed::start(filled_rect(), origin), origin);
     let headless = play(
         &mut HeadlessRun {

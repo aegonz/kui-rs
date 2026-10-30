@@ -89,7 +89,12 @@ pub struct HeadlessConfig {
     pub size: Size,
     /// The window's link.
     pub link: HeadlessLink,
-    /// The clock's start, and the origin of a steady link's grid.
+    /// The clock's start, and the origin of a steady link's grid. It must
+    /// not precede `kui_frame::timings::timing_epoch()`: FrameTimings stamps
+    /// and input receipts are measured from that process-wide epoch, and
+    /// with `metrics` a receipt before it fails `InputSpan::note`'s debug
+    /// assertion. The epoch is pinned on its first read, so a caller reads
+    /// it before it reads the instant it starts from.
     pub start: Instant,
     /// The runtime the container spawns on. The loop enters it around
     /// every iteration and every event, as the window's UI thread does.
@@ -224,6 +229,12 @@ pub struct HeadlessLoop {
 impl HeadlessLoop {
     /// Build the window for `view`. The first iteration produces its first
     /// frame, with the initial geometry, at `config.start`.
+    ///
+    /// # Panics
+    ///
+    /// If `config.start` precedes the FrameTimings epoch
+    /// (`kui_frame::timings::timing_epoch`): the loop's clock would stamp
+    /// frames and inputs before the instant every stamp is measured from.
     #[must_use]
     pub fn new(config: HeadlessConfig, view: ViewFactory) -> Self {
         let HeadlessConfig {
@@ -235,6 +246,12 @@ impl HeadlessLoop {
             environment,
             text_measurer,
         } = config;
+        let epoch = kui_frame::timings::timing_epoch();
+        assert!(
+            start >= epoch,
+            "HeadlessLoop: HeadlessConfig::start {start:?} precedes the FrameTimings epoch \
+             {epoch:?}; read kui_frame::timings::timing_epoch() before the clock it starts from"
+        );
         let clock = Arc::new(ManualClock::new(start));
         let mut container = match environment {
             Some(environment) => ViewContainer::with_environment(
@@ -337,7 +354,9 @@ impl HeadlessLoop {
     }
 
     /// Hand an input event to the window, as the window task's `Input`
-    /// arm does. Its receipt time is the event's own timestamp.
+    /// arm does. Its receipt time is the event's own timestamp: read it
+    /// from the loop's clock ([`Self::now`]), which never precedes the
+    /// FrameTimings epoch, as a window's comes from the wall clock.
     pub fn input(&mut self, event: InputEvent) -> EventOutcome {
         let runtime = self.runtime.clone();
         let _runtime = runtime.enter();
