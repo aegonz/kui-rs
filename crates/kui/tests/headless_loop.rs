@@ -14,6 +14,8 @@
 //!   them.
 //! - An occluded loop publishes nothing, and showing it again publishes
 //!   one full-damage frame.
+//! - A scripted link: a steady script produces the steady link's steps,
+//!   and a late callback starts its frame when it arrives.
 //! - An idle loop drains a cancellation backlog at one instant, one
 //!   reclaim pass per 256 captures, with no frame; a wake bit no iteration
 //!   takes is a spin.
@@ -45,7 +47,7 @@ use kui::view_host::ViewFactory;
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{
     Activity, ActivityState, Clock, ControlFlow, Decision, FrameKind, LATCH_RESERVE, Lane,
-    LinkTick, ManualClock, StageBudgets,
+    LinkScript, LinkTick, ManualClock, StageBudgets,
 };
 
 /// 120 Hz (map D3).
@@ -75,6 +77,10 @@ struct Headless {
 
 impl Headless {
     fn start(view: ViewFactory, start: Instant) -> Self {
+        Self::with_link(view, start, HeadlessLink::Steady(PERIOD))
+    }
+
+    fn with_link(view: ViewFactory, start: Instant, link: HeadlessLink) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -82,7 +88,7 @@ impl Headless {
         let frame_loop = HeadlessLoop::new(
             HeadlessConfig {
                 size: size(),
-                link: HeadlessLink::Steady(PERIOD),
+                link,
                 start,
                 runtime: runtime.handle().clone(),
                 wake: WakeSlot::new(),
@@ -328,6 +334,82 @@ fn an_unoccluded_window_publishes_one_full_damage_frame() {
     );
     h.pump_n(4);
     assert_eq!(h.published().len(), 1, "{:?}", h.frame_loop.produced());
+}
+
+/// Every step a loop on `link` produces from its start: four slots to
+/// settle, twelve with an endless registration, and eight after it is
+/// dropped, which stop the link.
+fn endless_run(origin: Instant, link: HeadlessLink) -> Vec<ProducedFrame> {
+    let mut h = Headless::with_link(filled_rect(), origin, link);
+    h.pump_n(4);
+    let registration =
+        h.frame_loop
+            .binding()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    h.pump_n(12);
+    drop(registration);
+    h.pump_n(8);
+    assert!(!h.frame_loop.link_running(), "idle slots stop the link");
+    h.frame_loop.produced().to_vec()
+}
+
+/// A steady script delivers the steady link's ticks, so a loop on it
+/// produces the same steps: the scripted link starts, delivers its ticks,
+/// ends each pump on its grid and stops as the steady link does.
+#[test]
+fn a_steady_script_produces_the_steady_links_steps() {
+    let origin = clock_origin();
+    let steady = endless_run(origin, HeadlessLink::Steady(PERIOD));
+    let scripted = endless_run(
+        origin,
+        HeadlessLink::Script(LinkScript::steady(origin, PERIOD, 64)),
+    );
+    assert!(
+        steady
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::Animation)
+            .count()
+            >= 11,
+        "the registration animates: {steady:?}"
+    );
+    assert_eq!(scripted, steady);
+}
+
+/// A late scripted callback starts its slot's frame when it arrives: while
+/// a punctual link ticks, a slot waits a quarter period for its tick, and
+/// the loop iterates at the instant the script delivers it, not at the
+/// vsync the tick reports.
+#[test]
+fn a_late_scripted_tick_starts_its_frame_when_it_arrives() {
+    let origin = clock_origin();
+    let late_by = Duration::from_millis(1);
+    // Every second callback (vsyncs 1, 3, 5, ...) arrives 1 ms late.
+    let script = LinkScript {
+        late_every: 2,
+        late_by,
+        ..LinkScript::steady(origin, PERIOD, 64)
+    };
+    let animated: Vec<Duration> = endless_run(origin, HeadlessLink::Script(script))
+        .iter()
+        .filter(|frame| frame.kind == FrameKind::Animation)
+        .map(|frame| {
+            let phase = (frame.at - origin).as_nanos() % PERIOD.as_nanos();
+            Duration::from_nanos(u64::try_from(phase).expect("under one period"))
+        })
+        .collect();
+    assert_eq!(animated.len(), 12, "one frame per slot: {animated:?}");
+    // The registration's first frame restarts the link at V(4). Slot 5
+    // starts at the scheduler's jitter tolerance (250 µs), before its late
+    // tick: the restarted link does not count as ticking yet (kui-frame's
+    // `entry_delay`). From slot 6 on it does, and each frame starts with
+    // its tick: at V(k), or 1 ms late in every odd slot.
+    assert_eq!(
+        animated[2..],
+        [Duration::ZERO, late_by].repeat(5),
+        "{animated:?}"
+    );
 }
 
 /// Counts the captures a registry destroys.
