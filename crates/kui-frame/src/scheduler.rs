@@ -34,7 +34,11 @@
 //!   frame took that one: the OS event time precedes delivery. The successor is
 //!   predicted from that cadence: one smoothed gap after the event, give or
 //!   take three envelopes of its recent jitter, and the window opens no
-//!   later than T after the event, since the pointer may speed up. Under
+//!   later than T after the event, since the pointer may speed up. A
+//!   successor due before the slot begins is pending by then and holds no
+//!   frame, unless the event was stamped before the previous slot and
+//!   another frame took that one: its successor, stamped before this slot,
+//!   is then delivered in it. Under
 //!   LateLatch, while the pointer is faster than the refresh rate (2 or
 //!   more distinct receipts in the previous slot), the slot's frame waits for
 //!   L(k) and takes the newest event; Bypass never late-latches. Content-only
@@ -348,13 +352,17 @@ impl PointerCadence {
     /// while the pointer is `fast`), give or take `JITTER_MARGIN` jitter
     /// envelopes. The window opens no later than T after the event, whatever
     /// the cadence, since the pointer may speed up to the refresh rate; it
-    /// closes one smoothed gap and the margin after it.
+    /// closes one smoothed gap and the margin after it. A successor due
+    /// before `slot` begins is pending before `slot`'s frame produces, so
+    /// it does not count, unless `delivered_late`: then one stamped before
+    /// `slot` begins can still be delivered in it.
     fn successor_may_land(
         &self,
         received: Instant,
         slot: Slot,
         latch: Instant,
         fast: bool,
+        delivered_late: bool,
     ) -> bool {
         let gap = match self.gap {
             Some(gap) if !fast => gap,
@@ -363,7 +371,7 @@ impl PointerCadence {
         let margin = self.jitter * JITTER_MARGIN;
         let earliest = received + gap.saturating_sub(margin).min(slot.period);
         let latest = received + gap + margin;
-        latest >= slot.begin && earliest <= latch
+        (delivered_late || latest >= slot.begin) && earliest <= latch
     }
 }
 
@@ -712,8 +720,33 @@ impl FrameScheduler {
         {
             return false;
         }
-        self.pointer_cadence
-            .successor_may_land(received, slot, latch, fast)
+        self.pointer_cadence.successor_may_land(
+            received,
+            slot,
+            latch,
+            fast,
+            self.stamped_before_a_taken_slot(received, slot),
+        )
+    }
+
+    /// Whether the pointer event received at `received` was stamped before
+    /// the slot ahead of `slot` began, while another frame took that slot.
+    ///
+    /// The OS event time precedes delivery by the OS's dispatch delay, so
+    /// such an event can be delivered into the taken slot after the OS saw
+    /// it in an earlier one, and ride `slot`'s frame. Its successor, due
+    /// about a period after it, is then stamped before `slot` begins but
+    /// delivered after, when `slot`'s frame is the only one that can take
+    /// it: produced at `slot`'s start, that frame would leave it to ride
+    /// the next slot in turn, and a pointer at the refresh rate would stay
+    /// one slot behind. A receipt never lies that far back: an event
+    /// received before the taken slot had a frame by the end of it.
+    fn stamped_before_a_taken_slot(&self, received: Instant, slot: Slot) -> bool {
+        received + slot.period < slot.begin
+            && slot
+                .index
+                .checked_sub(1)
+                .is_some_and(|previous| self.is_consumed(previous))
     }
 
     /// Whether the pointer event received at `received` is in its own slot
@@ -740,12 +773,15 @@ impl FrameScheduler {
     /// pointer: it had an event in the previous `ACTIVE_POINTER_SLOTS`
     /// slots, or its next event may land in `slot` before L(k). That event
     /// then produces at once and fires them in the same frame, instead of
-    /// riding the next slot's.
+    /// riding the next slot's. Its window keeps the lower bound: an idle
+    /// pointer's last event lies ever further before the slot, and every
+    /// slot of an animation is taken, so without it registrations would
+    /// wait for the pointer for good.
     fn paces_registrations(&self, slot: Slot, latch: Instant, fast: bool) -> bool {
         self.pointer_active_in(slot.index)
             || self.pointer_cadence.last.is_some_and(|last| {
                 self.pointer_cadence
-                    .successor_may_land(last, slot, latch, fast)
+                    .successor_may_land(last, slot, latch, fast, false)
             })
     }
 
