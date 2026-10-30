@@ -44,6 +44,9 @@
 //! - `signal_skips_acquire`: a signal sets its bits `Release`, so reading
 //!   bit 31 need not make the waiter's `Thread` visible, and it skips the
 //!   unpark (the wake models deadlock).
+//! - `signal_skips_release`: a signal sets its bits `Acquire`, so a waiter
+//!   that reads them need not see what the signaller stored before it (the
+//!   publication models read the value from before the store).
 //! - `wait_checks_before_registering`: the first wait checks the word as it
 //!   read it before registering, so a signal between that read and the
 //!   registration finds no waiter to unpark, and the waiter parks on its
@@ -51,7 +54,11 @@
 //!   while it unwinds the model, so the other models report only when run
 //!   one at a time (`-- --exact <test_name>`).
 //! - `wait_skips_recheck`: `wait` returns after one park without checking
-//!   the bits again, so a stale park token ends it with nothing set.
+//!   the bits again, so a stale park token ends it with nothing set. At the
+//!   bound above three of the four racing-bits and shutdown models fail;
+//!   `wake_racing_bits_signaller_first` needs `LOOM_MAX_PREEMPTIONS=4`,
+//!   because a signal before the registration does not unpark a running
+//!   waiter, so a stale token there takes one more preemption.
 //! - `signal_always_unparks`: a signal unparks even when its bits were all
 //!   set, so unparks outnumber the bits' clear-to-set transitions (the
 //!   unpark bound of the wake models fails).
@@ -77,6 +84,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use handoff::{SeqWords, WakeBits};
 use loom::sync::Arc;
+use loom::sync::atomic::AtomicU64;
 use loom::thread;
 
 // kui's `WakeReason` bits the wake models signal, and its take policy
@@ -175,7 +183,8 @@ fn transitions(tally: &Tally, wake: &WakeBits, bit: u32) -> usize {
 /// main thread's joins. std's park token leaves a `join` alone.
 #[derive(Clone, Copy, Debug)]
 enum First {
-    /// The main thread is the second signaller and signals first.
+    /// The main thread is a signaller (the second, in a model with two) and
+    /// signals first.
     Signaller,
     /// The main thread only spawns and joins; the UI thread, spawned
     /// first, runs first and parks.
@@ -350,6 +359,72 @@ fn wake_shutdown_survives_take_signaller_first() {
 #[test]
 fn wake_shutdown_survives_take_waiter_first() {
     shutdown(First::Waiter);
+}
+
+/// A publication model: a signaller stores a value, then signals `PAINT`,
+/// and the UI thread, once its take returns the bit, must read that value.
+/// The value is a loom atomic, stored and loaded `Relaxed`, so only the
+/// wake word orders it: the release half of the signal's `fetch_or`, read
+/// by the waiter's acquiring reads of the word.
+///
+/// loom joins the unparker's history into the unparked thread at every
+/// unpark, so a signal that unparks the waiter also publishes through the
+/// unpark. The case this model rests on is a signal before the
+/// registration, which unparks nobody: the waiter reads the bit in its
+/// first read of the word or in its registration, and never parks. There
+/// the `signal_skips_release` mutant lets the load read the value from
+/// before the store.
+///
+/// The word and the value are shared through std's `Arc`, which loom does
+/// not see. Once loom reports a deadlock it has no active thread, and a
+/// loom `Arc` dropped while a model thread unwinds calls into it and aborts
+/// the process, so the other models would not report. In this model the
+/// thread that blocks last in a deadlock still holds the shared state, so
+/// with loom's `Arc` every mutant that deadlocks it would abort the run.
+/// loom tracks no synchronization through std's `Arc`, so it hides no
+/// missing ordering.
+fn publishes(first: First) {
+    loom::model(move || {
+        let wake = std::sync::Arc::new(WakeBits::new());
+        let stored = std::sync::Arc::new(AtomicU64::new(0));
+        let ui = {
+            let (wake, stored) = (std::sync::Arc::clone(&wake), std::sync::Arc::clone(&stored));
+            thread::spawn(move || {
+                wake.wait();
+                assert_eq!(take(&wake), PAINT, "the one signal's bit");
+                assert_eq!(
+                    stored.load(Ordering::Relaxed),
+                    1,
+                    "the waiter that took the bit sees what the signaller stored before it"
+                );
+            })
+        };
+        let signaller = move || {
+            stored.store(1, Ordering::Relaxed);
+            wake.signal(PAINT);
+        };
+        match first {
+            First::Signaller => {
+                signaller();
+                ui.join().expect("ui thread");
+            }
+            First::Waiter => {
+                let signaller = thread::spawn(signaller);
+                ui.join().expect("ui thread");
+                signaller.join().expect("signaller");
+            }
+        }
+    });
+}
+
+#[test]
+fn wake_publishes_stores_signaller_first() {
+    publishes(First::Signaller);
+}
+
+#[test]
+fn wake_publishes_stores_waiter_first() {
+    publishes(First::Waiter);
 }
 
 /// Store `k` of a sequence-lock model: every word derived from `k`, so a
