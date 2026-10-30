@@ -11,12 +11,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use kui::metrics::counters::{FontMatchScans, PipelineCompiles};
 use kui::metrics::{FrameLatencyHistogram, FrameMetrics, PresentSubmissionInterval};
 use kui_perf_schema::{
     AllocTotals, AllocatorMode, AnimationTotals, AppReport, CacheTotals, CaptureIdentity,
-    DeliverySection, Distribution, DriverMode, FrameBoundary, FrameTimingsSection, Instrumentation,
-    Metric, NotCapturedReason, RunConditions, SCHEMA_VERSION, TextCounters,
-    calibration_id_from_env, write_json_atomic,
+    CompileCounts, DeliverySection, Distribution, DriverMode, FrameBoundary, FrameTimingsSection,
+    Instrumentation, Metric, NotCapturedReason, RunConditions, SCHEMA_VERSION, StartupStamp,
+    StartupTimeline, TextCounters, calibration_id_from_env, write_json_atomic,
 };
 
 /// One frame's worth of sampled metrics.
@@ -403,6 +404,44 @@ pub fn aggregate_with_present_submission_metrics(
             (false, None) => Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
         },
         frame_timings,
+        compiles: compile_counts_now(),
+        startup: if offscreen {
+            Metric::NotCaptured(NotCapturedReason::OffscreenDriver)
+        } else {
+            startup_timeline_now()
+        },
+    }
+}
+
+/// kui's process totals of shader compiles and font-match scans now.
+fn compile_counts_now() -> CompileCounts {
+    compile_counts(PipelineCompiles::process(), FontMatchScans::process())
+}
+
+/// kui's compile and scan counts as the report's per-class fields.
+const fn compile_counts(compiles: PipelineCompiles, scans: FontMatchScans) -> CompileCounts {
+    CompileCounts {
+        pipeline_compiles_frame_path: compiles.frame_path,
+        pipeline_compiles_worker: compiles.worker,
+        font_match_scans_ui_thread: scans.ui_thread,
+        font_match_scans_render_thread: scans.render_thread,
+        font_match_scans_worker: scans.worker,
+    }
+}
+
+/// The process's startup timeline, or `StageNotStamped` before any stamp.
+fn startup_timeline_now() -> Metric<StartupTimeline> {
+    let stamps: Vec<StartupStamp> = kui::metrics::startup::StartupTimeline::global()
+        .stamped()
+        .map(|(stage, elapsed)| StartupStamp {
+            stage: stage.name().to_owned(),
+            since_start_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        })
+        .collect();
+    if stamps.is_empty() {
+        Metric::NotCaptured(NotCapturedReason::StageNotStamped)
+    } else {
+        Metric::Measured(StartupTimeline { stamps })
     }
 }
 
@@ -1011,5 +1050,161 @@ mod tests {
         let offscreen = FrameSample::from_metrics(0, Duration::ZERO, &counters(7, 3));
         assert_eq!(offscreen.shape_invocations, 7);
         assert_eq!(offscreen.text_lock_acquisitions, 3);
+    }
+
+    #[test]
+    fn an_offscreen_report_has_no_startup_and_carries_compile_totals() {
+        let before = kui::metrics::counters::PipelineCompiles::process();
+        let report = aggregate(
+            &test_context(DriverMode::Offscreen, AllocatorMode::Counting),
+            &samples(),
+        );
+        assert_eq!(
+            report.startup,
+            Metric::NotCaptured(NotCapturedReason::OffscreenDriver)
+        );
+        assert!(report.compiles.pipeline_compiles_worker >= before.worker);
+        assert!(report.compiles.pipeline_compiles_frame_path >= before.frame_path);
+        report.validate().expect("valid offscreen report");
+    }
+
+    #[test]
+    fn a_windowed_report_carries_the_process_startup_timeline() {
+        kui::metrics::startup::StartupTimeline::global()
+            .stamp(kui::metrics::startup::StartupStage::ProcessStart);
+        let report = aggregate_with_present_submission_metrics(
+            &test_context(DriverMode::Windowed, AllocatorMode::NotCounting),
+            &samples(),
+            None,
+            Metric::NotCaptured(NotCapturedReason::NoWindowTask),
+        );
+        let timeline = report.startup.measured().expect("a stamped timeline");
+        assert!(timeline.stamp("process_start").is_some());
+    }
+
+    #[test]
+    fn the_startup_timeline_lists_every_process_stamp_in_nanoseconds() {
+        use kui::metrics::startup::{StartupStage, StartupTimeline};
+        let timeline = StartupTimeline::global();
+        timeline.stamp(StartupStage::ProcessStart);
+        // The origin is set by the time `stamp` returns, so a stamp 3 ms
+        // after a later clock read is at least 3 ms after the origin.
+        timeline.stamp_at(
+            StartupStage::FirstPresent,
+            std::time::Instant::now() + Duration::from_millis(3),
+        );
+        let report = aggregate_with_present_submission_metrics(
+            &test_context(DriverMode::Windowed, AllocatorMode::NotCounting),
+            &samples(),
+            None,
+            Metric::NotCaptured(NotCapturedReason::NoWindowTask),
+        );
+        let reported = report.startup.measured().expect("a stamped timeline");
+        let listed: Vec<(&str, u64)> = reported
+            .stamps
+            .iter()
+            .map(|stamp| (stamp.stage.as_str(), stamp.since_start_ns))
+            .collect();
+        let expected: Vec<(&str, u64)> = timeline
+            .stamped()
+            .map(|(stage, elapsed)| {
+                let nanos = u64::try_from(elapsed.as_nanos()).expect("a startup fits in u64 ns");
+                (stage.name(), nanos)
+            })
+            .collect();
+        assert_eq!(listed, expected);
+        assert!(reported.stamp("first_present").expect("stamped") >= 3_000_000);
+    }
+
+    #[test]
+    fn compile_counts_map_each_thread_class_to_its_own_field() {
+        let counts = compile_counts(
+            PipelineCompiles {
+                frame_path: 1,
+                worker: 2,
+            },
+            FontMatchScans {
+                ui_thread: 3,
+                render_thread: 4,
+                worker: 5,
+            },
+        );
+        assert_eq!(
+            counts,
+            CompileCounts {
+                pipeline_compiles_frame_path: 1,
+                pipeline_compiles_worker: 2,
+                font_match_scans_ui_thread: 3,
+                font_match_scans_render_thread: 4,
+                font_match_scans_worker: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn compile_counts_are_the_process_totals_not_the_calling_threads() {
+        use kui::metrics::counters::FramePath;
+        use kui::style::TextStyle;
+
+        // A text system scans once per style it has not matched yet.
+        fn scan(styles: &[TextStyle]) {
+            let mut system = kui_test::fonts::text_system();
+            for style in styles {
+                let _ = system.create_buffer("scan", style, None);
+            }
+        }
+        let styles = [
+            TextStyle::default(),
+            TextStyle::default().bold(),
+            TextStyle::default().italic(),
+        ];
+        let before = FontMatchScans::process();
+        // One scan on a UI thread, two on a render thread, three on a
+        // worker, and none on this thread.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                FramePath::Ui.mark_current_thread();
+                scan(&styles[..1]);
+            });
+            scope.spawn(|| {
+                FramePath::Render.mark_current_thread();
+                scan(&styles[..2]);
+            });
+            scope.spawn(|| scan(&styles));
+        });
+        let report = aggregate(
+            &test_context(DriverMode::Offscreen, AllocatorMode::Counting),
+            &samples(),
+        );
+        let after = FontMatchScans::process();
+        let counts = report.compiles;
+        for (class, read, earlier, own, later) in [
+            (
+                "ui_thread",
+                counts.font_match_scans_ui_thread,
+                before.ui_thread,
+                1,
+                after.ui_thread,
+            ),
+            (
+                "render_thread",
+                counts.font_match_scans_render_thread,
+                before.render_thread,
+                2,
+                after.render_thread,
+            ),
+            (
+                "worker",
+                counts.font_match_scans_worker,
+                before.worker,
+                3,
+                after.worker,
+            ),
+        ] {
+            assert!(
+                (earlier + own..=later).contains(&read),
+                "{class}: {read} is outside {earlier} + {own} ..= {later}"
+            );
+        }
     }
 }

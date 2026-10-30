@@ -9,7 +9,8 @@ use crate::error::{
 };
 use crate::frame_timings::{FrameTimingsSection, exact_population};
 use crate::identity::{AllocatorMode, CaptureIdentity, FrameBoundary, Instrumentation};
-use crate::metric::{Distribution, Metric};
+use crate::metric::{Distribution, Metric, NotCapturedReason};
+use crate::startup::{CompileCounts, StartupTimeline};
 
 /// Document kind used in `AppReport` errors.
 pub const APP_REPORT_DOCUMENT: &str = "app report";
@@ -178,6 +179,16 @@ pub struct AppReport {
     pub delivery: Metric<DeliverySection>,
     /// The window's FrameTimings over the capture interval.
     pub frame_timings: Metric<FrameTimingsSection>,
+    /// Shader compiles and font-match scans by thread class: the process's
+    /// totals when the report was written (KUI v2 PW1). Reports written
+    /// before PW1 have no such field and read as zeros; `SCHEMA_VERSION`
+    /// does not change.
+    #[serde(default)]
+    pub compiles: CompileCounts,
+    /// The process startup timeline, windowed runs only (PW1). Reports
+    /// written before PW1 read as `not_captured`.
+    #[serde(default = "startup_not_captured")]
+    pub startup: Metric<StartupTimeline>,
 }
 
 impl AppReport {
@@ -234,6 +245,16 @@ impl AppReport {
         }
         self.validate_instrumentation()?;
         self.validate_delivery()?;
+        if let Metric::Measured(timeline) = &self.startup {
+            if self.mode == DriverMode::Offscreen {
+                return Err(SchemaError::invalid(
+                    APP_REPORT_DOCUMENT,
+                    "startup",
+                    "an offscreen run has no process startup to report",
+                ));
+            }
+            timeline.validate(APP_REPORT_DOCUMENT)?;
+        }
         if let Metric::Measured(section) = &self.frame_timings {
             if self.mode == DriverMode::Offscreen {
                 return Err(SchemaError::invalid(
@@ -302,6 +323,11 @@ impl AppReport {
             }
         }
     }
+}
+
+/// The `startup` of a report that has none.
+const fn startup_not_captured() -> Metric<StartupTimeline> {
+    Metric::NotCaptured(NotCapturedReason::StageNotStamped)
 }
 
 /// The internal consistency of a windowed delivery section.
