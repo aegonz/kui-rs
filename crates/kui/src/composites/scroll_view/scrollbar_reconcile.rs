@@ -33,6 +33,9 @@ impl ScrollViewElement {
     /// Ensure scrollbar children exist (or are removed) to match the
     /// current direction / overflow / visibility policy. Called from
     /// `layout()` after `viewport_size` and `content_size` are known.
+    /// Releases a removed bar's hover and drag hold; with no bar left it
+    /// parks the scrollbar visuals at rest, and with a bar left it ticks
+    /// the fade again so the survivor collapses as after a `MouseLeft`.
     pub(super) fn reconcile_scrollbar_children(&mut self, ctx: &mut LayoutCtx) {
         let auto = matches!(self.scrollbar_visibility, ScrollbarVisibility::Auto);
         // Overflow is authoritative per axis. A partially-unbounded two-axis
@@ -92,7 +95,13 @@ impl ScrollViewElement {
         // the bar and a later pass of the same layout restore it before the
         // host checks the session's holder. While the activity still holds
         // the drag, the restored bar (same id) takes it back so the session
-        // survives.
+        // survives. Hover is deliberately not taken back: the built-in
+        // containers make the same overflow decision in every pass (they
+        // probe a scroll axis unbounded, which keeps an existing Auto bar,
+        // or keep its bound between passes), so a remove and restore within
+        // one layout needs a custom container. Under a still pointer such a
+        // container would see the hovered bar collapse until the next
+        // pointer move, since the router sends no fresh enter until then.
         if let ScrollActivity::ScrollbarDrag { axis } = self.activity
             && axis == orientation.axis()
         {
@@ -135,11 +144,14 @@ impl ScrollViewElement {
         {
             *other -= 1;
         }
-        // A removed bar never gets the `MouseLeft` or session end that would
-        // release its hover or drag, so release them here; otherwise the
-        // next bar for this axis mounts held open. The host cancels a drag
-        // session once its holder is gone, and that session's `EndDrag`
-        // returns the activity to idle.
+        // A removed bar never gets its `MouseLeft`, so release its hover
+        // here; otherwise the next bar for this axis mounts held open. A
+        // drag is released anyway: the host ends the session whose holder
+        // is gone, and its `EndDrag` idles the activity at the next layout,
+        // before that layout can mount a bar. Clearing `drag_axis` here only
+        // keeps `shared` consistent inside the removal frame, so a surviving
+        // bar collapses in that frame; `add_scrollbar` hands the drag back
+        // to a bar restored in the same layout.
         let mut shared = self.shared.lock();
         let hovered = shared.hover_axis == Some(axis);
         let dragged = shared.drag_axis == Some(axis);
