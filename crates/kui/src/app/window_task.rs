@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, LATCH_RESERVE, Lane,
-    LinkSink, Produce, SchedulerConfig, SchedulerEvent, VsyncSource,
+    LinkSink, Produce, SchedulerConfig, SchedulerEvent, TickArrival, VsyncSource,
 };
 use winit::window::Window;
 
@@ -66,7 +66,7 @@ use crate::event::{
 use crate::graphics::{Compositor, GpuCostSample, WindowSurface, select_present_mode};
 use crate::layout::Size;
 use crate::metrics::metrics;
-use crate::text::DefaultFontFamily;
+use crate::text::{DefaultFontFamily, TextMeasurer};
 use crate::view_host::ViewContainer;
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
@@ -275,12 +275,49 @@ pub struct WindowTask {
 }
 
 /// Owns the binding until every other window-task field has dropped.
-struct RegistryShutdownGuard(Arc<crate::scheduler::SchedulerBinding>);
+pub(super) struct RegistryShutdownGuard(pub(super) Arc<crate::scheduler::SchedulerBinding>);
 
 impl Drop for RegistryShutdownGuard {
     fn drop(&mut self) {
         // No caller locks are held, and the container has already unmounted.
         self.0.shutdown();
+    }
+}
+
+/// The scheduler a window runs, active and with its initial geometry
+/// pending, so the first iteration produces the first frame. The window
+/// task and the headless loop (`testing`) build theirs here.
+pub(super) fn window_scheduler(period: Duration, tick_arrival: TickArrival) -> FrameScheduler {
+    let mut scheduler = FrameScheduler::new(SchedulerConfig {
+        period,
+        idle_slots_before_stop: 2,
+        latch_reserve: LATCH_RESERVE,
+        pipelining: false,
+    });
+    // A CVDisplayLink's ticks arrive 0.50 to 0.74 T after their vsync,
+    // so its window starts each slot at its vsync instead of waiting a
+    // quarter period for a tick that cannot come in time.
+    scheduler.set_tick_arrival(tick_arrival);
+    scheduler.observe(SchedulerEvent::Activity(ActivityState::ACTIVE));
+    scheduler.observe(SchedulerEvent::Geometry);
+    scheduler
+}
+
+/// Install what every window's environment carries: the text measurer the
+/// window shapes with, and the app's default font family. A window and the
+/// headless loop share it (QA-07).
+pub(super) fn install_window_environment(
+    container: &mut ViewContainer,
+    text_measurer: Option<TextMeasurer>,
+    default_font_family: Option<String>,
+) {
+    if let Some(text_measurer) = text_measurer {
+        container.environment_mut().insert(text_measurer);
+    }
+    if let Some(family) = default_font_family {
+        container
+            .environment_mut()
+            .insert(DefaultFontFamily::new(family));
     }
 }
 
@@ -334,12 +371,11 @@ impl WindowTask {
         // Inject the TextMeasurer into the environment for text layout, and
         // the default font family if set.
         let text_measurer = surface.text_measurer();
-        container.environment_mut().insert(text_measurer.clone());
-        if let Some(family) = default_font_family {
-            container
-                .environment_mut()
-                .insert(DefaultFontFamily::new(family));
-        }
+        install_window_environment(
+            &mut container,
+            Some(text_measurer.clone()),
+            default_font_family,
+        );
         let compositor = Compositor::new(surface, size, text_measurer);
         // Capture the surface's advertised present modes before the
         // compositor moves to the render thread — the UI thread can no
@@ -393,19 +429,8 @@ impl WindowTask {
     /// first frame.
     pub(crate) fn from_parts(parts: WindowTaskParts) -> Self {
         let low_latency = parts.latency_profile.low_latency_present_mode();
-        let mut scheduler = FrameScheduler::new(SchedulerConfig {
-            period: parts.period,
-            idle_slots_before_stop: 2,
-            latch_reserve: LATCH_RESERVE,
-            pipelining: false,
-        });
-        // A CVDisplayLink's ticks arrive 0.50 to 0.74 T after their vsync,
-        // so its window starts each slot at its vsync instead of waiting a
-        // quarter period for a tick that cannot come in time.
-        scheduler.set_tick_arrival(parts.link.tick_arrival());
+        let scheduler = window_scheduler(parts.period, parts.link.tick_arrival());
         let activity = ActivityState::ACTIVE;
-        scheduler.observe(SchedulerEvent::Activity(activity));
-        scheduler.observe(SchedulerEvent::Geometry);
         let registry_shutdown = RegistryShutdownGuard(Arc::clone(parts.container.scheduler()));
         let step = FrameStep::new(FrameStepParts {
             id: parts.id,
@@ -1294,7 +1319,7 @@ impl WindowTask {
 }
 
 /// Whether an input outcome needs a produced frame.
-fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
+pub(super) fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
     outcome.needs_redraw()
         || outcome.needs_accessibility()
         || outcome.is_capture_request()
@@ -1317,7 +1342,11 @@ const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
 /// - A stale ring (four polls without a sample while a sentinel waits):
 ///   the GPU budget, since the GPU is behind.
 /// - Nothing measured: [`UNMEASURED_GPU_COST`], never above the budget.
-fn gpu_stage_cost(sample: GpuCostSample, budget: Duration, period: Duration) -> Duration {
+pub(super) fn gpu_stage_cost(
+    sample: GpuCostSample,
+    budget: Duration,
+    period: Duration,
+) -> Duration {
     match sample {
         GpuCostSample::Fresh(cost) => cost.min(period),
         GpuCostSample::Stale => budget,

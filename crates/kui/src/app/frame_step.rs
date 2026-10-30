@@ -103,10 +103,6 @@ pub(crate) enum FramePublisher {
     Render(RenderThread),
     /// A headless capture (`testing`).
     #[cfg(feature = "testing")]
-    #[expect(
-        dead_code,
-        reason = "FrameStep::headless is the only constructor, and it is not in this build"
-    )]
     Capture(CaptureSink),
 }
 
@@ -134,10 +130,6 @@ pub struct CaptureSink {
 impl CaptureSink {
     /// A sink that commits each frame's FrameTimings record into `timings`.
     #[cfg(feature = "metrics")]
-    #[expect(
-        dead_code,
-        reason = "FrameStep::headless is the only caller, and it is not in this build"
-    )]
     pub(crate) fn observing(timings: Arc<crate::metrics::WindowTimings>) -> Self {
         Self {
             timings: Some(timings),
@@ -805,6 +797,77 @@ impl FrameStep {
     }
 }
 
+#[cfg(feature = "testing")]
+impl FrameStep {
+    /// A step for a window with no render thread, no winit window and no
+    /// main thread: frames publish into a [`CaptureSink`], winit calls go
+    /// to a null host, and main-thread commands fail as `Closed`, which the
+    /// step reads as a host that reads nothing. `period` seeds the window's
+    /// FrameTimings (`metrics`). kui-test and the canary tiers drive it
+    /// through [`HeadlessLoop`](super::testing::HeadlessLoop).
+    #[must_use]
+    pub fn headless(
+        container: ViewContainer,
+        size: Size,
+        period: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let session_id = WindowSessionId::next();
+        // The receiver rides the dropped tuple: every command send fails.
+        let crate::event::ControlChannelsTx { command_tx, .. } =
+            crate::event::create_control_channels(Arc::new(crate::event::wake_queue::NoHost)).0;
+        #[cfg(feature = "metrics")]
+        let timings = Arc::new(crate::metrics::WindowTimings::new(
+            session_id,
+            period,
+            crate::metrics::DEFAULT_FRAME_TIMINGS_CAPACITY,
+        ));
+        #[cfg(feature = "metrics")]
+        let sink = CaptureSink::observing(Arc::clone(&timings));
+        #[cfg(not(feature = "metrics"))]
+        let sink = {
+            let _ = period;
+            CaptureSink::default()
+        };
+        Self::new(FrameStepParts {
+            id: WindowId::next(),
+            session_id,
+            host: Arc::new(NullHost),
+            publisher: FramePublisher::Capture(sink),
+            container,
+            command_tx,
+            size,
+            clock,
+            #[cfg(feature = "metrics")]
+            timings,
+        })
+    }
+
+    /// The capture sink of a step built by [`Self::headless`].
+    #[must_use]
+    pub const fn captured(&self) -> Option<&CaptureSink> {
+        match &self.publisher {
+            FramePublisher::Capture(sink) => Some(sink),
+            FramePublisher::Render(_) => None,
+        }
+    }
+
+    /// The lanes the last [`Self::run`] fired, also for a clean step.
+    #[must_use]
+    pub const fn last_fired(&self) -> FrameDemand {
+        self.last_fired
+    }
+
+    /// Call `observer` with the window's dirty registry before each
+    /// produced frame's rebuild drains it.
+    pub fn set_rebuild_observer(
+        &mut self,
+        observer: impl FnMut(&crate::reactive::DirtyRegistry) + Send + 'static,
+    ) {
+        self.rebuild_observer = Some(Box::new(observer));
+    }
+}
+
 /// Pick the standalone full-damage cause to ride a snapshot. A resize
 /// already forces full damage on the render thread, so a standalone cause is
 /// suppressed when geometry rides the same frame.
@@ -975,6 +1038,124 @@ mod tests {
         assert!(
             sink.take_shell().is_none(),
             "the newest frame is kept, not recycled"
+        );
+    }
+
+    /// A headless step publishes each frame it produces into its own
+    /// capture sink, riders included, reports the lanes every run fired,
+    /// a clean one too, and calls its rebuild observer once per produced
+    /// frame. The window's scheduler asks for the first frame on its first
+    /// step.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_headless_step_captures_each_frame_it_produces() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use kui_frame::{Decision, FrameKind, LATCH_RESERVE, ManualClock, SlotIndex, TickArrival};
+
+        use super::super::wake::WakeSlot;
+        use super::super::window_task::window_scheduler;
+
+        const PERIOD: Duration = Duration::from_nanos(8_333_333);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let container = ViewContainer::new(
+            Box::new(|| Box::new(crate::component::Empty) as Box<dyn crate::component::AnyView>),
+            runtime.handle().clone(),
+            WakeSlot::new(),
+        );
+        let start = Instant::now();
+        let clock = Arc::new(ManualClock::new(start));
+        let size = Size::new(200.0, 100.0);
+        let mut step = FrameStep::headless(
+            container,
+            size,
+            PERIOD,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let rebuilds = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&rebuilds);
+        step.set_rebuild_observer(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+        let Decision::Produce(first) = scheduler.step(start) else {
+            panic!("the window's scheduler asks for the first frame on its first step");
+        };
+        assert_eq!(
+            (first.info.kind, first.info.period),
+            (FrameKind::Initial, PERIOD),
+            "the window's initial frame, on the window's period"
+        );
+        assert!(matches!(
+            step.run(&first, start),
+            StepOutcome::Published { frame_id: 1, .. }
+        ));
+        let frame = step
+            .captured()
+            .and_then(CaptureSink::latest)
+            .expect("the first frame is captured");
+        assert_eq!(frame.viewport, size);
+        assert_eq!(
+            frame.pending_geometry.map(|pending| pending.damage_reason),
+            Some(FullDamageReason::InitialFrame),
+            "the initial geometry rides the first frame"
+        );
+        assert!(step.last_fired().is_empty(), "nothing fired: {first:?}");
+        assert_eq!(rebuilds.load(Ordering::Relaxed), 1);
+
+        // The next slots, labelled as the scheduler labels content frames.
+        let slot = |k: u32| {
+            let begin = first.info.begin + PERIOD * k;
+            clock.set(begin);
+            let mut produce = first;
+            produce.info.slot = SlotIndex(first.info.slot.0 + u64::from(k));
+            produce.info.begin = begin;
+            produce.info.now = begin;
+            produce.info.target = begin + PERIOD;
+            produce.info.deadline = begin + PERIOD - LATCH_RESERVE;
+            produce.info.kind = FrameKind::Content;
+            produce
+        };
+        step.container.scheduler().request_frame(Lane::Paint);
+        let second = slot(1);
+        assert!(matches!(
+            step.run(&second, second.info.now),
+            StepOutcome::Published { frame_id: 2, .. }
+        ));
+        assert!(
+            step.last_fired().contains(Lane::Paint),
+            "the lane request fired in the second frame"
+        );
+        assert_eq!(rebuilds.load(Ordering::Relaxed), 2);
+        let third = slot(2);
+        assert!(
+            matches!(step.run(&third, third.info.now), StepOutcome::Clean),
+            "nothing was pending"
+        );
+        assert!(
+            step.last_fired().is_empty(),
+            "a clean run reports that it fired nothing"
+        );
+        assert_eq!(
+            rebuilds.load(Ordering::Relaxed),
+            2,
+            "a clean run has no rebuild to observe"
+        );
+        let sink = step.captured().expect("a headless step captures");
+        assert_eq!(sink.published(), 2);
+        assert_eq!(
+            sink.latest().map(|frame| frame.frame_id),
+            Some(2),
+            "a clean run keeps the captured frame"
+        );
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            step.timings.ring().total_committed(),
+            2,
+            "each captured frame's record reaches the window's own timings hub"
         );
     }
 
