@@ -178,14 +178,18 @@ where
 /// eight (`docs/perf/v2-baseline-seed.md`), so changing it re-seeds them.
 ///
 /// Two `ElementId`-keyed maps (the layout owner's node map and the hit-test
-/// id-to-path map) also grow once under whole-window churn. Their hasher is
-/// fixed, so the pass at which they grow depends on the id values alone and
-/// is the same in every run of a given binary. With eight warm-ups it falls
-/// inside the sample for the four churn rows (`table` and `virtual_grid`,
-/// `deep_jump` and `active_scrollbar_drag`): each holds one doubling per map.
-/// Ids come from a process-wide counter, so a change that mints a different
-/// number of ids before or during these benches can move the doubling into
-/// or out of the sample, by exactly two allocations and the doubling's bytes.
+/// id-to-path map) also grow once under whole-window churn, at a pass set by
+/// the id values they see: their hasher is fixed. Ids come from one
+/// process-wide counter, so that pass would otherwise move with whatever
+/// minted ids earlier in the process, and a timed run, a `--test` run and a
+/// filtered run of the same binary would disagree. The four churn rows
+/// (`table` and `virtual_grid`, `deep_jump` and `active_scrollbar_drag`)
+/// therefore start their ids at a fixed value
+/// (`ElementId::advance_unique_ids_to`), which fixes the pass in every mode.
+/// With eight warm-ups it falls inside the sample for all four, so each
+/// holds one doubling per map. A change to the ids those rows mint can move
+/// it into or out of the sample, by exactly two allocations and the
+/// doubling's bytes.
 const FIXED_SAMPLE_WARMUP_ITERS: usize = 8;
 
 /// Run a stateful benchmark with untimed setup, eight untimed warm-up

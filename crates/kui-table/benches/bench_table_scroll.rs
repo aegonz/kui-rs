@@ -47,6 +47,13 @@ const VIEWPORT: Size = Size::new(800.0, 600.0);
 const ALLOCATION_SAMPLE_ITERS: u64 = 128;
 const DEFAULT_SCROLLBAR_THUMB_EXTENT: f32 = 24.0;
 const COLUMN_PROJECTION_OVERSCAN_CELLS: u64 = 4;
+/// First ids of the two whole-window churn rows, far above anything the
+/// process mints before them, so each row mints the same ids in a timed run,
+/// a `--test` run and a filtered run (see `FIXED_SAMPLE_WARMUP_ITERS` in
+/// `common`). The id counter only moves forward, so the row that runs later
+/// starts higher.
+const ACTIVE_SCROLLBAR_DRAG_FIRST_ID: u64 = 1 << 40;
+const DEEP_JUMP_FIRST_ID: u64 = 2 << 40;
 
 struct TableBenchHarness {
     harness: Harness,
@@ -1079,6 +1086,7 @@ fn bench_table_scroll(criterion: &mut Criterion) {
     }
 
     group.bench_function("active_scrollbar_drag", |bencher| {
+        ElementId::advance_unique_ids_to(ACTIVE_SCROLLBAR_DRAG_FIRST_ID);
         let mut bench = harness(ROWS, COLUMNS, None);
         set_table_position(
             &mut bench.harness,
@@ -1157,6 +1165,7 @@ fn bench_table_scroll(criterion: &mut Criterion) {
     });
 
     group.bench_function("deep_jump", |bencher| {
+        ElementId::advance_unique_ids_to(DEEP_JUMP_FIRST_ID);
         let mut bench = harness(ROWS, COLUMNS, None);
         for _ in 0..64 {
             bench.harness.scroll_settle_once(

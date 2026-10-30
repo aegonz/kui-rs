@@ -14,7 +14,7 @@ use kui::composites::{
     VirtualGridElement,
 };
 use kui::input::{Modifiers, MouseButton, ScrollDelta};
-use kui::interaction::SessionRouting;
+use kui::interaction::{ElementId, SessionRouting};
 use kui::layout::Size;
 use kui::{RectView, ViewContainer, ViewFactory};
 
@@ -33,6 +33,13 @@ const COLUMN_WIDTH: f64 = 80.0;
 const VIEWPORT: Size = Size::new(800.0, 600.0);
 const ALLOCATION_SAMPLE_ITERS: u64 = 128;
 const MAX_METRIC_NODES_PER_FRAME: usize = 64;
+/// First ids of the two whole-window churn rows, far above anything the
+/// process mints before them, so each row mints the same ids in a timed run,
+/// a `--test` run and a filtered run (see `FIXED_SAMPLE_WARMUP_ITERS` in
+/// `common`). The id counter only moves forward, so the row that runs later
+/// starts higher.
+const DEEP_JUMP_FIRST_ID: u64 = 1 << 40;
+const ACTIVE_SCROLLBAR_DRAG_FIRST_ID: u64 = 2 << 40;
 
 fn grid_factory(
     rows: u64,
@@ -324,6 +331,7 @@ fn vertical_scroll(c: &mut Criterion) {
     });
 
     group.bench_function("deep_jump", |b| {
+        ElementId::advance_unique_ids_to(DEEP_JUMP_FIRST_ID);
         let (_runtime, mut container, root_runs, _) =
             container(ROWS, COLUMNS, ScrollbarVisibility::Hidden);
         set_position(&mut container, exact_position(100, 100));
@@ -354,6 +362,7 @@ fn vertical_scroll(c: &mut Criterion) {
     });
 
     group.bench_function("active_scrollbar_drag", |b| {
+        ElementId::advance_unique_ids_to(ACTIVE_SCROLLBAR_DRAG_FIRST_ID);
         let (_runtime, mut container, root_runs, cell_builds) =
             container(ROWS, COLUMNS, ScrollbarVisibility::Always);
         set_position(&mut container, exact_position(250_000_000, 250_000_000));

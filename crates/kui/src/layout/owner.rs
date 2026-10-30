@@ -768,7 +768,11 @@ mod tests {
     /// the same capacity path and grow at the same pass; a hasher seeded per
     /// instance moves the doubling (a realloc plus a full rehash) to
     /// whichever frame the seed picks and makes fixed-sample allocation
-    /// counts nondeterministic.
+    /// counts nondeterministic. `WINDOW` and `PASSES` are tuned so that the
+    /// tombstone rule of std's hash table (hashbrown, which moves with the
+    /// toolchain) produces a second doubling, at pass 9 today; if a
+    /// toolchain upgrade trips the vacuity guard, retune them rather than
+    /// weaken the guard.
     #[test]
     fn whole_window_churn_grows_at_the_same_pass_for_the_same_ids() {
         use crate::alloc_counter::AllocSnapshot;

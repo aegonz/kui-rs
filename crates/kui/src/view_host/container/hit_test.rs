@@ -1595,7 +1595,6 @@ mod id_map_tests {
     use std::hash::BuildHasher;
 
     use super::*;
-    use crate::alloc_counter::AllocSnapshot;
     use crate::app::wake::WakeSlot;
     use crate::component::{AnyView, RectView};
 
@@ -1616,78 +1615,25 @@ mod id_map_tests {
         (runtime, containers)
     }
 
-    /// Whole-window churn through each container's own `id_to_path` map, as
-    /// the routing refresh produces it after a big view swap: the walk
-    /// inserts the new window, then the live census prunes the old one. The
-    /// removal tombstones decide the pass at which the map doubles again, so
-    /// containers fed the same ids must grow at the same pass and take the
-    /// same capacity path. A hasher seeded per container moves that doubling
-    /// to whichever frame the seed picks.
+    /// The routing refresh and every spatial walk look ids up in
+    /// `id_to_path`, and a big view swap churns it, so it must hash an id the
+    /// same way in every container: a hasher seeded per container moves the
+    /// churn doubling to whichever frame the seed picks. How the fixed hasher
+    /// then grows under churn is the layout owner's churn test.
     #[test]
-    fn routing_map_churn_grows_at_the_same_pass_for_the_same_ids() {
-        const WINDOW: u64 = 800;
-        const PASSES: u64 = 24;
-        // Raw ids far above anything the process mints, so every map sees
-        // exactly the same keys.
-        const FIRST_ID: u64 = 1 << 40;
-
-        let window = |pass: u64| {
-            (0..WINDOW).map(move |slot| ElementId::from_raw(FIRST_ID + pass * WINDOW + slot))
-        };
-        let path: Arc<[usize]> = Arc::from([0, 1].as_slice());
-        let (_runtime, mut containers) = containers();
-        // A fixed-key SipHash would pass the checks below too; the map must
+    fn routing_map_hashes_an_id_the_same_in_every_container() {
+        let (_runtime, containers) = containers();
+        // A fixed-key SipHash would pass the check below too; the map must
         // also keep the fast hasher.
         let _: &rustc_hash::FxBuildHasher = containers[0].id_to_path.hasher();
-        let mut live = FxHashSet::default();
-        // Capacity after each pass and the bytes the map allocated while the
-        // window was inserted (the shared path is cloned, never allocated).
-        let paths: Vec<Vec<(usize, usize)>> = containers
-            .iter_mut()
-            .map(|container| {
-                let mut id_to_path = std::mem::take(&mut container.id_to_path);
-                id_to_path.extend(window(0).map(|id| (id, Arc::clone(&path))));
-                (1..=PASSES)
-                    .map(|pass| {
-                        live.clear();
-                        live.extend(window(pass));
-                        let before = AllocSnapshot::current_thread();
-                        for id in window(pass) {
-                            id_to_path.insert(id, Arc::clone(&path));
-                        }
-                        let delta = AllocSnapshot::current_thread().delta_since(before);
-                        id_to_path.retain(|id, _| live.contains(id));
-                        (id_to_path.capacity(), delta.alloc_bytes)
-                    })
-                    .collect()
-            })
-            .collect();
-        let growth_passes: Vec<Vec<usize>> = paths
+        let id = ElementId::from_raw(1 << 40);
+        let hashes: Vec<u64> = containers
             .iter()
-            .map(|path| {
-                (1..)
-                    .zip(path)
-                    .filter(|(_, (_, bytes))| *bytes > 0)
-                    .map(|(pass, _)| pass)
-                    .collect()
-            })
+            .map(|container| container.id_to_path.hasher().hash_one(id))
             .collect();
-
         assert!(
-            growth_passes[0].iter().any(|&pass| pass > 1),
-            "the churn must reach a tombstone-driven doubling after the first \
-             pass, or this test checks nothing: {:?}",
-            growth_passes[0],
-        );
-        assert!(
-            growth_passes
-                .iter()
-                .all(|passes| *passes == growth_passes[0]),
-            "containers fed the same ids grew at different passes: {growth_passes:?}",
-        );
-        assert!(
-            paths.iter().all(|path| *path == paths[0]),
-            "containers fed the same ids took different capacity paths",
+            hashes.iter().all(|hash| *hash == hashes[0]),
+            "containers hashed the same id differently: {hashes:?}",
         );
     }
 
