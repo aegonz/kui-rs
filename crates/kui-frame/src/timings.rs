@@ -202,9 +202,10 @@ pub enum PresentedSource {
     DrawablePresentedTime,
 }
 
-/// Latency from the newest and the oldest input a frame consumed, each
-/// measured from the input's event time (`EventTimestamp::instant`): the
-/// OS event time the host stamped, or the receive time for input without
+/// Latency from the newest and the oldest input a frame consumed.
+///
+/// Each is measured from the input's event time (`EventTimestamp::instant`):
+/// the OS event time the host stamped, or the receive time for input without
 /// one the host could trust (a focus change, a file drop, injected or
 /// accessibility input, any platform but macOS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
