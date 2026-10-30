@@ -452,6 +452,9 @@ mod tests {
     #[test]
     fn the_cold_tier_gates_on_the_worst_process() {
         let identity = offscreen_app().identity;
+        // Each count peaks at its own value, and two of them in a process
+        // that is not the slowest, so a maximum taken from the wrong field
+        // or from the worst process alone fails.
         let samples: Vec<ColdSample> = [4_000_000, 9_000_000, 5_000_000]
             .into_iter()
             .map(|total_ns| ColdSample {
@@ -459,10 +462,10 @@ mod tests {
                 ui_ns: total_ns / 2,
                 render_ns: total_ns / 2,
                 total_ns,
-                frame_path_compiles: 0,
+                frame_path_compiles: u64::from(total_ns == 4_000_000) * 3,
                 worker_compiles: total_ns / 1_000_000,
                 ui_thread_scans: u64::from(total_ns == 9_000_000),
-                render_thread_scans: 0,
+                render_thread_scans: u64::from(total_ns == 5_000_000) * 2,
             })
             .collect();
         let report = ColdTierReport::from_samples(
@@ -477,10 +480,10 @@ mod tests {
         assert_eq!(
             report.counts,
             ColdCountMaxima {
-                frame_path_compiles: 0,
+                frame_path_compiles: 3,
                 worker_compiles: 9,
                 ui_thread_scans: 1,
-                render_thread_scans: 0,
+                render_thread_scans: 2,
             }
         );
         let json = serde_json::to_string(&report).expect("serialize");
