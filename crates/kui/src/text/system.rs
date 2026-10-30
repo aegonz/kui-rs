@@ -9,6 +9,7 @@ use cosmic_text::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::match_ledger::FontMatchLedger;
 use crate::layout::{Align, Align2, Rect, Size};
 use crate::style::{FontStyle, FontWeight, TextOverflow, TextShaping, TextStyle};
 use crate::text::ShapedTextCache;
@@ -25,6 +26,9 @@ pub struct FontId(pub(crate) usize);
 /// for KUI's text rendering needs.
 pub struct TextSystem {
     font_system: CosmicFontSystem,
+    /// The styles `font_system` has matched (PW1's scan counter; PW4's
+    /// fork replaces it).
+    match_ledger: FontMatchLedger,
     /// The shaped-text cache every measurer and renderer over this system
     /// shares: layout, damage, atlas preparation and tessellation look up
     /// one `TextKey` here. Its generation is the font-db version.
@@ -37,6 +41,7 @@ impl TextSystem {
         let font_system = CosmicFontSystem::new();
         Self {
             font_system,
+            match_ledger: FontMatchLedger::default(),
             shaped_text_cache: Arc::new(ShapedTextCache::new()),
         }
     }
@@ -98,6 +103,7 @@ impl TextSystem {
 
         Self {
             font_system,
+            match_ledger: FontMatchLedger::default(),
             shaped_text_cache: Arc::new(ShapedTextCache::new()),
         }
     }
@@ -117,6 +123,9 @@ impl TextSystem {
             .font_system
             .db_mut()
             .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(data.to_vec())));
+        // `db_mut()` cleared cosmic's match cache, whether or not a face
+        // loaded.
+        self.match_ledger.clear();
         let count = ids.len();
         if count > 0 {
             // A new face can change which fallback resolves for any cached
@@ -156,6 +165,7 @@ impl TextSystem {
         style: &TextStyle,
         max_width: Option<f32>,
     ) -> TextBuffer {
+        self.match_ledger.observe(style);
         TextBuffer::new(&mut self.font_system, text, style, max_width)
     }
 }
@@ -1276,6 +1286,58 @@ mod tests {
 
         // Both should be consistent (either both Some or both None)
         assert_eq!(first.is_some(), last.is_some());
+    }
+
+    /// The deterministic face kui-test bundles, so this test scans one face
+    /// rather than the host's system fonts.
+    const TUFFY: &[u8] = include_bytes!("../../../kui-test/fonts/Tuffy.ttf");
+
+    /// PW1: shaping in a style the text system has not matched counts one
+    /// scan; a font load clears cosmic's match cache, so the next shape in
+    /// any style scans again.
+    #[test]
+    fn a_new_style_counts_one_scan_and_a_font_load_resets_it() {
+        use crate::metrics::counters::FontMatchScans;
+        let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
+        let mut scans = |text: &str, style: &TextStyle| {
+            let before = FontMatchScans::this_thread();
+            let _ = system.create_buffer(text, style, None);
+            FontMatchScans::this_thread().since(before).total()
+        };
+        assert_eq!(scans("first", &TextStyle::default()), 1);
+        assert_eq!(scans("second", &TextStyle::default()), 0);
+        assert_eq!(scans("bold", &TextStyle::default().bold()), 1);
+        assert_eq!(scans("bold again", &TextStyle::default().bold()), 0);
+        assert!(system.load_font(TUFFY) > 0);
+        let before = FontMatchScans::this_thread();
+        let _ = system.create_buffer("after a load", &TextStyle::default(), None);
+        assert_eq!(FontMatchScans::this_thread().since(before).total(), 1);
+    }
+
+    /// `db_mut()` clears cosmic's match cache even when the bytes hold no
+    /// face, so a load that finds none resets the ledger too. cosmic's
+    /// cached match list is an `Arc`, so a new one after the load proves
+    /// cosmic matched the style again.
+    #[test]
+    fn a_font_load_that_finds_no_face_still_resets_the_match_cache() {
+        use crate::metrics::counters::FontMatchScans;
+        let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
+        let style = TextStyle::default();
+        let _ = system.create_buffer("first", &style, None);
+        let matched = system
+            .cosmic_font_system_mut()
+            .get_font_matches(&text_style_to_attrs(&style));
+        assert_eq!(system.load_font(b"not a font"), 0);
+        let before = FontMatchScans::this_thread();
+        let _ = system.create_buffer("after a load that found no face", &style, None);
+        assert_eq!(FontMatchScans::this_thread().since(before).total(), 1);
+        let rematched = system
+            .cosmic_font_system_mut()
+            .get_font_matches(&text_style_to_attrs(&style));
+        assert!(
+            !Arc::ptr_eq(&matched, &rematched),
+            "cosmic matched the style again"
+        );
     }
 }
 
