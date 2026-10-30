@@ -26,7 +26,9 @@ pub struct RenderWorkCounts {
     /// Effect source fills: a framebuffer copy for a backdrop blur, or an
     /// offscreen render of a blur job's or shader effect's subtree. Blur
     /// jobs come from blur groups and from vector-supersample and
-    /// compositing groups (radius 0, same path).
+    /// compositing groups (radius 0, same path). A backdrop blur copies
+    /// and blurs again for each composite it draws, so once per damage
+    /// scissor that meets its batch scissor (see `effect_composites`).
     pub effect_copies: u64,
     /// Separable blur passes (two per blur-job or backdrop evaluation).
     pub effect_blur_passes: u64,
