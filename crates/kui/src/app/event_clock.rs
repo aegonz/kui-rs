@@ -1,7 +1,215 @@
 //! The OS time of an input event.
+//!
+//! winit 0.30 reports no event time. On macOS it runs the application's
+//! handler synchronously from inside AppKit's dispatch of the event it
+//! translates (winit `app_state.rs`, `maybe_queue_event`), so
+//! `NSApplication.currentEvent` is that event while the handler runs. The
+//! clock reads it, checks that its type can have produced the winit event,
+//! and maps `NSEvent.timestamp` (seconds since boot, on
+//! `CACurrentMediaTime`'s clock) onto `Instant` through kui-frame's
+//! `HostClock`. Anything it cannot trust falls back to the receive time, and
+//! both cases are counted (`crate::metrics::input_stamp_counts`).
+//!
+//! winit queues a handler for later when the handler is already running (a
+//! re-entrant dispatch); the current event can then be a newer one of the
+//! same type. The age bound and the order bound keep such a stamp within
+//! [`MAX_OS_EVENT_AGE`] before its receipt and never before the previous
+//! stamp. Focus changes and file drops are not stamped here: AppKit
+//! delivers them as notifications or drag callbacks.
+#![expect(
+    dead_code,
+    reason = "nothing outside the tests calls the clock until the host's input handlers \
+              stamp through it, and the expectation fails once they do"
+)]
+
+use std::time::{Duration, Instant};
+
+use crate::component::EventTimestamp;
+
+/// The oldest an OS event time may be, relative to its receipt, before the
+/// clock uses the receipt instead (estimate: far above AppKit's dispatch
+/// delay, far below a stall a user would notice).
+pub(crate) const MAX_OS_EVENT_AGE: Duration = Duration::from_millis(250);
+
+// Raw `NSEventType` values (objc2-app-kit 0.3.2, `NSEvent.rs:21-84`).
+const LEFT_MOUSE_DOWN: u64 = 1;
+const RIGHT_MOUSE_UP: u64 = 4;
+const RIGHT_MOUSE_DRAGGED: u64 = 7;
+const MOUSE_ENTERED: u64 = 8;
+const MOUSE_EXITED: u64 = 9;
+const KEY_DOWN: u64 = 10;
+const KEY_UP: u64 = 11;
+const FLAGS_CHANGED: u64 = 12;
+const ROTATE: u64 = 18;
+const SCROLL_WHEEL: u64 = 22;
+const OTHER_MOUSE_DOWN: u64 = 25;
+const OTHER_MOUSE_UP: u64 = 26;
+const OTHER_MOUSE_DRAGGED: u64 = 27;
+const MAGNIFY: u64 = 30;
+const SMART_MAGNIFY: u64 = 32;
+
+/// The winit callback being stamped, which decides the `NSEvent` types that
+/// may back it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OsInputKind {
+    /// `CursorMoved`: winit's `mouse_motion` runs inside the move, drag,
+    /// button, wheel, magnify, smart-magnify and rotate handlers.
+    Pointer,
+    /// `MouseInput`.
+    Button,
+    /// `MouseWheel`.
+    Wheel,
+    /// `PinchGesture`.
+    Magnify,
+    /// `CursorEntered`.
+    Entered,
+    /// `CursorLeft`.
+    Exited,
+    /// `KeyboardInput`, a modifier key's from `flagsChanged:` included.
+    Key,
+    /// `Ime`: AppKit calls `setMarkedText:` and `insertText:` from
+    /// `keyDown:`.
+    Ime,
+}
+
+impl OsInputKind {
+    /// Whether an `NSEvent` of this raw type can back this callback.
+    pub(crate) const fn accepts(self, ns_event_type: u64) -> bool {
+        match self {
+            Self::Pointer => matches!(
+                ns_event_type,
+                LEFT_MOUSE_DOWN..=RIGHT_MOUSE_DRAGGED
+                    | ROTATE
+                    | SCROLL_WHEEL
+                    | OTHER_MOUSE_DOWN..=OTHER_MOUSE_DRAGGED
+                    | MAGNIFY
+                    | SMART_MAGNIFY
+            ),
+            Self::Button => matches!(
+                ns_event_type,
+                LEFT_MOUSE_DOWN..=RIGHT_MOUSE_UP | OTHER_MOUSE_DOWN | OTHER_MOUSE_UP
+            ),
+            Self::Wheel => ns_event_type == SCROLL_WHEEL,
+            Self::Magnify => ns_event_type == MAGNIFY,
+            Self::Entered => ns_event_type == MOUSE_ENTERED,
+            Self::Exited => ns_event_type == MOUSE_EXITED,
+            Self::Key => matches!(ns_event_type, KEY_DOWN | KEY_UP | FLAGS_CHANGED),
+            Self::Ime => ns_event_type == KEY_DOWN,
+        }
+    }
+}
+
+/// The event AppKit is dispatching, as far as the clock needs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OsEvent {
+    /// `NSEvent.type`, raw.
+    pub ns_event_type: u64,
+    /// `NSEvent.timestamp`: seconds since boot.
+    pub timestamp_s: f64,
+}
+
+/// Stamps input with the OS event time. One per host, on the main thread.
+#[derive(Debug, Default)]
+pub(crate) struct EventClock {
+    /// The newest stamp given, so stamps never go backwards.
+    last: Option<Instant>,
+    /// The host-time pair, resampled once it is stale.
+    #[cfg(target_os = "macos")]
+    host: Option<kui_frame::vsync::macos::host_time::HostClock>,
+}
+
+impl EventClock {
+    /// A clock with no stamp yet.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stamp the input winit is delivering now.
+    pub(crate) fn stamp(&mut self, kind: OsInputKind) -> EventTimestamp {
+        let received = Instant::now();
+        #[cfg(target_os = "macos")]
+        {
+            use kui_frame::vsync::macos::host_time::secs_to_host_ns;
+            let os = current_event();
+            let host = self.host_clock(received);
+            self.stamp_with(kind, os, received, |seconds| {
+                host.to_instant(secs_to_host_ns(seconds))
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.stamp_with(kind, None, received, |_| received)
+    }
+
+    /// The decision, with the AppKit read and the clock mapping injected.
+    pub(crate) fn stamp_with(
+        &mut self,
+        kind: OsInputKind,
+        os: Option<OsEvent>,
+        received: Instant,
+        to_instant: impl FnOnce(f64) -> Instant,
+    ) -> EventTimestamp {
+        let os_at = os
+            .filter(|event| kind.accepts(event.ns_event_type) && event.timestamp_s > 0.0)
+            .map(|event| to_instant(event.timestamp_s))
+            .filter(|at| {
+                *at <= received && received.saturating_duration_since(*at) <= MAX_OS_EVENT_AGE
+            });
+        crate::metrics::note_input_stamp(os_at.is_some());
+        let at = os_at.unwrap_or(received);
+        // Never before the previous stamp: event order and time order agree.
+        let at = self.last.map_or(at, |last| at.max(last));
+        self.last = Some(at);
+        EventTimestamp::from_os(at)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn host_clock(&mut self, now: Instant) -> kui_frame::vsync::macos::host_time::HostClock {
+        use kui_frame::vsync::macos::host_time::HostClock;
+        match self.host {
+            Some(clock) if !clock.is_stale(now) => clock,
+            _ => {
+                let clock = HostClock::sample();
+                self.host = Some(clock);
+                clock
+            }
+        }
+    }
+}
+
+/// The event AppKit is dispatching on this thread; `None` off the main
+/// thread or between events.
+#[cfg(target_os = "macos")]
+fn current_event() -> Option<OsEvent> {
+    let mtm = objc2_06::MainThreadMarker::new()?;
+    let event = objc2_app_kit_03::NSApplication::sharedApplication(mtm).currentEvent()?;
+    Some(OsEvent {
+        ns_event_type: u64::try_from(event.r#type().0).ok()?,
+        timestamp_s: event.timestamp(),
+    })
+}
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{EventClock, MAX_OS_EVENT_AGE, OsEvent, OsInputKind};
+    use crate::component::EventTimestamp;
+
+    const MOUSE_MOVED: u64 = 5;
+    const KEY_DOWN: u64 = 10;
+
+    /// A receipt safely after the FrameTimings epoch (`now` pins it).
+    fn receipt() -> Instant {
+        EventTimestamp::now().instant + Duration::from_millis(500)
+    }
+
+    fn moved(at_s: f64) -> OsEvent {
+        OsEvent {
+            ns_event_type: MOUSE_MOVED,
+            timestamp_s: at_s,
+        }
+    }
+
     /// `NSEvent.timestamp` counts seconds since boot on the clock
     /// `NSProcessInfo.systemUptime` reads. The clock maps it through
     /// `HostClock`, which reads `CACurrentMediaTime`. If both read one
@@ -21,5 +229,154 @@ mod tests {
             uptime + SLACK_NS >= before && uptime <= after + SLACK_NS,
             "systemUptime {uptime} ns outside the media-time bracket [{before}, {after}] ns"
         );
+    }
+
+    #[test]
+    fn a_matching_event_is_stamped_with_its_os_time() {
+        let received = receipt();
+        let os_at = received - Duration::from_millis(2);
+        let stamp =
+            EventClock::new()
+                .stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| os_at);
+        assert_eq!(stamp.instant, os_at);
+    }
+
+    #[test]
+    fn a_mismatched_type_falls_back_to_the_receive_time() {
+        let received = receipt();
+        let stamp =
+            EventClock::new().stamp_with(OsInputKind::Key, Some(moved(10.0)), received, |_| {
+                received - Duration::from_millis(2)
+            });
+        assert_eq!(
+            stamp.instant, received,
+            "a key is never stamped from a mouse event"
+        );
+    }
+
+    #[test]
+    fn no_current_event_falls_back_to_the_receive_time() {
+        let received = receipt();
+        let stamp = EventClock::new().stamp_with(OsInputKind::Pointer, None, received, |_| {
+            unreachable!("no event, no mapping")
+        });
+        assert_eq!(stamp.instant, received);
+    }
+
+    #[test]
+    fn a_non_positive_or_nan_time_falls_back() {
+        let received = receipt();
+        for bad in [0.0, -1.0, f64::NAN] {
+            let stamp = EventClock::new().stamp_with(
+                OsInputKind::Pointer,
+                Some(moved(bad)),
+                received,
+                |_| received - Duration::from_millis(2),
+            );
+            assert_eq!(stamp.instant, received, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_os_time_after_the_receipt_falls_back() {
+        let received = receipt();
+        let stamp =
+            EventClock::new().stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| {
+                received + Duration::from_millis(1)
+            });
+        assert_eq!(
+            stamp.instant, received,
+            "a mapping error never moves an event later"
+        );
+    }
+
+    #[test]
+    fn an_os_time_older_than_the_bound_falls_back() {
+        let received = receipt();
+        let stamp =
+            EventClock::new().stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| {
+                received - MAX_OS_EVENT_AGE - Duration::from_millis(1)
+            });
+        assert_eq!(stamp.instant, received);
+        let at_bound =
+            EventClock::new().stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| {
+                received - MAX_OS_EVENT_AGE
+            });
+        assert_eq!(
+            at_bound.instant,
+            received - MAX_OS_EVENT_AGE,
+            "the bound itself is kept"
+        );
+    }
+
+    #[test]
+    fn stamps_never_go_backwards() {
+        let received = receipt();
+        let mut clock = EventClock::new();
+        let first = clock.stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| {
+            received - Duration::from_millis(1)
+        });
+        let second = clock.stamp_with(OsInputKind::Pointer, Some(moved(9.0)), received, |_| {
+            received - Duration::from_millis(3)
+        });
+        assert_eq!(
+            second.instant, first.instant,
+            "event order and time order agree"
+        );
+        assert!(second.tick > first.tick);
+    }
+
+    #[test]
+    fn the_accepted_types_follow_winits_handlers() {
+        // NSEventType values, objc2-app-kit 0.3.2 `NSEvent.rs:21-84`. winit
+        // 0.30.13 calls `mouse_motion` from the button, move, drag, wheel,
+        // magnify, rotate (18) and smart-magnify (32) handlers.
+        let pointer: Vec<u64> = (0..=40)
+            .filter(|t| OsInputKind::Pointer.accepts(*t))
+            .collect();
+        assert_eq!(
+            pointer,
+            vec![1, 2, 3, 4, 5, 6, 7, 18, 22, 25, 26, 27, 30, 32]
+        );
+        let button: Vec<u64> = (0..=40)
+            .filter(|t| OsInputKind::Button.accepts(*t))
+            .collect();
+        assert_eq!(button, vec![1, 2, 3, 4, 25, 26]);
+        let key: Vec<u64> = (0..=40).filter(|t| OsInputKind::Key.accepts(*t)).collect();
+        assert_eq!(key, vec![10, 11, 12]);
+        for (kind, only) in [
+            (OsInputKind::Wheel, 22),
+            (OsInputKind::Magnify, 30),
+            (OsInputKind::Entered, 8),
+            (OsInputKind::Exited, 9),
+            (OsInputKind::Ime, KEY_DOWN),
+        ] {
+            let accepted: Vec<u64> = (0..=40).filter(|t| kind.accepts(*t)).collect();
+            assert_eq!(accepted, vec![only], "{kind:?}");
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn each_stamp_is_counted_as_os_or_fallback() {
+        // The counters are process-wide and other tests stamp in parallel,
+        // so only lower bounds hold.
+        let before = crate::metrics::input_stamp_counts();
+        let received = receipt();
+        let mut clock = EventClock::new();
+        clock.stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| {
+            received - Duration::from_millis(1)
+        });
+        clock.stamp_with(OsInputKind::Pointer, None, received, |_| received);
+        let after = crate::metrics::input_stamp_counts();
+        assert!(after.os > before.os);
+        assert!(after.fallback > before.fallback);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn off_the_main_thread_there_is_no_current_event() {
+        // Test threads are never the process's main thread.
+        assert_eq!(super::current_event(), None);
     }
 }

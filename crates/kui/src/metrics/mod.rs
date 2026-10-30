@@ -111,6 +111,8 @@ mod frame_timings_ring;
 mod gpu_timing;
 #[cfg(feature = "metrics")]
 mod input_latency;
+#[cfg(feature = "metrics")]
+mod input_stamps;
 mod latency_histogram;
 #[cfg(feature = "metrics")]
 mod link_slots;
@@ -136,6 +138,15 @@ pub use gpu_timing::{
 };
 #[cfg(feature = "metrics")]
 pub use input_latency::{InputLatencyHistograms, InputSpan};
+#[cfg(feature = "metrics")]
+pub(crate) use input_stamps::note_input_stamp;
+#[cfg(feature = "metrics")]
+pub use input_stamps::{InputStampCounts, input_stamp_counts};
+
+/// Count one input stamp (no-op without `metrics`).
+#[cfg(not(feature = "metrics"))]
+#[inline]
+pub(crate) const fn note_input_stamp(_os: bool) {}
 pub use latency_histogram::{
     FRAME_LATENCY_HISTOGRAM_BUCKETS, FrameLatencyHistogram, PresentSubmissionInterval,
     PresentSubmissionMetrics,
