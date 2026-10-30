@@ -14,8 +14,8 @@
 //!
 //! `compute_damage_scissors` now decomposes the damage set into
 //! pixel-disjoint scissors before dispatch, so each pixel is drawn at
-//! most once per batch. Both tests render the same primitive stream
-//! into one retained texture — frame 1 full (damage `None`), then
+//! most once per batch. The first two tests render the same primitive
+//! stream into one retained texture — frame 1 full (damage `None`), then
 //! partial frames with overlapping damage rects — and assert the
 //! partial frames match the full-render baseline EXACTLY, and that the
 //! blur halo's fringe stays a smooth ramp with no discrete steps at the
@@ -25,15 +25,27 @@
 //! parameters (client-app `forming_candle_swell.rs`: blur radius 14,
 //! halo alpha 35 = theme glow 70 × HALO_ALPHA_SCALE 0.5, source
 //! outset 2 × 1, corner radius 3) at Retina `scale_factor` 2.0.
+//!
+//! The last two pin GPU-12 (`framework-audit-2026-09-rendering.md:109-115`),
+//! where the damage scissors are DISJOINT: a backdrop blur copies, blurs
+//! and composites its whole source rect once per scissor, so a later
+//! scissor samples what an earlier one already composited. Under one
+//! scissor the backdrop matches a full render (a guard); cut into 2 or 4
+//! scissors it does not, and that row asserts the defect, against the
+//! full render and the CPU oracle, until A23 fixes it.
 
 #![cfg(feature = "pixels")]
 
 use std::sync::{Arc, Mutex};
 
 use kui::layout::{CornerRadii, Rect, Size};
-use kui::render::{Primitive, RectPrimitive, ShaderRegistry, UnifiedRenderer};
+use kui::render::{
+    BackdropBlurPrimitive, Primitive, RectPrimitive, ShaderRegistry, UnifiedRenderer,
+};
 use kui::style::Color;
 use kui::text::TextSystem;
+use kui_test::golden_corpus::oracle_renderer;
+use kui_test::oracle::OracleTolerance;
 
 /// Dark opaque background, like the chart pane.
 const BG: Color = Color::rgb(13, 17, 23);
@@ -299,8 +311,7 @@ fn assert_matches_baseline(baseline: &Frame, partial: &Frame, label: &str) {
     assert!(
         differing == 0,
         "{label}: partial repaint diverged from the full-render baseline \
-         at {differing} px — worst {worst}. Overlapping damage scissors \
-         composited translucent content more than once.",
+         at {differing} px — worst {worst}.",
     );
 }
 
@@ -535,4 +546,198 @@ fn production_swell_halo_survives_overlapping_damage_at_retina_scale() {
         peak >= BG.r + 8,
         "expected a visible halo fringe left of the body, peak red {peak}",
     );
+}
+
+// ---------------------------------------------------------------
+// GPU-12: one backdrop blur under disjoint damage scissors.
+// ---------------------------------------------------------------
+
+/// Logical viewport of the GPU-12 scene; the target is this times `scale`.
+const GPU12_W: f32 = 400.0;
+const GPU12_H: f32 = 300.0;
+/// Backdrop blur radius, logical px (the renderer multiplies by `scale`).
+const GPU12_RADIUS: f32 = 8.0;
+/// Both GPU-12 rows run at 1× and at Retina 2×.
+const GPU12_SCALES: [f32; 2] = [1.0, 2.0];
+
+/// Whether kui's frames are held to the CPU oracle here. Its tolerances
+/// are calibrated on Metal frames, so, as in `pixel_oracle.rs`, only
+/// macOS compares them; elsewhere the rows compare frame against frame.
+const ORACLE_JUDGES_FRAMES: bool = cfg!(target_os = "macos");
+
+/// One black and white edge at x = 200 (the backdrop's middle column),
+/// under a backdrop blur over logical (100, 100, 200, 100).
+fn gpu12_backdrop_scene() -> Vec<Primitive> {
+    vec![
+        Primitive::filled_rect(
+            Rect::from_xywh(0.0, 0.0, GPU12_W / 2.0, GPU12_H),
+            Color::BLACK,
+        ),
+        Primitive::filled_rect(
+            Rect::from_xywh(GPU12_W / 2.0, 0.0, GPU12_W / 2.0, GPU12_H),
+            Color::WHITE,
+        ),
+        Primitive::BackdropBlur(BackdropBlurPrimitive::new(
+            Rect::from_xywh(100.0, 100.0, 200.0, 100.0),
+            CornerRadii::ZERO,
+            GPU12_RADIUS,
+        )),
+    ]
+}
+
+/// The GPU-12 scene's retained target at `scale`, in PHYSICAL px.
+fn gpu12_target(gpu: &Gpu, scale: f32) -> Target {
+    Target::new(gpu, (GPU12_W * scale) as u32, (GPU12_H * scale) as u32)
+}
+
+/// The backdrop job's PHYSICAL source rect (left, top, right, bottom):
+/// the dest outset by `ceil(radius * scale)`, as
+/// `tessellate_backdrop_blur` pads it.
+fn gpu12_source_rect(scale: f32) -> [f32; 4] {
+    let pad = (GPU12_RADIUS * scale).ceil();
+    [
+        100.0 * scale - pad,
+        100.0 * scale - pad,
+        300.0 * scale + pad,
+        200.0 * scale + pad,
+    ]
+}
+
+/// Damage in PHYSICAL px: the source rect whole, cut at its middle column,
+/// or cut at its middle column and row (top-left, top-right, bottom-left,
+/// bottom-right). The pieces abut, cover the backdrop's whole sample
+/// region, and stay under `compute_damage_scissors`' collapse limits, so
+/// the renderer keeps each piece as a scissor, in this order.
+fn gpu12_damage(scale: f32, pieces: u32) -> Vec<Rect> {
+    let [l, t, r, b] = gpu12_source_rect(scale);
+    let (mx, my) = ((l + r) / 2.0, (t + b) / 2.0);
+    let ltrb = |l: f32, t: f32, r: f32, b: f32| Rect::from_xywh(l, t, r - l, b - t);
+    match pieces {
+        1 => vec![ltrb(l, t, r, b)],
+        2 => vec![ltrb(l, t, mx, b), ltrb(mx, t, r, b)],
+        4 => vec![
+            ltrb(l, t, mx, my),
+            ltrb(mx, t, r, my),
+            ltrb(l, my, mx, b),
+            ltrb(mx, my, r, b),
+        ],
+        _ => unreachable!("1, 2 or 4 pieces"),
+    }
+}
+
+/// The readback as an `RgbaImage` for `OracleFrame::compare`.
+fn to_rgba(frame: &Frame) -> image::RgbaImage {
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.data.clone())
+        .expect("readback is tightly packed RGBA")
+}
+
+/// How many pixels inside `rect` (PHYSICAL px, whole-pixel edges, cut to
+/// the frame) differ between the two frames.
+fn differing_pixels(baseline: &Frame, partial: &Frame, rect: Rect) -> usize {
+    let (x0, x1) = (
+        rect.left() as u32,
+        (rect.right() as u32).min(baseline.width),
+    );
+    let (y0, y1) = (
+        rect.top() as u32,
+        (rect.bottom() as u32).min(baseline.height),
+    );
+    (y0..y1)
+        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+        .filter(|&(x, y)| baseline.px(x, y) != partial.px(x, y))
+        .count()
+}
+
+/// A backdrop blur under one damage scissor that covers its whole sample
+/// region matches a full render exactly: the frame repaints everything
+/// the backdrop's copy reads before the copy runs. The GPU-12 row below
+/// cuts the same region into 2 and 4 scissors.
+#[test]
+fn a_backdrop_blur_under_one_scissor_matches_a_full_render() {
+    let mut gpu = gpu();
+    let scene = gpu12_backdrop_scene();
+    for scale in GPU12_SCALES {
+        let target = gpu12_target(&gpu, scale);
+        let baseline = render_frame(&mut gpu, &target, &scene, scale, None, true);
+        let copies_before = gpu.renderer.render_work().effect_copies;
+        let damage = gpu12_damage(scale, 1);
+        let partial = render_frame(&mut gpu, &target, &scene, scale, Some(&damage), false);
+        // The retained target still holds the baseline, so a damaged frame
+        // that drew nothing would match it too: the backdrop must have been
+        // sampled again.
+        let copies = gpu.renderer.render_work().effect_copies - copies_before;
+        assert_eq!(
+            copies, 1,
+            "GPU-12 backdrop @{scale}x: the damaged frame must copy the backdrop once, \
+             or matching the baseline proves nothing",
+        );
+        assert_matches_baseline(
+            &baseline,
+            &partial,
+            &format!("GPU-12 backdrop @{scale}x under one scissor"),
+        );
+    }
+}
+
+/// GPU-12 (`framework-audit-2026-09-rendering.md:109-115`), as the user
+/// sees it: a backdrop blur runs its framebuffer copy, its two blur passes
+/// and its composite once per damage scissor, each time over its whole
+/// source rect, so a later scissor's copy samples pixels an earlier
+/// scissor already composited. Here the cut runs down the black and white
+/// edge: scissor 2 blurs scissor 1's already blurred edge a second time,
+/// so its pixels near the seam differ from a full render, and the CPU
+/// oracle rejects the frame.
+///
+/// The row asserts the defect on purpose: it passes while GPU-12
+/// reproduces. A23 fixes it (pixels match a full render whatever the
+/// scissor order), and the row then fails, saying to flip it to the
+/// one-scissor guard's expectation and clear GPU-12.
+#[test]
+fn known_defect_gpu12_a_backdrop_blur_across_disjoint_scissors_differs_from_a_full_render() {
+    let mut gpu = gpu();
+    let scene = gpu12_backdrop_scene();
+    let oracle = oracle_renderer();
+    for scale in GPU12_SCALES {
+        let target = gpu12_target(&gpu, scale);
+        let expected = oracle
+            .render(&scene, Size::new(GPU12_W, GPU12_H), scale)
+            .expect("the oracle draws the GPU-12 scene");
+        for pieces in [2, 4] {
+            let case = format!("GPU-12 backdrop @{scale}x under {pieces} scissors");
+            let baseline = render_frame(&mut gpu, &target, &scene, scale, None, true);
+            if ORACLE_JUDGES_FRAMES {
+                let report = expected.compare(&to_rgba(&baseline), OracleTolerance::BLUR);
+                assert!(
+                    report.passed,
+                    "{case}: the full render fails the oracle at `OracleTolerance::BLUR`, so \
+                     this row cannot tell GPU-12 from a blur the oracle does not accept. Do not \
+                     widen the tolerance here: {report}",
+                );
+            }
+            let damage = gpu12_damage(scale, pieces);
+            let partial = render_frame(&mut gpu, &target, &scene, scale, Some(&damage), false);
+            let in_scissor_2 = differing_pixels(&baseline, &partial, damage[1]);
+            let whole = Rect::from_xywh(0.0, 0.0, partial.width as f32, partial.height as f32);
+            match (in_scissor_2, differing_pixels(&baseline, &partial, whole)) {
+                (0, 0) => panic!(
+                    "GPU-12 no longer reproduces: disjoint scissors over one backdrop now match \
+                     a full render. Flip this row and clear GPU-12 (A23). ({case})"
+                ),
+                (0, elsewhere) => panic!(
+                    "{case}: scissor 2 matches the full render but {elsewhere} px elsewhere do \
+                     not. GPU-12 changed shape: read the frames before flipping this row."
+                ),
+                _ => {}
+            }
+            if ORACLE_JUDGES_FRAMES {
+                let report = expected.compare(&to_rgba(&partial), OracleTolerance::BLUR);
+                assert!(
+                    !report.passed,
+                    "{case}: {in_scissor_2} px in scissor 2 differ from the full render, yet \
+                     the frame passes the oracle at `OracleTolerance::BLUR`, which therefore \
+                     hides GPU-12: {report}",
+                );
+            }
+        }
+    }
 }
