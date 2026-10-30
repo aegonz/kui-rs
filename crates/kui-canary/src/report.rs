@@ -14,7 +14,9 @@ use crate::scene::{ColdTransition, FrameClass, SceneId, T3Script, Tier};
 use crate::weights::ReplicaWeights;
 
 /// Version of [`CanaryRunReport`] and [`ColdTierReport`].
-pub const CANARY_REPORT_VERSION: u32 = 3;
+///
+/// 4: `ColdSample` carries the four PW1 counts and `ColdTierReport` their maxima.
+pub const CANARY_REPORT_VERSION: u32 = 4;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -230,6 +232,45 @@ pub struct ColdSample {
     pub render_ns: u64,
     /// The transition's critical path.
     pub total_ns: u64,
+    /// Shader compiles on a UI or render thread during the transition: a
+    /// process delta (PW1). ADR-047 rule 5 reads 0.
+    pub frame_path_compiles: u64,
+    /// Shader compiles on any other thread during the transition: a process
+    /// delta, so it includes PW2's builder threads.
+    pub worker_compiles: u64,
+    /// Font-match scans on the transition's UI half: this thread's delta
+    /// under `FramePath::Ui`. AT-08 reads 0 with the declared set (PW4).
+    pub ui_thread_scans: u64,
+    /// Font-match scans on the transition's render half: this thread's
+    /// delta under `FramePath::Render`.
+    pub render_thread_scans: u64,
+}
+
+/// The largest of each [`ColdSample`] count over a tier's processes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColdCountMaxima {
+    /// See [`ColdSample::frame_path_compiles`].
+    pub frame_path_compiles: u64,
+    /// See [`ColdSample::worker_compiles`].
+    pub worker_compiles: u64,
+    /// See [`ColdSample::ui_thread_scans`].
+    pub ui_thread_scans: u64,
+    /// See [`ColdSample::render_thread_scans`].
+    pub render_thread_scans: u64,
+}
+
+impl ColdCountMaxima {
+    /// The maxima over `samples`; zeros for none.
+    #[must_use]
+    pub fn of(samples: &[ColdSample]) -> Self {
+        samples.iter().fold(Self::default(), |max, sample| Self {
+            frame_path_compiles: max.frame_path_compiles.max(sample.frame_path_compiles),
+            worker_compiles: max.worker_compiles.max(sample.worker_compiles),
+            ui_thread_scans: max.ui_thread_scans.max(sample.ui_thread_scans),
+            render_thread_scans: max.render_thread_scans.max(sample.render_thread_scans),
+        })
+    }
 }
 
 /// K fresh processes of one transition; gates read `total_ns.max`.
@@ -252,6 +293,8 @@ pub struct ColdTierReport {
     pub ui_ns: Distribution,
     /// Render CPU per process.
     pub render_ns: Distribution,
+    /// The count maxima over the processes (PW1; AT-08 reads them).
+    pub counts: ColdCountMaxima,
 }
 
 impl ColdTierReport {
@@ -280,6 +323,7 @@ impl ColdTierReport {
             total_ns: pick(|sample| sample.total_ns)?,
             ui_ns: pick(|sample| sample.ui_ns)?,
             render_ns: pick(|sample| sample.render_ns)?,
+            counts: ColdCountMaxima::of(samples),
         };
         report.validate()?;
         Ok(report)
@@ -415,6 +459,10 @@ mod tests {
                 ui_ns: total_ns / 2,
                 render_ns: total_ns / 2,
                 total_ns,
+                frame_path_compiles: 0,
+                worker_compiles: total_ns / 1_000_000,
+                ui_thread_scans: u64::from(total_ns == 9_000_000),
+                render_thread_scans: 0,
             })
             .collect();
         let report = ColdTierReport::from_samples(
@@ -426,6 +474,15 @@ mod tests {
         .expect("three samples");
         assert_eq!(report.runs, 3);
         assert_eq!(report.total_ns.max, 9_000_000);
+        assert_eq!(
+            report.counts,
+            ColdCountMaxima {
+                frame_path_compiles: 0,
+                worker_compiles: 9,
+                ui_thread_scans: 1,
+                render_thread_scans: 0,
+            }
+        );
         let json = serde_json::to_string(&report).expect("serialize");
         assert_eq!(parse_cold_report(&json).expect("parse"), report);
     }
@@ -464,5 +521,10 @@ mod tests {
     #[test]
     fn the_low_latency_profile_name_is_report_version_3() {
         const { assert!(CANARY_REPORT_VERSION >= 3) };
+    }
+
+    #[test]
+    fn cold_samples_carry_counts_from_report_version_4() {
+        const { assert!(CANARY_REPORT_VERSION >= 4) };
     }
 }

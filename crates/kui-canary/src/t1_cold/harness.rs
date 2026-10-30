@@ -14,6 +14,7 @@ use std::time::Instant;
 use kui::component::AnyView;
 use kui::environment::Environment;
 use kui::layout::Size;
+use kui::metrics::counters::FramePath;
 use kui::render::ShaderRegistry;
 use kui::text::{DefaultFontFamily, TextMeasurer, TextSystem};
 use kui_test::Harness;
@@ -90,13 +91,19 @@ impl ColdHarness {
     /// One UI frame, then one render at `scale`: `(ui_ns, render_ns)`.
     pub fn frame(&mut self, scale: f32) -> (u64, u64) {
         let started = Instant::now();
-        self.harness.pump();
+        {
+            // A window runs this half on its UI thread (PW1).
+            let _ui = FramePath::Ui.enter();
+            self.harness.pump();
+        }
         let ui_ns = ns(started);
         (ui_ns, self.render(scale))
     }
 
     /// Render the current recording at `scale`, without a UI frame.
     pub fn render(&mut self, scale: f32) -> u64 {
+        // A window runs this half on its render thread (PW1).
+        let _render = FramePath::Render.enter();
         let (primitives, _ids, slices) = self.harness.render_owned_recording();
         let (_image, timing) =
             self.renderer

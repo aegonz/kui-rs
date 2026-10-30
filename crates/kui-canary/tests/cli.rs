@@ -399,6 +399,10 @@ fn check_accepts_a_cold_tier_report() {
             ui_ns: total_ns / 2,
             render_ns: total_ns / 2,
             total_ns,
+            frame_path_compiles: 0,
+            worker_compiles: 0,
+            ui_thread_scans: 0,
+            render_thread_scans: 0,
         })
         .collect();
     let identity = ReportContext::detect("cli_cold_check", DriverMode::Offscreen, 2.0).identity;
