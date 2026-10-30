@@ -1402,27 +1402,41 @@ impl std::fmt::Display for PendingWork {
 }
 
 /// The work an element's hover reaction may leave for the frames after the
-/// one that hovered it, by element type, or `None` for a type whose
+/// one that changed its hover, when that frame gave the element the hover
+/// and when it took it away.
+#[derive(Clone, Copy, Debug)]
+struct HoverReaction {
+    gained: PendingWork,
+    lost: PendingWork,
+}
+
+/// The hover reaction of an element type, or `None` for a type whose
 /// reaction the oracle does not know (which fails the run, naming it, so a
 /// new hoverable element is described here before it is tolerated). The
 /// `layout()` call that changes the hover under the still pointer also runs
 /// the rebuild and the layout its reactions ask for, so a reaction leaves
 /// only motion that runs over the next frames:
 ///
-/// - a `ScrollbarElement` shows a gained hover at once, but one the pointer
-///   left eases the strip and the track back through an animation that
-///   marks the scroll view, and an `Auto` bar arms its idle fade (registry
-///   dirt and a wake);
-/// - a `Button` shows its hover in the frame and leaves nothing.
-fn hover_reaction(type_name: &str) -> Option<PendingWork> {
+/// - a `ScrollbarElement` shows a gained hover at once and leaves nothing;
+///   one the pointer left eases the strip and the track back through an
+///   animation that marks the scroll view, and an `Auto` bar arms its idle
+///   fade (registry dirt and a wake);
+/// - a `Button` shows its hover in the frame and leaves nothing either way.
+fn hover_reaction(type_name: &str) -> Option<HoverReaction> {
     if type_name.starts_with("Scrollbar") {
-        Some(PendingWork {
-            registry: true,
-            wake: true,
-            ..PendingWork::default()
+        Some(HoverReaction {
+            gained: PendingWork::default(),
+            lost: PendingWork {
+                registry: true,
+                wake: true,
+                ..PendingWork::default()
+            },
         })
     } else if type_name.starts_with("Button") {
-        Some(PendingWork::default())
+        Some(HoverReaction {
+            gained: PendingWork::default(),
+            lost: PendingWork::default(),
+        })
     } else {
         None
     }
@@ -1481,9 +1495,11 @@ pub struct FirstFrame {
     /// frame may differ from the fresh build.
     pub late_rects: Vec<Rect>,
     pub hover_moved: bool,
-    /// Short type names of the elements that lost or gained hover and are
-    /// still in the tree.
-    pub hover_types: Vec<String>,
+    /// Short type names of the elements that lost hover in the frame and
+    /// are still in the tree.
+    pub hover_lost: Vec<String>,
+    /// Short type names of the elements that gained hover in the frame.
+    pub hover_gained: Vec<String>,
     /// The frame applied a wheel scroll (the weaker check).
     pub scrolled: bool,
     /// The frame applied a theme switch.
@@ -1512,9 +1528,12 @@ impl FirstFrame {
             ..PendingWork::default()
         };
         let mut unknown = Vec::new();
-        for type_name in self.hover_types.iter().filter(|_| self.hover_moved) {
+        let lost = self.hover_lost.iter().map(|name| (name, true));
+        let gained = self.hover_gained.iter().map(|name| (name, false));
+        for (type_name, lost) in lost.chain(gained).filter(|_| self.hover_moved) {
             match hover_reaction(type_name) {
                 Some(reaction) => {
+                    let reaction = if lost { reaction.lost } else { reaction.gained };
                     allowed.rebuild |= reaction.rebuild;
                     allowed.layout |= reaction.layout;
                     allowed.registry |= reaction.registry;
@@ -1535,8 +1554,9 @@ impl FirstFrame {
             },
             if self.hover_moved {
                 format!(
-                    " (hover changed on {:?}; no known hover reaction for {unknown:?})",
-                    self.hover_types
+                    " (hover left {:?} and reached {:?}; no known hover reaction for \
+                     {unknown:?})",
+                    self.hover_lost, self.hover_gained
                 )
             } else {
                 String::new()
@@ -1863,13 +1883,14 @@ impl Incremental {
                 let hovered_now = side.driven.harness.hovered();
                 let hover_moved = hovered_now != hovered;
                 let hover_ids: Vec<_> = [hovered, hovered_now].into_iter().flatten().collect();
-                let (mut late_rects, hover_types) = if hover_moved {
+                let (mut late_rects, hover_lost, hover_gained) = if hover_moved {
                     (
                         reacting_element_rects(&mut side.driven.harness, &hover_ids),
-                        element_types(&mut side.driven.harness, &hover_ids),
+                        element_types(&mut side.driven.harness, hovered.as_slice()),
+                        element_types(&mut side.driven.harness, hovered_now.as_slice()),
                     )
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Vec::new(), Vec::new())
                 };
                 if !one_frame {
                     late_rects.extend(scrollbar_rects(&mut side.driven.harness));
@@ -1907,7 +1928,10 @@ impl Incremental {
                             "a different frame (compared with the fresh build)"
                         },
                         if hover_moved {
-                            format!("; hover moved under the still pointer, on {hover_types:?}")
+                            format!(
+                                "; hover moved under the still pointer, off {hover_lost:?} onto \
+                                 {hover_gained:?}"
+                            )
                         } else {
                             String::new()
                         },
@@ -1918,7 +1942,8 @@ impl Incremental {
                     scroll,
                     late_rects,
                     hover_moved,
-                    hover_types,
+                    hover_lost,
+                    hover_gained,
                     scrolled: !one_frame,
                     theme,
                     left_work,
