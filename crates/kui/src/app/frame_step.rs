@@ -94,7 +94,7 @@ impl WindowHost for NullHost {
 ///
 /// `Render` is the window's render thread. `Capture` (`testing`) keeps the
 /// frame on the producing thread: [`FrameStep::headless`] builds it, and
-/// kui-test and the canary tiers read the frame back from it. Without
+/// whoever drives the step reads the frame back from it. Without
 /// `testing` the enum has one variant, so each match is the render
 /// thread's call. Crate-private because `RenderThread` is.
 #[allow(
@@ -807,8 +807,8 @@ impl FrameStep {
     /// main thread: frames publish into a [`CaptureSink`], winit calls go
     /// to a null host, and main-thread commands fail as `Closed`, which the
     /// step reads as a host that reads nothing. `period` seeds the window's
-    /// FrameTimings (`metrics`). kui-test and the canary tiers drive it
-    /// through [`HeadlessLoop`](super::testing::HeadlessLoop).
+    /// FrameTimings (`metrics`). [`HeadlessLoop`](super::testing::HeadlessLoop)
+    /// drives it under the window's scheduler.
     #[must_use]
     pub fn headless(
         container: ViewContainer,
