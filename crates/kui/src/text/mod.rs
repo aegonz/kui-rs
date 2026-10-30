@@ -11,6 +11,7 @@
 
 mod buffer_cache;
 mod counters;
+mod match_ledger;
 mod measurer;
 mod raster_cache;
 pub(crate) mod separators;

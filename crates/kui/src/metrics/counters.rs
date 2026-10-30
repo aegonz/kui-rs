@@ -222,13 +222,6 @@ pub(crate) fn note_pipeline_compile() {
 
 /// Count one font-match scan on the calling thread. The text system's
 /// `FontMatchLedger` calls it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the tests count scans until the font-match ledger calls this"
-    )
-)]
 pub(crate) fn note_font_match_scan() {
     let path = FramePath::current();
     THREAD_SCANS.with(|cell| {
