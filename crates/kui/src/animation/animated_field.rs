@@ -265,6 +265,21 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
         }
     }
 
+    /// Settle at `value` without animating and without notifying the value
+    /// listener: stop any running motion where it is and pin the tween to
+    /// `value`. For an owner that has nothing on screen drawn from this
+    /// field, so nothing needs repainting; [`Self::reset_to`] notifies when
+    /// the controller moves, which marks the owner for another frame.
+    pub fn settle_unnotified(&mut self, value: T) {
+        if let Some(controller) = &self.controller {
+            controller.stop();
+        }
+        self.retarget_tween(value.clone(), value.clone());
+        self.target = value;
+        self.last_animation = None;
+        self.pending_replay = false;
+    }
+
     fn retarget_tween(&mut self, begin: T, end: T) {
         if let Some(tween) = &self.tween {
             tween.retarget(begin, end);
@@ -927,6 +942,41 @@ mod tests {
         assert!(layout_registry.is_layout_changed(layout_id));
         assert!(layout_registry.is_paint_only(layout_id));
         assert!(!layout_registry.is_dirty(layout_id));
+    }
+
+    #[test]
+    fn settling_unnotified_stops_motion_at_the_value_and_marks_nothing() {
+        let (scheduler, t0) = make_scheduler();
+        let registry = Arc::new(DirtyRegistry::new());
+        let id = ElementId::new();
+        let mut field = AnimatedField::new(0.0_f32);
+        field.attach_explicit(
+            &scheduler,
+            Some((Arc::clone(&registry), id)),
+            crate::frame::Lane::Paint,
+            crate::frame::Activity::Essential,
+        );
+        let linear = resolve(&AnimationSpec::linear(Duration::from_millis(100)));
+        field.set_target(1.0, Some(linear.clone()));
+        pump(&scheduler, t0);
+        pump(&scheduler, t0 + Duration::from_millis(40));
+        assert!(field.is_animating());
+        registry.clear();
+
+        field.settle_unnotified(0.0);
+
+        assert_eq!(field.value(), 0.0);
+        assert_eq!(*field.target(), 0.0);
+        assert!(!field.is_animating());
+        assert_eq!(scheduler.registration_stats().firing(), 0);
+        assert!(
+            !registry.has_dirty(),
+            "settling unnotified must not mark the owner for another frame"
+        );
+        // The next animated change starts from the settled value.
+        field.set_target(1.0, Some(linear));
+        assert_eq!(field.value(), 0.0);
+        assert!(field.is_animating());
     }
 
     #[test]
