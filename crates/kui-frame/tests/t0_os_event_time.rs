@@ -1,13 +1,13 @@
 //! T0: input stamped with the OS event time. The host delivers an event
 //! some time after the OS saw it, so its `received` instant can lie in the
-//! slot before the one it is handled in. Such a pointer event gets none of
-//! the exemptions that produce an event received in its own slot at once
-//! (`Bypass`, the first event after a quiet slot, a slow cadence), and
-//! produces no later than L(k) of the slot it is handled in: at once when
-//! its successor, due one period after its stamp while the pointer has no
-//! cadence, could not land before L(k); at L(k) when it could, which holds
-//! once the stamp lies the stage estimate plus the latch reserve or more
-//! before the slot. A key still produces at once.
+//! slot before the one it is handled in. The OS time adds no wait: such a
+//! pointer event, when no frame took the slot it was stamped in, counts as
+//! in its own slot and gets the exemptions an event received there gets
+//! (`Bypass`, the first event after a quiet slot, a slow cadence), so it
+//! produces at delivery as it did when stamped with its receipt. One stamped
+//! in a slot another frame took waits for its successor as any such event
+//! does, at most until L(k) of the slot it is handled in. A key still
+//! produces at once.
 
 mod common;
 
@@ -19,11 +19,13 @@ use kui_frame::{LATCH_RESERVE, SchedulerEvent, latch_reserve};
 const WORK: Duration = Duration::from_millis(1);
 /// When the host delivers the event: 0.5 ms into slot `K`.
 const DELIVERED_AFTER_VSYNC: Duration = Duration::from_micros(500);
-/// A stamp 0.2 ms before V(K), 0.7 ms before its delivery: AppKit's
-/// dispatch delay in the model (estimate).
+/// A stamp 0.2 ms before V(K), 0.7 ms before its delivery.
 const SHORTLY_BEFORE: Duration = Duration::from_micros(200);
+/// AppKit's dispatch delay in the model (estimate).
+const DISPATCH_DELAY: Duration = Duration::from_micros(700);
 /// A stamp 3 ms before V(K), 3.5 ms before its delivery: earlier than V(K)
-/// less `WORK` and the latch reserve (2.8 ms here).
+/// less `WORK` and the latch reserve (2.8 ms here), so a successor due one
+/// period after it could land before L(K).
 const WELL_BEFORE: Duration = Duration::from_millis(3);
 const K: u64 = 40;
 
@@ -79,16 +81,51 @@ fn a_pointer_event_stamped_in_the_previous_slot_produces_by_the_latch() {
 }
 
 #[test]
-fn a_pointer_event_stamped_well_before_its_slot_produces_at_the_latch() {
+fn a_pointer_event_stamped_well_before_its_slot_produces_at_delivery() {
     let mut sim = warm_sim();
     let delivered = deliver_stamped_before_its_slot(&mut sim, WELL_BEFORE, true);
     sim.run_until(sim.vsync(K + 3));
-    let frame = taking_frame(&sim, delivered);
     assert_eq!(
-        frame.at,
-        warm_latch(&sim, K),
-        "its successor could land before L(k), so it waits there"
+        taking_frame(&sim, delivered).at,
+        delivered,
+        "no frame took slot K - 1, so the first event after the quiet slot \
+         produces at once, as it did when stamped with its receipt"
     );
+    assert_eq!(sim.parks, 0);
+}
+
+#[test]
+fn a_pointer_event_stamped_in_a_slot_another_frame_took_waits_for_the_latch() {
+    let mut sim = warm_sim();
+    let key = sim.vsync(K - 1) + DELIVERED_AFTER_VSYNC;
+    sim.key(key);
+    // The OS sees the pointer after the key's frame, and the host delivers
+    // it before V(K).
+    let os_at = sim.vsync(K) - WELL_BEFORE;
+    let delivered = os_at + DISPATCH_DELAY;
+    sim.at(
+        delivered,
+        SchedulerEvent::Input {
+            received: os_at,
+            pointer: true,
+        },
+    );
+    sim.run_until(sim.vsync(K + 3));
+    let key_frame = taking_frame(&sim, key);
+    assert_eq!(key_frame.at, key, "the key takes slot K - 1 at once");
+    assert!(key_frame.at + WORK <= os_at && delivered < sim.vsync(K));
+    let latch = warm_latch(&sim, K);
+    assert_eq!(
+        taking_frame(&sim, delivered).at,
+        latch,
+        "its slot was taken and its successor could land before L(k), so it waits there"
+    );
+    let produced: Vec<Instant> = sim
+        .published_between(key, sim.vsync(K + 1))
+        .iter()
+        .map(|f| f.at)
+        .collect();
+    assert_eq!(produced, [key, latch], "one frame in each slot");
     assert_eq!(sim.parks, 0);
 }
 
