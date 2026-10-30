@@ -400,9 +400,11 @@ fn a_late_scripted_tick_starts_its_frame_when_it_arrives() {
         })
         .collect();
     assert_eq!(animated.len(), 12, "one frame per slot: {animated:?}");
-    // The registration's first frame restarts the link at V(4). Slot 5
-    // starts at the scheduler's jitter tolerance (250 µs), before its late
-    // tick: the restarted link does not count as ticking yet (kui-frame's
+    // At the V(4) tick the scheduler's idle count deactivates the link, and
+    // the registration re-activates it in the same iteration
+    // (`activate_link`), so the loop does not stop it, but until its next
+    // tick arrives the scheduler does not count it as ticking: slot 5 starts
+    // at the jitter tolerance (250 µs), before its late tick (kui-frame's
     // `entry_delay`). From slot 6 on it does, and each frame starts with
     // its tick: at V(k), or 1 ms late in every odd slot.
     assert_eq!(
