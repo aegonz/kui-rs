@@ -564,6 +564,8 @@ impl AppHandler {
             .create_window(attrs)
             .expect("Failed to create window");
         let window = Arc::new(window);
+        crate::metrics::startup::StartupTimeline::global()
+            .stamp(crate::metrics::startup::StartupStage::WindowCreated);
         if let Some(position) = options.position {
             window.set_outer_position(winit::dpi::Position::Logical(
                 winit::dpi::LogicalPosition::new(f64::from(position.x), f64::from(position.y)),

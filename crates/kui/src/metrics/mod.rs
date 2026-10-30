@@ -43,6 +43,8 @@
 //!   collect_metrics() / collect_present_submission_metrics()` entry points.
 //! - [`counters`]: always-on pipeline-compile and font-match-scan counts by
 //!   thread class (`FramePath`), for ADR-047 rule 5.
+//! - [`startup`]: the process startup timeline (`StartupTimeline`,
+//!   `StartupStage`), always compiled.
 //!
 //! KUI v2 V0 per-window frame instrumentation. These modules are compiled
 //! only with `metrics`; `gpu-timing` adds GPU main-pass times:
@@ -113,6 +115,7 @@ mod latency_histogram;
 #[cfg(feature = "metrics")]
 mod link_slots;
 mod reasons;
+pub mod startup;
 #[cfg(feature = "metrics")]
 mod window_timings;
 

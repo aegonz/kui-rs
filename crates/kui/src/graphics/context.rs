@@ -489,6 +489,8 @@ impl GraphicsContext {
             if count > 0 {}
         }
 
+        crate::metrics::startup::StartupTimeline::global()
+            .stamp(crate::metrics::startup::StartupStage::GraphicsReady);
         Self {
             instance,
             adapter,
@@ -559,6 +561,23 @@ mod tests {
             second_errors.get(),
             0,
             "an error on the first device is not the second device's"
+        );
+    }
+
+    /// A context that returned is the startup timeline's `GraphicsReady`
+    /// when it is the process's first.
+    #[test]
+    fn a_new_context_stamps_graphics_ready_on_the_startup_timeline() {
+        use crate::metrics::startup::{StartupStage, StartupTimeline};
+
+        if crate::render::TestGpuFixture::try_new().is_none() {
+            return; // no adapter available (CI) — skip
+        }
+        let _context = pollster::block_on(GraphicsContext::new(Vec::new(), None));
+        assert!(
+            StartupTimeline::global()
+                .elapsed(StartupStage::GraphicsReady)
+                .is_some()
         );
     }
 
