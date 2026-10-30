@@ -49,9 +49,8 @@
 //! `layout_spare_entry_hit_keeps_stale_placement.rs` holds the case). A
 //! failure prints the seed, the step, the side, the operations so far, the
 //! command that replays it, and a minimal diff of the frames. Known failures
-//! in long runs (`KUI_A5_SEEDS=120`), both on the plain harness: F-9 at
-//! seed 46, and at most seeds once `KUI_A5_SIDEBAR=1` is set; F-10 at seed 93
-//! (`scrollbar_hover_survives_scrollbar_removal.rs`).
+//! in long runs (`KUI_A5_SEEDS=120`), on the plain harness: F-9 at seed 46,
+//! and at most seeds once `KUI_A5_SIDEBAR=1` is set.
 
 mod incremental_oracle_support;
 
