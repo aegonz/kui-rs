@@ -13,23 +13,33 @@
 //! - The rebuild observer sees a frame's marks before its rebuild drains
 //!   them.
 //! - Parity: one script through `LoopHarness` (the real window task) and
-//!   through `HeadlessLoop` produces the same frames (Task 5).
+//!   through `HeadlessLoop` produces the same steps. Only the instant of a
+//!   step placed at the latch may differ: the counting presenter reports a
+//!   render cost, and a capture reports none.
 //!
 //! Run: `cargo test -p kui --features testing --test headless_loop`.
 #![cfg(feature = "testing")]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use kui::app::testing::{HeadlessConfig, HeadlessLink, HeadlessLoop, ProducedFrame};
+use kui::app::testing::{
+    HeadlessConfig, HeadlessLink, HeadlessLoop, LoopHarness, LoopHarnessConfig, ProducedFrame,
+};
 use kui::app::wake::WakeSlot;
-use kui::component::{AnyView, RectView};
+use kui::component::{AnyView, EventTimestamp, InputEvent, RectView};
 use kui::damage::FullDamageReason;
+use kui::event::WindowEvent;
 use kui::interaction::ElementId;
 use kui::layout::Size;
+use kui::scheduler::{FrameRegistration, SchedulerBinding};
 use kui::style::Color;
 use kui::view_host::ViewFactory;
-use kui_frame::{Activity, ControlFlow, Decision, FrameKind, LATCH_RESERVE, Lane, StageBudgets};
+use kui_frame::link_thread::LinkControl;
+use kui_frame::{
+    Activity, Clock, ControlFlow, Decision, FrameKind, LATCH_RESERVE, Lane, LinkTick, ManualClock,
+    StageBudgets,
+};
 
 /// 120 Hz (map D3).
 const PERIOD: Duration = Duration::from_nanos(8_333_333);
@@ -265,5 +275,308 @@ fn the_rebuild_observer_sees_marks_before_the_rebuild_drains_them() {
     assert!(
         !h.frame_loop.container().dirty_registry().is_dirty(marked),
         "the frame's rebuild drained it"
+    );
+}
+
+/// How long the windowed driver waits for the window task (wall clock).
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// One script action, at an instant off the link grid.
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    /// The pointer leaves the window: hover teardown requests a frame.
+    PointerLeft,
+    /// `SchedulerBinding::request_frame(Lane::Paint)`: content demand.
+    RequestPaint,
+    /// An endless Paint registration starts.
+    StartEndless,
+    /// It is dropped.
+    StopEndless,
+    /// Nothing: the run ends here.
+    End,
+}
+
+/// The script: `(offset from the start, action)`.
+fn script() -> [(Duration, Action); 5] {
+    let at = |slots: u32, ms: u64| PERIOD * slots + Duration::from_millis(ms);
+    [
+        (at(4, 2), Action::PointerLeft),
+        (at(8, 1), Action::RequestPaint),
+        (at(12, 3), Action::StartEndless),
+        (at(20, 3), Action::StopEndless),
+        (at(26, 1), Action::End),
+    ]
+}
+
+/// What the two loops are compared on: every step's slot, kind and
+/// outcome, and the instant of the steps whose instant does not depend on
+/// the latch estimate.
+fn comparable(frames: &[ProducedFrame]) -> Vec<(u64, FrameKind, bool, Option<Instant>)> {
+    frames
+        .iter()
+        .map(|frame| {
+            let at = matches!(
+                frame.kind,
+                FrameKind::Initial | FrameKind::Input | FrameKind::Animation
+            )
+            .then_some(frame.at);
+            (frame.slot, frame.kind, frame.published, at)
+        })
+        .collect()
+}
+
+/// The first instant of `origin + k * PERIOD` (k ≥ 0) after `at`, as
+/// `HeadlessLink::Steady` places its ticks.
+fn grid_after(origin: Instant, at: Instant) -> Instant {
+    let period = PERIOD.as_nanos();
+    let k = at.duration_since(origin).as_nanos() / period + 1;
+    origin + Duration::from_nanos(u64::try_from(k * period).expect("a short run"))
+}
+
+#[derive(Default)]
+struct RecordingState {
+    /// The next tick while the loop runs its link.
+    next_tick: Option<Instant>,
+    armed: Option<Instant>,
+}
+
+/// The windowed loop's link: it records what the window task drives, and
+/// the driver delivers ticks on the grid `origin + k * PERIOD` and armed
+/// deadlines at their instants.
+#[derive(Clone)]
+struct RecordingLink {
+    state: Arc<Mutex<RecordingState>>,
+    clock: Arc<ManualClock>,
+    origin: Instant,
+}
+
+impl RecordingLink {
+    fn lock(&self) -> MutexGuard<'_, RecordingState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl LinkControl for RecordingLink {
+    fn start(&self) {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        if state.next_tick.is_none() {
+            state.next_tick = Some(grid_after(self.origin, now));
+        }
+    }
+
+    fn stop(&self) {
+        self.lock().next_tick = None;
+    }
+
+    fn arm_deadline(&self, at: Instant) {
+        self.lock().armed = Some(at);
+    }
+
+    fn disarm_deadline(&self) {
+        self.lock().armed = None;
+    }
+
+    fn set_period(&self, _period: Duration) {}
+}
+
+/// The two loops behind one script.
+trait ScriptedLoop {
+    /// Run to `at` (not iterating at `at`), then leave the clock there.
+    fn run_to(&mut self, at: Instant);
+    /// Apply `action` at the clock's reading and let the loop take it.
+    fn act(&mut self, action: Action, tick: u64);
+    fn produced(&self) -> Vec<ProducedFrame>;
+}
+
+struct Windowed {
+    clock: Arc<ManualClock>,
+    wake: Arc<WakeSlot>,
+    link: RecordingLink,
+    harness: LoopHarness,
+    endless: Option<FrameRegistration>,
+}
+
+impl Windowed {
+    fn start(view: ViewFactory, origin: Instant) -> Self {
+        let clock = Arc::new(ManualClock::new(origin));
+        let wake = WakeSlot::new();
+        let link = RecordingLink {
+            state: Arc::default(),
+            clock: Arc::clone(&clock),
+            origin,
+        };
+        let harness = LoopHarness::start(
+            LoopHarnessConfig {
+                clock: clock.clone(),
+                wake: Arc::clone(&wake),
+                link: Box::new(link.clone()),
+                period: PERIOD,
+                size: size(),
+                park_delay: Duration::ZERO,
+            },
+            view,
+        );
+        let run = Self {
+            clock,
+            wake,
+            link,
+            harness,
+            endless: None,
+        };
+        run.settle();
+        run
+    }
+
+    /// Wait until the loop has handled everything sent and parked with no
+    /// wake bit pending.
+    fn settle(&self) {
+        self.harness.settle(SETTLE);
+        self.harness.wait_until(SETTLE, |state| {
+            state.parked && self.wake.pending().is_empty()
+        });
+    }
+
+    fn binding(&self) -> Arc<SchedulerBinding> {
+        Arc::clone(self.harness.scheduler())
+    }
+}
+
+impl ScriptedLoop for Windowed {
+    fn run_to(&mut self, until: Instant) {
+        loop {
+            let (tick, armed) = {
+                let state = self.link.lock();
+                (state.next_tick, state.armed)
+            };
+            let next = match (tick, armed) {
+                (Some(tick), Some(armed)) => Some(tick.min(armed)),
+                (tick, armed) => tick.or(armed),
+            };
+            let Some(at) = next.filter(|at| *at < until) else {
+                break;
+            };
+            if at > self.clock.now() {
+                self.clock.set(at);
+            }
+            if armed == Some(at) {
+                self.link.lock().armed = None;
+                self.harness.fire_deadline(at);
+            }
+            if tick == Some(at) {
+                self.link.lock().next_tick = Some(at + PERIOD);
+                self.harness.tick(LinkTick {
+                    timestamp: at,
+                    target: at + PERIOD,
+                    period: PERIOD,
+                    native_period: PERIOD,
+                });
+            }
+            self.settle();
+        }
+        if until > self.clock.now() {
+            self.clock.set(until);
+        }
+    }
+
+    fn act(&mut self, action: Action, tick: u64) {
+        match action {
+            Action::PointerLeft => {
+                let timestamp = EventTimestamp {
+                    instant: self.clock.now(),
+                    tick,
+                };
+                self.harness
+                    .send(WindowEvent::Input(InputEvent::MouseLeft { timestamp }));
+            }
+            Action::RequestPaint => self.binding().request_frame(Lane::Paint),
+            Action::StartEndless => {
+                self.endless = Some(self.binding().on_frame(
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    |_| ControlFlow::Continue,
+                ));
+            }
+            Action::StopEndless => self.endless = None,
+            Action::End => {}
+        }
+        self.settle();
+    }
+
+    fn produced(&self) -> Vec<ProducedFrame> {
+        self.harness.probe().frames
+    }
+}
+
+/// The headless loop under the same script.
+struct HeadlessRun {
+    run: Headless,
+    endless: Option<FrameRegistration>,
+}
+
+impl ScriptedLoop for HeadlessRun {
+    fn run_to(&mut self, until: Instant) {
+        self.run.frame_loop.run_until(until, |_| {});
+    }
+
+    fn act(&mut self, action: Action, tick: u64) {
+        let frame_loop = &mut self.run.frame_loop;
+        match action {
+            Action::PointerLeft => {
+                let timestamp = EventTimestamp {
+                    instant: frame_loop.now(),
+                    tick,
+                };
+                frame_loop.input(InputEvent::MouseLeft { timestamp });
+            }
+            Action::RequestPaint => frame_loop.binding().request_frame(Lane::Paint),
+            Action::StartEndless => {
+                self.endless = Some(frame_loop.binding().on_frame(
+                    Lane::Paint,
+                    Activity::Essential,
+                    None,
+                    |_| ControlFlow::Continue,
+                ));
+            }
+            Action::StopEndless => self.endless = None,
+            Action::End => {}
+        }
+    }
+
+    fn produced(&self) -> Vec<ProducedFrame> {
+        self.run.frame_loop.produced().to_vec()
+    }
+}
+
+fn play(target: &mut impl ScriptedLoop, origin: Instant) -> Vec<ProducedFrame> {
+    for (tick, (offset, action)) in (1_u64..).zip(script()) {
+        target.run_to(origin + offset);
+        target.act(action, tick);
+    }
+    target.produced()
+}
+
+#[test]
+fn the_headless_loop_produces_the_window_tasks_frames() {
+    let origin = Instant::now();
+    let windowed = play(&mut Windowed::start(filled_rect(), origin), origin);
+    let headless = play(
+        &mut HeadlessRun {
+            run: Headless::start(filled_rect(), origin),
+            endless: None,
+        },
+        origin,
+    );
+    assert!(
+        windowed
+            .iter()
+            .any(|frame| frame.kind == FrameKind::Animation),
+        "the script exercises the endless registration: {windowed:?}"
+    );
+    assert_eq!(
+        comparable(&headless),
+        comparable(&windowed),
+        "the headless loop mirrors the window task.\nheadless: {headless:#?}\nwindowed: {windowed:#?}"
     );
 }
