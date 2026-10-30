@@ -205,9 +205,8 @@ pub enum PresentedSource {
 /// Latency from the newest and the oldest input a frame consumed.
 ///
 /// Each is measured from the input's event time (`EventTimestamp::instant`):
-/// the OS event time the host stamped, or the receive time for input without
-/// one the host could trust (a focus change, a file drop, injected or
-/// accessibility input, any platform but macOS).
+/// the OS event time the host stamped, or the receive time when the host had
+/// none it could trust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct InputLatency {
     /// From the newest consumed input's event time.
