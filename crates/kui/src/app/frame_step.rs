@@ -119,7 +119,12 @@ pub(crate) enum FramePublisher {
 /// riders included, and recycles the one before it, so two snapshots
 /// circulate once the pool holds one. With `metrics` it commits each
 /// frame's FrameTimings record as `Submitted` when it takes it, with no
-/// render stamps: nothing renders or presents a captured frame.
+/// render stamps: nothing renders or presents a captured frame. It also
+/// ends the frame's publication in the process-wide collector as a present
+/// submission with no latency sample: the collector counts every
+/// publication as overwritten, submitted, failed or in flight, and a
+/// captured frame counted as none of them would stay in flight for good.
+/// So `present_submission_count` counts captured frames too.
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct CaptureSink {
