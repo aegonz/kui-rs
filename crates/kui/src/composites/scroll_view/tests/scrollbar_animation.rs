@@ -308,11 +308,15 @@ fn animation_policy_reduced_motion_snaps_layout_keeps_opacity() {
         "ReducedMotion (Layout): expected snap back to {}, got {strip}",
         style.thickness
     );
-    // Opacity-channel still tweens, just briefly: one frame past the
-    // kick-off, the track has not reached its target yet.
+    // Opacity-channel still tweens, just briefly. The pump above anchored
+    // the tween's epoch (elapsed 0); halfway through the 100 ms
+    // ReducedMotion cap the track sits strictly between lit and gone. A
+    // channel that snapped would read 0, and a leave that started no
+    // tween would still read 1.
+    pump(&binding, t0 + Duration::from_millis(50));
     let alpha = element.scrollbar_track_alpha.value();
     assert!(
-        alpha > 0.0,
+        alpha > 0.0 && alpha < 1.0,
         "ReducedMotion (Opacity): track should still tween out, got {alpha}"
     );
 }
