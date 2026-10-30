@@ -45,7 +45,7 @@ pub struct RenderWorkCounts {
 impl RenderWorkCounts {
     /// Adds `frame`'s counts to these, field by field.
     #[cfg(any(test, feature = "test-introspection"))]
-    const fn accumulate(&mut self, frame: Self) {
+    fn accumulate(&mut self, frame: Self) {
         self.tessellated_primitives += frame.tessellated_primitives;
         self.occlusion_culled += frame.occlusion_culled;
         self.effect_copies += frame.effect_copies;
