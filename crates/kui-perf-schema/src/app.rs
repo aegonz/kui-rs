@@ -180,13 +180,12 @@ pub struct AppReport {
     /// The window's FrameTimings over the capture interval.
     pub frame_timings: Metric<FrameTimingsSection>,
     /// Shader compiles and font-match scans by thread class: the process's
-    /// totals when the report was written (KUI v2 PW1). Reports written
-    /// before PW1 have no such field and read as zeros; `SCHEMA_VERSION`
-    /// does not change.
+    /// totals when the report was written. Reports written before this
+    /// field existed read as zeros; `SCHEMA_VERSION` does not change.
     #[serde(default)]
     pub compiles: CompileCounts,
-    /// The process startup timeline, windowed runs only (PW1). Reports
-    /// written before PW1 read as `not_captured`.
+    /// The process startup timeline, windowed runs only. Reports written
+    /// before this field existed read as `not_captured`.
     #[serde(default = "startup_not_captured")]
     pub startup: Metric<StartupTimeline>,
 }

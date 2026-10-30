@@ -26,8 +26,8 @@ pub struct FontId(pub(crate) usize);
 /// for KUI's text rendering needs.
 pub struct TextSystem {
     font_system: CosmicFontSystem,
-    /// The styles `font_system` has matched (PW1's scan counter; PW4's
-    /// fork replaces it).
+    /// The styles `font_system` has matched: how font-match scans are
+    /// counted until cosmic-text counts its own.
     match_ledger: FontMatchLedger,
     /// The shaped-text cache every measurer and renderer over this system
     /// shares: layout, damage, atlas preparation and tessellation look up
@@ -1292,7 +1292,7 @@ mod tests {
     /// rather than the host's system fonts.
     const TUFFY: &[u8] = include_bytes!("../../../kui-test/fonts/Tuffy.ttf");
 
-    /// PW1: shaping in a style the text system has not matched counts one
+    /// Shaping in a style the text system has not matched counts one
     /// scan; a font load clears cosmic's match cache, so the next shape in
     /// any style scans again.
     #[test]

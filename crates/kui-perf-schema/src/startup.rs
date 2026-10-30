@@ -1,4 +1,4 @@
-//! A run's startup timeline and cold-path compile counts (KUI v2 PW1).
+//! A run's startup timeline and cold-path compile counts.
 
 use serde::{Deserialize, Serialize};
 
