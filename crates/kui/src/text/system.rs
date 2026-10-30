@@ -1365,6 +1365,44 @@ mod tests {
             "the first buffer matched the default style"
         );
     }
+
+    /// The ledger's limit at cosmic's 256-entry cap: a buffer of non-empty
+    /// text looks its key up at least twice (its run, then its ellipsis),
+    /// so the buffer whose first lookup fills cosmic's cache finds it full
+    /// on the next, clears it and scans that key again, while the ledger
+    /// counts one scan. A match list cosmic has dropped is held by this
+    /// test alone.
+    #[test]
+    fn the_buffer_that_fills_cosmics_match_cache_scans_its_style_twice() {
+        use crate::metrics::counters::FontMatchScans;
+        use crate::text::match_ledger::COSMIC_MATCH_CACHE_LIMIT;
+        let family = |index: usize| TextStyle {
+            font_family: Some(format!("Family {index}")),
+            ..TextStyle::default()
+        };
+        let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
+        // The default style and 254 families: one entry short of the cap.
+        let filling = COSMIC_MATCH_CACHE_LIMIT - 2;
+        for index in 0..filling {
+            let _ = system.create_buffer("x", &family(index), None);
+        }
+        let first = system
+            .cosmic_font_system_mut()
+            .get_font_matches(&text_style_to_attrs(&family(0)));
+        assert_eq!(
+            Arc::strong_count(&first),
+            2,
+            "cosmic holds the first family"
+        );
+        let before = FontMatchScans::this_thread();
+        let _ = system.create_buffer("x", &family(filling), None);
+        assert_eq!(FontMatchScans::this_thread().since(before).total(), 1);
+        assert_eq!(
+            Arc::strong_count(&first),
+            1,
+            "cosmic cleared its full cache inside that one buffer"
+        );
+    }
 }
 
 /// GPU-17 (`framework-audit-2026-09-22-correctness.md:135`): mixed-direction
