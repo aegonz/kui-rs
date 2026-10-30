@@ -12,9 +12,9 @@
 //! field on the renderer is named `boundary_raster_cache` to make the
 //! difference unambiguous.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use wgpu::{BindGroup, CommandEncoder, Texture, TextureView};
 
 use crate::interaction::ElementId;
@@ -137,7 +137,9 @@ impl<H> BoundaryRasterSnapshot<H> {
 /// `H = ()` — no `wgpu::Device`, no unsafe handle fabrication.
 #[derive(Debug)]
 pub(super) struct BoundaryRasterCache<H = BoundaryGpuHandles> {
-    entries: HashMap<ElementId, BoundaryRasterSnapshot<H>>,
+    /// Looked up for every promoted boundary on every frame; FxHash because
+    /// ids are internal (no HashDoS exposure).
+    entries: FxHashMap<ElementId, BoundaryRasterSnapshot<H>>,
     /// Soft byte budget. When exceeded, the oldest entries (by
     /// `last_used_frame`) are evicted until back under budget.
     budget_bytes: u64,
@@ -149,7 +151,7 @@ impl<H> BoundaryRasterCache<H> {
 
     pub(super) fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             budget_bytes: Self::DEFAULT_BUDGET_MB * 1024 * 1024,
         }
     }
@@ -864,6 +866,26 @@ mod tests {
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
         assert!(!cache.contains(ElementId::from_raw(1)));
+    }
+
+    /// Promoted boundaries are looked up here on every frame, so the table
+    /// must hash an id the same way in every cache instead of seeding a
+    /// hasher per instance.
+    #[test]
+    fn caches_hash_an_id_the_same_way() {
+        use std::hash::BuildHasher;
+
+        let id = ElementId::from_raw(1 << 40);
+        let hashes: Vec<u64> = (0..16)
+            .map(|_| {
+                let cache: BoundaryRasterCache<()> = BoundaryRasterCache::new();
+                cache.entries.hasher().hash_one(id)
+            })
+            .collect();
+        assert!(
+            hashes.iter().all(|hash| *hash == hashes[0]),
+            "caches hashed the same id differently: {hashes:?}",
+        );
     }
 
     #[test]

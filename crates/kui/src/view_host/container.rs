@@ -503,10 +503,13 @@ pub struct ViewContainer {
     /// layout-time virtualizers may recycle or compact children without
     /// advancing the reconciler's structural version. Unchanged paths reuse
     /// their existing `Arc`; removed ids are pruned by the live census.
-    id_to_path: HashMap<ElementId, Arc<[usize]>>,
+    /// Both id maps use FxHash: routing and every spatial walk hash ids on
+    /// the frame path, ids are internal (no HashDoS exposure), and a fixed
+    /// hasher keeps the pass at which churn regrows a map seed-independent.
+    id_to_path: rustc_hash::FxHashMap<ElementId, Arc<[usize]>>,
     /// Maps hit-test-participating ElementIds to their absolute bounds at the
     /// last spatial-index build. Outside-press blur reads pointer targets here.
-    id_to_bounds: HashMap<ElementId, Rect>,
+    id_to_bounds: rustc_hash::FxHashMap<ElementId, Rect>,
     /// `Reconciler::tree_version` at the time `rebuild_spatial_index`
     /// last ran. If the current tree_version matches AND
     /// `layout_changed_since_last_index_rebuild` is false, the cached
@@ -834,8 +837,8 @@ impl ViewContainer {
             passive_hover_index: SpatialIndex::new(),
             translated_spatial_index: SpatialIndex::new(),
             translated_passive_hover_index: SpatialIndex::new(),
-            id_to_path: HashMap::new(),
-            id_to_bounds: HashMap::new(),
+            id_to_path: rustc_hash::FxHashMap::default(),
+            id_to_bounds: rustc_hash::FxHashMap::default(),
             // No prior rebuild: first call must miss the cache.
             cached_structural_version: None,
             // First rebuild must execute regardless of tree_version
@@ -1010,8 +1013,8 @@ impl ViewContainer {
             passive_hover_index: SpatialIndex::new(),
             translated_spatial_index: SpatialIndex::new(),
             translated_passive_hover_index: SpatialIndex::new(),
-            id_to_path: HashMap::new(),
-            id_to_bounds: HashMap::new(),
+            id_to_path: rustc_hash::FxHashMap::default(),
+            id_to_bounds: rustc_hash::FxHashMap::default(),
             // No prior rebuild: first call must miss the cache.
             cached_structural_version: None,
             // First rebuild must execute regardless of tree_version
