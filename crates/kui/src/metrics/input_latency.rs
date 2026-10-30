@@ -4,7 +4,8 @@
 //!
 //! Input stamps are the `EventTimestamp::instant` the event carries: the OS
 //! event time the host stamped, or the receive time for input without one
-//! the host could trust (`kui_frame::timings::InputLatency` lists them).
+//! the host could trust (a focus change, a file drop, injected input, any
+//! platform but macOS).
 //! Events coalesced away in the per-window queue
 //! (`QueueCoalesceKey::PointerMove`) never reach the window task, so the
 //! *oldest consumed* input is the oldest event the task processed.
