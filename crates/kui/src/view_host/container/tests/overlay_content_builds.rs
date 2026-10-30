@@ -4,11 +4,11 @@
 //! overlay sync, which rebuilds every requested overlay's content so that
 //! state a `build_view` closure reads without marking anything dirty is
 //! picked up. That reconcile is a contract; building the same content a
-//! second time in the same sync is not. Each overlay provider must reach
-//! the sync exactly once, so the collection pass must emit one request per
-//! provider: an element that also forwards collection to a child the pass
-//! visits on its own would emit that child's request twice, and the sync
-//! would build and reconcile its content twice.
+//! second time in the same sync is not. Each overlay provider must be
+//! collected exactly once per pass, so no request is emitted twice: an
+//! element that also forwards collection to a child the pass visits on its
+//! own would emit that child's requests a second time, and the sync would
+//! build and reconcile that content twice.
 
 use super::*;
 use crate::composites::{ContextMenu, MenuItem};
@@ -108,5 +108,66 @@ fn clean_frames_build_a_context_menu_child_modal_content_once_per_sync() {
         built, FRAMES,
         "context menu child: {FRAMES} no-dirt frames built the modal content \
          {built} times; the catch-all sync must build it exactly once per frame"
+    );
+}
+
+/// A provider wrapped in a context menu is collected once, after the menu:
+/// the pass emits requests in its ancestor-first tree order, so the menu's
+/// request comes first and the wrapped popup's second. The overlay layer
+/// stacks entries it first shows in one sync in this order, so a wrapped
+/// overlay shown in the same sync as the menu sits above the menu.
+#[test]
+fn a_context_menu_request_precedes_its_wrapped_provider_request_once() {
+    let (handle, tx) = test_runtime_and_channel();
+    let view_factory: ViewFactory = Box::new(|| {
+        Box::new(ContextMenu::new(
+            RectView::new()
+                .size(120.0, 40.0)
+                .with_popup(true, || TextView::new("popup"))
+                .dismiss_on_outside_click(false),
+            vec![MenuItem::new("copy", "Copy")],
+        ))
+    });
+    let mut container = ViewContainer::new(view_factory, handle, tx);
+    container.resize(Size::new(320.0, 240.0));
+    container.rebuild();
+    container.layout();
+    let _ = container.render_recorded();
+    assert_eq!(
+        container.declarative_overlays.len(),
+        1,
+        "precondition: the wrapped popup is shown and the menu is closed"
+    );
+    let popup_key = *container
+        .declarative_overlays
+        .keys()
+        .next()
+        .expect("the popup's request key");
+
+    for pressed in [true, false] {
+        container.handle_input(InputEvent::MouseButton {
+            button: MouseButton::Right,
+            pressed,
+            x: 20.0,
+            y: 10.0,
+            modifiers: Modifiers::default(),
+            timestamp: EventTimestamp::now(),
+        });
+    }
+
+    let keys: Vec<_> = container
+        .collect_declarative_overlay_requests()
+        .iter()
+        .map(|request| request.key)
+        .collect();
+    assert_eq!(
+        keys.len(),
+        2,
+        "the open menu and the wrapped popup each emit one request, got {keys:?}"
+    );
+    assert_ne!(keys[0], popup_key, "the menu's request comes first");
+    assert_eq!(
+        keys[1], popup_key,
+        "the wrapped popup's request comes second"
     );
 }
