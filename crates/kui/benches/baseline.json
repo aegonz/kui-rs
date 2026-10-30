@@ -902,6 +902,76 @@
       "alloc_gate": "exact",
       "identity": "root"
     },
+    "frame_steady_state/overlay/hovered_tooltip": {
+      "wall_ns_median": 2329,
+      "alloc": {
+        "measured": {
+          "iters": 128,
+          "allocs": 3712,
+          "deallocs": 3712,
+          "alloc_bytes": 466432,
+          "dealloc_bytes": 466432
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "98b6dc84752e310d1a62f63e1c8940e80d817b7b",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1793388402,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
+    "frame_steady_state/overlay/visible_modal": {
+      "wall_ns_median": 907,
+      "alloc": {
+        "measured": {
+          "iters": 128,
+          "allocs": 1408,
+          "deallocs": 1408,
+          "alloc_bytes": 210560,
+          "dealloc_bytes": 210560
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "98b6dc84752e310d1a62f63e1c8940e80d817b7b",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.0.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "v2-v0-alloc-seed-agent-2026-09-24"
+          },
+          "captured_at_unix_s": 1793388402,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
     "frame_steady_state/reconcile_unchanged_1000": {
       "wall_ns_median": 8,
       "alloc": {
