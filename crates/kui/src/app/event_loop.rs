@@ -48,6 +48,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
+use super::event_clock::{EventClock, OsInputKind};
 use super::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreads};
 use super::wake::WakeSlot;
 use super::window_task::{WindowTask, WindowTaskConfig};
@@ -157,6 +158,9 @@ pub struct AppHandler {
     /// momentum transaction, whose `momentumPhase` is exposed by winit as a
     /// second Started/Moved/Ended sequence. See [`MouseWheelSequence`].
     mouse_wheel_sequences: rustc_hash::FxHashMap<WindowId, MouseWheelSequence>,
+
+    /// Stamps input with the OS event time.
+    event_clock: EventClock,
 
     /// App-level environment installers applied to every new window's root
     /// environment. Shared via `Arc` so this handler can hand windows the
@@ -323,6 +327,7 @@ impl AppHandler {
             current_modifiers: Modifiers::empty(),
             cursor_positions: rustc_hash::FxHashMap::default(),
             mouse_wheel_sequences: rustc_hash::FxHashMap::default(),
+            event_clock: EventClock::new(),
             env_entries,
             clipboard_override,
             session_observer,
@@ -1557,6 +1562,7 @@ impl AppHandler {
     }
 
     fn handle_cursor_moved(&mut self, id: WindowId, position: PhysicalPosition<f64>) {
+        let timestamp = self.event_clock.stamp(OsInputKind::Pointer);
         let Some(entry) = self.windows.get(id) else {
             return;
         };
@@ -1570,16 +1576,17 @@ impl AppHandler {
             .send(WindowEvent::Input(InputEvent::MouseMoved {
                 x: lx,
                 y: ly,
-                timestamp: EventTimestamp::now(),
+                timestamp,
             }));
     }
 
     fn handle_mouse_input(
-        &self,
+        &mut self,
         id: WindowId,
         state: winit::event::ElementState,
         button: winit::event::MouseButton,
     ) {
+        let timestamp = self.event_clock.stamp(OsInputKind::Button);
         let (x, y) = self
             .cursor_positions
             .get(&id)
@@ -1597,7 +1604,7 @@ impl AppHandler {
                     modifiers: self.current_modifiers,
                     x,
                     y,
-                    timestamp: EventTimestamp::now(),
+                    timestamp,
                 }));
         }
     }
@@ -1654,7 +1661,7 @@ impl AppHandler {
             .get(&id)
             .copied()
             .unwrap_or((0.0, 0.0));
-        let timestamp = EventTimestamp::now();
+        let timestamp = self.event_clock.stamp(OsInputKind::Wheel);
         let Some(scale_factor) = self
             .windows
             .get(id)
@@ -1695,13 +1702,13 @@ impl AppHandler {
     /// cancelling the previous owner before routing the second `Start`. The
     /// tracker is purely a wheel-side classifier for `PixelDelta + Moved`
     /// events.
-    fn handle_pinch_gesture(&self, id: WindowId, delta: f64, phase: winit::event::TouchPhase) {
+    fn handle_pinch_gesture(&mut self, id: WindowId, delta: f64, phase: winit::event::TouchPhase) {
         let (x, y) = self
             .cursor_positions
             .get(&id)
             .copied()
             .unwrap_or((0.0, 0.0));
-        let timestamp = EventTimestamp::now();
+        let timestamp = self.event_clock.stamp(OsInputKind::Magnify);
 
         let event = match phase {
             winit::event::TouchPhase::Started => {
@@ -1725,14 +1732,16 @@ impl AppHandler {
         }
     }
 
-    fn handle_cursor_entered(&self, id: WindowId) {
+    fn handle_cursor_entered(&mut self, id: WindowId) {
+        let timestamp = self.event_clock.stamp(OsInputKind::Entered);
         if let Some(entry) = self.windows.get(id) {
-            let event = Self::window_pointer_entered_event(EventTimestamp::now());
+            let event = Self::window_pointer_entered_event(timestamp);
             let _ = entry.event_tx.send(WindowEvent::Input(event));
         }
     }
 
     fn handle_cursor_left(&mut self, id: WindowId) {
+        let timestamp = self.event_clock.stamp(OsInputKind::Exited);
         self.cursor_positions.remove(&id);
         if let Some(sequence) = self.mouse_wheel_sequences.get_mut(&id) {
             sequence.reset();
@@ -1740,13 +1749,12 @@ impl AppHandler {
         if let Some(entry) = self.windows.get(id) {
             let _ = entry
                 .event_tx
-                .send(WindowEvent::Input(InputEvent::MouseLeft {
-                    timestamp: EventTimestamp::now(),
-                }));
+                .send(WindowEvent::Input(InputEvent::MouseLeft { timestamp }));
         }
     }
 
     fn handle_keyboard_input(&mut self, id: WindowId, key_event: winit::event::KeyEvent) {
+        let timestamp = self.event_clock.stamp(OsInputKind::Key);
         let winit::event::KeyEvent {
             physical_key,
             logical_key,
@@ -1781,16 +1789,16 @@ impl AppHandler {
                 .event_tx
                 .send(WindowEvent::Input(InputEvent::Keyboard {
                     event: keyboard_event,
-                    timestamp: EventTimestamp::now(),
+                    timestamp,
                 }));
         }
     }
 
-    fn handle_ime(&self, id: WindowId, ime: Ime) {
+    fn handle_ime(&mut self, id: WindowId, ime: Ime) {
+        let timestamp = self.event_clock.stamp(OsInputKind::Ime);
         let Some(entry) = self.windows.get(id) else {
             return;
         };
-        let timestamp = EventTimestamp::now();
         let input = match ime {
             Ime::Preedit(preedit, cursor) => InputEvent::ImeComposition {
                 preedit,
@@ -1824,6 +1832,7 @@ impl AppHandler {
         }
 
         if let Some(entry) = self.windows.get(id) {
+            // Receive time: a focus change is a notification, not an input event.
             let timestamp = EventTimestamp::now();
             let event = if focused {
                 InputEvent::WindowFocusGained { timestamp }
@@ -1832,6 +1841,7 @@ impl AppHandler {
             };
             let _ = entry.event_tx.send(WindowEvent::Input(event));
             if focused {
+                // Receive time: the pointer enters with the focus change.
                 let event = Self::window_pointer_entered_event(EventTimestamp::now());
                 let _ = entry.event_tx.send(WindowEvent::Input(event));
             }
@@ -1853,6 +1863,7 @@ impl AppHandler {
                     path,
                     x,
                     y,
+                    // Receive time: a drop is a drag callback, not an input event.
                     timestamp: EventTimestamp::now(),
                 }));
         }

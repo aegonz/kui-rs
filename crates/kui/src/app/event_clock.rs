@@ -16,11 +16,6 @@
 //! [`MAX_OS_EVENT_AGE`] before its receipt and never before the previous
 //! stamp. Focus changes and file drops are not stamped here: AppKit
 //! delivers them as notifications or drag callbacks.
-#![expect(
-    dead_code,
-    reason = "nothing outside the tests calls the clock until the host's input handlers \
-              stamp through it, and the expectation fails once they do"
-)]
 
 use std::time::{Duration, Instant};
 
