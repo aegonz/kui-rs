@@ -13,11 +13,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The wgpu calls that compile a shader.
+/// The wgpu calls that compile a shader. Matched without the receiver's
+/// dot, so a path-qualified call (`wgpu::Device::create_shader_module(..)`)
+/// is caught too, and `create_shader_module` covers its `_unchecked`,
+/// `_trusted` and `_passthrough` forms.
 const CALLS: &[&str] = &[
-    ".create_shader_module",
-    ".create_render_pipeline",
-    ".create_compute_pipeline",
+    "create_shader_module",
+    "create_render_pipeline",
+    "create_compute_pipeline",
+    "create_mesh_pipeline",
 ];
 
 /// The one file allowed to make them.
@@ -46,13 +50,8 @@ fn every_compile_goes_through_the_counted_door() {
         let body = fs::read_to_string(file)
             .unwrap_or_else(|error| panic!("could not read {relative}: {error}"));
         for (index, line) in body.lines().enumerate() {
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            for call in CALLS {
-                if line.contains(call) {
-                    hits.push(format!("{relative}:{}: {}", index + 1, line.trim()));
-                }
+            for _call in compile_calls(line) {
+                hits.push(format!("{relative}:{}: {}", index + 1, line.trim()));
             }
         }
     }
@@ -65,11 +64,45 @@ fn every_compile_goes_through_the_counted_door() {
 }
 
 #[test]
+fn a_compile_call_is_found_in_every_spelling() {
+    for line in [
+        "device.create_shader_module(descriptor)",
+        "wgpu::Device::create_shader_module(&device, descriptor)",
+        "Device::create_render_pipeline(&device, &descriptor)",
+        "unsafe { device.create_shader_module_trusted(descriptor, checks) }",
+        "device.create_compute_pipeline(&descriptor)",
+        "device.create_mesh_pipeline(&descriptor)",
+        ".map(|descriptor| Device::create_render_pipeline(device, descriptor))",
+    ] {
+        assert_eq!(compile_calls(line).count(), 1, "{line}");
+    }
+    assert_eq!(
+        compile_calls("    /// let pipeline = device.create_render_pipeline(&descriptor);").count(),
+        0,
+        "rustdoc names the calls"
+    );
+}
+
+#[test]
 fn the_door_makes_each_call_once() {
     let body = fs::read_to_string(workspace_root().join(DOOR)).expect("compile.rs exists");
-    for call in [".create_shader_module(", ".create_render_pipeline("] {
-        assert_eq!(body.matches(call).count(), 1, "{call} in {DOOR}");
+    for call in ["create_shader_module", "create_render_pipeline"] {
+        let calls = body
+            .lines()
+            .flat_map(compile_calls)
+            .filter(|found| *found == call)
+            .count();
+        assert_eq!(calls, 1, "{call} in {DOOR}");
     }
+}
+
+/// The compile calls `line` makes; none on a comment line.
+fn compile_calls(line: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let code = !line.trim_start().starts_with("//");
+    CALLS
+        .iter()
+        .copied()
+        .filter(move |call| code && line.contains(call))
 }
 
 fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
