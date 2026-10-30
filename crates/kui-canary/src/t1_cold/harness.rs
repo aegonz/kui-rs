@@ -135,6 +135,7 @@ impl ColdHarness {
 #[cfg(test)]
 mod tests {
     use kui::TextView;
+    use kui::metrics::counters::FontMatchScans;
     use kui::text::{DefaultFontFamily, TextMeasurer};
 
     use super::*;
@@ -164,6 +165,34 @@ mod tests {
         assert!(ui_ns > 0, "the first frame lays the text out");
         assert!(render_ns > 0, "the first frame encodes and submits");
         assert!(cold.render(1.0) > 0, "a render without a UI frame");
+    }
+
+    /// Both halves shape through one text system and the UI half shapes
+    /// first, so a render matches a style only after a font load has
+    /// cleared cosmic's match cache and the shaped-text cache. That
+    /// render's scan shows the thread class the render half runs under.
+    #[test]
+    fn a_render_half_counts_its_scans_on_the_render_thread() {
+        let mut cold = ColdRig::new().mount(|| Box::new(TextView::new("cold")));
+        let _ = cold.frame(COLD_SCALE);
+        let loaded = cold
+            .renderer
+            .text_system()
+            .lock()
+            .expect("the text lock")
+            .load_font(kui_test::fonts::FONT_BYTES);
+        assert!(loaded > 0, "a face loaded, so both caches cleared");
+        let before = FontMatchScans::this_thread();
+        let _ = cold.render(COLD_SCALE);
+        assert_eq!(
+            FontMatchScans::this_thread().since(before),
+            FontMatchScans {
+                ui_thread: 0,
+                render_thread: 1,
+                worker: 0,
+            },
+            "the render half reshapes its one string in its one style"
+        );
     }
 
     #[test]
