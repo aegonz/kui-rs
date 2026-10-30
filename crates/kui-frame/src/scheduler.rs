@@ -29,7 +29,9 @@
 //!   event in its own slot may. An event whose slot another frame took may
 //!   wait under either input rule; one in its own free slot only under
 //!   LateLatch, after a non-quiet slot, and only while the cadence is faster than
-//!   the refresh rate (a smoothed gap under 7/8 T). The successor is
+//!   the refresh rate (a smoothed gap under 7/8 T). An event stamped in the
+//!   slot before the one it is handled in counts as in its own slot when no
+//!   frame took that one: the OS event time precedes delivery. The successor is
 //!   predicted from that cadence: one smoothed gap after the event, give or
 //!   take three envelopes of its recent jitter, and the window opens no
 //!   later than T after the event, since the pointer may speed up. Under
@@ -685,9 +687,9 @@ impl FrameScheduler {
     /// vsync anyway.
     ///
     /// The first event after a quiet slot produces at once in its own free
-    /// slot, even when the cadence estimate survives the pause. Other own-slot
-    /// events wait only under `LateLatch` and while the pointer's smoothed
-    /// gap is under `OWN_SLOT_GAP` (7/8 T), when its
+    /// slot (`in_own_slot`), even when the cadence estimate survives the
+    /// pause. Other own-slot events wait only under `LateLatch` and while the
+    /// pointer's smoothed gap is under `OWN_SLOT_GAP` (7/8 T), when its
     /// events share slots. From 7/8 T on, a successor lands in the event's
     /// slot before L(k) only when jitter pulls it early, and the jitter
     /// envelope, which dropped reports and changes of speed widen, would
@@ -700,7 +702,7 @@ impl FrameScheduler {
         fast: bool,
     ) -> bool {
         let (under, of) = OWN_SLOT_GAP;
-        if received >= slot.begin
+        if self.in_own_slot(received, slot)
             && (self.input_rule == InputRule::Bypass
                 || self.pointer_cadence.follows_quiet_slot(slot)
                 || self
@@ -712,6 +714,26 @@ impl FrameScheduler {
         }
         self.pointer_cadence
             .successor_may_land(received, slot, latch, fast)
+    }
+
+    /// Whether the pointer event received at `received` is in its own slot
+    /// when its frame takes `slot`: it was received in `slot`, or in the
+    /// slot before while no frame took that one.
+    ///
+    /// The OS event time precedes delivery by the OS's dispatch delay, so an
+    /// event delivered in `slot` can be stamped in the slot before. When no
+    /// frame took that slot, `slot` is the first the event can land in, and
+    /// it gets the exemptions its receipt would have given it. An event
+    /// received in a slot another frame took is still one whose slot was
+    /// taken, whenever it was delivered. This only picks when `slot`'s frame
+    /// produces; `step` still produces at most one frame per slot.
+    fn in_own_slot(&self, received: Instant, slot: Slot) -> bool {
+        received >= slot.begin
+            || (received + slot.period >= slot.begin
+                && slot
+                    .index
+                    .checked_sub(1)
+                    .is_none_or(|previous| !self.is_consumed(previous)))
     }
 
     /// Whether registrations in `slot` wait for L(k) = `latch` for the
