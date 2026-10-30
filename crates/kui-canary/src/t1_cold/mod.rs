@@ -66,9 +66,9 @@ impl ColdProbe {
     ///
     /// Compiles are a process delta, because pipeline builds can run on
     /// builder threads. In a cold child nothing else runs, so the delta is
-    /// the transition's own; in a unit test another test can add to it. Scans are this thread's delta:
-    /// `ColdHarness` runs the UI and render halves on the calling thread and
-    /// marks each with its `FramePath`.
+    /// the transition's own; in a unit test another test can add to it.
+    /// Scans are this thread's delta: `ColdHarness` runs the UI and render
+    /// halves on the calling thread and marks each with its `FramePath`.
     pub fn finish(self, ui_ns: u64, render_ns: u64) -> ColdSample {
         let compiles = PipelineCompiles::process().since(self.compiles);
         let scans = FontMatchScans::this_thread().since(self.scans);
