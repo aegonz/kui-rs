@@ -9,10 +9,15 @@
 //! KUI keeps this ledger beside each `FontSystem` and counts a scan when it
 //! shapes in a style the ledger has not seen.
 //!
-//! Exact for the key KUI queries: one per shaped buffer, from the
-//! `TextStyle`'s family (or sans-serif), weight and style (KUI never sets
-//! stretch; `text_style_to_attrs`). cosmic's ligature probe and its
-//! ellipsis shaping query that same key (`shape.rs:982`, `:1426-1434`).
+//! Every buffer KUI shapes goes through `TextSystem::create_buffer`, and
+//! cosmic looks up two keys for it. Its `Buffer::new` first shapes an empty
+//! line in `Attrs::new()`: sans-serif at normal weight and style, which is
+//! `TextStyle::default()`'s key (`cosmic-text-0.19.0/src/buffer.rs:406-411`).
+//! Then the text is shaped in the `TextStyle`'s family (or sans-serif),
+//! weight and style (KUI never sets stretch; `text_style_to_attrs`).
+//! cosmic's ligature probe and its ellipsis shaping query that second key
+//! again (`shape.rs:982`, `:1426-1434`). The ledger notes both keys, in
+//! that order, once per buffer.
 //! Blind to cosmic's one query of its own: under `TextShaping::Basic`, a
 //! named family that lacks a glyph falls back to `Family::Monospace` or
 //! `Family::SansSerif` at the same weight and style (`shape.rs:503-522`).
@@ -28,7 +33,7 @@ use std::hash::BuildHasher;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use crate::style::TextStyle;
+use crate::style::{FontStyle, FontWeight, TextStyle};
 
 /// cosmic-text 0.19.0's `FONT_MATCHES_CACHE_SIZE_LIMIT`.
 pub(super) const COSMIC_MATCH_CACHE_LIMIT: usize = 256;
@@ -43,14 +48,25 @@ pub(super) struct FontMatchLedger {
 }
 
 impl FontMatchLedger {
-    /// Note that a buffer in `style` is about to be shaped. Returns whether
-    /// cosmic will scan the database for it, and counts that scan on the
-    /// calling thread.
+    /// Note that a buffer in `style` is about to be created: cosmic matches
+    /// `TextStyle::default()`'s key, then `style`'s. Counts each scan that
+    /// cosmic will make on the calling thread.
+    pub(super) fn observe_buffer(&mut self, style: &TextStyle) {
+        self.observe_key(None, FontWeight::Normal, FontStyle::Normal);
+        self.observe(style);
+    }
+
+    /// Note one lookup of `style`'s key. Returns whether cosmic will scan
+    /// the database for it, and counts that scan on the calling thread.
     pub(super) fn observe(&mut self, style: &TextStyle) -> bool {
+        self.observe_key(style.font_family.as_deref(), style.weight, style.style)
+    }
+
+    fn observe_key(&mut self, family: Option<&str>, weight: FontWeight, style: FontStyle) -> bool {
         if self.seen.len() >= COSMIC_MATCH_CACHE_LIMIT {
             self.seen.clear();
         }
-        let key = FxBuildHasher.hash_one((style.font_family.as_deref(), style.weight, style.style));
+        let key = FxBuildHasher.hash_one((family, weight, style));
         let scans = self.seen.insert(key);
         if scans {
             crate::metrics::counters::note_font_match_scan();
