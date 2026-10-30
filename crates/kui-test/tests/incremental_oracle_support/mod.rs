@@ -1404,27 +1404,25 @@ impl std::fmt::Display for PendingWork {
 /// The work an element's hover reaction may leave for the frames after the
 /// one that hovered it, by element type, or `None` for a type whose
 /// reaction the oracle does not know (which fails the run, naming it, so a
-/// new hoverable element is described here before it is tolerated):
+/// new hoverable element is described here before it is tolerated). The
+/// `layout()` call that changes the hover under the still pointer also runs
+/// the rebuild and the layout its reactions ask for, so a reaction leaves
+/// only motion that runs over the next frames:
 ///
-/// - a `ScrollbarElement` asks its scroll view for a relayout and fades its
-///   expanded track in through a scheduler registration (layout and a
-///   wake);
-/// - a `Button`'s hover handler writes its hover binding, which marks the
-///   button for a rebuild (registry dirt and a rebuild); the hover itself
-///   is painted in the frame.
+/// - a `ScrollbarElement` shows a gained hover at once, but one the pointer
+///   left eases the strip and the track back through an animation that
+///   marks the scroll view, and an `Auto` bar arms its idle fade (registry
+///   dirt and a wake);
+/// - a `Button` shows its hover in the frame and leaves nothing.
 fn hover_reaction(type_name: &str) -> Option<PendingWork> {
     if type_name.starts_with("Scrollbar") {
         Some(PendingWork {
-            layout: true,
+            registry: true,
             wake: true,
             ..PendingWork::default()
         })
     } else if type_name.starts_with("Button") {
-        Some(PendingWork {
-            rebuild: true,
-            registry: true,
-            ..PendingWork::default()
-        })
+        Some(PendingWork::default())
     } else {
         None
     }
@@ -1456,16 +1454,16 @@ pub struct Side {
 /// Such a frame must already equal a fresh build of the state and leave no
 /// work for a next frame, with two exceptions. First, when the operation
 /// moved a different element under a stationary pointer, the post-layout
-/// hover refresh hovers it inside the frame, and its hover reaction may
-/// take more frames ([`hover_reaction`]: a `Button` paints the new hover in
-/// the same frame but its binding write leaves a rebuild; a scrollbar asks
-/// for a relayout of its scroll view and fades in from the next frame on).
-/// So when hover moved, the frame may leave the work those reactions leave
-/// and no other, and it and the frame after it may differ from the fresh
-/// build only inside the rects of the elements that lost or gained hover
-/// and have a known hover reaction (an element with none, such as a row
-/// background, draws nothing late, so its rect tolerates nothing); the
-/// layout and everything else must already be final. Second, a theme
+/// hover refresh hovers it inside the frame, and the same `layout()` call
+/// runs the rebuild and the layout its hover reaction asks for; a reaction
+/// that eases still takes more frames ([`hover_reaction`]: a scrollbar the
+/// pointer left narrows and dims over the next frames). So when hover
+/// moved, the frame may leave the work those reactions leave and no other,
+/// and it and the frame after it may differ from the fresh build only
+/// inside the rects of the elements that lost or gained hover and have a
+/// known hover reaction (an element with none, such as a row background,
+/// draws nothing late, so its rect tolerates nothing); the layout and
+/// everything else must already be final. Second, a theme
 /// switch may leave a scheduler wake (it asks for one more frame from
 /// inside the frame that applies it; see
 /// `theme_switch_leaves_no_frame_behind.rs`).

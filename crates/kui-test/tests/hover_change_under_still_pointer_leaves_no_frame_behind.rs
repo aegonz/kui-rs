@@ -1,18 +1,14 @@
-//! An edit that moves a different `Button` under a still pointer leaves a
-//! frame that draws nothing new (found by the KUI v2 A5 incremental-against-
-//! fresh oracle).
+//! An edit that moves a different `Button` under a still pointer leaves no
+//! work behind the frame that applies it (found by the KUI v2 A5
+//! incremental-against-fresh oracle).
 //!
 //! The frame that applies the edit lays the rows out again, and the
 //! post-layout hover refresh hovers the button now under the pointer. The
-//! button paints its hover in that frame, from its hover binding, but the
-//! binding write marks the button rebuild-dirty, so the frame leaves a
-//! rebuild behind. The next frame rebuilds and draws the same frame again:
-//! an idle window renders one frame for nothing.
-//!
-//! The oracle tolerates this (a hover change may leave work), counts it and
-//! logs each case ("left work whose next frame drew the same frame again;
-//! hover moved under the still pointer"). This test fails until the hover
-//! write stops leaving work behind a frame that already shows it.
+//! button's hover binding write marks it rebuild-dirty; the same `layout()`
+//! call rebuilds that mark before the frame renders, so the frame shows the
+//! hover and asks for no next frame. Were the mark left for the next frame,
+//! that frame would draw the same frame again: an idle window would render
+//! one frame for nothing.
 
 #[allow(
     dead_code,
@@ -23,7 +19,6 @@ mod incremental_oracle_support;
 use incremental_oracle_support::{Incremental, Model, Op, Rng};
 
 #[test]
-#[ignore = "wasted frame: a hover change under a still pointer leaves a rebuild whose frame draws nothing new"]
 fn insert_that_moves_a_button_under_the_pointer_leaves_no_work() {
     let model = Model::initial(&mut Rng::new(1));
     let mut incremental = Incremental::new(model, &[false]);

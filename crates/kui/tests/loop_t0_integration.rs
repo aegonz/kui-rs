@@ -16,6 +16,8 @@
 //!   than it (2 or more distinct receipts in the previous slot) and content demand (a
 //!   lane request, a state write through the `STATE` wake) produce at the
 //!   L(k) deadline the loop arms on its link;
+//! - a state write that moves a different button under a still pointer
+//!   renders one frame, which already shows the hover;
 //! - L(k) reserves the GPU cost the render thread last reported on the
 //!   wake slot, not the GPU budget (G-time);
 //! - while the pointer is active (an event in the previous two slots, or
@@ -67,8 +69,9 @@ use kui::app::testing::{
 use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{
     AnyView, Empty, EventTimestamp, InputEvent, InteractionModifiers, LayoutModifiers, RectView,
+    VStack,
 };
-use kui::composites::{PulseOpacity, Spinner};
+use kui::composites::{Button, PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
 use kui::graphics::GpuCostSample;
 use kui::input::{Modifiers, MouseButton};
@@ -1256,6 +1259,62 @@ fn a_state_write_produces_through_the_state_wake() {
     // The write marks the scope on the dirty registry, which wakes the loop
     // with `STATE` and no lane: only the pending marks make it demand.
     assert_content_waits_for_the_armed_latch(&mut run, || value.set(1));
+    run.harness.shutdown();
+}
+
+/// A state write that moves a different button under a still pointer renders
+/// one frame. That frame's post-layout hover refresh hovers the button, whose
+/// hover binding write marks it for rebuild; the frame runs that rebuild
+/// before it renders. So the hover shows in the frame that moved the button,
+/// and no frame follows it to draw the same frame again.
+#[test]
+fn a_button_moved_under_a_still_pointer_renders_one_frame() {
+    let lifted = Observable::new(false);
+    let view_lifted = lifted.clone();
+    let mut run = Manual::start(Box::new(move || {
+        let lifted = view_lifted.clone();
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            // Each button is 56 tall (40 of content and its padding): A spans
+            // y 40..96 below the 40-tall spacer, and B 56..112 once the
+            // spacer is gone, so a pointer at y 80 rests on A, then on B.
+            let spacer = if ctx.read(&lifted) { 0.0 } else { 40.0 };
+            VStack::new((
+                RectView::new().size(100.0, spacer),
+                Button::new(RectView::new().size(100.0, 40.0)),
+                Button::new(RectView::new().size(100.0, 40.0)),
+            ))
+            .spacing(0.0)
+        })) as Box<dyn AnyView>
+    }));
+    run.steps(8);
+    run.send(WindowEvent::Input(InputEvent::MouseMoved {
+        x: 50.0,
+        y: 80.0,
+        timestamp: EventTimestamp {
+            instant: run.now(),
+            tick: 1,
+        },
+    }));
+    // Until the link stops: the pointer's frames are done.
+    let mut periods = 0;
+    while run.link.lock().running {
+        assert!(periods < 8, "the link still runs {periods} periods on");
+        run.steps(8);
+        periods += 1;
+    }
+    let before = run.harness.settle(SETTLE);
+
+    lifted.set(true);
+    run.parked_after(before.parks);
+    run.steps(8 * 8);
+    let state = run.harness.settle(SETTLE);
+
+    let frames = published(&state).len() - published(&before).len();
+    assert_eq!(
+        frames, 1,
+        "the frame that moved B under the pointer shows its hover, and no frame \
+         follows it: {state:?}"
+    );
     run.harness.shutdown();
 }
 

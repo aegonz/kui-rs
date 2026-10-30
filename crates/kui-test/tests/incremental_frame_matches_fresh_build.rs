@@ -13,11 +13,12 @@
 //! frame that applies it must already equal the fresh build and leave no
 //! work behind, because an idle window presents that frame and nothing after
 //! it. The one exception is a stationary pointer: when the operation moves a
-//! different element under it, that element's hover reaction may come in
-//! later frames (a scrollbar fades in), so that frame may leave work and
-//! differ from the fresh build inside the rects of the elements that lost or
-//! gained hover and have a known hover reaction (a button, a scrollbar), and
-//! nowhere else (`incremental_oracle_support::FirstFrame`);
+//! different element under it, the frame finishes that element's hover
+//! reaction, but a reaction that eases runs on in later frames (a scrollbar
+//! the pointer left narrows and dims), so that frame may leave that motion
+//! and differ from the fresh build inside the rects of the elements that
+//! lost or gained hover and have a known hover reaction (a button, a
+//! scrollbar), and nowhere else (`incremental_oracle_support::FirstFrame`);
 //! those frames are counted and logged. The frame that applies a wheel
 //! scroll must already show the settled scroll offset and layout, and may
 //! differ from the fresh build only inside the scrollbars and hover rects.

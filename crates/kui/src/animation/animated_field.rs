@@ -268,8 +268,11 @@ impl<T: Animatable + PartialEq> AnimatedField<T> {
     /// Settle at `value` without animating and without notifying the value
     /// listener: stop any running motion where it is and pin the tween to
     /// `value`. For an owner that has nothing on screen drawn from this
-    /// field, so nothing needs repainting; [`Self::reset_to`] notifies when
-    /// the controller moves, which marks the owner for another frame.
+    /// field, so nothing needs repainting, or one that repaints in the pass
+    /// that settles it, as a scroll view laying itself out does.
+    /// [`Self::reset_to`] and a [`Self::set_target`] with no animation
+    /// rewind the controller, which notifies whenever an earlier animation
+    /// moved it and so marks the owner for another frame.
     pub fn settle_unnotified(&mut self, value: T) {
         if let Some(controller) = &self.controller {
             controller.stop();
@@ -977,6 +980,23 @@ mod tests {
         field.set_target(1.0, Some(linear));
         assert_eq!(field.value(), 0.0);
         assert!(field.is_animating());
+
+        // Once that animation has run to its end, a snap through
+        // `set_target` would rewind the controller and mark the owner;
+        // settling marks nothing.
+        let t1 = t0 + Duration::from_millis(200);
+        pump(&scheduler, t1);
+        pump(&scheduler, t1 + Duration::from_millis(200));
+        assert!(!field.is_animating(), "precondition: the animation ended");
+        registry.clear();
+
+        field.settle_unnotified(4.0);
+
+        assert_eq!(field.value(), 4.0);
+        assert!(
+            !registry.has_dirty(),
+            "settling after a completed animation must not mark the owner"
+        );
     }
 
     #[test]

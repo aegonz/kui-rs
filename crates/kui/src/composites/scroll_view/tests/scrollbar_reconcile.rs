@@ -135,8 +135,7 @@ fn removing_a_dragged_scrollbar_clears_its_drag_and_rests_the_next_bar() {
     let (_binding, registry) = attach_scrollbar_animators_with_registry(&mut element);
 
     // A thumb press queues `BeginDrag`; the next layout enters the drag,
-    // which holds the bar lit and expanded. The hold's animations are still
-    // running when the bar goes.
+    // whose hold snaps the bar lit and expanded in that layout.
     element
         .shared
         .lock()
@@ -145,7 +144,11 @@ fn removing_a_dragged_scrollbar_clears_its_drag_and_rests_the_next_bar() {
         });
     fixture.lay_out(&mut element, OVERFLOWS);
     assert_eq!(element.scrollbar_drag_axis(), Some(Axis::Vertical));
-    assert!(element.scrollbar_strip_thickness.is_animating());
+    assert_eq!(
+        element.scrollbar_strip_thickness.value(),
+        element.scrollbar_style().thickness_expanded
+    );
+    assert!(!element.scrollbar_strip_thickness.is_animating());
 
     registry.clear();
     fixture.lay_out(&mut element, FITS);
@@ -158,7 +161,7 @@ fn removing_a_dragged_scrollbar_clears_its_drag_and_rests_the_next_bar() {
     assert_at_rest(&element);
     assert!(
         !registry.has_dirty(),
-        "stopping the hold's animations must not ask for another frame"
+        "parking the held bar's visuals must not ask for another frame"
     );
 
     // The host then cancels the session whose holder is gone, and its

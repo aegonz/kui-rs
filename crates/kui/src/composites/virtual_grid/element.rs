@@ -52,8 +52,8 @@ use super::super::scroll_view::scrollbar::{
     ScrollbarShared,
 };
 use super::super::scroll_view::{
-    SCROLLBAR_EXPAND_IN, SCROLLBAR_EXPAND_OUT, SCROLLBAR_FADE_IN, SCROLLBAR_FADE_OUT,
-    SCROLLBAR_IDLE_DELAY, ScrollbarStyle, ScrollbarVisibility,
+    SCROLLBAR_EXPAND_OUT, SCROLLBAR_FADE_IN, SCROLLBAR_FADE_OUT, SCROLLBAR_IDLE_DELAY,
+    ScrollbarStyle, ScrollbarVisibility,
 };
 use super::diagnostics::GridDiagnostics;
 use super::{
@@ -3423,15 +3423,14 @@ impl VirtualGridElement {
 
         if !opacity_skip {
             if hold_open {
+                // Show the bar at once, unmarked: the layout that sees the
+                // hover belongs to the frame that shows it, and repaints the
+                // grid (see ScrollView's `tick_scrollbar_fade`).
                 self.scrollbar_idle_handle = None;
                 self.scrollbar_shared.lock().idle_fade_deadline = None;
                 let target = *self.scrollbar_opacity.target();
-                if (target - 1.0).abs() > f32::EPSILON {
-                    self.scrollbar_opacity.set_target(
-                        1.0,
-                        AnimationSpec::ease_out(SCROLLBAR_FADE_IN)
-                            .resolve(policy, AnimationChannel::Opacity),
-                    );
+                if (target - 1.0).abs() > f32::EPSILON || self.scrollbar_opacity.is_animating() {
+                    self.scrollbar_opacity.settle_unnotified(1.0);
                 }
             } else if idle_fade_pending {
                 self.scrollbar_idle_handle = None;
@@ -3450,30 +3449,41 @@ impl VirtualGridElement {
             }
         }
 
-        let (target_thickness, target_track_alpha, expand_dur) = if hold_open {
-            (
-                self.scrollbar_style.thickness_expanded,
-                1.0_f32,
-                SCROLLBAR_EXPAND_IN,
-            )
+        // The strip widens and the track lights at once on hover, and both
+        // ease back when the pointer leaves.
+        let (target_thickness, target_track_alpha) = if hold_open {
+            (self.scrollbar_style.thickness_expanded, 1.0_f32)
         } else {
-            (
-                self.scrollbar_style.thickness,
-                0.0_f32,
-                SCROLLBAR_EXPAND_OUT,
-            )
+            (self.scrollbar_style.thickness, 0.0_f32)
         };
-        if (*self.scrollbar_strip_thickness.target() - target_thickness).abs() > f32::EPSILON {
-            self.scrollbar_strip_thickness.set_target(
-                target_thickness,
-                AnimationSpec::ease_out(expand_dur).resolve(policy, AnimationChannel::Layout),
-            );
-        }
-        if (*self.scrollbar_track_alpha.target() - target_track_alpha).abs() > f32::EPSILON {
-            self.scrollbar_track_alpha.set_target(
-                target_track_alpha,
-                AnimationSpec::ease_out(expand_dur).resolve(policy, AnimationChannel::Opacity),
-            );
+        let strip_moves =
+            (*self.scrollbar_strip_thickness.target() - target_thickness).abs() > f32::EPSILON;
+        let track_moves =
+            (*self.scrollbar_track_alpha.target() - target_track_alpha).abs() > f32::EPSILON;
+        if hold_open {
+            if strip_moves {
+                self.scrollbar_strip_thickness
+                    .settle_unnotified(target_thickness);
+            }
+            if track_moves {
+                self.scrollbar_track_alpha
+                    .settle_unnotified(target_track_alpha);
+            }
+        } else {
+            if strip_moves {
+                self.scrollbar_strip_thickness.set_target(
+                    target_thickness,
+                    AnimationSpec::ease_out(SCROLLBAR_EXPAND_OUT)
+                        .resolve(policy, AnimationChannel::Layout),
+                );
+            }
+            if track_moves {
+                self.scrollbar_track_alpha.set_target(
+                    target_track_alpha,
+                    AnimationSpec::ease_out(SCROLLBAR_EXPAND_OUT)
+                        .resolve(policy, AnimationChannel::Opacity),
+                );
+            }
         }
     }
 
@@ -5309,6 +5319,92 @@ mod tests {
             "the scrollbar must not begin fading while content is still moving",
         );
         assert_eq!(refreshed_deadline, mid + SCROLLBAR_IDLE_DELAY);
+    }
+
+    /// Hover shows at once on a grid's scrollbar, as on a scroll view's: the
+    /// layout that finds the pointer on the bar makes it opaque, wide and
+    /// lit, with no animation frames. Leaving the bar still eases back.
+    #[test]
+    fn hover_snaps_the_grid_scrollbar_in_the_hovering_layout_and_eases_out() {
+        let mut element = scroll_test_grid(ScrollPhysics::default(), 100);
+        element.scrollbar_visibility = ScrollbarVisibility::Auto;
+        let start = Instant::now();
+        element.last_frame_time = start;
+        let clock = Arc::new(crate::animation::FakeAnimationClock::new(start))
+            as Arc<dyn crate::animation::AnimationClock>;
+        let binding =
+            crate::scheduler::SchedulerBinding::new(clock, crate::app::wake::WakeSlot::new());
+        let registry = Arc::new(DirtyRegistry::new());
+        let id = element.id;
+        for field in [
+            &mut element.scrollbar_opacity,
+            &mut element.scrollbar_strip_thickness,
+            &mut element.scrollbar_track_alpha,
+        ] {
+            field.attach_explicit(
+                &binding,
+                Some((Arc::clone(&registry), id)),
+                Lane::Paint,
+                Activity::Essential,
+            );
+        }
+        let style = element.scrollbar_style.clone();
+        assert!(
+            element.scrollbar_opacity.value().abs() < f32::EPSILON,
+            "precondition: an Auto bar at rest is transparent"
+        );
+
+        element.scrollbar_shared.lock().hover_axis = Some(Axis::Vertical);
+        element.tick_scrollbar_fade();
+
+        assert!((element.scrollbar_opacity.value() - 1.0).abs() < f32::EPSILON);
+        assert!(
+            (element.scrollbar_strip_thickness.value() - style.thickness_expanded).abs()
+                < f32::EPSILON
+        );
+        assert!((element.scrollbar_track_alpha.value() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(
+            binding.registration_stats().firing(),
+            0,
+            "a hover that shows at once runs no animation frames"
+        );
+
+        element.scrollbar_shared.lock().hover_axis = None;
+        element.tick_scrollbar_fade();
+        assert!(
+            binding.registration_stats().firing() > 0,
+            "leaving the bar eases the strip and the track back"
+        );
+        binding.fire_at(start);
+        binding.fire_at(start + SCROLLBAR_EXPAND_OUT / 2);
+        let strip = element.scrollbar_strip_thickness.value();
+        assert!(
+            strip > style.thickness && strip < style.thickness_expanded,
+            "mid collapse: {strip}"
+        );
+
+        // Once the way back has run to its end, a new hover snaps the bar
+        // again without marking the grid: the layout that snaps it paints it
+        // in that frame, and a mark would only draw that frame again next.
+        binding.fire_at(start + SCROLLBAR_EXPAND_OUT * 2);
+        assert_eq!(
+            binding.registration_stats().firing(),
+            0,
+            "precondition: the way back ran to its end"
+        );
+        registry.clear();
+        element.scrollbar_shared.lock().hover_axis = Some(Axis::Vertical);
+        element.tick_scrollbar_fade();
+        assert!(
+            (element.scrollbar_strip_thickness.value() - style.thickness_expanded).abs()
+                < f32::EPSILON
+        );
+        assert!((element.scrollbar_track_alpha.value() - 1.0).abs() < f32::EPSILON);
+        assert!(
+            !registry.has_dirty(),
+            "the snap marks nothing for a next frame (paint-only: {:?})",
+            registry.drain_paint_only()
+        );
     }
 
     #[test]

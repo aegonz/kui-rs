@@ -48,11 +48,9 @@ pub use style::ScrollbarStyle;
 pub(crate) const SCROLLBAR_IDLE_DELAY: Duration = Duration::from_millis(700);
 pub(crate) const SCROLLBAR_FADE_IN: Duration = Duration::from_millis(120);
 pub(crate) const SCROLLBAR_FADE_OUT: Duration = Duration::from_millis(250);
-/// Hover-in duration for the strip-thickness expansion and track-alpha
-/// fade-in. Native macOS uses roughly this cadence.
-pub(crate) const SCROLLBAR_EXPAND_IN: Duration = Duration::from_millis(120);
 /// Hover-out duration for the strip-thickness collapse and track-alpha
-/// fade-out. Slightly slower than the fade-in for a softer feel.
+/// fade-out. Hover-in has no duration: the strip widens and the track
+/// lights in the frame that hovers the bar.
 pub(crate) const SCROLLBAR_EXPAND_OUT: Duration = Duration::from_millis(180);
 
 // Re-exports for the `tests` submodule's `use super::super::*;` glob,

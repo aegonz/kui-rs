@@ -5,12 +5,32 @@ use super::support::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::super::SCROLLBAR_EXPAND_IN;
+use super::super::{SCROLLBAR_EXPAND_OUT, SCROLLBAR_FADE_OUT, SCROLLBAR_IDLE_DELAY};
 use crate::animation::{AnimationChannel, AnimationPolicy};
 use crate::layout::Axis;
 use crate::scheduler::SchedulerBinding;
 
 fn build_always_visible_vertical() -> (ScrollViewElement, Rect, Arc<SchedulerBinding>) {
+    build_vertical(ScrollbarVisibility::Always)
+}
+
+fn build_vertical(
+    visibility: ScrollbarVisibility,
+) -> (ScrollViewElement, Rect, Arc<SchedulerBinding>) {
+    let (element, bounds, binding, _registry) = build_vertical_with_registry(visibility);
+    (element, bounds, binding)
+}
+
+/// [`build_vertical`], with the dirty registry the animators' value
+/// listeners mark.
+fn build_vertical_with_registry(
+    visibility: ScrollbarVisibility,
+) -> (
+    ScrollViewElement,
+    Rect,
+    Arc<SchedulerBinding>,
+    Arc<DirtyRegistry>,
+) {
     let env = Environment::new();
     let _harness = crate::test_redraw::test_redraw_harness();
     let mut build_ctx = _harness.build_context(&env);
@@ -18,7 +38,7 @@ fn build_always_visible_vertical() -> (ScrollViewElement, Rect, Arc<SchedulerBin
     let transaction = crate::animation::Transaction::default();
     let mut layout_ctx = crate::component::LayoutCtx::for_test(&mut owner, &env, &transaction);
     let view = ScrollView::new(RectView::new().fill(Color::BLACK).size(300.0, 2000.0))
-        .scrollbar_visibility(ScrollbarVisibility::Always);
+        .scrollbar_visibility(visibility);
     let mut element = view.build(&mut build_ctx);
     // layout-v2: single-pass `layout` both measures and positions children,
     // so the scrollbar slot's cached bounds are populated here — the old
@@ -29,8 +49,8 @@ fn build_always_visible_vertical() -> (ScrollViewElement, Rect, Arc<SchedulerBin
         &mut layout_ctx,
     );
     let bounds = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
-    let binding = attach_scrollbar_animators(&mut element);
-    (element, bounds, binding)
+    let (binding, registry) = attach_scrollbar_animators_with_registry(&mut element);
+    (element, bounds, binding, registry)
 }
 
 /// Force the hover flag on the vertical axis and tick the
@@ -40,73 +60,119 @@ fn force_hover_and_tick(element: &mut ScrollViewElement, now: Instant) {
     element.tick_scrollbar_fade(now);
 }
 
+/// Hover shows at once: the layout that finds the pointer on the bar snaps
+/// the strip to its expanded width and lights the track. An eased hover-in
+/// would draw the bar at rest in the frame that hovered it, so the hover
+/// would show only in later frames.
 #[test]
-fn hover_animates_strip_from_thickness_to_thickness_expanded() {
+fn hover_snaps_the_strip_wide_and_the_track_lit_in_the_hovering_layout() {
     let (mut element, _bounds, binding) = build_always_visible_vertical();
     let style = element.scrollbar_style().clone();
     let t0 = binding.current_frame_time();
-    // At rest, the strip thickness equals the resting width.
     let rest = element.scrollbar_strip_thickness.value();
     assert!(
         (rest - style.thickness).abs() < f32::EPSILON,
         "rest strip = {rest}, expected {}",
         style.thickness
     );
+    assert!(element.scrollbar_track_alpha.value().abs() < f32::EPSILON);
+
     force_hover_and_tick(&mut element, t0);
+
+    let strip = element.scrollbar_strip_thickness.value();
     assert!(
-        (element.scrollbar_strip_thickness.target() - style.thickness_expanded).abs()
-            < f32::EPSILON,
-        "hover should retarget thickness to thickness_expanded"
-    );
-    // Anchor frame: the expand ticker anchors its epoch to the first
-    // frame that fires it (lazy epoch), reporting elapsed 0 here.
-    pump(&binding, t0);
-    // Mid-animation sample should sit strictly between the two.
-    pump(&binding, t0 + SCROLLBAR_EXPAND_IN / 2);
-    let mid_thickness = element.scrollbar_strip_thickness.value();
-    assert!(
-        mid_thickness > style.thickness && mid_thickness < style.thickness_expanded,
-        "mid expand: {mid_thickness} between {} and {}",
-        style.thickness,
+        (strip - style.thickness_expanded).abs() < f32::EPSILON,
+        "hovered strip = {strip}, expected {} at once",
         style.thickness_expanded
     );
-    // After the full duration the strip has reached its target.
-    pump(
-        &binding,
-        t0 + SCROLLBAR_EXPAND_IN + Duration::from_millis(1),
-    );
-    let landed = element.scrollbar_strip_thickness.value();
+    let alpha = element.scrollbar_track_alpha.value();
     assert!(
-        (landed - style.thickness_expanded).abs() < f32::EPSILON,
-        "post-expand: {landed}, expected {}",
-        style.thickness_expanded
+        (alpha - 1.0).abs() < f32::EPSILON,
+        "hovered track alpha = {alpha}, expected 1.0 at once"
+    );
+    assert_eq!(
+        binding.registration_stats().firing(),
+        0,
+        "a hover that shows at once runs no animation frames"
     );
 }
 
+/// An `Auto` bar at rest is transparent; hovering it makes it opaque in the
+/// same layout, with no fade-in frames.
 #[test]
-fn hover_animates_track_alpha_zero_to_one() {
-    let (mut element, _bounds, binding) = build_always_visible_vertical();
+fn hover_snaps_an_auto_scrollbar_opaque_in_the_hovering_layout() {
+    let (mut element, _bounds, binding) = build_vertical(ScrollbarVisibility::Auto);
     let t0 = binding.current_frame_time();
-    assert!(element.scrollbar_track_alpha.value().abs() < f32::EPSILON);
+    assert!(
+        element.scrollbar_opacity.value().abs() < f32::EPSILON,
+        "precondition: an Auto bar at rest is transparent"
+    );
+
     force_hover_and_tick(&mut element, t0);
+
+    let opacity = element.scrollbar_opacity.value();
     assert!(
-        (element.scrollbar_track_alpha.target() - 1.0).abs() < f32::EPSILON,
-        "hover should retarget track alpha to 1.0"
+        (opacity - 1.0).abs() < f32::EPSILON,
+        "hovered opacity = {opacity}, expected 1.0 at once"
     );
-    // Anchor frame: lazy epoch — the expand ticker reports elapsed 0 here.
+    assert_eq!(
+        binding.registration_stats().firing(),
+        0,
+        "a hover that shows at once runs no fade-in frames"
+    );
+}
+
+/// A hover that comes back after an earlier one has eased out snaps the bar
+/// without marking the scroll view. The layout that snaps the bar paints
+/// it in that frame; a mark made after the frame's rebuild would wait for
+/// the next frame, which would draw the same bar again.
+#[test]
+fn a_hover_snap_after_an_eased_leave_marks_nothing_for_a_next_frame() {
+    let (mut element, _bounds, binding, registry) =
+        build_vertical_with_registry(ScrollbarVisibility::Auto);
+    let style = element.scrollbar_style().clone();
+    let t0 = binding.current_frame_time();
+    force_hover_and_tick(&mut element, t0);
+
+    // Leave: the strip and the track ease back, and the bar fades out
+    // once the idle deadline fires. Run every one of them to its end.
+    element.shared.lock().hover_axis = None;
+    element.tick_scrollbar_fade(t0);
     pump(&binding, t0);
-    pump(&binding, t0 + SCROLLBAR_EXPAND_IN / 2);
-    let mid = element.scrollbar_track_alpha.value();
+    pump(&binding, t0 + SCROLLBAR_EXPAND_OUT * 2);
+    let idle = t0 + SCROLLBAR_IDLE_DELAY;
+    pump(&binding, idle);
+    element.tick_scrollbar_fade(idle);
+    pump(&binding, idle);
+    pump(&binding, idle + SCROLLBAR_FADE_OUT * 2);
     assert!(
-        mid > 0.0 && mid < 1.0,
-        "mid track alpha = {mid}, expected (0,1)"
+        (element.scrollbar_strip_thickness.value() - style.thickness).abs() < f32::EPSILON
+            && element.scrollbar_track_alpha.value().abs() < f32::EPSILON
+            && element.scrollbar_opacity.value().abs() < f32::EPSILON,
+        "precondition: the bar is back at rest"
     );
-    pump(
-        &binding,
-        t0 + SCROLLBAR_EXPAND_IN + Duration::from_millis(1),
+    assert_eq!(
+        binding.registration_stats().firing(),
+        0,
+        "precondition: nothing animates"
     );
-    let landed = element.scrollbar_track_alpha.value();
-    assert!((landed - 1.0).abs() < f32::EPSILON, "post-expand: {landed}");
+    registry.clear();
+
+    let later = idle + SCROLLBAR_FADE_OUT * 4;
+    force_hover_and_tick(&mut element, later);
+
+    assert!(
+        (element.scrollbar_opacity.value() - 1.0).abs() < f32::EPSILON
+            && (element.scrollbar_strip_thickness.value() - style.thickness_expanded).abs()
+                < f32::EPSILON
+            && (element.scrollbar_track_alpha.value() - 1.0).abs() < f32::EPSILON,
+        "the second hover shows at once too"
+    );
+    assert!(
+        !registry.has_dirty(),
+        "the snap marks nothing for a next frame (paint-only: {:?})",
+        registry.drain_paint_only()
+    );
 }
 
 #[test]
@@ -115,8 +181,9 @@ fn leaving_hover_animates_back_to_rest_thickness() {
     let style = element.scrollbar_style().clone();
     let t0 = binding.current_frame_time();
     force_hover_and_tick(&mut element, t0);
-    // Jump to the settled hovered state.
-    let post = t0 + SCROLLBAR_EXPAND_IN + Duration::from_millis(1);
+    // The hover snapped the bar to its hovered state; a frame later the
+    // pointer leaves it.
+    let post = t0 + Duration::from_millis(8);
     pump(&binding, post);
     // Leave hover and tick again.
     element.shared.lock().hover_axis = None;
@@ -128,6 +195,22 @@ fn leaving_hover_animates_back_to_rest_thickness() {
     assert!(
         element.scrollbar_track_alpha.target().abs() < f32::EPSILON,
         "leave-hover should retarget track alpha back to 0"
+    );
+    // Unlike the hover-in, the way back eases: halfway through, the strip
+    // and the track sit between their hovered and rest values.
+    pump(&binding, post);
+    pump(&binding, post + SCROLLBAR_EXPAND_OUT / 2);
+    let mid_strip = element.scrollbar_strip_thickness.value();
+    assert!(
+        mid_strip > style.thickness && mid_strip < style.thickness_expanded,
+        "mid collapse: {mid_strip} between {} and {}",
+        style.thickness,
+        style.thickness_expanded
+    );
+    let mid_alpha = element.scrollbar_track_alpha.value();
+    assert!(
+        mid_alpha > 0.0 && mid_alpha < 1.0,
+        "mid track fade-out = {mid_alpha}, expected (0,1)"
     );
 }
 
@@ -190,9 +273,10 @@ fn animation_policy_disabled_snaps_scrollbar_animations() {
 
 #[test]
 fn animation_policy_reduced_motion_snaps_layout_keeps_opacity() {
-    // Strip thickness is a Layout-channel animation and snaps
-    // under ReducedMotion. Track alpha is Opacity-channel and is
-    // shortened but still tweens.
+    // Strip thickness is a Layout-channel animation and snaps under
+    // ReducedMotion. Track alpha is Opacity-channel and is shortened but
+    // still tweens. Hover-in snaps under every policy, so the channels
+    // differ on the way back, when the pointer leaves the bar.
     let mut env = Environment::new();
     env.insert(AnimationPolicy::ReducedMotion);
     let _harness = crate::test_redraw::test_redraw_harness();
@@ -213,22 +297,23 @@ fn animation_policy_reduced_motion_snaps_layout_keeps_opacity() {
     let t0 = binding.current_frame_time();
     element.shared.lock().hover_axis = Some(Axis::Vertical);
     element.tick_scrollbar_fade(t0);
+    element.shared.lock().hover_axis = None;
+    element.tick_scrollbar_fade(t0);
     // Layout-channel snap: pump a frame; controller's effective
     // duration is zero so it settles immediately.
     pump(&binding, t0 + Duration::from_nanos(1));
     let strip = element.scrollbar_strip_thickness.value();
     assert!(
-        (strip - style.thickness_expanded).abs() < f32::EPSILON,
-        "ReducedMotion (Layout): expected snap to {}, got {strip}",
-        style.thickness_expanded
+        (strip - style.thickness).abs() < f32::EPSILON,
+        "ReducedMotion (Layout): expected snap back to {}, got {strip}",
+        style.thickness
     );
-    // Opacity-channel still tweens, just briefly. At t0 (no frame
-    // pumped past the kick-off yet from the policy's reduced-motion
-    // pov) it is strictly less than its target.
-    let alpha_at_start = element.scrollbar_track_alpha.value();
+    // Opacity-channel still tweens, just briefly: one frame past the
+    // kick-off, the track has not reached its target yet.
+    let alpha = element.scrollbar_track_alpha.value();
     assert!(
-        alpha_at_start < 1.0,
-        "ReducedMotion (Opacity): track should still tween, got {alpha_at_start}"
+        alpha > 0.0,
+        "ReducedMotion (Opacity): track should still tween out, got {alpha}"
     );
 }
 

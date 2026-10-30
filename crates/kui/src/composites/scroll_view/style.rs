@@ -15,8 +15,9 @@
 //!
 //! * **Rest:** thin painted strip ([`Self::thickness`]), no track
 //!   visible. Thumb color is the standard [`Self::thumb_color`].
-//! * **Hover:** strip expands to [`Self::thickness_expanded`], track
-//!   fades in as a rounded capsule fill. **Thumb color is unchanged
+//! * **Hover:** strip snaps to [`Self::thickness_expanded`] and the
+//!   track shows as a rounded capsule fill in the frame that hovers the
+//!   bar; both ease back when the pointer leaves. **Thumb color is unchanged
 //!   from rest** — only thickness and track visibility change. This
 //!   matches macOS behavior; the brightening you may remember from
 //!   older overlay scrollbars belonged to a previous design tier.
