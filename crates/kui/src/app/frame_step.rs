@@ -27,7 +27,11 @@ use crate::scene::SceneId;
 use crate::view_host::ViewContainer;
 use crate::window::{WindowId, WindowSessionId, set_focused_element};
 
+#[cfg(feature = "testing")]
+use super::frame_mailbox::FrameMailbox;
 use super::render_thread::RenderThread;
+#[cfg(feature = "testing")]
+use crate::render::FrameSnapshot;
 
 /// The winit calls a frame step makes.
 ///
@@ -64,6 +68,158 @@ impl WindowHost for Window {
     }
 }
 
+/// The winit calls of a window that has none (`testing`): the headless
+/// step and `LoopHarness` use it.
+#[cfg(feature = "testing")]
+pub(crate) struct NullHost;
+
+#[cfg(feature = "testing")]
+impl WindowHost for NullHost {
+    fn set_cursor(&self, _icon: CursorIcon) {}
+
+    fn set_cursor_visible(&self, _visible: bool) {}
+
+    fn set_ime_allowed(&self, _allowed: bool) {}
+
+    fn set_cursor_grab(&self, _mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
+        Ok(())
+    }
+}
+
+/// Where a step publishes its frames (test-spine map D1 (a)).
+///
+/// `Render` is the window's render thread. `Capture` (`testing`) keeps the
+/// frame on the producing thread: [`FrameStep::headless`] builds it, and
+/// kui-test and the canary tiers read the frame back from it. Without
+/// `testing` the enum has one variant, so each match is the render
+/// thread's call. Crate-private because `RenderThread` is.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a step holds one publisher for its life, built once and never moved per \
+              frame; a boxed capture would add a pointer chase to every captured frame"
+)]
+pub(crate) enum FramePublisher {
+    /// The window's render thread (production and `LoopHarness`).
+    Render(RenderThread),
+    /// A headless capture (`testing`).
+    #[cfg(feature = "testing")]
+    #[expect(
+        dead_code,
+        reason = "FrameStep::headless is the only constructor, and it is not in this build"
+    )]
+    Capture(CaptureSink),
+}
+
+/// A headless frame consumer (`testing`; map D1 (a)).
+///
+/// It publishes through a [`FrameMailbox`] of its own, as the render
+/// thread's producer handle does, and takes the frame at once, as a render
+/// thread with no backlog would, so publication accounting, the rider fold
+/// and the shell pool run production code. It keeps the newest frame,
+/// riders included, and recycles the one before it, so two snapshots
+/// circulate once the pool holds one. With `metrics` it commits each
+/// frame's FrameTimings record as `Submitted` when it takes it, with no
+/// render stamps: nothing renders or presents a captured frame.
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct CaptureSink {
+    mailbox: FrameMailbox,
+    latest: Option<FrameSnapshot>,
+    published: u64,
+    #[cfg(feature = "metrics")]
+    timings: Option<Arc<crate::metrics::WindowTimings>>,
+}
+
+#[cfg(feature = "testing")]
+impl CaptureSink {
+    /// A sink that commits each frame's FrameTimings record into `timings`.
+    #[cfg(feature = "metrics")]
+    #[expect(
+        dead_code,
+        reason = "FrameStep::headless is the only caller, and it is not in this build"
+    )]
+    pub(crate) fn observing(timings: Arc<crate::metrics::WindowTimings>) -> Self {
+        Self {
+            timings: Some(timings),
+            ..Self::default()
+        }
+    }
+
+    /// The newest frame published, riders included; `None` before the first.
+    #[must_use]
+    pub const fn latest(&self) -> Option<&FrameSnapshot> {
+        self.latest.as_ref()
+    }
+
+    /// How many frames were published into the sink.
+    #[must_use]
+    pub const fn published(&self) -> u64 {
+        self.published
+    }
+
+    /// A recycled shell for the next recording, if one is pooled.
+    pub(crate) fn take_shell(&self) -> Option<FrameSnapshot> {
+        self.mailbox.take_shell()
+    }
+
+    /// Publish `snapshot` and take it, as `RenderThread::publish` and a
+    /// render thread with no backlog would.
+    pub(crate) fn publish(&mut self, snapshot: FrameSnapshot) {
+        #[cfg(feature = "metrics")]
+        let snapshot = {
+            let mut snapshot = snapshot;
+            let published_at = Instant::now();
+            snapshot.published_at = Some(published_at);
+            snapshot
+                .timings
+                .set_stamp(kui_frame::timings::FrameStage::Published, published_at);
+            snapshot
+        };
+        match self.mailbox.publish(snapshot, crate::metrics::metrics()) {
+            Ok(None) => {}
+            Ok(Some(_)) => unreachable!("a capture sink takes every frame it publishes"),
+            Err(_) => unreachable!("a capture sink never shuts its mailbox down"),
+        }
+        #[cfg_attr(not(feature = "metrics"), allow(unused_mut))]
+        let mut taken = self
+            .mailbox
+            .take_latest()
+            .expect("the frame just published is pending");
+        #[cfg(feature = "metrics")]
+        self.commit(&mut taken);
+        self.published += 1;
+        if let Some(spent) = self.latest.replace(taken) {
+            self.recycle(spent);
+        }
+    }
+
+    /// The terminal accounting a submitted frame gets on the render thread.
+    #[cfg(feature = "metrics")]
+    fn commit(&self, snapshot: &mut FrameSnapshot) {
+        crate::metrics::metrics().record_present_submission(None, None);
+        if let Some(timings) = &self.timings {
+            let mut record = snapshot.timings;
+            record.frame_id = snapshot.frame_id;
+            record.outcome = kui_frame::timings::FrameOutcome::Submitted;
+            timings.commit_frame(record);
+        }
+        snapshot.timings = kui_frame::timings::FrameTimings::default();
+    }
+
+    /// Clean a spent frame as the render loop cleans a consumed shell, and
+    /// pool it.
+    fn recycle(&self, mut spent: FrameSnapshot) {
+        spent.pending_geometry = None;
+        spent.present_mode = None;
+        spent.force_full_damage = None;
+        #[cfg(feature = "metrics")]
+        {
+            spent.published_at = None;
+        }
+        self.mailbox.recycle_shell(spent);
+    }
+}
+
 /// What one [`FrameStep::run`] did.
 #[derive(Clone, Copy, Debug)]
 pub enum StepOutcome {
@@ -81,8 +237,8 @@ pub enum StepOutcome {
 /// What a [`FrameStep`] is built from.
 ///
 /// Only kui builds one (the window task, and the `testing` loop harness): the
-/// render-thread handle and the command sender are crate-internal, so the
-/// fields are `pub(crate)`.
+/// publisher and the command sender are crate-internal, so the fields are
+/// `pub(crate)`.
 pub struct FrameStepParts {
     /// The window's id.
     pub(crate) id: WindowId,
@@ -90,8 +246,8 @@ pub struct FrameStepParts {
     pub(crate) session_id: WindowSessionId,
     /// The winit calls (production: the window itself).
     pub(crate) host: Arc<dyn WindowHost>,
-    /// The render thread's producer handle.
-    pub(crate) render_thread: RenderThread,
+    /// Where frames go: the render thread, or a headless capture.
+    pub(crate) publisher: FramePublisher,
     /// The window's view container.
     pub(crate) container: ViewContainer,
     /// Main-thread commands (accessibility updates, session state).
@@ -111,10 +267,10 @@ pub struct FrameStep {
     pub(super) session_id: WindowSessionId,
     /// The winit calls; each one is a synchronous main-thread dispatch.
     pub(super) host: Arc<dyn WindowHost>,
-    /// The producer handle to the render thread, which owns the GPU surface,
-    /// swap chain, renderer and damage state. The UI thread never touches the
-    /// surface.
-    pub(super) render_thread: RenderThread,
+    /// Where frames go. In production, the producer handle to the render
+    /// thread, which owns the GPU surface, swap chain, renderer and damage
+    /// state: the UI thread never touches the surface.
+    pub(super) publisher: FramePublisher,
     /// Component tree, reconciler and overlay manager.
     pub(super) container: ViewContainer,
     command_tx: AppCommandTx,
@@ -164,7 +320,19 @@ pub struct FrameStep {
     /// published frame. Inert until the first pointer command.
     #[cfg(feature = "devtools")]
     pub(super) devtools_cursor: crate::devtools::DevtoolsCursor,
+    /// The lanes the last `run` fired (`testing`).
+    #[cfg(feature = "testing")]
+    last_fired: FrameDemand,
+    /// Called before a produced frame's rebuild drains the dirty registry
+    /// (`testing`; kui-test's `DirtyObserver`).
+    #[cfg(feature = "testing")]
+    rebuild_observer: Option<RebuildObserver>,
 }
+
+/// What a step calls with the dirty registry before a produced frame's
+/// rebuild drains it (`testing`).
+#[cfg(feature = "testing")]
+type RebuildObserver = Box<dyn FnMut(&crate::reactive::DirtyRegistry) + Send>;
 
 impl FrameStep {
     /// A step for a new window. The first frame carries the initial geometry
@@ -175,7 +343,7 @@ impl FrameStep {
             id: parts.id,
             session_id: parts.session_id,
             host: parts.host,
-            render_thread: parts.render_thread,
+            publisher: parts.publisher,
             container: parts.container,
             command_tx: parts.command_tx,
             size: parts.size,
@@ -201,6 +369,10 @@ impl FrameStep {
             pending_input: crate::metrics::InputSpan::default(),
             #[cfg(feature = "devtools")]
             devtools_cursor: crate::devtools::DevtoolsCursor::default(),
+            #[cfg(feature = "testing")]
+            last_fired: FrameDemand::EMPTY,
+            #[cfg(feature = "testing")]
+            rebuild_observer: None,
         }
     }
 
@@ -230,6 +402,10 @@ impl FrameStep {
         let fired = scheduler.fire(info, &self.activity);
         let lanes = fired.lanes;
         scheduler.recycle(fired);
+        #[cfg(feature = "testing")]
+        {
+            self.last_fired = lanes;
+        }
         if self.is_clean(lanes) {
             #[cfg(feature = "metrics")]
             {
@@ -242,6 +418,10 @@ impl FrameStep {
         // The container resizes here (a UI concern that must precede
         // recording); the GPU-surface resize rides the snapshot.
         let pending_geometry = self.apply_pending_geometry();
+        #[cfg(feature = "testing")]
+        if let Some(observe) = self.rebuild_observer.as_mut() {
+            observe(&self.container.dirty_registry());
+        }
         #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
         let (after_rebuild, after_layout) = self.rebuild_layout_and_accessibility();
         #[cfg(feature = "metrics")]
@@ -250,7 +430,11 @@ impl FrameStep {
             profiling::scope!("kui::collect_primitives");
             // Recycle a spent snapshot shell when one is pooled (audits C7
             // and C-017): no full-stream allocation or copy per frame.
-            let shell = self.render_thread.take_shell();
+            let shell = match &self.publisher {
+                FramePublisher::Render(thread) => thread.take_shell(),
+                #[cfg(feature = "testing")]
+                FramePublisher::Capture(sink) => sink.take_shell(),
+            };
             self.container.render_owned_snapshot_reusing(shell)
         };
         #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
@@ -309,7 +493,11 @@ impl FrameStep {
             profiling::scope!("kui::publish_frame");
             // Non-blocking hand-off to the render thread's latest-wins
             // mailbox: the UI thread never waits on the GPU or vsync.
-            self.render_thread.publish(snapshot);
+            match &mut self.publisher {
+                FramePublisher::Render(thread) => thread.publish(snapshot),
+                #[cfg(feature = "testing")]
+                FramePublisher::Capture(sink) => sink.publish(snapshot),
+            }
         }
         let after_publish = self.clock.now();
 
@@ -336,7 +524,7 @@ impl FrameStep {
     /// was requested or consumed, no marks are pending, and no render-thread
     /// state is staged. demand-api's `frame_demand(fired, riders)`, inlined:
     /// each term is one of its riders.
-    fn is_clean(&self, fired: FrameDemand) -> bool {
+    pub(super) fn is_clean(&self, fired: FrameDemand) -> bool {
         fired.is_empty()
             && self.requested.is_empty()
             && !self.input_consumed
@@ -380,9 +568,14 @@ impl FrameStep {
         }
     }
 
-    /// Shut the mailbox down and join the render thread.
+    /// Shut the mailbox down and join the render thread; a headless capture
+    /// has nothing to join.
     pub(crate) fn shutdown(&mut self) {
-        self.render_thread.shutdown_and_join();
+        match &mut self.publisher {
+            FramePublisher::Render(thread) => thread.shutdown_and_join(),
+            #[cfg(feature = "testing")]
+            FramePublisher::Capture(_) => {}
+        }
     }
 
     pub(crate) fn update_global_focus_snapshot(&self) {
@@ -747,6 +940,41 @@ mod tests {
         assert_eq!(
             full_damage_to_ride(false, Some(FullDamageReason::InitialFrame)),
             Some(FullDamageReason::InitialFrame)
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_capture_sink_keeps_the_newest_frame_and_recycles_the_one_before() {
+        use crate::render::FrameSnapshot;
+
+        let mut sink = CaptureSink::default();
+        assert!(sink.latest().is_none());
+        assert!(sink.take_shell().is_none(), "the shell pool starts empty");
+        for frame_id in 1..=3 {
+            let mut snapshot =
+                FrameSnapshot::from_recording(Vec::new(), Vec::new(), Vec::new(), None);
+            snapshot.frame_id = frame_id;
+            snapshot.force_full_damage = Some(FullDamageReason::InitialFrame);
+            sink.publish(snapshot);
+            let latest = sink.latest().expect("the frame just published");
+            assert_eq!(latest.frame_id, frame_id);
+            assert_eq!(
+                latest.force_full_damage,
+                Some(FullDamageReason::InitialFrame),
+                "the newest frame keeps its riders for the test to read"
+            );
+        }
+        assert_eq!(sink.published(), 3);
+        let shell = sink.take_shell().expect("frames 1 and 2 were recycled");
+        assert!(
+            shell.force_full_damage.is_none(),
+            "a recycled shell is rider-clean"
+        );
+        assert!(sink.take_shell().is_some());
+        assert!(
+            sink.take_shell().is_none(),
+            "the newest frame is kept, not recycled"
         );
     }
 
