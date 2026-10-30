@@ -17,8 +17,8 @@
 //! reaction, but a reaction that eases runs on in later frames (a scrollbar
 //! the pointer left narrows and dims), so that frame may leave that motion
 //! and differ from the fresh build inside the rects of the elements that
-//! lost or gained hover and have a known hover reaction (a button, a
-//! scrollbar), and nowhere else (`incremental_oracle_support::FirstFrame`);
+//! lost hover and ease back from it (a scrollbar), and nowhere else: a
+//! gained hover shows in that frame (`incremental_oracle_support::FirstFrame`);
 //! those frames are counted and logged. The frame that applies a wheel
 //! scroll must already show the settled scroll offset and layout, and may
 //! differ from the fresh build only inside the scrollbars and hover rects.

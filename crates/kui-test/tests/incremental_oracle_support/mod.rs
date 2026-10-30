@@ -774,8 +774,8 @@ impl Op {
     /// offset the operation settles at, lays everything out as a fresh
     /// build at that offset does, and draws what the fresh build draws
     /// except inside the scroll view's scrollbars (which fade in) and the
-    /// rects of the elements that lost or gained hover under the still
-    /// pointer.
+    /// rects of the elements that lost hover under the still pointer and
+    /// ease back from it.
     pub fn scroll_first_frame(&self) -> bool {
         matches!(self, Self::Scroll { .. })
     }
@@ -1474,10 +1474,11 @@ pub struct Side {
 /// pointer left narrows and dims over the next frames). So when hover
 /// moved, the frame may leave the work those reactions leave and no other,
 /// and it and the frame after it may differ from the fresh build only
-/// inside the rects of the elements that lost or gained hover and have a
-/// known hover reaction (an element with none, such as a row background,
-/// draws nothing late, so its rect tolerates nothing); the layout and
-/// everything else must already be final. Second, a theme
+/// inside the rects of the elements that lost hover and ease back from it
+/// ([`easing_lost_hover_rects`]: a gained hover, a button's lost hover and
+/// a hover change onto an element with no reaction, such as a row
+/// background, all show in the frame, so their rects tolerate nothing); the
+/// layout and everything else must already be final. Second, a theme
 /// switch may leave a scheduler wake (it asks for one more frame from
 /// inside the frame that applies it; see
 /// `theme_switch_leaves_no_frame_behind.rs`).
@@ -1489,10 +1490,10 @@ pub struct Side {
 pub struct FirstFrame {
     pub frame: CanonicalFrame,
     pub scroll: ScrollOffset,
-    /// Window rects, after the frame, of the elements that lost or gained
-    /// hover in it and have a known hover reaction ([`hover_reaction`]),
-    /// plus, after a wheel scroll, the scroll view's scrollbars: where the
-    /// frame may differ from the fresh build.
+    /// Window rects, after the frame, of the elements that lost hover in it
+    /// and ease back from it ([`easing_lost_hover_rects`]), plus, after a
+    /// wheel scroll, the scroll view's scrollbars: where the frame may
+    /// differ from the fresh build.
     pub late_rects: Vec<Rect>,
     pub hover_moved: bool,
     /// Short type names of the elements that lost hover in the frame and
@@ -1658,16 +1659,21 @@ impl Side {
     }
 }
 
-/// The window rects, as the current tree lays them out, of the elements `ids`
-/// names whose type has a known hover reaction ([`hover_reaction`]); ids no
-/// longer in the tree are skipped. Only such an element may draw its hover
-/// late, so only its rect is a place a first frame may differ from the fresh
-/// build: a hover change onto a row background or a spacer tolerates
-/// nothing.
-fn reacting_element_rects(h: &mut Harness, ids: &[kui::interaction::ElementId]) -> Vec<Rect> {
+/// The window rects, as the current tree lays them out, of the elements
+/// `lost` names (they lost hover in the frame) whose type eases back from a
+/// lost hover: its [`hover_reaction`] leaves work when the pointer leaves it,
+/// as a scrollbar's strip and track do. Ids no longer in the tree are
+/// skipped. Only such an element still draws its hover change over the next
+/// frames, so only its rect is a place a first frame may differ from the
+/// fresh build. A gained hover shows in the frame that changes it (that
+/// frame's `layout()` runs the reaction), and a lost hover that does not
+/// ease (a button's) shows there too, so neither tolerates anything; nor
+/// does a hover change onto a row background or a spacer.
+fn easing_lost_hover_rects(h: &mut Harness, lost: &[kui::interaction::ElementId]) -> Vec<Rect> {
     element_rects_where(h, &|element| {
-        ids.contains(&element.element_id())
-            && hover_reaction(&short_type_name(element.oracle_type_name())).is_some()
+        lost.contains(&element.element_id())
+            && hover_reaction(&short_type_name(element.oracle_type_name()))
+                .is_some_and(|reaction| reaction.lost.any())
     })
 }
 
@@ -1882,10 +1888,9 @@ impl Incremental {
                 let scroll = scroll_offset(&mut side.driven.harness);
                 let hovered_now = side.driven.harness.hovered();
                 let hover_moved = hovered_now != hovered;
-                let hover_ids: Vec<_> = [hovered, hovered_now].into_iter().flatten().collect();
                 let (mut late_rects, hover_lost, hover_gained) = if hover_moved {
                     (
-                        reacting_element_rects(&mut side.driven.harness, &hover_ids),
+                        easing_lost_hover_rects(&mut side.driven.harness, hovered.as_slice()),
                         element_types(&mut side.driven.harness, hovered.as_slice()),
                         element_types(&mut side.driven.harness, hovered_now.as_slice()),
                     )
