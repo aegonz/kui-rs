@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, FrameKind, LinkSink, LinkTick};
 use parking_lot::{Condvar, Mutex};
-use winit::window::{CursorGrabMode, CursorIcon};
 
 use crate::event::{
     ControlChannelsTx, QueueWaker, WindowEvent, WindowEventTx, create_control_channels,
@@ -38,7 +37,7 @@ use crate::scheduler::SchedulerBinding;
 use crate::view_host::{ViewContainer, ViewFactory};
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
-use super::frame_step::WindowHost;
+use super::frame_step::NullHost;
 use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::WakeSlot;
@@ -654,20 +653,6 @@ pub struct PresentHold(Arc<PresentGate>);
 impl Drop for PresentHold {
     fn drop(&mut self) {
         self.0.release();
-    }
-}
-
-struct NullHost;
-
-impl WindowHost for NullHost {
-    fn set_cursor(&self, _icon: CursorIcon) {}
-
-    fn set_cursor_visible(&self, _visible: bool) {}
-
-    fn set_ime_allowed(&self, _allowed: bool) {}
-
-    fn set_cursor_grab(&self, _mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
-        Ok(())
     }
 }
 

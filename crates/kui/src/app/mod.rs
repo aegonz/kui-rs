@@ -81,7 +81,7 @@ pub use clipboard::{
     SystemClipboardService,
 };
 #[cfg(feature = "testing")]
-pub use frame_step::{FrameStep, FrameStepParts, StepOutcome, WindowHost};
+pub use frame_step::{CaptureSink, FrameStep, FrameStepParts, StepOutcome, WindowHost};
 
 use std::any::TypeId;
 use std::sync::Arc;

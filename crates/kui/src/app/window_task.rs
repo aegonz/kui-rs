@@ -70,7 +70,7 @@ use crate::text::DefaultFontFamily;
 use crate::view_host::ViewContainer;
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
-use super::frame_step::{FrameStep, FrameStepParts, StepOutcome, WindowHost};
+use super::frame_step::{FramePublisher, FrameStep, FrameStepParts, StepOutcome, WindowHost};
 use super::render_thread::{RenderThread, RenderTimings};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_activity::os_flags_after;
@@ -411,7 +411,7 @@ impl WindowTask {
             id: parts.id,
             session_id: parts.session_id,
             host: parts.host,
-            render_thread: parts.render_thread,
+            publisher: FramePublisher::Render(parts.render_thread),
             container: parts.container,
             command_tx: parts.command_tx,
             size: parts.size,
