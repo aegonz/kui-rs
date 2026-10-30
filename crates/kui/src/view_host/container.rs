@@ -1840,6 +1840,18 @@ impl ViewContainer {
         self.needs_layout
     }
 
+    /// `true` if an input entry point or an overlay dismissal has queued a
+    /// declarative overlay sync for the next [`Self::rebuild`]. That sync
+    /// takes the input-synced path, gated by provider generation. A frame
+    /// that starts with this, [`Self::needs_rebuild`],
+    /// [`Self::has_pending_dirty`] and [`Self::needs_layout`] all `false`
+    /// takes the catch-all sync instead, which rebuilds every requested
+    /// overlay's content.
+    #[inline]
+    pub fn overlay_sync_pending(&self) -> bool {
+        self.overlay_sync_pending
+    }
+
     /// Resize the container while preserving its current display scale.
     pub fn resize(&mut self, size: Size) {
         let scale_factor = self

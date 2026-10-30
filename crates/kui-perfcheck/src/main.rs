@@ -242,6 +242,7 @@ const QUICK_FILTERS: &[&str] = &[
     "^frame_steady_state/virtual_grid/vertical_scroll$",
     "^frame_steady_state/table/active_scrollbar_drag$",
     "^frame_steady_state/table/tile_publication$",
+    "^frame_steady_state/overlay/visible_modal$",
     "keyed_list_churn/window/50",
     "layout_dirty_path",
     "hit_test_deep_path",
@@ -1367,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_mode_selects_only_three_framework_representatives() {
+    fn quick_mode_selects_only_the_framework_representatives() {
         let framework_filters: Vec<&str> = QUICK_FILTERS
             .iter()
             .copied()
@@ -1379,6 +1380,7 @@ mod tests {
                 "^frame_steady_state/virtual_grid/vertical_scroll$",
                 "^frame_steady_state/table/active_scrollbar_drag$",
                 "^frame_steady_state/table/tile_publication$",
+                "^frame_steady_state/overlay/visible_modal$",
             ]
         );
     }
