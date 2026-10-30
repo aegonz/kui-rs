@@ -1,19 +1,15 @@
-//! A scrollbar that an edit moves under a still pointer draws its hover one
-//! frame late (found by the KUI v2 A5 incremental-against-fresh oracle).
+//! A scrollbar that an edit moves under a still pointer draws its hover in
+//! the frame that moves it (found by the KUI v2 A5 incremental-against-fresh
+//! oracle).
 //!
 //! Hiding the details panel widens the watchlist, so its scrollbar moves
 //! under a pointer resting where the panel was. The post-layout hover
-//! refresh hovers the scrollbar in the frame that moved it, but the
-//! scrollbar's `PointerEntered` asks for its scroll view's relayout through
-//! a scheduler lane rather than a dirty flag, so the expanded, lit track
-//! and thumb a fresh build draws under that pointer appear only from a later
-//! frame. The input-to-screen latency of the hover is one frame more than
-//! the frame that caused it.
-//!
-//! The oracle tolerates this (a hover change may show late inside the hover
-//! rects), counts it and logs each case ("the hover reaction came a frame
-//! late"). This test fails until the scrollbar shows its hover in the frame
-//! that hovers it.
+//! refresh hovers the scrollbar in the frame that moved it, and the
+//! scrollbar's `PointerEntered` asks for its scroll view's relayout. The
+//! same `layout()` call runs that relayout before the frame renders, and the
+//! hovered bar snaps opaque, wide and lit rather than easing in, so the frame
+//! matches a fresh build with the pointer there. The hover's input-to-screen
+//! latency is the frame that caused it, not one frame or a fade more.
 
 #[allow(
     dead_code,
@@ -24,7 +20,6 @@ mod incremental_oracle_support;
 use incremental_oracle_support::{FreshFrames, Incremental, Model, Op, Rng, diff_frames};
 
 #[test]
-#[ignore = "late hover: a scrollbar moved under a still pointer shows its hover a frame after the frame that moved it"]
 fn hiding_the_details_panel_under_the_pointer_shows_the_scrollbar_hovered_at_once() {
     let model = Model::initial(&mut Rng::new(1));
     let mut incremental = Incremental::new(model, &[false]);

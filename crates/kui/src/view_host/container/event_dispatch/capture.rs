@@ -402,6 +402,11 @@ impl ViewContainer {
     /// changes (id churn, structural body swap), and drops it only on a genuine
     /// miss. `HoverTracker` and `InteractionState.hovered` are always updated
     /// together so they cannot diverge.
+    ///
+    /// The work a dispatched change's reactions ask for is done by the same
+    /// `layout()` call before the frame renders
+    /// (`ViewContainer::settle_hover_reactions`), so the hover shows in the
+    /// frame that moved the content and leaves no frame behind.
     pub(in crate::view_host::container) fn refresh_hover_path_after_layout(&mut self) {
         let dirty_registry = self.dirty_registry.clone();
         let old_id = self.hover.id();
@@ -436,6 +441,11 @@ impl ViewContainer {
         // The topmost hit changed. Take owned hit data first so the immutable
         // spatial-index borrow on `self` is released before the dispatches.
         let new_owned = new_hit.map(|h| (h.id, h.path.into_hover_path()));
+
+        // The reactions to this change are settled by the `layout()` call
+        // running this refresh, before the frame renders.
+        self.hover_settle.changed = true;
+        self.hover_settle.dispatching = true;
 
         // Leave the previously hovered element. Its cached path may be stale
         // after the rebuild, so resolve it by id; a removed element no-ops.
@@ -481,6 +491,7 @@ impl ViewContainer {
                 self.hover.reset();
             }
         }
+        self.hover_settle.dispatching = false;
     }
 
     /// Reconcile passive hover (tooltip/overlay anchors) to the topmost passive
@@ -519,6 +530,10 @@ impl ViewContainer {
         // The topmost passive anchor changed. Take owned hit data first so the
         // spatial-index borrow on `self` is released before the dispatches.
         let new_owned = new_hit.map(|h| (h.id, h.path.into_hover_path()));
+
+        // As for active hover: the running `layout()` settles the reactions.
+        self.hover_settle.changed = true;
+        self.hover_settle.dispatching = true;
 
         // Leave the previously hovered anchor (resolved by id) before switching,
         // or its hover state latches (see `dispatch_orphaned_hover_leave`).
@@ -561,6 +576,7 @@ impl ViewContainer {
                 self.passive_hover.reset();
             }
         }
+        self.hover_settle.dispatching = false;
     }
 
     /// Release capture if the captured element no longer exists in the

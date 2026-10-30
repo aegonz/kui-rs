@@ -293,6 +293,29 @@ struct ActiveMomentumTarget {
     path: LatchedPath,
 }
 
+/// The most settle passes one `layout()` call runs after its post-layout
+/// hover refresh. One pass finishes the reaction to a hover change; a second
+/// covers a reaction that moves content and so changes the hover once more.
+/// A reaction that keeps moving content under the pointer changes the hover
+/// on every pass, so the bound stops it and leaves the rest to the next frame.
+const MAX_HOVER_SETTLE_PASSES: u8 = 2;
+
+/// The hover changes the post-layout hover refresh dispatched inside the
+/// current `layout()` call, which that call finishes before it returns.
+#[derive(Clone, Copy, Debug, Default)]
+struct HoverSettle {
+    /// The refresh is dispatching a hover change. Its reactions' redraw
+    /// requests are this frame's work, so they ask for no next frame.
+    dispatching: bool,
+    /// A hover change was dispatched since the last settle pass.
+    changed: bool,
+    /// A dispatched reaction asked for a redraw that was held back.
+    redraw_deferred: bool,
+    /// A settle loop is running: the `layout()` calls it makes do not start
+    /// another one.
+    settling: bool,
+}
+
 /// Container that manages a retained root blueprint and its component tree.
 ///
 /// The constructor consumes its factory exactly once. Reconciliation always
@@ -402,6 +425,9 @@ pub struct ViewContainer {
     /// `needs_accessibility` (in-place semantic update) — and cleared when the
     /// a11y gate emits. Lets a paint-only frame skip the O(tree) a11y rebuild.
     a11y_dirty: bool,
+    /// Hover changes the post-layout hover refresh dispatched, which the
+    /// same `layout()` call settles before it returns.
+    hover_settle: HoverSettle,
     /// Assistive-technology activation latch (audit G7), shared with the
     /// window's AccessKit activation/deactivation handlers via `Arc`. While
     /// `false`, [`Self::accessibility_tree_update_if_changed`] skips the
@@ -722,6 +748,11 @@ pub struct ViewContainer {
     /// this counter. Test-only.
     #[cfg(any(test, feature = "test-introspection"))]
     full_relayout_passes: u64,
+    /// Number of settle passes run after a post-layout hover refresh that
+    /// dispatched a hover change. A layout that changes no hover runs none.
+    /// Test-only.
+    #[cfg(any(test, feature = "test-introspection"))]
+    hover_settle_passes: u64,
     /// Reusable spatial-index collection buffers: the unified
     /// (click+scroll) entry vector and the passive-hover entry vector,
     /// each double-buffered (current + next) for the entry-equality skip.
@@ -822,6 +853,7 @@ impl ViewContainer {
             a11y_emitted_once: false,
             a11y_last_focus: None,
             a11y_dirty: false,
+            hover_settle: HoverSettle::default(),
             a11y_activation: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             a11y_was_active: false,
             a11y_announcement_seq: std::sync::atomic::AtomicU64::new(0),
@@ -897,6 +929,8 @@ impl ViewContainer {
             layout_focus_walks: 0,
             #[cfg(any(test, feature = "test-introspection"))]
             full_relayout_passes: 0,
+            #[cfg(any(test, feature = "test-introspection"))]
+            hover_settle_passes: 0,
             spatial_scratch: hit_test::SpatialScratch::default(),
             last_overflow_events: Vec::new(),
             _overlay_sink_guard: crate::view_host::debug_overlay::overlay_enabled()
@@ -998,6 +1032,7 @@ impl ViewContainer {
             a11y_emitted_once: false,
             a11y_last_focus: None,
             a11y_dirty: false,
+            hover_settle: HoverSettle::default(),
             a11y_activation: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             a11y_was_active: false,
             a11y_announcement_seq: std::sync::atomic::AtomicU64::new(0),
@@ -1073,6 +1108,8 @@ impl ViewContainer {
             layout_focus_walks: 0,
             #[cfg(any(test, feature = "test-introspection"))]
             full_relayout_passes: 0,
+            #[cfg(any(test, feature = "test-introspection"))]
+            hover_settle_passes: 0,
             spatial_scratch: hit_test::SpatialScratch::default(),
             last_overflow_events: Vec::new(),
             _overlay_sink_guard: crate::view_host::debug_overlay::overlay_enabled()
@@ -1149,6 +1186,14 @@ impl ViewContainer {
     #[must_use]
     pub fn full_relayout_passes(&self) -> u64 {
         self.full_relayout_passes
+    }
+
+    /// Number of settle passes `layout()` ran after a post-layout hover
+    /// refresh that dispatched a hover change. Test-only.
+    #[cfg(any(test, feature = "test-introspection"))]
+    #[must_use]
+    pub fn hover_settle_passes(&self) -> u64 {
+        self.hover_settle_passes
     }
 
     /// Exact retained layout-owner element census. Test-only introspection for
@@ -1821,7 +1866,14 @@ impl ViewContainer {
             || result.is_capture_request()
             || result.is_release_request()
         {
-            self.request_redraw();
+            if self.hover_settle.dispatching {
+                // A reaction to a hover change the post-layout refresh found
+                // is this frame's work: `layout()` settles it before the
+                // frame renders, so it asks for no next frame.
+                self.hover_settle.redraw_deferred = true;
+            } else {
+                self.request_redraw();
+            }
         }
     }
 
@@ -2566,10 +2618,59 @@ impl ViewContainer {
             // Put the environment snapshot buffer back so `clone_from` can reuse
             // its `FxHashMap` capacity next frame (see `scratch_frame_environment`).
             self.scratch_frame_environment = frame_environment;
+            if self.hover_settle.changed && !self.hover_settle.settling {
+                self.settle_hover_reactions();
+                return self.root_bounds.size;
+            }
             return size;
         }
 
         self.size
+    }
+
+    /// Finish, inside this `layout()` call, the reactions to the hover
+    /// changes its post-layout hover refresh dispatched.
+    ///
+    /// The refresh runs after the frame's rebuild and layout passes, so the
+    /// work a reaction asks for (a hover binding's rebuild and paint marks, a
+    /// scrollbar's relayout) would otherwise wait for the next frame: the
+    /// hover would show a frame late, or the next frame would draw again what
+    /// this one already shows. Each pass rebuilds when the reactions left
+    /// marks and lays out when they asked for layout. A pass whose layout
+    /// changes the hover again runs one more, up to
+    /// [`MAX_HOVER_SETTLE_PASSES`]. A layout that changes no hover runs none,
+    /// so frames without a hover change pay nothing.
+    fn settle_hover_reactions(&mut self) {
+        profiling::scope!("ViewContainer::settle_hover_reactions");
+        self.hover_settle.settling = true;
+        let mut passes = 0_u8;
+        while self.hover_settle.changed && passes < MAX_HOVER_SETTLE_PASSES {
+            self.hover_settle.changed = false;
+            passes += 1;
+            #[cfg(any(test, feature = "test-introspection"))]
+            {
+                self.hover_settle_passes += 1;
+            }
+            if self.needs_rebuild() || self.dirty_registry.has_dirty() {
+                // The frame hands its own rebuild's result to the
+                // accessibility gate; a tree this pass changed reaches the
+                // gate through `a11y_dirty`.
+                self.a11y_dirty |= self.rebuild();
+            }
+            if self.needs_layout || self.dirty_registry.has_layout_changed() {
+                self.layout();
+            }
+        }
+        self.hover_settle.settling = false;
+        // Work left past the bound waits for the next frame, as it did before
+        // this settle step. Its marks woke the window when they were made; a
+        // held-back redraw request has not, so it is made now.
+        let left = std::mem::take(&mut self.hover_settle.changed)
+            || self.needs_layout
+            || self.needs_rebuild();
+        if std::mem::take(&mut self.hover_settle.redraw_deferred) && left {
+            self.request_redraw();
+        }
     }
 
     /// Render the view tree and return the collected primitives.

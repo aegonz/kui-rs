@@ -37,6 +37,7 @@ mod fired_demand;
 mod focus_management;
 mod gesture_claimed_release;
 mod hover_contract;
+mod hover_reactions_in_frame;
 mod ime;
 mod interaction_state_capture;
 mod keyboard_commands;

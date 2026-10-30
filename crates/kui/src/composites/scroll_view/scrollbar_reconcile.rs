@@ -24,10 +24,7 @@ use super::config::{ScrollbarVisibility, scrollbar_rest_opacity};
 use super::element::ScrollViewElement;
 use super::helpers::{horizontal_scrollbar_visible, vertical_scrollbar_visible};
 use super::scrollbar::{ScrollbarElement, ScrollbarOrientation};
-use super::{
-    SCROLLBAR_EXPAND_IN, SCROLLBAR_EXPAND_OUT, SCROLLBAR_FADE_IN, SCROLLBAR_FADE_OUT,
-    SCROLLBAR_IDLE_DELAY,
-};
+use super::{SCROLLBAR_EXPAND_OUT, SCROLLBAR_FADE_OUT, SCROLLBAR_IDLE_DELAY};
 
 impl ScrollViewElement {
     /// Ensure scrollbar children exist (or are removed) to match the
@@ -200,9 +197,10 @@ impl ScrollViewElement {
             return;
         }
         // Always-visible scrollbars skip the opacity idle-fade but
-        // still react to hover with the strip-expand + track-fade-in
-        // animations, matching native macOS overlay scrollbars set to
-        // "Always" in System Settings.
+        // still react to hover: the strip snaps wide and the track
+        // lights in the hovering layout, and both ease back once the
+        // pointer leaves, matching native macOS overlay scrollbars set
+        // to "Always" in System Settings.
         let opacity_skip = matches!(self.scrollbar_visibility, ScrollbarVisibility::Always);
         // Hover / drag holds the bar lit at 1.0 and cancels any pending
         // fade-out, matching macOS overlay-scrollbar semantics. The
@@ -224,17 +222,18 @@ impl ScrollViewElement {
         // its initial value (1.0) and skips the idle-fade timer.
         if !opacity_skip {
             if hold_open {
-                // Hovering / dragging — drop any pending idle fire and
-                // animate toward 1.0 if we're not already there.
+                // Hovering / dragging — drop any pending idle fire and show
+                // the bar at once. The layout that sees the hover belongs to
+                // the frame that shows it, so an eased fade-in would leave
+                // that frame drawing the bar hidden. This layout repaints
+                // the scroll view, so the snap settles the field without
+                // notifying its listener: a mark made here, after the
+                // frame's rebuild, would only draw this frame again next.
                 self.scrollbar_idle_handle = None;
                 self.shared.lock().idle_fade_deadline = None;
                 let target = *self.scrollbar_opacity.target();
-                if (target - 1.0).abs() > f32::EPSILON {
-                    self.scrollbar_opacity.set_target(
-                        1.0,
-                        AnimationSpec::ease_out(SCROLLBAR_FADE_IN)
-                            .resolve(policy, AnimationChannel::Opacity),
-                    );
+                if (target - 1.0).abs() > f32::EPSILON || self.scrollbar_opacity.is_animating() {
+                    self.scrollbar_opacity.settle_unnotified(1.0);
                 }
             } else if idle_fade_pending {
                 // The 700 ms idle deadline fired — start the fade-out
@@ -262,24 +261,44 @@ impl ScrollViewElement {
 
         // Drive strip thickness + track alpha together. Both react
         // immediately to hover state without waiting for the idle
-        // delay — the strip should pop wider the moment the user
-        // points at the bar.
-        let (target_thickness, target_track_alpha, expand_dur) = if hold_open {
-            (self.style.thickness_expanded, 1.0_f32, SCROLLBAR_EXPAND_IN)
+        // delay — the strip pops wider and the track lights in the
+        // frame where the user points at the bar, and both ease back
+        // once the pointer leaves it.
+        let (target_thickness, target_track_alpha) = if hold_open {
+            (self.style.thickness_expanded, 1.0_f32)
         } else {
-            (self.style.thickness, 0.0_f32, SCROLLBAR_EXPAND_OUT)
+            (self.style.thickness, 0.0_f32)
         };
-        if (*self.scrollbar_strip_thickness.target() - target_thickness).abs() > f32::EPSILON {
-            self.scrollbar_strip_thickness.set_target(
-                target_thickness,
-                AnimationSpec::ease_out(expand_dur).resolve(policy, AnimationChannel::Layout),
-            );
-        }
-        if (*self.scrollbar_track_alpha.target() - target_track_alpha).abs() > f32::EPSILON {
-            self.scrollbar_track_alpha.set_target(
-                target_track_alpha,
-                AnimationSpec::ease_out(expand_dur).resolve(policy, AnimationChannel::Opacity),
-            );
+        let strip_moves =
+            (*self.scrollbar_strip_thickness.target() - target_thickness).abs() > f32::EPSILON;
+        let track_moves =
+            (*self.scrollbar_track_alpha.target() - target_track_alpha).abs() > f32::EPSILON;
+        if hold_open {
+            // Settled unnotified, as the opacity above: this layout
+            // repaints the scroll view.
+            if strip_moves {
+                self.scrollbar_strip_thickness
+                    .settle_unnotified(target_thickness);
+            }
+            if track_moves {
+                self.scrollbar_track_alpha
+                    .settle_unnotified(target_track_alpha);
+            }
+        } else {
+            if strip_moves {
+                self.scrollbar_strip_thickness.set_target(
+                    target_thickness,
+                    AnimationSpec::ease_out(SCROLLBAR_EXPAND_OUT)
+                        .resolve(policy, AnimationChannel::Layout),
+                );
+            }
+            if track_moves {
+                self.scrollbar_track_alpha.set_target(
+                    target_track_alpha,
+                    AnimationSpec::ease_out(SCROLLBAR_EXPAND_OUT)
+                        .resolve(policy, AnimationChannel::Opacity),
+                );
+            }
         }
     }
 
