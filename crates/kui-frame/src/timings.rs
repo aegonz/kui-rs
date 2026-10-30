@@ -45,7 +45,8 @@ static TIMING_EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Process-wide origin of every FrameTimings stamp.
 ///
 /// Initialised on first use. `EventTimestamp::now` calls it before it reads
-/// the clock, so every event instant is at or after the epoch, and
+/// the clock and `EventTimestamp::from_os` raises an earlier OS event time
+/// to it, so every event instant is at or after the epoch, and
 /// `WindowTimings::new` calls it, so the epoch precedes the first stamp of
 /// every window. After initialisation it is a single `OnceLock` read that
 /// never allocates.
@@ -201,12 +202,16 @@ pub enum PresentedSource {
     DrawablePresentedTime,
 }
 
-/// Latency from the newest and the oldest input a frame consumed.
+/// Latency from the newest and the oldest input a frame consumed, each
+/// measured from the input's event time (`EventTimestamp::instant`): the
+/// OS event time the host stamped, or the receive time for input without
+/// one the host could trust (a focus change, a file drop, injected or
+/// accessibility input, any platform but macOS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct InputLatency {
-    /// From the newest consumed input's main-thread receipt.
+    /// From the newest consumed input's event time.
     pub newest_ns: u64,
-    /// From the oldest consumed input's main-thread receipt.
+    /// From the oldest consumed input's event time.
     pub oldest_ns: u64,
 }
 
@@ -232,9 +237,11 @@ pub struct FrameTimings {
     /// input it carried too, so a consumer that totals input over a batch
     /// should skip `Overwritten` records.
     pub input_count: u32,
-    /// Main-thread receipt of the oldest consumed input (0 if none).
+    /// Event time of the oldest consumed input (0 if none): the OS event
+    /// time, or the receive time (see [`InputLatency`]).
     pub input_oldest_ns: u64,
-    /// Main-thread receipt of the newest consumed input (0 if none).
+    /// Event time of the newest consumed input (0 if none; see
+    /// [`InputLatency`]).
     pub input_newest_ns: u64,
     /// Window-task dequeue of the newest consumed input (0 if none).
     pub input_newest_dequeued_ns: u64,
@@ -325,8 +332,9 @@ impl FrameTimings {
         self.input_latency_to(self.presented_ns)
     }
 
-    /// Input pickup: newest input's main-thread receipt → window-task
-    /// dequeue.
+    /// Input pickup: newest input's event time → window-task dequeue. For
+    /// an OS-stamped input the span starts before the main thread received
+    /// it, so it includes AppKit's dispatch delay.
     pub const fn input_pickup_ns(&self) -> Option<u64> {
         if self.input_count == 0 {
             None

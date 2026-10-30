@@ -2,8 +2,10 @@
 //! (KUI v2 V0, `metrics`). This restores, as data, the `kui::latency` probe
 //! removed in 11535e84.
 //!
-//! Input stamps are the `EventTimestamp::instant` taken on the winit main
-//! thread at receipt. Events coalesced away in the per-window queue
+//! Input stamps are the `EventTimestamp::instant` the event carries: the OS
+//! event time the host stamped, or the receive time for input without one
+//! the host could trust (`kui_frame::timings::InputLatency` lists them).
+//! Events coalesced away in the per-window queue
 //! (`QueueCoalesceKey::PointerMove`) never reach the window task, so the
 //! *oldest consumed* input is the oldest event the task processed.
 
@@ -24,24 +26,27 @@ pub struct InputSpan {
 }
 
 impl InputSpan {
-    /// Note one consumed input: its main-thread `received` instant, and the
+    /// Note one consumed input: its event time `received` (the OS event
+    /// time, or the receive time; see the module doc), and the
     /// instant the window task `dequeued` it.
     ///
     /// `received` must not precede [`timing_epoch`]. [`stamp_ns`] clamps an
     /// earlier instant to stamp 1, so its latency would be measured from the
-    /// epoch instead of from the receipt: too low by the receipt-to-epoch
-    /// gap, and kept in the cumulative histograms for good. A receipt equal
+    /// epoch instead of from the event: too low by the event-to-epoch gap,
+    /// and kept in the cumulative histograms for good. An event time equal
     /// to the epoch is harmless: the clamp from 0 to 1 is a 1 ns error.
     ///
-    /// Every production receipt is an `EventTimestamp::instant`, and
-    /// `EventTimestamp::now` pins the epoch before it reads the clock, so it
-    /// qualifies by construction. Debug builds assert it.
+    /// Every production event time is an `EventTimestamp::instant`.
+    /// `EventTimestamp::now` pins the epoch before it reads the clock and
+    /// `EventTimestamp::from_os` raises an earlier OS event time to it, so
+    /// every one qualifies by construction. Debug builds assert it.
     pub fn note(&mut self, received: Instant, dequeued: Instant) {
         debug_assert!(
             received >= timing_epoch(),
             "input received before the timing epoch would record a latency too low \
-             by the receipt-to-epoch gap: EventTimestamp::now must pin the timing \
-             epoch before it reads the clock"
+             by the event-to-epoch gap: EventTimestamp::now must pin the timing \
+             epoch before it reads the clock, and EventTimestamp::from_os must \
+             raise an earlier instant to it"
         );
         self.count = self.count.saturating_add(1);
         self.oldest_received = Some(

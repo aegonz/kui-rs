@@ -543,11 +543,11 @@ impl FrameStep {
         self.container.has_pending_dirty() || self.container.dirty_registry().has_layout_changed()
     }
 
-    /// Redraw-requesting input received on the main thread at `received` was
-    /// dequeued at `now`. The next frame must render, and with `metrics` it
-    /// rides that frame's input-latency record. Input taken while the window
-    /// is occluded is not recorded: nothing presents it. The window task
-    /// notes the link-slot demand.
+    /// Redraw-requesting input with event time `received` (the OS event time,
+    /// or the receive time) was dequeued at `now`. The next frame must
+    /// render, and with `metrics` it rides that frame's input-latency record.
+    /// Input taken while the window is occluded is not recorded: nothing
+    /// presents it. The window task notes the link-slot demand.
     pub(crate) fn note_input(&mut self, received: Instant, now: Instant, occluded: bool) {
         self.input_consumed = true;
         #[cfg(feature = "metrics")]

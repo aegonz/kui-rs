@@ -1174,9 +1174,10 @@ impl WindowTask {
         });
     }
 
-    /// An input event received on the main thread at `received`. Every input
-    /// informs the scheduler (the input rule needs pointer timing); only one
-    /// that needs a frame forces the next step to render.
+    /// An input event whose event time is `received`: the OS event time the
+    /// host stamped, or the receive time when it had none it could trust.
+    /// Every input informs the scheduler (the input rule needs pointer
+    /// timing); only one that needs a frame forces the next step to render.
     fn input(&mut self, received: Instant, pointer: bool, needs_frame: bool, now: Instant) {
         self.scheduler
             .observe(SchedulerEvent::Input { received, pointer });
