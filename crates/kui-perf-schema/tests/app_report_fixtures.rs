@@ -2,7 +2,7 @@
 //! malformed and legacy documents.
 
 use kui_perf_schema::{
-    AppReport, DriverMode, Metric, NotCapturedReason, SchemaError, parse_app_report,
+    AppReport, CompileCounts, DriverMode, Metric, NotCapturedReason, SchemaError, parse_app_report,
 };
 use serde_json::{Value, json};
 
@@ -90,7 +90,11 @@ fn removing_any_top_level_field_fails() {
     for fixture in [OFFSCREEN, WINDOWED] {
         let valid = value(fixture);
         let keys: Vec<String> = valid.as_object().expect("object").keys().cloned().collect();
-        assert_eq!(keys.len(), 24, "every AppReport field is in the fixture");
+        assert_eq!(
+            keys.len(),
+            24,
+            "every required AppReport field is in the fixture"
+        );
         for key in keys {
             let mut broken = valid.clone();
             remove(&mut broken, &[], &key);
@@ -370,4 +374,57 @@ fn the_text_counters_are_required() {
     let report = parse_app_report(WINDOWED).expect("valid windowed fixture");
     assert_eq!(report.text.shape_invocations, 1800);
     assert_eq!(report.text.text_lock_acquisitions, 2400);
+}
+
+#[test]
+fn a_report_from_before_pw1_reads_zero_compiles_and_no_startup() {
+    let report = parse(&value(WINDOWED)).expect("the windowed fixture parses");
+    assert_eq!(report.compiles, CompileCounts::default());
+    assert_eq!(
+        report.startup,
+        Metric::NotCaptured(NotCapturedReason::StageNotStamped)
+    );
+}
+
+#[test]
+fn a_windowed_report_carries_its_startup_timeline() {
+    let mut report = value(WINDOWED);
+    report["startup"] = json!({"measured": {"stamps": [
+        {"stage": "process_start", "since_start_ns": 0},
+        {"stage": "first_present", "since_start_ns": 412_000_000_u64}
+    ]}});
+    report["compiles"] = json!({
+        "pipeline_compiles_frame_path": 0,
+        "pipeline_compiles_worker": 24,
+        "font_match_scans_ui_thread": 0,
+        "font_match_scans_render_thread": 0,
+        "font_match_scans_worker": 3
+    });
+    let parsed = parse(&report).expect("valid");
+    let timeline = parsed.startup.measured().expect("measured");
+    assert_eq!(timeline.stamp("first_present"), Some(412_000_000));
+    assert_eq!(timeline.stamp("window_created"), None);
+    assert_eq!(parsed.compiles.pipeline_compiles_worker, 24);
+}
+
+#[test]
+fn an_offscreen_report_with_a_startup_timeline_is_rejected() {
+    let mut report = value(OFFSCREEN);
+    report["startup"] = json!({"measured": {"stamps": [
+        {"stage": "process_start", "since_start_ns": 0}
+    ]}});
+    assert_invalid(parse(&report), "startup");
+}
+
+#[test]
+fn a_repeated_or_blank_startup_stage_is_rejected() {
+    for stamps in [
+        json!([{"stage": "first_present", "since_start_ns": 1},
+               {"stage": "first_present", "since_start_ns": 2}]),
+        json!([{"stage": " ", "since_start_ns": 1}]),
+    ] {
+        let mut report = value(WINDOWED);
+        report["startup"] = json!({"measured": {"stamps": stamps}});
+        assert_invalid(parse(&report), "startup");
+    }
 }

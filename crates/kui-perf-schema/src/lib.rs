@@ -12,7 +12,12 @@
 //!
 //! - Missing is never zero. Every measured quantity is a `Metric`, either
 //!   `measured` or `not_captured` with a closed `NotCapturedReason`. No
-//!   field has a serde default, so an absent key fails to parse.
+//!   field has a serde default, so an absent key fails to parse, with two
+//!   exceptions on `AppReport` (KUI v2 PW1): reports written before PW1
+//!   have neither `compiles` nor `startup`, and must stay readable without
+//!   a `SCHEMA_VERSION` change. An absent `startup` reads as `not_captured`
+//!   (`stage_not_stamped`); an absent `compiles` reads as zero counts, the
+//!   one place an absent key reads as zero.
 //! - Populations are explicit. A `Distribution` carries its sample count,
 //!   and an empty population cannot be written as zeros.
 //! - Allocation totals are exact integers with an iteration count, and
@@ -36,6 +41,7 @@ mod frame_timings;
 mod identity;
 mod io;
 mod metric;
+mod startup;
 
 pub use alloc::{
     ALLOC_TOTALS_PREFIX, AllocCounter, AllocTotals, LEGACY_ALLOC_BUDGET_PREFIX, compare_rates,
@@ -67,6 +73,7 @@ pub use identity::{
 };
 pub use io::write_json_atomic;
 pub use metric::{Distribution, Metric, NotCapturedReason};
+pub use startup::{CompileCounts, StartupStamp, StartupTimeline};
 
 /// Version of every document this crate reads and writes.
 pub const SCHEMA_VERSION: u32 = 1;
