@@ -134,7 +134,9 @@ fn pump_until_idle(c: &mut ViewContainer) -> u32 {
             c.rebuild();
         }
         if c.needs_layout() {
-            c.layout();
+            // Renders nothing: a hover change this layout settles asks for
+            // the frame that paints it.
+            c.layout_outside_frame();
         }
         i += 1;
     }
