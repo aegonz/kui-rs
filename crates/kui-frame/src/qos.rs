@@ -8,6 +8,13 @@
 //! so each thread calls [`set_current_thread_user_interactive`] as its first
 //! action. A failure is counted ([`failure_count`]); `WindowTimings::qos_ok`
 //! reports it.
+//!
+//! Worker threads whose work a user waits on, but which never run a frame
+//! (the pipeline prewarm worker and its builder threads), run one class
+//! lower, at user-initiated QoS ([`set_current_thread_user_initiated`]), so
+//! the scheduler runs a frame thread ahead of them. A failure to set that
+//! class is not a frame-thread failure and is not counted in
+//! [`failure_count`].
 
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -100,6 +107,57 @@ pub const fn current_thread_is_user_interactive() -> bool {
     false
 }
 
+/// Run the calling thread at user-initiated QoS.
+///
+/// For work a user is waiting on that is not a frame: below the frame
+/// threads' user-interactive class, above the default one. Not counted in
+/// [`failure_count`].
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // FFI; the crate root denies unsafe_code.
+pub fn set_current_thread_user_initiated() -> Result<(), QosError> {
+    // SAFETY: `pthread_set_qos_class_self_np` changes only the calling
+    // thread's scheduling class. It receives a valid class and the
+    // documented default relative priority (0) and reads no memory.
+    let status = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(QosError::Os(status))
+    }
+}
+
+/// Run the calling thread at user-initiated QoS.
+#[cfg(not(target_os = "macos"))]
+pub fn set_current_thread_user_initiated() -> Result<(), QosError> {
+    Err(QosError::Unsupported)
+}
+
+/// Whether the calling thread runs at user-initiated QoS.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // FFI; the crate root denies unsafe_code.
+pub fn current_thread_is_user_initiated() -> bool {
+    let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+    let mut relative_priority: libc::c_int = 0;
+    // SAFETY: both out-pointers point at live locals of the declared types,
+    // and `pthread_self()` names the calling thread, which is alive.
+    let status = unsafe {
+        libc::pthread_get_qos_class_np(
+            libc::pthread_self(),
+            &raw mut class,
+            &raw mut relative_priority,
+        )
+    };
+    status == 0 && matches!(class, libc::qos_class_t::QOS_CLASS_USER_INITIATED)
+}
+
+/// Whether the calling thread runs at user-initiated QoS (never, here).
+#[cfg(not(target_os = "macos"))]
+pub const fn current_thread_is_user_initiated() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +182,41 @@ mod tests {
             Err(QosError::Unsupported)
         );
         assert!(!current_thread_is_user_interactive());
+    }
+
+    /// The pipeline prewarm worker runs at user-initiated QoS, one class
+    /// below the frame threads' user-interactive class. The thread starts at
+    /// user-interactive QoS, so the reading must tell the two classes apart
+    /// and the call must lower the class.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_thread_that_asks_for_user_initiated_qos_runs_at_it() {
+        let observed = std::thread::spawn(|| {
+            let interactive = (
+                set_current_thread_user_interactive(),
+                current_thread_is_user_initiated(),
+            );
+            let set = set_current_thread_user_initiated();
+            (
+                interactive,
+                set,
+                current_thread_is_user_initiated(),
+                current_thread_is_user_interactive(),
+            )
+        })
+        .join()
+        .expect("qos thread");
+        assert_eq!(observed, ((Ok(()), false), Ok(()), true, false));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn user_initiated_qos_is_unsupported_off_macos() {
+        assert_eq!(
+            set_current_thread_user_initiated(),
+            Err(QosError::Unsupported)
+        );
+        assert!(!current_thread_is_user_initiated());
     }
 
     #[test]
