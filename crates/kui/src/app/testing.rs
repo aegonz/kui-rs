@@ -11,8 +11,7 @@
 //! clock, the wake slot and the link, so a test can script both
 //! (`ManualClock` and its own `LinkControl`) or use the process link
 //! thread. [`HeadlessLoop`] runs the same `FrameStep` and scheduler with no
-//! thread and no GPU, on a manual clock the caller moves; kui-test's
-//! `Harness` runs on it.
+//! thread and no GPU, on a manual clock the caller moves.
 //!
 //! The render thread presents on its own schedule. A test that counts
 //! presented frames takes its baseline with
