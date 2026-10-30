@@ -149,8 +149,10 @@ impl Link {
         }
     }
 
-    /// Start at `now`: the first tick is the grid's next one after `now`
-    /// (`LinkControl::start`'s contract).
+    /// Start at `now`. A steady link's first tick is the grid's next one
+    /// after `now` (`LinkControl::start`'s contract). A script resumes at
+    /// its first tick whose timestamp is not before `now`
+    /// (`ScriptedLink::start`), so a scripted vsync at `now` still ticks.
     fn start(&mut self, now: Instant) {
         match self {
             Self::Steady {
