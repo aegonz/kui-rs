@@ -575,9 +575,10 @@ impl Element for ScrollbarElement {
             ),
         };
 
-        // Track: fade in from `track_color` toward `track_color_active`
-        // along the animated alpha. Compose with the fade opacity so
-        // the bar disappears entirely when idle.
+        // Track: `track_color_active` scaled by the animated alpha, lit at
+        // once on hover and eased back to 0 when the pointer leaves.
+        // Compose with the fade opacity so the bar disappears entirely
+        // when idle.
         if style.track_visible && track_alpha > f32::EPSILON {
             let track_color = apply_alpha_scale(style.track_active_color(), track_alpha * opacity);
             let track_style = BoxStyle::new()

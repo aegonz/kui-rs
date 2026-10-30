@@ -103,14 +103,15 @@ pub struct ScrollViewElement {
     /// relayout to this ScrollView, whose layout pass starts the fade-out
     /// animator. No per-frame polling.
     pub(super) scrollbar_opacity: AnimatedField<f32>,
-    /// Painted-strip thickness, animated between `style.thickness`
-    /// (rest) and `style.thickness_expanded` (hover/drag). The
-    /// hit-test slot stays pinned to `style.thickness_expanded` so
-    /// hover detection is stable across the animation.
+    /// Painted-strip thickness. Snaps to `style.thickness_expanded` in
+    /// the layout that hovers or drags the bar and eases back to
+    /// `style.thickness` when the hold ends. The hit-test slot stays
+    /// pinned to `style.thickness_expanded` so hover detection is stable
+    /// while the strip eases back.
     pub(super) scrollbar_strip_thickness: AnimatedField<f32>,
     /// Multiplier in `0..=1` applied to the track color's alpha when
-    /// painting. Animates 0 → 1 on hover/drag and back on release. The
-    /// rest value of 0 keeps the track entirely invisible until the
+    /// painting. Snaps to 1 on hover/drag and eases back to 0 on release.
+    /// The rest value of 0 keeps the track entirely invisible until the
     /// user reveals it.
     pub(super) scrollbar_track_alpha: AnimatedField<f32>,
     /// Idle-fade Layout-lane registration, a deadline registration
@@ -454,9 +455,8 @@ impl ScrollViewElement {
         // Hit-test hot-zone is always the expanded thickness so the hover
         // detection area stays stable while the strip eases back after a
         // hover. The painted strip snaps wide and eases back within this
-        // slot; press handling ignores
-        // clicks in the gap between strip and slot edge (see
-        // [`ScrollbarElement::strip_rect`]).
+        // slot; press handling ignores clicks in the gap between strip and
+        // slot edge (see [`ScrollbarElement::strip_rect`]).
         let hot_thickness = self.style.thickness_expanded;
         if let Some(slot) = self.vertical_slot {
             self.cached_child_bounds[slot] = Rect::from_xywh(

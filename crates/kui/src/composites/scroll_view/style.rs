@@ -44,9 +44,9 @@ use crate::style::{Color, Stroke};
 pub const DEFAULT_SCROLLBAR_THICKNESS: f32 = 8.0;
 
 /// Framework-default hovered / dragged strip thickness in pixels. The
-/// painted strip animates between [`DEFAULT_SCROLLBAR_THICKNESS`] and
-/// this value; the hit-test slot is always sized to this value so the
-/// hover zone is stable.
+/// painted strip snaps to this value on hover and eases back to
+/// [`DEFAULT_SCROLLBAR_THICKNESS`]; the hit-test slot is always sized to
+/// this value so the hover zone is stable.
 #[doc(hidden)]
 pub const DEFAULT_SCROLLBAR_THICKNESS_EXPANDED: f32 = 12.0;
 
@@ -72,9 +72,9 @@ pub struct ScrollbarStyle {
     /// Track fill at rest. Defaults to transparent so the track is
     /// invisible until the user reveals it through hover or drag.
     pub track_color: Color,
-    /// Track fill when hovered or dragged. The render path animates
-    /// alpha between [`Self::track_color`] and this value via the
-    /// scroll view's track-alpha animator.
+    /// Track fill when hovered or dragged. The render path scales this
+    /// color's alpha by the scroll view's track-alpha field, which snaps
+    /// to 1 on hover and eases back to 0 when the pointer leaves.
     pub track_color_active: Color,
     /// Per-corner radii applied to the thumb rect.
     pub thumb_corner_radii: CornerRadii,
