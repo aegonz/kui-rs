@@ -165,7 +165,7 @@ impl TextSystem {
         style: &TextStyle,
         max_width: Option<f32>,
     ) -> TextBuffer {
-        self.match_ledger.observe(style);
+        self.match_ledger.observe_buffer(style);
         TextBuffer::new(&mut self.font_system, text, style, max_width)
     }
 }
@@ -1337,6 +1337,32 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&matched, &rematched),
             "cosmic matched the style again"
+        );
+    }
+
+    /// cosmic's `Buffer::new` shapes an empty line in `Attrs::new()`, the
+    /// default style's key, before the buffer's own text
+    /// (`cosmic-text-0.19.0/src/buffer.rs:406-411`), so a fresh system's
+    /// first buffer in another style matches two styles.
+    #[test]
+    fn every_buffer_matches_the_default_style_first() {
+        use crate::metrics::counters::FontMatchScans;
+        let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
+        let mut scans = |text: &str, style: &TextStyle| {
+            let before = FontMatchScans::this_thread();
+            let _ = system.create_buffer(text, style, None);
+            FontMatchScans::this_thread().since(before).total()
+        };
+        assert_eq!(
+            scans("bold", &TextStyle::default().bold()),
+            2,
+            "the default style, then bold"
+        );
+        assert_eq!(scans("bold again", &TextStyle::default().bold()), 0);
+        assert_eq!(
+            scans("plain", &TextStyle::default()),
+            0,
+            "the first buffer matched the default style"
         );
     }
 }
