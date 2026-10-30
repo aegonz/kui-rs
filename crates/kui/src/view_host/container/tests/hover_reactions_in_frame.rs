@@ -773,3 +773,134 @@ fn a_layout_outside_a_frame_asks_for_the_frame_that_paints_a_settled_hover() {
         );
     }
 }
+
+/// A settle pass's rebuild reaches the accessibility gate. The frame step
+/// hands the gate only its own rebuild's result, so the settle records its
+/// rebuild's result in `a11y_dirty`. Here that record is the only input that
+/// makes the gate emit: a layout forced with nothing to re-lay moves no
+/// bounds, and its refresh finds the pointer, placed on A without a move (as
+/// the stationary-hover tests place it), over A for the first time.
+#[test]
+fn a_settle_rebuild_reaches_the_accessibility_gate() {
+    let mut rig = rig(Reaction::Marks);
+    let container = &mut rig.container;
+    assert!(
+        container
+            .accessibility_tree_update_if_changed(true)
+            .is_some(),
+        "precondition: the first frame emits"
+    );
+    assert!(
+        container
+            .accessibility_tree_update_if_changed(false)
+            .is_none(),
+        "precondition: the gate is clean"
+    );
+    let a_rebuilds = rig.a.1.rebuilds();
+
+    container
+        .interaction_state_mut()
+        .set_cursor_position(Some(Point::new(50.0, 60.0)));
+    container.needs_layout = true;
+    container.layout();
+
+    assert_eq!(container.interaction_state().hovered(), Some(rig.a.0));
+    assert_eq!(
+        rig.a.1.rebuilds(),
+        a_rebuilds + 1,
+        "the settle rebuilds A's hover marks"
+    );
+    assert!(
+        container
+            .accessibility_tree_update_if_changed(false)
+            .is_some(),
+        "the gate sees the settle's rebuild, as it sees the frame's own"
+    );
+    assert!(
+        container
+            .accessibility_tree_update_if_changed(false)
+            .is_none(),
+        "the emit consumes it"
+    );
+}
+
+/// A settle pass that lays out again keeps the overflow events the frame's
+/// own pass recorded for the debug overlay. The lift re-lays a row that
+/// spills past the 400-wide window, which records an overflow; B's hover
+/// relayout then re-lays B and not the row, so its pass adds to the frame's
+/// events instead of replacing them.
+#[test]
+fn a_settle_relayout_keeps_the_overflow_events_of_the_frames_layout() {
+    let lifted = Observable::new(false);
+    let a = (ElementId::new(), Arc::new(ProbeLog::default()));
+    let b = (ElementId::new(), Arc::new(ProbeLog::default()));
+    let (view_lifted, view_a, view_b) = (lifted.clone(), a.clone(), b.clone());
+    let (handle, wake) = test_runtime_and_channel();
+    let factory: ViewFactory = Box::new(move || {
+        Box::new(
+            VStack::new((
+                // Two 300-wide halves in a 400-wide window: the row spills,
+                // 40 tall until the lift and 0 after. The stack aligns
+                // leading so A and B span x 0..100, as in `rig`.
+                Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    let height = if ctx.read(&view_lifted) { 0.0 } else { 40.0 };
+                    HStack::new((
+                        RectView::new().size(300.0, height),
+                        RectView::new().size(300.0, height),
+                    ))
+                    .spacing(0.0)
+                }),
+                Probe {
+                    id: view_a.0,
+                    reaction: Reaction::Layout,
+                    passive: false,
+                    log: Arc::clone(&view_a.1),
+                },
+                Probe {
+                    id: view_b.0,
+                    reaction: Reaction::Layout,
+                    passive: false,
+                    log: Arc::clone(&view_b.1),
+                },
+            ))
+            .spacing(0.0)
+            .align_leading(),
+        )
+    });
+    let mut container = ViewContainer::new(factory, handle, wake);
+    if container._overlay_sink_guard.is_none() {
+        // `KUI_DEBUG_LAYOUT=0` turned the overlay off: own the sink anyway.
+        container._overlay_sink_guard = Some(crate::layout::install_overflow_sink());
+    }
+    assert!(
+        container
+            ._overlay_sink_guard
+            .as_ref()
+            .is_some_and(crate::layout::OverflowSinkGuard::is_owner),
+        "precondition: the container drains the overflow sink"
+    );
+    container.resize(Size::new(400.0, 300.0));
+    frame(&mut container);
+    rest_pointer(&mut container, 50.0, 60.0);
+    assert_eq!(container.interaction_state().hovered(), Some(a.0));
+
+    lifted.set(true);
+    frame(&mut container);
+
+    assert_eq!(
+        container.interaction_state().hovered(),
+        Some(b.0),
+        "the lift moves B under the pointer"
+    );
+    assert!(
+        b.1.layouts_since_enter() >= 1,
+        "B's relayout runs in a settle pass"
+    );
+    assert!(
+        container
+            .last_overflow_events
+            .iter()
+            .any(|event| event.container_type == "Stack"),
+        "the spill the lift's pass recorded survives the settle pass"
+    );
+}
