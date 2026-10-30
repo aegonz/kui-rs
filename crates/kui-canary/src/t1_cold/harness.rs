@@ -92,7 +92,7 @@ impl ColdHarness {
     pub fn frame(&mut self, scale: f32) -> (u64, u64) {
         let started = Instant::now();
         {
-            // A window runs this half on its UI thread (PW1).
+            // A window runs this half on its UI thread.
             let _ui = FramePath::Ui.enter();
             self.harness.pump();
         }
@@ -102,7 +102,7 @@ impl ColdHarness {
 
     /// Render the current recording at `scale`, without a UI frame.
     pub fn render(&mut self, scale: f32) -> u64 {
-        // A window runs this half on its render thread (PW1).
+        // A window runs this half on its render thread.
         let _render = FramePath::Render.enter();
         let (primitives, _ids, slices) = self.harness.render_owned_recording();
         let (_image, timing) =

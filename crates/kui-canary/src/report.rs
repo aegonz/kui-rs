@@ -15,7 +15,7 @@ use crate::weights::ReplicaWeights;
 
 /// Version of [`CanaryRunReport`] and [`ColdTierReport`].
 ///
-/// 4: `ColdSample` carries the four PW1 counts and `ColdTierReport` their maxima.
+/// 4: `ColdSample` carries four compile and scan counts and `ColdTierReport` their maxima.
 pub const CANARY_REPORT_VERSION: u32 = 4;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
@@ -233,13 +233,14 @@ pub struct ColdSample {
     /// The transition's critical path.
     pub total_ns: u64,
     /// Shader compiles on a UI or render thread during the transition: a
-    /// process delta (PW1). ADR-047 rule 5 reads 0.
+    /// process delta. ADR-047 rule 5 reads 0.
     pub frame_path_compiles: u64,
     /// Shader compiles on any other thread during the transition: a process
-    /// delta, so it includes PW2's builder threads.
+    /// delta, so it includes the builds of a background prewarm's threads.
     pub worker_compiles: u64,
     /// Font-match scans on the transition's UI half: this thread's delta
-    /// under `FramePath::Ui`. AT-08 reads 0 with the declared set (PW4).
+    /// under `FramePath::Ui`. AT-08 reads 0 once the app's declared fonts
+    /// are prewarmed.
     pub ui_thread_scans: u64,
     /// Font-match scans on the transition's render half: this thread's
     /// delta under `FramePath::Render`.
@@ -293,7 +294,7 @@ pub struct ColdTierReport {
     pub ui_ns: Distribution,
     /// Render CPU per process.
     pub render_ns: Distribution,
-    /// The count maxima over the processes (PW1; AT-08 reads them).
+    /// The count maxima over the processes, which AT-08 reads.
     pub counts: ColdCountMaxima,
 }
 

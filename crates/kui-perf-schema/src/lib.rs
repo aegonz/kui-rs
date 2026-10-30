@@ -13,9 +13,9 @@
 //! - Missing is never zero. Every measured quantity is a `Metric`, either
 //!   `measured` or `not_captured` with a closed `NotCapturedReason`. No
 //!   field has a serde default, so an absent key fails to parse, with two
-//!   exceptions on `AppReport` (KUI v2 PW1): reports written before PW1
-//!   have neither `compiles` nor `startup`, and must stay readable without
-//!   a `SCHEMA_VERSION` change. An absent `startup` reads as `not_captured`
+//!   exceptions on `AppReport`: reports written before `compiles` and
+//!   `startup` existed have neither, and must stay readable without a
+//!   `SCHEMA_VERSION` change. An absent `startup` reads as `not_captured`
 //!   (`stage_not_stamped`); an absent `compiles` reads as zero counts, the
 //!   one place an absent key reads as zero.
 //! - Populations are explicit. A `Distribution` carries its sample count,

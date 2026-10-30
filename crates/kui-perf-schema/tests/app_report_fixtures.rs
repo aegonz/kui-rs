@@ -377,7 +377,7 @@ fn the_text_counters_are_required() {
 }
 
 #[test]
-fn a_report_from_before_pw1_reads_zero_compiles_and_no_startup() {
+fn a_report_without_counts_or_startup_reads_zero_compiles_and_no_startup() {
     let report = parse(&value(WINDOWED)).expect("the windowed fixture parses");
     assert_eq!(report.compiles, CompileCounts::default());
     assert_eq!(

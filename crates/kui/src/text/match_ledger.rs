@@ -1,4 +1,4 @@
-//! A mirror of cosmic-text's per-`FontSystem` font-match cache (PW1).
+//! A mirror of cosmic-text's per-`FontSystem` font-match cache.
 //!
 //! cosmic-text 0.19.0 caches `get_font_matches` per `FontSystem`, keyed by
 //! (family, stretch, style, weight). At the start of every lookup it clears

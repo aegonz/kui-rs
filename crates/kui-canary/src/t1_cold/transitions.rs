@@ -472,9 +472,10 @@ mod tests {
         let sample = first_bold_italic();
         assert_eq!(sample.transition, ColdTransition::FirstBoldItalic);
         assert!(sample.ui_ns > 0 && sample.render_ns > 0, "{sample:?}");
-        // The warm frames matched the regular style; the switch frame's UI
-        // half matches bold and italic once each (computed). The render
-        // half is not asserted: TX4 gives it its own font system.
+        // The warm frames matched the default and the regular style; the
+        // switch frame's UI half matches bold and italic once each
+        // (computed). The render half is not asserted: it shapes through
+        // the UI half's text system, which has matched both by then.
         assert_eq!(sample.ui_thread_scans, 2, "{sample:?}");
         assert_eq!(sample.frame_path_compiles, 0, "{sample:?}");
     }

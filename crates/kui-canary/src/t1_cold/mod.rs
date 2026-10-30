@@ -64,9 +64,9 @@ impl ColdProbe {
 
     /// Close it with the UI and render time of the transition frame.
     ///
-    /// Compiles are a process delta: PW2 compiles on builder threads. In a
-    /// cold child nothing else runs, so the delta is the transition's own; in
-    /// a unit test another test can add to it. Scans are this thread's delta:
+    /// Compiles are a process delta, because pipeline builds can run on
+    /// builder threads. In a cold child nothing else runs, so the delta is
+    /// the transition's own; in a unit test another test can add to it. Scans are this thread's delta:
     /// `ColdHarness` runs the UI and render halves on the calling thread and
     /// marks each with its `FramePath`.
     pub fn finish(self, ui_ns: u64, render_ns: u64) -> ColdSample {
