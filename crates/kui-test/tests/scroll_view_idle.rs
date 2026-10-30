@@ -26,7 +26,7 @@ use kui_test::Harness;
 #[test]
 fn scrollbar_idle_settles_binding_after_animations_complete() {
     // Always-visible scrollbar so the bar appears even without an
-    // active hover/scroll input. The strip-expand + opacity animators
+    // active hover/scroll input. The strip-thickness + opacity animators
     // run their initial transitions immediately on mount.
     let mut h = Harness::new(|| -> Box<dyn AnyView> {
         Box::new(ScrollView::vertical(Empty).scrollbar_visibility(ScrollbarVisibility::Always))
@@ -34,7 +34,7 @@ fn scrollbar_idle_settles_binding_after_animations_complete() {
     h.pump_until_idle();
 
     // Advance well past every documented scrollbar animation duration
-    // (fade-in, fade-out, strip-expand). 2 seconds is overkill for
+    // (fade-in, fade-out, strip-collapse). 2 seconds is overkill for
     // sub-300ms curves and matches the SCROLLBAR_IDLE_DELAY of 700ms
     // plus the 250ms fade-out plus generous slack.
     for _ in 0..16 {

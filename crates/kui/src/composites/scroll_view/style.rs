@@ -83,10 +83,10 @@ pub struct ScrollbarStyle {
     /// Cross-axis size of the painted strip at rest in pixels.
     pub thickness: f32,
     /// Cross-axis size of the painted strip when the bar is hovered or
-    /// dragged. The painted strip animates between [`Self::thickness`]
-    /// and this value. The hit-test hot-zone is always pinned to this
-    /// (larger) value so hover detection stays stable across the
-    /// animation.
+    /// dragged. The strip snaps to this value in the layout that hovers
+    /// the bar and eases back to [`Self::thickness`] when the pointer
+    /// leaves. The hit-test hot-zone is always pinned to this (larger)
+    /// value so hover detection stays stable while the strip eases back.
     pub thickness_expanded: f32,
     /// Inset applied to the *visible* thumb rect only. The hit-test
     /// hot-zone stays the full strip thickness so the cursor can still

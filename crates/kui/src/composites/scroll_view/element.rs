@@ -452,8 +452,9 @@ impl ScrollViewElement {
         self.cached_child_bounds[0] = content_local;
 
         // Hit-test hot-zone is always the expanded thickness so the hover
-        // detection area is stable across the strip-expand animation. The
-        // painted strip animates within this slot; press handling ignores
+        // detection area stays stable while the strip eases back after a
+        // hover. The painted strip snaps wide and eases back within this
+        // slot; press handling ignores
         // clicks in the gap between strip and slot edge (see
         // [`ScrollbarElement::strip_rect`]).
         let hot_thickness = self.style.thickness_expanded;
