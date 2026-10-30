@@ -308,12 +308,17 @@ fn t1_cold(selector: &str, runs: u32, out_dir: &Path) -> Result<()> {
         let path = out_dir.join(format!("t1cold-{}.json", transition.name()));
         write_cold_report(&path, &report)?;
         eprintln!(
-            "kui-canary: {} {}: max {} ns, median {} ns over {} processes -> {}",
+            "kui-canary: {} {}: max {} ns, median {} ns over {} processes; \
+             compiles frame-path {} worker {}, scans ui {} render {} (maxima) -> {}",
             SceneId::Rs05.code(),
             transition.name(),
             report.total_ns.max,
             report.total_ns.p50,
             report.runs,
+            report.counts.frame_path_compiles,
+            report.counts.worker_compiles,
+            report.counts.ui_thread_scans,
+            report.counts.render_thread_scans,
             path.display()
         );
     }

@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
+use kui::metrics::counters::{FontMatchScans, PipelineCompiles};
 use kui_perf_harness::ReportContext;
 use kui_perf_schema::DriverMode;
 
@@ -47,21 +48,39 @@ pub(crate) fn ns(started: Instant) -> u64 {
 #[derive(Debug)]
 pub struct ColdProbe {
     transition: ColdTransition,
+    compiles: PipelineCompiles,
+    scans: FontMatchScans,
 }
 
 impl ColdProbe {
     /// Open the measurement of `transition`.
     pub fn start(transition: ColdTransition) -> Self {
-        Self { transition }
+        Self {
+            transition,
+            compiles: PipelineCompiles::process(),
+            scans: FontMatchScans::this_thread(),
+        }
     }
 
     /// Close it with the UI and render time of the transition frame.
+    ///
+    /// Compiles are a process delta: PW2 compiles on builder threads. In a
+    /// cold child nothing else runs, so the delta is the transition's own; in
+    /// a unit test another test can add to it. Scans are this thread's delta:
+    /// `ColdHarness` runs the UI and render halves on the calling thread and
+    /// marks each with its `FramePath`.
     pub fn finish(self, ui_ns: u64, render_ns: u64) -> ColdSample {
+        let compiles = PipelineCompiles::process().since(self.compiles);
+        let scans = FontMatchScans::this_thread().since(self.scans);
         ColdSample {
             transition: self.transition,
             ui_ns,
             render_ns,
             total_ns: ui_ns.saturating_add(render_ns),
+            frame_path_compiles: compiles.frame_path,
+            worker_compiles: compiles.worker,
+            ui_thread_scans: scans.ui_thread,
+            render_thread_scans: scans.render_thread,
         }
     }
 }
@@ -139,7 +158,9 @@ pub fn run_cold_tier(
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use kui::metrics::counters::FramePath;
     use kui::render::ShaderRegistry;
+    use kui::style::TextStyle;
     use kui::text::TextSystem;
 
     use super::*;
@@ -159,6 +180,23 @@ mod tests {
         );
         let saturated = ColdProbe::start(ColdTransition::Dpi2To1).finish(u64::MAX, 1);
         assert_eq!(saturated.total_ns, u64::MAX);
+    }
+
+    #[test]
+    fn the_probe_counts_each_halfs_scans_on_this_thread() {
+        let mut system = kui_test::fonts::text_system();
+        let probe = ColdProbe::start(ColdTransition::FirstBoldItalic);
+        {
+            let _ui = FramePath::Ui.enter();
+            let _ = system.create_buffer("ui half", &TextStyle::default(), None);
+        }
+        {
+            let _render = FramePath::Render.enter();
+            let _ = system.create_buffer("render half", &TextStyle::default().bold(), None);
+        }
+        let sample = probe.finish(1, 1);
+        assert_eq!((sample.ui_thread_scans, sample.render_thread_scans), (1, 1));
+        assert_eq!(sample.frame_path_compiles, 0);
     }
 
     #[test]
@@ -200,6 +238,10 @@ mod tests {
             "{sample:?} outside a {call_ns} ns call"
         );
         assert_eq!(sample.total_ns, sample.render_ns);
+        // 6 modules and 18 pipelines (computed). Other tests in this binary
+        // may compile at the same time, so the process delta is a floor.
+        assert!(sample.worker_compiles >= 24, "{sample:?}");
+        assert_eq!(sample.frame_path_compiles, 0, "{sample:?}");
     }
 
     #[test]
