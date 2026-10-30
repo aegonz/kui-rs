@@ -2276,7 +2276,7 @@ impl ViewContainer {
     /// Perform layout on the element tree.
     ///
     /// Returns the computed size of the root element.
-    #[allow(clippy::too_many_lines)] // frame-orchestration method: prune → animation gate → incremental/full layout → focus → overlays
+    #[allow(clippy::too_many_lines)] // frame-orchestration method: prune → animation gate → incremental/full layout → focus → overlays → hover settle
     pub fn layout(&mut self) -> Size {
         profiling::scope!("ViewContainer::layout");
         // The main view tree's `prune_completed_removals` is an O(tree)
