@@ -53,8 +53,18 @@ use super::window_task::{
 
 /// How many iterations may run at one instant before the loop calls it a
 /// spin. A window task iterates at most a few times per wake (a frame,
-/// then the wait its slot leaves); an estimate with a wide margin.
+/// then the wait its slot leaves); an estimate with a wide margin. Reclaim
+/// passes are counted apart ([`MAX_RECLAIM_PASSES_PER_INSTANT`]).
 const MAX_ITERATIONS_PER_INSTANT: u32 = 64;
+
+/// How many reclaim passes may run at one instant before the loop calls
+/// it a spin. A pass destroys at most 256 cancelled captures and signals
+/// `RECLAIM` again while any are left, so an idle window drains a backlog
+/// in one pass per 256, with no frame and no clock movement; a creating
+/// chain parks after 16 passes. 16,384 passes cover 4.2 million captures,
+/// past the 776,036 the K3 reclaim audit saw retained under free-running
+/// producers.
+const MAX_RECLAIM_PASSES_PER_INSTANT: u32 = 16_384;
 
 /// The link a [`HeadlessLoop`] runs.
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +205,15 @@ impl Link {
     }
 }
 
+/// Why a window task would iterate at an instant.
+enum Due {
+    /// An event, a wake bit other than `RECLAIM`, a tick or a passed
+    /// `WaitUntil`.
+    Work,
+    /// Only `RECLAIM`: the registry's next pass over cancelled captures.
+    Reclaim,
+}
+
 /// The first instant of the grid `origin + k * period` (k ≥ 0) after `at`.
 fn grid_after(origin: Instant, period: Duration, at: Instant) -> Instant {
     if at < origin {
@@ -313,26 +332,43 @@ impl HeadlessLoop {
     ///
     /// # Panics
     ///
-    /// If more than `MAX_ITERATIONS_PER_INSTANT` iterations run at one
-    /// instant, or the scheduler waits for an instant that is not ahead.
+    /// If more than `MAX_ITERATIONS_PER_INSTANT` iterations, not counting
+    /// reclaim passes, or more than `MAX_RECLAIM_PASSES_PER_INSTANT`
+    /// reclaim passes run at one instant, or the scheduler waits for an
+    /// instant that is not ahead.
     pub fn run_until(&mut self, until: Instant, mut on_advance: impl FnMut(Duration)) {
         let mut at_instant = 0_u32;
+        let mut reclaim_passes = 0_u32;
         loop {
             let now = self.clock.now();
-            if self.is_due(now) {
-                at_instant += 1;
-                assert!(
-                    at_instant <= MAX_ITERATIONS_PER_INSTANT,
-                    "HeadlessLoop: {at_instant} iterations at {now:?}; a wake bit is set on \
-                     every iteration"
-                );
-                self.iterate(now);
-                continue;
+            match self.due(now) {
+                Some(Due::Work) => {
+                    at_instant += 1;
+                    assert!(
+                        at_instant <= MAX_ITERATIONS_PER_INSTANT,
+                        "HeadlessLoop: {at_instant} iterations at {now:?}; a wake bit is set on \
+                         every iteration"
+                    );
+                    self.iterate(now);
+                    continue;
+                }
+                Some(Due::Reclaim) => {
+                    reclaim_passes += 1;
+                    assert!(
+                        reclaim_passes <= MAX_RECLAIM_PASSES_PER_INSTANT,
+                        "HeadlessLoop: {reclaim_passes} reclaim passes at {now:?}; RECLAIM is \
+                         signalled again after every pass"
+                    );
+                    self.iterate(now);
+                    continue;
+                }
+                None => {}
             }
             match self.next_wake() {
                 Some(at) if at < until => {
                     self.move_clock(at, &mut on_advance);
                     at_instant = 0;
+                    reclaim_passes = 0;
                 }
                 _ => break,
             }
@@ -556,12 +592,21 @@ impl HeadlessLoop {
         self.link.running()
     }
 
-    /// Whether a window task would iterate at `now`.
-    fn is_due(&self, now: Instant) -> bool {
-        self.woken
-            || !self.wake.pending().is_empty()
+    /// Whether a window task would iterate at `now`, and whether for a
+    /// reclaim pass alone.
+    fn due(&self, now: Instant) -> Option<Due> {
+        let pending = self.wake.pending();
+        if self.woken
+            || (!pending.is_empty() && pending != WakeReason::RECLAIM)
             || self.link.next_delivery().is_some_and(|at| at <= now)
             || matches!(self.last_decision, Some(Decision::WaitUntil(at)) if at <= now)
+        {
+            Some(Due::Work)
+        } else if pending.is_empty() {
+            None
+        } else {
+            Some(Due::Reclaim)
+        }
     }
 
     /// The next instant a window task would wake at with no event: a tick,

@@ -12,6 +12,9 @@
 //!   lane in each (STATE-13's probe).
 //! - The rebuild observer sees a frame's marks before its rebuild drains
 //!   them.
+//! - An idle loop drains a cancellation backlog at one instant, one
+//!   reclaim pass per 256 captures, with no frame; a wake bit no iteration
+//!   takes is a spin.
 //! - A loop whose clock starts before the FrameTimings epoch is refused.
 //! - Parity: one script through `LoopHarness` (the real window task) and
 //!   through `HeadlessLoop` produces the same steps. Only the instant of a
@@ -21,13 +24,14 @@
 //! Run: `cargo test -p kui --features testing --test headless_loop`.
 #![cfg(feature = "testing")]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kui::app::testing::{
     HeadlessConfig, HeadlessLink, HeadlessLoop, LoopHarness, LoopHarnessConfig, ProducedFrame,
 };
-use kui::app::wake::WakeSlot;
+use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{AnyView, EventTimestamp, InputEvent, RectView};
 use kui::damage::FullDamageReason;
 use kui::event::WindowEvent;
@@ -284,6 +288,72 @@ fn the_rebuild_observer_sees_marks_before_the_rebuild_drains_them() {
         !h.frame_loop.container().dirty_registry().is_dirty(marked),
         "the frame's rebuild drained it"
     );
+}
+
+/// Counts the captures a registry destroys.
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// An idle window drains a cancellation backlog in passes of 256
+/// captures, each pass waking the next through `RECLAIM`, at one instant
+/// and without a frame, as the window task does. 66 passes is more than
+/// the loop's cap on the other iterations it runs at one instant.
+#[test]
+fn a_cancellation_backlog_drains_at_one_instant_without_a_frame() {
+    const CANCELLED: usize = 256 * 66;
+    let mut h = Headless::start(filled_rect(), clock_origin());
+    h.settle_start();
+    h.pump_n(4);
+    assert!(!h.frame_loop.link_running(), "idle slots stop the link");
+    h.frame_loop.clear_produced();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let registrations: Vec<FrameRegistration> = (0..CANCELLED)
+        .map(|_| {
+            let counted = Counted(Arc::clone(&dropped));
+            h.frame_loop
+                .binding()
+                .on_frame(Lane::Paint, Activity::Essential, None, move |_| {
+                    let _ = &counted;
+                    ControlFlow::Continue
+                })
+        })
+        .collect();
+    drop(registrations);
+    let mut advances = 0_u32;
+    h.frame_loop.pump(|_| advances += 1);
+    assert_eq!(
+        dropped.load(Ordering::Relaxed),
+        CANCELLED,
+        "every cancelled capture is destroyed"
+    );
+    assert!(
+        h.frame_loop.produced().is_empty(),
+        "reclaim produces no frame: {:?}",
+        h.frame_loop.produced()
+    );
+    assert!(!h.frame_loop.link_running(), "nor starts the link");
+    assert_eq!(h.frame_loop.last_decision(), Some(Decision::Idle));
+    assert_eq!(
+        advances, 1,
+        "every pass ran before the clock's one move, to the vsync"
+    );
+}
+
+/// A wake bit no iteration takes keeps the loop due at one instant, and
+/// the loop calls it a spin. `EVENT` is one: only the window task's
+/// channel take clears it, and a headless loop has no channel.
+#[test]
+#[should_panic(expected = "a wake bit is set on every iteration")]
+fn a_wake_bit_no_iteration_takes_is_a_spin() {
+    let mut h = Headless::start(filled_rect(), clock_origin());
+    h.settle_start();
+    h.frame_loop.wake().signal(WakeReason::EVENT);
+    h.pump();
 }
 
 /// Every FrameTimings stamp and input receipt is measured from the
