@@ -3,10 +3,17 @@
 //! A frame with no dirt still runs the catch-all declarative overlay sync:
 //! it rebuilds and reconciles the content of every requested overlay, so that
 //! state an overlay's content closure reads without marking anything dirty is
-//! picked up. These rows measure that frame (rebuild, layout and render, as
-//! the window's frame step produces it) with a modal shown and with a hovered
-//! tooltip shown, so the allocation gate sees a regression in the overlay
-//! sync, such as an overlay's content being built twice per sync.
+//! picked up. These rows measure that frame with a modal shown and with a
+//! hovered tooltip shown, so the allocation gate sees a regression in the
+//! overlay sync, such as an overlay's content being built twice per sync.
+//!
+//! A measured frame is `rebuild()`, `layout()` and `render()`. The window's
+//! frame step also runs the accessibility update, cursor and focus
+//! bookkeeping and the snapshot hand-off; those are not measured. The
+//! hovered-tooltip frame reports a positional overlay change, so while
+//! assistive technology is active the frame step also rebuilds and sends the
+//! accessibility tree on each such frame, and its production cost is then
+//! higher than this row records.
 //!
 //! Run with: `cargo bench --package kui --bench bench_overlay`
 
@@ -41,8 +48,9 @@ const ALLOCATION_SAMPLE_ITERS: u64 = 128;
 /// frames plus the eight warm-ups start the sample on frame 49.
 const SETTLE_FRAMES: usize = 40;
 
-/// Produce one frame the way the window's frame step does: rebuild, layout,
-/// render. Returns whether `rebuild()` reported a tree or overlay change.
+/// Produce one frame's rebuild, layout and render, the part of the window's
+/// frame step these rows measure. Returns whether `rebuild()` reported a tree
+/// or overlay change.
 fn produce_frame(container: &mut ViewContainer) -> bool {
     let changed = container.rebuild();
     container.layout();
@@ -60,18 +68,22 @@ fn settle(container: &mut ViewContainer) {
 fn shown_overlays(container: &ViewContainer) -> (usize, Option<&OverlayKind>) {
     let layer = container
         .overlay_layer()
-        .expect("the window has an overlay layer");
+        .expect("the container has an overlay layer");
     (
         layer.len(),
         layer.entries().first().map(|entry| &entry.kind),
     )
 }
 
-/// A frame with no dirt: nothing to reconcile, lay out or repaint, so
-/// `rebuild()` takes the catch-all overlay sync.
+/// A frame with no dirt: nothing to reconcile, lay out or repaint, and no
+/// input-queued overlay sync, so `rebuild()` takes the catch-all overlay sync
+/// rather than the input-synced one.
 fn assert_no_dirt(container: &ViewContainer, row: &str) {
     assert!(
-        !container.needs_rebuild() && !container.has_pending_dirty() && !container.needs_layout(),
+        !container.needs_rebuild()
+            && !container.has_pending_dirty()
+            && !container.needs_layout()
+            && !container.overlay_sync_pending(),
         "{row}: the frame must start with no dirt, so rebuild() takes the catch-all overlay sync"
     );
 }
@@ -124,7 +136,10 @@ fn overlay_frames(c: &mut Criterion) {
         settle(&mut container);
         let (shown, kind) = shown_overlays(&container);
         assert_eq!(shown, 1, "visible_modal: precondition: the modal is shown");
-        assert!(matches!(kind, Some(OverlayKind::Modal)));
+        assert!(
+            matches!(kind, Some(OverlayKind::Modal)),
+            "visible_modal: precondition: the first overlay is the modal"
+        );
         let mut builds_before = 0;
         let mut changed = false;
         iter_custom_with_fixed_alloc_sample(
@@ -174,12 +189,15 @@ fn overlay_frames(c: &mut Criterion) {
             shown, 1,
             "hovered_tooltip: precondition: the tooltip is shown"
         );
-        assert!(matches!(kind, Some(OverlayKind::Tooltip { .. })));
+        assert!(
+            matches!(kind, Some(OverlayKind::Tooltip { .. })),
+            "hovered_tooltip: precondition: the first overlay is the tooltip"
+        );
         // The rebuild result is not asserted: the sync compares the
         // provider's request, which carries the anchor's local rect, with the
         // layer entry, whose anchor the post-layout refresh moved to window
         // coordinates, so a tooltip away from the origin reports a positional
-        // change. The row measures the frame as the host produces it.
+        // change. The row records that frame's cost as it is today.
         iter_custom_with_fixed_alloc_sample(
             b,
             "frame_steady_state/overlay/hovered_tooltip",
