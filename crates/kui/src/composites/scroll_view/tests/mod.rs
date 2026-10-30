@@ -18,6 +18,7 @@ mod momentum;
 mod precision_deltas;
 mod scroll_activity;
 mod scrollbar_animation;
+mod scrollbar_reconcile;
 mod scrollbar_style_plumbing;
 mod scrollbar_style_render;
 mod sizing;

@@ -3,7 +3,8 @@
 //!
 //! `reconcile_scrollbar_children` runs from layout to add/remove
 //! [`ScrollbarElement`] children to match the current direction +
-//! visibility policy. `tick_scrollbar_fade` runs from layout to drive
+//! visibility policy, and releases the hover / drag hold of a bar it
+//! removes. `tick_scrollbar_fade` runs from layout to drive
 //! per-frame opacity / strip-thickness / track-alpha animations.
 //! `arm_scrollbar_idle_fade` registers the 700 ms idle deadline that
 //! triggers a fade-out after the pointer stops touching the bar.
@@ -14,11 +15,12 @@ use std::time::Instant;
 use crate::animation::{AnimationChannel, AnimationSpec};
 use crate::component::{ElementNode, LayoutCtx};
 use crate::frame::{Activity, ControlFlow, Lane};
-use crate::layout::Rect;
+use crate::layout::{Axis, Rect};
 use crate::reconciler::Reconciler;
 use crate::scheduler::FrameRegistration;
 
-use super::config::ScrollbarVisibility;
+use super::activity::ScrollActivity;
+use super::config::{ScrollbarVisibility, scrollbar_rest_opacity};
 use super::element::ScrollViewElement;
 use super::helpers::{horizontal_scrollbar_visible, vertical_scrollbar_visible};
 use super::scrollbar::{ScrollbarElement, ScrollbarOrientation};
@@ -47,13 +49,26 @@ impl ScrollViewElement {
             horizontal_scrollbar_visible(self)
         };
         let lifecycle_ctx = ctx.lifecycle_context();
+        let had_bar = self.vertical_slot.is_some() || self.horizontal_slot.is_some();
+        let mut released_hold = false;
 
         // Remove first so slot indices don't drift before re-adding.
         if !want_vertical && let Some(slot) = self.vertical_slot.take() {
-            self.remove_scrollbar_at(slot, &lifecycle_ctx);
+            released_hold |= self.remove_scrollbar_at(slot, Axis::Vertical, &lifecycle_ctx);
         }
         if !want_horizontal && let Some(slot) = self.horizontal_slot.take() {
-            self.remove_scrollbar_at(slot, &lifecycle_ctx);
+            released_hold |= self.remove_scrollbar_at(slot, Axis::Horizontal, &lifecycle_ctx);
+        }
+        if had_bar && self.vertical_slot.is_none() && self.horizontal_slot.is_none() {
+            // No bar is left to paint the scrollbar visuals. Park them at
+            // rest now instead of running a collapse, idle fade and fade-out
+            // that draw nothing, so a bar mounted later starts unlit and
+            // collapsed, as a fresh build does.
+            self.rest_scrollbar_visuals();
+        } else if released_hold {
+            // The removed bar held the remaining one open. Tick again so it
+            // collapses and arms its idle fade, as a `MouseLeft` would.
+            self.tick_scrollbar_fade(ctx.animation_time());
         }
         if want_vertical && self.vertical_slot.is_none() {
             self.vertical_slot = Some(self.add_scrollbar(ScrollbarOrientation::Vertical, ctx));
@@ -73,17 +88,31 @@ impl ScrollViewElement {
         if let Some(mount_ctx) = self.mount_ctx.as_mut() {
             Reconciler::mount_tree(node.as_mut(), mount_ctx);
         }
+        // Removal released this axis's drag, but a sizing pass can remove
+        // the bar and a later pass of the same layout restore it before the
+        // host checks the session's holder. While the activity still holds
+        // the drag, the restored bar (same id) takes it back so the session
+        // survives.
+        if let ScrollActivity::ScrollbarDrag { axis } = self.activity
+            && axis == orientation.axis()
+        {
+            self.shared.lock().drag_axis = Some(axis);
+        }
         let slot = self.children.len();
         self.children.push(node);
         self.cached_child_bounds.push(Rect::ZERO);
         slot
     }
 
+    /// Unmount the scrollbar child in `slot`, the bar for `axis`. Returns
+    /// whether that bar was holding the scrollbars open (hovered or
+    /// dragged).
     fn remove_scrollbar_at(
         &mut self,
         slot: usize,
+        axis: Axis,
         lifecycle_ctx: &crate::lifecycle::LifecycleContext,
-    ) {
+    ) -> bool {
         let mut node = self.children.remove(slot);
         self.cached_child_bounds.remove(slot);
         // `ScrollbarElement` is a stateless leaf today, but tear it down
@@ -106,6 +135,41 @@ impl ScrollViewElement {
         {
             *other -= 1;
         }
+        // A removed bar never gets the `MouseLeft` or session end that would
+        // release its hover or drag, so release them here; otherwise the
+        // next bar for this axis mounts held open. The host cancels a drag
+        // session once its holder is gone, and that session's `EndDrag`
+        // returns the activity to idle.
+        let mut shared = self.shared.lock();
+        let hovered = shared.hover_axis == Some(axis);
+        let dragged = shared.drag_axis == Some(axis);
+        if hovered {
+            shared.hover_axis = None;
+        }
+        if dragged {
+            shared.drag_axis = None;
+        }
+        hovered || dragged
+    }
+
+    /// Park the scrollbar visuals where a fresh build starts them: rest
+    /// opacity, rest strip thickness, no track, nothing animating and no
+    /// idle fade armed. Only called with no bar mounted, so nothing on screen
+    /// changes and the fields settle without marking this view for another
+    /// frame.
+    fn rest_scrollbar_visuals(&mut self) {
+        self.scrollbar_opacity
+            .settle_unnotified(scrollbar_rest_opacity(self.scrollbar_visibility));
+        self.scrollbar_strip_thickness
+            .settle_unnotified(self.style.thickness);
+        self.scrollbar_track_alpha.settle_unnotified(0.0);
+        self.scrollbar_idle_handle = None;
+        {
+            let mut shared = self.shared.lock();
+            shared.idle_fade_pending = false;
+            shared.idle_fade_deadline = None;
+        }
+        self.mirror_animated_scrollbar_visuals();
     }
 
     /// Per-layout scrollbar-fade tick. Drives opacity, strip
