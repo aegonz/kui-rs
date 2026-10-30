@@ -547,3 +547,187 @@ fn a_hover_reaction_that_keeps_moving_content_stops_after_bounded_passes() {
         "the last flip's write is left for the next frame"
     );
 }
+
+/// The bounded-passes case with a reaction that asks for a relayout and
+/// marks nothing: the probe shrinks off the pointer when hovered and grows
+/// back under it when left. Past the bound the last flip's relayout is left
+/// for the next frame. No mark woke the window for it, so the redraw request
+/// the settle held back is the only thing that asks for that frame, and the
+/// settle must make it.
+#[test]
+fn a_hover_relayout_left_past_the_bound_asks_for_the_next_frame() {
+    struct Shrinker {
+        id: ElementId,
+        log: Arc<ProbeLog>,
+    }
+
+    struct ShrinkerElement {
+        id: ElementId,
+        shrunk: bool,
+        log: Arc<ProbeLog>,
+    }
+
+    impl View for Shrinker {
+        type Element = ShrinkerElement;
+
+        fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+            ShrinkerElement {
+                id: self.id,
+                shrunk: false,
+                log: Arc::clone(&self.log),
+            }
+        }
+
+        fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+            false
+        }
+    }
+
+    impl Element for ShrinkerElement {
+        fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+            let height = if self.shrunk { 20.0 } else { 40.0 };
+            constraints.constrain(Size::new(100.0, height))
+        }
+
+        fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+        fn element_id(&self) -> ElementId {
+            self.id
+        }
+
+        fn participates_in_hit_testing(&self) -> bool {
+            true
+        }
+
+        fn as_event_handler(&self) -> Option<&dyn EventHandler> {
+            Some(self)
+        }
+
+        fn as_event_handler_mut(&mut self) -> Option<&mut dyn EventHandler> {
+            Some(self)
+        }
+    }
+
+    impl EventHandler for ShrinkerElement {
+        fn on_event(
+            &mut self,
+            event: &InputEvent,
+            _ctx: &EventContext,
+            _bounds: Rect,
+        ) -> EventOutcome {
+            match event {
+                InputEvent::PointerEntered { .. } => {
+                    self.log.enters.fetch_add(1, Ordering::SeqCst);
+                    self.shrunk = true;
+                    EventOutcome::layout()
+                }
+                InputEvent::MouseLeft { .. } => {
+                    self.log.leaves.fetch_add(1, Ordering::SeqCst);
+                    self.shrunk = false;
+                    EventOutcome::layout()
+                }
+                _ => EventOutcome::ignored(),
+            }
+        }
+    }
+
+    // The probe spans y 0..40, and 0..20 while hovered: hovering it at y 30
+    // shrinks it off the pointer, and leaving it grows it back under.
+    let id = ElementId::new();
+    let log = Arc::new(ProbeLog::default());
+    let view_log = Arc::clone(&log);
+    let (handle, wake) = test_runtime_and_channel();
+    let factory: ViewFactory = Box::new(move || {
+        Box::new(
+            VStack::new((
+                RectView::new().size(100.0, 0.0),
+                Shrinker {
+                    id,
+                    log: Arc::clone(&view_log),
+                },
+            ))
+            .spacing(0.0),
+        )
+    });
+    let mut container = ViewContainer::new(factory, handle, wake);
+    container.resize(Size::new(400.0, 300.0));
+    frame(&mut container);
+
+    // The move hovers the probe through the input path, which shrinks it.
+    // Drop the move's own redraw request, so a request found after the
+    // frame was made by the frame.
+    container.handle_input(moved(50.0, 30.0));
+    assert_eq!((log.enters(), log.leaves()), (1, 0));
+    let scheduler = Arc::clone(container.scheduler());
+    let fired = scheduler.fire_at(scheduler.current_frame_time());
+    scheduler.recycle(fired);
+    assert_eq!(
+        scheduler.next_wake(),
+        None,
+        "precondition: nothing requested"
+    );
+    let passes = container.hover_settle_passes();
+
+    // The frame lays the probe out shrunk and its refresh leaves it; each
+    // settle pass flips the hover once more.
+    frame(&mut container);
+
+    assert_eq!(
+        container.hover_settle_passes() - passes,
+        u64::from(MAX_HOVER_SETTLE_PASSES),
+        "the frame stops after the bound"
+    );
+    assert_eq!(
+        (log.enters(), log.leaves()),
+        (2, 2),
+        "the frame's own refresh and each settle pass flip the hover once"
+    );
+    assert!(
+        container.needs_layout(),
+        "the last flip's relayout is left for the next frame"
+    );
+    assert!(
+        !container.dirty_registry().has_dirty(),
+        "the reaction marks nothing that would wake the window"
+    );
+    assert!(
+        scheduler.next_wake().is_some(),
+        "the settle asks for the frame that runs the relayout it left"
+    );
+}
+
+/// A `layout()` that no render follows, run through `layout_outside_frame`
+/// (as an event's pending layout and the devtools pump are), asks for the
+/// frame that paints a hover change it settled: the settle drops the held
+/// request when it leaves no work, counting on a render that does not come.
+/// A layout outside a frame that changes no hover asks for nothing.
+#[test]
+fn a_layout_outside_a_frame_asks_for_the_frame_that_paints_a_settled_hover() {
+    for (label, rest, hovers_b) in [
+        ("on A", (50.0, 60.0), true),
+        ("below both probes", (50.0, 200.0), false),
+    ] {
+        let mut rig = rig(Reaction::Layout);
+        rest_pointer(&mut rig.container, rest.0, rest.1);
+
+        rig.lifted.set(true);
+        rig.container.rebuild();
+        rig.container.layout_outside_frame();
+
+        assert_eq!(
+            rig.container.interaction_state().hovered(),
+            hovers_b.then_some(rig.b.0),
+            "{label}"
+        );
+        assert!(
+            !rig.container.needs_layout() && !rig.container.needs_rebuild(),
+            "{label}: the layout leaves no work"
+        );
+        assert_eq!(
+            rig.container.scheduler().next_wake().is_some(),
+            hovers_b,
+            "{label}: a frame is asked for exactly when the layout settled a hover \
+             change that only a render paints"
+        );
+    }
+}

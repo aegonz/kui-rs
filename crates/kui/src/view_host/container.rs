@@ -311,6 +311,10 @@ struct HoverSettle {
     changed: bool,
     /// A dispatched reaction asked for a redraw that was held back.
     redraw_deferred: bool,
+    /// A settle left no work and so dropped a held-back redraw request,
+    /// counting on the render that follows `layout()` in a frame. Read by
+    /// [`ViewContainer::layout_outside_frame`], whose callers render nothing.
+    redraw_dropped: bool,
     /// A settle loop is running: the `layout()` calls it makes do not start
     /// another one.
     settling: bool,
@@ -1869,7 +1873,9 @@ impl ViewContainer {
             if self.hover_settle.dispatching {
                 // A reaction to a hover change the post-layout refresh found
                 // is this frame's work: `layout()` settles it before the
-                // frame renders, so it asks for no next frame.
+                // frame renders, so it asks for no next frame. A caller that
+                // lays out without rendering asks for that frame through
+                // `layout_outside_frame`.
                 self.hover_settle.redraw_deferred = true;
             } else {
                 self.request_redraw();
@@ -2664,11 +2670,32 @@ impl ViewContainer {
         self.hover_settle.settling = false;
         // Work left past the bound waits for the next frame, as it did before
         // this settle step. Its marks woke the window when they were made; a
-        // held-back redraw request has not, so it is made now.
+        // held-back redraw request has not, so it is made now. With no work
+        // left the request is dropped, which is sound only when a render
+        // follows this `layout()` call, as in the frame step and the test
+        // harness's pump; `layout_outside_frame` makes the request for a
+        // caller that renders nothing.
         let left = std::mem::take(&mut self.hover_settle.changed)
             || self.needs_layout
             || self.needs_rebuild();
-        if std::mem::take(&mut self.hover_settle.redraw_deferred) && left {
+        let deferred = std::mem::take(&mut self.hover_settle.redraw_deferred);
+        if deferred && left {
+            self.request_redraw();
+        }
+        self.hover_settle.redraw_dropped |= deferred && !left;
+    }
+
+    /// [`Self::layout`] for a caller that renders nothing after it: an
+    /// event's pending layout completed before routing
+    /// (`complete_pending_layout_for_identity_geometry`) or the devtools
+    /// pump. When that layout settles a hover change and leaves no work, the
+    /// settle drops the reactions' held-back redraw request, counting on the
+    /// frame's render to paint them; with no render to follow, this asks for
+    /// that frame instead.
+    pub(crate) fn layout_outside_frame(&mut self) {
+        self.hover_settle.redraw_dropped = false;
+        self.layout();
+        if std::mem::take(&mut self.hover_settle.redraw_dropped) {
             self.request_redraw();
         }
     }

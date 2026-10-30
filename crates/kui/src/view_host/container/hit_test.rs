@@ -335,7 +335,7 @@ impl ViewContainer {
     /// ordinary live-tree stale-index frames remain lazy.
     pub(super) fn complete_pending_layout_for_identity_geometry(&mut self) -> bool {
         if !self.live_tree_spatial_geometry_is_sound() && self.needs_layout {
-            self.layout();
+            self.layout_outside_frame();
         }
         self.live_tree_spatial_geometry_is_sound()
     }
