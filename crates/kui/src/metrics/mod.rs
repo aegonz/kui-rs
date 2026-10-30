@@ -41,6 +41,8 @@
 //! - [`collector`]: the global `MetricsCollector` with feature-gated
 //!   atomic counters, plus the `metrics() / reset_metrics() /
 //!   collect_metrics() / collect_present_submission_metrics()` entry points.
+//! - [`counters`]: always-on pipeline-compile and font-match-scan counts by
+//!   thread class (`FramePath`), for ADR-047 rule 5.
 //!
 //! KUI v2 V0 per-window frame instrumentation. These modules are compiled
 //! only with `metrics`; `gpu-timing` adds GPU main-pass times:
@@ -99,6 +101,7 @@
 //!     distribution in the ring, and `slots_missed` for demand-miss rates.
 
 mod collector;
+pub mod counters;
 mod frame_metrics;
 #[cfg(feature = "metrics")]
 mod frame_timings_ring;
