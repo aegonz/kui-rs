@@ -193,9 +193,12 @@ pub enum SchedulerEvent {
     Link(LinkTick),
     /// External content demand that fired (a mark, a publish, a notify).
     Demand(FrameDemand),
-    /// Input received on the main thread at `received`.
+    /// Input stamped with the OS event time at `received`.
     Input {
-        /// Main-thread receipt time.
+        /// When the input happened: the OS event time the host stamped, or
+        /// the main thread's receipt when the OS gave none the host could
+        /// trust. It can lie in the slot before the one the event is
+        /// handled in.
         received: Instant,
         /// Pointer motion or pointer button (false: key, IME, a11y action).
         pointer: bool,

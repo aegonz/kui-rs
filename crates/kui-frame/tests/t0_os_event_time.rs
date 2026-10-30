@@ -1,0 +1,77 @@
+//! T0: input stamped with the OS event time. The host delivers an event
+//! some time after the OS saw it, so its `received` instant can lie in the
+//! slot before the one it is handled in. Such a pointer event still
+//! produces no later than L(k) of the slot it is handled in, and a key
+//! still produces at once.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::Sim;
+use kui_frame::{LATCH_RESERVE, SchedulerEvent, latch_reserve};
+
+const WORK: Duration = Duration::from_millis(1);
+/// AppKit's dispatch delay in the model (estimate).
+const DISPATCH_DELAY: Duration = Duration::from_micros(700);
+const K: u64 = 40;
+
+/// A 120 Hz host whose stage estimator holds `WORK` (keys in slots 1-16,
+/// as `t0_input_rule.rs` warms it), quiet from slot 17 on.
+fn warm_sim() -> Sim {
+    let mut sim = Sim::steady(80);
+    sim.work = WORK;
+    for k in 1..=16 {
+        sim.key(sim.vsync(k) + Duration::from_millis(1));
+    }
+    sim
+}
+
+/// L(k) once the estimator holds `WORK` (as in `t0_input_rule.rs`).
+fn warm_latch(sim: &Sim, k: u64) -> Instant {
+    sim.vsync(k + 1) - (WORK + latch_reserve(LATCH_RESERVE))
+}
+
+/// Deliver at `V(K) + 0.5 ms` an input the OS saw at `V(K) − 0.2 ms`.
+fn deliver_stamped_before_its_slot(sim: &mut Sim, pointer: bool) -> Instant {
+    let os_at = sim.vsync(K) - Duration::from_micros(200);
+    let delivered = os_at + DISPATCH_DELAY;
+    sim.at(
+        delivered,
+        SchedulerEvent::Input {
+            received: os_at,
+            pointer,
+        },
+    );
+    delivered
+}
+
+fn taking_frame(sim: &Sim, delivered: Instant) -> common::Frame {
+    *sim.frames
+        .iter()
+        .find(|f| f.published && f.at >= delivered)
+        .expect("a frame takes the event")
+}
+
+#[test]
+fn a_pointer_event_stamped_in_the_previous_slot_produces_by_the_latch() {
+    let mut sim = warm_sim();
+    let delivered = deliver_stamped_before_its_slot(&mut sim, true);
+    sim.run_until(sim.vsync(K + 3));
+    let frame = taking_frame(&sim, delivered);
+    let latch = warm_latch(&sim, K);
+    assert!(
+        frame.at <= latch,
+        "produced at {:?}, after L(k) {latch:?}",
+        frame.at
+    );
+    assert_eq!(sim.parks, 0);
+}
+
+#[test]
+fn a_key_stamped_in_the_previous_slot_produces_at_once() {
+    let mut sim = warm_sim();
+    let delivered = deliver_stamped_before_its_slot(&mut sim, false);
+    sim.run_until(sim.vsync(K + 3));
+    assert_eq!(taking_frame(&sim, delivered).at, delivered);
+}
