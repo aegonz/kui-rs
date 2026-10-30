@@ -407,6 +407,9 @@ mod tests {
     fn boundary_cache_maps_hash_an_id_the_same_way() {
         use std::hash::BuildHasher;
 
+        // A fixed-key SipHash would pass the check below too; the table must
+        // also keep the fast hasher.
+        let _: &rustc_hash::FxBuildHasher = BoundaryCacheMap::default().hasher();
         let id = ElementId::from_raw(1 << 40);
         let hashes: Vec<u64> = (0..16)
             .map(|_| BoundaryCacheMap::default().hasher().hash_one(id))

@@ -1636,6 +1636,9 @@ mod id_map_tests {
         };
         let path: Arc<[usize]> = Arc::from([0, 1].as_slice());
         let (_runtime, mut containers) = containers();
+        // A fixed-key SipHash would pass the checks below too; the map must
+        // also keep the fast hasher.
+        let _: &rustc_hash::FxBuildHasher = containers[0].id_to_path.hasher();
         let mut live = FxHashSet::default();
         // Capacity after each pass and the bytes the map allocated while the
         // window was inserted (the shared path is cloned, never allocated).
@@ -1694,6 +1697,9 @@ mod id_map_tests {
     #[test]
     fn bounds_map_hashes_an_id_the_same_in_every_container() {
         let (_runtime, containers) = containers();
+        // A fixed-key SipHash would pass the check below too; the map must
+        // also keep the fast hasher.
+        let _: &rustc_hash::FxBuildHasher = containers[0].id_to_bounds.hasher();
         let id = ElementId::from_raw(1 << 40);
         let hashes: Vec<u64> = containers
             .iter()

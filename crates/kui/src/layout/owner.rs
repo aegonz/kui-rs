@@ -780,6 +780,10 @@ mod tests {
         // sees exactly the same keys.
         const FIRST_ID: u64 = 1 << 40;
 
+        // A fixed-key SipHash would pass the checks below too; the table
+        // must also keep the fast hasher.
+        let _: &rustc_hash::FxBuildHasher = LayoutOwner::new().nodes.hasher();
+
         let window = |pass: u64| {
             (0..WINDOW).map(move |slot| ElementId::from_raw(FIRST_ID + pass * WINDOW + slot))
         };
