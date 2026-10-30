@@ -2519,7 +2519,19 @@ impl ViewContainer {
             if let Some(guard) = &self._overlay_sink_guard
                 && guard.is_owner()
             {
-                self.last_overflow_events = crate::layout::drain_layout_overflows();
+                let drained = crate::layout::drain_layout_overflows();
+                if self.hover_settle.settling {
+                    // A hover settle pass re-lays only what the reactions
+                    // asked for, so it keeps the events the frame's own pass
+                    // recorded and adds those it has not seen.
+                    for event in drained {
+                        if !self.last_overflow_events.contains(&event) {
+                            self.last_overflow_events.push(event);
+                        }
+                    }
+                } else {
+                    self.last_overflow_events = drained;
+                }
             }
 
             // Every subtree in the unified tree now has geometry for this
