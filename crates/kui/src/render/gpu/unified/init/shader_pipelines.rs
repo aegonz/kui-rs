@@ -14,6 +14,8 @@ use crate::render::gpu::unified::depth_state_for_variant;
 use crate::render::gpu::unified::pipeline_variant::PipelineVariant;
 use crate::render::{ShaderFlavor, ShaderRegistry};
 
+use super::compile::{compile_module, compile_pipeline};
+
 pub(super) struct ShaderPipelines {
     pub(super) engine_bind_group_layout: BindGroupLayout,
     pub(super) user_bind_group_layout: BindGroupLayout,
@@ -76,10 +78,13 @@ pub(super) fn build(
 
     let mut pipelines: Vec<Option<RenderPipeline>> = Vec::with_capacity(shader_registry.len());
     for shader in shader_registry.entries() {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(shader.name),
-            source: wgpu::ShaderSource::Wgsl(shader.full_wgsl_source().into()),
-        });
+        let module = compile_module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some(shader.name),
+                source: wgpu::ShaderSource::Wgsl(shader.full_wgsl_source().into()),
+            },
+        );
         let (layout, vs_entry, fs_entry) = match shader.flavor {
             ShaderFlavor::Paint => (&paint_pipeline_layout, "vs_paint", "fs_paint"),
             ShaderFlavor::Effect => (&effect_pipeline_layout, "vs_effect", "fs_effect"),
@@ -146,39 +151,42 @@ fn build_shader_pipeline(
     format: TextureFormat,
     depth_stencil: Option<wgpu::DepthStencilState>,
 ) -> RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some(vs_entry),
-            buffers: &[],
-            compilation_options: Default::default(),
+    compile_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(vs_entry),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(fs_entry),
+                targets: &[Some(ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
         },
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fs_entry),
-            targets: &[Some(ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            unclipped_depth: false,
-            conservative: false,
-        },
-        depth_stencil,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    )
 }
 
 #[cfg(test)]

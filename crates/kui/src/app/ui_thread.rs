@@ -93,8 +93,10 @@ impl UiThread {
         })
     }
 
-    /// Spawn the thread and run `body` on it, at user-interactive QoS and
-    /// inside the runtime. `body` receives whether the QoS class was set.
+    /// Spawn the thread and run `body` on it, at user-interactive QoS,
+    /// marked as a [`FramePath::Ui`](crate::metrics::counters::FramePath)
+    /// thread and inside the runtime. `body` receives whether the QoS class
+    /// was set.
     /// `wake` is the slot `body`'s loop parks on: the handle signals
     /// `SHUTDOWN` there.
     ///
@@ -130,6 +132,9 @@ impl UiThread {
             {
                 tracing::warn!(%error, "the window's UI thread keeps its default QoS class");
             }
+            // A compile or a font-match scan on this thread is a frame-path
+            // one (ADR-047 rule 5).
+            crate::metrics::counters::FramePath::Ui.mark_current_thread();
             let _runtime = runtime.enter();
             body(qos.is_ok());
         })?;
@@ -345,6 +350,28 @@ mod tests {
             UiThreadExit::Returned
         );
         assert_eq!(rx.recv().expect("reported"), (true, true));
+    }
+
+    /// ADR-047 rule 5: the window's UI thread is a frame-path thread for its
+    /// whole life.
+    #[test]
+    fn a_ui_thread_is_marked_as_the_ui_frame_path() {
+        let runtime = runtime();
+        let (tx, rx) = std_mpsc::channel();
+        let handle = ui_thread("kui-ui-mark-test", &runtime)
+            .spawn_with(WakeSlot::new(), move |_| {
+                tx.send(crate::metrics::counters::FramePath::current())
+                    .expect("receiver alive");
+            })
+            .expect("spawn");
+        assert_eq!(
+            handle.join_within(Duration::from_secs(2)),
+            UiThreadExit::Returned
+        );
+        assert_eq!(
+            rx.recv().expect("reported"),
+            Some(crate::metrics::counters::FramePath::Ui)
+        );
     }
 
     #[test]

@@ -7790,6 +7790,44 @@ fn a_blur_group_wider_than_the_device_allows_renders_without_a_gpu_error() {
     );
 }
 
+// ---------- Compile counts (ADR-047 rule 5) ----------
+
+/// A renderer built the way this file's tests build one, with no user
+/// shader and no error handler installed on the fixture's device.
+fn renderer_for_compile_count(fixture: &test_gpu_fixture::TestGpuFixture) -> UnifiedRenderer {
+    UnifiedRenderer::new(
+        Arc::clone(&fixture.device),
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        &crate::render::ShaderRegistry::new(),
+        crate::graphics::GpuErrorCount::default(),
+    )
+}
+
+/// A renderer's construction counts every compile on the calling thread:
+/// 6 engine modules and 18 engine pipelines (computed from the builders),
+/// with no user shader. A test thread carries no frame-path mark, so all 24
+/// are worker compiles.
+#[test]
+fn a_renderer_counts_twenty_four_compiles_on_a_worker_thread() {
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let before = crate::metrics::counters::PipelineCompiles::this_thread();
+    let renderer = renderer_for_compile_count(&fixture);
+    let compiled = crate::metrics::counters::PipelineCompiles::this_thread().since(before);
+    drop(renderer);
+    assert_eq!(
+        compiled,
+        crate::metrics::counters::PipelineCompiles {
+            frame_path: 0,
+            worker: 24
+        }
+    );
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod population_measure;

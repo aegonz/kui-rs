@@ -67,7 +67,9 @@ pub struct RenderThread {
 ///
 /// The class is set from inside the new thread, before `body` runs, because
 /// macOS applies it to the calling thread only. A platform without QoS
-/// classes keeps its default scheduling and logs at debug.
+/// classes keeps its default scheduling and logs at debug. It marks the
+/// thread as a [`FramePath::Render`](crate::metrics::counters::FramePath)
+/// thread before `body` runs.
 fn spawn_render_thread(
     name: String,
     body: impl FnOnce() + Send + 'static,
@@ -76,6 +78,9 @@ fn spawn_render_thread(
         if let Err(error) = kui_frame::qos::set_current_thread_user_interactive() {
             tracing::debug!(%error, "render thread keeps its default QoS class");
         }
+        // A compile or a font-match scan on this thread is a frame-path one
+        // (ADR-047 rule 5).
+        crate::metrics::counters::FramePath::Render.mark_current_thread();
         body();
     })
 }
@@ -1837,6 +1842,23 @@ mod tests {
         assert!(
             rx.recv().expect("qos reported"),
             "V1-D16: the render thread runs at user-interactive QoS"
+        );
+    }
+
+    /// ADR-047 rule 5: the render thread is a frame-path thread for its
+    /// whole life.
+    #[test]
+    fn the_render_thread_is_marked_as_the_render_frame_path() {
+        let (tx, rx) = std_mpsc::channel();
+        let handle = spawn_render_thread("kui-render-mark-test".to_owned(), move || {
+            tx.send(crate::metrics::counters::FramePath::current())
+                .expect("receiver alive");
+        })
+        .expect("spawn");
+        handle.join().expect("render thread");
+        assert_eq!(
+            rx.recv().expect("reported"),
+            Some(crate::metrics::counters::FramePath::Render)
         );
     }
 
