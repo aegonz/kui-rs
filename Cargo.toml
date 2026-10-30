@@ -87,6 +87,7 @@ objc2-06 = { package = "objc2", version = "0.6.4" }
 objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
+    "NSDate",
     "NSNotification",
     "NSObjCRuntime",
     "NSOperation",
@@ -98,6 +99,8 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "std",
     "objc2-quartz-core",
     "NSAccessibility",
+    "NSApplication",
+    "NSEvent",
     "NSResponder",
     "NSScreen",
     "NSView",
