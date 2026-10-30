@@ -249,8 +249,8 @@ fn an_endless_registration_publishes_one_frame_per_slot() {
     h.frame_loop.clear_produced();
     h.pump_n(10);
     assert!(h.published().is_empty(), "{:?}", h.frame_loop.produced());
-    // `idle_slots_before_stop` is 2 (window_task.rs:398@88988ecd), so 14
-    // quiet slots are well past it.
+    // `idle_slots_before_stop` is 2 (`window_scheduler`, which the loop
+    // builds its scheduler with), so 14 quiet slots are well past it.
     assert!(!h.frame_loop.link_running(), "idle slots stop the link");
 }
 
