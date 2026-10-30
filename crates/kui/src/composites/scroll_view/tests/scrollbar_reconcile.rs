@@ -1,6 +1,7 @@
 //! Scrollbar removal by `reconcile_scrollbar_children`: a bar that unmounts
-//! while hovered or dragged never receives the `MouseLeft` or session end
-//! that would release its hold, so the removal releases it.
+//! while hovered never receives the `MouseLeft` that would release its hold,
+//! so the removal releases it. It releases a drag hold too, whose session
+//! end otherwise reaches the scroll view only at the next layout.
 
 use super::support::*;
 
