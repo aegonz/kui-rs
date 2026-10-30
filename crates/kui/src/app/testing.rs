@@ -10,7 +10,9 @@
 //! and a render cost the way production does. The caller supplies the
 //! clock, the wake slot and the link, so a test can script both
 //! (`ManualClock` and its own `LinkControl`) or use the process link
-//! thread.
+//! thread. [`HeadlessLoop`] runs the same `FrameStep` and scheduler with no
+//! thread and no GPU, on a manual clock the caller moves; kui-test's
+//! `Harness` runs on it.
 //!
 //! The render thread presents on its own schedule. A test that counts
 //! presented frames takes its baseline with
@@ -42,6 +44,8 @@ use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::WakeSlot;
 use super::window_task::{WindowTask, WindowTaskParts};
+
+pub use super::headless::{HeadlessConfig, HeadlessLink, HeadlessLoop};
 
 /// One step the loop produced (published or clean).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

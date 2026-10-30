@@ -66,6 +66,8 @@ mod clipboard;
 mod event_loop;
 pub(crate) mod frame_mailbox;
 mod frame_step;
+#[cfg(feature = "testing")]
+mod headless;
 mod render_thread;
 mod runtime;
 #[cfg(feature = "testing")]
