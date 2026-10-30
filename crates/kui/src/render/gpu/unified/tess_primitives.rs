@@ -185,6 +185,9 @@ impl UnifiedRenderer {
     }
 
     /// Tessellate a single primitive.
+    ///
+    /// Counts one tessellated primitive in the frame's work, whether or not
+    /// the primitive emits geometry.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tessellate_primitive(
         &mut self,
@@ -198,6 +201,7 @@ impl UnifiedRenderer {
         path_aa_vertices: &mut Vec<PathAAVertex>,
         indices: &mut Vec<u32>,
     ) {
+        self.frame_work.tessellated_primitives += 1;
         match primitive {
             Primitive::Rect(rect) => {
                 self.tessellate_rect(

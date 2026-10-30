@@ -1,0 +1,76 @@
+//! The work the unified renderer does in a frame, counted where it is done.
+//!
+//! The counting sites add to the renderer's `frame_work`, which
+//! `render_source_v2` starts at zero right after the frame arena turns over
+//! and records exactly once on each of its return paths: into the
+//! process-wide metrics collector, and, under `test-introspection`, into the
+//! renderer's own running total. A GPU test reads that total
+//! (`UnifiedRenderer::render_work`), so tests drawing in parallel do not
+//! read each other's work from the collector they share.
+
+use crate::metrics::metrics;
+
+use super::UnifiedRenderer;
+
+/// The work the unified renderer did in one frame, counted where the work
+/// happens and recorded once per frame into [`crate::metrics::FrameMetrics`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderWorkCounts {
+    /// Primitives the CPU tessellated: geometry leaves and the
+    /// static-graphic, backdrop-blur and shader singletons. A group's
+    /// children count; a cache-hit boundary slice's replay does not.
+    pub tessellated_primitives: u64,
+    /// Top-level primitives occlusion dropped. Always 0 on a frame with
+    /// boundary slices, where occlusion does not run.
+    pub occlusion_culled: u64,
+    /// Effect source fills: a framebuffer copy for a backdrop blur, or an
+    /// offscreen render of a blur job's or shader effect's subtree. Blur
+    /// jobs come from blur groups and from vector-supersample and
+    /// compositing groups (radius 0, same path).
+    pub effect_copies: u64,
+    /// Separable blur passes (two per blur-job or backdrop evaluation).
+    pub effect_blur_passes: u64,
+    /// Effect composite draws (blur-job, shader-effect and backdrop
+    /// composites): one per damage scissor that intersects the
+    /// composite's batch scissor. An unclipped composite's batch scissor
+    /// is the whole viewport, so it draws once per damage scissor even
+    /// where its quad has no pixel.
+    pub effect_composites: u64,
+}
+
+impl RenderWorkCounts {
+    /// Adds `frame`'s counts to these, field by field.
+    #[cfg(any(test, feature = "test-introspection"))]
+    const fn accumulate(&mut self, frame: Self) {
+        self.tessellated_primitives += frame.tessellated_primitives;
+        self.occlusion_culled += frame.occlusion_culled;
+        self.effect_copies += frame.effect_copies;
+        self.effect_blur_passes += frame.effect_blur_passes;
+        self.effect_composites += frame.effect_composites;
+    }
+}
+
+impl UnifiedRenderer {
+    /// Starts the frame's counts at zero. Called right after the frame
+    /// arena's `begin_frame`, so work done outside a frame (a test that
+    /// tessellates directly) never lands in a frame's counts.
+    pub(super) fn reset_frame_work(&mut self) {
+        self.frame_work = RenderWorkCounts::default();
+    }
+
+    /// Records the frame's counts. Called exactly once on every return path
+    /// of `render_source_v2`.
+    pub(super) fn flush_frame_work(&mut self) {
+        let frame = self.frame_work;
+        metrics().record_render_prep(frame.tessellated_primitives, frame.occlusion_culled);
+        #[cfg(any(test, feature = "test-introspection"))]
+        self.work_total.accumulate(frame);
+    }
+
+    /// The work this renderer has done since it was made, summed over its
+    /// frames. A test reads it before and after one frame.
+    #[cfg(any(test, feature = "test-introspection"))]
+    pub const fn render_work(&self) -> RenderWorkCounts {
+        self.work_total
+    }
+}

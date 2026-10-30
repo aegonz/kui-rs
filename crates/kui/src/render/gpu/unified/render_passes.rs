@@ -2222,6 +2222,7 @@ impl UnifiedRenderer {
         // All `frame_arena_pool::alloc_*` calls below land in the
         // freshly-reset slot.
         self.frame_arena_pool.begin_frame();
+        self.reset_frame_work();
         // The population budget's clock: the render stage's start when
         // the compositor handed one over (PF-15), else this frame's own
         // start, which is the only case that reads the clock here.
@@ -2279,6 +2280,11 @@ impl UnifiedRenderer {
         } else {
             Cow::Borrowed(primitives)
         };
+        // `remove_occluded` returns an owned stream only when it dropped
+        // something.
+        if let Cow::Owned(kept) = &pruned {
+            self.frame_work.occlusion_culled = (primitives.len() - kept.len()) as u64;
+        }
 
         // Step 2: batch + depth slots. Boundary slices flow through
         // as `BatchKind::BoundarySlice` hard barriers; their cached
@@ -2390,6 +2396,7 @@ impl UnifiedRenderer {
             );
             self.discard_pending_offscreen_jobs();
             self.return_scratch_buffers(scratch);
+            self.flush_frame_work();
             return;
         }
         self.record_non_empty_render_metrics(primitives.len(), &scratch);
@@ -2397,6 +2404,7 @@ impl UnifiedRenderer {
         let Some(full_scissor) = ScissorRect::from_viewport(viewport) else {
             self.discard_pending_offscreen_jobs();
             self.return_scratch_buffers(scratch);
+            self.flush_frame_work();
             return;
         };
         let damage_scissors = compute_damage_scissors(viewport, damage_rects, full_scissor);
@@ -2416,6 +2424,7 @@ impl UnifiedRenderer {
         );
 
         self.return_scratch_buffers(scratch);
+        self.flush_frame_work();
     }
 
     /// Tessellate one batch_sort batch into the scratch buffers,

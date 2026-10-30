@@ -7830,5 +7830,6 @@ fn a_renderer_counts_twenty_four_compiles_on_a_worker_thread() {
 
 mod block_copies;
 mod boundary_blocks;
+mod effect_work;
 mod population_measure;
 mod snapshot_pixels;

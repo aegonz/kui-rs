@@ -154,14 +154,20 @@ impl UnifiedRenderer {
         batches: &mut Vec<DrawBatch>,
         cache_version: CacheVersion,
     ) {
+        // The three singletons count as tessellated here. Every other leaf
+        // counts in `tessellate_primitive`, and a group's children count
+        // where they land, so a group adds nothing itself.
         match primitive {
             Primitive::StaticGraphic(graphic) => {
+                self.frame_work.tessellated_primitives += 1;
                 self.tessellate_static_graphic(graphic, scale_factor, clip_rect, viewport, batches);
             }
             Primitive::BackdropBlur(b) => {
+                self.frame_work.tessellated_primitives += 1;
                 self.tessellate_backdrop_blur(b, scale_factor, clip_rect, viewport, batches);
             }
             Primitive::Shader(shader) => {
+                self.frame_work.tessellated_primitives += 1;
                 self.tessellate_shader_paint(shader, scale_factor, clip_rect, viewport, batches);
             }
             Primitive::Group(group) => {

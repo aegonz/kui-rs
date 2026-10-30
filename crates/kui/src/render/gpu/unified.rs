@@ -57,6 +57,7 @@ mod tess_primitives;
 #[cfg(any(test, feature = "test-introspection"))]
 mod text_introspection;
 mod upload_cache;
+mod work_counts;
 
 #[cfg(test)]
 pub(crate) mod test_gpu_fixture;
@@ -69,6 +70,7 @@ use support::{ClipScissor, FrameGlyph, GeometryPipeline, ScissorRect};
 use support::{DrawBatch, PooledBuffer};
 #[cfg(any(test, feature = "test-introspection"))]
 pub use text_introspection::{PlacedGlyphImage, placed_text_glyphs};
+pub use work_counts::RenderWorkCounts;
 
 /// Pixel-snapping policy for rasterization. Generalized from the
 /// original `TextRasterizationPolicy` to also cover axis-aligned
@@ -784,6 +786,13 @@ pub struct UnifiedRenderer {
     /// ([`Self::raster_composites`]).
     #[cfg(any(test, feature = "test-introspection"))]
     raster_composites: u64,
+    /// The work of the frame being rendered, counted where it is done and
+    /// recorded once at the frame's end (`work_counts.rs`).
+    frame_work: RenderWorkCounts,
+    /// The work of every frame this renderer has rendered, summed
+    /// ([`Self::render_work`]).
+    #[cfg(any(test, feature = "test-introspection"))]
+    work_total: RenderWorkCounts,
     /// Main-pass GPU timer (`gpu-timing`). Inert until a surface frame
     /// calls `begin_gpu_timing_frame`.
     #[cfg(feature = "gpu-timing")]

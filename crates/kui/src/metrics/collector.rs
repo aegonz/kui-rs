@@ -76,6 +76,8 @@ pub struct MetricsCollector {
     render_index_count: AtomicU64,
     render_upload_bytes: AtomicU64,
     render_draw_calls: AtomicU64,
+    render_tessellated_primitives: AtomicU64,
+    render_occlusion_culled: AtomicU64,
     text_cache_hits: AtomicU64,
     text_cache_misses: AtomicU64,
     shape_invocations: AtomicU64,
@@ -248,6 +250,8 @@ impl MetricsCollector {
             render_index_count: AtomicU64::new(0),
             render_upload_bytes: AtomicU64::new(0),
             render_draw_calls: AtomicU64::new(0),
+            render_tessellated_primitives: AtomicU64::new(0),
+            render_occlusion_culled: AtomicU64::new(0),
             text_cache_hits: AtomicU64::new(0),
             text_cache_misses: AtomicU64::new(0),
             shape_invocations: AtomicU64::new(0),
@@ -334,6 +338,9 @@ impl MetricsCollector {
         self.render_index_count.store(0, Ordering::Relaxed);
         self.render_upload_bytes.store(0, Ordering::Relaxed);
         self.render_draw_calls.store(0, Ordering::Relaxed);
+        self.render_tessellated_primitives
+            .store(0, Ordering::Relaxed);
+        self.render_occlusion_culled.store(0, Ordering::Relaxed);
         self.text_cache_hits.store(0, Ordering::Relaxed);
         self.text_cache_misses.store(0, Ordering::Relaxed);
         self.shape_invocations.store(0, Ordering::Relaxed);
@@ -406,6 +413,10 @@ impl MetricsCollector {
             render_index_count: self.render_index_count.load(Ordering::Relaxed),
             render_upload_bytes: self.render_upload_bytes.load(Ordering::Relaxed),
             render_draw_calls: self.render_draw_calls.load(Ordering::Relaxed),
+            render_tessellated_primitives: self
+                .render_tessellated_primitives
+                .load(Ordering::Relaxed),
+            render_occlusion_culled: self.render_occlusion_culled.load(Ordering::Relaxed),
             text_cache_hits: self.text_cache_hits.load(Ordering::Relaxed),
             text_cache_misses: self.text_cache_misses.load(Ordering::Relaxed),
             text: crate::text::TextCounters {
@@ -840,6 +851,18 @@ impl MetricsCollector {
         self.render_draw_calls.fetch_add(count, Ordering::Relaxed);
     }
 
+    /// Record one frame's prep work in the unified renderer: the
+    /// primitives it tessellated and the top-level primitives occlusion
+    /// dropped (see [`crate::render::RenderWorkCounts`]). The renderer
+    /// calls it once per frame.
+    #[inline]
+    pub fn record_render_prep(&self, tessellated_primitives: u64, occlusion_culled: u64) {
+        self.render_tessellated_primitives
+            .fetch_add(tessellated_primitives, Ordering::Relaxed);
+        self.render_occlusion_culled
+            .fetch_add(occlusion_culled, Ordering::Relaxed);
+    }
+
     /// Count one shaped-text cache hit.
     #[inline]
     pub fn inc_text_cache_hit(&self) {
@@ -1206,6 +1229,10 @@ impl MetricsCollector {
     /// Record one GPU draw call (no-op without `metrics` feature).
     #[inline]
     pub fn inc_render_draw_calls(&self, _count: u64) {}
+
+    /// Record one frame's prep work (no-op without `metrics` feature).
+    #[inline]
+    pub fn record_render_prep(&self, _tessellated_primitives: u64, _occlusion_culled: u64) {}
 
     /// Count one shaped-text cache hit (no-op without `metrics` feature).
     #[inline]

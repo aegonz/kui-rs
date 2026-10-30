@@ -205,6 +205,9 @@ impl UnifiedRenderer {
             boundary_snapshot_measures: 0,
             #[cfg(any(test, feature = "test-introspection"))]
             raster_composites: 0,
+            frame_work: super::RenderWorkCounts::default(),
+            #[cfg(any(test, feature = "test-introspection"))]
+            work_total: super::RenderWorkCounts::default(),
             #[cfg(feature = "gpu-timing")]
             gpu_pass_timer,
             upload_cache: upload_cache::UploadCache::default(),

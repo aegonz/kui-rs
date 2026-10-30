@@ -108,6 +108,13 @@ pub struct FrameMetrics {
     /// breaking painter's-algorithm correctness — the metric will
     /// approach 1 draw per primitive in those cases.
     pub render_draw_calls: u64,
+    /// Primitives the unified renderer tessellated this frame
+    /// ([`RenderWorkCounts::tessellated_primitives`](crate::render::RenderWorkCounts::tessellated_primitives)).
+    pub render_tessellated_primitives: u64,
+    /// Top-level primitives the unified renderer's occlusion pass dropped
+    /// this frame
+    /// ([`RenderWorkCounts::occlusion_culled`](crate::render::RenderWorkCounts::occlusion_culled)).
+    pub render_occlusion_culled: u64,
     /// Shaped-text cache hits: every lookup (layout, damage, atlas
     /// preparation, tessellation) that found a shape.
     pub text_cache_hits: u64,
