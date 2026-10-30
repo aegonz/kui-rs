@@ -739,3 +739,19 @@ fn text_counters_are_collected_and_reset() {
         crate::text::TextCounters::default()
     );
 }
+
+#[test]
+#[cfg(feature = "metrics")]
+fn record_render_prep_accumulates_until_reset() {
+    let collector = MetricsCollector::new();
+    collector.record_render_prep(13, 5);
+    collector.record_render_prep(1, 0);
+
+    let metrics = collector.collect();
+    assert_eq!(metrics.render_tessellated_primitives, 14);
+    assert_eq!(metrics.render_occlusion_culled, 5);
+    collector.reset();
+    let metrics = collector.collect();
+    assert_eq!(metrics.render_tessellated_primitives, 0);
+    assert_eq!(metrics.render_occlusion_culled, 0);
+}
