@@ -55,6 +55,10 @@ pub(crate) use session::{
     RequestedSession, SessionRequestScope, SessionRequestSink, SessionRequestWriter,
 };
 
+/// The shared counter fresh [`ElementId`]s come from. It only moves
+/// forward, so ids are never recycled.
+static NEXT_ELEMENT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Unique identifier for an element in the UI tree.
 ///
 /// ElementIds are assigned when elements are created and persist for
@@ -94,8 +98,20 @@ impl ElementId {
     /// [`set_pending_for_build`](Self::set_pending_for_build).
     #[inline]
     pub(crate) fn next_unique() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+        Self(NEXT_ELEMENT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Move the shared counter forward so the next fresh id is at least
+    /// `floor`. It never moves back, so ids stay unique and unrecycled.
+    ///
+    /// The id-keyed maps hash with a fixed hasher, so the pass at which
+    /// churn regrows one depends on the id values it sees. A benchmark
+    /// calls this before building its tree so that it mints the same ids,
+    /// and its maps grow at the same pass, whatever ran earlier in the
+    /// process.
+    #[cfg(any(test, feature = "bench-internals"))]
+    pub fn advance_unique_ids_to(floor: u64) {
+        NEXT_ELEMENT_ID.fetch_max(floor, Ordering::Relaxed);
     }
 
     /// Publish `id` as the pending build id and return the previous
@@ -648,6 +664,22 @@ mod tests {
     fn test_element_id_from_raw_round_trip() {
         let id = ElementId::new();
         assert_eq!(ElementId::from_raw(id.raw()), id);
+    }
+
+    #[test]
+    fn advancing_unique_ids_skips_forward_and_never_back() {
+        // Other tests mint ids concurrently, so only bounds are checked.
+        let floor = ElementId::next_unique().raw() + 1_000;
+        ElementId::advance_unique_ids_to(floor);
+        let first = ElementId::next_unique().raw();
+        assert!(first >= floor, "next id {first} is below the floor {floor}");
+
+        ElementId::advance_unique_ids_to(1);
+        let next = ElementId::next_unique().raw();
+        assert!(
+            next > first,
+            "a lower floor moved the counter back: {next} after {first}"
+        );
     }
 
     #[test]
