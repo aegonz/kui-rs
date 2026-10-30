@@ -143,8 +143,14 @@ impl EventClock {
         received: Instant,
         to_instant: impl FnOnce(f64) -> Instant,
     ) -> EventTimestamp {
+        // A non-finite time is refused here, before the mapping can give it
+        // an instant that passes the age bound.
         let os_at = os
-            .filter(|event| kind.accepts(event.ns_event_type) && event.timestamp_s > 0.0)
+            .filter(|event| {
+                kind.accepts(event.ns_event_type)
+                    && event.timestamp_s.is_finite()
+                    && event.timestamp_s > 0.0
+            })
             .map(|event| to_instant(event.timestamp_s))
             .filter(|at| {
                 *at <= received && received.saturating_duration_since(*at) <= MAX_OS_EVENT_AGE
@@ -185,6 +191,7 @@ fn current_event() -> Option<OsEvent> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
     use super::{EventClock, MAX_OS_EVENT_AGE, OsEvent, OsInputKind};
@@ -192,6 +199,14 @@ mod tests {
 
     const MOUSE_MOVED: u64 = 5;
     const KEY_DOWN: u64 = 10;
+
+    /// Held by every test that may count an OS stamp, so a test that reads
+    /// the process-wide counts under it sees no OS stamp but its own.
+    static OS_STAMPS: Mutex<()> = Mutex::new(());
+
+    fn counting_os_stamps() -> MutexGuard<'static, ()> {
+        OS_STAMPS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// A receipt safely after the FrameTimings epoch (`now` pins it).
     fn receipt() -> Instant {
@@ -228,6 +243,7 @@ mod tests {
 
     #[test]
     fn a_matching_event_is_stamped_with_its_os_time() {
+        let _os = counting_os_stamps();
         let received = receipt();
         let os_at = received - Duration::from_millis(2);
         let stamp =
@@ -259,9 +275,12 @@ mod tests {
     }
 
     #[test]
-    fn a_non_positive_or_nan_time_falls_back() {
+    fn a_non_positive_or_non_finite_time_falls_back() {
+        // The mapping gives every time a plausible instant, as `HostClock`
+        // gives its anchor to a host time it cannot place: the clock must
+        // refuse such a time itself.
         let received = receipt();
-        for bad in [0.0, -1.0, f64::NAN] {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let stamp = EventClock::new().stamp_with(
                 OsInputKind::Pointer,
                 Some(moved(bad)),
@@ -287,6 +306,7 @@ mod tests {
 
     #[test]
     fn an_os_time_older_than_the_bound_falls_back() {
+        let _os = counting_os_stamps();
         let received = receipt();
         let stamp =
             EventClock::new().stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| {
@@ -306,6 +326,7 @@ mod tests {
 
     #[test]
     fn stamps_never_go_backwards() {
+        let _os = counting_os_stamps();
         let received = receipt();
         let mut clock = EventClock::new();
         let first = clock.stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| {
@@ -356,6 +377,7 @@ mod tests {
     fn each_stamp_is_counted_as_os_or_fallback() {
         // The counters are process-wide and other tests stamp in parallel,
         // so only lower bounds hold.
+        let _os = counting_os_stamps();
         let before = crate::metrics::input_stamp_counts();
         let received = receipt();
         let mut clock = EventClock::new();
@@ -366,6 +388,25 @@ mod tests {
         let after = crate::metrics::input_stamp_counts();
         assert!(after.os > before.os);
         assert!(after.fallback > before.fallback);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_non_finite_time_is_counted_as_a_fallback() {
+        // Other tests count fallbacks in parallel, but OS stamps only under
+        // the lock held here.
+        let _os = counting_os_stamps();
+        let received = receipt();
+        let before = crate::metrics::input_stamp_counts();
+        let mut clock = EventClock::new();
+        for bad in [f64::INFINITY, f64::NAN] {
+            clock.stamp_with(OsInputKind::Pointer, Some(moved(bad)), received, |_| {
+                received - Duration::from_millis(2)
+            });
+        }
+        let after = crate::metrics::input_stamp_counts();
+        assert_eq!(after.os, before.os, "neither is an OS stamp");
+        assert!(after.fallback >= before.fallback + 2);
     }
 
     #[cfg(target_os = "macos")]
