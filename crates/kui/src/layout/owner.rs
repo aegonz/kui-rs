@@ -6,9 +6,7 @@
 //! it is intentionally unused until then.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
-
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, Size};
@@ -86,7 +84,11 @@ impl LayoutNode {
 /// flags or own caches.
 #[derive(Debug, Default)]
 pub struct LayoutOwner {
-    nodes: HashMap<ElementId, LayoutNode>,
+    /// Per-node records. Every layout lookup hashes an id, so the table uses
+    /// FxHash: ids are minted internally (no HashDoS exposure), and a fixed
+    /// hasher makes the pass at which churn regrows the table depend on the
+    /// ids alone rather than on a per-instance random seed.
+    nodes: FxHashMap<ElementId, LayoutNode>,
     /// Relayout roots awaiting `flush_layout`, in enqueue order. Each is a
     /// boundary (or rootless); a malformed topology uses its dirty source as a
     /// sentinel so the container can take its sound full-layout fallback. The
@@ -755,6 +757,84 @@ mod tests {
             delta.allocs <= 1,
             "{} allocations over {CYCLES} retire/insert cycles: the owner is growing",
             delta.allocs,
+        );
+    }
+
+    /// Whole-window churn, as a big view swap or a deep jump in a
+    /// virtualized grid produces it: each pass lays out a fresh window and
+    /// the retirement drain then forgets the previous one. The removal
+    /// tombstones decide the pass at which the table doubles again, so that
+    /// pass must depend on the ids alone. Owners fed the same ids must take
+    /// the same capacity path and grow at the same pass; a hasher seeded per
+    /// instance moves the doubling (a realloc plus a full rehash) to
+    /// whichever frame the seed picks and makes fixed-sample allocation
+    /// counts nondeterministic.
+    #[test]
+    fn whole_window_churn_grows_at_the_same_pass_for_the_same_ids() {
+        use crate::alloc_counter::AllocSnapshot;
+
+        const OWNERS: usize = 16;
+        const WINDOW: u64 = 800;
+        const PASSES: u64 = 24;
+        // Raw ids far above anything the process mints, so every owner
+        // sees exactly the same keys.
+        const FIRST_ID: u64 = 1 << 40;
+
+        let window = |pass: u64| {
+            (0..WINDOW).map(move |slot| ElementId::from_raw(FIRST_ID + pass * WINDOW + slot))
+        };
+        // Capacity after each pass and the bytes the pass allocated. Only
+        // the table allocates here: records start with an empty child list.
+        let churn = || {
+            let mut owner = LayoutOwner::new();
+            let root = ElementId::from_raw(FIRST_ID - 1);
+            owner.link_parent(root, None, 0);
+            let lay_out = |owner: &mut LayoutOwner, pass: u64| {
+                for id in window(pass) {
+                    owner.link_parent(id, Some(root), 1);
+                    owner.record_layout(id, tight(), Size::new(10.0, 10.0), true);
+                }
+            };
+            lay_out(&mut owner, 0);
+            (1..=PASSES)
+                .map(|pass| {
+                    let before = AllocSnapshot::current_thread();
+                    lay_out(&mut owner, pass);
+                    for id in window(pass - 1) {
+                        owner.forget(id);
+                    }
+                    let delta = AllocSnapshot::current_thread().delta_since(before);
+                    (owner.nodes.capacity(), delta.alloc_bytes)
+                })
+                .collect::<Vec<_>>()
+        };
+        let paths: Vec<_> = (0..OWNERS).map(|_| churn()).collect();
+        let growth_passes: Vec<Vec<usize>> = paths
+            .iter()
+            .map(|path| {
+                (1..)
+                    .zip(path)
+                    .filter(|(_, (_, bytes))| *bytes > 0)
+                    .map(|(pass, _)| pass)
+                    .collect()
+            })
+            .collect();
+
+        assert!(
+            growth_passes[0].iter().any(|&pass| pass > 1),
+            "the churn must reach a tombstone-driven doubling after the first \
+             pass, or this test checks nothing: {:?}",
+            growth_passes[0],
+        );
+        assert!(
+            growth_passes
+                .iter()
+                .all(|passes| *passes == growth_passes[0]),
+            "owners fed the same ids grew at different passes: {growth_passes:?}",
+        );
+        assert!(
+            paths.iter().all(|path| *path == paths[0]),
+            "owners fed the same ids took different capacity paths",
         );
     }
 

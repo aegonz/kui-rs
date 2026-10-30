@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::{
-    AnyElement, ElementId, HashMap, Point, Rect, SpatialEntry, SpatialGeometryAuthority,
-    ViewContainer,
+    AnyElement, ElementId, Point, Rect, SpatialEntry, SpatialGeometryAuthority, ViewContainer,
 };
 use crate::component::TranslatedSubtree;
 use crate::interaction::HoverPath;
@@ -433,7 +432,7 @@ impl ViewContainer {
     fn intern_id_path(
         id: ElementId,
         path: &[usize],
-        id_to_path: &mut HashMap<ElementId, Arc<[usize]>>,
+        id_to_path: &mut FxHashMap<ElementId, Arc<[usize]>>,
     ) -> Arc<[usize]> {
         if let Some(existing) = id_to_path.get(&id)
             && existing.as_ref() == path
@@ -454,7 +453,7 @@ impl ViewContainer {
     fn collect_live_id_to_path(
         element: &dyn AnyElement,
         path: &mut Vec<usize>,
-        id_to_path: &mut HashMap<ElementId, Arc<[usize]>>,
+        id_to_path: &mut FxHashMap<ElementId, Arc<[usize]>>,
         live_ids: &mut FxHashSet<ElementId>,
     ) -> bool {
         #[cfg(feature = "incremental-oracle")]
@@ -725,8 +724,8 @@ impl ViewContainer {
         z_order: &mut u32,
         entries: &mut Vec<SpatialEntry>,
         translated_entries: &mut Vec<SpatialEntry>,
-        id_to_path: &mut HashMap<ElementId, Arc<[usize]>>,
-        id_to_bounds: &mut HashMap<ElementId, Rect>,
+        id_to_path: &mut FxHashMap<ElementId, Arc<[usize]>>,
+        id_to_bounds: &mut FxHashMap<ElementId, Rect>,
         live_ids: &mut FxHashSet<ElementId>,
     ) {
         #[cfg(feature = "incremental-oracle")]
@@ -943,7 +942,7 @@ impl ViewContainer {
         z_order: &mut u32,
         entries: &mut Vec<SpatialEntry>,
         translated_entries: &mut Vec<SpatialEntry>,
-        id_to_path: &HashMap<ElementId, Arc<[usize]>>,
+        id_to_path: &FxHashMap<ElementId, Arc<[usize]>>,
         topology_unchanged: bool,
     ) {
         #[cfg(feature = "incremental-oracle")]
@@ -1588,6 +1587,122 @@ impl ViewContainer {
     ) -> Option<(&mut dyn AnyElement, Rect)> {
         let root = self.reconciler.root_mut()?;
         Self::element_at_path_mut_from_root(root, self.root_bounds, path)
+    }
+}
+
+#[cfg(test)]
+mod id_map_tests {
+    use std::hash::BuildHasher;
+
+    use super::*;
+    use crate::alloc_counter::AllocSnapshot;
+    use crate::app::wake::WakeSlot;
+    use crate::component::{AnyView, RectView};
+
+    const CONTAINERS: usize = 16;
+
+    fn containers() -> (tokio::runtime::Runtime, Vec<ViewContainer>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let containers = (0..CONTAINERS)
+            .map(|_| {
+                let view_factory: crate::ViewFactory =
+                    Box::new(|| Box::new(RectView::new()) as Box<dyn AnyView>);
+                ViewContainer::new(view_factory, runtime.handle().clone(), WakeSlot::new())
+            })
+            .collect();
+        (runtime, containers)
+    }
+
+    /// Whole-window churn through each container's own `id_to_path` map, as
+    /// the routing refresh produces it after a big view swap: the walk
+    /// inserts the new window, then the live census prunes the old one. The
+    /// removal tombstones decide the pass at which the map doubles again, so
+    /// containers fed the same ids must grow at the same pass and take the
+    /// same capacity path. A hasher seeded per container moves that doubling
+    /// to whichever frame the seed picks.
+    #[test]
+    fn routing_map_churn_grows_at_the_same_pass_for_the_same_ids() {
+        const WINDOW: u64 = 800;
+        const PASSES: u64 = 24;
+        // Raw ids far above anything the process mints, so every map sees
+        // exactly the same keys.
+        const FIRST_ID: u64 = 1 << 40;
+
+        let window = |pass: u64| {
+            (0..WINDOW).map(move |slot| ElementId::from_raw(FIRST_ID + pass * WINDOW + slot))
+        };
+        let path: Arc<[usize]> = Arc::from([0, 1].as_slice());
+        let (_runtime, mut containers) = containers();
+        let mut live = FxHashSet::default();
+        // Capacity after each pass and the bytes the map allocated while the
+        // window was inserted (the shared path is cloned, never allocated).
+        let paths: Vec<Vec<(usize, usize)>> = containers
+            .iter_mut()
+            .map(|container| {
+                let mut id_to_path = std::mem::take(&mut container.id_to_path);
+                id_to_path.extend(window(0).map(|id| (id, Arc::clone(&path))));
+                (1..=PASSES)
+                    .map(|pass| {
+                        live.clear();
+                        live.extend(window(pass));
+                        let before = AllocSnapshot::current_thread();
+                        for id in window(pass) {
+                            id_to_path.insert(id, Arc::clone(&path));
+                        }
+                        let delta = AllocSnapshot::current_thread().delta_since(before);
+                        id_to_path.retain(|id, _| live.contains(id));
+                        (id_to_path.capacity(), delta.alloc_bytes)
+                    })
+                    .collect()
+            })
+            .collect();
+        let growth_passes: Vec<Vec<usize>> = paths
+            .iter()
+            .map(|path| {
+                (1..)
+                    .zip(path)
+                    .filter(|(_, (_, bytes))| *bytes > 0)
+                    .map(|(pass, _)| pass)
+                    .collect()
+            })
+            .collect();
+
+        assert!(
+            growth_passes[0].iter().any(|&pass| pass > 1),
+            "the churn must reach a tombstone-driven doubling after the first \
+             pass, or this test checks nothing: {:?}",
+            growth_passes[0],
+        );
+        assert!(
+            growth_passes
+                .iter()
+                .all(|passes| *passes == growth_passes[0]),
+            "containers fed the same ids grew at different passes: {growth_passes:?}",
+        );
+        assert!(
+            paths.iter().all(|path| *path == paths[0]),
+            "containers fed the same ids took different capacity paths",
+        );
+    }
+
+    /// `id_to_bounds` is cleared and refilled on every spatial walk, so it
+    /// never carries tombstones; it still sits on the per-frame path and must
+    /// hash an id the same way in every container.
+    #[test]
+    fn bounds_map_hashes_an_id_the_same_in_every_container() {
+        let (_runtime, containers) = containers();
+        let id = ElementId::from_raw(1 << 40);
+        let hashes: Vec<u64> = containers
+            .iter()
+            .map(|container| container.id_to_bounds.hasher().hash_one(id))
+            .collect();
+        assert!(
+            hashes.iter().all(|hash| *hash == hashes[0]),
+            "containers hashed the same id differently: {hashes:?}",
+        );
     }
 }
 

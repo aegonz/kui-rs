@@ -32,7 +32,7 @@
 //! would skip — leaving the scratch outputs un-emitted and the
 //! on-screen result wrong. See [`primitive_is_cacheable`].
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::interaction::ElementId;
 use crate::layout::{Rect, Size};
@@ -233,7 +233,9 @@ impl BoundaryGeometryCache {
 }
 
 /// Cache table keyed by [`ElementId`] (the `RepaintBoundary` owner id).
-pub(super) type BoundaryCacheMap = HashMap<ElementId, BoundaryGeometryCache>;
+/// Looked up per boundary on every frame; FxHash because ids are internal
+/// (no HashDoS exposure) and a fixed hasher keeps churn growth seed-free.
+pub(super) type BoundaryCacheMap = FxHashMap<ElementId, BoundaryGeometryCache>;
 
 /// The segment lists of entries that were dropped, kept for the
 /// populations that follow.
@@ -397,6 +399,23 @@ mod tests {
     use crate::style::Color;
 
     use super::*;
+
+    /// The table is looked up per boundary on every frame and churns with
+    /// the boundaries a view swap replaces, so it must hash an id the same
+    /// way in every renderer instead of seeding a hasher per instance.
+    #[test]
+    fn boundary_cache_maps_hash_an_id_the_same_way() {
+        use std::hash::BuildHasher;
+
+        let id = ElementId::from_raw(1 << 40);
+        let hashes: Vec<u64> = (0..16)
+            .map(|_| BoundaryCacheMap::default().hasher().hash_one(id))
+            .collect();
+        assert!(
+            hashes.iter().all(|hash| *hash == hashes[0]),
+            "cache maps hashed the same id differently: {hashes:?}",
+        );
+    }
 
     #[test]
     fn cache_version_round_trips_viewport_and_scale() {
