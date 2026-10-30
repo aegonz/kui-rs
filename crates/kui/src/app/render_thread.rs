@@ -141,6 +141,8 @@ impl RenderThread {
     /// also folded into the survivor.
     #[inline]
     pub fn publish(&self, snapshot: FrameSnapshot) {
+        crate::metrics::startup::StartupTimeline::global()
+            .stamp(crate::metrics::startup::StartupStage::FirstPublish);
         #[cfg(feature = "metrics")]
         let snapshot = {
             let mut snapshot = snapshot;
@@ -533,6 +535,8 @@ fn render_loop_with_clock(
                 // instant is the present call's return, a lower bound on
                 // when the frame is shown, until owner decision 7.
                 if let Some(at) = present_returned_at {
+                    crate::metrics::startup::StartupTimeline::global()
+                        .stamp_at(crate::metrics::startup::StartupStage::FirstPresent, at);
                     wake.presented(kui_frame::Presented {
                         frame_id: snapshot.frame_id,
                         at,
@@ -3208,6 +3212,41 @@ mod tests {
             ),
             "a returned present stores its present-call lower bound (decision 7 pending) and \
              signals nothing: the feedback costs the window task no wake (PF-14)"
+        );
+    }
+
+    /// A returned present is the startup timeline's `FirstPresent` when it
+    /// is the process's first.
+    #[test]
+    fn a_returned_present_stamps_first_present_on_the_startup_timeline() {
+        use crate::metrics::startup::{StartupStage, StartupTimeline};
+
+        presented_feedback_for(6, SurfaceFrameOutcome::submitted_at(Instant::now()));
+        assert!(
+            StartupTimeline::global()
+                .elapsed(StartupStage::FirstPresent)
+                .is_some()
+        );
+    }
+
+    /// A publish is the startup timeline's `FirstPublish` when it is the
+    /// process's first.
+    #[test]
+    fn a_publish_stamps_first_publish_on_the_startup_timeline() {
+        use crate::metrics::startup::{StartupStage, StartupTimeline};
+
+        let mut render_thread = RenderThread::spawn_with(
+            FixedPresenter(SurfaceFrameStatus::Submitted),
+            "startup-timeline-test",
+            WakeSlot::new(),
+            RenderTimings::default(),
+        );
+        render_thread.publish(snapshot(1));
+        render_thread.shutdown_and_join();
+        assert!(
+            StartupTimeline::global()
+                .elapsed(StartupStage::FirstPublish)
+                .is_some()
         );
     }
 }

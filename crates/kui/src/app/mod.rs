@@ -212,6 +212,9 @@ impl App {
     /// let app = App::new();
     /// ```
     pub fn new() -> Self {
+        // The startup timeline's origin: the earliest point KUI runs.
+        crate::metrics::startup::StartupTimeline::global()
+            .stamp(crate::metrics::startup::StartupStage::ProcessStart);
         Self {
             window_scenes: FxHashMap::default(),
             initial_windows: Vec::new(),
