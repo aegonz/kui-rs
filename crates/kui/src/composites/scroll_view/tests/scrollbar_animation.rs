@@ -5,7 +5,9 @@ use super::support::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::super::{SCROLLBAR_EXPAND_OUT, SCROLLBAR_FADE_OUT, SCROLLBAR_IDLE_DELAY};
+use super::super::{
+    SCROLLBAR_EXPAND_OUT, SCROLLBAR_FADE_IN, SCROLLBAR_FADE_OUT, SCROLLBAR_IDLE_DELAY,
+};
 use crate::animation::{AnimationChannel, AnimationPolicy};
 use crate::layout::Axis;
 use crate::scheduler::SchedulerBinding;
@@ -119,6 +121,51 @@ fn hover_snaps_an_auto_scrollbar_opaque_in_the_hovering_layout() {
         binding.registration_stats().firing(),
         0,
         "a hover that shows at once runs no fade-in frames"
+    );
+}
+
+/// A hover that reaches an `Auto` bar while a scroll's fade-in still runs
+/// makes it opaque in the hovering layout too. The fade-in already aims at
+/// 1.0, so the target alone does not call for the snap; left running, it
+/// would draw the hovered bar translucent in the frame that hovers it, where
+/// a fresh build draws it opaque.
+#[test]
+fn hover_completes_a_running_scroll_fade_in_in_the_hovering_layout() {
+    let (mut element, _bounds, binding, registry) =
+        build_vertical_with_registry(ScrollbarVisibility::Auto);
+    let t0 = binding.current_frame_time();
+    element.note_scroll_change(t0);
+    // Anchor frame (lazy epoch), then half the fade-in.
+    pump(&binding, t0);
+    let mid = t0 + SCROLLBAR_FADE_IN / 2;
+    pump(&binding, mid);
+    let fading = element.scrollbar_opacity.value();
+    assert!(
+        fading > 0.0 && fading < 1.0 && element.scrollbar_opacity.is_animating(),
+        "precondition: the scroll's fade-in is under way ({fading})"
+    );
+    registry.clear();
+
+    force_hover_and_tick(&mut element, mid);
+
+    let opacity = element.scrollbar_opacity.value();
+    assert!(
+        (opacity - 1.0).abs() < f32::EPSILON,
+        "hovered opacity = {opacity}, expected 1.0 at once"
+    );
+    assert!(
+        !element.scrollbar_opacity.is_animating(),
+        "the hover stops the fade-in at the hovered value"
+    );
+    assert_eq!(
+        binding.registration_stats().firing(),
+        0,
+        "nothing animates on after the hover"
+    );
+    assert!(
+        !registry.has_dirty(),
+        "the snap marks nothing for a next frame (paint-only: {:?})",
+        registry.drain_paint_only()
     );
 }
 

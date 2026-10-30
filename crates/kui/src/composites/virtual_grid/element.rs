@@ -5321,11 +5321,15 @@ mod tests {
         assert_eq!(refreshed_deadline, mid + SCROLLBAR_IDLE_DELAY);
     }
 
-    /// Hover shows at once on a grid's scrollbar, as on a scroll view's: the
-    /// layout that finds the pointer on the bar makes it opaque, wide and
-    /// lit, with no animation frames. Leaving the bar still eases back.
-    #[test]
-    fn hover_snaps_the_grid_scrollbar_in_the_hovering_layout_and_eases_out() {
+    /// A grid with an `Auto` scrollbar whose three animated fields run on a
+    /// fake-clock binding and mark a caller-visible registry; the binding's
+    /// clock starts at the returned instant.
+    fn auto_grid_with_scrollbar_animators() -> (
+        VirtualGridElement,
+        Arc<crate::scheduler::SchedulerBinding>,
+        Arc<DirtyRegistry>,
+        Instant,
+    ) {
         let mut element = scroll_test_grid(ScrollPhysics::default(), 100);
         element.scrollbar_visibility = ScrollbarVisibility::Auto;
         let start = Instant::now();
@@ -5348,6 +5352,15 @@ mod tests {
                 Activity::Essential,
             );
         }
+        (element, binding, registry, start)
+    }
+
+    /// Hover shows at once on a grid's scrollbar, as on a scroll view's: the
+    /// layout that finds the pointer on the bar makes it opaque, wide and
+    /// lit, with no animation frames. Leaving the bar still eases back.
+    #[test]
+    fn hover_snaps_the_grid_scrollbar_in_the_hovering_layout_and_eases_out() {
+        let (mut element, binding, registry, start) = auto_grid_with_scrollbar_animators();
         let style = element.scrollbar_style.clone();
         assert!(
             element.scrollbar_opacity.value().abs() < f32::EPSILON,
@@ -5400,6 +5413,49 @@ mod tests {
                 < f32::EPSILON
         );
         assert!((element.scrollbar_track_alpha.value() - 1.0).abs() < f32::EPSILON);
+        assert!(
+            !registry.has_dirty(),
+            "the snap marks nothing for a next frame (paint-only: {:?})",
+            registry.drain_paint_only()
+        );
+    }
+
+    /// A hover that reaches the grid's `Auto` bar while a scroll's fade-in
+    /// still runs makes it opaque in the hovering layout, as on a scroll
+    /// view: the fade-in already aims at 1.0, so the target alone does not
+    /// call for the snap, and left running it would draw the hovered bar
+    /// translucent in the frame that hovers it.
+    #[test]
+    fn hover_completes_a_running_scroll_fade_in_on_the_grid_scrollbar() {
+        let (mut element, binding, registry, start) = auto_grid_with_scrollbar_animators();
+        element.note_scroll_change();
+        // Anchor frame (lazy epoch), then half the fade-in.
+        binding.fire_at(start);
+        binding.fire_at(start + SCROLLBAR_FADE_IN / 2);
+        let fading = element.scrollbar_opacity.value();
+        assert!(
+            fading > 0.0 && fading < 1.0 && element.scrollbar_opacity.is_animating(),
+            "precondition: the scroll's fade-in is under way ({fading})"
+        );
+        registry.clear();
+
+        element.scrollbar_shared.lock().hover_axis = Some(Axis::Vertical);
+        element.tick_scrollbar_fade();
+
+        let opacity = element.scrollbar_opacity.value();
+        assert!(
+            (opacity - 1.0).abs() < f32::EPSILON,
+            "hovered opacity = {opacity}, expected 1.0 at once"
+        );
+        assert!(
+            !element.scrollbar_opacity.is_animating(),
+            "the hover stops the fade-in at the hovered value"
+        );
+        assert_eq!(
+            binding.registration_stats().firing(),
+            0,
+            "nothing animates on after the hover"
+        );
         assert!(
             !registry.has_dirty(),
             "the snap marks nothing for a next frame (paint-only: {:?})",
