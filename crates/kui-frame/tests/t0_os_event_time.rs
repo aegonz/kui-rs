@@ -1,16 +1,18 @@
 //! T0: input stamped with the OS event time. The host delivers an event
 //! some time after the OS saw it, so its `received` instant can lie in the
-//! slot before the one it is handled in. The OS time adds no wait: such a
-//! pointer event, when no frame took the slot it was stamped in, counts as
-//! in its own slot and gets the exemptions an event received there gets
-//! (`Bypass`, the first event after a quiet slot, a slow cadence), so it
-//! produces at delivery as it did when stamped with its receipt. One stamped
-//! in a slot another frame took waits for its successor as any such event
-//! does, at most until L(k) of the slot it is handled in. A pointer at the
-//! refresh rate whose OS times precede each vsync does not lock one slot
-//! behind after a key takes a slot: the frame its event rides waits for the
-//! successor, which is stamped before that frame's slot but delivered in
-//! it. A key still produces at once.
+//! slot before the one it is handled in, or earlier. A pointer event
+//! stamped in a free previous slot counts as in its own slot and gets the
+//! exemptions its receipt would have given it (`Bypass`, the first event
+//! after a quiet slot, a slow cadence): it produces at delivery where its
+//! receipt did. One stamped in a slot another frame took waits for its
+//! successor as any such event does, at most until L(k) of the slot it is
+//! handled in, even where its receipt would have produced earlier in that
+//! slot. One stamped before a free previous slot keeps its successor
+//! window's lower bound, so with no cadence known it produces at delivery.
+//! A pointer at the refresh rate whose OS times precede each vsync does not
+//! lock one slot behind after a key takes a slot: the frame its event rides
+//! waits for the successor, which is stamped before that frame's slot but
+//! delivered in it. A key still produces at once.
 
 mod common;
 
