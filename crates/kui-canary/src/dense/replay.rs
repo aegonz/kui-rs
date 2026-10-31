@@ -250,6 +250,11 @@ impl ReplaySource {
         self.timeframe
     }
 
+    /// Apply `latest` and everything published before it in one step.
+    ///
+    /// Only playback counts as new bars. A source without a deck walks its
+    /// model on through a seek's jump as well, but those bars are the jump's,
+    /// so a step that applies a seek counts none.
     fn apply(&self, state: &mut SourceState, latest: Publication) {
         let seeking = latest.seek != state.applied.seek;
         if let (true, Some(deck)) = (seeking, &self.deck) {
@@ -263,7 +268,9 @@ impl ReplaySource {
                 usize::try_from(bars).unwrap_or(usize::MAX),
                 self.timeframe.bar_seconds(),
             );
-            bump(&self.counters.new_bars, bars);
+            if !seeking {
+                bump(&self.counters.new_bars, bars);
+            }
         }
         bump(&self.counters.publications, 1);
         bump(
@@ -557,6 +564,32 @@ mod tests {
             model.candles[model.candles.len() - RESIDENT_BARS],
             deck.bar(last + 1 - RESIDENT_BARS)
         );
+    }
+
+    #[test]
+    fn a_seek_without_a_deck_walks_the_model_on_but_plays_no_bars() {
+        let counters = Arc::new(WorkloadCounters::default());
+        let group = ReplayGroup::new();
+        let source = ReplaySource::new(
+            Arc::clone(&group),
+            Timeframe::Seconds(1),
+            None,
+            &ReplicaWeights::default(),
+            Arc::clone(&counters),
+        );
+        let (before, _) = source.sample();
+        let last = before.candles[before.candles.len() - 1];
+        group.seek_to(600 * S);
+        let (sought, _) = source.sample();
+        assert_eq!(
+            sought.candles[sought.candles.len() - 1].time_s,
+            last.time_s + 600,
+            "the model walked on to the playhead"
+        );
+        assert_eq!(read(&counters.new_bars), 0, "a jump is not playback");
+        group.play_to(603 * S);
+        source.sample();
+        assert_eq!(read(&counters.new_bars), 3);
     }
 
     #[test]
