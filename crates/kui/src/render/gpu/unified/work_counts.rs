@@ -7,6 +7,10 @@
 //! renderer's own running total. A GPU test reads that total
 //! (`UnifiedRenderer::render_work`), so tests drawing in parallel do not
 //! read each other's work from the collector they share.
+//!
+//! The uniform ring and the frame arena write uniforms and make bind groups
+//! in their own methods, so each keeps its own counts, and the record takes
+//! them into the frame's.
 
 use crate::metrics::metrics;
 
@@ -40,6 +44,19 @@ pub struct RenderWorkCounts {
     /// is the whole viewport, so it draws once per damage scissor even
     /// where its quad has no pixel.
     pub effect_composites: u64,
+    /// Uniform buffer writes: one per run of uniform-ring slots the frame
+    /// flushes, one per uniform the frame arena writes outside the ring
+    /// (repaint-boundary origin overrides, raster composites and raster
+    /// capture passes), and one for the viewport and one for the line-AA
+    /// uniform when the frame changed it.
+    pub uniform_writes: u64,
+    /// Bind groups the renderer made: the uniform ring's (one per arena
+    /// block and layout, by the first slot that lands there), one per
+    /// uniform the frame arena binds outside the ring, and the texture
+    /// groups of a scratch texture's first blur sample, a static graphic's
+    /// resolve and a raster snapshot. The glyph atlas's group, which the
+    /// atlas makes again when it grows, is left out.
+    pub bind_groups_created: u64,
 }
 
 impl RenderWorkCounts {
@@ -51,6 +68,8 @@ impl RenderWorkCounts {
         self.effect_copies += frame.effect_copies;
         self.effect_blur_passes += frame.effect_blur_passes;
         self.effect_composites += frame.effect_composites;
+        self.uniform_writes += frame.uniform_writes;
+        self.bind_groups_created += frame.bind_groups_created;
     }
 }
 
@@ -63,8 +82,13 @@ impl UnifiedRenderer {
     }
 
     /// Records the frame's counts. Called exactly once on every return path
-    /// of `render_source_v2`.
+    /// of `render_source_v2`, after the uniform ring's flush, so the frame's
+    /// writes of its staged uniforms are among them.
     pub(super) fn flush_frame_work(&mut self) {
+        let (ring_writes, ring_groups) = self.uniform_ring.take_frame_counts();
+        let (arena_writes, arena_groups) = self.frame_arena_pool.take_frame_counts();
+        self.frame_work.uniform_writes += ring_writes + arena_writes;
+        self.frame_work.bind_groups_created += ring_groups + arena_groups;
         let frame = self.frame_work;
         metrics().record_render_prep(frame.tessellated_primitives, frame.occlusion_culled);
         metrics().record_effect_work(
@@ -72,6 +96,7 @@ impl UnifiedRenderer {
             frame.effect_blur_passes,
             frame.effect_composites,
         );
+        metrics().record_render_bindings(frame.uniform_writes, frame.bind_groups_created);
         #[cfg(any(test, feature = "test-introspection"))]
         self.work_total.accumulate(frame);
     }

@@ -274,10 +274,6 @@ impl UniformRing {
     }
 
     /// (uniform writes, bind groups created) since the last call.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no frame records the ring's counts yet")
-    )]
     pub(super) fn take_frame_counts(&mut self) -> (u64, u64) {
         (
             std::mem::take(&mut self.frame_writes),

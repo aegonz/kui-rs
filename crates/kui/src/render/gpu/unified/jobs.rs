@@ -141,7 +141,10 @@ impl UnifiedRenderer {
                 debug_assert_eq!(entry.height, job.texture_height);
                 Arc::clone(&entry.texture_bind_group)
             } else {
+                // A miss resolves the graphic into a texture of its own and
+                // makes that texture's bind group.
                 let entry = self.render_static_graphic_cache_entry(encoder, job);
+                self.frame_work.bind_groups_created += 1;
                 let texture_bind_group = Arc::clone(&entry.texture_bind_group);
                 self.static_graphic_cache.put(job.key, entry);
                 texture_bind_group
@@ -569,6 +572,7 @@ impl UnifiedRenderer {
             &self.device,
             &self.blur_texture_bind_group_layout,
             &self.blur_sampler,
+            &mut self.frame_work.bind_groups_created,
         );
         (uniform_slot, texture_bind_group)
     }
@@ -807,6 +811,7 @@ impl UnifiedRenderer {
             &self.device,
             &self.blur_texture_bind_group_layout,
             &self.blur_sampler,
+            &mut self.frame_work.bind_groups_created,
         );
 
         (engine_slot, user_slot, texture_bind_group)
@@ -837,6 +842,7 @@ impl UnifiedRenderer {
             &self.device,
             &self.blur_texture_bind_group_layout,
             &self.blur_sampler,
+            &mut self.frame_work.bind_groups_created,
         );
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

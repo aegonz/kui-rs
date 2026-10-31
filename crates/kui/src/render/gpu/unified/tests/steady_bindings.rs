@@ -5,17 +5,26 @@
 //! makes a bind group the first time a slot of a layout lands in an arena's
 //! block. So frames 1-4 of a workload make its groups, one arena each, and
 //! from frame 5 on every arena is warm. Each test reads frame 6, a margin
-//! past the first repeat. It reads its own renderer's ring and arena, so
-//! tests drawing in parallel do not see each other's work.
+//! past the first repeat. It reads its own renderer's running count of the
+//! bind groups it made and the uniforms it wrote
+//! ([`UnifiedRenderer::render_work`]), so tests drawing in parallel do not
+//! see each other's work.
 //!
 //! Shader paint stages its engine uniform when its primitive is
 //! tessellated and patches the primitive's depth into it before the flush.
-//! The last tests pin the uniform groups a shader-paint job binds and the
+//! Later tests pin the uniform groups a shader-paint job binds and the
 //! depth its quad is drawn at.
+//!
+//! The uniforms of repaint boundaries and raster composites stay off the
+//! ring. They make a bind group and a write each time they are used, and
+//! the last tests pin that every frame counts them.
+
+use std::time::Duration;
 
 use super::boundary_blocks::gpu;
 use super::*;
-use crate::layout::{CornerRadii, Rect};
+use crate::graphics::GpuErrorCount;
+use crate::layout::{CornerRadii, Rect, Transform2D};
 use crate::render::{
     BackdropBlurPrimitive, ShaderRegistry, ShaderSchema, ShaderSource, ShaderUniforms,
 };
@@ -35,9 +44,9 @@ fn middle_square(color: Color) -> Primitive {
 
 /// What the frames of one workload did with their per-frame uniforms.
 struct SteadyFrames {
-    /// Bind groups the uniform ring and the frame arena made, per frame.
+    /// Bind groups the renderer made, per frame.
     bind_groups: [u64; FRAMES],
-    /// Uniform writes the uniform ring and the frame arena made, per frame.
+    /// Uniform writes the renderer made, per frame.
     writes: [u64; FRAMES],
     /// The last frame's effect source fills, blur passes and composite
     /// draws.
@@ -48,16 +57,15 @@ struct SteadyFrames {
 
 /// Renders `primitives` for [`FRAMES`] frames on `renderer`, each into a
 /// fresh [`DRIFT_VIEWPORT`] target at scale 1 with no damage, and reads
-/// after each frame what the uniform ring and the frame arena made in it. A
-/// uniform bound outside the ring gets a write and a bind group of its own
-/// from the arena on every frame, so it is counted too.
+/// after each frame the bind groups the renderer made in it and the
+/// uniforms it wrote. A uniform bound outside the ring gets a write and a
+/// bind group of its own from the frame arena on every frame, so it is
+/// counted too.
 fn render_steady_frames(
     fixture: &test_gpu_fixture::TestGpuFixture,
     renderer: &mut UnifiedRenderer,
     primitives: &[Primitive],
 ) -> SteadyFrames {
-    let _ = renderer.uniform_ring.take_frame_counts();
-    let _ = renderer.frame_arena_pool.take_frame_counts();
     let mut bind_groups = [0; FRAMES];
     let mut writes = [0; FRAMES];
     let mut last_effect_work = (0, 0, 0);
@@ -70,10 +78,8 @@ fn render_steady_frames(
         if frame == 0 {
             first_pixels.clone_from(&last_pixels);
         }
-        let (ring_writes, ring_groups) = renderer.uniform_ring.take_frame_counts();
-        let (arena_writes, arena_groups) = renderer.frame_arena_pool.take_frame_counts();
-        bind_groups[frame] = ring_groups + arena_groups;
-        writes[frame] = ring_writes + arena_writes;
+        bind_groups[frame] = after.bind_groups_created - before.bind_groups_created;
+        writes[frame] = after.uniform_writes - before.uniform_writes;
         last_effect_work = (
             after.effect_copies - before.effect_copies,
             after.effect_blur_passes - before.effect_blur_passes,
@@ -90,26 +96,35 @@ fn render_steady_frames(
 }
 
 /// Asserts what [`render_steady_frames`] read for a workload whose frames
-/// bind `layouts` uniform layouts, do `effect_work`, and paint each of
-/// `spots`:
+/// bind `layouts` uniform layouts, sample `textures` textures that need a
+/// bind group of their own, do `effect_work`, and paint each of `spots`:
 /// - each cold arena makes one bind group per layout, and once the four are
 ///   warm a frame makes none;
-/// - each frame writes all its uniforms in one write;
+/// - the first frame also makes the group of each texture it samples, which
+///   later frames reuse;
+/// - each frame writes all its staged uniforms in one write, and the
+///   renderer's first frame also writes its viewport and line-AA uniforms,
+///   which later frames of the same viewport leave as they are;
 /// - the last frame does the workload's effect work and draws what the cold
 ///   first frame drew, with the workload's paint at each spot, so the two
 ///   frames are not equally blank.
 fn assert_warm_frames_create_no_bind_group(
     steady: &SteadyFrames,
     layouts: u64,
+    textures: u64,
     effect_work: (u64, u64, u64),
     spots: &[((u32, u32), Paint)],
 ) {
     assert_eq!(
         steady.bind_groups,
-        [layouts, layouts, layouts, layouts, 0, 0],
+        [layouts + textures, layouts, layouts, layouts, 0, 0],
         "bind groups made per frame"
     );
-    assert_eq!(steady.writes, [1; FRAMES], "uniform writes per frame");
+    assert_eq!(
+        steady.writes,
+        [3, 1, 1, 1, 1, 1],
+        "uniform writes per frame"
+    );
     assert_eq!(
         steady.last_effect_work, effect_work,
         "the last frame's effect copies, blur passes and composites"
@@ -130,28 +145,35 @@ fn assert_warm_frames_create_no_bind_group(
     assert_eq!(differing, 0, "pixels of the last frame unlike the first's");
 }
 
-/// A blur job binds 5 uniforms: its inner pass's `Uniforms` and
-/// `LineAAUniforms`, and the `BlurUniforms` of its two blur passes and its
-/// composite.
-#[test]
-fn a_warm_blur_job_creates_no_bind_group() {
-    let Some(fixture) = gpu() else { return };
-    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-    let primitives = [Primitive::blur_group(vec![middle_square(Color::RED)], 4.0)];
+/// A renderer and the frame it draws on every frame of a workload.
+type Workload = (UnifiedRenderer, GpuErrorCount, Vec<Primitive>);
 
-    let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
-    assert_warm_frames_create_no_bind_group(&steady, 3, (1, 2, 1), &[(MIDDLE, Paint::Red)]);
-    assert_eq!(errors.get(), 0);
+/// Makes a workload's renderer and frame on the fixture's device.
+type MakeWorkload = fn(&test_gpu_fixture::TestGpuFixture) -> Workload;
+
+/// A red square at the middle and a blue one in the corner: geometry only,
+/// bound through the renderer's own uniforms.
+fn plain_rects(fixture: &test_gpu_fixture::TestGpuFixture) -> Workload {
+    let (renderer, errors) = renderer_with_error_counter(fixture);
+    let primitives = vec![
+        middle_square(Color::RED),
+        Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 20.0, 20.0), Color::BLUE),
+    ];
+    (renderer, errors, primitives)
 }
 
-/// A backdrop blur binds 3 `BlurUniforms`: its two blur passes and its
-/// composite. It sits across an edge between red and blue, which it blurs
-/// to a mix of the two; the edge below it stays sharp.
-#[test]
-fn a_warm_backdrop_blur_creates_no_bind_group() {
-    let Some(fixture) = gpu() else { return };
-    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-    let primitives = [
+/// A red square at the middle in a blur group of radius 4.
+fn blur_job(fixture: &test_gpu_fixture::TestGpuFixture) -> Workload {
+    let (renderer, errors) = renderer_with_error_counter(fixture);
+    let primitives = vec![Primitive::blur_group(vec![middle_square(Color::RED)], 4.0)];
+    (renderer, errors, primitives)
+}
+
+/// The left half red and the right half blue, and a backdrop blur of
+/// radius 8 across the edge between them, over (60, 20, 80, 60).
+fn backdrop_blur(fixture: &test_gpu_fixture::TestGpuFixture) -> Workload {
+    let (renderer, errors) = renderer_with_error_counter(fixture);
+    let primitives = vec![
         Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), Color::RED),
         Primitive::filled_rect(Rect::from_xywh(100.0, 0.0, 100.0, 100.0), Color::BLUE),
         Primitive::BackdropBlur(BackdropBlurPrimitive::new(
@@ -160,11 +182,75 @@ fn a_warm_backdrop_blur_creates_no_bind_group() {
             8.0,
         )),
     ];
+    (renderer, errors, primitives)
+}
+
+/// A red static-graphic square at the middle.
+fn static_graphic(fixture: &test_gpu_fixture::TestGpuFixture) -> Workload {
+    let (renderer, errors) = renderer_with_error_counter(fixture);
+    (renderer, errors, vec![static_graphic_square("#f00", 80.0)])
+}
+
+/// A red square at the middle in a shader-effect group whose effect passes
+/// its source through.
+fn shader_effect(fixture: &test_gpu_fixture::TestGpuFixture) -> Workload {
+    let mut registry = ShaderRegistry::new();
+    let passthrough = registry.register(
+        "passthrough_effect",
+        ShaderSource::Wgsl(PASSTHROUGH_EFFECT),
+        ShaderSchema::effect(),
+    );
+    let layout = Arc::clone(&registry.lookup(passthrough).layout);
+    let errors = crate::graphics::install_gpu_error_handlers(&fixture.device);
+    let renderer = UnifiedRenderer::new(
+        Arc::clone(&fixture.device),
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        &registry,
+        errors.clone(),
+    );
+    let primitives = vec![Primitive::shader_effect_group(
+        vec![middle_square(Color::RED)],
+        passthrough,
+        ShaderUniforms::new(layout),
+    )];
+    (renderer, errors, primitives)
+}
+
+/// A red shader-paint square at the middle.
+fn shader_paint(fixture: &test_gpu_fixture::TestGpuFixture) -> Workload {
+    let (renderer, errors, square) = paint_shader_renderer(fixture);
+    (renderer, errors, vec![square(RED, 80.0)])
+}
+
+/// A blur job binds 5 uniforms: its inner pass's `Uniforms` and
+/// `LineAAUniforms`, and the `BlurUniforms` of its two blur passes and its
+/// composite. Its blur passes sample its two scratch textures.
+#[test]
+fn a_warm_blur_job_creates_no_bind_group() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors, primitives) = blur_job(&fixture);
+
+    let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
+    assert_warm_frames_create_no_bind_group(&steady, 3, 2, (1, 2, 1), &[(MIDDLE, Paint::Red)]);
+    assert_eq!(errors.get(), 0);
+}
+
+/// A backdrop blur binds 3 `BlurUniforms`: its two blur passes and its
+/// composite, which sample its two scratch textures. It sits across an edge
+/// between red and blue, which it blurs to a mix of the two; the edge below
+/// it stays sharp.
+#[test]
+fn a_warm_backdrop_blur_creates_no_bind_group() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors, primitives) = backdrop_blur(&fixture);
 
     let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
     assert_warm_frames_create_no_bind_group(
         &steady,
         1,
+        2,
         (1, 2, 1),
         &[
             ((99, 50), Paint::Neither),
@@ -199,11 +285,10 @@ fn static_graphic_square(fill: &str, x: f32) -> Primitive {
 #[test]
 fn a_warm_static_graphic_composite_creates_no_bind_group() {
     let Some(fixture) = gpu() else { return };
-    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-    let primitives = [static_graphic_square("#f00", 80.0)];
+    let (mut renderer, errors, primitives) = static_graphic(&fixture);
 
     let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
-    assert_warm_frames_create_no_bind_group(&steady, 1, (0, 0, 0), &[(MIDDLE, Paint::Red)]);
+    assert_warm_frames_create_no_bind_group(&steady, 1, 1, (0, 0, 0), &[(MIDDLE, Paint::Red)]);
     assert_eq!(errors.get(), 0);
 }
 
@@ -211,7 +296,7 @@ fn a_warm_static_graphic_composite_creates_no_bind_group() {
 /// its own `StaticGraphicUniforms` through it, the second at a nonzero
 /// offset. A red square sits left of the middle and a blue one right of it,
 /// so a composite that read the other's uniforms would draw its square in
-/// the other's place.
+/// the other's place. Each resolves its own texture.
 #[test]
 fn warm_static_graphics_each_bind_their_own_uniforms() {
     let Some(fixture) = gpu() else { return };
@@ -225,6 +310,7 @@ fn warm_static_graphics_each_bind_their_own_uniforms() {
     assert_warm_frames_create_no_bind_group(
         &steady,
         1,
+        2,
         (0, 0, 0),
         &[
             ((40, 50), Paint::Red),
@@ -237,34 +323,15 @@ fn warm_static_graphics_each_bind_their_own_uniforms() {
 
 /// A shader effect binds 4 uniforms: its inner pass's `Uniforms` and
 /// `LineAAUniforms`, and its composite's engine uniforms and the shader's
-/// own (16 bytes for a schema with no field).
+/// own (16 bytes for a schema with no field). Its composite samples its
+/// scratch texture.
 #[test]
 fn a_warm_shader_effect_creates_no_bind_group() {
     let Some(fixture) = gpu() else { return };
-    let mut registry = ShaderRegistry::new();
-    let passthrough = registry.register(
-        "passthrough_effect",
-        ShaderSource::Wgsl(PASSTHROUGH_EFFECT),
-        ShaderSchema::effect(),
-    );
-    let layout = Arc::clone(&registry.lookup(passthrough).layout);
-    let errors = crate::graphics::install_gpu_error_handlers(&fixture.device);
-    let mut renderer = UnifiedRenderer::new(
-        Arc::clone(&fixture.device),
-        Arc::clone(&fixture.queue),
-        TextureFormat::Rgba8UnormSrgb,
-        Arc::new(Mutex::new(TextSystem::new())),
-        &registry,
-        errors.clone(),
-    );
-    let primitives = [Primitive::shader_effect_group(
-        vec![middle_square(Color::RED)],
-        passthrough,
-        ShaderUniforms::new(layout),
-    )];
+    let (mut renderer, errors, primitives) = shader_effect(&fixture);
 
     let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
-    assert_warm_frames_create_no_bind_group(&steady, 4, (1, 0, 1), &[(MIDDLE, Paint::Red)]);
+    assert_warm_frames_create_no_bind_group(&steady, 4, 1, (1, 0, 1), &[(MIDDLE, Paint::Red)]);
     assert_eq!(errors.get(), 0);
 }
 
@@ -313,20 +380,17 @@ fn shader_paint_binds_two_uniform_groups() {
     let Some(fixture) = gpu() else { return };
     let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
     let primitives = [square(RED, 20.0), square(BLUE, 140.0)];
-    let _ = renderer.uniform_ring.take_frame_counts();
-    let _ = renderer.frame_arena_pool.take_frame_counts();
 
+    let before = renderer.render_work();
     let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
 
-    let (_, ring_groups) = renderer.uniform_ring.take_frame_counts();
-    let (_, arena_groups) = renderer.frame_arena_pool.take_frame_counts();
     assert_eq!(
         renderer.shader_paint_uniform_binds.get(),
         4,
         "uniform groups bound by two shader-paint jobs"
     );
     assert_eq!(
-        ring_groups + arena_groups,
+        renderer.render_work().bind_groups_created - before.bind_groups_created,
         2,
         "bind groups made by a cold frame of two shader-paint jobs"
     );
@@ -343,15 +407,15 @@ fn shader_paint_binds_two_uniform_groups() {
 }
 
 /// Shader paint binds 2 uniforms: its engine uniforms, depth patched in
-/// place, and the shader's own (16 bytes for a `vec4` color).
+/// place, and the shader's own (16 bytes for a `vec4` color). It samples no
+/// texture.
 #[test]
 fn a_warm_shader_paint_frame_creates_no_bind_group() {
     let Some(fixture) = gpu() else { return };
-    let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
-    let primitives = [square(RED, 80.0)];
+    let (mut renderer, errors, primitives) = shader_paint(&fixture);
 
     let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
-    assert_warm_frames_create_no_bind_group(&steady, 2, (0, 0, 0), &[(MIDDLE, Paint::Red)]);
+    assert_warm_frames_create_no_bind_group(&steady, 2, 0, (0, 0, 0), &[(MIDDLE, Paint::Red)]);
     assert_eq!(errors.get(), 0);
 }
 
@@ -400,6 +464,11 @@ fn the_patched_depth_reaches_the_gpu() {
 /// returns before its passes, on either of the two returns, still writes
 /// what it staged, so the next frame, which stages into another arena,
 /// starts with nothing staged.
+///
+/// Each frame also writes the viewport uniform when the viewport changed
+/// since the frame before (the first frame's, the 0 x 0 one's, and the one
+/// back at the surface's size). Neither return writes the line-AA uniform,
+/// so the frame after them is the first to.
 #[test]
 fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     let Some(fixture) = gpu() else { return };
@@ -408,7 +477,11 @@ fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     let (width, height) = DRIFT_VIEWPORT;
     let (texture, view) = scissor_test_target(&fixture, width, height);
     let surface = Size::new(width as f32, height as f32);
-    let _ = renderer.uniform_ring.take_frame_counts();
+    let mut writes = renderer.render_work().uniform_writes;
+    let mut frame_writes = |renderer: &UnifiedRenderer| {
+        let before = std::mem::replace(&mut writes, renderer.render_work().uniform_writes);
+        writes - before
+    };
 
     // A shader under a clip right of the surface is tessellated, and its
     // batch is culled: the frame has nothing to draw.
@@ -427,9 +500,9 @@ fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     );
     assert!(renderer.scratch_batches.is_empty(), "nothing to draw");
     assert_eq!(
-        renderer.uniform_ring.take_frame_counts().0,
-        1,
-        "uniform writes of the frame with nothing to draw"
+        frame_writes(&renderer),
+        2,
+        "uniform writes of the frame with nothing to draw: its staged run and the viewport"
     );
 
     // An unclipped shader batches whatever the viewport, and a viewport
@@ -445,17 +518,149 @@ fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     );
     assert!(!renderer.scratch_batches.is_empty(), "the shader batched");
     assert_eq!(
-        renderer.uniform_ring.take_frame_counts().0,
-        1,
-        "uniform writes of the frame without a scissor"
+        frame_writes(&renderer),
+        2,
+        "uniform writes of the frame without a scissor: its staged run and the viewport"
     );
 
     let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
     assert_eq!(
-        renderer.uniform_ring.take_frame_counts().0,
-        1,
-        "uniform writes of the next frame"
+        frame_writes(&renderer),
+        3,
+        "uniform writes of the next frame: its staged run, the viewport and the line-AA uniform"
     );
     assert_eq!(paint_at(&pixels, width, MIDDLE.0, MIDDLE.1), Paint::Red);
     assert_eq!(errors.get(), 0);
+}
+
+/// A steady frame binds every per-frame uniform through a bind group an
+/// earlier frame made and writes them all in at most one write, for each
+/// workload whose uniforms are all on the uniform ring. Each row draws on a
+/// renderer of its own and reads frame 6, once all four arenas are warm.
+/// It also reads the cold first frame's bind groups and uniform writes,
+/// which show that the counts see the row's bindings: the uniform groups
+/// of each layout and the texture groups, and the run of staged uniforms
+/// beside the viewport and line-AA uniforms a renderer's first frame writes.
+#[test]
+fn a_steady_frame_creates_no_bind_group_and_writes_uniforms_at_most_once() {
+    let Some(fixture) = gpu() else { return };
+    let rows: [(&str, MakeWorkload, (u64, u64)); 6] = [
+        ("plain rects", plain_rects, (0, 2)),
+        ("a blur group", blur_job, (5, 3)),
+        ("a backdrop blur", backdrop_blur, (3, 3)),
+        ("a shader paint", shader_paint, (2, 3)),
+        ("a shader effect", shader_effect, (5, 3)),
+        ("a static graphic", static_graphic, (2, 3)),
+    ];
+    for (name, workload, cold) in rows {
+        let (mut renderer, errors, primitives) = workload(&fixture);
+
+        let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
+
+        assert_eq!(
+            (steady.bind_groups[0], steady.writes[0]),
+            cold,
+            "{name}: the first frame's bind groups and uniform writes"
+        );
+        let last = FRAMES - 1;
+        assert_eq!(
+            steady.bind_groups[last], 0,
+            "{name}: bind groups made by frame {FRAMES}"
+        );
+        assert!(
+            steady.writes[last] <= 1,
+            "{name}: frame {FRAMES} made {} uniform writes",
+            steady.writes[last]
+        );
+        assert_eq!(errors.get(), 0, "{name}");
+    }
+}
+
+/// The uniforms that stay off the ring are written, and bound through a
+/// bind group of their own, on every frame that uses them, and the frame
+/// counts them. A boundary replayed away from where it was captured binds
+/// an origin override: a `Uniforms` and a `LineAAUniforms` group. Its third
+/// hit in a row promotes it, so that frame also captures its snapshot,
+/// whose pass binds a `Uniforms` and a `LineAAUniforms` group of its own,
+/// and makes the snapshot's texture group. From then on the boundary
+/// composites its snapshot through a `StaticGraphicUniforms` group.
+#[test]
+fn uniforms_off_the_ring_are_counted_every_frame() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    renderer.set_population_budget(Duration::MAX);
+    let id = crate::interaction::ElementId::next_unique();
+    let (primitives, slice) = drifting_rects_boundary(id, 1, None);
+    render_drift_frame(
+        &fixture,
+        &mut renderer,
+        &primitives,
+        std::slice::from_ref(&slice),
+    );
+    let slice = drifted(slice, Transform2D::translate(DRIFT_X, 0.0));
+
+    let mut counts = [(0, 0); 5];
+    for count in &mut counts {
+        let before = renderer.render_work();
+        let rgba = render_drift_frame(
+            &fixture,
+            &mut renderer,
+            &primitives,
+            std::slice::from_ref(&slice),
+        );
+        let after = renderer.render_work();
+        *count = (
+            after.bind_groups_created - before.bind_groups_created,
+            after.uniform_writes - before.uniform_writes,
+        );
+        assert_eq!(drift_spots(&rgba), (Paint::Neither, Paint::Red));
+    }
+
+    assert!(
+        renderer.boundary_raster_cache.contains(id),
+        "the boundary was promoted: without a snapshot the composite rows are vacuous"
+    );
+    assert_eq!(
+        counts,
+        [(2, 2), (2, 2), (5, 4), (1, 1), (1, 1)],
+        "(bind groups, uniform writes) per drifted frame"
+    );
+    assert_eq!(errors.get(), 0);
+}
+
+/// A frame's bind groups and uniform writes reach the process-wide
+/// collector that `FrameMetrics` is read from, each in its own field. A
+/// fresh renderer's first frame of twenty blurred strips makes the uniform
+/// groups and the groups of the scratch textures its blurs sample.
+#[test]
+#[cfg(feature = "metrics")]
+fn a_frame_s_bindings_reach_the_frame_collector() {
+    let Some(fixture) = gpu() else { return };
+    let primitives: Vec<Primitive> = (0..20)
+        .map(|i| {
+            let strip = Rect::from_xywh(20.0, 5.0 * i as f32, 160.0, 4.0);
+            Primitive::blur_group(vec![Primitive::filled_rect(strip, Color::RED)], 2.0)
+        })
+        .collect();
+    // The collector is process-wide and other tests reset it, so a reading
+    // proves the record only when no reset lands between its two reads. A
+    // few attempts, each the first frame of a renderer of its own, find such
+    // a window. Without this frame's record, an attempt passes only if other
+    // tests make at least as many bind groups within it.
+    let recorded = (0..64).any(|_| {
+        let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+        let before = crate::metrics::collect_metrics();
+        render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
+        let after = crate::metrics::collect_metrics();
+        let work = renderer.render_work();
+        assert!(
+            work.bind_groups_created > 20 && work.uniform_writes > 0,
+            "{work:?}"
+        );
+        assert_eq!(errors.get(), 0);
+        after.render_bind_groups_created
+            >= before.render_bind_groups_created + work.bind_groups_created
+            && after.render_uniform_writes >= before.render_uniform_writes + work.uniform_writes
+    });
+    assert!(recorded, "a frame's bindings feed FrameMetrics");
 }

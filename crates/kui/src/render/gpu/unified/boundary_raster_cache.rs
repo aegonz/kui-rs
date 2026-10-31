@@ -670,6 +670,7 @@ impl super::UnifiedRenderer {
 
         // Build the composite texture bind group sampling the snapshot.
         let bind_group = self.build_raster_snapshot_texture_bind_group(&scratch);
+        self.frame_work.bind_groups_created += 1;
 
         // Insert into the cache.
         let snapshot = BoundaryRasterSnapshot {
