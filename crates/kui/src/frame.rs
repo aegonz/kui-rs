@@ -29,7 +29,9 @@ pub const FOREGROUND: ActivityState = ActivityState::ACTIVE;
 /// The frame step applies each item after publish, and each re-arms demand
 /// (rule 2): a lane item marks its target on the window's dirty registry,
 /// whose wake makes the next frame; an accessibility item wakes the window
-/// so that its next step finishes the build.
+/// so that its next step finishes the build. A rebuild or layout outside a
+/// step marks its own lane items as it returns, since no step collects
+/// them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeferredWork {
     /// `target` has `lane`'s work left
@@ -67,6 +69,11 @@ impl FrameWorkBudget {
     /// The step ended: work is unbounded again.
     pub(crate) const fn close(&mut self) {
         self.deadline = None;
+    }
+
+    /// Whether a step is running.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.deadline.is_some()
     }
 
     /// The budget as work reads it.

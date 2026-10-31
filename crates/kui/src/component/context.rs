@@ -381,7 +381,8 @@ impl<'a> BuildContext<'a> {
     /// Defer the rest of this element's `lane` work to a later frame
     /// (FW1'): the frame step marks the element being rebuilt (the
     /// context's current element, which the reconciler sets before every
-    /// `View::rebuild` it drives) on `lane` after publish, which re-arms
+    /// `View::rebuild` it drives) on `lane` after publish, or, outside a
+    /// step, the container marks it as the rebuild returns; either re-arms
     /// demand. A rebuild that applies queued results (task results) applies
     /// what fits and defers the rest on `Lane::Rebuild`. A repeat is
     /// dropped. With no current element (a context outside any rebuild)
@@ -1950,8 +1951,9 @@ impl<'a> LayoutCtx<'a> {
     }
 
     /// Defer the rest of this element's `lane` work to a later frame (FW1'):
-    /// the frame step marks the element on `lane` after publish, which
-    /// re-arms demand. A layout that defers still returns a size within its
+    /// the frame step marks the element on `lane` after publish, or, outside
+    /// a step, the container marks it as the layout returns; either re-arms
+    /// demand. A layout that defers still returns a size within its
     /// constraints. At the container root (no element) it defers nothing.
     ///
     /// Progress contract: an element that defers makes progress in every

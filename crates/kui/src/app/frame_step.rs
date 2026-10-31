@@ -976,7 +976,9 @@ impl FrameStep {
     }
 
     /// Work items deferred since the window opened (FW1'): rebuild and
-    /// layout items, and accessibility builds left over.
+    /// layout items, and accessibility builds left over. Items a rebuild or
+    /// layout outside a step deferred are re-armed by that pass, not by
+    /// the step, and are not counted.
     #[must_use]
     pub const fn deferrals_total(&self) -> u64 {
         self.deferrals_total
