@@ -53,6 +53,7 @@ mod handoff;
 mod info;
 mod latch;
 pub mod link_thread;
+mod outcome;
 pub mod qos;
 mod scheduler;
 mod slot;
@@ -72,6 +73,7 @@ pub use latch::{
     HANDOFF_AND_ACQUIRE, LATCH_RESERVE, MIN_STAGE_COST_SAMPLES, REFERENCE_PERIOD,
     STAGE_COST_WINDOW, StageBudgets, StageCostEstimator, latch_point, latch_reserve,
 };
+pub use outcome::{SlotOutcome, SlotOutcomeCounts};
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, Presented, Produce, SchedulerConfig, SchedulerEvent,
 };
