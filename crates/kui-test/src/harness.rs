@@ -17,7 +17,7 @@ use kui::component::{
 use kui::composites::{GridDiagnosticsSnapshot, GridPosition, TableIndex};
 use kui::environment::Environment;
 use kui::event::WheelSequenceEvent;
-use kui::frame::{ActivityState, FOREGROUND, FrameDemand, FrameInfo, FrameKind, SlotIndex};
+use kui::frame::{ActivityState, FOREGROUND, FrameDemand, FrameInfo, FrameKind, Lane, SlotIndex};
 use kui::input::CursorStyle;
 use kui::interaction::ElementId;
 use kui::layout::{
@@ -64,15 +64,14 @@ pub struct RealizedGridCell {
 /// state, so tests can chain assertions without explicit `pump` calls in
 /// between.
 pub struct Harness {
-    container: ViewContainer,
+    /// What runs the harness's frames. Declared first, so the container
+    /// drops before the runtime it spawns on.
+    core: Core,
     /// Tokio runtime plus wake slot. The harness uses it to advance
     /// tokio's paused clock (`advance_time`) so production-spawned
     /// `tokio::time::sleep` futures (tooltip delay, scrollbar idle fade,
     /// caret-blink wake schedule) wake at the right virtual time.
     runtime: TestRuntime,
-    fake_clock: FakeAnimationClock,
-    /// Slot counter for the `FrameInfo` each pump fires.
-    frame_slot: u64,
     /// Frames rendered so far: one per pump, whichever method ran it, and
     /// one per render outside a pump (`Self::frames_rendered`).
     frames_rendered: u64,
@@ -83,8 +82,10 @@ pub struct Harness {
     timestamps: TimestampCursor,
     /// Live [`DirtyObserver`] accumulator buffers. Held weakly so a
     /// dropped observer is garbage-collected at the next pump without
-    /// needing explicit cleanup from the test.
-    dirty_observers: Vec<Weak<Mutex<FxHashSet<ElementId>>>>,
+    /// needing explicit cleanup from the test. Shared with the frame
+    /// loop's rebuild observer, which feeds it before each produced
+    /// frame's rebuild.
+    dirty_observers: Arc<DirtyObserverList>,
     /// Configured scale factor. Set via [`HarnessBuilder::scale_factor`],
     /// defaults to 1.0. Consumed by pixel rendering to size the
     /// physical-pixel target texture.
@@ -119,6 +120,55 @@ pub struct Harness {
     /// [`Self::dispatch_log`] / [`Self::assert_received`] and clear via
     /// [`Self::clear_dispatch_log`].
     dispatch_recorder: Arc<Mutex<DispatchRecorder>>,
+}
+
+/// What runs a harness's frames (test-spine map D2 (a)).
+enum Core {
+    /// V1's hand-mirrored pump (`HarnessBuilder::legacy_pump`), kept while
+    /// the suites migrate (test-harness plan, decision 5). HA6 deletes it.
+    Legacy(Box<LegacyCore>),
+}
+
+/// The legacy pump's state.
+struct LegacyCore {
+    container: ViewContainer,
+    fake_clock: FakeAnimationClock,
+    /// Slot counter for the `FrameInfo` each legacy pump fires.
+    frame_slot: u64,
+}
+
+/// The accumulator buffers of the live [`DirtyObserver`]s, held weakly.
+type DirtyObserverList = Mutex<Vec<Weak<Mutex<FxHashSet<ElementId>>>>>;
+
+/// Union the registry's dirty set into every live `DirtyObserver` and drop
+/// the observers a test has dropped. Runs just before a frame's rebuild
+/// drains the registry.
+fn feed_observers(observers: &DirtyObserverList, registry: &DirtyRegistry) {
+    let mut observers = observers.lock().expect("DirtyObserver list mutex poisoned");
+    if observers.is_empty() {
+        return;
+    }
+    let snap = registry.snapshot();
+    observers.retain(|weak| {
+        weak.upgrade().is_some_and(|buf| {
+            buf.lock()
+                .expect("DirtyObserver mutex poisoned")
+                .extend(snap.iter().copied());
+            true
+        })
+    });
+}
+
+/// Move tokio's paused clock by `dt` and run what that wakes, as V1's
+/// `advance_time` did: tasks spawned by the last input register their
+/// timers first, then the timers due by the new instant run, then their
+/// side effects (dirty marks, frame requests) settle.
+fn advance_tokio(runtime: &tokio::runtime::Runtime, dt: Duration) {
+    runtime.block_on(async {
+        tokio::task::yield_now().await;
+        tokio::time::advance(dt).await;
+        tokio::task::yield_now().await;
+    });
 }
 
 /// Builder for [`Harness`] letting tests customize size, scale factor,
@@ -292,18 +342,31 @@ impl HarnessBuilder {
 
         let start = self.clock_start.unwrap_or_else(Instant::now);
         let fake_clock = FakeAnimationClock::new(start);
-        let timestamps = TimestampCursor::new(start);
+        let mut timestamps = TimestampCursor::new(start);
 
-        let mut harness = Harness {
+        container.resize(self.size);
+        container.set_animation_time(start);
+        // Mirror production: real winit windows receive `Focused(true)`
+        // immediately after `window.set_visible(true)`. Without this,
+        // keyboard input is gated and click activation is partly stubbed,
+        // forcing every caller to dispatch `WindowFocusGained` by hand.
+        let focus_ts = timestamps.next();
+        container.handle_input_outcome(InputEvent::WindowFocusGained {
+            timestamp: focus_ts,
+        });
+        let core = Core::Legacy(Box::new(LegacyCore {
             container,
-            runtime,
             fake_clock,
             frame_slot: 0,
+        }));
+        Harness {
+            core,
+            runtime,
             frames_rendered: 0,
             activity: FOREGROUND,
             last_fired_lanes: FrameDemand::EMPTY,
             timestamps,
-            dirty_observers: Vec::new(),
+            dirty_observers: Arc::default(),
             scale_factor,
             deterministic_text_system,
             #[cfg(feature = "pixels")]
@@ -311,20 +374,7 @@ impl HarnessBuilder {
             shader_registry: self.shader_registry,
             _overflow_sink_guard: overflow_sink_guard,
             dispatch_recorder,
-        };
-        harness.container.resize(self.size);
-        harness.container.set_animation_time(start);
-        // Mirror production: real winit windows receive `Focused(true)`
-        // immediately after `window.set_visible(true)`. Without this,
-        // keyboard input is gated and click activation is partly stubbed,
-        // forcing every caller to dispatch `WindowFocusGained` by hand.
-        let focus_ts = harness.timestamps.next();
-        harness
-            .container
-            .handle_input_outcome(InputEvent::WindowFocusGained {
-                timestamp: focus_ts,
-            });
-        harness
+        }
     }
 }
 
@@ -345,7 +395,7 @@ impl Harness {
     /// Resize the viewport. Triggers a rebuild on size-class changes and a
     /// layout pass on every change.
     pub fn resize(&mut self, width: f32, height: f32) {
-        self.container.resize(Size::new(width, height));
+        self.container_mut().resize(Size::new(width, height));
     }
 
     /// Drain and return every layout-overflow event recorded on the
@@ -431,7 +481,7 @@ impl Harness {
     ///
     /// The split mirrors `app::window_task`'s production phase boundaries.
     pub fn pump_timed(&mut self) -> PumpTiming {
-        self.pump_frame(|_| ()).0
+        self.legacy_frame(|_| ()).0
     }
 
     /// Same work as [`Self::pump`], and hands the frame this pump rendered
@@ -446,26 +496,27 @@ impl Harness {
         &mut self,
         inspect: impl FnOnce(kui::render::RecordedPrimitives<'_>) -> R,
     ) -> R {
-        self.pump_frame(inspect).1
+        self.legacy_frame(inspect).1
     }
 
-    fn pump_frame<R>(
+    fn legacy_frame<R>(
         &mut self,
         inspect: impl FnOnce(kui::render::RecordedPrimitives<'_>) -> R,
     ) -> (PumpTiming, R) {
+        let Core::Legacy(core) = &mut self.core;
         // Enter the tokio runtime so any spawn from an element lifecycle
         // callback (mount/unmount/animation tick) finds an ambient
         // context. Mirrors production, where the scheduler frame loop is
         // already inside the runtime.
         let _runtime_guard = self.runtime.runtime.enter();
-        let now = self.fake_clock.now();
-        self.container.set_animation_time(now);
-        let scheduler = Arc::clone(self.container.scheduler());
+        let now = core.fake_clock.now();
+        core.container.set_animation_time(now);
+        let scheduler = Arc::clone(core.container.scheduler());
         // The binding no longer holds a period (KUI v2 V1): the headless
         // harness keeps the 60 Hz slot it has always used.
         let period = HARNESS_FRAME_PERIOD;
         let info = FrameInfo {
-            slot: SlotIndex(self.frame_slot),
+            slot: SlotIndex(core.frame_slot),
             begin: now,
             now,
             target: now + period,
@@ -474,7 +525,7 @@ impl Harness {
             native_period: period,
             kind: FrameKind::Animation,
         };
-        self.frame_slot = self.frame_slot.wrapping_add(1);
+        core.frame_slot = core.frame_slot.wrapping_add(1);
         self.frames_rendered += 1;
         // The binding marks every fired target on the container's registry.
         let fired = scheduler.fire(&info, &self.activity);
@@ -483,8 +534,8 @@ impl Harness {
         let rebuild_start = Instant::now();
         // Every frame, as production `FrameStep::rebuild_layout_and_accessibility`
         // does: `rebuild` decides itself whether there is anything to reconcile.
-        self.feed_dirty_observers();
-        let tree_or_overlay_changed = self.container.rebuild();
+        feed_observers(&self.dirty_observers, &core.container.dirty_registry());
+        let tree_or_overlay_changed = core.container.rebuild();
         let rebuild = rebuild_start.elapsed();
         // Always run layout — `ViewContainer::layout` is the only path
         // that prunes completed exit transitions, and it short-circuits
@@ -492,16 +543,16 @@ impl Harness {
         // `FrameStep::run` already calls `layout()` every
         // frame for the same reason.
         let layout_start = Instant::now();
-        self.container.layout();
+        core.container.layout();
         let layout = layout_start.elapsed();
-        let _ = self
+        let _ = core
             .container
             .accessibility_tree_update_if_changed(tree_or_overlay_changed);
         // Render too so paint-only invalidations and retained primitive
         // updates are exercised before the frame is closed, matching the
         // production phase order.
         let render_start = Instant::now();
-        let recorded = self.container.render_recorded();
+        let recorded = core.container.render_recorded();
         let render = render_start.elapsed();
         let inspected = inspect(recorded);
         (
@@ -512,27 +563,6 @@ impl Harness {
             },
             inspected,
         )
-    }
-
-    /// Snapshot the current dirty set into every live observer's
-    /// accumulator. Called just before `rebuild` drains the registry so
-    /// each observer keeps a historical record across pump cycles.
-    /// Drops weak references whose strong handle has expired.
-    fn feed_dirty_observers(&mut self) {
-        if self.dirty_observers.is_empty() {
-            return;
-        }
-        let snap = self.container.dirty_registry().snapshot();
-        self.dirty_observers.retain(|weak| {
-            if let Some(buf) = weak.upgrade() {
-                buf.lock()
-                    .expect("DirtyObserver mutex poisoned")
-                    .extend(snap.iter().copied());
-                true
-            } else {
-                false
-            }
-        });
     }
 
     /// Run `pump` repeatedly until the container is fully quiescent or a
@@ -551,10 +581,10 @@ impl Harness {
         const MAX_ITERATIONS: u32 = 256;
         let mut iterations = 0_u32;
         loop {
-            let registry_dirty = self.container.dirty_registry().has_dirty();
-            let needs_rebuild = self.container.needs_rebuild();
-            let needs_layout = self.container.needs_layout();
-            let finite = self.container.scheduler().registration_stats().finite > 0;
+            let registry_dirty = self.container().dirty_registry().has_dirty();
+            let needs_rebuild = self.container().needs_rebuild();
+            let needs_layout = self.container().needs_layout();
+            let finite = self.container().scheduler().registration_stats().finite > 0;
             let needs_work = needs_rebuild || needs_layout || registry_dirty || finite;
             if !needs_work {
                 break;
@@ -563,7 +593,7 @@ impl Harness {
             self.pump();
             iterations += 1;
             if iterations >= MAX_ITERATIONS {
-                let stats = self.container.scheduler().registration_stats();
+                let stats = self.container().scheduler().registration_stats();
                 panic!(
                     "kui-test: pump_until_idle did not converge after {MAX_ITERATIONS} iterations; \
                      last predicates: needs_rebuild={needs_rebuild} needs_layout={needs_layout} \
@@ -601,7 +631,7 @@ impl Harness {
     /// primitive list.
     pub fn render(&mut self) -> Vec<kui::render::Primitive> {
         self.frames_rendered += 1;
-        self.container.render().to_vec()
+        self.container_mut().render().to_vec()
     }
 
     /// Render the current frame and return owned copies of the
@@ -622,7 +652,7 @@ impl Harness {
         Vec<kui::render::BoundarySlice>,
     ) {
         self.frames_rendered += 1;
-        let recorded = self.container.render_recorded();
+        let recorded = self.container_mut().render_recorded();
         (
             recorded.primitives().to_vec(),
             recorded.ids().to_vec(),
@@ -682,7 +712,7 @@ impl Harness {
     pub fn render_to_image_with_timing(
         &mut self,
     ) -> (image::RgbaImage, crate::pixels::RenderTiming) {
-        let logical = self.container.size();
+        let logical = self.container().size();
         let scale = self.scale_factor;
         // Capture `RecordedPrimitives` so we can thread both the
         // primitive stream AND the boundary-slice annotations through
@@ -694,7 +724,7 @@ impl Harness {
         // on these annotations.
         self.frames_rendered += 1;
         let (primitives, boundary_slices) = {
-            let recorded = self.container.render_recorded();
+            let recorded = self.container_mut().render_recorded();
             (
                 recorded.primitives().to_vec(),
                 recorded.boundary_slices().to_vec(),
@@ -729,7 +759,7 @@ impl Harness {
         // synthetic event drives a rebuild → unmount path that spawns
         // cleanup tasks.
         let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container.handle_input_outcome(event);
+        let outcome = self.container_mut().handle_input_outcome(event);
         self.pump_until_idle();
         outcome
     }
@@ -740,14 +770,14 @@ impl Harness {
     /// every rendered frame to its damage check.
     pub fn dispatch_unpumped(&mut self, event: InputEvent) -> EventOutcome {
         let _runtime_guard = self.runtime.runtime.enter();
-        self.container.handle_input_outcome(event)
+        self.container_mut().handle_input_outcome(event)
     }
 
     /// Pointer-signal (wheel / precision-scroll) counterpart to
     /// [`Self::dispatch_unpumped`]: dispatch and run no frame.
     pub fn dispatch_pointer_signal_unpumped(&mut self, event: PointerSignalEvent) -> EventOutcome {
         let _runtime_guard = self.runtime.runtime.enter();
-        self.container.handle_pointer_signal_input(event)
+        self.container_mut().handle_pointer_signal_input(event)
     }
 
     /// Frames this harness has rendered: one per pump, whichever method
@@ -769,8 +799,9 @@ impl Harness {
     /// `pump_until_idle` would never converge. The caller drives
     /// subsequent frames explicitly via [`Self::pump`].
     pub fn dispatch_settle_once(&mut self, event: InputEvent) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container.handle_input_outcome(event);
+        let handle = self.runtime.runtime.handle().clone();
+        let _runtime_guard = handle.enter();
+        let outcome = self.container_mut().handle_input_outcome(event);
         drop(_runtime_guard);
         self.pump();
         outcome
@@ -783,8 +814,9 @@ impl Harness {
         &mut self,
         event: PointerSignalEvent,
     ) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container.handle_pointer_signal_input(event);
+        let handle = self.runtime.runtime.handle().clone();
+        let _runtime_guard = handle.enter();
+        let outcome = self.container_mut().handle_pointer_signal_input(event);
         drop(_runtime_guard);
         self.pump();
         outcome
@@ -797,8 +829,9 @@ impl Harness {
         &mut self,
         event: PointerGestureEvent,
     ) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container.handle_pointer_gesture_input(event);
+        let handle = self.runtime.runtime.handle().clone();
+        let _runtime_guard = handle.enter();
+        let outcome = self.container_mut().handle_pointer_gesture_input(event);
         drop(_runtime_guard);
         self.pump();
         outcome
@@ -811,8 +844,9 @@ impl Harness {
         &mut self,
         event: WheelSequenceEvent,
     ) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container.handle_wheel_sequence_input(event);
+        let handle = self.runtime.runtime.handle().clone();
+        let _runtime_guard = handle.enter();
+        let outcome = self.container_mut().handle_wheel_sequence_input(event);
         drop(_runtime_guard);
         self.pump();
         outcome
@@ -825,7 +859,7 @@ impl Harness {
     /// until idle so the next assertion observes the post-event state.
     pub fn dispatch_pointer_signal(&mut self, event: PointerSignalEvent) -> EventOutcome {
         let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container.handle_pointer_signal_input(event);
+        let outcome = self.container_mut().handle_pointer_signal_input(event);
         self.pump_until_idle();
         outcome
     }
@@ -837,14 +871,14 @@ impl Harness {
     /// until idle so the next assertion observes the post-event state.
     pub fn dispatch_pointer_gesture(&mut self, event: PointerGestureEvent) -> EventOutcome {
         let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container.handle_pointer_gesture_input(event);
+        let outcome = self.container_mut().handle_pointer_gesture_input(event);
         self.pump_until_idle();
         outcome
     }
 
     /// `ElementId` of the currently focused element, if any.
     pub fn focused(&self) -> Option<ElementId> {
-        self.container.focused_element().map(|f| f.element_id)
+        self.container().focused_element().map(|f| f.element_id)
     }
 
     /// Number of times the container's `rebuild_spatial_index`
@@ -857,7 +891,7 @@ impl Harness {
     /// `#[cfg]`-gated to `test`/`test-introspection` builds.
     #[must_use]
     pub fn spatial_index_rebuild_invocations(&self) -> u64 {
-        self.container.spatial_index_rebuild_invocations()
+        self.container().spatial_index_rebuild_invocations()
     }
 
     /// Number of times the container's `rebuild_spatial_index` actually
@@ -871,7 +905,7 @@ impl Harness {
     /// `#[cfg]`-gated to `test`/`test-introspection` builds.
     #[must_use]
     pub fn spatial_index_bulk_rebuilds(&self) -> u64 {
-        self.container.spatial_index_bulk_rebuilds()
+        self.container().spatial_index_bulk_rebuilds()
     }
 
     /// Number of times the reconciler's dirty-path index actually
@@ -885,7 +919,9 @@ impl Harness {
     /// `#[cfg]`-gated to `test`/`test-introspection` builds.
     #[must_use]
     pub fn dirty_path_rebuild_invocations(&self) -> u64 {
-        self.container.reconciler().dirty_path_rebuild_invocations()
+        self.container()
+            .reconciler()
+            .dirty_path_rebuild_invocations()
     }
 
     /// Total tree nodes visited by paint-only marking (audit I2): the
@@ -897,7 +933,7 @@ impl Harness {
     /// [`Self::dirty_path_rebuild_invocations`].
     #[must_use]
     pub fn paint_mark_visits(&self) -> u64 {
-        self.container.reconciler().paint_mark_visits()
+        self.container().reconciler().paint_mark_visits()
     }
 
     /// Total tree nodes visited by the post-render paint-flag clear
@@ -909,7 +945,7 @@ impl Harness {
     /// [`Self::dirty_path_rebuild_invocations`].
     #[must_use]
     pub fn paint_clear_visits(&self) -> u64 {
-        self.container.reconciler().paint_clear_visits()
+        self.container().reconciler().paint_clear_visits()
     }
 
     /// Read the reconciler's current *topology* version. Advances on
@@ -921,7 +957,7 @@ impl Harness {
     /// per-tick content rewrites leave the topology-keyed caches hot.
     #[must_use]
     pub fn structural_version(&self) -> u64 {
-        self.container.reconciler().structural_version()
+        self.container().reconciler().structural_version()
     }
 
     /// Read the reconciler's current *content* version. Advances on
@@ -929,7 +965,7 @@ impl Harness {
     /// [`Self::structural_version`]. See ADR-021.
     #[must_use]
     pub fn content_version(&self) -> u64 {
-        self.container.reconciler().content_version()
+        self.container().reconciler().content_version()
     }
 
     /// Number of layout passes that discarded the incremental owner cache and
@@ -937,45 +973,47 @@ impl Harness {
     /// leave this counter pinned; structural mutations intentionally advance it.
     #[must_use]
     pub fn full_relayout_passes(&self) -> u64 {
-        self.container.full_relayout_passes()
+        self.container().full_relayout_passes()
     }
 
     /// Read-only access to the underlying dirty registry. Useful for
     /// building a [`crate::DirtyObserver`] over the same registry.
     pub fn dirty_registry(&self) -> Arc<DirtyRegistry> {
-        self.container.dirty_registry()
+        self.container().dirty_registry()
     }
 
     /// Whether `id` is rebuild-dirty, without consuming the mark.
     #[must_use]
     pub fn is_rebuild_dirty(&self, id: ElementId) -> bool {
-        self.container.dirty_registry().is_dirty(id)
+        self.container().dirty_registry().is_dirty(id)
     }
 
     /// Whether `id` is paint-only dirty, without consuming the mark.
     #[must_use]
     pub fn is_paint_dirty(&self, id: ElementId) -> bool {
-        self.container.dirty_registry().is_paint_only(id)
+        self.container().dirty_registry().is_paint_only(id)
     }
 
     /// Whether `id` has attributed layout work, without consuming it.
     #[must_use]
     pub fn is_layout_changed(&self, id: ElementId) -> bool {
-        self.container.dirty_registry().is_layout_changed(id)
+        self.container().dirty_registry().is_layout_changed(id)
     }
 
     /// Whether `id` has semantic-only work, without consuming it.
     #[must_use]
     pub fn is_accessibility_dirty(&self, id: ElementId) -> bool {
-        self.container.dirty_registry().is_accessibility_changed(id)
+        self.container()
+            .dirty_registry()
+            .is_accessibility_changed(id)
     }
 
     /// Whether the container or any dirty-registry lane has pending work.
     #[must_use]
     pub fn has_any_pending_dirty_work(&self) -> bool {
-        let registry = self.container.dirty_registry();
-        self.container.needs_rebuild()
-            || self.container.needs_layout()
+        let registry = self.container().dirty_registry();
+        self.container().needs_rebuild()
+            || self.container().needs_layout()
             || registry.has_dirty()
             || registry.has_layout_changed()
     }
@@ -991,7 +1029,10 @@ impl Harness {
     /// the test drops them — no explicit cleanup needed.
     pub fn observe_dirty(&mut self) -> DirtyObserver {
         let buf = Arc::new(Mutex::new(FxHashSet::default()));
-        self.dirty_observers.push(Arc::downgrade(&buf));
+        self.dirty_observers
+            .lock()
+            .expect("DirtyObserver list mutex poisoned")
+            .push(Arc::downgrade(&buf));
         DirtyObserver { accumulated: buf }
     }
 
@@ -1024,7 +1065,7 @@ impl Harness {
     /// (cursor-flicker regressions).
     #[must_use]
     pub fn current_cursor(&self) -> CursorStyle {
-        self.container.interaction_state().current_cursor()
+        self.container().interaction_state().current_cursor()
     }
 
     /// The element id the container currently considers hovered, if any.
@@ -1032,7 +1073,7 @@ impl Harness {
     /// [`Self::current_cursor`] for hover-stability assertions.
     #[must_use]
     pub fn hovered(&self) -> Option<ElementId> {
-        self.container.interaction_state().hovered()
+        self.container().interaction_state().hovered()
     }
 
     /// Drop every record accumulated by the dispatch-channel observer.
@@ -1093,18 +1134,18 @@ impl Harness {
     /// Read-only access to the container's environment (theme, registered
     /// services, viewport metrics, etc.).
     pub fn environment(&self) -> &Environment {
-        self.container.environment()
+        self.container().environment()
     }
 
     /// Access to the container's scheduler binding. Tests read
     /// `registration_stats()` and `next_wake()` here.
     pub fn scheduler(&self) -> &std::sync::Arc<kui::scheduler::SchedulerBinding> {
-        self.container.scheduler()
+        self.container().scheduler()
     }
 
     /// The window's frame registrations, grouped by what they do next.
     pub fn registration_stats(&self) -> RegistrationStats {
-        self.container.scheduler().registration_stats()
+        self.container().scheduler().registration_stats()
     }
 
     /// The lanes that fired in the most recent pump.
@@ -1131,24 +1172,21 @@ impl Harness {
     /// point, so the side effects of those sleeps (atomic stores,
     /// `request_frame` wakes) are observable to the next `pump`.
     pub fn advance_time(&mut self, dt: Duration) {
-        self.fake_clock.advance(dt);
-        self.container.set_animation_time(self.fake_clock.now());
-        self.runtime.runtime.block_on(async {
-            // Let tasks spawned by the preceding synthetic input register
-            // their timers at the current virtual instant before time moves.
-            tokio::task::yield_now().await;
-            tokio::time::advance(dt).await;
-            // Drain the timer side effects made ready at the new instant
-            // (dirty marks, overlay-sync requests, scheduled-frame pings).
-            tokio::task::yield_now().await;
-        });
+        match &mut self.core {
+            Core::Legacy(core) => {
+                core.fake_clock.advance(dt);
+                let now = core.fake_clock.now();
+                core.container.set_animation_time(now);
+            }
+        }
+        advance_tokio(&self.runtime.runtime, dt);
     }
 
     /// Bounds of an element in window coordinates after the most recent
     /// layout pass, if available. Returns `None` for elements not present
     /// in the current frame.
     pub fn bounds_of(&self, id: ElementId) -> Option<Rect> {
-        self.container.element_bounds(id)
+        self.container().element_bounds(id)
     }
 
     /// Return the single root grid's retained cells sorted by `(row, col)`.
@@ -1156,7 +1194,7 @@ impl Harness {
     /// Panics with the exact discovered count unless the tree contains one
     /// [`kui::composites::VirtualGridElement`].
     pub fn realized_grid_cells(&self) -> Vec<RealizedGridCell> {
-        self.container
+        self.container()
             .realized_virtual_grid_cells()
             .into_iter()
             .map(|cell| RealizedGridCell {
@@ -1171,7 +1209,7 @@ impl Harness {
     /// label. Duplicate labels are rejected so assertions cannot alias cells.
     pub fn realized_grid_cells_by_identity(&self) -> FxHashMap<String, RealizedGridCell> {
         let mut cells = FxHashMap::default();
-        for cell in self.container.realized_virtual_grid_cells() {
+        for cell in self.container().realized_virtual_grid_cells() {
             let snapshot = RealizedGridCell {
                 row: cell.row,
                 col: cell.col,
@@ -1191,20 +1229,20 @@ impl Harness {
     /// Read one side-effect-free atomic diagnostics snapshot from the single
     /// root grid.
     pub fn virtual_grid_diagnostics(&self) -> GridDiagnosticsSnapshot {
-        self.container.virtual_grid_diagnostics()
+        self.container().virtual_grid_diagnostics()
     }
 
     /// Move the single root grid to an exact anchored logical position without
     /// dirtying the declarative root factory.
     pub fn set_grid_position(&mut self, position: GridPosition) {
-        self.container.set_root_grid_position(position);
+        self.container_mut().set_root_grid_position(position);
     }
 
     /// Build an [`accesskit::TreeUpdate`] for the current frame. Used by the
     /// query helpers and available to tests that need to inspect the raw
     /// accessibility tree.
     pub fn accessibility_tree(&self) -> accesskit::TreeUpdate {
-        self.container.accessibility_tree_update()
+        self.container().accessibility_tree_update()
     }
 
     /// Resolve a [`crate::Query`] over the current accessibility tree. The
@@ -1265,7 +1303,7 @@ impl Harness {
     pub fn find_by_key(&self, key: impl Into<kui::component::Key>) -> crate::query::ElementHandle {
         let key = key.into();
         let hash = key.hash_to_u64();
-        match self.container.find_element_by_key_hash(hash) {
+        match self.container().find_element_by_key_hash(hash) {
             Some((id, bounds)) => crate::query::ElementHandle {
                 id: Some(id),
                 role: kui::accessibility::AccessibilityRole::Generic,
@@ -1289,7 +1327,9 @@ impl Harness {
         key: impl Into<kui::component::Key>,
     ) -> Option<crate::query::ElementHandle> {
         let key = key.into();
-        let (id, bounds) = self.container.find_element_by_key_hash(key.hash_to_u64())?;
+        let (id, bounds) = self
+            .container()
+            .find_element_by_key_hash(key.hash_to_u64())?;
         Some(crate::query::ElementHandle {
             id: Some(id),
             role: kui::accessibility::AccessibilityRole::Generic,
@@ -1305,15 +1345,40 @@ impl Harness {
         self.timestamps.next()
     }
 
+    /// The window's container: queries and test hooks.
+    #[must_use]
+    pub fn container(&self) -> &ViewContainer {
+        match &self.core {
+            Core::Legacy(core) => &core.container,
+        }
+    }
+
     /// Mutable access to the underlying container, used by input helpers
-    /// that need to call `handle_input_outcome` directly while routing
-    /// through the harness's timestamp cursor.
+    /// and by tests that drive devtools or set container state directly.
     ///
-    /// Public so out-of-crate integration tests (notably the devtools
-    /// executor tests in `tests/`) can drive `kui::devtools::execute`
-    /// against the live container the harness owns.
+    /// On the frame loop, a change made here that needs a frame must also
+    /// ask for one ([`Self::request_frame`]), as app code must: the loop
+    /// sees only what a window would see.
     pub fn container_mut(&mut self) -> &mut ViewContainer {
-        &mut self.container
+        match &mut self.core {
+            Core::Legacy(core) => &mut core.container,
+        }
+    }
+
+    /// The harness clock's reading: the loop clock on the frame loop, the
+    /// fake animation clock on the legacy pump.
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        match &self.core {
+            Core::Legacy(core) => core.fake_clock.now(),
+        }
+    }
+
+    /// Ask for a frame that does `lane`'s work, as app code does
+    /// (`SchedulerBinding::request_frame`): content demand, which waits for
+    /// L(k) of the next free slot.
+    pub fn request_frame(&self, lane: Lane) {
+        self.scheduler().request_frame(lane);
     }
 
     /// Clone the tokio runtime handle. Used by input helpers that need
@@ -1407,9 +1472,12 @@ impl Drop for Harness {
         // `container` before `runtime`, but the spawn-on-unmount tasks
         // queued during that drop have no chance to execute before the
         // runtime is torn down — they would be aborted on first poll.
-        let _runtime_guard = self.runtime.runtime.enter();
-        self.container.clear_root();
-        let counter = self.container.runtime_context().clone();
+        // A cloned handle: the guard must not borrow `self` while the
+        // container is borrowed mutably below.
+        let handle = self.runtime.runtime.handle().clone();
+        let _runtime_guard = handle.enter();
+        self.container_mut().clear_root();
+        let counter = self.container().runtime_context().clone();
         let mut pending_after_drain = 0usize;
         self.runtime.runtime.block_on(async {
             // Baseline yields cover bare/`runtime.spawn` cleanup that
