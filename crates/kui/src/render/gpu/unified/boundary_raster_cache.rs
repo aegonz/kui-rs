@@ -752,7 +752,8 @@ impl super::UnifiedRenderer {
     ///
     /// `is_opaque` selects the B.5.3 pipeline variant (see
     /// [`super::pipeline_variant`]) so the snapshot is rendered the
-    /// same way as the live main-pass dispatch.
+    /// same way as the live main-pass dispatch. The uniform groups bind
+    /// their own arena slices, so they bind at dynamic offset 0.
     fn bind_capture_pass_pipeline(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -768,7 +769,7 @@ impl super::UnifiedRenderer {
                     &self.pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.unified_bg, &[]);
+                pass.set_bind_group(0, &uniforms.unified_bg, &[0]);
                 pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 pass.set_vertex_buffer(0, self.boundary_buffers.unified.buffer.slice(..));
             }
@@ -779,7 +780,7 @@ impl super::UnifiedRenderer {
                     &self.rounded_rect_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.unified_bg, &[]);
+                pass.set_bind_group(0, &uniforms.unified_bg, &[0]);
                 pass.set_vertex_buffer(0, self.boundary_buffers.rounded_rect.buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -789,7 +790,7 @@ impl super::UnifiedRenderer {
                     &self.line_aa_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.line_aa_bg, &[]);
+                pass.set_bind_group(0, &uniforms.line_aa_bg, &[0]);
                 pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.boundary_buffers.line_aa.buffer.slice(..));
             }
@@ -800,7 +801,7 @@ impl super::UnifiedRenderer {
                     &self.path_aa_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.unified_bg, &[]);
+                pass.set_bind_group(0, &uniforms.unified_bg, &[0]);
                 pass.set_vertex_buffer(0, self.boundary_buffers.path_aa.buffer.slice(..));
             }
         }
