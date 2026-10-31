@@ -381,12 +381,14 @@ impl<'a> BuildContext<'a> {
     /// Defer the rest of this element's `lane` work to a later frame
     /// (FW1'): the frame step marks the element being rebuilt (the
     /// context's current element, which the reconciler sets before every
-    /// `View::rebuild` it drives) on `lane` after publish, or, outside a
-    /// step, the container marks it as the rebuild returns; either re-arms
-    /// demand. A rebuild that applies queued results (task results) applies
-    /// what fits and defers the rest on `Lane::Rebuild`. A repeat is
-    /// dropped. With no current element (a context outside any rebuild)
-    /// nothing is deferred, and a warning is logged.
+    /// `View::rebuild` it drives) on `lane` after publish. Outside a step
+    /// the container marks it as the pass that drove the rebuild returns:
+    /// `ViewContainer::rebuild`, or `ViewContainer::layout` for an anchored
+    /// overlay its layout refreshes. Either re-arms demand. A rebuild that
+    /// applies queued results (task results) applies what fits and defers
+    /// the rest on `Lane::Rebuild`. A repeat is dropped. With no current
+    /// element (a context outside any rebuild) nothing is deferred, and a
+    /// warning is logged.
     ///
     /// Progress contract: a view that defers makes progress in every frame
     /// it runs. Apply one unit, then check [`Self::budget`] before each
