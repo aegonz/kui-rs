@@ -1482,6 +1482,16 @@ impl WindowSurface {
         self.renderer.note_skipped_frame(boundary_slices);
     }
 
+    /// Take the renderer's skipped-primitive flag.
+    pub(crate) fn take_skipped_primitive(&mut self) -> bool {
+        self.renderer.take_skipped_primitive()
+    }
+
+    /// Install the window's Paint-frame request on the renderer.
+    pub(crate) fn set_repaint(&mut self, repaint: crate::render::Repaint) {
+        self.renderer.set_repaint(repaint);
+    }
+
     /// Submit a frame's commands, present it, and build its outcome; both
     /// frame paths end here. The submit-return instant is read for G-time
     /// before the present and the sentinel is committed after it, so the

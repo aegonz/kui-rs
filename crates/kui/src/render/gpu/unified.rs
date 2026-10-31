@@ -28,6 +28,8 @@ use crate::graphic::{GraphicFit, GraphicQuality};
 use crate::layout::{EdgeInsets, Rect, Size, Transform2D};
 use crate::text::{GlyphRasterCache, RasterizedGlyph, ShapedTextCache, TextSystem};
 
+use self::pipeline_variant::PipelineVariant;
+use self::pipelines::PipelineKind;
 use super::types::{LineAAVertex, PathAAVertex, RoundedRectVertex, UnifiedVertex};
 use super::unified_atlas::{AtlasGlyph, UnifiedAtlas};
 use crate::render::{GroupEffect, Primitive, ShaderId, StaticGraphicPrimitive};
@@ -131,38 +133,31 @@ impl RasterizationPolicy {
     }
 }
 
-/// Tag for which pipeline is currently bound on the main render pass,
-/// so we don't redundantly re-bind state across consecutive batches of
-/// the same kind.
+/// Tag for which pipeline is bound on a render pass, so consecutive
+/// batches on the same pipeline do not bind it again.
 ///
-/// Each shape pipeline tracks the bound *variant* (B.5.3 / C.1.2.5):
-/// opaque, translucent, and depth-noop are physically distinct
-/// `RenderPipeline`s (different blend + depth-write + depth-compare),
-/// so consecutive batches with the same shape but different variant
-/// must rebind. The `Composite` pipelines (blur composite, shader
-/// paint, etc.) don't have variants and are tagged once.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PipelineKind {
-    Unified { variant: GeometryPipelineVariant },
-    RoundedRect { variant: GeometryPipelineVariant },
-    LineAA { variant: GeometryPipelineVariant },
-    PathAA { variant: GeometryPipelineVariant },
-    Composite,
+/// Opaque, translucent and depth-noop are distinct `RenderPipeline`s
+/// (different blend, depth write and depth compare; B.5.3 / C.1.2.5), so
+/// the variant is part of the tag. Composite quads name their real kind
+/// and variant; no composite tag equals a geometry tag, so the geometry
+/// batch after a composite binds its pipeline again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoundPipeline {
+    kind: PipelineKind,
+    variant: PipelineVariant,
 }
 
-/// Compact identifier for which of the three v2 pipeline variants
-/// (Translucent / Opaque / DepthNoop) is currently bound for a given
-/// geometry tier. Mirrors [`pipeline_variant::PipelineVariant`]; the
-/// pre-C.3.3 legacy v1 pipeline family was removed when the dual
-/// dispatch paths collapsed into the v2-only path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GeometryPipelineVariant {
-    Translucent,
-    Opaque,
-    /// Phase C.1.2.5: boundary-slice replay variant. Bound for cached
-    /// `DrawBatch::BoundaryGeometry` replays AND the snapshot path's
-    /// just-tessellated `DrawBatch::Geometry` batches under v2.
-    DepthNoop,
+impl BoundPipeline {
+    /// The tag of a geometry tier's pipeline in `variant`.
+    const fn geometry(pipeline: support::GeometryPipeline, variant: PipelineVariant) -> Self {
+        let kind = match pipeline {
+            support::GeometryPipeline::Unified => PipelineKind::Unified,
+            support::GeometryPipeline::RoundedRect => PipelineKind::RoundedRect,
+            support::GeometryPipeline::LineAA => PipelineKind::LineAA,
+            support::GeometryPipeline::PathAA => PipelineKind::PathAA,
+        };
+        Self { kind, variant }
+    }
 }
 
 /// Which set of vertex/index buffers is currently bound for a
@@ -718,6 +713,18 @@ pub struct UnifiedRenderer {
     shader_pipelines: Vec<Option<RenderPipeline>>,
     /// The device's pipeline set every pipeline above came from.
     pipelines: Arc<pipelines::PipelineSet>,
+    /// User-shader pipelines asked of the set and not built yet, with their
+    /// index in `shader_pipelines`. Polled at the start of each frame.
+    /// Construction waits for every registered shader, so only a pipeline
+    /// asked for after construction (in tests, a staged one) waits here.
+    pending_user_pipelines: Vec<(usize, pipelines::PipelineDesc)>,
+    /// A primitive was skipped because what it draws with is not ready (a
+    /// pending pipeline, or a glyph not rasterized yet). The compositor
+    /// takes it and draws the next frame in full.
+    skipped_primitive: bool,
+    /// Asks this window for a Paint-lane frame. Installed by the render
+    /// thread; `None` in a renderer that has no window.
+    repaint: Option<pipelines::Repaint>,
     /// Side data for shader-paint primitives captured during tessellation.
     /// Consumed during the main render pass at each
     /// `DrawBatch::ShaderPaint` boundary.

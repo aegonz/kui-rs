@@ -35,7 +35,9 @@ use super::boundary_buffers;
 use super::boundary_cache::BoundaryCacheMap;
 use super::frame_arena_pool;
 use super::pipeline_variant::PipelineVariant;
-use super::pipelines::{EngineModule, PipelineDesc, PipelineKind, PipelineSet};
+use super::pipelines::{
+    EngineModule, PipelineDesc, PipelineKind, PipelineReady, PipelineSet, Repaint,
+};
 use super::scratch_textures::ScratchTexturePool;
 use super::upload_cache;
 use layouts::SharedLayouts;
@@ -304,6 +306,9 @@ impl UnifiedRenderer {
             shader_user_bind_group_layout: layouts.shader_user.clone(),
             shader_pipelines,
             pipelines: Arc::clone(pipelines),
+            pending_user_pipelines: Vec::new(),
+            skipped_primitive: false,
+            repaint: None,
             scratch_shader_paint_jobs: Vec::new(),
             scratch_shader_effect_jobs: Vec::new(),
             boundary_geometry_cache: BoundaryCacheMap::default(),
@@ -347,6 +352,71 @@ impl UnifiedRenderer {
     /// The pipeline set this renderer's pipelines come from.
     pub fn pipelines(&self) -> &Arc<PipelineSet> {
         &self.pipelines
+    }
+
+    /// Note that a primitive was skipped because what it draws with is not
+    /// ready. The compositor then draws the next frame in full, and the
+    /// window repaints when the missing piece lands. A glyph that is not
+    /// rasterized yet is skipped the same way.
+    pub(crate) fn set_skipped_primitive(&mut self) {
+        self.skipped_primitive = true;
+    }
+
+    /// Take the skipped-primitive flag (the compositor, before its damage
+    /// diff).
+    pub(crate) fn take_skipped_primitive(&mut self) -> bool {
+        std::mem::take(&mut self.skipped_primitive)
+    }
+
+    /// Install the window's Paint-frame request (the render thread, once).
+    pub(crate) fn set_repaint(&mut self, repaint: Repaint) {
+        self.repaint = Some(repaint);
+    }
+
+    /// The window's Paint-frame request, for a worker that finishes
+    /// something this renderer skipped.
+    #[expect(
+        dead_code,
+        reason = "no worker outside the pipeline set finishes what a renderer skipped yet"
+    )]
+    pub(crate) fn repaint_handle(&self) -> Option<&Repaint> {
+        self.repaint.as_ref()
+    }
+
+    /// Ask the window for a Paint-lane frame, if a request is installed.
+    #[expect(
+        dead_code,
+        reason = "only the pipeline set asks for a repaint yet, through the handle it holds"
+    )]
+    pub(crate) fn request_repaint(&self) {
+        if let Some(repaint) = &self.repaint {
+            repaint.request();
+        }
+    }
+
+    /// Install each pending user pipeline that has landed, and register this
+    /// window's repaint on the rest. Runs at frame start; with nothing
+    /// pending it is one length check, with no lock and no allocation.
+    pub(super) fn poll_pending_user_pipelines(&mut self) {
+        if self.pending_user_pipelines.is_empty() {
+            return;
+        }
+        let pipelines = &self.pipelines;
+        let repaint = self.repaint.as_ref();
+        let shader_pipelines = &mut self.shader_pipelines;
+        self.pending_user_pipelines.retain(|&(index, desc)| {
+            let ready = match repaint {
+                Some(repaint) => pipelines.get_or_notify(desc, repaint),
+                None => pipelines.get(desc),
+            };
+            match ready {
+                PipelineReady::Ready(pipeline) => {
+                    shader_pipelines[index] = Some(pipeline);
+                    false
+                }
+                PipelineReady::Pending => true,
+            }
+        });
     }
 
     /// Track per-frame scratch usage and reclaim capacity that has stayed

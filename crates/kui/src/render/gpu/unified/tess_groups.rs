@@ -42,8 +42,9 @@ impl UnifiedRenderer {
     /// Creates engine + user uniform buffers and bind groups eagerly; the
     /// matching `DrawBatch::ShaderPaint` boundary in the main render pass
     /// binds the per-id pipeline and draws a 6-vertex quad spanning the
-    /// primitive's bounds in NDC space. Returns silently if the shader id
-    /// is unknown or its pipeline isn't ready (paint flavor only today).
+    /// primitive's bounds in NDC space. Returns without drawing if the
+    /// shader id is unknown or its pipeline is still building; the latter
+    /// also flags a skipped primitive.
     pub(super) fn tessellate_shader_paint(
         &mut self,
         shader: &crate::render::primitives::ShaderPrimitive,
@@ -53,9 +54,17 @@ impl UnifiedRenderer {
         batches: &mut Vec<DrawBatch>,
     ) {
         let shader_idx = shader.shader_id.raw() as usize;
-        let Some(Some(_pipeline)) = self.shader_pipelines.get(shader_idx) else {
-            return;
-        };
+        match self.shader_pipelines.get(shader_idx) {
+            Some(Some(_)) => {}
+            // Registered, and its pipeline is still building: skip it this
+            // frame; the next one is drawn in full.
+            Some(None) => {
+                self.set_skipped_primitive();
+                return;
+            }
+            // Not a shader this renderer's registry issued.
+            None => return,
+        }
 
         // Resolve to world space first via the per-primitive transform
         // (ADR-003 / C1 Phase 5). Identity transform is a no-op.
@@ -463,9 +472,9 @@ impl UnifiedRenderer {
     /// fragment shader at the matching `DrawBatch::ShaderEffectComposite`
     /// boundary.
     ///
-    /// Returns silently if `shader_id` was not registered or its
-    /// pipeline didn't compile — the contract for incremental rollout
-    /// of new shader ids.
+    /// Returns without drawing if `shader_id` was not registered or its
+    /// pipeline is still building; the latter also flags a skipped
+    /// primitive.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tessellate_shader_effect_group(
         &mut self,
@@ -484,9 +493,17 @@ impl UnifiedRenderer {
         batches: &mut Vec<DrawBatch>,
     ) {
         let shader_idx = shader_id.raw() as usize;
-        let Some(Some(_pipeline)) = self.shader_pipelines.get(shader_idx) else {
-            return;
-        };
+        match self.shader_pipelines.get(shader_idx) {
+            Some(Some(_)) => {}
+            // Registered, and its pipeline is still building: skip it this
+            // frame; the next one is drawn in full.
+            Some(None) => {
+                self.set_skipped_primitive();
+                return;
+            }
+            // Not a shader this renderer's registry issued.
+            None => return,
+        }
         // Text-aware scratch sizing (audit E11): the text-blind
         // `bounds_of_primitives` skipped `Text` (`Primitive::bounds()`
         // is `None`), so glyphs extending past the subtree's geometry

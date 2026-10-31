@@ -85,6 +85,13 @@ fn spawn_render_thread(
     })
 }
 
+/// The window's Paint-frame request: a pipeline or glyph that lands after
+/// this window skipped a primitive asks for one frame.
+fn paint_request(wake: &Arc<WakeSlot>) -> crate::render::Repaint {
+    let wake = Arc::clone(wake);
+    crate::render::Repaint::new(move || wake.signal(WakeReason::PAINT))
+}
+
 impl RenderThread {
     /// Spawn the render thread, moving `compositor` onto it.
     ///
@@ -93,13 +100,15 @@ impl RenderThread {
     /// thread. The render thread signals `wake` with `RETRY` after a
     /// transiently skipped present and records each submitted frame's render
     /// cost on it. `timings` receives one FrameTimings record per published
-    /// frame.
+    /// frame. It also installs the window's Paint-frame request on the
+    /// renderer.
     pub(crate) fn spawn(
-        compositor: Compositor,
+        mut compositor: Compositor,
         window_id: impl std::fmt::Debug,
         wake: Arc<WakeSlot>,
         timings: RenderTimings,
     ) -> Self {
+        compositor.set_repaint(paint_request(&wake));
         Self::spawn_with(compositor, window_id, wake, timings)
     }
 
@@ -3248,5 +3257,14 @@ mod tests {
                 .elapsed(StartupStage::FirstPublish)
                 .is_some()
         );
+    }
+
+    /// The repaint the render thread installs asks the window for a
+    /// Paint-lane frame.
+    #[test]
+    fn a_repaint_request_signals_the_paint_lane() {
+        let wake = WakeSlot::new();
+        paint_request(&wake).request();
+        assert_eq!(wake.take(), WakeReason::PAINT);
     }
 }

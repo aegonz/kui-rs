@@ -7869,6 +7869,226 @@ fn a_second_renderer_on_the_same_set_compiles_nothing() {
     assert!(Arc::ptr_eq(first.pipelines(), second.pipelines()));
 }
 
+// ---------- The bound-pipeline tag and the skipped-primitive re-arm ----------
+
+/// The bound-pipeline tag names the public kind and variant. Composite
+/// quads name their real kind, so no composite tag equals a geometry tag.
+#[test]
+fn the_bound_pipeline_tag_names_kind_and_variant() {
+    assert_eq!(
+        BoundPipeline::geometry(
+            super::support::GeometryPipeline::RoundedRect,
+            PipelineVariant::Opaque
+        ),
+        BoundPipeline {
+            kind: PipelineKind::RoundedRect,
+            variant: PipelineVariant::Opaque,
+        }
+    );
+    let composites = [
+        BoundPipeline {
+            kind: PipelineKind::BlurComposite,
+            variant: PipelineVariant::DepthNoop,
+        },
+        BoundPipeline {
+            kind: PipelineKind::StaticGraphic,
+            variant: PipelineVariant::DepthNoop,
+        },
+    ];
+    for pipeline in [
+        super::support::GeometryPipeline::Unified,
+        super::support::GeometryPipeline::RoundedRect,
+        super::support::GeometryPipeline::LineAA,
+        super::support::GeometryPipeline::PathAA,
+    ] {
+        for variant in [
+            PipelineVariant::Translucent,
+            PipelineVariant::Opaque,
+            PipelineVariant::DepthNoop,
+        ] {
+            assert!(!composites.contains(&BoundPipeline::geometry(pipeline, variant)));
+        }
+    }
+}
+
+const PAINT_SHADER_READING_A_COLOR: &str = "\
+@group(1) @binding(0) var<uniform> user: UserUniforms;
+
+@fragment
+fn fs_paint(in: VertexOutput) -> @location(0) vec4<f32> {
+    return user.color;
+}
+";
+
+/// A registry with one paint shader that reads a `color` uniform.
+fn registry_with_a_paint_shader() -> (crate::render::ShaderRegistry, ShaderId) {
+    let mut registry = crate::render::ShaderRegistry::new();
+    let id = registry.register(
+        "solid_color",
+        crate::render::ShaderSource::Wgsl(PAINT_SHADER_READING_A_COLOR),
+        crate::render::ShaderSchema::paint().with(crate::render::UniformField::new(
+            "color",
+            crate::render::UniformKind::Vec4,
+        )),
+    );
+    (registry, id)
+}
+
+/// A user-shader primitive whose pipeline is still building is skipped and
+/// flagged; the window's repaint is called when the pipeline lands, and the
+/// next frame's poll installs it.
+#[test]
+fn a_pending_user_pipeline_skips_its_primitive_and_repaints_when_ready() {
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (registry, shader) = registry_with_a_paint_shader();
+    let layout = Arc::clone(&registry.lookup(shader).layout);
+    let set = crate::render::PipelineSet::with_build_threads(
+        Arc::clone(&fixture.device),
+        Arc::new(registry),
+        1,
+    );
+    let mut renderer = UnifiedRenderer::with_pipelines(
+        &set,
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        crate::graphics::GpuErrorCount::default(),
+    );
+    // Construction waits for every registered shader, so a pending
+    // pipeline is staged: the same shader at a format nothing has built
+    // stands in for a descriptor asked for after construction. Nothing is
+    // drawn with it.
+    let late = crate::render::PipelineDesc::user(
+        shader,
+        crate::render::ShaderFlavor::Paint,
+        TextureFormat::Rgba8Unorm,
+    );
+    renderer.shader_pipelines[0] = None;
+    renderer.pending_user_pipelines.push((0, late));
+    let (tx, rx) = std::sync::mpsc::channel();
+    renderer.set_repaint(crate::render::Repaint::new(move || {
+        let _ = tx.send(());
+    }));
+
+    let hold = set.hold_worker();
+    renderer.poll_pending_user_pipelines();
+    assert_eq!(renderer.pending_user_pipelines.len(), 1, "still building");
+    let primitive = crate::render::ShaderPrimitive::new(
+        Rect::from_xywh(0.0, 0.0, 32.0, 32.0),
+        shader,
+        crate::render::ShaderUniforms::new(layout),
+    );
+    let mut batches = Vec::new();
+    renderer.tessellate_shader_paint(
+        &primitive,
+        1.0,
+        [0.0, 0.0, 64.0, 64.0],
+        Size::new(64.0, 64.0),
+        &mut batches,
+    );
+    assert!(
+        batches.is_empty(),
+        "nothing is drawn while the pipeline builds"
+    );
+    assert!(renderer.take_skipped_primitive());
+    assert!(
+        !renderer.take_skipped_primitive(),
+        "taking the flag clears it"
+    );
+
+    drop(hold);
+    rx.recv_timeout(std::time::Duration::from_mins(2))
+        .expect("the window is asked to repaint when the pipeline lands");
+    renderer.poll_pending_user_pipelines();
+    assert!(renderer.pending_user_pipelines.is_empty());
+    assert!(renderer.shader_pipelines[0].is_some());
+}
+
+/// A frame polls the pending user pipelines before it tessellates, so a
+/// pipeline that landed since the last frame draws its primitive in the
+/// frame that installs it.
+#[test]
+fn a_frame_installs_a_landed_user_pipeline_before_it_tessellates() {
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (registry, shader) = registry_with_a_paint_shader();
+    let layout = Arc::clone(&registry.lookup(shader).layout);
+    let set = set_without_worker(&fixture, registry);
+    let mut renderer = UnifiedRenderer::with_pipelines(
+        &set,
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        crate::graphics::GpuErrorCount::default(),
+    );
+    // Staged as pending, at the format construction built, so the set
+    // holds it already: the frame's poll is what installs it.
+    let landed = crate::render::PipelineDesc::user(
+        shader,
+        crate::render::ShaderFlavor::Paint,
+        TextureFormat::Rgba8UnormSrgb,
+    );
+    renderer.shader_pipelines[0] = None;
+    renderer.pending_user_pipelines.push((0, landed));
+    let primitive = Primitive::Shader(crate::render::ShaderPrimitive::new(
+        Rect::from_xywh(0.0, 0.0, 32.0, 32.0),
+        shader,
+        crate::render::ShaderUniforms::new(layout),
+    ));
+
+    render_drift_frame(&fixture, &mut renderer, &[primitive], &[]);
+
+    assert!(renderer.pending_user_pipelines.is_empty());
+    assert!(renderer.shader_pipelines[0].is_some());
+    assert!(
+        !renderer.take_skipped_primitive(),
+        "the primitive is drawn in the frame that installs its pipeline"
+    );
+}
+
+/// A shader-effect group whose pipeline is still building is skipped and
+/// flagged, as a paint primitive is.
+#[test]
+fn a_shader_effect_group_whose_pipeline_builds_is_skipped_and_flagged() {
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let mut registry = crate::render::ShaderRegistry::new();
+    let passthrough = registry.register(
+        "passthrough_effect",
+        crate::render::ShaderSource::Wgsl(PASSTHROUGH_EFFECT),
+        crate::render::ShaderSchema::effect(),
+    );
+    let layout = Arc::clone(&registry.lookup(passthrough).layout);
+    let set = set_without_worker(&fixture, registry);
+    let mut renderer = UnifiedRenderer::with_pipelines(
+        &set,
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        crate::graphics::GpuErrorCount::default(),
+    );
+    renderer.shader_pipelines[0] = None;
+    let group = Primitive::shader_effect_group(
+        vec![Primitive::filled_rect(
+            Rect::from_xywh(0.0, 0.0, 40.0, 40.0),
+            crate::style::Color::RED,
+        )],
+        passthrough,
+        crate::render::ShaderUniforms::new(layout),
+    );
+
+    render_drift_frame(&fixture, &mut renderer, &[group], &[]);
+
+    assert!(renderer.take_skipped_primitive());
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod effect_work;
