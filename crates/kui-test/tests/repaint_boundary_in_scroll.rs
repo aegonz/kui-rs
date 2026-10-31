@@ -224,10 +224,13 @@ mod pixel_pins {
         // Frame 3: framework cache hit, GPU replay from retained slots
         // (scissor comes from the slice wrapper's clip).
         // Frame 1 is the harness's first frame, which captures the
-        // boundary: a settled harness has already replayed that capture.
-        // Frames 2 and 3 are the next two frames, each asked for as a quiet
-        // frame. `render_to_image` draws the captured frame, so each frame's
-        // cache state is checked before its pixels.
+        // boundary. Its geometry moves the root from the zero-size Compact
+        // class to Regular, and that size-class change asks for one more
+        // frame, which replays the capture, so the pin does not settle
+        // first. Frames 2 and 3 are each asked for as a quiet frame. Frame 2
+        // is also that follow-up frame, so a lost request shows at frame 3.
+        // `render_to_image` draws the captured frame, so each frame's cache
+        // state is checked before its pixels.
         h.pump();
         assert_eq!(
             h.frames_rendered(),
