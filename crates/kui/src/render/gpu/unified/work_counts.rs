@@ -82,8 +82,8 @@ impl UnifiedRenderer {
     }
 
     /// Records the frame's counts. Called exactly once on every return path
-    /// of `render_source_v2`, after the uniform ring's flush, so the frame's
-    /// writes of its staged uniforms are among them.
+    /// of `render_source_v2`, after the uniform ring's flush or discard, so
+    /// the frame's writes of its staged uniforms are among them.
     pub(super) fn flush_frame_work(&mut self) {
         let (ring_writes, ring_groups) = self.uniform_ring.take_frame_counts();
         let (arena_writes, arena_groups) = self.frame_arena_pool.take_frame_counts();

@@ -629,16 +629,17 @@ fn the_patched_depth_reaches_the_gpu() {
 
 /// Shader paint stages its uniforms when its primitive is tessellated,
 /// before the frame knows whether it has a pass to draw in. A frame that
-/// returns before its passes, on either of the two returns, still writes
-/// what it staged, so the next frame, which stages into another arena,
-/// starts with nothing staged.
+/// returns before its passes, on either of the two returns, has no pass to
+/// read them, so it writes none of them. It drops them instead, and the
+/// next frame, which stages into another arena, starts with nothing staged
+/// and draws the shader.
 ///
 /// Each frame also writes the viewport uniform when the viewport changed
 /// since the frame before (the first frame's, the 0 x 0 one's, and the one
 /// back at the surface's size). Neither return writes the line-AA uniform,
 /// so the frame after them is the first to.
 #[test]
-fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
+fn a_shader_paint_frame_without_a_pass_writes_nothing_it_staged() {
     let Some(fixture) = gpu() else { return };
     let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
     let primitives = [square(RED, 80.0)];
@@ -669,8 +670,8 @@ fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     assert!(renderer.scratch_batches.is_empty(), "nothing to draw");
     assert_eq!(
         frame_writes(&renderer),
-        2,
-        "uniform writes of the frame with nothing to draw: its staged run and the viewport"
+        1,
+        "uniform writes of the frame with nothing to draw: the viewport"
     );
 
     // An unclipped shader batches whatever the viewport, and a viewport
@@ -687,8 +688,8 @@ fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     assert!(!renderer.scratch_batches.is_empty(), "the shader batched");
     assert_eq!(
         frame_writes(&renderer),
-        2,
-        "uniform writes of the frame without a scissor: its staged run and the viewport"
+        1,
+        "uniform writes of the frame without a scissor: the viewport"
     );
 
     let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
