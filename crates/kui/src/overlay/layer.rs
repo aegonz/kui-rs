@@ -578,10 +578,12 @@ impl OverlayLayerElement {
     /// anchor/flip/clamp popups and tooltips. The layer's ordinary
     /// [`Element::layout`] pass sizes modal barriers independently.
     ///
-    /// Returns whether any overlay's placed bounds changed, a first placement
-    /// included.
+    /// Returns whether an element inside an overlay may have moved in window
+    /// space: an overlay's placed bounds changed (a first placement
+    /// included), or its content was laid out again rather than served from
+    /// the layout cache, which can reflow it inside unchanged bounds.
     pub fn layout_overlays(&mut self, parent_ctx: &mut LayoutCtx<'_>) -> bool {
-        let mut moved = false;
+        let mut geometry_changed = false;
         let window_size = self.window_size;
         let popup_gap = self.popup_gap;
         let animation_policy = parent_ctx.animation_policy();
@@ -593,23 +595,17 @@ impl OverlayLayerElement {
                 .position(|e| e.id == id)
                 .expect("entry exists");
             let kind = self.entries[entry_pos].kind.clone();
-            let scoped_environment = match &kind {
-                OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => Some(
-                    environment_for_container(parent_ctx.environment(), anchor.size),
-                ),
-                OverlayKind::Modal => None,
-            };
+            let scoped_environment = kind
+                .anchor()
+                .map(|anchor| environment_for_container(parent_ctx.environment(), anchor.size));
             // Audit H7: the owner's layout cache keys on id + constraints
             // only — it cannot see the scoped environment. Window and
             // anchored layout are distinct scopes even when they happen to
             // produce numerically equal constraints; anchor-size changes are
             // distinct anchored scopes for the same reason.
-            let layout_scope = match &kind {
-                OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => {
-                    OverlayLayoutScope::Anchored(anchor.size)
-                }
-                OverlayKind::Modal => OverlayLayoutScope::Window,
-            };
+            let layout_scope = kind.anchor().map_or(OverlayLayoutScope::Window, |anchor| {
+                OverlayLayoutScope::Anchored(anchor.size)
+            });
             let scope_changed = {
                 let entry = &mut self.entries[entry_pos];
                 entry
@@ -643,6 +639,7 @@ impl OverlayLayerElement {
             if scope_changed {
                 parent_ctx.invalidate_layout_subtree(&*element);
             }
+            geometry_changed |= parent_ctx.would_relayout(element.element_id(), constraints);
             let size = match scoped_environment.as_ref() {
                 Some(environment) => parent_ctx.layout_deferred_root_dyn_in_env(
                     element,
@@ -722,12 +719,12 @@ impl OverlayLayerElement {
             // `layout_overlays` is the single writer of overlay
             // geometry — every other path on the layer treats
             // `entry.bounds` as read-only.
-            moved |= self.entries[entry_pos].bounds != Some(final_bounds);
+            geometry_changed |= self.entries[entry_pos].bounds != Some(final_bounds);
             self.entries[entry_pos].bounds = Some(final_bounds);
             self.entries[entry_pos].resolved_placement = resolved_placement;
             self.set_overlay_bounds(id, final_bounds);
         }
-        moved
+        geometry_changed
     }
 
     /// Constrain an overlay position to stay within window bounds.
@@ -935,13 +932,16 @@ impl OverlayLayerElement {
                 continue;
             }
             let contains_point = entry.bounds.is_some_and(|b| b.contains(point))
-                || Self::kind_anchor_contains(&entry.kind, point);
+                || entry
+                    .kind
+                    .anchor()
+                    .is_some_and(|anchor| anchor.contains(point));
             let anchors_survivor = entry
                 .bounds
                 .is_some_and(|b| surviving_anchors.iter().any(|a| b.intersects(a)));
             let dismissable = entry.dismiss_on_outside_press && entry.bounds.is_some();
             if contains_point || anchors_survivor || !dismissable {
-                if let Some(anchor) = Self::kind_anchor_rect(&entry.kind) {
+                if let Some(anchor) = entry.kind.anchor() {
                     surviving_anchors.push(anchor);
                 }
             } else {
@@ -1324,19 +1324,6 @@ impl OverlayLayerElement {
         }
     }
 
-    fn kind_anchor_contains(kind: &OverlayKind, point: Point) -> bool {
-        Self::kind_anchor_rect(kind).is_some_and(|anchor| anchor.contains(point))
-    }
-
-    fn kind_anchor_rect(kind: &OverlayKind) -> Option<Rect> {
-        match kind {
-            OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => {
-                Some(*anchor)
-            }
-            OverlayKind::Modal => None,
-        }
-    }
-
     fn any_barrier_has_dismiss_request(&self) -> bool {
         self.entries.iter().any(|e| {
             e.barrier_idx
@@ -1472,12 +1459,7 @@ impl Element for OverlayLayerElement {
                 }
                 OverlayKind::Modal => None,
             };
-            let anchor = match &entry.kind {
-                OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => {
-                    Some(*anchor)
-                }
-                OverlayKind::Modal => None,
-            };
+            let anchor = entry.kind.anchor();
 
             // Paint callout background (shadow + outline) BEFORE content
             // so the content subtree draws on top.
