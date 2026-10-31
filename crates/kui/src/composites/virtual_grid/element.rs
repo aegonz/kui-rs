@@ -740,10 +740,14 @@ pub struct VirtualGridElement {
     scrollbar_visibility: ScrollbarVisibility,
     /// State co-owned with scrollbar children.
     scrollbar_shared: Arc<Mutex<ScrollbarShared>>,
-    /// Axis of the scrollbar thumb drag in progress, from its `BeginDrag`
-    /// to its `EndDrag`. `scrollbar_shared.drag_axis` mirrors it while that
-    /// axis's bar is mounted: removing the bar releases the mirror, and a bar
-    /// restored before the drag ends takes it back.
+    /// Axis of the scrollbar thumb drag in progress. `BeginDrag`, or a
+    /// `SetFraction` that enters a drag, sets it; `EndDrag` and
+    /// `suspend_realization` clear it. `scrollbar_shared.drag_axis` mirrors
+    /// it while that axis's bar is mounted: removing the bar releases the
+    /// mirror, and a bar restored before the drag ends takes it back. The
+    /// input guards read this field, not the mirror, so a drag whose bar is
+    /// gone keeps swallowing wheel, momentum, key and reveal input until its
+    /// `EndDrag`, as a scroll view's activity does.
     scrollbar_drag: Option<Axis>,
     /// Scrollbar fade opacity animator.
     scrollbar_opacity: AnimatedField<f32>,
@@ -3110,7 +3114,7 @@ impl VirtualGridElement {
     }
 
     fn apply_scroll(&mut self, input: ScrollInput, now: Instant) -> EventOutcome {
-        if self.scrollbar_shared.lock().drag_axis.is_some()
+        if self.scrollbar_drag.is_some()
             && !matches!(input.phase, crate::input::TouchPhase::Cancelled)
         {
             return EventOutcome::handled();
@@ -3227,7 +3231,7 @@ impl VirtualGridElement {
 
     fn consume_momentum_updates(&mut self, now: Instant) {
         self.momentum.promote_pending_if_expired(now);
-        if self.scrollbar_shared.lock().drag_axis.is_some() {
+        if self.scrollbar_drag.is_some() {
             let _ = self.momentum.take_displacement_updates();
             self.refresh_momentum_ticker();
             return;
@@ -4020,7 +4024,7 @@ impl EventHandler for VirtualGridElement {
         if modifiers.control
             || modifiers.alt
             || modifiers.super_key
-            || self.scrollbar_shared.lock().drag_axis.is_some()
+            || self.scrollbar_drag.is_some()
         {
             return EventOutcome::ignored();
         }
@@ -4108,7 +4112,7 @@ impl EventHandler for VirtualGridElement {
         if !self.scroll_input_enabled || self.realization_suspended {
             return None;
         }
-        if self.scrollbar_shared.lock().drag_axis.is_some() {
+        if self.scrollbar_drag.is_some() {
             return None;
         }
 
@@ -5735,6 +5739,23 @@ mod tests {
         assert!(
             !fixture.harness.registry.has_dirty(),
             "parking the visuals of a bar that is gone must not ask for another frame"
+        );
+        // Until that session ends, the drag still owns the grid's input, as a
+        // scroll view's drag activity does: a wheel sample is swallowed, not
+        // bubbled to an outer scroller.
+        let wheel = fixture.element.apply_scroll(
+            ScrollInput {
+                dx: 0.0,
+                dy: -20.0,
+                phase: crate::input::TouchPhase::Moved,
+                source: crate::input::ScrollSource::Wheel,
+                scale: 0.0,
+            },
+            Instant::now(),
+        );
+        assert!(
+            !wheel.is_ignored(),
+            "a live drag whose bar is gone must still swallow the wheel"
         );
 
         // The host then cancels the session whose holder is gone, and its
@@ -7928,6 +7949,7 @@ mod tests {
         );
         assert!(element.momentum.is_active());
         set_test_viewport_pixels(&mut element, ScrollOffset::new(0.0, 100.0));
+        element.scrollbar_drag = Some(Axis::Vertical);
         element.scrollbar_shared.lock().drag_axis = Some(Axis::Vertical);
 
         let outcome = element.apply_scroll(
@@ -7947,6 +7969,7 @@ mod tests {
         );
         assert_eq!(test_viewport_pixels(&element).y, 100.0);
         assert!(!element.momentum.is_active());
+        assert_eq!(element.scrollbar_drag, Some(Axis::Vertical));
         assert_eq!(
             element.scrollbar_shared.lock().drag_axis,
             Some(Axis::Vertical)
