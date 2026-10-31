@@ -8,13 +8,12 @@
 //! previous in-line damage + render block.
 
 use crate::damage::{DamageRegion, FullDamageReason, PrimitiveDamageTracker};
-use crate::graphics::{
-    RenderStageStamps, SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus, WindowSurface,
-};
+use crate::graphics::{RenderStageStamps, SurfaceFrameOutcome, SurfaceFrameStatus, WindowSurface};
 use crate::layout::Size;
 use crate::metrics::metrics;
 use crate::render::{FrameSnapshot, LayerTreeDiffer, RecordedPrimitives};
 use crate::text::TextMeasurer;
+use kui_frame::SlotOutcome;
 use wgpu::PresentMode;
 
 /// Owns the GPU surface and damage state for one window, consuming
@@ -98,13 +97,13 @@ impl Compositor {
     /// Diff damage, then render and submit `snapshot` for present into the
     /// drawable [`Self::acquire`] took, or acquire one now.
     ///
-    /// A failed acquire skips the frame with its reason. Empty damage skips
-    /// it with [`SkipReason::EmptyDamage`] and discards the drawable: no
-    /// render and no present (V1-D14). Either way the renderer is told
-    /// which boundaries the skipped frame re-captured, so it can free their
-    /// retained geometry now. (What keeps old geometry off the screen is
-    /// the capture id on every slice: a skipped frame cannot list a
-    /// boundary that re-captured without recording a slice.) Call
+    /// A failed acquire skips the frame with its outcome. Empty damage skips
+    /// it with [`SlotOutcome::IdenticalComposite`] and discards the
+    /// drawable: no render and no present (V1-D14). Either way the renderer
+    /// is told which boundaries the skipped frame re-captured, so it can
+    /// free their retained geometry now. (What keeps old geometry off the
+    /// screen is the capture id on every slice: a skipped frame cannot list
+    /// a boundary that re-captured without recording a slice.) Call
     /// [`Self::on_frame_submitted`] with the status to drive the
     /// post-submission damage lifecycle.
     ///
@@ -328,8 +327,8 @@ pub(crate) fn update_damage_for_frame(
 enum FrameDisposition {
     /// Render and present.
     Render,
-    /// Neither render nor present, for this reason.
-    Skip(SkipReason),
+    /// Neither render nor present, with this outcome.
+    Skip(SlotOutcome),
 }
 
 /// A failed acquire decides the frame first: an occluded window reports
@@ -339,11 +338,11 @@ enum FrameDisposition {
 /// its frame is never empty.
 fn frame_disposition(
     damage: &DamageRegion,
-    acquire_failure: Option<SkipReason>,
+    acquire_failure: Option<SlotOutcome>,
 ) -> FrameDisposition {
     match acquire_failure {
-        Some(reason) => FrameDisposition::Skip(reason),
-        None if damage.is_empty() => FrameDisposition::Skip(SkipReason::EmptyDamage),
+        Some(outcome) => FrameDisposition::Skip(outcome),
+        None if damage.is_empty() => FrameDisposition::Skip(SlotOutcome::IdenticalComposite),
         None => FrameDisposition::Render,
     }
 }
@@ -416,7 +415,7 @@ mod tests {
         damage.mark_full(Size::new(640.0, 480.0));
         assert!(!present_lifecycle(
             &mut damage,
-            SurfaceFrameStatus::Skipped(crate::graphics::SkipReason::Transient)
+            SurfaceFrameStatus::Skipped(kui_frame::SlotOutcome::SurfaceLost)
         ));
         assert_eq!(
             damage.rect(),
@@ -1056,25 +1055,28 @@ mod tests {
     }
 
     #[test]
-    fn empty_damage_skips_the_frame() {
-        assert_eq!(
-            frame_disposition(&DamageRegion::new(), None),
-            FrameDisposition::Skip(SkipReason::EmptyDamage)
-        );
-    }
-
-    #[test]
-    fn a_failed_acquire_decides_the_frame_before_damage() {
-        assert_eq!(
-            frame_disposition(&DamageRegion::new(), Some(SkipReason::Occluded)),
-            FrameDisposition::Skip(SkipReason::Occluded),
-            "an occluded window reports Occluded, not an empty-damage skip"
-        );
+    fn a_failed_acquire_decides_first_and_empty_damage_is_an_identical_composite() {
         let mut damage = DamageRegion::new();
-        damage.mark_full(Size::new(10.0, 10.0));
         assert_eq!(
-            frame_disposition(&damage, Some(SkipReason::Transient)),
-            FrameDisposition::Skip(SkipReason::Transient)
+            frame_disposition(&damage, None),
+            FrameDisposition::Skip(SlotOutcome::IdenticalComposite)
+        );
+        for failure in [
+            SlotOutcome::Occluded,
+            SlotOutcome::SurfaceLost,
+            SlotOutcome::SurfaceOutdated,
+            SlotOutcome::AcquireTimeout,
+        ] {
+            assert_eq!(
+                frame_disposition(&damage, Some(failure)),
+                FrameDisposition::Skip(failure)
+            );
+        }
+        damage.mark_full(Size::new(10.0, 10.0));
+        assert_eq!(frame_disposition(&damage, None), FrameDisposition::Render);
+        assert_eq!(
+            frame_disposition(&damage, Some(SlotOutcome::AcquireTimeout)),
+            FrameDisposition::Skip(SlotOutcome::AcquireTimeout)
         );
     }
 

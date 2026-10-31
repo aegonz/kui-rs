@@ -20,7 +20,7 @@ use std::time::Instant;
 use wgpu::PresentMode;
 
 use crate::damage::FullDamageReason;
-use crate::graphics::{Compositor, SkipReason, SurfaceFrameOutcome, SurfaceFrameStatus};
+use crate::graphics::{Compositor, SurfaceFrameOutcome, SurfaceFrameStatus};
 use crate::layout::Size;
 use crate::render::FrameSnapshot;
 
@@ -569,7 +569,7 @@ fn render_loop_with_clock(
                     metrics.record_present_submission(publish_latency, render_latency);
                 }
             }
-            SurfaceFrameStatus::Skipped(SkipReason::Transient) => {
+            SurfaceFrameStatus::Skipped(outcome) if outcome.is_transient() => {
                 #[cfg(feature = "metrics")]
                 metrics.record_present_submission_failure();
                 // H-3: every transient skip asks for a re-produce, and the
@@ -579,17 +579,13 @@ fn render_loop_with_clock(
                 // not skip it (audits C4 + C6).
                 wake.signal(WakeReason::RETRY);
             }
-            SurfaceFrameStatus::Skipped(SkipReason::Occluded) => {
-                #[cfg(feature = "metrics")]
-                metrics.record_present_submission_failure();
-                // Occlusion hands recovery to the un-occlude full-damage
-                // path, so no re-produce is owed; the window task also drops
-                // a retry it still owes.
-            }
-            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage) => {
-                // V1-D14: nothing changed, so nothing was rendered or
-                // presented. The publication is still terminal: it counts
-                // with the pre-present outcomes. No retry is owed.
+            SurfaceFrameStatus::Skipped(_) => {
+                // `Occluded`: the un-occlude full-damage path recovers, and
+                // the window task drops a retry it still owes.
+                // `IdenticalComposite` (V1-D14, A9): nothing changed, so
+                // nothing was rendered or presented, and no retry is owed.
+                // Either way the publication is terminal and counts with
+                // the pre-present outcomes.
                 #[cfg(feature = "metrics")]
                 metrics.record_present_submission_failure();
             }
@@ -626,6 +622,7 @@ fn commit_render_timings(
     record: &mut kui_frame::timings::FrameTimings,
     outcome: SurfaceFrameOutcome,
 ) {
+    use kui_frame::SlotOutcome;
     use kui_frame::timings::{FrameOutcome, FrameStage};
 
     let Some(sink) = timings.sink() else {
@@ -646,9 +643,11 @@ fn commit_render_timings(
     }
     record.outcome = match outcome.status() {
         SurfaceFrameStatus::Submitted => FrameOutcome::Submitted,
-        SurfaceFrameStatus::Skipped(SkipReason::Transient) => FrameOutcome::SkippedTransient,
-        SurfaceFrameStatus::Skipped(SkipReason::Occluded) => FrameOutcome::SkippedOccluded,
-        SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage) => FrameOutcome::SkippedEmptyDamage,
+        SurfaceFrameStatus::Skipped(SlotOutcome::Occluded) => FrameOutcome::SkippedOccluded,
+        SurfaceFrameStatus::Skipped(SlotOutcome::IdenticalComposite | SlotOutcome::NoDamage) => {
+            FrameOutcome::SkippedEmptyDamage
+        }
+        SurfaceFrameStatus::Skipped(_) => FrameOutcome::SkippedTransient,
     };
     if record.outcome == FrameOutcome::Submitted {
         record.set_presented_lower_bound();
@@ -795,6 +794,7 @@ mod tests {
     use crate::damage::FullDamageReason;
     use crate::event::WindowGeometry;
     use crate::render::PendingWindowGeometry;
+    use kui_frame::SlotOutcome;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::mpsc as std_mpsc;
@@ -957,7 +957,7 @@ mod tests {
         // empty, its demand was spent when it was produced, and no OS event
         // is coming. The loop must ask the producer for a frame.
         let pings = retries_for_script(vec![
-            SurfaceFrameStatus::Skipped(SkipReason::Transient),
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
             SurfaceFrameStatus::Submitted,
         ]);
         assert_eq!(pings, 1, "a transient skip must signal RETRY exactly once");
@@ -968,7 +968,7 @@ mod tests {
         // The OS will not present an invisible window; retrying is futile.
         // Recovery belongs to the un-occlude event (full-damage re-render).
         let pings = retries_for_script(vec![
-            SurfaceFrameStatus::Skipped(SkipReason::Occluded),
+            SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
             SurfaceFrameStatus::Submitted,
         ]);
         assert_eq!(pings, 0, "an occluded skip must not ping the producer");
@@ -980,10 +980,10 @@ mod tests {
         // content stays stale on an idle scene. The window task paces the
         // repeats, so the render thread does not latch.
         let pings = retries_for_script(vec![
-            SurfaceFrameStatus::Skipped(SkipReason::Transient),
-            SurfaceFrameStatus::Skipped(SkipReason::Transient),
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
             SurfaceFrameStatus::Submitted,
-            SurfaceFrameStatus::Skipped(SkipReason::Transient),
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
             SurfaceFrameStatus::Submitted,
         ]);
         assert_eq!(pings, 3, "each transient skip pings");
@@ -992,13 +992,30 @@ mod tests {
     #[test]
     fn only_transient_skips_request_a_reproduce() {
         let pings = retries_for_script(vec![
-            SurfaceFrameStatus::Skipped(SkipReason::Transient),
-            SurfaceFrameStatus::Skipped(SkipReason::Occluded),
-            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage),
-            SurfaceFrameStatus::Skipped(SkipReason::Transient),
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
+            SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
+            SurfaceFrameStatus::Skipped(SlotOutcome::IdenticalComposite),
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
             SurfaceFrameStatus::Submitted,
         ]);
         assert_eq!(pings, 2, "occlusion, empty damage and presents never ping");
+    }
+
+    #[test]
+    fn each_surface_failure_requests_a_reproduce_and_no_other_skip_does() {
+        for (outcome, pings) in [
+            (SlotOutcome::SurfaceLost, 1),
+            (SlotOutcome::SurfaceOutdated, 1),
+            (SlotOutcome::AcquireTimeout, 1),
+            (SlotOutcome::Occluded, 0),
+            (SlotOutcome::IdenticalComposite, 0),
+        ] {
+            assert_eq!(
+                retries_for_script(vec![SurfaceFrameStatus::Skipped(outcome)]),
+                pings,
+                "{outcome:?}"
+            );
+        }
     }
 
     #[test]
@@ -1018,13 +1035,13 @@ mod tests {
     #[test]
     fn a_transient_skip_signals_retry_and_nothing_else_does() {
         assert_eq!(
-            retries_for_script(vec![SurfaceFrameStatus::Skipped(SkipReason::Transient)]),
+            retries_for_script(vec![SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost)]),
             1
         );
         assert_eq!(
             retries_for_script(vec![
                 SurfaceFrameStatus::Submitted,
-                SurfaceFrameStatus::Skipped(SkipReason::Occluded),
+                SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
             ]),
             0,
             "present and occlusion must not tag a present retry"
@@ -1138,9 +1155,9 @@ mod tests {
     #[cfg(feature = "metrics")]
     fn surface_skip_records_failed_terminal_outcome_without_latency() {
         for status in [
-            SurfaceFrameStatus::Skipped(SkipReason::Transient),
-            SurfaceFrameStatus::Skipped(SkipReason::Occluded),
-            SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage),
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
+            SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
+            SurfaceFrameStatus::Skipped(SlotOutcome::IdenticalComposite),
         ] {
             let published_at = Instant::now();
             let metrics = latency_metrics_for(
@@ -1422,7 +1439,7 @@ mod tests {
         let (record, timings) = commit_one_frame(
             2,
             dequeued_at,
-            SurfaceFrameOutcome::skipped(SkipReason::Transient),
+            SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost),
         );
         assert_eq!(record.frame_id, 2);
         assert_eq!(record.outcome, FrameOutcome::SkippedTransient);
@@ -1449,7 +1466,7 @@ mod tests {
         let (record, timings) = commit_one_frame(
             6,
             dequeued_at,
-            SurfaceFrameOutcome::skipped_with(SkipReason::Occluded, stamps),
+            SurfaceFrameOutcome::skipped_with(SlotOutcome::Occluded, stamps),
         );
         assert_eq!(record.frame_id, 6);
         assert_eq!(record.outcome, FrameOutcome::SkippedOccluded);
@@ -1466,6 +1483,31 @@ mod tests {
         assert_eq!(record.presented_source, PresentedSource::None);
         assert_eq!(record.presented_ns, 0);
         assert_eq!(timings.link_slot_counters(dequeued_at).frames_presented, 0);
+    }
+
+    /// The per-frame record keeps its variants: each skip outcome a surface
+    /// reports records as the `FrameOutcome` it always did.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn each_skip_outcome_commits_the_frame_outcome_it_maps_to() {
+        use kui_frame::timings::{FrameOutcome, timing_epoch};
+
+        let dequeued_at = timing_epoch() + Duration::from_secs(9);
+        for (outcome, recorded) in [
+            (SlotOutcome::SurfaceLost, FrameOutcome::SkippedTransient),
+            (SlotOutcome::SurfaceOutdated, FrameOutcome::SkippedTransient),
+            (SlotOutcome::AcquireTimeout, FrameOutcome::SkippedTransient),
+            (SlotOutcome::Occluded, FrameOutcome::SkippedOccluded),
+            (
+                SlotOutcome::IdenticalComposite,
+                FrameOutcome::SkippedEmptyDamage,
+            ),
+            (SlotOutcome::NoDamage, FrameOutcome::SkippedEmptyDamage),
+        ] {
+            let (record, _) =
+                commit_one_frame(3, dequeued_at, SurfaceFrameOutcome::skipped(outcome));
+            assert_eq!(record.outcome, recorded, "{outcome:?}");
+        }
     }
 
     #[test]
@@ -1825,9 +1867,9 @@ mod tests {
                 script: vec![
                     SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted)
                         .with_gpu_cost(measured),
-                    SurfaceFrameOutcome::skipped(SkipReason::EmptyDamage),
-                    SurfaceFrameOutcome::skipped(SkipReason::Transient),
-                    SurfaceFrameOutcome::skipped(SkipReason::Occluded),
+                    SurfaceFrameOutcome::skipped(SlotOutcome::IdenticalComposite),
+                    SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost),
+                    SurfaceFrameOutcome::skipped(SlotOutcome::Occluded),
                 ]
                 .into_iter(),
             },
@@ -1879,7 +1921,7 @@ mod tests {
     fn an_empty_damage_skip_signals_no_retry() {
         assert_eq!(
             retries_for_script(vec![
-                SurfaceFrameStatus::Skipped(SkipReason::EmptyDamage),
+                SurfaceFrameStatus::Skipped(SlotOutcome::IdenticalComposite),
                 SurfaceFrameStatus::Submitted,
             ]),
             0,
@@ -1917,7 +1959,7 @@ mod tests {
         stamps.damage_diffed = Some(diffed_at);
         render_loop_with_clock(
             FixedOutcomePresenter(SurfaceFrameOutcome::skipped_with(
-                SkipReason::EmptyDamage,
+                SlotOutcome::IdenticalComposite,
                 stamps,
             )),
             &mailbox,
@@ -2055,7 +2097,7 @@ mod tests {
             timings: render_timings.clone(),
             racer: Some(snapshot(2)),
             script: vec![
-                SurfaceFrameOutcome::skipped(SkipReason::EmptyDamage),
+                SurfaceFrameOutcome::skipped(SlotOutcome::IdenticalComposite),
                 SurfaceFrameOutcome::submitted_at(Instant::now()),
             ]
             .into_iter(),
@@ -2648,7 +2690,7 @@ mod tests {
     fn the_damage_lifecycle_gets_the_composites_status() {
         // A skipped composite must reach `on_frame_submitted` as a skip, so
         // that its damage is retained for the next present.
-        let skipped = SurfaceFrameStatus::Skipped(SkipReason::Transient);
+        let skipped = SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost);
         let mut target = RecordingTarget::new(skipped);
         let outcome = present_one_frame(&mut target, &mut snapshot(9));
         assert_eq!(
@@ -3204,7 +3246,10 @@ mod tests {
     #[test]
     fn only_a_returned_present_reports_presented_feedback() {
         assert_eq!(
-            presented_feedback_for(4, SurfaceFrameOutcome::skipped(SkipReason::EmptyDamage)),
+            presented_feedback_for(
+                4,
+                SurfaceFrameOutcome::skipped(SlotOutcome::IdenticalComposite)
+            ),
             (WakeReason::NONE, None),
             "an empty-damage frame presents nothing and reports nothing"
         );
