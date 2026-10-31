@@ -1647,7 +1647,9 @@ impl WindowSurface {
     /// Begin the render stage of the frame about to be rendered (V1-D18):
     /// boundary population in it is bounded by `budget`, the render-stage
     /// budget r(T) of its refresh period, counted from `started`, the
-    /// instant the render thread took the frame (PF-15).
+    /// frame's render stage start (PF-15): the end of the render thread's
+    /// selection less the check's own time
+    /// (`FrameSnapshot::render_started_at`).
     pub(crate) fn begin_render_stage(
         &mut self,
         budget: std::time::Duration,
