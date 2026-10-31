@@ -6,7 +6,7 @@
 //! `pixels` feature.
 //!
 //! The snapshot exposes both the raw top-level primitive list (via
-//! [`Self::raw`]) and *flattened* accessors that recurse into
+//! [`PrimitiveSnapshot::raw`]) and *flattened* accessors that recurse into
 //! [`Primitive::Group`] entries. Most assertions want the flat view because
 //! views compose through groups (`Button` wraps its label in a clipped
 //! group, `.overlay(...)` wraps both subtrees, etc.) and tests don't want
