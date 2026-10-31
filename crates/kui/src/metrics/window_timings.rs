@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use kui_frame::timings::{
     FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, timing_epoch,
 };
+use kui_frame::{SlotOutcome, SlotOutcomeCounts};
 use parking_lot::Mutex;
 
 use super::frame_timings_ring::FrameTimingsRing;
@@ -26,7 +27,7 @@ use crate::window::WindowSessionId;
 static WINDOW_TIMINGS: Mutex<Vec<Arc<WindowTimings>>> = Mutex::new(Vec::new());
 
 /// One window's FrameTimings ring, link-slot accountant, input-latency
-/// histograms and GPU-timing status.
+/// histograms, GPU-timing status and slot-outcome counts.
 pub struct WindowTimings {
     session_id: WindowSessionId,
     ring: FrameTimingsRing,
@@ -37,6 +38,10 @@ pub struct WindowTimings {
     occluded_since: Mutex<Option<Instant>>,
     /// The last link tick's period in nanoseconds; 0 before the first tick.
     link_period_ns: AtomicU64,
+    /// Per-slot outcome counts (A9), indexed by `SlotOutcome::index`.
+    /// `SkippedMissed` stays 0 here: [`Self::slot_outcomes`] reads it from
+    /// the link-slot accountant.
+    slot_outcomes: [AtomicU64; SlotOutcome::ALL.len()],
     /// The window UI thread's QoS: 0 before the thread recorded it, 1 set,
     /// 2 not set (DLH-j).
     qos: AtomicU8,
@@ -60,6 +65,7 @@ impl WindowTimings {
             gpu_status: AtomicU8::new(GpuTimingStatus::NotCompiled.as_u8()),
             occluded_since: Mutex::new(None),
             link_period_ns: AtomicU64::new(0),
+            slot_outcomes: [const { AtomicU64::new(0) }; SlotOutcome::ALL.len()],
             qos: AtomicU8::new(0),
         }
     }
@@ -182,6 +188,33 @@ impl WindowTimings {
     pub fn link_period(&self) -> Option<Duration> {
         NonZeroU64::new(self.link_period_ns.load(Ordering::Relaxed))
             .map(|period_ns| Duration::from_nanos(period_ns.get()))
+    }
+
+    /// Recorder: one slot ended as `outcome` (render thread, frame step,
+    /// window task). Relaxed: a counter that orders nothing.
+    #[doc(hidden)]
+    pub fn note_slot_outcome(&self, outcome: SlotOutcome) {
+        self.slot_outcomes[outcome.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Per-slot outcome counts since the window opened, with every slot
+    /// closed as of `now` for `SkippedMissed` (the accountant's
+    /// `slots_missed`; reading anchors its grid, as
+    /// [`Self::link_slot_counters`] does). The counts are not a partition:
+    /// `WaitedForLatch` is counted beside the frame's own outcome.
+    pub fn slot_outcomes(&self, now: Instant) -> SlotOutcomeCounts {
+        let mut counts = SlotOutcomeCounts::default();
+        for outcome in SlotOutcome::ALL {
+            counts.add(
+                outcome,
+                self.slot_outcomes[outcome.index()].load(Ordering::Relaxed),
+            );
+        }
+        counts.add(
+            SlotOutcome::SkippedMissed,
+            self.link_slot_counters(now).slots_missed,
+        );
+        counts
     }
 
     /// Whether this window's frame threads run at user-interactive QoS
@@ -423,6 +456,43 @@ mod tests {
         };
         assert_eq!(demanded(true), 3);
         assert_eq!(demanded(false), 1);
+    }
+
+    #[test]
+    fn slot_outcomes_count_each_note_and_read_missed_slots_from_the_accountant() {
+        use kui_frame::SlotOutcome;
+
+        let timings = window_timings_for_test();
+        let base = timing_epoch() + Duration::from_secs(1);
+        timings.note_wake(base);
+        timings.note_demand(base, true);
+        timings.note_produced(base);
+        timings.note_slot_outcome(SlotOutcome::Produced);
+        timings.note_slot_outcome(SlotOutcome::Produced);
+        timings.note_slot_outcome(SlotOutcome::IdenticalComposite);
+        // Demanded from `base`, never presented: the slots up to `now` are
+        // missed.
+        let now = base + Duration::from_millis(35);
+        let counts = timings.slot_outcomes(now);
+        assert_eq!(counts.get(SlotOutcome::Produced), 2);
+        assert_eq!(counts.get(SlotOutcome::IdenticalComposite), 1);
+        assert_eq!(counts.get(SlotOutcome::Replaced), 0);
+        let missed = timings.link_slot_counters(now).slots_missed;
+        assert!(missed >= 1, "the demanded slots closed unpresented");
+        assert_eq!(counts.get(SlotOutcome::SkippedMissed), missed);
+    }
+
+    #[test]
+    fn slot_outcome_counts_serialize_as_a_map_by_variant_name() {
+        use kui_frame::{SlotOutcome, SlotOutcomeCounts};
+
+        let mut counts = SlotOutcomeCounts::default();
+        counts.add(SlotOutcome::Replaced, 3);
+        let json = serde_json::to_value(counts).expect("counts serialize");
+        let map = json.as_object().expect("a map");
+        assert_eq!(map.len(), 13);
+        assert_eq!(map["Replaced"], 3);
+        assert_eq!(map["Produced"], 0);
     }
 
     #[test]

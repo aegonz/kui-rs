@@ -248,6 +248,10 @@ pub struct WindowTask {
     /// input-latency histograms), shared with the render thread.
     #[cfg(feature = "metrics")]
     timings: Arc<crate::metrics::WindowTimings>,
+    /// The instant of the last `WaitUntil` the loop waited for, until the
+    /// next `Produce` or `Idle` (A9's `WaitedForLatch`).
+    #[cfg(feature = "metrics")]
+    waited_until: Option<Instant>,
 
     /// Devtools requests from the debug socket server, opened by
     /// [`Self::open_devtools`]; `None` until the event loop wires a window
@@ -477,6 +481,8 @@ impl WindowTask {
             _timings_registration: crate::metrics::register_window_timings(&parts.timings),
             #[cfg(feature = "metrics")]
             timings: parts.timings,
+            #[cfg(feature = "metrics")]
+            waited_until: None,
             #[cfg(feature = "devtools")]
             devtools_rx: None,
             #[cfg(feature = "devtools")]
@@ -725,10 +731,19 @@ impl WindowTask {
             self.observe_registrations(now);
             match self.scheduler.step(now) {
                 Decision::Produce(produce) => {
+                    #[cfg(feature = "metrics")]
+                    if waited_inside_slot(&produce.info, self.waited_until.take()) {
+                        self.timings
+                            .note_slot_outcome(kui_frame::SlotOutcome::WaitedForLatch);
+                    }
                     self.produce(&produce, now);
                     continue;
                 }
                 Decision::WaitUntil(at) => {
+                    #[cfg(feature = "metrics")]
+                    {
+                        self.waited_until = Some(at);
+                    }
                     // H-3: a re-produce owed before `at` wakes the loop too.
                     self.arm(self.retry.due().map_or(at, |due| due.min(at)));
                     self.step.container.scheduler().reclaim();
@@ -738,6 +753,10 @@ impl WindowTask {
                     }
                 }
                 Decision::Idle => {
+                    #[cfg(feature = "metrics")]
+                    {
+                        self.waited_until = None;
+                    }
                     self.step.container.scheduler().reclaim();
                     match self.retry.due() {
                         Some(due) => self.arm(due),
@@ -1358,6 +1377,19 @@ pub(super) fn needs_frame(outcome: &crate::component::EventOutcome) -> bool {
         || outcome.needs_accessibility()
         || outcome.is_capture_request()
         || outcome.is_release_request()
+}
+
+/// Whether the frame `info` describes waited for an instant inside its own
+/// slot before it was produced (A9's `WaitedForLatch`). Inside a slot the
+/// scheduler waits for the latch point L(k), or for a registration
+/// deadline (inferred from `Decision::WaitUntil`'s callers); a wait for the
+/// slot's begin V(k), or one an event cut short, is not counted. A wait for
+/// the next slot's entry, V(k+1) plus the tick grace (or plus the jitter
+/// tolerance while the link does not tick), counts too when no tick ends
+/// it first: from here it cannot be told from a wait for L(k+1).
+#[cfg(any(feature = "metrics", test))]
+fn waited_inside_slot(info: &kui_frame::FrameInfo, waited_until: Option<Instant>) -> bool {
+    waited_until.is_some_and(|at| info.begin < at && at <= info.now)
 }
 
 /// The late latch's GPU stage cost while nothing is measured (before a
@@ -2030,5 +2062,31 @@ mod tests {
             kept,
             "the next batch drained into the same storage"
         );
+    }
+
+    #[test]
+    fn only_a_wait_inside_the_frames_own_slot_is_a_latch_wait() {
+        let begin = Instant::now();
+        let info = kui_frame::FrameInfo {
+            slot: kui_frame::SlotIndex(4),
+            begin,
+            now: begin + Duration::from_millis(6),
+            target: begin + Duration::from_micros(8_333),
+            deadline: begin + Duration::from_millis(8),
+            period: Duration::from_micros(8_333),
+            native_period: Duration::from_micros(8_333),
+            kind: kui_frame::FrameKind::Input,
+        };
+        let latch = begin + Duration::from_millis(6);
+        assert!(waited_inside_slot(&info, Some(latch)), "a wait for L(k)");
+        assert!(
+            !waited_inside_slot(&info, Some(begin)),
+            "a wait for the slot's start"
+        );
+        assert!(
+            !waited_inside_slot(&info, Some(begin + Duration::from_millis(7))),
+            "a wait cut short: the frame came first"
+        );
+        assert!(!waited_inside_slot(&info, None));
     }
 }
