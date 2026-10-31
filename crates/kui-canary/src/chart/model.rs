@@ -126,6 +126,62 @@ impl ChartModelReplica {
         }
     }
 
+    /// A backfill page: `page`'s bars go in front of bar `at` (the oldest
+    /// resident bar), timed to end one bar before it.
+    pub fn prepend(&mut self, at: usize, page: &[Candle]) {
+        let at = at.min(self.candles.len());
+        let first = self.candles.get(at).map_or(START_TIME_S, |bar| bar.time_s);
+        let count = page.len() as i64;
+        let timed = page.iter().enumerate().map(|(index, bar)| Candle {
+            time_s: first - (count - index as i64) * BAR_SECONDS,
+            ..*bar
+        });
+        self.candles.splice(at..at, timed);
+    }
+
+    /// Playback closed `count` bars of `bar_seconds` each: the oldest `count`
+    /// bars leave and new ones walk on from the last close, so the length
+    /// stays. `count` is capped at the length.
+    pub fn append_bars(&mut self, count: usize, bar_seconds: i64) {
+        let count = count.min(self.candles.len());
+        if count == 0 {
+            return;
+        }
+        // Read before the drain: when every bar leaves, the walk still
+        // starts from the last close.
+        let mut previous = self.candles[self.candles.len() - 1];
+        self.candles.drain(..count);
+        for _ in 0..count {
+            self.mock_seq += 1;
+            let open = previous.close;
+            let close = open + (self.mock_seq as f64 * 0.9).sin() * 0.8;
+            // High and low at least 0.4 from the close, as a synthetic bar's
+            // are, so the dense chart's outputs stay inside its price pane.
+            let bar = Candle {
+                time_s: previous.time_s + bar_seconds,
+                open,
+                high: open.max(close) + 0.4,
+                low: open.min(close) - 0.4,
+                close,
+                volume: 1_000.0,
+            };
+            self.candles.push(bar);
+            previous = bar;
+        }
+        self.last_price = previous.close;
+    }
+
+    /// A seek: the newest `bars.len()` bars become `bars`, times included;
+    /// the length stays.
+    pub fn rewrite_window(&mut self, bars: &[Candle]) {
+        let keep = bars.len().min(self.candles.len());
+        let start = self.candles.len() - keep;
+        self.candles[start..].copy_from_slice(&bars[bars.len() - keep..]);
+        if let Some(last) = self.candles.last() {
+            self.last_price = last.close;
+        }
+    }
+
     /// The newest `count` bars.
     pub fn visible(&self, count: usize) -> &[Candle] {
         let start = self.candles.len().saturating_sub(count);
@@ -247,5 +303,62 @@ mod tests {
             assert_eq!(bar.close, page[offset].close);
         }
         assert_eq!(model.last_price, page[2].close);
+    }
+
+    #[test]
+    fn a_backfill_page_goes_in_front_of_the_oldest_resident_bar() {
+        let mut model = ChartModelReplica::synthetic(&ReplicaWeights::default());
+        let len = model.candles.len();
+        let at = len - 4_000;
+        let oldest = model.candles[at];
+        let page: Vec<Candle> = (0..500).map(synthetic_candle).collect();
+        model.prepend(at, &page);
+        assert_eq!(model.candles.len(), len + 500);
+        assert_eq!(model.candles[at + 500], oldest);
+        assert_eq!(model.candles[at + 499].time_s, oldest.time_s - BAR_SECONDS);
+        assert_eq!(model.candles[at].time_s, oldest.time_s - 500 * BAR_SECONDS);
+        assert_eq!(model.candles[at].close, page[0].close);
+    }
+
+    #[test]
+    fn playback_rolls_the_window_forward_without_growing_it() {
+        let mut model = ChartModelReplica::synthetic(&ReplicaWeights::default());
+        let len = model.candles.len();
+        let last = model.candles[len - 1];
+        model.append_bars(3, 1);
+        assert_eq!(model.candles.len(), len);
+        assert_eq!(model.candles[len - 3].time_s, last.time_s + 1);
+        assert_eq!(model.candles[len - 1].time_s, last.time_s + 3);
+        assert_eq!(model.candles[len - 3].open, last.close);
+        assert_eq!(model.last_price, model.candles[len - 1].close);
+        let last = model.candles[len - 1];
+        model.append_bars(len * 2, 60);
+        assert_eq!(model.candles.len(), len, "capped at the model's length");
+        assert_eq!(
+            (model.candles[0].time_s, model.candles[0].open),
+            (last.time_s + 60, last.close),
+            "every bar left, and the new ones walk on from the last close"
+        );
+        for bar in &model.candles {
+            assert!(
+                bar.high - bar.close >= 0.4 - 1e-9 && bar.close - bar.low >= 0.4 - 1e-9,
+                "an appended bar's high and low are at least 0.4 from its close: {bar:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_seek_rewrites_the_newest_bars_in_place() {
+        let mut model = ChartModelReplica::synthetic(&ReplicaWeights::default());
+        let len = model.candles.len();
+        let older = model.candles[len - 2_001];
+        let window: Vec<Candle> = (0..2_000)
+            .map(|index| synthetic_candle(index + 50_000))
+            .collect();
+        model.rewrite_window(&window);
+        assert_eq!(model.candles.len(), len);
+        assert_eq!(&model.candles[len - 2_000..], window.as_slice());
+        assert_eq!(model.candles[len - 2_001], older);
+        assert_eq!(model.last_price, window[1_999].close);
     }
 }

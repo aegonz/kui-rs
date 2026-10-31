@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use kui::component::{EventTimestamp, InputEvent, PointerSignalEvent};
+use kui::component::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
 use kui::event::WheelSequenceEvent;
 use kui::input::{Modifiers, MouseButton, ScrollDelta};
 use kui_perf_schema::{Distribution, Metric, NotCapturedReason};
@@ -173,6 +173,11 @@ pub fn press_at(harness: &mut Harness, pressed: bool, x: f32, y: f32) {
             y,
             timestamp: EventTimestamp::now(),
         });
+}
+
+/// Dispatch one trackpad pan or pinch phase without pumping.
+pub fn gesture(harness: &mut Harness, event: PointerGestureEvent) {
+    let _ = harness.container_mut().handle_pointer_gesture_input(event);
 }
 
 #[cfg(test)]
