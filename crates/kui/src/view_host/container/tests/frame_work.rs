@@ -387,3 +387,45 @@ fn a_reconciling_frame_shares_the_environment_instead_of_copying_it() {
          environment values: it copied the environment"
     );
 }
+
+/// PPD-7: a size-class change applied inside a frame step marks the
+/// full-tree reconcile for that step's rebuild and requests no frame; the
+/// same change outside a step still requests one.
+#[test]
+fn an_in_frame_size_class_change_marks_the_reconcile_without_a_frame_request() {
+    let (handle, tx) = test_runtime_and_channel();
+    let mut container =
+        ViewContainer::new(Box::new(|| Box::new(Empty) as Box<dyn AnyView>), handle, tx);
+    // Regular: 200 to 400 points wide.
+    container.update_viewport_geometry(Size::new(399.0, 300.0), 1.0);
+    container.rebuild();
+    container.layout();
+    let _ = container.scheduler().fire_at(Instant::now());
+    assert!(
+        container.scheduler().requested_lanes().is_empty(),
+        "the setup's request is spent"
+    );
+    // Expanded: 400 points and wider.
+    container.update_viewport_geometry_in_frame(Size::new(400.0, 300.0), 1.0);
+    assert_eq!(
+        container.pending_full_tree_reconcile_reason(),
+        Some(FullTreeReconcileReason::SizeClass)
+    );
+    assert!(
+        container.scheduler().requested_lanes().is_empty(),
+        "the step that applied it rebuilds next; no second frame"
+    );
+    container.rebuild();
+    container.layout();
+    assert_eq!(container.pending_full_tree_reconcile_reason(), None);
+    let _ = container.scheduler().fire_at(Instant::now());
+    assert!(container.scheduler().requested_lanes().is_empty());
+    container.update_viewport_geometry(Size::new(399.0, 300.0), 1.0);
+    assert!(
+        container
+            .scheduler()
+            .requested_lanes()
+            .contains(Lane::Rebuild),
+        "outside a step the change still asks for a frame"
+    );
+}

@@ -968,9 +968,9 @@ fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
     run.parked_after(parks);
     let fired_kinds = || fired.lock().unwrap_or_else(PoisonError::into_inner).clone();
 
-    // An idle pointer: the animation takes each slot at its tick (slot 1's
-    // frame also carries the window's startup demand). Nine slots publish
-    // enough frames to warm the estimator: L(k) is 3.8 to 5.7 ms after the tick.
+    // An idle pointer: the animation takes each slot at its tick, from
+    // slot 1 on. Nine slots publish enough frames to warm the estimator:
+    // L(k) is 3.8 to 5.7 ms after the tick.
     run.steps(8 * 9); // slot 9's tick
     let tick = run.now();
     let state = run.harness.probe();
@@ -1543,8 +1543,8 @@ fn the_late_latch_reserves_the_gpu_cost_the_render_thread_reported() {
 #[test]
 fn a_presented_baseline_counts_a_frame_still_on_its_way_to_the_presenter() {
     let mut run = Manual::start(Box::new(empty));
-    // Slot 2's tick. Slot 1 is taken: at PERIOD the cold seed puts the latch
-    // at the tick, so the mount's content frame is produced there.
+    // Slot 2's tick, a free slot: after the startup frame nothing takes
+    // slot 1 or slot 2.
     run.steps(16);
     let before = run.presented_count();
     let hold = run.harness.hold_presents();
@@ -1679,8 +1679,8 @@ fn a_presented_frame_costs_the_window_task_no_wake() {
                 ControlFlow::Continue
             });
     run.parked_after(parks);
-    // Slots 1 and 2: the startup demand is spent, and the animation holds
-    // each slot at its tick.
+    // Slots 1 and 2: the animation holds each slot at its tick before the
+    // count starts.
     run.steps(16);
     let base = run.presented_count();
     let before = run.harness.settle(SETTLE);
@@ -2113,8 +2113,8 @@ fn occlusion_stops_frames_and_the_link_and_exposure_produces_one_frame() {
 #[test]
 fn an_occluded_window_is_not_rewoken_by_a_notify_storm() {
     let mut run = Manual::start(Box::new(empty));
-    // Slot 1's exact seed consumes mount content. Slot 2 is free for the
-    // exposure frame, and the link is still running.
+    // Slot 2's tick: after the startup frame nothing takes slot 1 or 2, so
+    // slot 2 is free for the exposure frame, and the link is still running.
     run.steps(16);
     run.send(WindowEvent::Occluded { occluded: true });
     let scheduler = Arc::clone(run.harness.scheduler());
@@ -4595,5 +4595,38 @@ fn an_accessibility_build_left_over_continues_in_one_clean_step() {
         state.frames.len(),
         "then idle"
     );
+    run.harness.shutdown();
+}
+
+/// PPD-7: an empty view publishes its startup frame and nothing else. That
+/// frame applies the window's geometry, which moves the size class (the
+/// default metrics are for a zero size, Compact; 400 by 300 is Expanded);
+/// the same step reconciles for it, so it asks for no second frame.
+#[test]
+fn an_empty_view_publishes_one_frame_at_start_and_then_idles() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let state = run.harness.probe();
+    let frames = published(&state);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, FrameKind::Initial);
+    run.harness.shutdown();
+}
+
+/// PPD-7: a resize across a size class (Expanded at 400 to Regular at 399)
+/// produces exactly one frame.
+#[test]
+fn a_resize_across_a_size_class_produces_one_frame() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let before = run.harness.probe();
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(399, 300, 1.0),
+    });
+    run.steps(40);
+    let state = run.harness.probe();
+    let frames = state.frames[before.frames.len()..].to_vec();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert!(frames[0].published);
     run.harness.shutdown();
 }
