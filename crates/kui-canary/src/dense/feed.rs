@@ -542,4 +542,29 @@ mod tests {
             "the check and the sample ran while the backfill lock was held"
         );
     }
+
+    #[test]
+    fn once_the_landed_page_applies_no_sample_takes_the_backfill_lock() {
+        let (feed, _) = feed();
+        feed.request_backfill();
+        assert!(feed.land_backfill());
+        let (_, landed) = feed.sample();
+        assert_eq!(landed, 1, "the sample applied the page");
+        let backfill = feed.backfill.lock();
+        let (sender, answer) = std::sync::mpsc::channel();
+        let reader = {
+            let feed = Arc::clone(&feed);
+            std::thread::spawn(move || {
+                let _ = sender.send(feed.sample().1);
+            })
+        };
+        let answered = answer.recv_timeout(Duration::from_secs(5));
+        drop(backfill);
+        reader.join().expect("the reader");
+        assert_eq!(
+            answered,
+            Ok(1),
+            "the sample ran while the backfill lock was held"
+        );
+    }
 }
