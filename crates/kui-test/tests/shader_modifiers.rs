@@ -5,22 +5,22 @@
 //! The pixel tests need the `pixels` feature. The frame-demand test for
 //! `.shader_effect_dynamic()` runs headless.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use kui::VisualModifiers;
 use kui::animation::{
-    AnimationChannel, AnimationController, AnimationPolicy, AnimationSpec, FakeAnimationClock,
+    Animation, AnimationChannel, AnimationController, AnimationPolicy, AnimationSpec,
+    AnimationStatus, ListenerHandle,
 };
 use kui::component::AnyElement;
 use kui::component::primitives::RectView;
 #[cfg(feature = "pixels")]
 use kui::component::primitives::ShaderFillView;
 use kui::composites::{DynamicShaderEffectElement, UniformContext};
-use kui::frame::{Activity, FOREGROUND, FrameInfo, FrameKind, Lane, SlotIndex};
+use kui::frame::{Activity, Lane};
 use kui::interaction::ElementId;
 use kui::render::{ShaderSchema, ShaderSource, ShaderUniforms, UniformField, UniformKind};
-use kui::scheduler::SchedulerBinding;
 use kui::style::Color;
 use kui_test::Harness;
 
@@ -60,7 +60,7 @@ fn tint_schema() -> ShaderSchema {
 #[test]
 #[cfg(feature = "pixels")]
 fn shader_fill_view_paints_the_registered_shader() {
-    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
+    let mut builder = Harness::builder().size(48.0, 48.0);
     let id = builder.register_shader(
         "solid_color",
         ShaderSource::Wgsl(COLOR_PAINT_SHADER),
@@ -89,7 +89,7 @@ fn shader_fill_view_paints_the_registered_shader() {
 #[test]
 #[cfg(feature = "pixels")]
 fn shader_effect_modifier_runs_shader_over_subtree() {
-    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
+    let mut builder = Harness::builder().size(48.0, 48.0);
     let id = builder.register_shader(
         "tint",
         ShaderSource::Wgsl(TINT_EFFECT_SHADER),
@@ -115,7 +115,7 @@ fn shader_effect_modifier_runs_shader_over_subtree() {
 #[test]
 #[cfg(feature = "pixels")]
 fn shader_effect_dynamic_runs_closure_each_render_with_layout_size() {
-    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
+    let mut builder = Harness::builder().size(48.0, 48.0);
     let id = builder.register_shader(
         "tint",
         ShaderSource::Wgsl(TINT_EFFECT_SHADER),
@@ -186,20 +186,67 @@ fn shader_effect_dynamic_runs_closure_each_render_with_layout_size() {
     );
 }
 
+/// An `Animation<f64>` the view takes before the harness exists, which
+/// delegates to a controller on the harness's own binding once the test
+/// sets it. `DynamicShaderEffect` takes its animations while the view is
+/// built (inside `HarnessBuilder::build`) and subscribes to them when the
+/// element mounts (the first frame); the test sets the controller between
+/// the two.
+struct LateAnimation(OnceLock<Arc<dyn Animation<f64>>>);
+
+impl LateAnimation {
+    fn inner(&self) -> &Arc<dyn Animation<f64>> {
+        self.0
+            .get()
+            .expect("the test sets the animation before the first frame")
+    }
+}
+
+impl Animation<f64> for LateAnimation {
+    fn value(&self) -> f64 {
+        self.inner().value()
+    }
+
+    fn status(&self) -> AnimationStatus {
+        self.inner().status()
+    }
+
+    fn add_listener_boxed(&self, listener: Box<dyn Fn() + Send + Sync>) -> ListenerHandle {
+        self.inner().add_listener_boxed(listener)
+    }
+
+    fn add_status_listener_boxed(
+        &self,
+        listener: Box<dyn Fn(AnimationStatus) + Send + Sync>,
+    ) -> ListenerHandle {
+        self.inner().add_status_listener_boxed(listener)
+    }
+}
+
+/// What an animation tick left on the effect, read right after the effect's
+/// own listener ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TickMarks {
+    /// Waiting in the Paint lane.
+    paint: bool,
+    /// Rebuild-dirty.
+    rebuild: bool,
+    /// Attributed relayout work.
+    layout: bool,
+}
+
 /// ADR-046 decision 24: the effect reads its uniforms at render, so an
-/// animation tick marks the node on the Paint lane. The next frame runs the
-/// uniforms closure with the new value and never rebuilds the element.
+/// animation tick marks the node on the Paint lane. The tick's frame runs
+/// the uniforms closure with the new value and never rebuilds the element.
+/// On the frame loop the tick, its marks and the frame are one step: the
+/// test reads the marks from a listener that runs right after the effect's,
+/// and asserts on the frame.
 #[test]
 fn shader_effect_dynamic_animation_tick_repaints_without_rebuild() {
-    // The animation fires on its own binding so the test can read the node's
-    // marks between the tick and the frame that consumes them.
-    let t0 = Instant::now();
-    let wake = kui::app::wake::WakeSlot::new();
-    let binding = SchedulerBinding::new(Arc::new(FakeAnimationClock::new(t0)), wake);
-    let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
-    let animation = controller.animation();
+    let late = Arc::new(LateAnimation(OnceLock::new()));
+    let animation: Arc<dyn Animation<f64>> = late.clone();
 
-    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
+    let mut builder = Harness::builder().size(48.0, 48.0);
     let id = builder.register_shader(
         "tint",
         ShaderSource::Wgsl(TINT_EFFECT_SHADER),
@@ -223,6 +270,13 @@ fn shader_effect_dynamic_animation_tick_repaints_without_rebuild() {
             }),
         )
     });
+    // The harness's binding exists now: the frame loop fires the controller
+    // like any registration.
+    let controller = AnimationController::new(h.scheduler(), Lane::Paint, Activity::Essential);
+    assert!(
+        late.0.set(controller.animation()).is_ok(),
+        "the animation is set once"
+    );
     h.pump_until_idle();
     let effect = dynamic_shader_effect_id(&mut h);
     let renders_before = sampled.lock().unwrap().len();
@@ -231,35 +285,70 @@ fn shader_effect_dynamic_animation_tick_repaints_without_rebuild() {
     let spec = AnimationSpec::linear(Duration::from_millis(100))
         .resolve(AnimationPolicy::Normal, AnimationChannel::Motion)
         .expect("normal motion resolves");
+    let rebuilt = h.observe_dirty();
+    let relayouts = h.full_relayout_passes();
+    // The effect subscribed when it mounted, and a controller notifies in
+    // subscription order, so this listener runs right after the effect
+    // marks itself, inside the frame step's firing and before its frame.
+    let registry = h.dirty_registry();
+    let marks: Arc<Mutex<Vec<TickMarks>>> = Arc::default();
+    let marks_by_tick = Arc::clone(&marks);
+    let _probe = controller.animation().add_listener_boxed(Box::new(move || {
+        marks_by_tick.lock().unwrap().push(TickMarks {
+            paint: registry.is_paint_only(effect),
+            rebuild: registry.is_dirty(effect),
+            layout: registry.is_layout_changed(effect),
+        });
+    }));
     let _run = controller.animate_to(1.0, spec);
-    // The first firing anchors the run at zero elapsed; the second advances it.
-    binding.recycle(binding.fire(&slot(0, t0), &FOREGROUND));
-    binding.recycle(binding.fire(&slot(1, t0 + Duration::from_millis(50)), &FOREGROUND));
-    let ticked = controller.value();
+    // The first firing anchors the run at zero elapsed; the next slot's
+    // advances it (8.333 ms of 100 ms).
+    let ticked = (0..4)
+        .find_map(|_| {
+            h.pump();
+            let value = controller.value();
+            (value > 0.0).then_some(value)
+        })
+        .unwrap_or_else(|| controller.value());
     assert!(
         ticked > 0.0 && ticked < 1.0,
         "the tick advances the run: {ticked}"
     );
 
+    let marks = marks.lock().unwrap().clone();
+    assert!(!marks.is_empty(), "the tick notifies the effect");
+    let paint_only = TickMarks {
+        paint: true,
+        rebuild: false,
+        layout: false,
+    };
     assert!(
-        h.is_paint_dirty(effect),
-        "an animation tick must mark the effect on the Paint lane",
-    );
-    assert!(
-        !h.is_rebuild_dirty(effect),
-        "an animation tick must not mark the effect for rebuild",
-    );
-    assert!(
-        !h.is_layout_changed(effect),
-        "an animation tick must not attribute relayout work to the effect",
+        marks.iter().all(|&tick| tick == paint_only),
+        "an animation tick must mark the effect on the Paint lane only: {marks:?}",
     );
 
-    let rebuilt = h.observe_dirty();
-    h.pump();
+    let fired = h.last_fired_lanes();
+    assert!(
+        fired.contains(Lane::Paint),
+        "the tick's frame fired the controller's Paint lane: {fired:?}",
+    );
+    assert!(
+        !fired.contains(Lane::Layout) && !fired.contains(Lane::Rebuild),
+        "an animation tick must ask for no layout or rebuild: {fired:?}",
+    );
     assert!(
         rebuilt.is_clean(),
-        "the tick's frame must rebuild nothing, rebuilt {:?}",
+        "the tick's frames must rebuild nothing, rebuilt {:?}",
         rebuilt.newly_dirty(),
+    );
+    assert_eq!(
+        h.full_relayout_passes(),
+        relayouts,
+        "an animation tick must not relayout the tree",
+    );
+    assert!(
+        !h.is_paint_dirty(effect),
+        "the tick's frame consumed the effect's Paint mark",
     );
     let sampled = sampled.lock().unwrap();
     assert!(
@@ -271,21 +360,6 @@ fn shader_effect_dynamic_animation_tick_repaints_without_rebuild() {
         Some(ticked),
         "the closure must sample the ticked value",
     );
-}
-
-/// A slot of the test's own animation binding, targeting `at`.
-fn slot(index: u64, at: Instant) -> FrameInfo {
-    let period = Duration::from_millis(8);
-    FrameInfo {
-        slot: SlotIndex(index),
-        begin: at,
-        now: at,
-        target: at,
-        deadline: at,
-        period,
-        native_period: period,
-        kind: FrameKind::Animation,
-    }
 }
 
 /// The id of the one mounted `DynamicShaderEffect` element.
