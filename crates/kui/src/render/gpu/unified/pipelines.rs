@@ -1061,4 +1061,57 @@ fn fs_paint(in: VertexOutput) -> @location(0) vec4<f32> {
             "recorded by the first note"
         );
     }
+
+    /// Wall time of one format's prewarm on a fresh set (6 modules and 18
+    /// pipelines, computed) with 1 builder thread and with the default
+    /// count, alternating, 9 runs each. The fan-out is kept only if its
+    /// median is at least 20% lower (an estimate); the reading and the
+    /// decision are in `docs/perf/v2-v2-prewarm.md`.
+    #[test]
+    #[ignore = "a measurement, run by hand; its reading is in docs/perf/v2-v2-prewarm.md"]
+    fn measure_builder_threads() {
+        const RUNS: usize = 9;
+        let Some(fixture) = TestGpuFixture::try_new() else {
+            eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+            return;
+        };
+        let format = TextureFormat::Bgra8UnormSrgb;
+        let default = default_build_threads();
+        let time = |threads: usize| {
+            let set = PipelineSet::with_build_threads(
+                Arc::clone(&fixture.device),
+                Arc::new(ShaderRegistry::new()),
+                threads,
+            );
+            let (tx, rx) = mpsc::channel();
+            let start = std::time::Instant::now();
+            set.prewarm_then(format, move || {
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(BUILD_TIMEOUT)
+                .expect("the prewarm finished");
+            start.elapsed()
+        };
+        let (mut one, mut many) = (Vec::new(), Vec::new());
+        for run in 0..RUNS {
+            // Alternate the order so neither count always runs second.
+            let (single, fanned) = if run % 2 == 0 {
+                let single = time(1);
+                (single, time(default))
+            } else {
+                let fanned = time(default);
+                (time(1), fanned)
+            };
+            println!("run {run}: 1 thread {single:?}, {default} threads {fanned:?}");
+            one.push(single);
+            many.push(fanned);
+        }
+        one.sort_unstable();
+        many.sort_unstable();
+        println!(
+            "median: 1 thread {:?}, {default} threads {:?}",
+            one[RUNS / 2],
+            many[RUNS / 2]
+        );
+    }
 }
