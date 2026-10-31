@@ -163,6 +163,9 @@ impl UnifiedRenderer {
     ) -> Self {
         let device = Arc::clone(pipelines.device());
         let layouts = pipelines.layouts();
+        // Queue this format for the set's worker, so its pipelines build in
+        // parallel while this thread waits for, or builds, each in turn.
+        pipelines.prewarm(format);
         // Every pipeline this renderer draws with, waited for here, off the
         // frame path. The set builds each one once per format.
         let engine = |kind: PipelineKind, variant: PipelineVariant| {
