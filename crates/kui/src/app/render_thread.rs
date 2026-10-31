@@ -420,19 +420,21 @@ impl PresentFrame for Compositor {
 /// finalisation and the damage lifecycle follow the present call, so `r`
 /// ends at the instant the outcome carries, not when `present_frame`
 /// returns. And a frame checked with a rider still on it (below) configures
-/// inside its check and acquires again inside its present, so it records no
-/// cost at all. Every returned present, a rider frame's included, stores
-/// its outcome's GPU cost sample on `wake` ([`WakeSlot::note_gpu_cost`]).
-/// A returned present also stores `kui_frame::Presented` on `wake`
-/// (V1-D12): "presented" means the present call returned, a lower bound on
-/// when the frame is shown. No store wakes the window task, which reads the
-/// costs when it next publishes and the feedback at the top of its next
-/// iteration.
+/// inside its check (and, when the loop took it after the acquire, acquires
+/// again inside its present), so it records no cost at all. Every returned
+/// present, a rider frame's included, stores its outcome's GPU cost sample
+/// on `wake` ([`WakeSlot::note_gpu_cost`]). A returned present also
+/// stores `kui_frame::Presented` on `wake` (V1-D12): "presented" means the
+/// present call returned, a lower bound on when the frame is shown. No
+/// store wakes the window task, which reads the costs when it next
+/// publishes and the feedback at the top of its next iteration.
 ///
 /// Each iteration waits for a publication and applies its pending surface
 /// riders (present mode, then resize). It then takes the newest publication
 /// ([`select_newest`]); a rider published during that configure is applied
-/// before the take, with no drawable held. It checks the frame's composite
+/// before the take, with no drawable held, and after [`LATE_RIDER_ROUNDS`]
+/// such rounds the newest is taken with its rider still on it, which its
+/// check applies before the acquire. It checks the frame's composite
 /// and acquires a drawable only if the composite changes the screen: an
 /// identical one goes straight to `present_frame`, which skips it without
 /// an acquire (A9, `design.md` §3). After the acquire it takes again
@@ -556,12 +558,12 @@ fn render_loop_with_clock(
             SurfaceFrameStatus::Submitted => {
                 let present_returned_at = outcome.present_returned_at();
                 // A rider still on the snapshot survived the late-rider
-                // rounds: its check applied it, which configured the
-                // surface and dropped the held drawable, and the composite
-                // acquired again. That is a configure and swapchain
-                // backpressure, so this frame's time is not a render cost
-                // (PF-3). A frame with no render stage cannot submit: its
-                // present skips it.
+                // rounds: its check applied it, a configure. On a frame
+                // taken after the acquire, that configure dropped the held
+                // drawable and the composite acquired again. A configure
+                // and swapchain backpressure are not render work, so this
+                // frame's time is not a render cost (PF-3). A frame with no
+                // render stage cannot submit: its present skips it.
                 if !rider_left && let Some(render_started_at) = render_started_at {
                     // `r` ends when the present call returned, the instant
                     // the outcome already carries: `present_frame` returns
@@ -929,13 +931,15 @@ fn apply_riders(target: &mut impl FrameTarget, riders: SurfaceRiders) {
 /// On the normal path the loop moved the riders off before the take
 /// ([`FrameMailbox::take_surface_riders`], [`select_newest`],
 /// [`check_and_acquire`]), so none is left and a held drawable survives. A
-/// rider still here arrived after [`LATE_RIDER_ROUNDS`] rounds: applying it
-/// drops a held drawable, and the render acquires again once. A
-/// publication that lands during that re-acquire waits for the next
-/// iteration. Only a stream of riders reaches this: a resize or a
-/// present-mode change published during every configure-and-acquire round,
-/// the pre-acquire one included. Such a frame's time holds a configure and
-/// an acquire wait, so the loop records no render cost for it (PF-3).
+/// rider still here arrived after [`LATE_RIDER_ROUNDS`] rounds, and only a
+/// stream of riders reaches this: a resize or a present-mode change
+/// published during each configure before the acquire, or during the
+/// acquire and each re-acquire after it. Before the acquire no drawable is
+/// held yet, and the loop acquires once after this check. After it,
+/// applying the rider drops the held drawable and the render acquires
+/// again once; a publication that lands during that re-acquire waits for
+/// the next iteration. Either way the check holds a configure, so the loop
+/// records no render cost for the frame (PF-3).
 fn check_one_frame(target: &mut impl FrameTarget, snapshot: &mut FrameSnapshot) -> CompositeCheck {
     apply_riders(target, SurfaceRiders::take_from(snapshot));
     // `take_from` dropped forced full damage that a taken resize subsumes,
@@ -2364,7 +2368,8 @@ mod tests {
         /// `present_frame` for `frame_id`, and whether a resize or a present
         /// mode still rode the snapshot. That happens only after
         /// [`LATE_RIDER_ROUNDS`] rounds; the compositor then applies it in
-        /// its check and re-acquires once in its render.
+        /// its check, and re-acquires once in its render when the loop took
+        /// the snapshot after the acquire.
         Present {
             frame_id: u64,
             late_resize: bool,

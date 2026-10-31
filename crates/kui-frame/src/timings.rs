@@ -105,8 +105,9 @@ pub enum FrameStage {
     Dequeued = 6,
     /// Render: `Surface::get_current_texture` returned a drawable. After the
     /// check (A9); a frame replaced after the acquire keeps the acquire's
-    /// stamp. A frame whose rider reconfigured the surface acquires again
-    /// after `DamageDiffed`, and this stamp is that later acquire.
+    /// stamp. A frame taken after the acquire with a rider still on it
+    /// reconfigures the surface in its check and acquires again after
+    /// `DamageDiffed`, and this stamp is that later acquire.
     Acquired = 7,
     /// Render: `FrameMailbox::take_latest` returned the newest publication,
     /// the take of the frame presented: before the check, or after the

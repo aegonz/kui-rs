@@ -110,9 +110,11 @@ pub struct FrameSnapshot {
     /// `None` runs the budget from its own frame start.
     ///
     /// A frame taken with a rider still on it (after the late-rider rounds)
-    /// configures inside its check and acquires again inside its present.
-    /// Both follow this instant, so they count against the budget: such a
-    /// frame defers the optional work.
+    /// configures inside its check, so the configure counts against the
+    /// budget. When the loop took it after the acquire, that configure
+    /// drops the held drawable and its present acquires again: the wait
+    /// follows this instant, so it counts too. Such a frame has that much
+    /// less of the budget left for the optional work.
     pub render_started_at: Option<Instant>,
     /// Monotonic timestamp captured immediately before the producer publishes
     /// this snapshot into the render-thread mailbox.
