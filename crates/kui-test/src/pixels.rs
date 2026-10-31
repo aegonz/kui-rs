@@ -31,7 +31,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kui::render::{Primitive, ShaderRegistry, UnifiedRenderer};
+use kui::render::{PipelineSet, Primitive, ShaderRegistry, UnifiedRenderer};
 use kui::text::TextSystem;
 
 /// Per-call timing split for [`PixelRenderer::render_to_image_with_timing`].
@@ -167,20 +167,33 @@ impl PixelRenderer {
         }))
         .expect("kui-test pixels: wgpu device acquisition failed");
 
-        let device = Arc::new(device);
-        let queue = Arc::new(queue);
-        let renderer = UnifiedRenderer::new(
-            Arc::clone(&device),
+        let pipelines = PipelineSet::new(Arc::new(device), Arc::new(shader_registry.clone()));
+        Self::with_pipelines(Arc::new(queue), pipelines, text_system)
+    }
+
+    /// A pixel renderer over an existing device's pipeline set: it clones
+    /// its pipelines out of the set, so a second renderer on one set
+    /// compiles nothing for a format the set has built. `queue` is the queue
+    /// of the set's device.
+    #[must_use]
+    pub fn with_pipelines(
+        queue: Arc<wgpu::Queue>,
+        pipelines: Arc<PipelineSet>,
+        text_system: Arc<Mutex<TextSystem>>,
+    ) -> Self {
+        let device = Arc::clone(pipelines.device());
+        let renderer = UnifiedRenderer::with_pipelines(
+            &pipelines,
             Arc::clone(&queue),
             wgpu::TextureFormat::Rgba8UnormSrgb,
             Arc::clone(&text_system),
-            shader_registry,
-            // The device keeps wgpu's own uncaptured-error handler, which
-            // panics: a test whose frame the GPU rejects fails there, and no
-            // frame follows it. No handler moves this count.
+            // No handler moves this count. The device the other constructors
+            // create keeps wgpu's own uncaptured-error handler, which panics:
+            // a test whose frame the GPU rejects fails there, and no frame
+            // follows it. A shared device's errors are counted by whoever
+            // installed its handler.
             kui::graphics::GpuErrorCount::default(),
         );
-
         Self {
             device,
             queue,
@@ -377,6 +390,18 @@ impl PixelRenderer {
     /// a deterministic font.
     pub fn text_system(&self) -> Arc<Mutex<TextSystem>> {
         Arc::clone(&self.text_system)
+    }
+
+    /// The queue the renderer submits to.
+    #[must_use]
+    pub fn queue(&self) -> &Arc<wgpu::Queue> {
+        &self.queue
+    }
+
+    /// The pipeline set the renderer's pipelines come from.
+    #[must_use]
+    pub fn pipelines(&self) -> &Arc<PipelineSet> {
+        self.renderer.pipelines()
     }
 }
 

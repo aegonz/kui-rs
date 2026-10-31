@@ -438,13 +438,6 @@ impl PipelineSet {
 
     /// [`Self::prewarm`], then run `then` on the worker once every one of
     /// those pipelines is built. Without a worker, `then` runs now.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests call it until the graphics context prewarms its device's set"
-        )
-    )]
     pub(crate) fn prewarm_then(&self, format: TextureFormat, then: impl FnOnce() + Send + 'static) {
         self.prewarm_inner(format, Some(Box::new(then)));
     }
@@ -452,13 +445,6 @@ impl PipelineSet {
     /// Record a window surface's format. A format the set was not asked to
     /// prewarm is a missed guess: warn once (`info!` compiles out of release
     /// builds) and queue its pipelines now.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests call it until window surfaces note their format"
-        )
-    )]
     pub(crate) fn note_surface_format(&self, format: TextureFormat) {
         if self.note_format(format) {
             tracing::warn!(

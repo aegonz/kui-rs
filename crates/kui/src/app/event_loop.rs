@@ -177,10 +177,6 @@ pub struct AppHandler {
     /// Optional app observer for durable window-session persistence.
     session_observer: Option<WindowSessionChangeHandler>,
 
-    /// Snapshot of user shader registrations sealed at `App::run()`. Each
-    /// new window's renderer compiles a pipeline per registered shader.
-    shader_registry: crate::render::ShaderRegistry,
-
     /// The OS activity flags this host last read (V1-D17). Every window's
     /// loop reads them at the top of each iteration (DLH-i).
     os_activity: Arc<OsActivityCell>,
@@ -214,7 +210,6 @@ pub(super) struct AppHandlerConfig {
     pub(super) env_entries: Arc<Vec<EnvEntry>>,
     pub(super) session_observer: Option<WindowSessionChangeHandler>,
     pub(super) clipboard_override: Option<Arc<dyn crate::app::ClipboardService>>,
-    pub(super) shader_registry: crate::render::ShaderRegistry,
     pub(super) os_activity: Arc<OsActivityCell>,
     pub(super) proxy: Arc<EventLoopProxy<HostWake>>,
 }
@@ -314,7 +309,6 @@ impl AppHandler {
             env_entries,
             session_observer,
             clipboard_override,
-            shader_registry,
             os_activity,
             proxy,
         } = config;
@@ -342,7 +336,6 @@ impl AppHandler {
             env_entries,
             clipboard_override,
             session_observer,
-            shader_registry,
             os_activity,
             proxy,
             full_screen_exits: Vec::new(),
@@ -415,12 +408,7 @@ impl AppHandler {
         );
         window.set_visible(true);
 
-        let surface = WindowSurface::new(
-            &self.graphics,
-            window.clone(),
-            options.latency_profile,
-            &self.shader_registry,
-        );
+        let surface = WindowSurface::new(&self.graphics, window.clone(), options.latency_profile);
         self.windows
             .insert(id, window.clone(), event_tx, accessibility_adapter);
         // S-05, S-06: the display's caps go to the task, and its native
@@ -458,16 +446,15 @@ impl AppHandler {
             default_font_family: self.graphics.default_font_family.clone(),
             latency_profile: options.latency_profile,
             os_activity: Arc::clone(&self.os_activity),
-            // Share the live device/queue/text-system (cloned `Arc`s) and a
-            // shallow shader-registry clone so the window task can build a
-            // UI-thread offscreen renderer for devtools screenshots without
-            // touching the render thread.
+            // Share the live pipeline set, queue and text system (cloned
+            // `Arc`s) so the window task can build a UI-thread offscreen
+            // renderer for devtools screenshots without touching the render
+            // thread.
             #[cfg(feature = "devtools")]
             screenshot_gpu: Some(crate::devtools::ScreenshotGpu {
-                device: Arc::clone(&self.graphics.device),
+                pipelines: Arc::clone(&self.graphics.pipelines),
                 queue: Arc::clone(&self.graphics.queue),
                 text_system: Arc::clone(&self.graphics.text_system),
-                shader_registry: self.shader_registry.clone(),
                 gpu_errors: self.graphics.gpu_errors.clone(),
             }),
         });

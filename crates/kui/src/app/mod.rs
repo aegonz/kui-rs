@@ -547,9 +547,14 @@ impl App {
     /// The app's whole life on `async_runtime`: startup, the event loop, and
     /// the exit that joins every UI thread and drains KUI's tasks.
     fn run_on(mut self, async_runtime: AsyncRuntime) {
-        // Initialize GPU and load fonts (blocks until complete)
-        let graphics =
-            async_runtime.block_on(GraphicsContext::new(self.fonts, self.default_font_family));
+        // Initialize GPU and load fonts (blocks until complete). The
+        // registry is sealed here: the device's pipeline set builds one
+        // pipeline per registered shader and format.
+        let graphics = async_runtime.block_on(GraphicsContext::new(
+            self.fonts,
+            self.default_font_family,
+            Arc::new(self.shader_registry),
+        ));
 
         // The host wakes on proxy user events (H01), so the event loop exists
         // before the command channel that wakes it.
@@ -615,7 +620,6 @@ impl App {
             env_entries,
             session_observer: self.window_session_observer,
             clipboard_override: self.clipboard_override,
-            shader_registry: self.shader_registry,
             os_activity,
             proxy: Arc::clone(&proxy),
         });
