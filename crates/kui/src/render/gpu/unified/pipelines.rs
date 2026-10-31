@@ -291,7 +291,8 @@ struct Slot {
     /// Checked and pushed under this lock, and drained under it after the
     /// pipeline is set, so a waiter is never missed.
     waiters: Mutex<Vec<Repaint>>,
-    /// Queued for the worker once; never reset.
+    /// Queued for the worker once; never reset. Set under the queue lock,
+    /// in the hold that pushes the descriptor.
     queued: AtomicBool,
 }
 
@@ -391,8 +392,10 @@ impl PipelineSet {
     }
 
     /// The pipeline `desc` names if it is built. Otherwise queue it for the
-    /// worker and answer [`PipelineReady::Pending`]. Never builds, so a frame
-    /// path may call it; it takes one short lock to find the descriptor.
+    /// worker, unless it is queued, and answer [`PipelineReady::Pending`].
+    /// Never builds, so a frame path may call it. Asking for a built or
+    /// queued descriptor takes one short lock, to find it; the first ask for
+    /// an unbuilt one also takes the worker's queue lock, to queue it.
     ///
     /// # Panics
     ///
@@ -403,7 +406,7 @@ impl PipelineSet {
         if let Some(pipeline) = slot.pipeline.get() {
             return PipelineReady::Ready(pipeline.clone());
         }
-        self.shared.enqueue([desc], None);
+        self.shared.enqueue_unless_queued(desc, &slot);
         PipelineReady::Pending
     }
 
@@ -424,7 +427,7 @@ impl PipelineSet {
                 waiters.push(repaint.clone());
             }
         }
-        self.shared.enqueue([desc], None);
+        self.shared.enqueue_unless_queued(desc, &slot);
         PipelineReady::Pending
     }
 
@@ -602,6 +605,11 @@ impl Shared {
 
     /// Queue the descriptors not built or queued yet, then `then`. Without a
     /// worker, run `then` now.
+    ///
+    /// A descriptor is marked queued and pushed in one hold of the queue
+    /// lock, so a descriptor another thread skips as queued is already in
+    /// the queue, ahead of that thread's `then`. The lock order is queue,
+    /// then slots; nothing takes them the other way round.
     fn enqueue(&self, descs: impl IntoIterator<Item = PipelineDesc>, then: Option<Then>) {
         if !self.has_worker.load(Ordering::Relaxed) {
             if let Some(then) = then {
@@ -609,22 +617,33 @@ impl Shared {
             }
             return;
         }
-        let fresh: Vec<PipelineDesc> = descs
-            .into_iter()
-            .filter(|&desc| {
-                let slot = self.slot(desc);
-                slot.pipeline.get().is_none() && !slot.queued.swap(true, Ordering::AcqRel)
-            })
-            .collect();
-        if fresh.is_empty() && then.is_none() {
-            return;
-        }
         {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.jobs.extend(fresh.into_iter().map(Job::Build));
+            let queued = queue.jobs.len();
+            queue.jobs.extend(
+                descs
+                    .into_iter()
+                    .filter(|&desc| {
+                        let slot = self.slot(desc);
+                        slot.pipeline.get().is_none() && !slot.queued.swap(true, Ordering::AcqRel)
+                    })
+                    .map(Job::Build),
+            );
+            if queue.jobs.len() == queued && then.is_none() {
+                return;
+            }
             queue.jobs.extend(then.map(Job::Then));
         }
         self.ready.notify_all();
+    }
+
+    /// Queue `desc`, whose slot is `slot`, unless it is queued. A queued
+    /// slot is read without a lock; a stale `false` costs only `enqueue`'s
+    /// own check.
+    fn enqueue_unless_queued(&self, desc: PipelineDesc, slot: &Slot) {
+        if !slot.queued.load(Ordering::Relaxed) {
+            self.enqueue([desc], None);
+        }
     }
 
     /// The worker thread's body.
@@ -955,6 +974,108 @@ fn fs_paint(in: VertexOutput) -> @location(0) vec4<f32> {
         let before = PipelineCompiles::this_thread();
         set.wait(rounded_rect(format));
         assert_eq!(PipelineCompiles::this_thread().since(before).total(), 0);
+    }
+
+    /// A descriptor one thread has marked queued is in the queue before any
+    /// other thread can skip it, so a `then` queued meanwhile by a prewarm
+    /// of its format still runs after it is built.
+    #[test]
+    fn prewarm_then_waits_for_a_descriptor_another_thread_is_still_queueing() {
+        let Some(fixture) = TestGpuFixture::try_new() else {
+            eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+            return;
+        };
+        let set = PipelineSet::with_build_threads(
+            Arc::clone(&fixture.device),
+            Arc::new(ShaderRegistry::new()),
+            2,
+        );
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let desc = rounded_rect(format);
+        let slot = set.shared.slot(desc);
+        // This thread queues `desc`, then stalls inside the queueing, on
+        // the iterator's second call, until released.
+        let (marked_tx, marked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let queueing = std::thread::spawn({
+            let set = Arc::clone(&set);
+            move || {
+                let mut descs = std::iter::once(desc);
+                let stalling = std::iter::from_fn(move || {
+                    descs.next().or_else(|| {
+                        // `desc` has been through the queued check.
+                        let _ = marked_tx.send(());
+                        let _ = release_rx.recv();
+                        None
+                    })
+                });
+                set.shared.enqueue(stalling, None);
+            }
+        });
+        marked_rx
+            .recv_timeout(BUILD_TIMEOUT)
+            .expect("the descriptor was marked queued");
+        let (built_tx, built_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let prewarming = std::thread::spawn({
+            let set = Arc::clone(&set);
+            move || {
+                set.prewarm_then(format, move || {
+                    let _ = built_tx.send(slot.pipeline.get().is_some());
+                });
+                let _ = returned_tx.send(());
+            }
+        });
+        // An unblocked prewarm queues in microseconds; one held back by the
+        // stalled queueing does not return until it is released (estimate).
+        let _ = returned_rx.recv_timeout(Duration::from_millis(250));
+        release_tx.send(()).expect("the queueing thread is stalled");
+        assert_eq!(
+            built_rx.recv_timeout(BUILD_TIMEOUT),
+            Ok(true),
+            "`then` ran before the descriptor another thread queued was built"
+        );
+        queueing.join().expect("the queueing thread finished");
+        prewarming.join().expect("the prewarming thread finished");
+    }
+
+    /// Asking again for a queued descriptor takes no queue lock, so a frame
+    /// that polls a pending pipeline never waits on the worker's queue.
+    #[test]
+    fn polling_a_queued_pipeline_takes_no_queue_lock() {
+        let Some(fixture) = TestGpuFixture::try_new() else {
+            eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+            return;
+        };
+        let set = PipelineSet::with_build_threads(
+            Arc::clone(&fixture.device),
+            Arc::new(ShaderRegistry::new()),
+            1,
+        );
+        let desc = rounded_rect(TextureFormat::Rgba8UnormSrgb);
+        let _hold = set.hold_worker();
+        assert!(matches!(set.get(desc), PipelineReady::Pending), "queued");
+        let queue = set
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (tx, rx) = mpsc::channel();
+        let polling = std::thread::spawn({
+            let set = Arc::clone(&set);
+            move || {
+                let repaint = Repaint::new(|| {});
+                let _ = tx.send((
+                    matches!(set.get(desc), PipelineReady::Pending),
+                    matches!(set.get_or_notify(desc, &repaint), PipelineReady::Pending),
+                ));
+            }
+        });
+        // Estimate: far above two uncontended polls on a loaded machine.
+        let answer = rx.recv_timeout(Duration::from_secs(10));
+        drop(queue);
+        polling.join().expect("the polling thread finished");
+        assert_eq!(answer, Ok((true, true)), "a poll waited on the queue lock");
     }
 
     /// A renderer that skipped a primitive registers its repaint on the
