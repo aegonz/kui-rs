@@ -8149,9 +8149,10 @@ fn a_shader_effect_group_whose_pipeline_builds_is_skipped_and_flagged() {
     assert!(renderer.take_skipped_primitive());
 }
 
-/// FW2': `render_stage_remaining` is r(T) less the time since the stage
-/// began, with one clock read, and r(T) outside a frame. Before any stage
-/// was begun it is the gate's default budget.
+/// `render_stage_remaining` is r(T) less the time since the stage began,
+/// with one clock read, and r(T) outside a frame. Before any stage was
+/// begun it is the gate's default budget. The r(T) handed over differs
+/// from that default, so a read that used the default would fail.
 #[test]
 fn render_stage_remaining_counts_from_the_stage_start() {
     use std::time::{Duration, Instant};
@@ -8170,7 +8171,8 @@ fn render_stage_remaining_counts_from_the_stage_start() {
         population_gate::PopulationGate::DEFAULT_BUDGET,
         "no stage yet: the default r(T)"
     );
-    let budget = Duration::from_millis(2);
+    let budget = Duration::from_millis(3);
+    assert_ne!(budget, population_gate::PopulationGate::DEFAULT_BUDGET);
     renderer.begin_render_stage(budget, Some(taken));
     renderer
         .population_gate
@@ -8178,7 +8180,7 @@ fn render_stage_remaining_counts_from_the_stage_start() {
     let reads = renderer.population_gate.clock_reads();
     assert_eq!(
         renderer.render_stage_remaining(),
-        Duration::from_micros(1_500)
+        Duration::from_micros(2_500)
     );
     assert_eq!(
         renderer.population_gate.clock_reads(),
@@ -8193,12 +8195,14 @@ fn render_stage_remaining_counts_from_the_stage_start() {
     );
 }
 
-/// FW2': `defer_render_work` sorts deferred work by r(T): work whose
+/// `defer_render_work` sorts deferred work by this frame's r(T): work whose
 /// estimate fits re-arms its region, work whose estimate alone exceeds r(T)
 /// is counted, and the render thread takes the frame's deferrals once.
+/// Mid-frame, with less than r(T) left and an r(T) that is not the gate's
+/// default, so a sort by what is left or by the default would fail.
 #[test]
 fn defer_render_work_rearms_what_fits_and_counts_what_never_fits() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::layout::Rect;
 
@@ -8207,18 +8211,33 @@ fn defer_render_work_rearms_what_fits_and_counts_what_never_fits() {
         return;
     };
     let (mut renderer, _errors) = renderer_with_error_counter(&fixture);
-    renderer.begin_render_stage(Duration::from_millis(2), None);
+    let taken = Instant::now();
+    let budget = Duration::from_millis(3);
+    assert!(budget > population_gate::PopulationGate::DEFAULT_BUDGET);
+    renderer.begin_render_stage(budget, Some(taken));
+    renderer
+        .population_gate
+        .stop_clock(taken + Duration::from_micros(1_500), &[]);
+    renderer
+        .population_gate
+        .begin_frame(|| unreachable!("the stage start is the frame's clock"));
+    assert_eq!(
+        renderer.render_stage_remaining(),
+        Duration::from_micros(1_500)
+    );
     renderer.defer_render_work(
         Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
         Duration::from_millis(1),
     );
+    // More than is left of this frame and more than the default r(T), but
+    // within this frame's r(T): it fits a later frame.
     renderer.defer_render_work(
         Rect::from_xywh(20.0, 0.0, 10.0, 10.0),
-        Duration::from_millis(2),
+        Duration::from_micros(2_500),
     );
     renderer.defer_render_work(
         Rect::from_xywh(0.0, 50.0, 10.0, 10.0),
-        Duration::from_millis(3),
+        budget + Duration::from_nanos(1),
     );
     let deferrals = renderer.take_render_deferrals();
     assert_eq!((deferrals.fitting(), deferrals.never_fits()), (2, 1));
