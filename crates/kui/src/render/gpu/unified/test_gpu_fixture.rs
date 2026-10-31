@@ -26,9 +26,10 @@ pub(crate) struct TestGpuFixture {
     pub(crate) queue: Arc<Queue>,
     /// Minimal bind group layout (texture + sampler) used to build
     /// `BoundaryRasterSnapshot::bind_group` for tests. Production
-    /// uses `static_graphic_pipeline.texture_bind_group_layout`, but
-    /// the cache itself never reads through the bind group — it only
-    /// holds the `Arc` so Drop runs cleanly on eviction.
+    /// uses `SharedLayouts::static_graphic_texture` (the renderer's
+    /// `static_graphic_texture_bind_group_layout`), but the cache
+    /// itself never reads through the bind group — it only holds the
+    /// `Arc` so Drop runs cleanly on eviction.
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
 }
