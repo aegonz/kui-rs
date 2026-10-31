@@ -220,7 +220,10 @@ impl DenseFeed {
     }
 }
 
-fn snapshot_candle(seq: u64, index: usize) -> Candle {
+/// Bar `index` of snapshot `seq`'s page: synthetic bar `index` shifted
+/// whole by up to ±0.2, so its high and low keep their distance from its
+/// close.
+pub(super) fn snapshot_candle(seq: u64, index: usize) -> Candle {
     let mut candle = synthetic_candle(index);
     let shift = (seq as f64).mul_add(0.3, index as f64 * 0.01).sin() * 0.2;
     candle.open += shift;
