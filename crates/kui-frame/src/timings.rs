@@ -113,7 +113,8 @@ pub enum FrameStage {
     /// the take of the frame presented: before the check, or after the
     /// acquire when it replaced the frame first taken.
     TakeLatest = 8,
-    /// Render: the check's damage diff finished (before the acquire, A9).
+    /// Render: the check's damage diff finished: before the acquire (A9),
+    /// or after it on a frame that replaced the one first taken.
     DamageDiffed = 9,
     /// Render: `CommandEncoder::finish` returned for the frame's commands
     /// (prep, encode and the retained-frame copy). wgpu-core does the real

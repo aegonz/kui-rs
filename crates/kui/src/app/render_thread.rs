@@ -231,11 +231,13 @@ pub(crate) trait PresentFrame {
     /// failed acquire is remembered and decides the frame's outcome.
     fn acquire(&mut self) {}
 
-    /// Check, before any acquire, whether `snapshot`'s composite changes
-    /// the screen (A9). The compositor applies the riders still on the
-    /// snapshot and its forced damage, then diffs. `Identical`: the loop
-    /// acquires nothing and `present_frame` skips the frame. Test
-    /// presenters keep the default: every frame changes the screen.
+    /// Check whether `snapshot`'s composite changes the screen (A9): the
+    /// frame the loop took, before the acquire, or a publication that
+    /// replaces it, after the acquire. The compositor applies the riders
+    /// still on the snapshot and its forced damage, then diffs, with no
+    /// drawable. `Identical`: the loop acquires nothing and `present_frame`
+    /// skips the frame. Test presenters keep the default: every frame
+    /// changes the screen.
     fn check(&mut self, _snapshot: &mut FrameSnapshot) -> CompositeCheck {
         CompositeCheck::Changed
     }
@@ -415,13 +417,13 @@ impl PresentFrame for Compositor {
 /// on `wake` ([`WakeSlot::note_render_cost`]): the stage cost `r` of the
 /// window's late latch, the check plus the time from the end of the
 /// selection to the present call's return. Three things are never in it.
-/// The rider configure precedes the check, and the acquire wait falls
-/// between the check and the end of the selection. The renderer's
-/// finalisation and the damage lifecycle follow the present call, so `r`
-/// ends at the instant the outcome carries, not when `present_frame`
-/// returns. And a frame checked with a rider still on it (below) configures
-/// inside its check (and, when the loop took it after the acquire, acquires
-/// again inside its present), so it records no cost at all. Every returned
+/// The rider configure and the acquire wait fall outside the timed check
+/// and before the end of the selection. The renderer's finalisation and
+/// the damage lifecycle follow the present call, so `r` ends at the
+/// instant the outcome carries, not when `present_frame` returns. And a
+/// frame checked with a rider still on it (below) configures inside its
+/// check (and, when the loop took it after the acquire, acquires again
+/// inside its present), so it records no cost at all. Every returned
 /// present, a rider frame's included, stores its outcome's GPU cost sample
 /// on `wake` ([`WakeSlot::note_gpu_cost`]). A returned present also
 /// stores `kui_frame::Presented` on `wake` (V1-D12): "presented" means the
@@ -531,11 +533,11 @@ fn render_loop_with_clock(
         } = check_and_acquire(&mut presenter, mailbox, clock, metrics, timings, snapshot);
         // The render stage. `r` is the check's own time plus the time from
         // here to the present call's return, in every build so that pacing
-        // never depends on `metrics`; the acquire wait between them is
-        // swapchain backpressure, not render work. The renderer's budget
-        // r(T) runs from the same start (PF-15). An identical composite is
-        // never rendered: it has no render stage, and reads no clock for
-        // one.
+        // never depends on `metrics`. The acquire wait, which falls outside
+        // the timed check and before here, is swapchain backpressure, not
+        // render work. The renderer's budget r(T) runs from the same start
+        // (PF-15). An identical composite is never rendered: it has no
+        // render stage, and reads no clock for one.
         let render_started_at = (check == CompositeCheck::Changed).then(|| {
             let at = clock.now();
             snapshot.render_started_at = Some(at.checked_sub(check_cost).unwrap_or(at));
