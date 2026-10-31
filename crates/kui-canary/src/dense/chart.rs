@@ -269,7 +269,8 @@ impl DenseChartElement {
         }
     }
 
-    fn paint_model(&self, ctx: &mut RenderContext, size: Size, model: &ChartModelReplica) {
+    /// Paint `model`; the text runs it emitted.
+    fn paint_model(&self, ctx: &mut RenderContext, size: Size, model: &ChartModelReplica) -> u64 {
         let shown = window(
             model.candles.len(),
             self.data.resident(),
@@ -279,7 +280,7 @@ impl DenseChartElement {
         self.note_window(shown.at_oldest);
         let visible = &model.candles[shown.start..shown.end];
         if visible.is_empty() {
-            return;
+            return 0;
         }
         let panes = Panes::new(size, visible, self.view.price_scale());
         self.slot_width
@@ -313,10 +314,22 @@ impl DenseChartElement {
         if self.compare {
             paint::paint_compare(ctx, &panes, model, shown.start, visible);
         }
+        // Only the axes and the crosshair emit text, and they paint last, so
+        // the text runs are counted over their few primitives rather than
+        // over the whole paint, which is about 24k primitives at V = 2,000.
+        let labels = ctx.primitive_count();
         paint::paint_axes(ctx, &panes, visible, lines, model.last_price);
         if let Some(at) = self.crosshair {
             paint_crosshair(ctx, &panes.price, at, model);
         }
+        let texts = ctx
+            .primitives()
+            .get(labels..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::Text(_)))
+            .count();
+        texts as u64
     }
 }
 
@@ -350,15 +363,11 @@ impl Element for DenseChartElement {
         let (sampled, publication) = self.data.sample();
         let model = sampled.clone();
         self.count_clones(&model, 2);
-        self.paint_model(ctx, size, &model);
+        let texts = self.paint_model(ctx, size, &model);
         self.rendered.store(publication, Ordering::Release);
-        let emitted = ctx.primitives().get(from..).unwrap_or_default();
-        let texts = emitted
-            .iter()
-            .filter(|primitive| matches!(primitive, Primitive::Text(_)))
-            .count();
-        bump(&self.counters.chart_primitives, emitted.len() as u64);
-        bump(&self.counters.text_runs, texts as u64);
+        let emitted = ctx.primitive_count().saturating_sub(from);
+        bump(&self.counters.chart_primitives, emitted as u64);
+        bump(&self.counters.text_runs, texts);
     }
 
     fn element_id(&self) -> ElementId {
@@ -436,6 +445,7 @@ impl Lifecycle for DenseChartElement {
 #[cfg(test)]
 mod tests {
     use kui::DirtyRegistry;
+    use kui::environment::Environment;
     use kui_test::Harness;
 
     use super::*;
@@ -517,6 +527,40 @@ mod tests {
             read(&counters.text_runs) - texts,
             2 * 12 + 2,
             "the axes' labels"
+        );
+    }
+
+    #[test]
+    fn a_crosshair_paint_counts_its_labels_too() {
+        let (chart, _feed, counters) = chart();
+        let mut harness = harness(chart);
+        move_pointer(&mut harness, 300.0, 200.0);
+        let texts = read(&counters.text_runs);
+        harness.pump();
+        assert_eq!(
+            read(&counters.text_runs) - texts,
+            2 * 12 + 2 + 2,
+            "the axes' labels, the crosshair's price tag and its readout"
+        );
+    }
+
+    #[test]
+    fn the_counted_text_runs_are_every_text_run_of_the_paint() {
+        let (chart, _feed, counters) = chart();
+        let env = Environment::new();
+        let mut element = chart.build(&mut BuildContext::new(&env));
+        element.crosshair = Some(Point::new(120.0, 90.0));
+        let mut ctx = RenderContext::new();
+        element.render(&mut ctx, Size::new(600.0, 450.0));
+        let scanned = ctx
+            .primitives()
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::Text(_)))
+            .count();
+        assert_eq!(read(&counters.text_runs), scanned as u64);
+        assert_eq!(
+            read(&counters.chart_primitives),
+            ctx.primitive_count() as u64
         );
     }
 
