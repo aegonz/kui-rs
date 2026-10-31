@@ -101,9 +101,15 @@ fn harness_builder_accepts_custom_size_and_clock() {
         .build(|| Box::new(Empty));
     assert_eq!(h.now(), start, "the loop clock starts at clock_start");
     h.pump_until_idle();
+    // The settle's own slots move the clock too: measure the advance alone.
+    let before = h.now();
     h.advance_time(Duration::from_millis(16));
+    assert_eq!(
+        h.now(),
+        before + Duration::from_millis(16),
+        "advance_time moves the loop clock"
+    );
     h.pump_until_idle();
-    assert!(h.now() >= start + Duration::from_millis(16));
 }
 
 #[test]
