@@ -1386,7 +1386,7 @@ impl Driven {
             assert!(
                 silent < 2 || self.harness.is_idle(),
                 "A5: the oracle tree left work that asked for no frame in two slots \
-                 (test-harness plan C9)"
+                 (a window would never draw it)"
             );
             assert!(
                 iterations < MAX_ITERATIONS,
@@ -2283,6 +2283,8 @@ pub fn checked_reference_frame(h: &mut Harness) -> CanonicalFrame {
     );
     settle(h);
     h.container_mut().force_full_relayout();
+    // The hook marks the tree and asks for no frame; a window lays out only
+    // in a frame something asked for.
     h.request_frame(Lane::Layout);
     incremental_oracle::reset_visits();
     let published = h.frames_rendered();
