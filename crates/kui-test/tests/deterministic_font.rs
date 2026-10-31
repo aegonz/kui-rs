@@ -147,7 +147,7 @@ fn default_family_aliases_to_bundled_font() {
 /// with the deterministic measurer present or absent.
 fn wrapped_text_height(deterministic: bool) -> f32 {
     let text = "the quick brown fox jumps over the lazy dog one more time";
-    let mut builder = Harness::builder().legacy_pump().size(400.0, 400.0);
+    let mut builder = Harness::builder().size(400.0, 400.0);
     if deterministic {
         builder = builder.deterministic_font();
     }
@@ -184,7 +184,6 @@ fn deterministic_font_enables_real_wrapping() {
 #[test]
 fn deterministic_font_inserts_measurer_into_environment() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .deterministic_font()
         .build(|| Box::new(TextView::new("x")) as Box<dyn AnyView>);
     h.pump_until_idle();

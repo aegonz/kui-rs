@@ -79,7 +79,6 @@ fn corner_clip_does_not_bleed_blurred_backdrop_past_rounded_corners() {
     // dark background. With the mask, the cutout stays at the
     // background's dark blue.
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| Box::new(build_scene()));
     h.pump_until_idle();
@@ -114,7 +113,6 @@ fn repeated_renders_keep_pill_pixels_stable_under_synthetic_damage() {
     // tracker's source-bounds expansion (the actual feedback fix) is
     // pinned by `damage::primitives::tests::backdrop_blur_dependency_*`.
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(move || Box::new(build_scene()));
     h.pump_until_idle();
@@ -142,7 +140,6 @@ fn pill_centre_blurs_white_shape_into_a_visible_smear() {
     // blur kernel samples the white rounded shape behind the pill, so
     // the pixel reads near-white.
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| Box::new(build_scene()));
     h.pump_until_idle();
@@ -168,7 +165,6 @@ fn frosted_surface_emits_backdrop_blur_with_pill_geometry() {
     // the SDF mask in fs_composite would receive zero radii and the
     // wedge artifact returns even though the SDF code is untouched.
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| Box::new(build_scene()));
     h.pump_until_idle();
