@@ -500,8 +500,10 @@ impl App {
         let event_loop = EventLoop::<HostWake>::with_user_event()
             .build()
             .expect("Failed to create event loop");
-        // One proxy serves both wakes. Each winit proxy, clones included,
-        // adds a run-loop source to the main run loop that is never removed.
+        // One proxy serves every wake: the command latch, the OS activity
+        // observers and the windows' death notices. Each winit proxy, clones
+        // included, adds a run-loop source to the main run loop that is
+        // never removed.
         let proxy = Arc::new(event_loop.create_proxy());
 
         // Create control plane channels (app-level events and commands)
@@ -559,6 +561,7 @@ impl App {
             clipboard_override: self.clipboard_override,
             shader_registry: self.shader_registry,
             os_activity,
+            proxy: Arc::clone(&proxy),
         });
 
         // Enter event loop (blocks until exit)

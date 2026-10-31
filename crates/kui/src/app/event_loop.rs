@@ -88,6 +88,9 @@ pub(crate) enum HostWake {
     /// An OS notification may have changed the activity flags; read them
     /// and fan out a change.
     OsActivity,
+    /// The window's UI thread unwound (its death notice, H07 cut 1): close
+    /// the window.
+    UiThreadDied(WindowId),
 }
 
 impl HostWaker for EventLoopProxy<HostWake> {
@@ -182,6 +185,12 @@ pub struct AppHandler {
     /// seeded from them.
     os_activity: Arc<OsActivityCell>,
 
+    /// `App::run`'s one event-loop proxy. Each winit proxy, clones
+    /// included, adds a run-loop source that is never removed, so the
+    /// handler shares that proxy's `Arc` and never clones the proxy. A
+    /// window's death notice wakes the host through it.
+    proxy: Arc<EventLoopProxy<HostWake>>,
+
     /// Windows whose full-screen exit may complete with no window event:
     /// at most the windows in full screen on an Adaptive-Sync external.
     /// Empty otherwise. It allocates when a window first enters that state,
@@ -207,6 +216,7 @@ pub(super) struct AppHandlerConfig {
     pub(super) clipboard_override: Option<Arc<dyn crate::app::ClipboardService>>,
     pub(super) shader_registry: crate::render::ShaderRegistry,
     pub(super) os_activity: Arc<OsActivityCell>,
+    pub(super) proxy: Arc<EventLoopProxy<HostWake>>,
 }
 
 #[derive(Clone)]
@@ -306,6 +316,7 @@ impl AppHandler {
             clipboard_override,
             shader_registry,
             os_activity,
+            proxy,
         } = config;
         Self {
             graphics,
@@ -333,6 +344,7 @@ impl AppHandler {
             session_observer,
             shader_registry,
             os_activity,
+            proxy,
             full_screen_exits: Vec::new(),
         }
     }
@@ -658,6 +670,15 @@ impl AppHandler {
             name: format!("kui-ui-{id:?}"),
             runtime: self.runtime_context.handle().clone(),
             on_exit: Some(window_exit_notice(self.channels.command_tx.clone())),
+            // H07 cut 1: an unwind on the UI thread closes the window. After
+            // the event loop ended the send fails; app exit drops the window
+            // itself.
+            on_death: Some(Box::new({
+                let proxy = Arc::clone(&self.proxy);
+                move || {
+                    let _ = proxy.send_event(HostWake::UiThreadDied(id));
+                }
+            })),
         }
         .spawn(task)
         .expect("spawn the window's UI thread");
@@ -1078,6 +1099,8 @@ impl ApplicationHandler<HostWake> for AppHandler {
     }
 
     /// A proxy wake: re-arm the latch, then drain (lost-wake safe, H01).
+    /// A window's death notice closes that window; the turn's
+    /// `about_to_wait` then drops it, since its thread has ended.
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostWake) {
         match event {
             HostWake::Commands => {
@@ -1085,6 +1108,7 @@ impl ApplicationHandler<HostWake> for AppHandler {
                 self.drain_commands(event_loop);
             }
             HostWake::OsActivity => self.broadcast_os_activity(),
+            HostWake::UiThreadDied(id) => self.fail_close(event_loop, id),
         }
     }
 
@@ -1385,6 +1409,25 @@ impl AppHandler {
             let _ = self.channels.control_tx.send(AppControlEvent::Exiting);
             event_loop.exit();
         }
+    }
+
+    /// H07 cut 1: a window whose UI thread died closes through the normal
+    /// close path, so it never sits on screen taking input nobody handles.
+    /// No restart (H07 cut 3's recovery decision).
+    fn fail_close(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        if self.windows.get(id).is_none() {
+            // It was closing already: the thread died in its teardown.
+            return;
+        }
+        let Some(session_id) = self.session_store.read().session_id_for_window(id) else {
+            return;
+        };
+        tracing::error!(
+            ?id,
+            ?session_id,
+            "the window's UI thread panicked; closing the window"
+        );
+        self.handle_close_requested(event_loop, id, session_id);
     }
 
     fn handle_resized(
