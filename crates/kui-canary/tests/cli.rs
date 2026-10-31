@@ -80,6 +80,9 @@ fn list_prints_every_scene_script_and_transition() {
         "tui_dense_live",
         // "B1 (" picks the dense_live script line: the scene line reads "B1 b1".
         "B1 (",
+        "tui_chart_manipulation",
+        // "B2 (" picks a chart script line: the scene line reads "B2 b2".
+        "B2 (",
     ] {
         assert!(!line(built).contains(NOT_BUILT), "{built} marked unbuilt");
     }
