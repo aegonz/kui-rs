@@ -8,6 +8,7 @@
 pub mod census;
 pub mod chart;
 pub mod chrome;
+pub mod dense;
 pub mod feed;
 pub mod fling;
 pub mod gpu;
@@ -20,3 +21,4 @@ pub mod t1;
 pub mod t1_cold;
 pub mod t3;
 pub mod weights;
+pub mod workload;

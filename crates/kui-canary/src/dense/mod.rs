@@ -1,0 +1,80 @@
+//! The dense chart B1-B4 share, and the data sources it samples.
+
+pub mod feed;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use kui::DirtyRegistry;
+use kui::component::DirtyKind;
+use kui::interaction::ElementId;
+use parking_lot::Mutex;
+
+use crate::chart::model::ChartModelReplica;
+
+/// The newest bars a chart keeps resident (`workloads.md` §5 B1).
+pub const RESIDENT_BARS: usize = 4_000;
+
+const MAX_STAMPS: usize = 1 << 20;
+
+/// What a dense chart samples on every paint and pointer move.
+pub trait ChartData: Send + Sync {
+    /// A clone of the model as of the newest publication, and that
+    /// publication's sequence: the first of client-app's per-paint clones.
+    fn sample(&self) -> (ChartModelReplica, u64);
+    /// Bars the chart may pan across, counted from the newest.
+    fn resident(&self) -> usize {
+        RESIDENT_BARS
+    }
+    /// Mark `id` for paint on every publication (called at mount).
+    fn attach(&self, registry: Arc<DirtyRegistry>, id: ElementId);
+    /// Stop marking `id` (called at unmount).
+    fn detach(&self, id: ElementId);
+    /// The chart reached its oldest resident bar. A source that backfills
+    /// loads an older page; the default ignores it.
+    fn request_backfill(&self) {}
+}
+
+/// The mounted charts a source marks for paint.
+#[derive(Default)]
+pub struct Targets(Mutex<Vec<(Arc<DirtyRegistry>, ElementId)>>);
+
+impl Targets {
+    /// Mark `id` on every publication.
+    pub fn attach(&self, registry: Arc<DirtyRegistry>, id: ElementId) {
+        let mut targets = self.0.lock();
+        targets.retain(|(_, existing)| *existing != id);
+        targets.push((registry, id));
+    }
+
+    /// Stop marking `id`.
+    pub fn detach(&self, id: ElementId) {
+        self.0.lock().retain(|(_, existing)| *existing != id);
+    }
+
+    /// Mark every target for paint, under the lock: no copy of the list.
+    pub fn notify(&self) {
+        for (registry, id) in self.0.lock().iter() {
+            registry.mark_dirty_with_kind(*id, DirtyKind::Paint);
+        }
+    }
+}
+
+/// `kui_frame::timings::stamp_ns` of every publish, capped at 2^20.
+#[derive(Default)]
+pub struct Stamps(Mutex<Vec<u64>>);
+
+impl Stamps {
+    /// Stamp a publish now.
+    pub fn push_now(&self) {
+        let mut stamps = self.0.lock();
+        if stamps.len() < MAX_STAMPS {
+            stamps.push(kui_frame::timings::stamp_ns(Instant::now()));
+        }
+    }
+
+    /// The stamps so far.
+    pub fn to_vec(&self) -> Vec<u64> {
+        self.0.lock().clone()
+    }
+}

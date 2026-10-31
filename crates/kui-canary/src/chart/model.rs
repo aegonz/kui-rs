@@ -111,6 +111,21 @@ impl ChartModelReplica {
         self.mock_seq = seq;
     }
 
+    /// A 500-bar `NativeSnapshot` replacement: the newest `page.len()` bars
+    /// take the page's prices and volumes and keep their times.
+    pub fn replace_tail(&mut self, page: &[Candle]) {
+        let start = self.candles.len().saturating_sub(page.len());
+        for (slot, bar) in self.candles[start..].iter_mut().zip(page) {
+            *slot = Candle {
+                time_s: slot.time_s,
+                ..*bar
+            };
+        }
+        if let Some(last) = self.candles.last() {
+            self.last_price = last.close;
+        }
+    }
+
     /// The newest `count` bars.
     pub fn visible(&self, count: usize) -> &[Candle] {
         let start = self.candles.len().saturating_sub(count);
@@ -213,5 +228,24 @@ mod tests {
         let visible = model.visible(240);
         assert_eq!(visible.len(), 240);
         assert_eq!(visible.last(), model.candles.last());
+    }
+
+    #[test]
+    fn a_tail_replacement_keeps_times_and_older_bars() {
+        let mut model = ChartModelReplica::synthetic(&ReplicaWeights::default());
+        let len = model.candles.len();
+        let older = model.candles[len - 4];
+        let page: Vec<Candle> = (0..3).map(|index| synthetic_candle(index + 7)).collect();
+        let times: Vec<i64> = model.candles[len - 3..]
+            .iter()
+            .map(|bar| bar.time_s)
+            .collect();
+        model.replace_tail(&page);
+        assert_eq!(model.candles[len - 4], older);
+        for (offset, bar) in model.candles[len - 3..].iter().enumerate() {
+            assert_eq!(bar.time_s, times[offset]);
+            assert_eq!(bar.close, page[offset].close);
+        }
+        assert_eq!(model.last_price, page[2].close);
     }
 }
