@@ -427,17 +427,30 @@ pub const BURST_WINDOWS: [u64; 10] = [42, 42, 42, 42, 42, 42, 27, 0, 0, 0];
 /// Publications per second (computed).
 pub const BURSTS_PER_S: u64 = 279;
 
-/// Publications due by `elapsed`; each window's burst is due at its start.
-pub fn bursts_due(elapsed: Duration) -> u64 {
+/// The whole seconds of `elapsed`, and the 100 ms window it is in.
+fn burst_window(elapsed: Duration) -> (u64, usize) {
     let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     let window = usize::try_from((ms % 1_000) / 100).unwrap_or(BURST_WINDOWS.len() - 1);
-    (ms / 1_000) * BURSTS_PER_S + BURST_WINDOWS[..=window].iter().sum::<u64>()
+    (ms / 1_000, window)
+}
+
+/// Publications due by `elapsed`; each window's burst is due at its start.
+pub fn bursts_due(elapsed: Duration) -> u64 {
+    let (seconds, window) = burst_window(elapsed);
+    seconds * BURSTS_PER_S + BURST_WINDOWS[..=window].iter().sum::<u64>()
 }
 
 /// Publishes the bursts into a group.
+///
+/// A step publishes what its own 100 ms window has not sent yet. A step
+/// that comes late skips the bursts of the windows it missed rather than
+/// sending them with its own, so no window carries more than its burst
+/// (`WL:451`); `issued` then falls behind `bursts_due` by what was skipped.
 pub struct PublicationBursts {
     group: Arc<ReplayGroup>,
     issued: AtomicU64,
+    /// `bursts_due` at the latest step: what was published or skipped.
+    passed: AtomicU64,
 }
 
 impl PublicationBursts {
@@ -446,6 +459,7 @@ impl PublicationBursts {
         Arc::new(Self {
             group,
             issued: AtomicU64::new(0),
+            passed: AtomicU64::new(0),
         })
     }
 
@@ -462,10 +476,22 @@ impl LiveStimulus for PublicationBursts {
 
     fn step(&self, elapsed: Duration) {
         let due = bursts_due(elapsed);
-        let from = self.issued.fetch_max(due, Ordering::AcqRel);
-        for _ in from..due {
+        let from = self.passed.fetch_max(due, Ordering::AcqRel);
+        if from >= due {
+            return;
+        }
+        let window_start = due - BURST_WINDOWS[burst_window(elapsed).1];
+        let first = from.max(window_start);
+        if first > from {
+            tracing::warn!(
+                skipped = first - from,
+                "a late burst step skipped the windows it missed"
+            );
+        }
+        for _ in first..due {
             self.group.publish_data();
         }
+        self.issued.fetch_add(due - first, Ordering::AcqRel);
     }
 }
 
@@ -781,5 +807,24 @@ mod tests {
         bursts.step(Duration::from_millis(150));
         assert_eq!(group.latest().seq, 84);
         assert_eq!(bursts.issued(), 84);
+    }
+
+    #[test]
+    fn a_late_step_publishes_only_its_own_windows_burst() {
+        let group = ReplayGroup::new();
+        let bursts = PublicationBursts::new(Arc::clone(&group));
+        bursts.step(Duration::ZERO);
+        // No step in windows 1 and 2: their bursts are not sent with 3's.
+        bursts.step(Duration::from_millis(350));
+        assert_eq!(group.latest().seq, 84, "42 in window 3, as in every window");
+        bursts.step(Duration::from_millis(399));
+        assert_eq!(group.latest().seq, 84, "window 3's burst went out once");
+        bursts.step(Duration::from_millis(400));
+        assert_eq!(group.latest().seq, 126);
+        // A late step into a quiet window publishes nothing.
+        bursts.step(Duration::from_millis(750));
+        bursts.step(Duration::from_secs(1));
+        assert_eq!(group.latest().seq, 168);
+        assert_eq!(bursts.issued(), 168);
     }
 }
