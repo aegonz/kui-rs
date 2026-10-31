@@ -134,8 +134,9 @@ pub struct PresentSubmissionMetrics {
     /// Dequeued snapshots for which `Queue::present` returned after scheduling.
     pub present_submission_count: u64,
     /// Dequeued snapshots that did not reach `Queue::present`: surface
-    /// acquisition or reconfiguration reported a skip, or (V1-D14) the frame's
-    /// damage was empty and nothing was rendered.
+    /// acquisition or reconfiguration reported a skip, (V1-D14) the frame's
+    /// damage was empty and nothing was rendered, or (A9) a newer
+    /// publication replaced the checked frame after the acquire.
     pub present_submission_failure_count: u64,
     /// Successful submission outcomes carrying a valid monotonic latency stamp.
     pub publish_to_present_submission_sample_count: u64,
