@@ -38,6 +38,7 @@ pub fn build_scene(id: SceneId, config: SceneConfig) -> Option<Arc<dyn CanarySce
         SceneId::Rs07 => Some(Arc::new(rs07_table_100k::Table100kScene::new(config))),
         SceneId::Rs08 => None,
         SceneId::B1DenseLive => Some(Arc::new(b1_dense_live::DenseLiveScene::new(config))),
+        SceneId::B2ChartManipulation | SceneId::B3ReplayGroup | SceneId::B4ScrubSeek => None,
     }
 }
 
