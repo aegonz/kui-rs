@@ -718,7 +718,7 @@ impl HeadlessLoop {
             self.step.request_lanes(lanes);
             self.scheduler.observe(SchedulerEvent::Demand(lanes));
         }
-        if reasons.contains(WakeReason::STATE) && self.step.has_pending_marks() {
+        if reasons.contains(WakeReason::STATE) && self.step.has_deferred_work() {
             self.scheduler
                 .observe(SchedulerEvent::Demand(FrameDemand::from(Lane::Rebuild)));
         }

@@ -877,7 +877,13 @@ pub fn to_accesskit_rect(rect: Rect) -> accesskit::Rect {
     )
 }
 
-/// Build a full AccessKit tree update for a window.
+/// Build an AccessKit tree update for a window: the window root, with
+/// `root_children` as its children, and `nodes`.
+///
+/// The caller may leave out the nodes of a root child AccessKit already
+/// holds and list only its root: AccessKit keeps a node it holds that the
+/// update lists as a child (FW1''s by-subtree emit). Every other child must
+/// be in `nodes`.
 ///
 /// This is an assembly detail of [`crate::view_host::ViewContainer`], not a
 /// public tree-construction API. Keeping it crate-private prevents downstream

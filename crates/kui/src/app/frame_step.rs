@@ -30,7 +30,7 @@ use winit::window::{CursorGrabMode, CursorIcon, Window};
 use crate::damage::FullDamageReason;
 use crate::event::wake_queue::HostSendError;
 use crate::event::{AppCommand, AppCommandTx, WindowGeometry};
-use crate::frame::DeferredWork;
+use crate::frame::{DeferredWork, WorkBudget};
 use crate::layout::Size;
 use crate::render::PendingWindowGeometry;
 use crate::scene::SceneId;
@@ -438,6 +438,12 @@ impl FrameStep {
             self.last_fired = lanes;
         }
         if self.is_clean(lanes) {
+            // FW1': accessibility subtrees a budget left continue in a
+            // clean step: no record, no publish, nothing for the render
+            // thread.
+            if self.container.accessibility_continuation_pending() {
+                self.emit_accessibility(false);
+            }
             self.end_step();
             #[cfg(feature = "metrics")]
             {
@@ -578,6 +584,13 @@ impl FrameStep {
     /// target marked, and its wake coalesced.
     pub(crate) fn has_pending_marks(&self) -> bool {
         self.container.has_pending_dirty() || self.container.dirty_registry().has_layout_changed()
+    }
+
+    /// Work a later step owes (FW1'): marks pending in the dirty registry,
+    /// or accessibility subtrees left to build. A `STATE` wake is demand
+    /// while this holds.
+    pub(crate) fn has_deferred_work(&self) -> bool {
+        self.has_pending_marks() || self.container.accessibility_continuation_pending()
     }
 
     /// Redraw-requesting input with event time `at` (the OS event time, or
@@ -769,21 +782,29 @@ impl FrameStep {
         (tree_or_overlay_changed, after_rebuild, after_layout)
     }
 
-    /// Build and send the accessibility update, after publish (FW1'). The
-    /// change gate is unchanged: a paint-only frame (the mouse-move hot
-    /// path) builds and sends nothing.
+    /// Build and send this frame's accessibility update, after publish and
+    /// under the step's work budget (FW1'). The change gate is unchanged: a
+    /// paint-only frame builds and sends nothing. Subtrees the budget left
+    /// are deferred, and the next step continues them.
     fn emit_accessibility(&mut self, tree_or_overlay_changed: bool) {
-        let update = {
+        let emit = {
             profiling::scope!("kui::accessibility_update");
+            let budget = match self.work_deadline {
+                Some(deadline) => WorkBudget::until(deadline, &*self.clock),
+                None => WorkBudget::unbounded(),
+            };
             self.container
-                .accessibility_tree_update_if_changed(tree_or_overlay_changed)
+                .accessibility_update(tree_or_overlay_changed, budget)
         };
-        if let Some(update) = update {
+        if let Some(update) = emit.update {
             profiling::scope!("kui::accessibility_send");
             let _ = self.command_tx.send(AppCommand::AccessibilityUpdate {
                 session_id: self.session_id,
                 update,
             });
+        }
+        if emit.deferred {
+            self.defer(DeferredWork::Accessibility);
         }
     }
 
@@ -1629,6 +1650,187 @@ mod tests {
             layout_outside_a_step(&mut step),
             [true],
             "a published step closes its work window"
+        );
+    }
+
+    /// Accessibility subtrees a spent budget left are built by the next
+    /// step even when it is clean (FW1'; design §1 step 12): a resize whose
+    /// layout spends the step's budget publishes and defers the subtrees
+    /// it could not build, and the clean step after it builds them without
+    /// deferring again.
+    #[cfg(feature = "testing")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_clean_step_continues_the_accessibility_build_a_spent_budget_left() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use kui_frame::{Decision, ManualClock, SlotIndex, TickArrival};
+
+        use super::super::wake::WakeSlot;
+        use super::super::window_task::window_scheduler;
+        use crate::component::{
+            AnyView, BuildContext, DirtyFlags, Element, Empty, LayoutCtx, View, VisualModifiers,
+            ZStack,
+        };
+        use crate::composites::Button;
+        use crate::interaction::ElementId;
+        use crate::layout::BoxConstraints;
+        use crate::render::RenderContext;
+
+        /// How long the leaf's armed layout takes: past the step's budget,
+        /// u(T) = 1.91 ms at 120 Hz, and inside one period.
+        const STALL: Duration = Duration::from_millis(3);
+        const PERIOD: Duration = Duration::from_nanos(8_333_333);
+
+        /// A leaf whose layout takes `STALL` of the step's clock, once,
+        /// when armed.
+        struct Stall {
+            armed: Arc<AtomicBool>,
+            clock: Arc<ManualClock>,
+        }
+
+        struct StallElement {
+            id: ElementId,
+            armed: Arc<AtomicBool>,
+            clock: Arc<ManualClock>,
+            dirty: DirtyFlags,
+        }
+
+        impl View for Stall {
+            type Element = StallElement;
+
+            fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+                StallElement {
+                    id: ElementId::new(),
+                    armed: Arc::clone(&self.armed),
+                    clock: Arc::clone(&self.clock),
+                    dirty: DirtyFlags::default(),
+                }
+            }
+
+            fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+                false
+            }
+        }
+
+        impl Element for StallElement {
+            fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    self.clock.advance(STALL);
+                }
+                constraints.constrain(Size::new(40.0, 40.0))
+            }
+
+            fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+            fn element_id(&self) -> ElementId {
+                self.id
+            }
+
+            fn dirty_flags(&self) -> DirtyFlags {
+                self.dirty
+            }
+
+            fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+                Some(&mut self.dirty)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let start = Instant::now();
+        let clock = Arc::new(ManualClock::new(start));
+        let armed = Arc::new(AtomicBool::new(false));
+        // The user view and two overlay entries: three root subtrees. Each
+        // modal's content fills the window, so a resize leaves it at the
+        // window's origin and no overlay eases to a new one.
+        let view = {
+            let (armed, clock) = (Arc::clone(&armed), Arc::clone(&clock));
+            move || {
+                Box::new(ZStack::new((
+                    Stall {
+                        armed: Arc::clone(&armed),
+                        clock: Arc::clone(&clock),
+                    },
+                    Empty.with_modal(true, || Button::text("Lower").fill_width().fill_height()),
+                    Empty.with_modal(true, || Button::text("Upper").fill_width().fill_height()),
+                ))) as Box<dyn AnyView>
+            }
+        };
+        let container =
+            ViewContainer::new(Box::new(view), runtime.handle().clone(), WakeSlot::new());
+        let mut step = FrameStep::headless(
+            container,
+            Size::new(400.0, 300.0),
+            PERIOD,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+        let Decision::Produce(first) = scheduler.step(start) else {
+            panic!("the window's scheduler asks for the first frame on its first step");
+        };
+        assert!(matches!(
+            step.run(&first, start),
+            StepOutcome::Published { .. }
+        ));
+        // Runs the `k`th slot after the first, at its begin on the step's
+        // clock, labelled as the scheduler labels content frames.
+        let run_slot = |step: &mut FrameStep, k: u32| {
+            let begin = first.info.begin + PERIOD * k;
+            clock.set(begin);
+            let mut produce = first;
+            produce.info.slot = SlotIndex(first.info.slot.0 + u64::from(k));
+            produce.info.begin = begin;
+            produce.info.now = begin;
+            produce.info.target = begin + PERIOD;
+            produce.info.deadline = begin + PERIOD - LATCH_RESERVE;
+            produce.info.kind = FrameKind::Content;
+            step.run(&produce, begin)
+        };
+        let mut k = 1;
+        while !matches!(run_slot(&mut step, k), StepOutcome::Clean) {
+            k += 1;
+            assert!(k < 120, "the window settles");
+        }
+        assert!(!step.container.accessibility_continuation_pending());
+        let base = step.deferrals_total();
+
+        armed.store(true, Ordering::SeqCst);
+        // A resize re-lays the tree and moves bounds, so every subtree is
+        // pending; the leaf's layout spends the step's budget.
+        step.stage_geometry(
+            WindowGeometry::from_logical_pixels(401, 300, 1.0),
+            FullDamageReason::Resize,
+        );
+        assert!(matches!(
+            run_slot(&mut step, k + 1),
+            StepOutcome::Published { .. }
+        ));
+        assert!(!armed.load(Ordering::SeqCst), "the stall ran");
+        assert!(
+            step.container.accessibility_continuation_pending(),
+            "the spent budget left subtrees to build"
+        );
+        assert!(
+            step.has_deferred_work(),
+            "a STATE wake is demand while subtrees are left"
+        );
+        assert_eq!(step.deferrals_total(), base + 1, "one deferral");
+
+        assert!(
+            matches!(run_slot(&mut step, k + 2), StepOutcome::Clean),
+            "nothing else is pending: the continuation publishes nothing"
+        );
+        assert!(
+            !step.container.accessibility_continuation_pending(),
+            "the clean step built every subtree left"
+        );
+        assert!(!step.has_deferred_work());
+        assert_eq!(
+            step.deferrals_total(),
+            base + 1,
+            "the continuation defers nothing"
         );
     }
 

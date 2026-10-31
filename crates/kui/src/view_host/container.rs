@@ -93,7 +93,8 @@ use crate::spatial::{SpatialEntry, SpatialIndex};
 use crate::state::StateStorage;
 
 mod accessibility_tree;
-use accessibility_tree::AccessibilityTarget;
+pub use accessibility_tree::AccessibilityEmit;
+use accessibility_tree::{A11ySubtree, AccessibilityTarget, SentSubtree};
 mod event_dispatch;
 mod event_path;
 mod hit_test;
@@ -436,7 +437,7 @@ pub struct ViewContainer {
     announcer_sink: crate::accessibility::AnnouncerSink,
     /// Whether an accessibility `TreeUpdate` has been emitted yet. The first
     /// produced frame must emit to establish the AccessKit tree; thereafter
-    /// `accessibility_tree_update_if_changed` change-gates the rebuild.
+    /// `accessibility_update` change-gates the rebuild.
     a11y_emitted_once: bool,
     /// Focused element at the last accessibility emit. A focus move with no
     /// tree/layout change (e.g. Tab) still requires a fresh emit.
@@ -452,13 +453,13 @@ pub struct ViewContainer {
     hover_settle: HoverSettle,
     /// Assistive-technology activation latch (audit G7), shared with the
     /// window's AccessKit activation/deactivation handlers via `Arc`. While
-    /// `false`, [`Self::accessibility_tree_update_if_changed`] skips the
-    /// O(tree) AccessKit build AND the cross-thread send entirely —
-    /// AccessKit's `update_if_active` would discard the update anyway.
+    /// `false`, [`Self::accessibility_update`] skips the O(tree) AccessKit
+    /// build AND the cross-thread send entirely — AccessKit's
+    /// `update_if_active` would discard the update anyway.
     /// The handler flips it on AT connect and pokes a redraw; the next
-    /// produced frame emits one full tree (every kui emit is a full
-    /// `TreeUpdate`, satisfying the deferred-activation contract of
-    /// `ActivationHandler::request_initial_tree -> None`).
+    /// produced frame emits one whole tree whatever the work budget (FW1'),
+    /// satisfying the deferred-activation contract of
+    /// `ActivationHandler::request_initial_tree -> None`.
     ///
     /// Defaults to active for containers built without a window (tests and
     /// offscreen harnesses have no platform activation callback); the
@@ -482,12 +483,20 @@ pub struct ViewContainer {
     /// element may deliberately project a stable semantic NodeId that differs
     /// from its physical `ElementId`; routing through this table preserves
     /// actions when recycler slots move without conflating semantic and
-    /// physical identity. Rebuilt atomically on every full tree emit.
-    /// Mutex (not `&mut`) because [`Self::accessibility_tree_update`]
-    /// takes `&self`, matching the announcer sink's interior mutability.
-    a11y_targets: parking_lot::Mutex<HashMap<u64, AccessibilityTarget>>,
-    /// Number of full AccessKit tree builds performed by the per-frame
-    /// gate ([`Self::accessibility_tree_update_if_changed`]). Direct
+    /// physical identity. Each entry carries the subtree it was built in
+    /// (FW1'): an emit replaces the entries of the subtrees it built, and a
+    /// subtree AccessKit holds keeps those it was last sent with, so actions
+    /// on its nodes still route. A query ([`Self::accessibility_tree_update`])
+    /// replaces the table whole. Mutex (not `&mut`) because that query takes
+    /// `&self`, matching the announcer sink's interior mutability.
+    a11y_targets: parking_lot::Mutex<HashMap<u64, (A11ySubtree, AccessibilityTarget)>>,
+    /// The subtrees AccessKit holds and the root each was last sent with, in
+    /// the tree's order (FW1'). Only [`Self::accessibility_update`] writes it.
+    a11y_sent: Vec<SentSubtree>,
+    /// Subtrees a budgeted emit left to build, oldest first (FW1').
+    a11y_pending: Vec<A11ySubtree>,
+    /// Number of AccessKit updates (whole or by subtree) built by the
+    /// per-frame gate ([`Self::accessibility_update`]). Direct
     /// `accessibility_tree_update` calls (test harness queries) do not
     /// count. Test-only introspection, mirroring
     /// `spatial_index_rebuild_invocations`.
@@ -882,6 +891,8 @@ impl ViewContainer {
             a11y_was_active: false,
             a11y_announcement_seq: std::sync::atomic::AtomicU64::new(0),
             a11y_targets: parking_lot::Mutex::new(HashMap::new()),
+            a11y_sent: Vec::new(),
+            a11y_pending: Vec::new(),
             #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
             a11y_tree_builds: 0,
             root_safe_area_insets: EdgeInsets::ZERO,
@@ -1063,6 +1074,8 @@ impl ViewContainer {
             a11y_was_active: false,
             a11y_announcement_seq: std::sync::atomic::AtomicU64::new(0),
             a11y_targets: parking_lot::Mutex::new(HashMap::new()),
+            a11y_sent: Vec::new(),
+            a11y_pending: Vec::new(),
             #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
             a11y_tree_builds: 0,
             root_safe_area_insets: EdgeInsets::ZERO,
@@ -1281,8 +1294,8 @@ impl ViewContainer {
         self.a11y_activation = latch;
     }
 
-    /// Number of full AccessKit tree builds performed by the per-frame
-    /// accessibility gate ([`Self::accessibility_tree_update_if_changed`]).
+    /// Number of AccessKit updates (whole or by subtree) built by the
+    /// per-frame accessibility gate ([`Self::accessibility_update`]).
     /// Stays flat while the activation latch is inactive and across
     /// change-gated skips. Test-only — production builds do not carry the
     /// underlying field.

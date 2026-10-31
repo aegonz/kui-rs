@@ -63,7 +63,7 @@
 mod container;
 mod debug_overlay;
 
-pub use container::{ViewContainer, ViewFactory};
+pub use container::{AccessibilityEmit, ViewContainer, ViewFactory};
 
 /// Re-export the cfg-gated dispatch-channel introspection hook so test
 /// harnesses (currently `kui-test`) can install observers and assert on

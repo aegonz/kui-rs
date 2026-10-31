@@ -786,13 +786,15 @@ fn a_settle_rebuild_reaches_the_accessibility_gate() {
     let container = &mut rig.container;
     assert!(
         container
-            .accessibility_tree_update_if_changed(true)
+            .accessibility_update(true, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some(),
         "precondition: the first frame emits"
     );
     assert!(
         container
-            .accessibility_tree_update_if_changed(false)
+            .accessibility_update(false, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none(),
         "precondition: the gate is clean"
     );
@@ -812,13 +814,15 @@ fn a_settle_rebuild_reaches_the_accessibility_gate() {
     );
     assert!(
         container
-            .accessibility_tree_update_if_changed(false)
+            .accessibility_update(false, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some(),
         "the gate sees the settle's rebuild, as it sees the frame's own"
     );
     assert!(
         container
-            .accessibility_tree_update_if_changed(false)
+            .accessibility_update(false, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none(),
         "the emit consumes it"
     );

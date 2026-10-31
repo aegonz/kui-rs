@@ -42,17 +42,18 @@ const QUIET: FrameFlags = FrameFlags {
     a11y_emitted: false,
 };
 
-/// Produce one frame as the window's frame step does: rebuild, layout, the
-/// accessibility gate, render.
+/// Produce one frame as the window's frame step does: rebuild, layout,
+/// render, then the accessibility gate after publish, here unbounded.
 fn produce_frame(container: &mut ViewContainer) -> FrameFlags {
     let rebuilt = container.rebuild();
     let needs_layout = container.needs_layout();
     container.layout();
     let a11y_dirty = container.a11y_dirty;
-    let a11y_emitted = container
-        .accessibility_tree_update_if_changed(rebuilt)
-        .is_some();
     let _ = container.render_recorded();
+    let a11y_emitted = container
+        .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+        .update
+        .is_some();
     FrameFlags {
         rebuilt,
         needs_layout,

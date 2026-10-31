@@ -75,7 +75,8 @@ use kui::app::testing::{
 use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{
     AnyView, BuildContext, DirtyFlags, Element, Empty, EventTimestamp, InputEvent,
-    InteractionModifiers, LayoutCtx, LayoutModifiers, RectView, VStack, View,
+    InteractionModifiers, LayoutCtx, LayoutModifiers, RectView, VStack, View, VisualModifiers,
+    ZStack,
 };
 use kui::composites::{Button, PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
@@ -4463,6 +4464,135 @@ fn a_leaf_that_defers_without_working_is_reported_after_120_steps() {
     assert_eq!(
         run.harness.probe().frames.len(),
         settled.frames.len(),
+        "then idle"
+    );
+    run.harness.shutdown();
+}
+
+/// How long `StallOnce`'s layout takes when armed: past u(T) = 1.91 ms at
+/// `PERIOD` (computed), so the step's budget is spent when accessibility is
+/// built after publish.
+const STALL: Duration = Duration::from_millis(3);
+
+/// A leaf whose layout takes `STALL` of the loop's clock, once, when armed.
+struct StallOnce {
+    armed: Arc<AtomicBool>,
+    clock: ClockSlot,
+}
+
+struct StallOnceElement {
+    id: ElementId,
+    armed: Arc<AtomicBool>,
+    clock: ClockSlot,
+    dirty: DirtyFlags,
+}
+
+impl View for StallOnce {
+    type Element = StallOnceElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        StallOnceElement {
+            id: ElementId::new(),
+            armed: Arc::clone(&self.armed),
+            clock: Arc::clone(&self.clock),
+            dirty: DirtyFlags::default(),
+        }
+    }
+
+    fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+        false
+    }
+}
+
+impl Element for StallOnceElement {
+    fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+        if self.armed.swap(false, Ordering::SeqCst)
+            && let Some(clock) = clock_of(&self.clock)
+        {
+            clock.advance(STALL);
+        }
+        constraints.constrain(Size::new(40.0, 40.0))
+    }
+
+    fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+/// FW1' (design §1 step 12; ADR-047 rules 2 and 5): a frame whose layout
+/// spent the step's budget publishes, then builds the focused and the
+/// oldest pending accessibility subtrees and defers the rest. The deferral
+/// wakes the window with `STATE`; its next step, in a later slot, is clean:
+/// it builds the rest and publishes nothing. Then the window idles.
+#[test]
+fn an_accessibility_build_left_over_continues_in_one_clean_step() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let slot: ClockSlot = Arc::default();
+    let view = {
+        let (armed, slot) = (Arc::clone(&armed), Arc::clone(&slot));
+        // Each modal's content fills the window, so a resize leaves it at
+        // the window's origin: a centred modal moves, and the overlay layer
+        // eases a moved overlay to its new origin over 150 ms of frames.
+        move || {
+            Box::new(ZStack::new((
+                StallOnce { armed, clock: slot },
+                Empty.with_modal(true, || Button::text("Lower").fill_width().fill_height()),
+                Empty.with_modal(true, || Button::text("Upper").fill_width().fill_height()),
+            ))) as Box<dyn AnyView>
+        }
+    };
+    let mut run = Manual::start(Box::new(view));
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&run.clock));
+    run.steps(40);
+    let before = run.harness.probe();
+    let base = before
+        .frames
+        .last()
+        .map_or(0, |frame| frame.deferrals_total);
+    armed.store(true, Ordering::SeqCst);
+    // A resize within the size class (Expanded) re-lays the tree and moves
+    // bounds, so every subtree is pending.
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(401, 300, 1.0),
+    });
+    run.steps(80);
+    let state = run.harness.probe();
+    let frames = &state.frames[before.frames.len()..];
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame.published)
+            .collect::<Vec<_>>(),
+        [true, false],
+        "one published frame, then one clean continuation: {frames:?}"
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame.deferrals_total - base)
+            .collect::<Vec<_>>(),
+        [1, 1],
+        "one accessibility deferral, and none from the continuation"
+    );
+    assert!(
+        frames[1].slot > frames[0].slot,
+        "the continuation takes a later slot"
+    );
+    assert!(!armed.load(Ordering::SeqCst), "the stall ran");
+    run.steps(40);
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        state.frames.len(),
         "then idle"
     );
     run.harness.shutdown();
