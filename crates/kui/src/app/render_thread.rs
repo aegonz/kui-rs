@@ -3362,7 +3362,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_with_nothing_pending_acquires_and_releases_nothing() {
+    fn a_selection_with_nothing_pending_acquires_nothing() {
         // The selection precedes every acquire (A9), so a loop that finds
         // nothing pending holds no drawable to release.
         let mut presenter = AcquireCountingPresenter { acquired: 0 };
