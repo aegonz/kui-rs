@@ -21,6 +21,9 @@ pub const COLD_EVERY: usize = 10;
 /// Tiles on each side of the playhead FetchBars warms.
 pub const WARM_RADIUS: usize = 2;
 
+/// A cold placeholder's high and low distance from its price.
+const PLACEHOLDER_MARGIN: f64 = 0.4;
+
 /// One chart's deck.
 pub struct Deck {
     bars: Vec<Candle>,
@@ -87,6 +90,11 @@ impl Deck {
     /// Fill `out` with the bars ending at bar `last`: warm tiles copy the
     /// deck, cold tiles repeat the last warm close before them (the first
     /// bar's open when the window starts cold) as a flat placeholder.
+    ///
+    /// A placeholder opens and closes at that price, with its high and low
+    /// 0.4 from it as every other bar's are at least, so a window of
+    /// placeholders still has a price range and the dense chart's candles
+    /// and outputs stay inside its price pane.
     pub fn window(&self, last: usize, out: &mut [Candle]) {
         let end = (last + 1).clamp(out.len(), DECK_BARS);
         let start = end - out.len();
@@ -99,8 +107,8 @@ impl Deck {
                 *slot = Candle {
                     time_s: self.bars[index].time_s,
                     open: flat,
-                    high: flat,
-                    low: flat,
+                    high: flat + PLACEHOLDER_MARGIN,
+                    low: flat - PLACEHOLDER_MARGIN,
                     close: flat,
                     volume: 0.0,
                 };
@@ -284,9 +292,11 @@ mod tests {
         assert_eq!(window[3_999], deck.bar(5_999));
         deck.window(13_999, &mut window);
         assert!(!deck.is_warm(10), "every tenth tile starts cold");
+        let flat = window[0].close;
         assert_eq!(
-            window[0].high, window[0].low,
-            "a cold tile is a flat placeholder"
+            (window[0].open, window[0].high, window[0].low),
+            (flat, flat + 0.4, flat - 0.4),
+            "a cold tile is a flat placeholder with its high and low 0.4 away"
         );
         assert_eq!(window[1_000], deck.bar(11_000));
         deck.warm_around(10_500);
@@ -302,9 +312,11 @@ mod tests {
         deck.window(10_999, &mut window);
         let held = deck.bar(9_999).close;
         assert!(
-            window[3_000..]
-                .iter()
-                .all(|bar| bar.close == held && bar.high == held && bar.volume == 0.0),
+            window[3_000..].iter().all(|bar| bar.open == held
+                && bar.close == held
+                && bar.high == held + 0.4
+                && bar.low == held - 0.4
+                && bar.volume == 0.0),
             "tile 10 holds tile 9's last close"
         );
         deck.warm_around(17_999);

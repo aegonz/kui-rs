@@ -199,15 +199,16 @@ impl Output {
     /// y at a bar of `candle` whose indicator deviation is `value`.
     ///
     /// The deviation is within ±5, so a price-pane output stays within 0.4
-    /// of the close. A synthetic, snapshot or played-back bar's high and low
-    /// are at least 0.4 from its close. A print can make the forming bar's
-    /// close its high or low, but keeps it within 737 ± 1.2, and every
-    /// window that holds the forming bar is the newest 80 or more bars, whose
-    /// unscaled price range spans at least 733.6..740.1. Either way the
-    /// output stays inside the pane's price range at scale 1. A smaller price
-    /// scale narrows the range about its middle, so the output can leave the
-    /// pane: the app's clipped plot hides it there, but this element pushes
-    /// no clip and draws it.
+    /// of the close. A synthetic, snapshot, played-back or deck bar's high
+    /// and low, a cold deck tile's placeholder included, are at least 0.4
+    /// from its close. A print can make the forming bar's close its high or
+    /// low, but keeps it within 737 ± 1.2, and every window that holds the
+    /// forming bar is the newest 80 or more bars, whose unscaled price range
+    /// spans at least 733.6..740.1. Either way the output stays inside the
+    /// pane's price range at scale 1. A smaller price scale narrows the
+    /// range about its middle, so the output can leave the pane: the app's
+    /// clipped plot hides it there, but this element pushes no clip and
+    /// draws it.
     fn y(self, panes: &Panes, candle: &Candle, value: f64) -> f32 {
         match self {
             Self::Sma => panes.price.y_of(value.mul_add(0.08, candle.close)),
@@ -478,6 +479,8 @@ mod tests {
 
     use super::*;
     use crate::chart::model::synthetic_candle;
+    use crate::dense::RESIDENT_BARS;
+    use crate::dense::deck::Deck;
     use crate::dense::feed::{SNAPSHOT_BARS, snapshot_candle};
     use crate::weights::ReplicaWeights;
 
@@ -502,14 +505,23 @@ mod tests {
         assert_eq!(compare.primitive_count(), COMPARE_SYMBOLS * 1_999);
     }
 
-    /// Every output point and compare segment of the newest 80, 500 and
-    /// 2,000 bars of `model` lies inside its pane.
+    /// Every candle's wick, output point and compare segment of the newest
+    /// 80, 500 and 2,000 bars of `model` lies inside its pane.
     fn assert_inside_panes(model: &ChartModelReplica, case: &str) {
         let inside = |pane: Rect, y: f32| (pane.origin.y..=pane.bottom()).contains(&y);
         for bars in [80, 500, 2_000] {
             let visible = model.visible(bars);
             let start = model.candles.len() - bars;
             let panes = Panes::new(SIZE, visible, 1.0);
+            for (index, candle) in visible.iter().enumerate() {
+                let (high, low) = (panes.price.y_of(candle.high), panes.price.y_of(candle.low));
+                assert!(
+                    inside(panes.price.plot, high) && inside(panes.price.plot, low),
+                    "{case}: the candle at bar {index} of {bars} spans y {high} to {low}, \
+                     outside {:?}",
+                    panes.price.plot
+                );
+            }
             for output in Output::ALL {
                 let pane = match output {
                     Output::Rsi => panes.rsi.rect,
@@ -567,6 +579,21 @@ mod tests {
         let forming = snapshot.candles.last().expect("candles");
         assert_eq!(forming.high, forming.close, "the print sets the high");
         assert_inside_panes(&snapshot, "a snapshot and the highest print");
+    }
+
+    #[test]
+    fn a_deck_window_over_a_cold_tile_stays_inside_its_panes() {
+        // Tiles 10 and 90 start cold. The first two windows end inside them,
+        // so their newest 925 and 757 bars are placeholders, held at bar
+        // 9,999's and 89,999's close; the last ends five bars into tile 11.
+        for (seed, last) in [(0, 10_924), (3, 90_756), (0, 11_004)] {
+            let deck = Deck::new(seed);
+            let mut window = vec![deck.bar(0); RESIDENT_BARS];
+            deck.window(last, &mut window);
+            let mut model = ChartModelReplica::synthetic(&ReplicaWeights::default());
+            model.rewrite_window(&window);
+            assert_inside_panes(&model, &format!("deck {seed}'s window to bar {last}"));
+        }
     }
 
     #[test]
