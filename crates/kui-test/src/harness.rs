@@ -116,7 +116,8 @@ pub struct Harness {
     /// Optional user-shader registry snapshot. Populated via
     /// [`Self::register_shader`] before the pixel renderer is first
     /// constructed; later shaders are ignored once the renderer compiles
-    /// its pipelines on the first [`Self::render_to_image`] call.
+    /// its pipelines on the first `Self::render_to_image` call (feature
+    /// `pixels`).
     shader_registry: kui::render::ShaderRegistry,
     /// RAII guard for the thread-local overflow sink installed at build
     /// time. Dropping the harness removes the sink. See
