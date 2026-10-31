@@ -467,6 +467,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::dense::deck::Acquisition;
     use crate::workload::read;
 
     const S: u64 = NS_PER_S;
@@ -660,6 +661,42 @@ mod tests {
             !frees_the_rig_before_publishing(|rig| rig.jump_to(5 * S)),
             "a seek"
         );
+    }
+
+    #[test]
+    fn a_preview_during_a_landing_is_not_undone_by_its_resume() {
+        // The group's cell is held, so a poll on the clock's thread blocks in
+        // its first landing while a preview arrives from the UI thread. A poll
+        // that lands and resumes outside the acquisition's lock resumes play
+        // after that preview, mid-drag, and FetchBars then warms the tiles
+        // around the preview's playhead instead of the commit's.
+        let group = ReplayGroup::new();
+        let rig = ReplayRig::new(Arc::clone(&group));
+        let deck = Deck::new(0);
+        let acquisition = Acquisition::new(
+            Arc::clone(&rig),
+            vec![Arc::clone(&deck)],
+            Arc::new(WorkloadCounters::default()),
+        );
+        acquisition.commit(RANGE_NS / 2);
+        acquisition.set_now(Duration::from_secs(1));
+        let cell = group.latest.lock();
+        let poll = {
+            let acquisition = Arc::clone(&acquisition);
+            std::thread::spawn(move || acquisition.poll())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let preview = {
+            let acquisition = Arc::clone(&acquisition);
+            std::thread::spawn(move || acquisition.preview(RANGE_NS / 5))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        drop(cell);
+        poll.join().expect("the poll");
+        preview.join().expect("the preview");
+        assert_eq!(rig.playback(), Playback::Paused, "no resume mid-drag");
+        assert!(!deck.is_warm(20), "the preview's cold tile stays cold");
+        assert_eq!(group.latest().cursor_ns, RANGE_NS / 5);
     }
 
     #[test]

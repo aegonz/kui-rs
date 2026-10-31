@@ -609,7 +609,8 @@ pub trait CanaryScene: Scene {
     fn pointer_region(&self) -> Option<Rect> {
         None
     }
-    /// Logical scrollbar track thumb drags use, recorded in `after_warmup`.
+    /// Logical track a drag script uses (RS-07's scrollbar, B4's scrub
+    /// track), recorded in `after_warmup`.
     fn drag_track(&self) -> Option<Rect> {
         None
     }
