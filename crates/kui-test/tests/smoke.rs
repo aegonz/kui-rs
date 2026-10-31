@@ -8,19 +8,20 @@
 //! - `pump_until_idle` converges in a bounded number of iterations.
 //! - `render` produces a `Vec<Primitive>` we can inspect.
 //! - `dispatch` accepts a synthetic `InputEvent`.
-//! - `advance_time` plumbs a deterministic clock through to the container.
+//! - `advance_time` moves the frame loop's clock; the next frame sets the
+//!   container's time.
 //! - The dirty registry is observable.
 
 use std::time::Duration;
 
-use kui::component::{Empty, EventTimestamp, InputEvent};
+use kui::component::{Empty, InputEvent};
 use kui::input::{Modifiers, MouseButton};
 use kui::{DynView, Reactive, ReactiveContext};
 use kui_test::Harness;
 
 #[test]
 fn harness_drives_empty_view_through_a_frame() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
 
     // After pumping idle, neither flag should be set.
@@ -36,49 +37,53 @@ fn harness_drives_empty_view_through_a_frame() {
 
 #[test]
 fn harness_dispatch_accepts_a_synthetic_mouse_event() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
 
     // A no-op event in the void: nothing should hit-test, but dispatch
     // must not panic and pump_until_idle must converge.
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseButton {
         button: MouseButton::Left,
         pressed: true,
         x: 100.0,
         y: 100.0,
         modifiers: Modifiers::default(),
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseButton {
         button: MouseButton::Left,
         pressed: false,
         x: 100.0,
         y: 100.0,
         modifiers: Modifiers::default(),
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
 }
 
 #[test]
 fn harness_advance_time_pushes_animation_clock() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
+    let before = h.now();
+    // The clock moves and runs no frame; the settle after it runs at the
+    // new instant.
     h.advance_time(Duration::from_millis(100));
     h.pump_until_idle();
-    // No animation source, so this only verifies the call path doesn't
-    // diverge or panic.
+    assert!(h.now() >= before + Duration::from_millis(100));
 }
 
 #[test]
 fn harness_exposes_dirty_registry_and_environment() {
-    let h = Harness::legacy(|| Box::new(Empty));
+    let h = Harness::new(|| Box::new(Empty));
     let _registry = h.dirty_registry();
     let _env = h.environment();
 }
 
 #[test]
 fn harness_resize_triggers_layout() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     h.resize(1024.0, 768.0);
     h.pump_until_idle();
@@ -86,20 +91,24 @@ fn harness_resize_triggers_layout() {
 
 #[test]
 fn harness_builder_accepts_custom_size_and_clock() {
+    // The frame loop's clock must not start before the FrameTimings epoch,
+    // which its first read pins: pin it before taking the start instant.
+    let _ = kui_frame::timings::timing_epoch();
     let start = std::time::Instant::now();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(320.0, 240.0)
         .clock_start(start)
         .build(|| Box::new(Empty));
+    assert_eq!(h.now(), start, "the loop clock starts at clock_start");
     h.pump_until_idle();
     h.advance_time(Duration::from_millis(16));
     h.pump_until_idle();
+    assert!(h.now() >= start + Duration::from_millis(16));
 }
 
 #[test]
 fn bounds_of_returns_none_for_unknown_id() {
-    let h = Harness::legacy(|| Box::new(Empty));
+    let h = Harness::new(|| Box::new(Empty));
     // The factory id is internal and not exposed; an arbitrary fresh
     // ElementId should not map to any bounds in an empty tree.
     let nonsense = kui::interaction::ElementId::new();
@@ -109,7 +118,7 @@ fn bounds_of_returns_none_for_unknown_id() {
 #[test]
 fn input_helpers_dispatch_against_empty_view_without_panicking() {
     use kui::input::{Key, NamedKey};
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
 
     h.move_mouse(50.0, 50.0);
@@ -129,7 +138,7 @@ fn find_by_label_locates_an_accessibility_modifier_subtree() {
     use kui::component::primitives::RectView;
     use kui::style::Color;
 
-    let mut h = Harness::legacy(|| {
+    let mut h = Harness::new(|| {
         Box::new(
             RectView::filled(Color::RED)
                 .size(80.0, 40.0)
@@ -155,7 +164,7 @@ fn find_by_role_filters_by_semantic_role() {
     use kui::component::primitives::RectView;
     use kui::style::Color;
 
-    let mut h = Harness::legacy(|| {
+    let mut h = Harness::new(|| {
         Box::new(
             RectView::filled(Color::BLUE)
                 .size(40.0, 40.0)
@@ -177,7 +186,7 @@ fn query_with_label_contains_matches_substrings() {
     use kui::component::primitives::RectView;
     use kui::style::Color;
 
-    let mut h = Harness::legacy(|| {
+    let mut h = Harness::new(|| {
         Box::new(
             RectView::filled(Color::GREEN)
                 .size(40.0, 40.0)
@@ -195,14 +204,14 @@ fn query_with_label_contains_matches_substrings() {
 
 #[test]
 fn query_returns_zero_matches_for_empty_view() {
-    let h = Harness::legacy(|| Box::new(Empty));
+    let h = Harness::new(|| Box::new(Empty));
     assert_eq!(h.query().with_label("nope").count(), 0);
 }
 
 #[test]
 #[should_panic(expected = "no accessibility node matched")]
 fn find_by_label_panics_with_diagnostic_when_missing() {
-    let h = Harness::legacy(|| Box::new(Empty));
+    let h = Harness::new(|| Box::new(Empty));
     let _ = h.find_by_label("ghost");
 }
 
@@ -219,7 +228,7 @@ fn click_handle_dispatches_at_handle_center() {
     // dispatch is what real consumers exercise. Wrapping it in
     // `.accessibility_label` lets the query find it via the label, and the
     // click is delivered to Button's own gesture handler.
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         let clicks = clicks_c.clone();
         Box::new(
             Button::text("Buy")
@@ -256,7 +265,7 @@ fn tap_bubbles_up_to_clickable_wrapper_around_a_leaf_primitive() {
 
     let taps = Arc::new(AtomicUsize::new(0));
     let taps_c = taps.clone();
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         let taps = taps_c.clone();
         Box::new(
             RectView::filled(Color::RED)
@@ -280,7 +289,7 @@ fn tap_bubbles_up_to_clickable_wrapper_around_a_leaf_primitive() {
 
 #[test]
 fn snapshot_captures_top_level_primitive_count() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     let snap = h.snapshot();
     snap.assert_primitive_count(0);
@@ -291,7 +300,7 @@ fn snapshot_captures_top_level_primitive_count() {
 fn snapshot_finds_button_label_text() {
     use kui::composites::Button;
 
-    let mut h = Harness::legacy(|| Box::new(Button::text("Buy")));
+    let mut h = Harness::new(|| Box::new(Button::text("Buy")));
     h.pump_until_idle();
 
     let snap = h.snapshot();
@@ -303,7 +312,7 @@ fn snapshot_finds_solid_fill_color() {
     use kui::component::primitives::RectView;
     use kui::style::Color;
 
-    let mut h = Harness::legacy(|| Box::new(RectView::filled(Color::RED).size(40.0, 40.0)));
+    let mut h = Harness::new(|| Box::new(RectView::filled(Color::RED).size(40.0, 40.0)));
     h.pump_until_idle();
 
     let snap = h.snapshot();
@@ -313,7 +322,7 @@ fn snapshot_finds_solid_fill_color() {
 
 #[test]
 fn dirty_observer_starts_clean_on_idle_harness() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     let obs = h.observe_dirty();
     obs.assert_clean();
@@ -321,7 +330,7 @@ fn dirty_observer_starts_clean_on_idle_harness() {
 
 #[test]
 fn scheduler_binding_is_idle_when_no_ticker_active() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     let scheduler = h.scheduler();
     assert!(
@@ -335,7 +344,7 @@ fn scheduler_binding_is_idle_when_no_ticker_active() {
 fn scheduler_binding_tracks_frame_registrations_through_harness() {
     use kui::frame::{Activity, ControlFlow, FrameInfo, Lane};
 
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     assert_eq!(h.registration_stats().firing(), 0);
     let registration =
@@ -358,7 +367,7 @@ fn dirty_observer_captures_marks_from_a_state_write() {
     let counter = Arc::new(Observable::new(0_i32));
     let counter_view = Arc::clone(&counter);
 
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let _ = ctx.read(counter_view.as_ref());
             DynView::new(Box::new(Empty))
@@ -392,7 +401,7 @@ fn dirty_observer_reset_clears_accumulated_state() {
 
     let counter = Arc::new(Observable::new(0_i32));
     let counter_view = Arc::clone(&counter);
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let _ = ctx.read(counter_view.as_ref());
             DynView::new(Box::new(Empty))
@@ -417,7 +426,7 @@ fn dirty_observer_assert_clean_panics_when_dirty() {
 
     let counter = Arc::new(Observable::new(0_i32));
     let counter_view = Arc::clone(&counter);
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let _ = ctx.read(counter_view.as_ref());
             DynView::new(Box::new(Empty))
@@ -438,7 +447,7 @@ fn find_by_key_locates_a_keyed_view() {
     use kui::style::Color;
 
     let mut h =
-        Harness::legacy(|| Box::new(RectView::filled(Color::RED).size(40.0, 40.0).key("row-42")));
+        Harness::new(|| Box::new(RectView::filled(Color::RED).size(40.0, 40.0).key("row-42")));
     h.pump_until_idle();
     h.resize(800.0, 600.0);
     h.pump_until_idle();
@@ -459,7 +468,7 @@ fn find_by_key_matches_integer_keys() {
     use kui::style::Color;
 
     let mut h =
-        Harness::legacy(|| Box::new(RectView::filled(Color::BLUE).size(20.0, 20.0).key(7_i32)));
+        Harness::new(|| Box::new(RectView::filled(Color::BLUE).size(20.0, 20.0).key(7_i32)));
     h.pump_until_idle();
 
     let row = h.find_by_key(7_i32);
@@ -468,14 +477,14 @@ fn find_by_key_matches_integer_keys() {
 
 #[test]
 fn try_find_by_key_returns_none_when_absent() {
-    let h = Harness::legacy(|| Box::new(Empty));
+    let h = Harness::new(|| Box::new(Empty));
     assert!(h.try_find_by_key("nope").is_none());
 }
 
 #[test]
 #[should_panic(expected = "no element matched key")]
 fn find_by_key_panics_when_missing() {
-    let h = Harness::legacy(|| Box::new(Empty));
+    let h = Harness::new(|| Box::new(Empty));
     let _ = h.find_by_key("ghost");
 }
 
@@ -486,7 +495,7 @@ fn dropping_observer_unregisters_at_next_pump() {
 
     let counter = Arc::new(Observable::new(0_i32));
     let counter_view = Arc::clone(&counter);
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let _ = ctx.read(counter_view.as_ref());
             DynView::new(Box::new(Empty))
@@ -516,15 +525,16 @@ fn pump_until_idle_settles_animated_modal_dismiss_without_explicit_advance_time(
     // fake `animation_time`. With the harness clock parked at `start`, the
     // exit transition was never observable as complete from inside the test
     // — even after pumping. Now the dismiss path threads the container's
-    // animation time end-to-end, and `pump_until_idle` auto-advances the
-    // fake clock while bounded animations are active, so a simple
-    // open → escape → assert sequence works without manual `advance_time`.
+    // animation time end-to-end, and `pump_until_idle` pumps native slots
+    // while a bounded animation is active, and each slot moves the loop
+    // clock, so a simple open → escape → assert sequence works without
+    // manual `advance_time`.
     use kui::animation::{AnimationSpec, Curve};
     use kui::component::layout::VStack;
     use kui::component::primitives::TextView;
     use kui::component::{AnimationModifiers, InteractionModifiers, VisualModifiers};
     use kui::state::Binding;
-    let mut h = Harness::builder().legacy_pump().build(move || {
+    let mut h = Harness::builder().build(move || {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let is_shown: Binding<bool> = ctx.state(0, || true);
             let shown = ctx.read(&is_shown).unwrap_or(false);
@@ -562,7 +572,7 @@ fn pump_until_idle_settles_animated_modal_dismiss_without_explicit_advance_time(
             .first()
             .is_none(),
         "Escape should dismiss the animated modal — pump_until_idle must \
-         auto-advance the fake clock past the exit transition",
+         pump native slots past the exit transition",
     );
 }
 
@@ -583,7 +593,7 @@ fn pump_until_idle_terminates_when_only_continuous_registrations_are_active() {
     use kui::component::Empty;
     use kui::frame::{Activity, ControlFlow, FrameInfo, Lane};
 
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
 
     // Register an always-continuing registration on the harness's
