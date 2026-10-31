@@ -41,6 +41,9 @@ impl ViewContainer {
     ///
     /// Returns `true` if the tree was rebuilt.
     pub fn rebuild(&mut self) -> bool {
+        // A theme switch is reconciled by this rebuild: the sync marks the
+        // whole tree before `evaluate_dirty_triggers` takes the mark below,
+        // so it asks for no further frame.
         self.sync_theme_controller();
         // Long-press deadline pump (audit G3): a stationary hold
         // produces no input events, so the wall-clock timer wakes the

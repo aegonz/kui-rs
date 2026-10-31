@@ -1577,7 +1577,8 @@ impl ViewContainer {
         self.needs_full_relayout = true;
     }
 
-    /// Apply a system color-scheme update.
+    /// Apply a system color-scheme update. It arrives as a window event,
+    /// outside a frame, so it asks for the frame that reconciles the theme.
     pub fn set_system_color_scheme(&mut self, scheme: SystemColorScheme) -> bool {
         let Some(controller) = self.theme_controller.clone() else {
             return false;
@@ -1585,10 +1586,20 @@ impl ViewContainer {
         if !controller.set_system_color_scheme(scheme) {
             return false;
         }
-        self.sync_theme_controller();
+        if self.sync_theme_controller() {
+            self.request_redraw();
+        }
         true
     }
 
+    /// Install the controller's theme when its revision moved since the last
+    /// install, and mark the whole tree for the next rebuild's reconcile.
+    /// Returns whether it installed one.
+    ///
+    /// It asks for no frame. `rebuild()` calls it before it takes the
+    /// reconcile reasons, so the frame that applies a theme switch reconciles
+    /// it, and a request from there would only make the next frame draw the
+    /// same pixels again. A caller outside a frame asks for the frame itself.
     fn sync_theme_controller(&mut self) -> bool {
         let Some(controller) = self.theme_controller.clone() else {
             return false;
@@ -1599,7 +1610,7 @@ impl ViewContainer {
         }
         controller.install(&mut self.environment);
         self.theme_revision = revision;
-        self.request_full_tree_reconcile(FullTreeReconcileReason::Theme);
+        self.mark_full_tree_reconcile(FullTreeReconcileReason::Theme);
         self.needs_layout = true;
         // Theme revision change — same rationale as `set_theme_controller`.
         self.needs_full_relayout = true;
@@ -1770,9 +1781,16 @@ impl ViewContainer {
     }
 
     fn request_full_tree_reconcile(&mut self, reason: FullTreeReconcileReason) {
+        self.mark_full_tree_reconcile(reason);
+        self.request_redraw();
+    }
+
+    /// Mark a full-tree reconcile for the next rebuild without asking for a
+    /// frame: the caller is inside a frame whose rebuild takes the mark, or
+    /// asks for the frame itself.
+    fn mark_full_tree_reconcile(&mut self, reason: FullTreeReconcileReason) {
         self.full_tree_reconcile_reason = Some(reason);
         self.reconciler.force_full_tree_reconcile();
-        self.request_redraw();
     }
 
     #[cfg(test)]
