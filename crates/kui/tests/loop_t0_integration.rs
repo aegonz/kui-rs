@@ -49,6 +49,8 @@
 //!   `SHUTDOWN` and a closed event channel;
 //! - a closed window's UI thread fires its exit notice once as it ends,
 //!   before anything joins it;
+//! - a panicking loop's UI thread sends one death notice, after its event
+//!   receiver dropped, so the window takes no input (H07 cut 1);
 //! - the loop runs on its window's own UI thread, at user-interactive QoS,
 //!   inside the app's runtime (MOD-01).
 //!
@@ -87,6 +89,7 @@ use kui_frame::{
     Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, LATCH_RESERVE, Lane, LinkSink, LinkTick,
     MIN_STAGE_COST_SAMPLES, ManualClock, StageBudgets, SystemClock, TickArrival, latch_reserve,
 };
+use tokio::sync::mpsc::error::TrySendError;
 
 const PERIOD: Duration = Duration::from_millis(8);
 /// How long after its vsync a late link's tick reaches the loop: 0.625 of
@@ -2987,6 +2990,34 @@ fn a_closed_window_s_ui_thread_fires_its_exit_notice_before_any_join() {
         Err(mpsc::TryRecvError::Disconnected),
         "the notice fired once"
     );
+}
+
+/// H07 cut 1: a panic on the window's UI thread sends one death notice,
+/// after the loop's state dropped. Its event receiver is gone by then, so a
+/// send is refused as `Closed` and the window takes no input. The join
+/// still reports the panic and finds the one notice.
+#[test]
+fn a_panicking_loop_sends_one_death_notice_and_takes_no_input() {
+    let mut run = Manual::start(Box::new(empty));
+    // As `Teardown::Panic`: a fresh unused slot lets the registration's
+    // wake produce at once.
+    run.clock.advance(Duration::from_secs(1));
+    let _panic = run
+        .harness
+        .scheduler()
+        .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+            panic!("intentional window-task panic for death-notice coverage")
+        });
+    assert!(
+        run.harness.wait_for_death(SETTLE),
+        "the loop's UI thread sent its death notice"
+    );
+    let refused = run.harness.try_send(WindowEvent::RedrawRequested);
+    assert!(
+        matches!(refused, Err(TrySendError::Closed(_))),
+        "a dead loop's channel refuses every event: {refused:?}"
+    );
+    run.harness.join_panicked();
 }
 
 #[derive(Clone, Copy)]

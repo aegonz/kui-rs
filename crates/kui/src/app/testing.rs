@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, FrameKind, LinkSink, LinkTick};
 use parking_lot::{Condvar, Mutex};
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::event::{
     ControlChannelsTx, QueueWaker, WindowEvent, WindowEventTx, create_control_channels,
@@ -237,6 +238,9 @@ pub struct LoopHarness {
     present_gate: Arc<PresentGate>,
     /// The loop's UI thread; `None` once joined.
     thread: Option<UiThreadHandle>,
+    /// How many death notices the loop's UI thread sent: 1 after it
+    /// unwound, 0 otherwise.
+    deaths: Arc<AtomicU32>,
     _control: ControlChannelsTx,
     sent: Sent,
     #[cfg(feature = "devtools")]
@@ -252,10 +256,11 @@ impl LoopHarness {
     }
 
     /// [`Self::start`] with an exit notice on the loop's UI thread: `notice`
-    /// runs once on that thread as its last act, on return and on unwind,
-    /// once the host's handle reads the thread as ended
+    /// runs once on that thread as its last act when the loop returns, once
+    /// the host's handle reads the thread as ended
     /// (`UiThreadHandle::has_finished`), outside the runtime. Production's
-    /// notice wakes the host there.
+    /// notice wakes the host there. On an unwind the harness's death notice
+    /// runs in its place ([`Self::wait_for_death`]), as production's does.
     pub fn start_with_exit_notice(
         config: LoopHarnessConfig,
         view: ViewFactory,
@@ -328,10 +333,17 @@ impl LoopHarness {
         task.attach_probe(Arc::clone(&probe), config.park_delay);
         #[cfg(feature = "devtools")]
         let devtools = task.open_devtools();
+        let deaths = Arc::new(AtomicU32::new(0));
         let thread = UiThread {
             name: format!("kui-ui-{id:?}"),
             runtime: runtime.handle().clone(),
             on_exit,
+            on_death: Some(Box::new({
+                let deaths = Arc::clone(&deaths);
+                move || {
+                    deaths.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
         }
         .spawn(task)
         .expect("spawn the loop's UI thread");
@@ -346,6 +358,7 @@ impl LoopHarness {
             transient_skips,
             present_gate,
             thread: Some(thread),
+            deaths,
             _control: control,
             sent: Sent::default(),
             #[cfg(feature = "devtools")]
@@ -375,6 +388,42 @@ impl LoopHarness {
             .send(event)
             .expect("window event channel open");
         self.sent.events_processed += 1;
+    }
+
+    /// Send a window event and return the channel's own result, as the
+    /// host's send sees it: `Closed` once the loop's receiver dropped,
+    /// `Full` when the queue refuses it. Only an admitted event counts
+    /// toward [`Self::settle`].
+    ///
+    /// # Errors
+    ///
+    /// The channel refused the event; it is returned inside the error.
+    pub fn try_send(&mut self, event: WindowEvent) -> Result<(), TrySendError<WindowEvent>> {
+        let sent = self
+            .events
+            .as_ref()
+            .expect("window event channel open")
+            .send(event);
+        if sent.is_ok() {
+            self.sent.events_processed += 1;
+        }
+        sent
+    }
+
+    /// Wait up to `timeout` for the loop's UI thread to send its death
+    /// notice, which it sends once, as its last act after an unwind.
+    /// Polls every 1 ms; `false` when none came in time.
+    pub fn wait_for_death(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            if self.deaths.load(Ordering::SeqCst) > 0 {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The window's scheduler binding, for frame requests from outside the
@@ -538,7 +587,7 @@ impl LoopHarness {
     }
 
     /// Stop the loop (`SHUTDOWN`, as app exit does) and join its UI thread;
-    /// the render thread joins inside.
+    /// the render thread joins inside. The thread sent no death notice.
     pub fn shutdown(mut self) {
         self.present_gate.open();
         let thread = self.thread.take().expect("the loop's UI thread");
@@ -548,10 +597,11 @@ impl LoopHarness {
             UiThreadExit::Returned,
             "the loop ended at SHUTDOWN"
         );
+        self.assert_deaths(0);
     }
 
     /// Join a loop intentionally made to panic by a test, including
-    /// teardown.
+    /// teardown. The thread sent exactly one death notice.
     pub fn join_panicked(mut self) {
         // The unwinding loop joins the render thread: a held present would
         // keep it waiting.
@@ -562,6 +612,17 @@ impl LoopHarness {
             UiThreadExit::Panicked,
             "the loop panicked"
         );
+        self.assert_deaths(1);
+    }
+
+    /// After the join: the notice runs on the UI thread before it ends, so
+    /// the count is final.
+    fn assert_deaths(&self, expected: u32) {
+        assert_eq!(
+            self.deaths.load(Ordering::SeqCst),
+            expected,
+            "death notices the loop's UI thread sent"
+        );
     }
 
     /// Drop the window's event sender, as the main thread does when the
@@ -571,7 +632,8 @@ impl LoopHarness {
     }
 
     /// Close the window's event channel, as the main thread does when the
-    /// window closes, and join the loop without signalling `SHUTDOWN`.
+    /// window closes, and join the loop without signalling `SHUTDOWN`. The
+    /// thread sent no death notice.
     pub fn close(mut self) {
         self.close_channel();
         self.present_gate.open();
@@ -581,6 +643,7 @@ impl LoopHarness {
             UiThreadExit::Returned,
             "the loop ended on its disconnected channel"
         );
+        self.assert_deaths(0);
     }
 }
 

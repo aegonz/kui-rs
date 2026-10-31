@@ -50,25 +50,42 @@ pub(crate) struct UiThread {
     pub(crate) name: String,
     /// The app's runtime. The thread enters it for its whole life.
     pub(crate) runtime: tokio::runtime::Handle,
-    /// Called once on the thread as its last act, on return and on unwind,
-    /// when [`UiThreadHandle::has_finished`] already reads `true`. It runs
-    /// after the window task and the runtime guard dropped, so it has no
-    /// ambient tokio runtime (`tokio::spawn` and `Handle::current` would
-    /// panic) and cannot reach the window task. The host's notice wakes its
-    /// event loop, whose turn then prunes the closed window
-    /// ([`UiThreads::prune`]). It may run during an unwind, so it must not
-    /// panic.
+    /// Called once on the thread as its last act, when
+    /// [`UiThreadHandle::has_finished`] already reads `true`: on return, and
+    /// on unwind when [`Self::on_death`] is unset. It runs after the window
+    /// task and the runtime guard dropped, so it has no ambient tokio
+    /// runtime (`tokio::spawn` and `Handle::current` would panic) and cannot
+    /// reach the window task. The host's notice wakes its event loop, whose
+    /// turn then prunes the closed window ([`UiThreads::prune`]). It may run
+    /// during an unwind, so it must not panic.
     pub(crate) on_exit: Option<Box<dyn FnOnce() + Send>>,
+    /// Called in place of [`Self::on_exit`] when the thread unwinds, once,
+    /// at the same point and under the same limits: the window task, with
+    /// its event receiver and its render-thread join, has dropped, and the
+    /// handle reads the thread as ended. Never called when the body
+    /// returns. The host's notice asks the event loop to close the window
+    /// (H07 cut 1), and that turn also prunes it. Release builds abort on
+    /// panic, so it runs in unwind builds only.
+    pub(crate) on_death: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// Calls a UI thread's exit notice once, when it drops: on return and on
-/// unwind. `spawn_with` declares it before the completion signal, so it
-/// drops after it.
-struct ExitGuard(Option<Box<dyn FnOnce() + Send>>);
+/// Calls one of a UI thread's notices once, when it drops: the death notice
+/// when the thread unwinds and one is set, the exit notice otherwise.
+/// `spawn_with` declares it before the completion signal, so it drops after
+/// it.
+struct ExitGuard {
+    on_exit: Option<Box<dyn FnOnce() + Send>>,
+    on_death: Option<Box<dyn FnOnce() + Send>>,
+}
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        if let Some(notice) = self.0.take() {
+        let death = if std::thread::panicking() {
+            self.on_death.take()
+        } else {
+            None
+        };
+        if let Some(notice) = death.or_else(|| self.on_exit.take()) {
             notice();
         }
     }
@@ -112,6 +129,7 @@ impl UiThread {
             name,
             runtime,
             on_exit,
+            on_death,
         } = self;
         // Nothing is sent: the thread drops the only sender as it ends, by
         // return or by unwind, so the handle sees a disconnect.
@@ -119,8 +137,9 @@ impl UiThread {
         let join = std::thread::Builder::new().name(name).spawn(move || {
             // Declared first, so it drops after every other local: the
             // notice fires once the handle reads the thread as ended, so the
-            // host turn it wakes prunes.
-            let _exit = ExitGuard(on_exit);
+            // host turn it wakes prunes, and after an unwind also closes the
+            // window.
+            let _exit = ExitGuard { on_exit, on_death };
             // Dropped after the body, the window task it consumed and the
             // runtime guard.
             let _done = done;
@@ -289,6 +308,7 @@ impl UiThreads {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc as std_mpsc;
 
     use super::*;
@@ -306,6 +326,7 @@ mod tests {
             name: name.to_owned(),
             runtime: runtime.handle().clone(),
             on_exit: None,
+            on_death: None,
         }
     }
 
@@ -517,12 +538,20 @@ mod tests {
         );
     }
 
-    /// Spawn a UI thread whose exit notice reads, as it fires, whether the
+    /// Which of a UI thread's two notices a test installs.
+    #[derive(Clone, Copy)]
+    enum Notice {
+        Exit,
+        Death,
+    }
+
+    /// Spawn a UI thread whose `notice` reads, as it fires, whether the
     /// handle sees the thread as ended and whether the thread is outside
     /// the runtime, and run `body` on it once the handle is stored. Returns
     /// those readings and how the thread ended.
-    fn finished_at_exit_notice(
+    fn finished_at_notice(
         name: &str,
+        notice: Notice,
         body: impl FnOnce() + Send + 'static,
     ) -> (bool, bool, UiThreadExit) {
         let runtime = runtime();
@@ -530,14 +559,18 @@ mod tests {
         let (seen_tx, seen) = std_mpsc::channel();
         let (start, started) = std_mpsc::channel::<()>();
         let mut thread = ui_thread(name, &runtime);
-        thread.on_exit = Some(Box::new({
+        let reading: Box<dyn FnOnce() + Send> = Box::new({
             let stored = Arc::clone(&stored);
             move || {
                 let finished = stored.lock().as_ref().map(UiThreadHandle::has_finished);
                 let outside_runtime = tokio::runtime::Handle::try_current().is_err();
                 let _ = seen_tx.send(finished.map(|finished| (finished, outside_runtime)));
             }
-        }));
+        });
+        match notice {
+            Notice::Exit => thread.on_exit = Some(reading),
+            Notice::Death => thread.on_death = Some(reading),
+        }
         let handle = thread
             .spawn_with(WakeSlot::new(), move |_| {
                 // The notice reads the handle, so the body waits until it
@@ -550,7 +583,7 @@ mod tests {
         drop(start);
         let (finished, outside_runtime) = seen
             .recv_timeout(Duration::from_secs(2))
-            .expect("the exit notice fired")
+            .expect("the notice fired")
             .expect("the notice read the stored handle");
         let handle = stored.lock().take().expect("the stored handle");
         let exit = handle.join_within(Duration::from_secs(2));
@@ -568,7 +601,7 @@ mod tests {
     #[test]
     fn the_exit_notice_fires_after_a_returning_thread_reads_as_ended() {
         assert_eq!(
-            finished_at_exit_notice("kui-ui-exit-notice-test", || {}),
+            finished_at_notice("kui-ui-exit-notice-test", Notice::Exit, || {}),
             (true, true, UiThreadExit::Returned)
         );
     }
@@ -579,11 +612,107 @@ mod tests {
     #[test]
     fn the_exit_notice_fires_after_a_panicking_thread_reads_as_ended() {
         assert_eq!(
-            finished_at_exit_notice("kui-ui-exit-notice-panic-test", || {
+            finished_at_notice("kui-ui-exit-notice-panic-test", Notice::Exit, || {
                 panic!("intentional UI-thread panic for exit-notice coverage")
             }),
             (true, true, UiThreadExit::Panicked)
         );
+    }
+
+    /// The death notice fires from the exit notice's guard: once the
+    /// handle reads the thread as ended and outside the runtime, so the
+    /// host turn it wakes both closes the window and prunes it.
+    #[test]
+    fn the_death_notice_fires_after_the_thread_reads_as_ended() {
+        assert_eq!(
+            finished_at_notice("kui-ui-death-notice-ended-test", Notice::Death, || {
+                panic!("intentional UI-thread panic for death-notice coverage")
+            }),
+            (true, true, UiThreadExit::Panicked)
+        );
+    }
+
+    /// Spawn a UI thread with counting exit and death notices, run `body`
+    /// on it and join it. Returns how it ended, then how many times the
+    /// exit notice and the death notice ran.
+    fn notices_after(name: &str, body: impl FnOnce() + Send + 'static) -> (UiThreadExit, u32, u32) {
+        let counting = |count: &Arc<AtomicU32>| -> Box<dyn FnOnce() + Send> {
+            let count = Arc::clone(count);
+            Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let runtime = runtime();
+        let exits = Arc::new(AtomicU32::new(0));
+        let deaths = Arc::new(AtomicU32::new(0));
+        let mut thread = ui_thread(name, &runtime);
+        thread.on_exit = Some(counting(&exits));
+        thread.on_death = Some(counting(&deaths));
+        let exit = thread
+            .spawn_with(WakeSlot::new(), move |_| body())
+            .expect("spawn")
+            .join_within(Duration::from_secs(2));
+        (
+            exit,
+            exits.load(Ordering::SeqCst),
+            deaths.load(Ordering::SeqCst),
+        )
+    }
+
+    /// H07 cut 1: an unwind on the UI thread runs its death notice once,
+    /// in place of its exit notice, and the join still reports the panic.
+    #[test]
+    fn a_panicking_body_sends_one_death_notice() {
+        assert_eq!(
+            notices_after("kui-ui-death-test", || {
+                panic!("intentional UI-thread panic for death-notice coverage")
+            }),
+            (UiThreadExit::Panicked, 0, 1)
+        );
+    }
+
+    /// A body that returns never runs the death notice; its exit notice
+    /// runs once.
+    #[test]
+    fn a_returning_body_sends_no_death_notice() {
+        assert_eq!(
+            notices_after("kui-ui-no-death-test", || {}),
+            (UiThreadExit::Returned, 1, 0)
+        );
+    }
+
+    /// The death notice runs after what the body owned has dropped: the
+    /// host learns of the death only once the window task's state, its
+    /// event receiver among it, is gone.
+    #[test]
+    fn the_death_notice_runs_after_the_body_state_dropped() {
+        struct State(Arc<parking_lot::Mutex<Vec<&'static str>>>);
+
+        impl Drop for State {
+            fn drop(&mut self) {
+                self.0.lock().push("state");
+            }
+        }
+
+        let runtime = runtime();
+        let log: Arc<parking_lot::Mutex<Vec<&'static str>>> = Arc::default();
+        let mut thread = ui_thread("kui-ui-death-order-test", &runtime);
+        thread.on_death = Some(Box::new({
+            let log = Arc::clone(&log);
+            move || log.lock().push("notice")
+        }));
+        let state = State(Arc::clone(&log));
+        let handle = thread
+            .spawn_with(WakeSlot::new(), move |_| {
+                let _state = state;
+                panic!("intentional UI-thread panic for death-order coverage")
+            })
+            .expect("spawn");
+        assert_eq!(
+            handle.join_within(Duration::from_secs(2)),
+            UiThreadExit::Panicked
+        );
+        assert_eq!(*log.lock(), ["state", "notice"]);
     }
 
     /// The host's turn that the exit notice wakes may run while the UI
