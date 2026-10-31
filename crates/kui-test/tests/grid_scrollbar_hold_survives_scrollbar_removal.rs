@@ -23,7 +23,10 @@
 //! Each test flips the overflow off under the pointer and back on with the
 //! pointer away, then compares the settled frame with a fresh build of the
 //! same state, through the canonical frames of the incremental-against-fresh
-//! oracle.
+//! oracle. It compares twice: once as the settled frame draws the bar, and
+//! once after a full relayout. The grid ticks its scrollbar fade before it
+//! mounts a returned bar, so a hold that bar takes on mounting reaches the
+//! screen only at the grid's next layout, which nothing else asks for here.
 
 #[allow(
     dead_code,
@@ -31,7 +34,9 @@
 )]
 mod incremental_oracle_support;
 
-use incremental_oracle_support::{FreshScope, clock_anchor, diff_frames, pumped_frame, settle};
+use incremental_oracle_support::{
+    FreshScope, clock_anchor, diff_frames, pumped_frame, settle, short_type_name,
+};
 use kui::component::AnyView;
 use kui::composites::{AxisExtents, GridCell, ScrollPhysics, TableIndex, VirtualGrid};
 use kui::input::MouseButton;
@@ -111,14 +116,44 @@ fn fresh_frame(rows: u64, pointer: (f32, f32)) -> incremental_oracle_support::Ca
     pumped_frame(&mut h)
 }
 
+/// Whether a scrollbar in `h`'s tree holds a pointer session.
+fn a_scrollbar_holds_a_session(h: &mut Harness) -> bool {
+    fn holds(element: &dyn AnyElement) -> bool {
+        (short_type_name(element.oracle_type_name()).starts_with("Scrollbar")
+            && element.retains_pointer_session())
+            || element
+                .children()
+                .iter()
+                .any(|child| holds(child.as_element()))
+    }
+    h.container_mut()
+        .reconciler()
+        .root()
+        .is_some_and(|root| holds(root))
+}
+
 /// The settled frame of `h` against a fresh build with the same rows and
-/// pointer.
+/// pointer, as drawn and again after a full relayout.
 fn assert_matches_a_fresh_build(h: &mut Harness, rows: u64, pointer: (f32, f32)) {
+    assert!(
+        !a_scrollbar_holds_a_session(h),
+        "the returned scrollbar must not hold the ended drag's session"
+    );
     let incremental = pumped_frame(h);
     let fresh = fresh_frame(rows, pointer);
     if let Some(diff) = diff_frames(&incremental, &fresh) {
         panic!(
             "the returned scrollbar differs from a fresh build:\n{}",
+            diff.summary
+        );
+    }
+    // Lay the grid out again, so the frame draws whatever hold the returned
+    // bar took when it mounted, after that layout's fade tick.
+    h.container_mut().force_full_relayout();
+    let relaid = pumped_frame(h);
+    if let Some(diff) = diff_frames(&relaid, &fresh) {
+        panic!(
+            "after a full relayout, the returned scrollbar differs from a fresh build:\n{}",
             diff.summary
         );
     }

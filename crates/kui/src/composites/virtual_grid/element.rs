@@ -5626,6 +5626,25 @@ mod tests {
         fn push_action(&self, action: ScrollbarPendingAction) {
             self.element.scrollbar_shared.lock().push_action(action);
         }
+
+        /// Run a scroll's fade-in halfway, so the opacity controller has
+        /// moved, as it has under a bar the pointer reaches after a scroll.
+        /// A rest park that rewound that controller would notify and mark
+        /// the grid; on an untouched controller it would not.
+        fn run_fade_in_halfway(&mut self) {
+            self.element.note_scroll_change();
+            let start = Instant::now();
+            // Anchor frame (lazy epoch), then half the fade-in.
+            self.harness.scheduler.fire_at(start);
+            self.harness
+                .scheduler
+                .fire_at(start + SCROLLBAR_FADE_IN / 2);
+            let fading = self.element.scrollbar_opacity.value();
+            assert!(
+                fading > 0.0 && fading < 1.0,
+                "precondition: the fade-in is under way ({fading})"
+            );
+        }
     }
 
     /// The grid's scrollbar visuals as a fresh build has them: unlit,
@@ -5670,6 +5689,7 @@ mod tests {
         let mut fixture = ScrollbarReconcileFixture::new(1);
         fixture.lay_out(BAR_OVERFLOWS);
         let expanded = fixture.element.scrollbar_style.thickness_expanded;
+        fixture.run_fade_in_halfway();
 
         // The pointer enters the bar, which holds it lit and expanded.
         fixture.element.scrollbar_shared.lock().hover_axis = Some(Axis::Vertical);
@@ -5711,6 +5731,7 @@ mod tests {
     fn removing_a_dragged_grid_scrollbar_clears_its_drag_and_rests_the_next_bar() {
         let mut fixture = ScrollbarReconcileFixture::new(1);
         fixture.lay_out(BAR_OVERFLOWS);
+        fixture.run_fade_in_halfway();
 
         // A thumb press queues `BeginDrag`; the next layout enters the drag,
         // which holds the bar lit and expanded.
@@ -5809,6 +5830,84 @@ mod tests {
             fixture.element.children[slot].retains_pointer_session(),
             "the restored bar must keep the live drag session"
         );
+    }
+
+    /// A bar that mounts while the other axis's thumb is dragged must not
+    /// take that drag: the dragged bar would stop holding its session, and
+    /// the host would cancel it.
+    #[test]
+    fn a_grid_bar_mounted_during_the_other_axis_drag_leaves_that_drag_alone() {
+        // Two 50 px columns overflow the 50 px width, so a horizontal bar
+        // stays whatever the height.
+        let mut fixture = ScrollbarReconcileFixture::new(2);
+        fixture.lay_out(BAR_OVERFLOWS);
+        assert!(fixture.element.h_scrollbar_slot.is_some());
+        fixture.push_action(ScrollbarPendingAction::BeginDrag {
+            axis: Axis::Horizontal,
+        });
+        fixture.lay_out(BAR_OVERFLOWS);
+
+        // While the horizontal thumb is held, the rows fit and then overflow
+        // again: the vertical bar goes and a new one mounts.
+        fixture.lay_out(BAR_FITS);
+        assert_eq!(fixture.element.v_scrollbar_slot, None);
+        fixture.lay_out(BAR_OVERFLOWS);
+        let vertical = fixture
+            .element
+            .v_scrollbar_slot
+            .expect("overflow mounts a vertical bar");
+        let horizontal = fixture
+            .element
+            .h_scrollbar_slot
+            .expect("the horizontal bar stays");
+        assert_eq!(fixture.element.scrollbar_drag, Some(Axis::Horizontal));
+        assert_eq!(
+            fixture.element.scrollbar_shared.lock().drag_axis,
+            Some(Axis::Horizontal),
+            "the new vertical bar must not take the horizontal drag"
+        );
+        assert!(
+            fixture.element.children[horizontal].retains_pointer_session(),
+            "the dragged horizontal bar keeps its session"
+        );
+        assert!(!fixture.element.children[vertical].retains_pointer_session());
+    }
+
+    /// A suspension drops the queued scrollbar actions, an `EndDrag` among
+    /// them, so it ends the drag itself: a bar mounted later must not take
+    /// back a drag that no session holds any more.
+    #[test]
+    fn suspending_realization_ends_the_drag_so_a_later_grid_bar_holds_none() {
+        let mut fixture = ScrollbarReconcileFixture::new(1);
+        fixture.lay_out(BAR_OVERFLOWS);
+        fixture.push_action(ScrollbarPendingAction::BeginDrag {
+            axis: Axis::Vertical,
+        });
+        fixture.lay_out(BAR_OVERFLOWS);
+        assert_eq!(fixture.element.scrollbar_drag, Some(Axis::Vertical));
+
+        // The session ends, but a suspension clears its queued `EndDrag`
+        // before any layout applies it.
+        fixture.push_action(ScrollbarPendingAction::EndDrag {
+            axis: Axis::Vertical,
+        });
+        fixture.element.suspend_realization();
+        assert_eq!(
+            fixture.element.scrollbar_drag, None,
+            "the suspension must end the drag whose `EndDrag` it dropped"
+        );
+
+        // The next layout lifts the suspension; the rows fit, then overflow
+        // again, so a new bar mounts.
+        fixture.lay_out(BAR_FITS);
+        assert_eq!(fixture.element.v_scrollbar_slot, None);
+        fixture.lay_out(BAR_OVERFLOWS);
+        let slot = fixture
+            .element
+            .v_scrollbar_slot
+            .expect("overflow mounts a new bar");
+        assert_eq!(fixture.element.scrollbar_shared.lock().drag_axis, None);
+        assert!(!fixture.element.children[slot].retains_pointer_session());
     }
 
     #[test]
