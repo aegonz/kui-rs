@@ -57,19 +57,26 @@ impl RenderContext {
         {
             self.display_list_cache = std::cell::OnceCell::new();
         }
-        if let Some(clip) = self.current_clip {
-            // Check if primitive is completely outside clip
-            if let Some(bounds) = primitive.bounds()
-                && !clip.intersects(&bounds)
-            {
-                return; // Culled
-            }
+        if self.is_outside_clip(&primitive) {
+            return; // Culled
         }
         let id = self.next_primitive_id();
         let index = self.primitives.len();
         self.primitives.push(primitive);
         self.primitive_ids.push(id);
         self.record_primitive_property_refs(index);
+    }
+
+    /// Whether [`add`](Self::add) culls `primitive`: a clip is active and
+    /// the primitive's bounds lie completely outside it. A primitive with
+    /// no known bounds (text) is never culled.
+    #[inline]
+    fn is_outside_clip(&self, primitive: &Primitive) -> bool {
+        self.current_clip.is_some_and(|clip| {
+            primitive
+                .bounds()
+                .is_some_and(|bounds| !clip.intersects(&bounds))
+        })
     }
 
     /// Draw a static vector graphic through the renderer-owned artwork path.
@@ -230,6 +237,12 @@ impl RenderContext {
     /// inflation and offset are applied in world units, so the inner Rect
     /// carries world bounds + identity transform. Cache reuse for blurred
     /// shadow inner rects is deferred to a later phase.
+    ///
+    /// The blur group's one-child buffer comes from
+    /// [`clip_scratch_pool`](Self::clip_scratch_pool), as `pop_clip`'s does,
+    /// and [`clear`](Self::clear) reclaims it with every other group's
+    /// buffer, so a steady frame that draws a blurred shadow allocates
+    /// nothing here.
     fn add_outset_shadow(
         &mut self,
         local_bounds: Rect,
@@ -272,7 +285,25 @@ impl RenderContext {
                     .fill(shadow.color)
                     .corner_radii(inflated),
             );
-            self.add(Primitive::blur_group(vec![inner], shadow.blur_radius));
+            let mut children = self.clip_scratch_pool.pop().unwrap_or_default();
+            children.push(inner);
+            let group = Primitive::blur_group(children, shadow.blur_radius);
+            if self.is_outside_clip(&group) {
+                // `add` would drop the culled group with its buffer, and
+                // `clear` reclaims only the groups that were kept, so a
+                // shadow culled on every frame (a panel scrolled out of
+                // its clip) would drain the pool by one buffer per frame.
+                // Empty the buffer and return it instead.
+                if let Primitive::Group(mut group) = group {
+                    let mut children = std::mem::take(&mut group.primitives);
+                    children.clear();
+                    if self.clip_scratch_pool.len() < Self::CLIP_SCRATCH_POOL_CAP {
+                        self.clip_scratch_pool.push(children);
+                    }
+                }
+                return;
+            }
+            self.add(group);
         } else {
             self.add(Primitive::Shadow(
                 ShadowPrimitive::new(local_bounds, corner_radii, shadow).transform(transform),
