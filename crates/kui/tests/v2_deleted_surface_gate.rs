@@ -370,6 +370,15 @@ const DELETED: &[(&str, &str)] = &[
         "Teardown::Abort",
         "threads TH1: a UI thread cannot be aborted",
     ),
+    // threads plan (V2, TH2): OS flags are read from the host's cell.
+    (
+        "OsActivityChanged",
+        "threads TH2: the loop reads the OS activity cell (DLH-i)",
+    ),
+    (
+        "seed_os_activity",
+        "threads TH2: a new window's first iteration reads the cell",
+    ),
     // oracle plan (V2: OR3, OR4): the GPU-15 known-defect marker, the
     // process-wide GPU error count with its reader and its test seam, and
     // the scratch key's constructor that clamped to a fixed limit.
