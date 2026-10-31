@@ -8,9 +8,9 @@
 //! pending row intent at once under the committed query (a replace rebuilds
 //! the display; edits alone patch it). A query job commits only if no newer
 //! intent arrived; otherwise it computes again, and is never rejected as
-//! stale. A rows job always commits: nothing else writes what it read. The
-//! snapshot a commit supersedes stays with the worker until no table holds
-//! it, then drops on the blocking pool.
+//! stale. A rows job always commits: nothing else writes what it read. While
+//! the worker runs, the snapshot a commit supersedes stays with it until no
+//! table holds it, then drops on the blocking pool.
 
 use std::sync::{Arc, Weak};
 
@@ -408,8 +408,11 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
 /// (O(rows)), the copied paths after edits. A table drops the snapshot it
 /// laid out on its next layout, after the commit that superseded it, so the
 /// worker keeps each superseded snapshot until the table has let go, and
-/// that free never runs on the UI thread. A kept snapshot is released on
-/// the first wake after its other holders dropped it.
+/// that free never runs on the UI thread while the worker runs. A kept
+/// snapshot is released on the first wake after its other holders dropped
+/// it; an intent that commits at admission sends no wake. Once the worker
+/// stops, its kept snapshots drop with its task, and a table that still
+/// holds one then frees it.
 fn release_superseded<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     superseded: &mut Vec<Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>>,
     blocking: &Handle,
