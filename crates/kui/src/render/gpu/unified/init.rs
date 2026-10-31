@@ -318,6 +318,7 @@ impl UnifiedRenderer {
             gpu_errors,
             frame_counter: 0,
             population_gate: super::population_gate::PopulationGate::default(),
+            render_deferrals: crate::render::RenderDeferrals::default(),
             #[cfg(test)]
             boundary_populations: 0,
             #[cfg(test)]

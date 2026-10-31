@@ -86,6 +86,7 @@
 //! ```
 
 mod context;
+mod deferrals;
 pub(crate) mod display_list;
 mod frame_snapshot;
 pub mod golden;
@@ -100,6 +101,7 @@ mod recorded;
 mod shader_registry;
 
 pub use context::{BoundarySliceToken, BoxStyle, RenderContext, ShapeBuilder};
+pub(crate) use deferrals::RenderDeferrals;
 pub(crate) use display_list::{DisplayList, DisplayListReplay, DisplayListReplayScratch};
 pub use frame_snapshot::{FrameSnapshot, PendingWindowGeometry};
 pub use golden::{assert_primitives_snapshot, primitive_signature};

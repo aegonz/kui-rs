@@ -773,6 +773,9 @@ pub struct UnifiedRenderer {
     frame_counter: u64,
     /// Boundary-population budget (MR-07, V1-D18).
     population_gate: population_gate::PopulationGate,
+    /// Render work this frame deferred (FW2'), until the compositor takes
+    /// it after the frame is rendered.
+    render_deferrals: crate::render::RenderDeferrals,
     /// How many boundary populations this renderer has retained. The
     /// tests that say "replayed, not populated again" count them.
     #[cfg(test)]
@@ -1017,6 +1020,29 @@ impl UnifiedRenderer {
     pub fn render_stage_remaining(&self) -> std::time::Duration {
         let gate = &self.population_gate;
         gate.stage().remaining(gate.now())
+    }
+
+    /// Defer render work that would draw `region` (logical window
+    /// coordinates) and is estimated at `estimate` (FW2'). Work that fits a
+    /// later frame re-arms one: the region stays in the window's damage and
+    /// the render thread signals `WakeReason::DEFERRED`. Work whose estimate
+    /// alone exceeds this frame's render-stage budget r(T) never fits, and
+    /// is only counted on the window's wake slot.
+    ///
+    /// No V2 code calls it (frame-work decision 15); it is public so that
+    /// it is not dead code before A23's renderer or the core track does.
+    pub fn defer_render_work(
+        &mut self,
+        region: crate::layout::Rect,
+        estimate: std::time::Duration,
+    ) {
+        let never_fits = self.population_gate.stage().never_fits(estimate);
+        self.render_deferrals.defer(region, never_fits);
+    }
+
+    /// The render work this frame deferred, once.
+    pub(crate) fn take_render_deferrals(&mut self) -> crate::render::RenderDeferrals {
+        std::mem::take(&mut self.render_deferrals)
     }
 
     /// Load a font from bytes.

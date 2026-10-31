@@ -88,13 +88,6 @@ impl RenderStageBudget {
     /// estimate alone exceeds r(T), so even a frame that has spent nothing
     /// would overrun. Re-arming such work would produce a frame per slot
     /// that defers it again (map FW-6).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests ask until the renderer can defer render work"
-        )
-    )]
     pub(crate) const fn never_fits(&self, estimate: Duration) -> bool {
         estimate.as_nanos() > self.budget.as_nanos()
     }
