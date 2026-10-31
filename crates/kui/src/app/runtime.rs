@@ -1,7 +1,8 @@
 //! Async runtime management.
 //!
 //! This module provides the bridge between the synchronous winit event loop
-//! and the asynchronous tokio runtime.
+//! and the asynchronous tokio runtime: a runtime KUI builds and stops, or the
+//! app's own (`App::with_tokio_handle`), which KUI never stops.
 //!
 //! # Supervised Runtime Architecture
 //!
@@ -23,7 +24,7 @@
 
 use std::time::Duration;
 
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::AppControlEvent;
@@ -33,10 +34,20 @@ use crate::lifecycle::{RuntimeContext, TaskGroup, TaskShutdownReport};
 const SUPERVISED_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 const FINAL_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// Where an [`AsyncRuntime`]'s tokio runtime comes from.
+enum Source {
+    /// `App::run` built it; `shutdown` stops it.
+    Owned(Runtime),
+    /// The app's runtime (`App::with_tokio_handle`); KUI never stops it.
+    Borrowed(Handle),
+}
+
 /// Manages the tokio async runtime and event processing.
 ///
-/// `AsyncRuntime` encapsulates a tokio multi-threaded runtime and provides
-/// methods for spawning async tasks and bridging between sync and async code.
+/// `AsyncRuntime` holds the tokio multi-thread runtime KUI runs on: one it
+/// built ([`AsyncRuntime::new`]), or the app's own, borrowed through its
+/// handle ([`AsyncRuntime::for_app`]). It provides methods for spawning async
+/// tasks and bridging between sync and async code.
 ///
 /// # Thread Pool
 ///
@@ -50,9 +61,9 @@ const FINAL_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 ///
 /// # Lifecycle
 ///
-/// The runtime is created during [`App::run()`](crate::App::run) and lives
-/// for the duration of the application. It is automatically shut down when
-/// the application exits.
+/// [`App::run()`](crate::App::run) creates it, and it lives for the duration
+/// of the application. At exit KUI drains its own supervised tasks; a runtime
+/// KUI built is then shut down, and a borrowed one keeps running.
 ///
 /// # Example
 ///
@@ -68,10 +79,9 @@ const FINAL_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 /// runtime.spawn(control_channels);
 /// ```
 pub struct AsyncRuntime {
-    /// The underlying tokio runtime.
-    ///
-    /// Uses the default multi-threaded scheduler with one worker per CPU core.
-    runtime: Runtime,
+    /// The tokio runtime: built by KUI with the default multi-threaded
+    /// scheduler (one worker per CPU core), or the app's own.
+    source: Source,
     /// Root cancellation token for app-owned runtime work.
     shutdown_token: CancellationToken,
     /// Supervisor for named framework and app tasks.
@@ -98,11 +108,61 @@ impl AsyncRuntime {
     /// ```
     pub fn new() -> Self {
         let runtime = Runtime::new().expect("Failed to create tokio runtime");
+        Self::with_source(Source::Owned(runtime))
+    }
+
+    fn with_source(source: Source) -> Self {
         Self {
-            runtime,
+            source,
             shutdown_token: CancellationToken::new(),
             task_group: TaskGroup::new(),
         }
+    }
+
+    /// The runtime `App::run` uses. Panics with a message an app can act on.
+    ///
+    /// With a handle, the app's runtime is borrowed: it must be a
+    /// multi-thread runtime's, because only there can `block_in_place` leave
+    /// the runtime's context for KUI's blocking startup and shutdown, and
+    /// `App::run` must not run inside a different runtime. Without one, KUI
+    /// builds its own, and refuses to inside any tokio runtime (an `enter`
+    /// guard included): a runtime's `block_on` panics inside another's
+    /// context, and in debug builds KUI's runtime context checks that the
+    /// ambient runtime is its own.
+    pub(crate) fn for_app(handle: Option<Handle>) -> Self {
+        let ambient = Handle::try_current().ok();
+        match handle {
+            Some(handle) => {
+                assert!(
+                    handle.runtime_flavor() == RuntimeFlavor::MultiThread,
+                    "App::with_tokio_handle needs a multi-thread runtime's handle \
+                     (#[tokio::main] or Builder::new_multi_thread); a current-thread \
+                     runtime cannot host KUI's blocking startup and shutdown"
+                );
+                if let Some(ambient) = ambient {
+                    assert!(
+                        ambient.id() == handle.id(),
+                        "App::run runs inside a different tokio runtime than the handle \
+                         given to App::with_tokio_handle"
+                    );
+                }
+                Self::with_source(Source::Borrowed(handle))
+            }
+            None => {
+                assert!(
+                    ambient.is_none(),
+                    "App::run was called inside a tokio runtime; pass it with \
+                     App::with_tokio_handle(tokio::runtime::Handle::current())"
+                );
+                Self::new()
+            }
+        }
+    }
+
+    /// Whether this is the app's runtime (`App::with_tokio_handle`), which
+    /// KUI blocks on only from outside its context and never stops.
+    pub(crate) const fn is_borrowed(&self) -> bool {
+        matches!(self.source, Source::Borrowed(_))
     }
 
     /// Spawns the control task in the async runtime.
@@ -173,7 +233,12 @@ impl AsyncRuntime {
     /// let graphics = runtime.block_on(GraphicsContext::new());
     /// ```
     pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.runtime.block_on(future)
+        match &self.source {
+            Source::Owned(runtime) => runtime.block_on(future),
+            // Panics inside a runtime's context; `App::run` calls it from
+            // inside `block_in_place`, which leaves that context.
+            Source::Borrowed(handle) => handle.block_on(future),
+        }
     }
 
     /// Returns a handle to the tokio runtime.
@@ -188,8 +253,11 @@ impl AsyncRuntime {
     /// let handle = runtime.handle();
     /// handle.spawn(async { /* ... */ });
     /// ```
-    pub fn handle(&self) -> tokio::runtime::Handle {
-        self.runtime.handle().clone()
+    pub fn handle(&self) -> Handle {
+        match &self.source {
+            Source::Owned(runtime) => runtime.handle().clone(),
+            Source::Borrowed(handle) => handle.clone(),
+        }
     }
 
     /// Returns KUI's public runtime context.
@@ -213,12 +281,14 @@ impl AsyncRuntime {
     ///
     /// This method consumes the runtime, cancels the app shutdown token, drains
     /// supervised tasks, then gives remaining unsupervised Tokio work a brief
-    /// final shutdown window.
+    /// final shutdown window. A borrowed runtime (the app's) is drained of
+    /// KUI's supervised tasks only and keeps running.
     ///
     /// # Timeout
     ///
     /// Supervised tasks get a short global timeout to finish cooperatively.
-    /// Remaining Tokio tasks get an additional final shutdown timeout.
+    /// Remaining Tokio tasks of a runtime KUI built get an additional final
+    /// shutdown timeout.
     pub fn shutdown(self) {
         let _ = self.shutdown_with_report();
     }
@@ -226,12 +296,13 @@ impl AsyncRuntime {
     /// Shuts down the runtime and returns a report for supervised tasks.
     pub fn shutdown_with_report(self) -> TaskShutdownReport {
         self.shutdown_token.cancel();
-        let report = self
-            .runtime
-            .block_on(self.task_group.shutdown(SUPERVISED_SHUTDOWN_TIMEOUT));
+        let report = self.block_on(self.task_group.shutdown(SUPERVISED_SHUTDOWN_TIMEOUT));
         report.log_summary();
-        self.runtime
-            .shutdown_timeout(FINAL_RUNTIME_SHUTDOWN_TIMEOUT);
+        // KUI never stops a runtime it does not own: KUI's unsupervised tasks
+        // on the app's runtime end when the app's runtime ends.
+        if let Source::Owned(runtime) = self.source {
+            runtime.shutdown_timeout(FINAL_RUNTIME_SHUTDOWN_TIMEOUT);
+        }
         report
     }
 }
@@ -246,6 +317,99 @@ impl Default for AsyncRuntime {
 mod tests {
     use super::*;
     use crate::lifecycle::TaskOutcome;
+
+    /// A runtime as `#[tokio::main]` builds it, with one worker.
+    fn multi_thread() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime")
+    }
+
+    #[test]
+    fn outside_a_runtime_without_a_handle_owns_one() {
+        let runtime = AsyncRuntime::for_app(None);
+        assert!(!runtime.is_borrowed());
+        assert_eq!(runtime.block_on(async { 1 }), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "App::with_tokio_handle(tokio::runtime::Handle::current())")]
+    fn a_nested_run_without_a_handle_names_with_tokio_handle() {
+        multi_thread().block_on(async {
+            let _ = AsyncRuntime::for_app(None);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "multi-thread runtime")]
+    fn a_current_thread_handle_is_refused() {
+        let app = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        let _ = AsyncRuntime::for_app(Some(app.handle().clone()));
+    }
+
+    #[test]
+    #[should_panic(expected = "different tokio runtime")]
+    fn a_handle_from_another_runtime_is_refused() {
+        let app = multi_thread();
+        let other = multi_thread();
+        let given = other.handle().clone();
+        app.block_on(async move {
+            let _ = AsyncRuntime::for_app(Some(given));
+        });
+    }
+
+    /// The shape `App::run` takes under `#[tokio::main]`: on the thread inside
+    /// the app's `block_on`, `block_in_place` leaves the runtime's context, so
+    /// KUI's own `block_on` on the app's handle works there.
+    #[test]
+    fn a_borrowed_runtime_blocks_on_inside_the_apps_block_on() {
+        let app = multi_thread();
+        let app_id = app.handle().id();
+        let (value, ran_on) = app.block_on(async {
+            tokio::task::block_in_place(|| {
+                AsyncRuntime::for_app(Some(Handle::current())).block_on(async {
+                    tokio::spawn(async { (7, Handle::current().id()) })
+                        .await
+                        .expect("joined")
+                })
+            })
+        });
+        assert_eq!(value, 7);
+        assert_eq!(ran_on, app_id, "the task ran on the app's runtime");
+    }
+
+    #[test]
+    fn a_borrowed_shutdown_drains_kui_tasks_and_leaves_the_runtime_running() {
+        let app = multi_thread();
+        let runtime = AsyncRuntime::for_app(Some(app.handle().clone()));
+        assert!(runtime.is_borrowed());
+        let (ran_on_tx, ran_on) = std::sync::mpsc::channel();
+        runtime
+            .context()
+            .spawn_logged("borrowed-failure", async move {
+                let _ = ran_on_tx.send(Handle::current().id());
+                Err::<(), _>("borrowed failure")
+            });
+
+        let report = runtime.shutdown_with_report();
+
+        assert_eq!(report.task_count(), 1);
+        assert_eq!(report.failure_count(), 1);
+        assert_eq!(
+            ran_on.recv().expect("the task ran"),
+            app.handle().id(),
+            "KUI's task ran on the app's runtime"
+        );
+        let after = app
+            .block_on(async { tokio::spawn(async { 5 }).await })
+            .expect("the app's runtime still runs a task");
+        assert_eq!(after, 5);
+    }
 
     #[test]
     fn shutdown_with_report_drains_supervised_context_tasks() {

@@ -35,7 +35,7 @@
 //!
 //! # Startup Sequence
 //!
-//! 1. Create tokio async runtime
+//! 1. Create tokio async runtime, or take the app's (`App::with_tokio_handle`)
 //! 2. Initialize wgpu graphics context (GPU selection, device creation)
 //! 3. Create bidirectional event channels
 //! 4. Spawn async event processor
@@ -135,7 +135,8 @@ type RuntimeEnvFactory = Box<dyn FnOnce(&RuntimeContext) -> EnvEntry + Send>;
 ///
 /// When `run()` is called:
 ///
-/// 1. **Tokio Runtime**: Created with default multi-threaded configuration
+/// 1. **Tokio Runtime**: Created with default multi-threaded configuration,
+///    or the app's own (see [`with_tokio_handle`](Self::with_tokio_handle))
 /// 2. **GPU Initialization**: wgpu instance, adapter, and device are created
 /// 3. **Font Loading**: Custom fonts are loaded into the shared text system
 /// 4. **Channels**: Bidirectional event/command channels are established
@@ -156,7 +157,9 @@ type RuntimeEnvFactory = Box<dyn FnOnce(&RuntimeContext) -> EnvEntry + Send>;
 /// - **Render threads**: one per window; the GPU surface lives there.
 /// - **Link threads**: the process display-link threads that tick every
 ///   window.
-/// - **Tokio workers**: async business logic and I/O.
+/// - **Tokio workers**: async business logic and I/O. With
+///   [`with_tokio_handle`](Self::with_tokio_handle), the tokio workers are
+///   the app's own.
 /// - **Communication**: bounded channels whose sends wake their receiver
 ///   (a window channel signals the window's wake slot; host commands wake
 ///   the event loop).
@@ -199,6 +202,10 @@ pub struct App {
     /// User shader registry. Sealed at [`App::run`] and shared with
     /// every window's renderer.
     shader_registry: crate::render::ShaderRegistry,
+
+    /// The app's own tokio runtime, from [`App::with_tokio_handle`]. `None`
+    /// makes [`App::run`] build and stop a runtime of its own.
+    tokio_handle: Option<tokio::runtime::Handle>,
 }
 
 impl App {
@@ -228,6 +235,7 @@ impl App {
             window_session_observer: None,
             clipboard_override: None,
             shader_registry: crate::render::ShaderRegistry::new(),
+            tokio_handle: None,
         }
     }
 
@@ -432,6 +440,31 @@ impl App {
         self
     }
 
+    /// Run KUI on the app's own tokio runtime instead of a runtime of its
+    /// own (I-26). The handle must be a multi-thread runtime's, typically
+    /// from `#[tokio::main]`:
+    ///
+    /// ```no_run
+    /// # use kui::App;
+    /// #[tokio::main]
+    /// async fn main() {
+    ///     App::new()
+    ///         .with_tokio_handle(tokio::runtime::Handle::current())
+    ///         // scenes, initial windows ...
+    ///         .run();
+    /// }
+    /// ```
+    ///
+    /// The runtime needs its time driver, which `#[tokio::main]` turns on (a
+    /// `Builder` turns it on with `enable_all`): KUI's exit waits on a tokio
+    /// timer. At exit KUI drains its own supervised tasks; the runtime keeps
+    /// running.
+    #[must_use]
+    pub fn with_tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.tokio_handle = Some(handle);
+        self
+    }
+
     /// Restore window sessions from a serializable snapshot.
     ///
     /// KUI recreates only registered window kinds; apps decide where snapshots
@@ -471,6 +504,16 @@ impl App {
     ///
     /// Panics if:
     /// - Tokio runtime creation fails
+    /// - it is called inside a tokio runtime without
+    ///   [`with_tokio_handle`](Self::with_tokio_handle) ("App::run was called
+    ///   inside a tokio runtime; pass it with
+    ///   App::with_tokio_handle(tokio::runtime::Handle::current())")
+    /// - the handle given to `with_tokio_handle` is a current-thread
+    ///   runtime's ("App::with_tokio_handle needs a multi-thread runtime's
+    ///   handle")
+    /// - it is called inside a tokio runtime other than the one whose handle
+    ///   was given ("App::run runs inside a different tokio runtime than the
+    ///   handle given to App::with_tokio_handle")
     /// - GPU adapter is not found
     /// - GPU device creation fails
     /// - Event loop creation fails
@@ -488,9 +531,22 @@ impl App {
     /// }
     /// ```
     pub fn run(mut self) {
-        // Create tokio runtime first (needed for blocking_on)
-        let async_runtime = AsyncRuntime::new();
+        // The runtime comes first: startup blocks on it (GPU, fonts).
+        let async_runtime = AsyncRuntime::for_app(self.tokio_handle.take());
+        if async_runtime.is_borrowed() {
+            // On the app's `#[tokio::main]` thread its runtime is entered,
+            // where any `block_on` panics. `block_in_place` leaves that state
+            // for the app's life; `for_app` checked the runtime is
+            // multi-thread, where that is allowed.
+            tokio::task::block_in_place(move || self.run_on(async_runtime));
+        } else {
+            self.run_on(async_runtime);
+        }
+    }
 
+    /// The app's whole life on `async_runtime`: startup, the event loop, and
+    /// the exit that joins every UI thread and drains KUI's tasks.
+    fn run_on(mut self, async_runtime: AsyncRuntime) {
         // Initialize GPU and load fonts (blocks until complete)
         let graphics =
             async_runtime.block_on(GraphicsContext::new(self.fonts, self.default_font_family));
