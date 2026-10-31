@@ -1751,7 +1751,7 @@ impl ViewContainer {
     }
 
     /// Re-arm what a rebuild or layout deferred while no frame step runs
-    /// (FW1', ADR-047 rule 2). A step takes its own pass's deferrals and
+    /// (ADR-047 rule 2). A step takes its own pass's deferrals and
     /// re-arms them after publish; a pass outside a step (an event's
     /// pending layout, the devtools pump) has no step to do that, so each
     /// lane item marks its target here, as the step's re-arm does, and the
