@@ -36,14 +36,17 @@
 //! (`host_now_ns`) and, in `HostClock::sample`, `Instant::now`, to pair the
 //! two clocks; and each CVDisplayLink callback (`vsync::macos::cv_link`)
 //! reads `Instant::now` to see whether that pair is stale (a view-link tick
-//! compares its own timestamp with the pair's). The crate has no feature
-//! that changes scheduling. The `testing` feature adds `ManualClock`,
-//! `ScriptedLink` and `LinkScript` for the T0 suite
-//! (`cargo test -p kui-frame`).
+//! compares its own timestamp with the pair's). [`WorkBudget`] reads the
+//! clock its owner hands it (the window loop's injected clock), and
+//! schedules nothing: it tells a step's optional work whether it still
+//! fits. The crate has no feature that changes scheduling. The `testing`
+//! feature adds `ManualClock`, `ScriptedLink` and `LinkScript` for the T0
+//! suite (`cargo test -p kui-frame`).
 
 #![deny(unsafe_code)]
 
 mod activity;
+mod budget;
 mod clock;
 mod demand;
 mod handoff;
@@ -58,6 +61,7 @@ pub mod timings;
 pub mod vsync;
 
 pub use activity::{ActivityPolicy, ActivityState, Admission};
+pub use budget::WorkBudget;
 #[cfg(feature = "testing")]
 pub use clock::ManualClock;
 pub use clock::{Clock, SystemClock};

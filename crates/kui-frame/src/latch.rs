@@ -35,6 +35,12 @@ pub const HANDOFF_AND_ACQUIRE: Duration = Duration::from_micros(300);
 /// u + r + g at the reference period (ADR-047: 6.5 ms).
 const SERIAL_120: Duration = Duration::from_micros(6_500);
 
+/// The transition maxima at the reference period (ADR-047 rule R2): u, r
+/// and g of a transition frame, whose critical path may take 2T − m.
+const TRANSITION_UI_120: Duration = Duration::from_millis(6);
+const TRANSITION_RENDER_120: Duration = Duration::from_millis(5);
+const TRANSITION_GPU_120: Duration = Duration::from_millis(4);
+
 /// The reserve L(k) keeps between the estimated u + r + g and the target
 /// vsync: m + h + a (rule R1).
 ///
@@ -97,11 +103,45 @@ impl StageBudgets {
     pub fn serial(&self) -> Duration {
         self.ui + self.render + self.gpu
     }
+
+    /// The transition maxima for refresh period `period` with WindowServer
+    /// latch reserve `m` (ADR-047 rule R2): u ≤ 6 ms, r ≤ 5 ms and g ≤ 4 ms
+    /// at 120 Hz, each scaled by k_tr(T) = min(T/T₁₂₀, (2T − m)/(2T₁₂₀ − m)),
+    /// so a transition frame's critical path stays within 2T − m.
+    ///
+    /// With the default m ([`LATCH_RESERVE`]) k_tr is 2.0 at 60 Hz, 1.0 at
+    /// 120 Hz, 0.817 at 144 Hz, 0.700 at 165 Hz and 0.451 at 240 Hz, so the
+    /// GPU maximum at 240 Hz is 1.80 ms. A window's `Initial` frame runs its
+    /// UI step under `ui`; the glyph burst cap and the canary's transition
+    /// rows read the same maxima. This is k_tr's one home.
+    pub fn transition_maxima(period: Duration, m: Duration) -> Self {
+        Self {
+            ui: scale_transition(TRANSITION_UI_120, period, m),
+            render: scale_transition(TRANSITION_RENDER_120, period, m),
+            gpu: scale_transition(TRANSITION_GPU_120, period, m),
+        }
+    }
 }
 
 fn scale(budget: Duration, period: Duration) -> Duration {
     let scaled = budget.as_nanos() * period.as_nanos() / REFERENCE_PERIOD.as_nanos();
     Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX))
+}
+
+/// `budget`·k_tr(`period`): the smaller of the linear scale T/T₁₂₀ and the
+/// 2T − m bound (2T − m)/(2T₁₂₀ − m), in integer nanoseconds. Zero when m
+/// leaves the reference period no 2T − m room.
+fn scale_transition(budget: Duration, period: Duration, m: Duration) -> Duration {
+    let linear = scale(budget, period);
+    let reference = (2 * REFERENCE_PERIOD.as_nanos()).saturating_sub(m.as_nanos());
+    if reference == 0 {
+        return Duration::ZERO;
+    }
+    let room = (2 * period.as_nanos()).saturating_sub(m.as_nanos());
+    let bounded = budget.as_nanos() * room / reference;
+    linear.min(Duration::from_nanos(
+        u64::try_from(bounded).unwrap_or(u64::MAX),
+    ))
 }
 
 /// Windowed p95 of the serial stage cost u+r+g (h and a are reserved, not
@@ -391,5 +431,77 @@ mod tests {
             latch_reserve(LATCH_RESERVE),
         );
         assert_eq!(seeded - begin, Duration::from_nanos(33_333));
+    }
+
+    /// ADR-047 rule R2: u ≤ 6, r ≤ 5, g ≤ 4 ms at 120 Hz, scaled by
+    /// k_tr(T) = min(T/T₁₂₀, (2T − m)/(2T₁₂₀ − m)). Expected values are
+    /// computed in integer nanoseconds, as `transition_maxima` computes.
+    #[test]
+    fn transition_maxima_match_adr_047_rule_r2() {
+        let cases = [
+            (SIXTY, [12_000_000, 10_000_000, 8_000_000]),
+            (REFERENCE_PERIOD, [6_000_000, 5_000_000, 4_000_000]),
+            (
+                Duration::from_nanos(6_944_444),
+                [4_901_098, 4_084_248, 3_267_399],
+            ),
+            (
+                Duration::from_nanos(6_060_606),
+                [4_201_798, 3_501_498, 2_801_198],
+            ),
+            (
+                Duration::from_nanos(4_166_666),
+                [2_703_296, 2_252_746, 1_802_197],
+            ),
+        ];
+        for (period, [ui, render, gpu]) in cases {
+            let maxima = StageBudgets::transition_maxima(period, LATCH_RESERVE);
+            assert_eq!(
+                (maxima.ui, maxima.render, maxima.gpu),
+                (
+                    Duration::from_nanos(ui),
+                    Duration::from_nanos(render),
+                    Duration::from_nanos(gpu)
+                ),
+                "{period:?}"
+            );
+        }
+    }
+
+    /// The k_tr column of ADR-047 rule R2, to its three printed decimals.
+    #[test]
+    fn transition_maxima_scale_by_k_tr() {
+        for (period, k_tr) in [
+            (SIXTY, 2.0),
+            (REFERENCE_PERIOD, 1.0),
+            (Duration::from_nanos(6_944_444), 0.817),
+            (Duration::from_nanos(6_060_606), 0.700),
+            (Duration::from_nanos(4_166_666), 0.451),
+        ] {
+            let ui = StageBudgets::transition_maxima(period, LATCH_RESERVE).ui;
+            let measured = ui.as_secs_f64() / 0.006;
+            assert!(
+                (measured - k_tr).abs() < 0.0006,
+                "{period:?}: k_tr {measured} against {k_tr}"
+            );
+        }
+    }
+
+    /// Above about 122 Hz the 2T − m bound governs, as R1's absolute
+    /// terms do: the GPU maximum at 240 Hz is 1.80 ms, not 2.0 ms.
+    #[test]
+    fn the_2t_minus_m_bound_governs_at_high_rates() {
+        let t240 = Duration::from_nanos(4_166_666);
+        let maxima = StageBudgets::transition_maxima(t240, LATCH_RESERVE);
+        assert!(maxima.gpu < Duration::from_millis(2));
+        assert_eq!(maxima.gpu, Duration::from_nanos(1_802_197));
+    }
+
+    /// A reserve of 2·T₁₂₀ leaves no transition budget at any rate, and
+    /// the scale never divides by zero.
+    #[test]
+    fn a_reserve_of_two_reference_periods_leaves_no_transition_budget() {
+        let maxima = StageBudgets::transition_maxima(REFERENCE_PERIOD, 2 * REFERENCE_PERIOD);
+        assert_eq!(maxima.serial(), Duration::ZERO);
     }
 }
