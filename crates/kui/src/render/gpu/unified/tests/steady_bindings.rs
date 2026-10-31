@@ -4,9 +4,9 @@
 //! The frame arena is a ring of `RING_SIZE` (4) arenas, and the uniform ring
 //! makes a bind group the first time a slot of a layout lands in an arena's
 //! block. So frames 1-4 of a workload make its groups, one arena each, and
-//! from frame 5 on every arena is warm. Each test reads frame 6, a margin
-//! past the first repeat. It reads its own renderer's running count of the
-//! bind groups it made and the uniforms it wrote
+//! from frame 5 on every arena is warm. Each warm-frame test reads frame 6,
+//! a margin past the first repeat. It reads its own renderer's running count
+//! of the bind groups it made and the uniforms it wrote
 //! ([`UnifiedRenderer::render_work`]), so tests drawing in parallel do not
 //! see each other's work.
 //!
