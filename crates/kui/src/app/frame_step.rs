@@ -1081,7 +1081,8 @@ impl DeferralRuns {
                     ?work,
                     run,
                     "a deferred item was re-armed in every step of a run; does its \
-                     element make progress in each frame it runs? (FW1' defer contract)"
+                     element make progress in each frame it runs? (the progress \
+                     contract of LayoutCtx::defer and BuildContext::defer)"
                 );
             }
             self.next.push((work, run));
