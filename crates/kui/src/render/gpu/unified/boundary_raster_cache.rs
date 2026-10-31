@@ -27,6 +27,7 @@ use crate::style::{LineCap, LineJoin};
 use super::super::line_aa::LINE_AA_LUT_RANGE;
 use super::super::tessellation::FEATHERING;
 use super::boundary_cache::CachedSegment;
+use super::render_passes::SlotZeroUniforms;
 use super::shapes::SDF_ROUNDED_RECT_PADDING;
 use super::support::{GeometryPipeline, ScissorRect};
 
@@ -610,6 +611,7 @@ impl super::UnifiedRenderer {
                 height: scratch.key.height,
             };
             let mut current_pipeline: Option<super::BoundPipeline> = None;
+            let mut bound = SlotZeroUniforms::default();
 
             for segment in &job.segments {
                 // ADR-002 capture pass: the boundary's segments are
@@ -629,6 +631,7 @@ impl super::UnifiedRenderer {
                 if current_pipeline != Some(desired) {
                     self.bind_capture_pass_pipeline(
                         &mut pass,
+                        &mut bound,
                         segment.pipeline,
                         segment.is_opaque,
                         &uniforms,
@@ -755,12 +758,13 @@ impl super::UnifiedRenderer {
     /// [`super::pipeline_variant`]) so the snapshot is rendered the
     /// same way as the live main-pass dispatch. The uniform groups bind
     /// their own arena slices, so they bind at dynamic offset 0.
-    fn bind_capture_pass_pipeline(
+    fn bind_capture_pass_pipeline<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
+        bound: &mut SlotZeroUniforms<'a>,
         pipeline: GeometryPipeline,
         is_opaque: bool,
-        uniforms: &CapturePassUniforms,
+        uniforms: &'a CapturePassUniforms,
     ) {
         match pipeline {
             GeometryPipeline::Unified => {
@@ -770,7 +774,7 @@ impl super::UnifiedRenderer {
                     &self.pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.unified_bg, &[0]);
+                bound.bind(pass, &uniforms.unified_bg, 0);
                 pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 pass.set_vertex_buffer(0, self.boundary_buffers.unified.buffer.slice(..));
             }
@@ -781,7 +785,7 @@ impl super::UnifiedRenderer {
                     &self.rounded_rect_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.unified_bg, &[0]);
+                bound.bind(pass, &uniforms.unified_bg, 0);
                 pass.set_vertex_buffer(0, self.boundary_buffers.rounded_rect.buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -791,7 +795,7 @@ impl super::UnifiedRenderer {
                     &self.line_aa_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.line_aa_bg, &[0]);
+                bound.bind(pass, &uniforms.line_aa_bg, 0);
                 pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.boundary_buffers.line_aa.buffer.slice(..));
             }
@@ -802,7 +806,7 @@ impl super::UnifiedRenderer {
                     &self.path_aa_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.unified_bg, &[0]);
+                bound.bind(pass, &uniforms.unified_bg, 0);
                 pass.set_vertex_buffer(0, self.boundary_buffers.path_aa.buffer.slice(..));
             }
         }

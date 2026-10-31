@@ -324,8 +324,6 @@ impl UnifiedRenderer {
             boundary_raster_captures: 0,
             #[cfg(test)]
             boundary_snapshot_measures: 0,
-            #[cfg(test)]
-            shader_paint_uniform_binds: std::cell::Cell::new(0),
             #[cfg(any(test, feature = "test-introspection"))]
             raster_composites: 0,
             frame_work: super::RenderWorkCounts::default(),

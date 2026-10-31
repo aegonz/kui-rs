@@ -30,6 +30,7 @@ use super::super::types::{
     BlurUniforms, LineAAUniforms, ShaderEngineUniforms, StaticGraphicUniforms, Uniforms,
 };
 
+use super::render_passes::{SlotZeroUniforms, bind_uniforms};
 use super::scratch_textures::ScratchTexture;
 use super::support::{DrawBatch, GeometryPipeline, ScissorRect};
 use super::uniform_ring::{UniformLayout, UniformSlot};
@@ -448,6 +449,7 @@ impl UnifiedRenderer {
             height: scratch_a.key.height,
         };
         let mut current_pipeline: Option<BoundPipeline> = None;
+        let mut bound = SlotZeroUniforms::default();
 
         for batch in &job.batches {
             let DrawBatch::Geometry {
@@ -485,7 +487,9 @@ impl UnifiedRenderer {
             };
             let desired = BoundPipeline::geometry(pipeline, variant);
             if current_pipeline != Some(desired) {
-                self.bind_scratch_pass_pipeline(&mut pass, pipeline, is_opaque, uniforms);
+                self.bind_scratch_pass_pipeline(
+                    &mut pass, &mut bound, pipeline, is_opaque, uniforms,
+                );
                 pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 current_pipeline = Some(desired);
             }
@@ -495,9 +499,10 @@ impl UnifiedRenderer {
         }
     }
 
-    fn bind_scratch_pass_pipeline(
-        &self,
+    fn bind_scratch_pass_pipeline<'a>(
+        &'a self,
         pass: &mut wgpu::RenderPass<'_>,
+        bound: &mut SlotZeroUniforms<'a>,
         pipeline: GeometryPipeline,
         is_opaque: bool,
         uniforms: &ScratchPassUniforms,
@@ -511,7 +516,7 @@ impl UnifiedRenderer {
                 };
                 let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_uniform);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, uniform, &[offset]);
+                bound.bind(pass, uniform, offset);
                 pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             }
@@ -523,7 +528,7 @@ impl UnifiedRenderer {
                 };
                 let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_uniform);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, uniform, &[offset]);
+                bound.bind(pass, uniform, offset);
                 pass.set_vertex_buffer(0, self.rounded_rect_vertex_buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -534,7 +539,7 @@ impl UnifiedRenderer {
                 };
                 let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_line_aa);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, uniform, &[offset]);
+                bound.bind(pass, uniform, offset);
                 pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.line_aa_vertex_buffer.slice(..));
             }
@@ -546,7 +551,7 @@ impl UnifiedRenderer {
                 };
                 let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_uniform);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, uniform, &[offset]);
+                bound.bind(pass, uniform, offset);
                 pass.set_vertex_buffer(0, self.path_aa_vertex_buffer.slice(..));
             }
         }
@@ -703,6 +708,7 @@ impl UnifiedRenderer {
             height: scratch.key.height,
         };
         let mut current_pipeline: Option<BoundPipeline> = None;
+        let mut bound = SlotZeroUniforms::default();
 
         for batch in batches {
             let DrawBatch::Geometry {
@@ -735,7 +741,9 @@ impl UnifiedRenderer {
             };
             let desired = BoundPipeline::geometry(pipeline, variant);
             if current_pipeline != Some(desired) {
-                self.bind_scratch_pass_pipeline(&mut pass, pipeline, is_opaque, uniforms);
+                self.bind_scratch_pass_pipeline(
+                    &mut pass, &mut bound, pipeline, is_opaque, uniforms,
+                );
                 pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 current_pipeline = Some(desired);
             }
@@ -863,7 +871,7 @@ impl UnifiedRenderer {
         });
         let (uniform, offset) = self.uniform_ring.bind(uniform_slot);
         pass.set_pipeline(&self.blur_pipeline);
-        pass.set_bind_group(0, uniform, &[offset]);
+        bind_uniforms(&mut pass, 0, uniform, offset);
         pass.set_bind_group(1, texture_bind_group.as_ref(), &[]);
         pass.draw(0..6, 0..1);
         metrics().inc_render_draw_calls(1);
