@@ -99,17 +99,20 @@ pub struct FrameSnapshot {
     /// The window task sets it at publish; it is frame content, not a
     /// rider.
     pub render_budget: Duration,
-    /// When this frame's render stage began: the instant the render thread
-    /// took the snapshot, after any rider configure and the acquire wait.
-    /// `render_budget` runs from it (PF-15), as the frame's render cost
-    /// does. The render thread sets it at the take; it is `None` on a
-    /// snapshot no render thread has taken, and a renderer that is handed
+    /// When this frame's render stage began, as the render thread reckons
+    /// it: the end of its selection moved back by its check's own time, so
+    /// the stage holds the check but neither the rider configure before it
+    /// nor the acquire wait between the check and the end of the selection
+    /// (A9). `render_budget` runs from it (PF-15), as the frame's render
+    /// cost does. The render thread sets it after the acquire, on a frame
+    /// whose composite changes the screen; it is `None` on a snapshot no
+    /// render thread is about to render, and a renderer that is handed
     /// `None` runs the budget from its own frame start.
     ///
     /// A frame taken with a rider still on it (after the late-rider rounds)
-    /// configures and acquires again inside its present. That wait follows
-    /// this instant, so it counts against the budget: such a frame defers
-    /// the optional work.
+    /// configures inside its check and acquires again inside its present.
+    /// Both follow this instant, so they count against the budget: such a
+    /// frame defers the optional work.
     pub render_started_at: Option<Instant>,
     /// Monotonic timestamp captured immediately before the producer publishes
     /// this snapshot into the render-thread mailbox.

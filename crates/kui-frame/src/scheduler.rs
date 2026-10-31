@@ -236,8 +236,8 @@ pub enum SchedulerEvent {
     StageCosts {
         /// UI produce.
         u: Duration,
-        /// Render-thread CPU, from the take of the publication (after the
-        /// acquire).
+        /// Render-thread CPU: the check of the publication before the
+        /// acquire, and its render after it.
         r: Duration,
         /// GPU execution.
         g: Duration,
