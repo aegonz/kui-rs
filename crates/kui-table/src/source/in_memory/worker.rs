@@ -232,7 +232,7 @@ fn compute_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
 where
     CellInput: Send + Sync + 'static,
 {
-    let computed = compute_display_for(&job.base.values, &job.config, &job.comparators);
+    let computed = compute_display_for(&job.base.rows, &job.config, &job.comparators);
     // Every O(rows) step of a query commit happens here, on the blocking
     // pool: `commit_job` holds `mutation`, which the UI thread takes on
     // every admission, and does only pointer checks and arithmetic under it.
@@ -249,7 +249,7 @@ fn same_rows<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: Tabl
     left: &InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>,
     right: &InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>,
 ) -> bool {
-    Arc::ptr_eq(&left.values, &right.values) && Arc::ptr_eq(&left.keys, &right.keys)
+    left.rows.same_version(&right.rows)
 }
 
 fn commit_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
@@ -299,9 +299,7 @@ fn commit_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
         }
     };
     source.snapshot.store(Arc::new(InMemoryDataSnapshot {
-        values: Arc::clone(&current.values),
-        keys: Arc::clone(&current.keys),
-        key_to_storage: Arc::clone(&current.key_to_storage),
+        rows: current.rows.clone(),
         display: commit.display,
         query_display: commit.query_display,
         revisions: commit.revisions,

@@ -15,6 +15,7 @@ use crate::source::{
 };
 
 use super::data::InMemoryDataSnapshot;
+use super::storage::RowStore;
 use super::{InMemoryComparator, InMemoryFilter, PageRequest, checked_next, table_index_len};
 
 /// One query: sort keys, an optional filter and an optional page.
@@ -135,7 +136,7 @@ pub(super) fn comparators_for<CellInput, ColumnKey: TableKey>(
         .collect()
 }
 
-/// A computed query over one row array: the paged display and the full
+/// A computed query over one row store: the paged display and the full
 /// filtered, sorted order it was cut from.
 pub(super) struct ComputedDisplay {
     display: Vec<usize>,
@@ -148,43 +149,49 @@ impl ComputedDisplay {
     }
 }
 
-pub(super) fn compute_display_for<CellInput, ColumnKey: TableKey>(
-    values: &[CellInput],
+/// `left` against `right` under `config`'s sort keys (`Equal` when there are
+/// none). A tie keeps storage order: the sort below is stable.
+pub(super) fn compare_rows<CellInput, ColumnKey: TableKey>(
+    config: &QueryConfig<CellInput, ColumnKey>,
+    comparators: &FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
+    left: &CellInput,
+    right: &CellInput,
+) -> CmpOrdering {
+    for descriptor in config.sort.iter() {
+        let Some(comparator) = comparators.get(&descriptor.column) else {
+            continue;
+        };
+        let ordering = comparator(left, right);
+        let ordering = match descriptor.direction {
+            SortDirection::Ascending => ordering,
+            SortDirection::Descending => ordering.reverse(),
+        };
+        if !ordering.is_eq() {
+            return ordering;
+        }
+    }
+    CmpOrdering::Equal
+}
+
+pub(super) fn compute_display_for<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    rows: &RowStore<CellInput, RowKey>,
     config: &QueryConfig<CellInput, ColumnKey>,
     comparators: &FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
 ) -> ComputedDisplay
 where
     CellInput: Send + Sync + 'static,
 {
-    let mut display: Vec<usize> = values
-        .iter()
-        .enumerate()
-        .filter_map(|(index, value)| {
-            config
-                .filter
-                .as_ref()
-                .is_none_or(|filter| filter(value))
-                .then_some(index)
-        })
+    // One walk of the trie into a flat array, so the sort compares plain
+    // references instead of walking the trie on every comparison.
+    let mut live: Vec<(usize, &CellInput)> = rows
+        .live_rows()
+        .filter(|&(_, _, value)| config.filter.as_ref().is_none_or(|filter| filter(value)))
+        .map(|(storage, _, value)| (storage, value))
         .collect();
     if !config.sort.is_empty() {
-        display.sort_by(|&left, &right| {
-            for descriptor in config.sort.iter() {
-                let Some(comparator) = comparators.get(&descriptor.column) else {
-                    continue;
-                };
-                let ordering = comparator(&values[left], &values[right]);
-                let ordering = match descriptor.direction {
-                    SortDirection::Ascending => ordering,
-                    SortDirection::Descending => ordering.reverse(),
-                };
-                if !ordering.is_eq() {
-                    return ordering;
-                }
-            }
-            CmpOrdering::Equal
-        });
+        live.sort_by(|(_, left), (_, right)| compare_rows(config, comparators, left, right));
     }
+    let mut display: Vec<usize> = live.into_iter().map(|(storage, _)| storage).collect();
     let pre_page = display.clone();
     if let Some(page) = config.page {
         let size = page.size.get();
@@ -371,9 +378,7 @@ pub(super) struct PreparedReplacement<
 /// snapshot. `None` means nothing would change.
 pub(super) fn prepare_replacement<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     old: &InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>,
-    values: Arc<[CellInput]>,
-    keys: Arc<[RowKey]>,
-    key_to_storage: Arc<FxHashMap<RowKey, usize>>,
+    rows: RowStore<CellInput, RowKey>,
     query: QueryConfig<CellInput, ColumnKey>,
     comparators: &FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
 ) -> Result<Option<PreparedReplacement<CellInput, RowKey, ColumnKey>>, TableDataError>
@@ -381,41 +386,44 @@ where
     CellInput: PartialEq + Send + Sync + 'static,
 {
     let delta = old.query.delta(&query);
-    let same_membership =
-        old.keys.len() == keys.len() && keys.iter().all(|key| old.key_to_storage.contains_key(key));
-    let same_order = same_membership && old.keys.as_ref() == keys.as_ref();
-    let values_changed = if same_membership {
-        keys.iter().enumerate().any(|(new_index, key)| {
-            let old_index = *old
-                .key_to_storage
-                .get(key)
-                .expect("same-membership key must be indexed");
-            old.values[old_index] != values[new_index]
-        })
-    } else {
-        true
-    };
+    let same_membership = old.rows.live_len() == rows.live_len()
+        && rows
+            .live_rows()
+            .all(|(_, key, _)| old.rows.storage_of(key).is_some());
+    let same_order = same_membership
+        && old
+            .rows
+            .live_rows()
+            .map(|(_, key, _)| key)
+            .eq(rows.live_rows().map(|(_, key, _)| key));
+    let values_changed = !same_membership
+        || rows.live_rows().any(|(_, key, value)| {
+            old.rows
+                .storage_of(key)
+                .and_then(|storage| old.rows.get(storage))
+                != Some(value)
+        });
 
-    let computed = compute_display_for(&values, &query, comparators);
+    let computed = compute_display_for(&rows, &query, comparators);
     let old_display_keys: Vec<_> = old
         .display
         .iter()
-        .filter_map(|&index| old.keys.get(index))
+        .filter_map(|&index| old.rows.key(index))
         .collect();
     let new_display_keys: Vec<_> = computed
         .display
         .iter()
-        .filter_map(|&index| keys.get(index))
+        .filter_map(|&index| rows.key(index))
         .collect();
     let old_query_keys: Vec<_> = old
         .query_display
         .iter()
-        .filter_map(|&index| old.keys.get(index))
+        .filter_map(|&index| old.rows.key(index))
         .collect();
     let new_query_keys: Vec<_> = computed
         .pre_page
         .iter()
-        .filter_map(|&index| keys.get(index))
+        .filter_map(|&index| rows.key(index))
         .collect();
     let display_order_changed = old_display_keys != new_display_keys;
     let query_order_changed = old_query_keys != new_query_keys;
@@ -469,9 +477,7 @@ where
         };
     Ok(Some(PreparedReplacement {
         snapshot: Arc::new(InMemoryDataSnapshot {
-            values,
-            keys,
-            key_to_storage,
+            rows,
             display: computed.display.into(),
             query_display: computed.pre_page.into(),
             revisions,

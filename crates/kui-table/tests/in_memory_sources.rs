@@ -338,16 +338,22 @@ fn exact_data_revision_transitions_follow_membership_order_and_values() {
 }
 
 #[test]
-fn from_rows_retains_arc_storage_and_replace_rows_requires_projected_source() {
-    let rows: Arc<[Row]> = Arc::from([row("A"), row("B")]);
+fn from_rows_projects_keys_and_replace_rows_requires_projected_source() {
     let source = InMemoryTableDataSource::<Row, RowKey, Col>::from_rows(
         sync_runtime(),
-        Arc::clone(&rows),
+        vec![row("A"), row("B")],
         Arc::new(|row| RowKey(u64::from(row.symbol.as_bytes()[0]))),
     )
     .unwrap();
-    assert!(source.snapshot().retains_rows(&rows));
-    source.replace_rows(Arc::from([row("C")])).unwrap();
+    let projected = source.snapshot();
+    assert_eq!(projected.row_count(), TableIndex::new(2));
+    assert_eq!(
+        projected
+            .row_for_key(&RowKey(66))
+            .map(|row| row.symbol.as_ref()),
+        Some("B")
+    );
+    source.replace_rows(vec![row("C")]).unwrap();
     assert_eq!(
         source.snapshot().row_key(TableIndex::ZERO),
         TableLoadState::Ready(RowKey(67))
@@ -356,10 +362,7 @@ fn from_rows_retains_arc_storage_and_replace_rows_requires_projected_source() {
     let explicit = two_row_source();
     let before = explicit.snapshot().revisions();
     assert_eq!(
-        explicit
-            .replace_rows(Arc::from([row("C")]))
-            .unwrap_err()
-            .kind,
+        explicit.replace_rows(vec![row("C")]).unwrap_err().kind,
         TableErrorKind::InvalidSource
     );
     assert_eq!(explicit.snapshot().revisions(), before);
