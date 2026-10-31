@@ -147,7 +147,7 @@ impl WorkloadCounters {
     }
 }
 
-/// A B scene's workload readings (`WL:414`, `:423-424`, `:438-439`, `:452`, `:461-462`).
+/// A B scene's workload readings (`workloads.md` §5, B1-B4's readings).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadReadings {
