@@ -2,13 +2,14 @@
 //!
 //! A frame is opened, fired and recorded in one place: `FrameStep::run`,
 //! under the window's scheduler (design.md §2 "Enforced by construction",
-//! rules 1, 4 and 5). This gate scans every crate's `src/`, `tests/` and
-//! `benches/` for the three calls that do that by hand: a scheduler fire,
-//! the container's animation clock set from outside a frame, and a frame
-//! recorded outside the step. A hit outside [`EXCLUDED`] fails unless
-//! [`PENDING`] lists its file, its needle and the exact count, with the PR
-//! that removes it. A listed site that is gone fails too, so each PR that
-//! migrates a site shrinks `PENDING`; HA6 empties it.
+//! rules 1, 4 and 5). This gate scans every workspace package's `src/`,
+//! `tests/` and `benches/` (under `crates/` and `examples/`) for the three
+//! calls that do that by hand: a scheduler fire, the container's animation
+//! clock set from outside a frame, and a frame recorded outside the step.
+//! A hit outside [`EXCLUDED`] fails unless [`PENDING`] lists its file, its
+//! needle and the exact count, with the PR that removes it. A listed site
+//! that is gone fails too, so each PR that migrates a site shrinks
+//! `PENDING`; HA6 empties it.
 //!
 //! Matching is textual. Each needle is a method-call pattern with no
 //! argument, because several calls break the line right after the
@@ -266,6 +267,31 @@ fn a_test_module_that_also_needs_a_feature_is_skipped() {
 }
 
 #[test]
+fn every_workspace_member_is_scanned() {
+    let root = workspace_root();
+    let manifest =
+        fs::read_to_string(root.join("Cargo.toml")).expect("the workspace has a manifest");
+    let members = manifest
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("members = ["))
+        .expect("the workspace lists its members on one line");
+    let scanned: Vec<String> = workspace_sources(&root)
+        .iter()
+        .map(|file| relative_path(&root, file))
+        .collect();
+    let mut checked = 0;
+    for member in members.split('"').skip(1).step_by(2) {
+        let prefix = format!("{}/", member.trim_end_matches("/*"));
+        assert!(
+            scanned.iter().any(|file| file.starts_with(&prefix)),
+            "workspace member `{member}`: no file under {prefix} is scanned"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no workspace member found in the manifest");
+}
+
+#[test]
 fn pending_entries_are_unique_live_and_owned() {
     let mut seen = BTreeSet::new();
     for (path, needle, count, by) in PENDING {
@@ -376,13 +402,22 @@ fn test_module_end(lines: &[&str], attribute: usize) -> Option<usize> {
     )
 }
 
-/// Every `.rs` file under each crate's `src/`, `tests/` and `benches/`.
+/// The directories that hold the workspace's packages, where the root
+/// manifest's `members` place them (`every_workspace_member_is_scanned`
+/// checks that each member's files are scanned).
+const PACKAGE_DIRS: [&str; 2] = ["crates", "examples"];
+
+/// Every `.rs` file under each workspace package's `src/`, `tests/` and
+/// `benches/`.
 fn workspace_sources(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let crates = fs::read_dir(root.join("crates")).expect("the workspace has crates/");
-    for entry in crates.flatten() {
-        for dir in ["src", "tests", "benches"] {
-            collect_rust_files(&entry.path().join(dir), &mut files);
+    for packages in PACKAGE_DIRS {
+        let entries = fs::read_dir(root.join(packages))
+            .unwrap_or_else(|error| panic!("could not read {packages}/: {error}"));
+        for entry in entries.flatten() {
+            for dir in ["src", "tests", "benches"] {
+                collect_rust_files(&entry.path().join(dir), &mut files);
+            }
         }
     }
     files.sort();
