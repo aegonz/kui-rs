@@ -341,6 +341,7 @@ impl UnifiedRenderer {
             scratch_boundary_raster_composite_jobs: Vec::new(),
             scratch_boundary_uniform_overrides: Vec::new(),
             frame_arena_pool,
+            uniform_ring: super::uniform_ring::UniformRing::default(),
             depth_texture: None,
             depth_view: None,
             depth_texture_size: (0, 0),
