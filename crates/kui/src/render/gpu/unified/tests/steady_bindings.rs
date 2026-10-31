@@ -171,28 +171,62 @@ fn a_warm_backdrop_blur_creates_no_bind_group() {
     assert_eq!(errors.get(), 0);
 }
 
+/// A static graphic of a 40 px square filled with `fill`, drawn with its
+/// top-left corner at (`x`, 30).
+fn static_graphic_square(fill: &str, x: f32) -> Primitive {
+    let svg = format!(
+        r#"<svg width="40" height="40" viewBox="0 0 40 40">
+            <path d="M0 0H40V40H0Z" fill="{fill}"/>
+        </svg>"#
+    );
+    let document = Arc::new(
+        crate::graphic::GraphicDocument::from_svg(&svg, crate::graphic::GraphicIntent::Logo)
+            .expect("a filled square parses"),
+    );
+    Primitive::StaticGraphic(StaticGraphicPrimitive::new(
+        document,
+        Rect::from_xywh(x, 30.0, 40.0, 40.0),
+    ))
+}
+
 /// A static graphic binds one `StaticGraphicUniforms`. Its texture bind
 /// group is made once, with the texture its first frame resolves.
 #[test]
 fn a_warm_static_graphic_composite_creates_no_bind_group() {
     let Some(fixture) = gpu() else { return };
     let (mut renderer, errors) = renderer_with_error_counter(&fixture);
-    let document = Arc::new(
-        crate::graphic::GraphicDocument::from_svg(
-            r##"<svg width="40" height="40" viewBox="0 0 40 40">
-                <path d="M0 0H40V40H0Z" fill="#f00"/>
-            </svg>"##,
-            crate::graphic::GraphicIntent::Logo,
-        )
-        .expect("a red square parses"),
-    );
-    let primitives = [Primitive::StaticGraphic(StaticGraphicPrimitive::new(
-        document,
-        Rect::from_xywh(80.0, 30.0, 40.0, 40.0),
-    ))];
+    let primitives = [static_graphic_square("#f00", 80.0)];
 
     let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
     assert_warm_frames_create_no_bind_group(&steady, 1, (0, 0, 0), &[(MIDDLE, Paint::Red)]);
+    assert_eq!(errors.get(), 0);
+}
+
+/// Two static graphics in one frame share one bind group and each binds
+/// its own `StaticGraphicUniforms` through it, the second at a nonzero
+/// offset. A red square sits left of the middle and a blue one right of it,
+/// so a composite that read the other's uniforms would draw its square in
+/// the other's place.
+#[test]
+fn warm_static_graphics_each_bind_their_own_uniforms() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let primitives = [
+        static_graphic_square("#f00", 20.0),
+        static_graphic_square("#00f", 140.0),
+    ];
+
+    let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
+    assert_warm_frames_create_no_bind_group(
+        &steady,
+        1,
+        (0, 0, 0),
+        &[
+            ((40, 50), Paint::Red),
+            (MIDDLE, Paint::Neither),
+            ((160, 50), Paint::Blue),
+        ],
+    );
     assert_eq!(errors.get(), 0);
 }
 
