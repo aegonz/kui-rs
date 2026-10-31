@@ -166,9 +166,13 @@ pub(crate) fn absolute_offset_from_fraction(
 /// * Scrollbar drag (and track-click page steps) append ordered actions to
 ///   `pending_actions`. The scroll owner applies and clears the batch at the
 ///   top of the next layout pass.
-/// * `drag_axis` / `hover_axis` are written by scrollbar children and
-///   read by both sides (the scroll view uses them to keep the bar
-///   lit; the scrollbar uses them to brighten the thumb on hover).
+/// * `hover_axis` is set by a scrollbar child when the pointer enters or
+///   moves over it and cleared by its `MouseLeft`; `drag_axis` is set and
+///   cleared by the owner on its drag transitions (`BeginDrag`, `EndDrag`).
+///   A removed bar gets no `MouseLeft`, so the owner clears both for its
+///   axis through [`Self::release_hold`]. The owner reads them to keep the
+///   bars lit and expanded; the scrollbar reads `drag_axis` to draw its
+///   thumb in the drag colour and to keep its drag session.
 pub(crate) struct ScrollbarShared {
     /// Owning ScrollView/VirtualGrid id. Scrollbar-child and session handlers
     /// target layout invalidation here so the parent can drain actions.

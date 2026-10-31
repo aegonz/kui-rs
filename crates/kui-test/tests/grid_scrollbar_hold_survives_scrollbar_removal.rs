@@ -1,16 +1,24 @@
-//! A virtual grid must drop its scrollbar's hover and drag hold when the
-//! scrollbar is removed while it holds one, as a scroll view does
+//! A virtual grid must drop its scrollbar's hover when the scrollbar is
+//! removed while hovered, as a scroll view does
 //! (`scrollbar_hover_survives_scrollbar_removal.rs`).
 //!
 //! The grid's scrollbar sets `hover_axis` in the grid's shared scrollbar
-//! state on a pointer move or enter, and its own `MouseLeft` clears it; a
-//! thumb press sets `drag_axis` through the grid's `BeginDrag`. When the rows
-//! stop overflowing under a hovered or held bar, layout removes the bar
+//! state on a pointer move or enter, and its own `MouseLeft` clears it. When
+//! the rows stop overflowing under a hovered bar, layout removes the bar
 //! (`reconcile_scrollbar_children` → `remove_scrollbar_at`), and the hover
 //! router has no element left to send `MouseLeft` to, so the removal itself
-//! has to release the hold. If it does not, the bar that appears when the
-//! rows overflow again reads the stale hold: it draws expanded, lit, with
+//! has to clear the hover. If it does not, the bar that appears when the
+//! rows overflow again reads the stale hover: it draws expanded, lit, with
 //! its track, and the idle fade never starts, wherever the pointer is.
+//!
+//! The second test removes the bar while its thumb is held. The host ends
+//! that drag, and its `EndDrag` clears the grid's drag at the next layout,
+//! before that layout can mount a bar, so a stale drag hold is not what
+//! keeps the next bar open: before the fix this test failed through the
+//! hover the pointer left on the thumb. For the drag, the removal's own
+//! clear only keeps the shared state consistent inside the removal frame,
+//! and what this test guards is that the bar that comes back is not handed
+//! the ended drag.
 //!
 //! Each test flips the overflow off under the pointer and back on with the
 //! pointer away, then compares the settled frame with a fresh build of the
@@ -141,6 +149,7 @@ fn grid_scrollbar_returns_unlit_after_overflow_ends_under_a_held_thumb() {
     let rows = Observable::new(OVERFLOWING_ROWS);
     let mut h = grid_harness(&rows);
     settle(&mut h);
+    // The pointer rests on the thumb, so the bar is hovered as well as held.
     h.move_mouse(ON_THE_THUMB.0, ON_THE_THUMB.1);
     settle(&mut h);
     h.mouse_down(MouseButton::Left, ON_THE_THUMB.0, ON_THE_THUMB.1);
@@ -149,8 +158,9 @@ fn grid_scrollbar_returns_unlit_after_overflow_ends_under_a_held_thumb() {
         dragging(&mut h),
         "precondition: the press must start a thumb drag"
     );
-    // The rows fit, so the bar is removed under the held thumb, and the host
-    // ends the drag whose bar is gone.
+    // The rows fit, so the bar is removed under the held thumb. The host ends
+    // the drag whose bar is gone, and its `EndDrag` clears the grid's drag
+    // at the next layout.
     rows.set(FITTING_ROWS);
     settle(&mut h);
     assert!(
@@ -160,7 +170,8 @@ fn grid_scrollbar_returns_unlit_after_overflow_ends_under_a_held_thumb() {
     h.mouse_up(MouseButton::Left, ON_THE_THUMB.0, ON_THE_THUMB.1);
     h.move_mouse(AWAY.0, AWAY.1);
     settle(&mut h);
-    // Overflow again: a new bar, with the pointer far from it.
+    // Overflow again: a new bar, with the pointer far from it. It must take
+    // neither the hover nor the ended drag.
     rows.set(OVERFLOWING_ROWS);
     settle(&mut h);
 
