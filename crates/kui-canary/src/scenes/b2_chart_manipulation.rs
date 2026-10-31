@@ -239,6 +239,18 @@ pub fn dispatch(harness: &mut Harness, chart: Rect, input: GestureInput) {
     }
 }
 
+/// The 120 Hz crosshair steps of T1 frame `frame`, two a frame. The first
+/// second crosses the top row of charts left to right. The second skips one
+/// back-and-forth of the sweep, so it crosses the bottom row right to left.
+fn crosshair_steps(frame: u64) -> Range<u64> {
+    let per_second = u64::from(GESTURE_HZ);
+    let mut first = (frame - 1) * 2;
+    if first >= per_second {
+        first += 2 * per_second;
+    }
+    first..first + 2
+}
+
 fn sweep(harness: &mut Harness, region: Rect, hz: u32, steps: Range<u64>) {
     let sweep = GridSweep {
         region,
@@ -430,8 +442,7 @@ impl Scene for ChartManipulationScene {
             return;
         };
         if CROSSHAIR_FRAMES.contains(&frame) {
-            let first = (frame - 1) * 2;
-            sweep(harness, targets.region, GESTURE_HZ, first..first + 2);
+            sweep(harness, targets.region, GESTURE_HZ, crosshair_steps(frame));
         } else if BURST_FRAMES.contains(&frame) {
             let local = frame - *BURST_FRAMES.start();
             let from = if local == 0 {
@@ -526,6 +537,33 @@ mod tests {
         assert_eq!(count(FrameClass::LiveTick), 62);
         assert_eq!(classes[581], FrameClass::BackfillLanding);
         assert_eq!(BACKFILL_FRAME, 581);
+    }
+
+    #[test]
+    fn the_t1_crosshair_at_120_hz_crosses_one_row_then_the_other() {
+        let sweep = GridSweep {
+            region: Rect::from_xywh(0.0, 0.0, 600.0, 400.0),
+            rows: GRID_ROWS,
+            hz: GESTURE_HZ,
+        };
+        let points: Vec<(f32, f32)> = CROSSHAIR_FRAMES
+            .flat_map(crosshair_steps)
+            .map(|step| sweep.position(step))
+            .collect();
+        assert_eq!(points.len(), 240, "two steps in each of 120 frames");
+        let on_row = |y: f32| points.iter().filter(|point| point.1 == y).count();
+        assert_eq!(
+            (on_row(100.0), on_row(300.0)),
+            (120, 120),
+            "a second on each row's middle"
+        );
+        assert_eq!(points[0], (8.0, 100.0), "the top row from its left end");
+        assert_eq!(
+            points[120],
+            (592.0, 300.0),
+            "the bottom row from its right end"
+        );
+        assert_eq!(points[239].1, 300.0);
     }
 
     #[test]
