@@ -194,13 +194,6 @@ pub(crate) struct Repaint(Arc<dyn Fn() + Send + Sync>);
 
 impl Repaint {
     /// A handle that runs `request` each time a frame is asked for.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests build a handle until the window's Paint re-arm is wired to the set"
-        )
-    )]
     pub(crate) fn new(request: impl Fn() + Send + Sync + 'static) -> Self {
         Self(Arc::new(request))
     }
@@ -419,13 +412,6 @@ impl PipelineSet {
     /// under the slot's waiter lock, which the builder takes after setting
     /// the pipeline, so the wake cannot be lost. One handle registers once
     /// however often it asks.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests call it until the window's Paint re-arm is wired to the set"
-        )
-    )]
     pub(crate) fn get_or_notify(&self, desc: PipelineDesc, repaint: &Repaint) -> PipelineReady {
         self.shared.check(desc);
         let slot = self.shared.slot(desc);

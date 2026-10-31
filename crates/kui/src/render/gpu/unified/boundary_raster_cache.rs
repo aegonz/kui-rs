@@ -609,7 +609,7 @@ impl super::UnifiedRenderer {
                 width: scratch.key.width,
                 height: scratch.key.height,
             };
-            let mut current_pipeline: Option<super::PipelineKind> = None;
+            let mut current_pipeline: Option<super::BoundPipeline> = None;
 
             for segment in &job.segments {
                 // ADR-002 capture pass: the boundary's segments are
@@ -621,16 +621,11 @@ impl super::UnifiedRenderer {
                 // sufficient — no need for the depth-noop variant
                 // here.
                 let variant = if segment.is_opaque {
-                    super::GeometryPipelineVariant::Opaque
+                    super::PipelineVariant::Opaque
                 } else {
-                    super::GeometryPipelineVariant::Translucent
+                    super::PipelineVariant::Translucent
                 };
-                let desired = match segment.pipeline {
-                    GeometryPipeline::Unified => super::PipelineKind::Unified { variant },
-                    GeometryPipeline::RoundedRect => super::PipelineKind::RoundedRect { variant },
-                    GeometryPipeline::LineAA => super::PipelineKind::LineAA { variant },
-                    GeometryPipeline::PathAA => super::PipelineKind::PathAA { variant },
-                };
+                let desired = super::BoundPipeline::geometry(segment.pipeline, variant);
                 if current_pipeline != Some(desired) {
                     self.bind_capture_pass_pipeline(
                         &mut pass,

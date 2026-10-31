@@ -33,9 +33,9 @@ use super::super::types::{
 use super::scratch_textures::ScratchTexture;
 use super::support::{DrawBatch, GeometryPipeline, ScissorRect};
 use super::{
-    BlurJob, BlurOutput, GeometryPipelineVariant, PipelineKind, ShaderEffectJob,
-    ShaderEffectOutput, StaticGraphicCacheEntry, StaticGraphicJob, StaticGraphicOutput,
-    UnifiedRenderer, pixel_x_to_ndc, pixel_y_to_ndc,
+    BlurJob, BlurOutput, BoundPipeline, PipelineVariant, ShaderEffectJob, ShaderEffectOutput,
+    StaticGraphicCacheEntry, StaticGraphicJob, StaticGraphicOutput, UnifiedRenderer,
+    pixel_x_to_ndc, pixel_y_to_ndc,
 };
 
 /// Pair of per-job uniform bind groups for a scratch-target inner pass
@@ -439,7 +439,7 @@ impl UnifiedRenderer {
             width: scratch_a.key.width,
             height: scratch_a.key.height,
         };
-        let mut current_pipeline: Option<PipelineKind> = None;
+        let mut current_pipeline: Option<BoundPipeline> = None;
 
         for batch in &job.batches {
             let DrawBatch::Geometry {
@@ -471,16 +471,11 @@ impl UnifiedRenderer {
                 continue;
             };
             let variant = if is_opaque {
-                GeometryPipelineVariant::Opaque
+                PipelineVariant::Opaque
             } else {
-                GeometryPipelineVariant::Translucent
+                PipelineVariant::Translucent
             };
-            let desired = match pipeline {
-                GeometryPipeline::Unified => PipelineKind::Unified { variant },
-                GeometryPipeline::RoundedRect => PipelineKind::RoundedRect { variant },
-                GeometryPipeline::LineAA => PipelineKind::LineAA { variant },
-                GeometryPipeline::PathAA => PipelineKind::PathAA { variant },
-            };
+            let desired = BoundPipeline::geometry(pipeline, variant);
             if current_pipeline != Some(desired) {
                 self.bind_scratch_pass_pipeline(&mut pass, pipeline, is_opaque, uniforms);
                 pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -691,7 +686,7 @@ impl UnifiedRenderer {
             width: scratch.key.width,
             height: scratch.key.height,
         };
-        let mut current_pipeline: Option<PipelineKind> = None;
+        let mut current_pipeline: Option<BoundPipeline> = None;
 
         for batch in batches {
             let DrawBatch::Geometry {
@@ -718,16 +713,11 @@ impl UnifiedRenderer {
                 continue;
             };
             let variant = if is_opaque {
-                GeometryPipelineVariant::Opaque
+                PipelineVariant::Opaque
             } else {
-                GeometryPipelineVariant::Translucent
+                PipelineVariant::Translucent
             };
-            let desired = match pipeline {
-                GeometryPipeline::Unified => PipelineKind::Unified { variant },
-                GeometryPipeline::RoundedRect => PipelineKind::RoundedRect { variant },
-                GeometryPipeline::LineAA => PipelineKind::LineAA { variant },
-                GeometryPipeline::PathAA => PipelineKind::PathAA { variant },
-            };
+            let desired = BoundPipeline::geometry(pipeline, variant);
             if current_pipeline != Some(desired) {
                 self.bind_scratch_pass_pipeline(&mut pass, pipeline, is_opaque, uniforms);
                 pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

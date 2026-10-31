@@ -41,7 +41,7 @@ use super::scratch_textures::ScratchTexture;
 use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect, physical_clip};
 use super::upload_cache;
 use super::{
-    BackdropBlurJob, BlurOutput, BufferSource, GeometryPipelineVariant, PipelineKind,
+    BackdropBlurJob, BlurOutput, BoundPipeline, BufferSource, PipelineKind, PipelineVariant,
     ShaderEffectOutput, StaticGraphicOutput, UnifiedRenderer, pixel_x_to_ndc, pixel_y_to_ndc,
 };
 
@@ -65,7 +65,7 @@ struct FrameScratch {
 /// `state.pipeline` / `state.source` to skip redundant `set_pipeline` /
 /// `set_vertex_buffer` calls.
 struct PassDrawState {
-    pipeline: Option<PipelineKind>,
+    pipeline: Option<BoundPipeline>,
     /// Currently-bound buffer source. Also keys the index-buffer
     /// binding (audit E9): the index buffer depends only on the
     /// source (dynamic vs boundary) — unlike pipelines + vertex
@@ -188,31 +188,19 @@ struct BoundaryDraw {
     no_depth: bool,
 }
 
-fn geometry_pipeline_kind(
-    pipeline: GeometryPipeline,
-    variant: GeometryPipelineVariant,
-) -> PipelineKind {
-    match pipeline {
-        GeometryPipeline::Unified => PipelineKind::Unified { variant },
-        GeometryPipeline::RoundedRect => PipelineKind::RoundedRect { variant },
-        GeometryPipeline::LineAA => PipelineKind::LineAA { variant },
-        GeometryPipeline::PathAA => PipelineKind::PathAA { variant },
-    }
-}
-
 /// Map the per-batch (`is_opaque`, `no_depth`) flags to a
-/// [`GeometryPipelineVariant`]. `no_depth` (Phase C.1.2.5) overrides
+/// [`PipelineVariant`]. `no_depth` (Phase C.1.2.5) overrides
 /// `is_opaque`: when a batch is flagged no-depth (boundary slice
 /// replay), the depth-noop variant is always bound regardless of the
 /// per-segment opacity classification — boundary contents shouldn't
 /// write depth or be tested against it.
-fn variant_for_batch(is_opaque: bool, no_depth: bool) -> GeometryPipelineVariant {
+fn variant_for_batch(is_opaque: bool, no_depth: bool) -> PipelineVariant {
     if no_depth {
-        GeometryPipelineVariant::DepthNoop
+        PipelineVariant::DepthNoop
     } else if is_opaque {
-        GeometryPipelineVariant::Opaque
+        PipelineVariant::Opaque
     } else {
-        GeometryPipelineVariant::Translucent
+        PipelineVariant::Translucent
     }
 }
 
@@ -228,8 +216,8 @@ fn variant_for_batch(is_opaque: bool, no_depth: bool) -> GeometryPipelineVariant
 /// boundaries vanish exactly when promotion kicked in. Painter's-order
 /// visibility is preserved by dispatch position (the boundary barrier
 /// in `batch_sort`), exactly like the geometry replays.
-const fn raster_cache_composite_variant() -> GeometryPipelineVariant {
-    GeometryPipelineVariant::DepthNoop
+const fn raster_cache_composite_variant() -> PipelineVariant {
+    PipelineVariant::DepthNoop
 }
 
 /// Pipeline variant for group-blur and backdrop-blur composites
@@ -245,8 +233,8 @@ const fn raster_cache_composite_variant() -> GeometryPipelineVariant {
 /// painter-order dispatch position carries visibility, which E2's
 /// barrier-aware draw-order resolution guarantees (opaque batches
 /// never hoist across the blur's Singleton/EffectGroup barrier).
-const fn blur_composite_variant() -> GeometryPipelineVariant {
-    GeometryPipelineVariant::DepthNoop
+const fn blur_composite_variant() -> PipelineVariant {
+    PipelineVariant::DepthNoop
 }
 
 /// Above this many damage rects, collapse to the union bounding box:
@@ -1414,7 +1402,7 @@ impl UnifiedRenderer {
         // summary can report how many GPU `set_pipeline` calls the
         // dispatch state machine actually issued (vs. how many it
         // elided via the `state.pipeline` cache).
-        let mut last_pipeline: Option<PipelineKind> = None;
+        let mut last_pipeline: Option<BoundPipeline> = None;
 
         for batch in batches {
             match *batch {
@@ -1585,13 +1573,13 @@ impl UnifiedRenderer {
     ///
     /// `variant` selects between the three pipeline variants built in
     /// B.5.3 / C.1.2.5:
-    /// - [`GeometryPipelineVariant::Opaque`] (`Src` blend, depth-write
+    /// - [`PipelineVariant::Opaque`] (`Src` blend, depth-write
     ///   enabled) — participates in early-Z rejection against the
     ///   depth buffer.
-    /// - [`GeometryPipelineVariant::Translucent`] (`SrcOver` blend, no
+    /// - [`PipelineVariant::Translucent`] (`SrcOver` blend, no
     ///   depth-write) — preserves the painter's-order alpha-composite
     ///   contract while still reading depth.
-    /// - [`GeometryPipelineVariant::DepthNoop`] (alpha blend, no
+    /// - [`PipelineVariant::DepthNoop`] (alpha blend, no
     ///   depth-write, `Always` depth compare) — paints regardless of
     ///   depth. Used by the snapshot path's just-tessellated boundary
     ///   slice batches whose vertices carry `depth = 0.0`
@@ -1603,7 +1591,7 @@ impl UnifiedRenderer {
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
         pipeline: GeometryPipeline,
-        variant: GeometryPipelineVariant,
+        variant: PipelineVariant,
         uniform_override: Option<u32>,
     ) {
         let (unified_bg, line_aa_bg) = self.geometry_uniform_bind_groups(uniform_override);
@@ -1612,9 +1600,9 @@ impl UnifiedRenderer {
         match pipeline {
             GeometryPipeline::Unified => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.pipeline_opaque,
+                    PipelineVariant::Translucent => &self.pipeline,
+                    PipelineVariant::DepthNoop => &self.pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, unified_bg, &[]);
@@ -1623,9 +1611,9 @@ impl UnifiedRenderer {
             }
             GeometryPipeline::RoundedRect => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.rounded_rect_pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.rounded_rect_pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.rounded_rect_pipeline_opaque,
+                    PipelineVariant::Translucent => &self.rounded_rect_pipeline,
+                    PipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, unified_bg, &[]);
@@ -1633,9 +1621,9 @@ impl UnifiedRenderer {
             }
             GeometryPipeline::LineAA => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.line_aa_pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.line_aa_pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.line_aa_pipeline_opaque,
+                    PipelineVariant::Translucent => &self.line_aa_pipeline,
+                    PipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, line_aa_bg, &[]);
@@ -1644,9 +1632,9 @@ impl UnifiedRenderer {
             }
             GeometryPipeline::PathAA => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.path_aa_pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.path_aa_pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.path_aa_pipeline_opaque,
+                    PipelineVariant::Translucent => &self.path_aa_pipeline,
+                    PipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, unified_bg, &[]);
@@ -1671,7 +1659,7 @@ impl UnifiedRenderer {
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
         pipeline: GeometryPipeline,
-        variant: GeometryPipelineVariant,
+        variant: PipelineVariant,
         uniform_override: Option<u32>,
     ) {
         let (unified_bg, line_aa_bg) = self.geometry_uniform_bind_groups(uniform_override);
@@ -1680,9 +1668,9 @@ impl UnifiedRenderer {
         match pipeline {
             GeometryPipeline::Unified => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.pipeline_opaque,
+                    PipelineVariant::Translucent => &self.pipeline,
+                    PipelineVariant::DepthNoop => &self.pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, unified_bg, &[]);
@@ -1691,9 +1679,9 @@ impl UnifiedRenderer {
             }
             GeometryPipeline::RoundedRect => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.rounded_rect_pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.rounded_rect_pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.rounded_rect_pipeline_opaque,
+                    PipelineVariant::Translucent => &self.rounded_rect_pipeline,
+                    PipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, unified_bg, &[]);
@@ -1702,9 +1690,9 @@ impl UnifiedRenderer {
             }
             GeometryPipeline::LineAA => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.line_aa_pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.line_aa_pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.line_aa_pipeline_opaque,
+                    PipelineVariant::Translucent => &self.line_aa_pipeline,
+                    PipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, line_aa_bg, &[]);
@@ -1713,9 +1701,9 @@ impl UnifiedRenderer {
             }
             GeometryPipeline::PathAA => {
                 let pipeline = match variant {
-                    GeometryPipelineVariant::Opaque => &self.path_aa_pipeline_opaque,
-                    GeometryPipelineVariant::Translucent => &self.path_aa_pipeline,
-                    GeometryPipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
+                    PipelineVariant::Opaque => &self.path_aa_pipeline_opaque,
+                    PipelineVariant::Translucent => &self.path_aa_pipeline,
+                    PipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, unified_bg, &[]);
@@ -1755,7 +1743,7 @@ impl UnifiedRenderer {
         index_range: std::ops::Range<u32>,
     ) {
         let variant = variant_for_batch(is_opaque, no_depth);
-        let desired = geometry_pipeline_kind(pipeline, variant);
+        let desired = BoundPipeline::geometry(pipeline, variant);
         // As in `dispatch_boundary_geometry`: a change of uniform
         // override alone forces a rebind, because the rebind is what
         // sets the slot-0 bind group.
@@ -1799,7 +1787,7 @@ impl UnifiedRenderer {
         draw: BoundaryDraw,
     ) {
         let variant = variant_for_batch(draw.is_opaque, draw.no_depth);
-        let desired = geometry_pipeline_kind(pipeline, variant);
+        let desired = BoundPipeline::geometry(pipeline, variant);
         // A pipeline rebind always implies fresh uniform bind groups
         // (the rebind path calls `set_bind_group` on slot 0). So a
         // change in `uniform_override` only forces a rebind on its own
@@ -1859,7 +1847,10 @@ impl UnifiedRenderer {
         render_pass.set_pipeline(self.blur_composite_pipeline_for_variant());
         render_pass.set_bind_group(0, &composite.uniform_bind_group, &[]);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
-        state.pipeline = Some(PipelineKind::Composite);
+        state.pipeline = Some(BoundPipeline {
+            kind: PipelineKind::BlurComposite,
+            variant: blur_composite_variant(),
+        });
         let mut draws: u64 = 0;
         Self::run_for_scissors(scissors, scissor, |scissor| {
             render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
@@ -1894,14 +1885,17 @@ impl UnifiedRenderer {
         job: &super::boundary_raster_cache::RasterComposeJob,
     ) {
         let pipeline = match raster_cache_composite_variant() {
-            GeometryPipelineVariant::DepthNoop => &self.static_graphic_pipeline_no_depth,
-            GeometryPipelineVariant::Translucent => &self.static_graphic_pipeline,
-            GeometryPipelineVariant::Opaque => &self.static_graphic_pipeline_opaque,
+            PipelineVariant::DepthNoop => &self.static_graphic_pipeline_no_depth,
+            PipelineVariant::Translucent => &self.static_graphic_pipeline,
+            PipelineVariant::Opaque => &self.static_graphic_pipeline_opaque,
         };
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, &job.uniform_bind_group, &[]);
         render_pass.set_bind_group(1, job.texture_bind_group.as_ref(), &[]);
-        state.pipeline = Some(PipelineKind::Composite);
+        state.pipeline = Some(BoundPipeline {
+            kind: PipelineKind::StaticGraphic,
+            variant: raster_cache_composite_variant(),
+        });
         let mut draws: u64 = 0;
         Self::run_for_scissors(scissors, scissor, |scissor| {
             render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
@@ -1922,7 +1916,10 @@ impl UnifiedRenderer {
         render_pass.set_pipeline(&self.static_graphic_pipeline);
         render_pass.set_bind_group(0, &composite.uniform_bind_group, &[]);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
-        state.pipeline = Some(PipelineKind::Composite);
+        state.pipeline = Some(BoundPipeline {
+            kind: PipelineKind::StaticGraphic,
+            variant: PipelineVariant::Translucent,
+        });
         let mut draws: u64 = 0;
         Self::run_for_scissors(scissors, scissor, |scissor| {
             render_pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
@@ -2201,10 +2198,8 @@ impl UnifiedRenderer {
     /// boundaries (audit D5).
     fn blur_composite_pipeline_for_variant(&self) -> &wgpu::RenderPipeline {
         match blur_composite_variant() {
-            GeometryPipelineVariant::DepthNoop => &self.composite_pipeline_no_depth,
-            GeometryPipelineVariant::Translucent | GeometryPipelineVariant::Opaque => {
-                &self.composite_pipeline
-            }
+            PipelineVariant::DepthNoop => &self.composite_pipeline_no_depth,
+            PipelineVariant::Translucent | PipelineVariant::Opaque => &self.composite_pipeline,
         }
     }
 
@@ -2270,6 +2265,9 @@ impl UnifiedRenderer {
         // So does the entry of a population whose encoder the device
         // rejected, though its copies were recorded.
         self.drop_boundary_entries_after_a_gpu_error();
+        // A user pipeline that was pending may have landed since the last
+        // frame.
+        self.poll_pending_user_pipelines();
         self.update_viewport_uniforms(viewport);
         {
             // Atlas preparation may mutate the atlas (clear /
@@ -3023,12 +3021,14 @@ mod tests {
         // (regardless of pipeline churn, which PassDrawState tracks
         // separately) must not.
         state.source = Some(BufferSource::Dynamic);
-        state.pipeline = Some(PipelineKind::Unified {
-            variant: GeometryPipelineVariant::Opaque,
+        state.pipeline = Some(BoundPipeline {
+            kind: PipelineKind::Unified,
+            variant: PipelineVariant::Opaque,
         });
         assert!(!state.needs_index_rebind(BufferSource::Dynamic));
-        state.pipeline = Some(PipelineKind::RoundedRect {
-            variant: GeometryPipelineVariant::Translucent,
+        state.pipeline = Some(BoundPipeline {
+            kind: PipelineKind::RoundedRect,
+            variant: PipelineVariant::Translucent,
         });
         assert!(
             !state.needs_index_rebind(BufferSource::Dynamic),
@@ -3072,10 +3072,7 @@ mod tests {
     /// `kui-test/tests/pixels.rs::promoted_boundary_raster_composite_paints_over_opaque_content`).
     #[test]
     fn raster_cache_composites_select_the_depth_noop_variant() {
-        assert_eq!(
-            raster_cache_composite_variant(),
-            GeometryPipelineVariant::DepthNoop,
-        );
+        assert_eq!(raster_cache_composite_variant(), PipelineVariant::DepthNoop);
     }
 
     /// Audit E3 pin: group-blur and backdrop-blur composite quads must
@@ -3089,7 +3086,7 @@ mod tests {
     /// `kui-test/tests/pixels.rs::blur_group_composites_over_opaque_content`).
     #[test]
     fn blur_composites_select_the_depth_noop_variant() {
-        assert_eq!(blur_composite_variant(), GeometryPipelineVariant::DepthNoop);
+        assert_eq!(blur_composite_variant(), PipelineVariant::DepthNoop);
     }
 
     /// Companion pin: boundary-slice geometry replays (the `no_depth`
@@ -3099,13 +3096,10 @@ mod tests {
     /// promotion edge.
     #[test]
     fn no_depth_batches_select_the_depth_noop_variant() {
-        assert_eq!(
-            variant_for_batch(false, true),
-            GeometryPipelineVariant::DepthNoop,
-        );
+        assert_eq!(variant_for_batch(false, true), PipelineVariant::DepthNoop);
         assert_eq!(
             variant_for_batch(true, true),
-            GeometryPipelineVariant::DepthNoop,
+            PipelineVariant::DepthNoop,
             "no_depth must override the opacity classification",
         );
     }

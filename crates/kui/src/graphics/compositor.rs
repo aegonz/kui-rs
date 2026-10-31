@@ -120,6 +120,12 @@ impl Compositor {
             snapshot.layer_root.as_ref(),
         );
 
+        damage_after_skipped_primitive(
+            &mut self.damage,
+            &mut self.primitive_damage,
+            self.surface.take_skipped_primitive(),
+            snapshot.viewport,
+        );
         update_damage_for_frame(
             &mut self.damage,
             &mut self.layer_damage,
@@ -221,6 +227,11 @@ impl Compositor {
     pub fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason) {
         self.damage.mark_full_with_reason(size, reason);
         self.primitive_damage.invalidate();
+    }
+
+    /// Install the window's Paint-frame request on the renderer.
+    pub(crate) fn set_repaint(&mut self, repaint: crate::render::Repaint) {
+        self.surface.set_repaint(repaint);
     }
 
     /// Apply a requested present mode. It is a no-op if the surface's mode
@@ -334,6 +345,22 @@ fn frame_disposition(
         Some(reason) => FrameDisposition::Skip(reason),
         None if damage.is_empty() => FrameDisposition::Skip(SkipReason::EmptyDamage),
         None => FrameDisposition::Render,
+    }
+}
+
+/// The frame after one that skipped a primitive (its pipeline or glyph was
+/// not ready) is drawn in full. The repaint that follows the missing piece
+/// carries no damage of its own, and would otherwise be skipped as empty
+/// (V1-D14).
+fn damage_after_skipped_primitive(
+    damage: &mut DamageRegion,
+    primitive_damage: &mut PrimitiveDamageTracker,
+    skipped: bool,
+    viewport: Size,
+) {
+    if skipped {
+        damage.mark_full_with_reason(viewport, FullDamageReason::Surface);
+        primitive_damage.invalidate();
     }
 }
 
@@ -1068,5 +1095,25 @@ mod tests {
                 "{reason:?}"
             );
         }
+    }
+
+    /// After a frame that skipped a primitive, a frame with no other damage
+    /// renders in full instead of being skipped as empty.
+    #[test]
+    fn a_skipped_primitive_makes_the_next_frame_render_in_full() {
+        let size = Size::new(200.0, 100.0);
+        let mut damage = DamageRegion::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+        damage_after_skipped_primitive(&mut damage, &mut primitive_damage, false, size);
+        assert!(matches!(
+            frame_disposition(&damage, None),
+            FrameDisposition::Skip(SkipReason::EmptyDamage)
+        ));
+        damage_after_skipped_primitive(&mut damage, &mut primitive_damage, true, size);
+        assert!(damage.is_full_damage());
+        assert!(matches!(
+            frame_disposition(&damage, None),
+            FrameDisposition::Render
+        ));
     }
 }
