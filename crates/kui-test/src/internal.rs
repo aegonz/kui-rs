@@ -27,7 +27,7 @@ use tokio::runtime::Runtime;
 pub(crate) struct TestRuntime {
     pub(crate) runtime: Runtime,
     /// The window's wake slot, handed to the container's scheduler. The
-    /// harness pumps frames itself and does not read it.
+    /// frame loop reads it as a window task does; the legacy pump does not.
     pub(crate) wake: Arc<kui::app::wake::WakeSlot>,
 }
 
@@ -48,8 +48,9 @@ impl TestRuntime {
 /// Monotonic synthetic-timestamp generator used to stamp dispatched
 /// `InputEvent`s deterministically.
 ///
-/// Each call to [`Self::next`] advances the instant by 16 ms (one nominal
-/// frame at 60 Hz) and the tick by 1.
+/// [`Self::next`] (the legacy pump) advances the instant by 16 ms and the
+/// tick by 1; [`Self::next_at`] (the frame loop) stamps the loop clock's
+/// reading and advances the tick.
 pub(crate) struct TimestampCursor {
     next_instant: Instant,
     next_tick: u64,
@@ -70,6 +71,17 @@ impl TimestampCursor {
             tick: self.next_tick,
         };
         self.next_instant += Duration::from_millis(16);
+        self.next_tick += 1;
+        ts
+    }
+
+    /// The next timestamp at `instant` (the frame loop's clock). The tick
+    /// still counts events; the legacy cursor does not move.
+    pub(crate) fn next_at(&mut self, instant: Instant) -> EventTimestamp {
+        let ts = EventTimestamp {
+            instant,
+            tick: self.next_tick,
+        };
         self.next_tick += 1;
         ts
     }

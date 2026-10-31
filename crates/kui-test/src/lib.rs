@@ -64,3 +64,7 @@ pub use crate::harness::{
 pub use crate::query::{ElementHandle, Query};
 pub use crate::snapshot::PrimitiveSnapshot;
 pub use crate::state::DirtyObserver;
+/// The display link a frame-loop harness runs (`HarnessBuilder::link`).
+pub use kui::app::testing::HeadlessLink;
+/// A scripted link's misbehaviour (`HeadlessLink::Script`).
+pub use kui_frame::LinkScript;

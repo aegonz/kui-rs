@@ -965,7 +965,9 @@ impl CanonicalFrame {
 /// that is a frame with nothing to apply.
 pub fn pumped_frame(h: &mut Harness) -> CanonicalFrame {
     let measurer = measurer_of(h);
-    let drawn = h.pump_with(|recorded| Drawn::from_recorded(recorded, &measurer));
+    let drawn = h
+        .pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
+        .expect("the legacy pump renders on every pump");
     CanonicalFrame::new(&drawn, h)
 }
 
@@ -1259,12 +1261,15 @@ impl Driven {
         // measuring of it: keep them off from the end of the render (where
         // `inspect` runs) to the end of the damage check.
         let checks = incremental_oracle::recompute_on_hit();
-        let (drawn, region) = self.harness.pump_with(|recorded| {
-            incremental_oracle::set_recompute_on_hit(false);
-            let drawn = Drawn::from_recorded(recorded, measurer);
-            let region = damage.diff(recorded, viewport);
-            (drawn, region)
-        });
+        let (drawn, region) = self
+            .harness
+            .pump_with(|recorded| {
+                incremental_oracle::set_recompute_on_hit(false);
+                let drawn = Drawn::from_recorded(recorded, measurer);
+                let region = damage.diff(recorded, viewport);
+                (drawn, region)
+            })
+            .expect("the legacy pump renders on every pump");
         let window = Rect::from_xywh(0.0, 0.0, viewport.width, viewport.height);
         let full_window = incremental_oracle::uncovered(window, &region).is_empty();
         self.full_damage_frames += u64::from(full_window);
