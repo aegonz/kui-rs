@@ -3329,17 +3329,17 @@ fn boundary_population_is_charged_the_time_the_frame_already_spent() {
 /// the stage start can exhaust this budget, so no machine load decides a
 /// test that uses the pair.
 fn a_render_stage_long_past_its_budget() -> (std::time::Duration, std::time::Instant) {
-    let taken = std::time::Instant::now()
+    let stage_started = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_mins(1))
         .expect("the monotonic clock is past a minute");
-    (std::time::Duration::from_secs(10), taken)
+    (std::time::Duration::from_secs(10), stage_started)
 }
 
-/// PF-15: r(T) runs from the instant the render thread took the frame, not
-/// from the renderer's own frame start. Damage diffing, the encoder and the
-/// retained frame's preparation come before that start, so a frame that
-/// spent its budget on them populates nothing. The start it was handed
-/// bounds that frame only.
+/// PF-15: r(T) runs from the render stage start the render thread hands
+/// over (the end of its selection less the check), not from the renderer's
+/// own frame start. Damage diffing, the encoder and the retained frame's
+/// preparation come before that start, so a frame that spent its budget on
+/// them populates nothing. The start it was handed bounds that frame only.
 #[test]
 fn a_frame_whose_render_stage_already_spent_the_budget_populates_nothing() {
     let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
@@ -3350,9 +3350,9 @@ fn a_frame_whose_render_stage_already_spent_the_budget_populates_nothing() {
     let (primitives, slice) = rect_boundary();
     let viewport = Size::new(200.0, 100.0);
     let (texture, view) = scissor_test_target(&fixture, 200, 100);
-    let (budget, taken) = a_render_stage_long_past_its_budget();
+    let (budget, stage_started) = a_render_stage_long_past_its_budget();
 
-    renderer.begin_render_stage(budget, Some(taken));
+    renderer.begin_render_stage(budget, Some(stage_started));
     render_scissor_test_frame(
         &fixture,
         &mut renderer,
@@ -3366,7 +3366,7 @@ fn a_frame_whose_render_stage_already_spent_the_budget_populates_nothing() {
         !renderer
             .boundary_geometry_cache
             .contains_key(&slice.boundary_id),
-        "the frame was taken a minute ago: its budget is spent, however late its encode began"
+        "the render stage began a minute ago: its budget is spent, however late its encode began"
     );
 
     // The next frame is handed no start, as an offscreen render is: its
@@ -3401,9 +3401,9 @@ fn a_skipped_frame_takes_its_render_stage_start_with_it() {
     let (primitives, slice) = rect_boundary();
     let viewport = Size::new(200.0, 100.0);
     let (texture, view) = scissor_test_target(&fixture, 200, 100);
-    let (budget, taken) = a_render_stage_long_past_its_budget();
+    let (budget, stage_started) = a_render_stage_long_past_its_budget();
 
-    renderer.begin_render_stage(budget, Some(taken));
+    renderer.begin_render_stage(budget, Some(stage_started));
     renderer.note_skipped_frame(&[]);
     render_scissor_test_frame(
         &fixture,

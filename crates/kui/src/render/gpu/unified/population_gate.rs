@@ -20,13 +20,16 @@
 //! populations cannot teach the gate to admit nothing (PF-19).
 //!
 //! The budget is the frame's render-stage budget r(T), and its clock runs
-//! from the start of that stage. In a window that is the instant the render
-//! thread took the frame, the same instant its render cost r starts at: the
-//! damage diff, the encoder and the retained frame's preparation follow the
-//! take and precede the renderer, and they are render-stage work. The
-//! compositor hands the instant over with the budget
-//! ([`PopulationGate::begin_stage`]). A renderer nobody hands one to, such
-//! as an offscreen one, starts the clock at its own frame start.
+//! from the start of that stage. In a window that is the end of the render
+//! thread's selection less its check's own time
+//! ([`FrameSnapshot::render_started_at`](crate::render::FrameSnapshot::render_started_at)),
+//! the same instant its render cost r starts at: the damage diff, the
+//! encoder and the retained frame's preparation precede the renderer and
+//! are render-stage work, so they count, and the render loop's wait for a
+//! drawable before the end of its selection does not. The compositor hands
+//! the instant over with the budget ([`PopulationGate::begin_stage`]). A
+//! renderer nobody hands one to, such as an offscreen one, starts the clock
+//! at its own frame start.
 
 use std::time::{Duration, Instant};
 
@@ -1225,18 +1228,19 @@ mod tests {
         );
     }
 
-    /// PF-15: the render stage begins when the render thread takes the
-    /// frame, and r(T) runs from there. Damage diffing, the encoder and the
-    /// retained frame's preparation come before the renderer's own frame
-    /// start, so a clock started there forgives them.
+    /// PF-15: the render stage begins at the stage start the render thread
+    /// hands over, before the renderer's own frame start, and r(T) runs
+    /// from there. Damage diffing, the encoder and the retained frame's
+    /// preparation come before the renderer's frame start, so a clock
+    /// started there forgives them.
     #[test]
     fn a_frame_whose_render_prefix_spent_the_budget_admits_nothing() {
         let mut gate = gate();
         let budget = budget_at_120_hz();
-        let taken = Instant::now();
+        let stage_started = Instant::now();
         // The frame spent its whole 2 ms before the renderer began.
-        let encode_started = taken + budget;
-        gate.begin_stage(budget, Some(taken));
+        let encode_started = stage_started + budget;
+        gate.begin_stage(budget, Some(stage_started));
         gate.begin_frame(|| encode_started);
 
         // A slice reached 10 us into the encode.
@@ -1255,8 +1259,8 @@ mod tests {
         gate.begin_frame(|| unreachable!("the render stage start is the frame's clock"));
     }
 
-    /// An offscreen renderer has no render thread and no take: its budget
-    /// runs from its own frame start.
+    /// An offscreen renderer has no render thread to hand it a stage start:
+    /// its budget runs from its own frame start.
     #[test]
     fn a_frame_with_no_stage_start_runs_from_its_own_start() {
         let mut gate = gate();
@@ -1272,14 +1276,14 @@ mod tests {
     #[test]
     fn a_stage_start_bounds_one_frame_only() {
         let mut gate = gate();
-        let taken = Instant::now();
-        gate.begin_stage(budget_at_120_hz(), Some(taken));
+        let stage_started = Instant::now();
+        gate.begin_stage(budget_at_120_hz(), Some(stage_started));
         gate.begin_frame(|| unreachable!("the first frame has a stage start"));
 
         // The next frame was handed none, and nothing ended the first (an
         // offscreen caller need not finalize its frames): the old instant
         // must not bound it.
-        let own_start = taken + Duration::from_secs(1);
+        let own_start = stage_started + Duration::from_secs(1);
         gate.begin_frame(|| own_start);
         assert_eq!(gate.elapsed(own_start), Duration::ZERO);
     }
@@ -1289,11 +1293,11 @@ mod tests {
     #[test]
     fn end_frame_drops_a_stage_start_no_frame_used() {
         let mut gate = gate();
-        let taken = Instant::now();
-        gate.begin_stage(budget_at_120_hz(), Some(taken));
+        let stage_started = Instant::now();
+        gate.begin_stage(budget_at_120_hz(), Some(stage_started));
         gate.end_frame();
 
-        let own_start = taken + Duration::from_secs(1);
+        let own_start = stage_started + Duration::from_secs(1);
         gate.begin_frame(|| own_start);
         assert_eq!(gate.elapsed(own_start), Duration::ZERO);
     }
