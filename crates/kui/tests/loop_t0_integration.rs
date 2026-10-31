@@ -4680,6 +4680,7 @@ fn a_fitting_render_deferral_rearms_one_frame() {
         "the pointer frame and the re-armed one: {frames:?}"
     );
     assert_one_per_slot(&frames);
+    assert_eq!(frames[1].slot, frames[0].slot + 1, "{frames:?}");
     assert_eq!(run.presented_count(), presented + 2);
     run.steps(40);
     assert_eq!(
