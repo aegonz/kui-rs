@@ -1048,10 +1048,11 @@ impl WindowTask {
         // A clean step reports no `Completed`: kui-frame counts it as
         // published, so it keeps its slot and cannot spin (decision 6).
         if let StepOutcome::Published { frame_id, ui } = outcome {
-            // Decision 1: r is measured from the take once a frame was
-            // submitted; g is the render thread's GPU cost sample (G-time,
-            // `gpu_stage_cost`); h and a are in kui-frame's latch reserve
-            // (latch_reserve, rule R1).
+            // Decision 1: r is the render thread's check plus its time from
+            // the end of the selection to the present call's return, noted
+            // once a frame was submitted; g is the render thread's GPU cost
+            // sample (G-time, `gpu_stage_cost`); h and a are in kui-frame's
+            // latch reserve (latch_reserve, rule R1).
             let budgets = self.scheduler.budgets();
             self.scheduler.observe(SchedulerEvent::StageCosts {
                 u: ui,
