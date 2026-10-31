@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 
 use kui::DirtyRegistry;
 use kui::component::{
-    BuildContext, DirtyFlags, Element, EventContext, EventHandler, EventOutcome, InputEvent,
-    LayoutCtx, Lifecycle, View,
+    BuildContext, DirtyFlags, Element, EventContext, EventHandler, EventInvalidation, EventOutcome,
+    InputEvent, LayoutCtx, Lifecycle, PointerGestureEvent, View,
 };
 use kui::frame::{Activity, ControlFlow, Lane};
+use kui::input::{CursorStyle, MouseButton};
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size};
 use kui::lifecycle::{LifecycleContext, MountContext};
@@ -29,6 +30,8 @@ pub const MIN_VISIBLE: usize = 80;
 pub const MAX_VISIBLE: usize = 2_000;
 const MIN_PRICE_SCALE_MILLI: u64 = 100;
 const MAX_PRICE_SCALE_MILLI: u64 = 10_000;
+/// Points of axis drag that scale the price range by e.
+pub const AXIS_DRAG_POINTS: f32 = 100.0;
 
 /// Zoom, pan and price scale, shared by the charts that link them.
 #[derive(Debug)]
@@ -97,6 +100,15 @@ impl ChartView {
                 let next = (milli as f64 * factor).round().max(0.0) as u64;
                 Some(next.clamp(MIN_PRICE_SCALE_MILLI, MAX_PRICE_SCALE_MILLI))
             });
+    }
+
+    /// Set the price range's scale, within 0.1x and 10x.
+    pub fn set_price_scale(&self, scale: f64) {
+        let milli = (scale * 1_000.0).round().max(0.0) as u64;
+        self.price_scale_milli.store(
+            milli.clamp(MIN_PRICE_SCALE_MILLI, MAX_PRICE_SCALE_MILLI),
+            Ordering::Release,
+        );
     }
 
     /// Back to the newest bar at scale 1.
@@ -190,6 +202,8 @@ impl View for DenseChart {
             slot_width: AtomicU32::new(1.0_f32.to_bits()),
             registry: None,
             crosshair: None,
+            gesture: None,
+            axis_drag: None,
             forming_wake: None,
             dirty: DirtyFlags::needs_rebuild(),
         }
@@ -234,6 +248,24 @@ struct DenseSections {
     drawings: SectionCache,
 }
 
+/// A pan or pinch in progress.
+#[derive(Clone, Copy, Debug)]
+struct Gesture {
+    /// Visible bars when it started.
+    base_visible: f64,
+    /// Product of `1 + scale_delta` so far.
+    scale: f64,
+    /// Bars of pan not yet applied.
+    pan_residual: f32,
+}
+
+/// A price-axis drag in progress.
+#[derive(Clone, Copy, Debug)]
+struct AxisDrag {
+    start_y: f32,
+    start_scale: f64,
+}
+
 /// Element of [`DenseChart`].
 pub struct DenseChartElement {
     id: ElementId,
@@ -249,6 +281,8 @@ pub struct DenseChartElement {
     slot_width: AtomicU32,
     registry: Option<Arc<DirtyRegistry>>,
     crosshair: Option<Point>,
+    gesture: Option<Gesture>,
+    axis_drag: Option<AxisDrag>,
     forming_wake: Option<FrameRegistration>,
     dirty: DirtyFlags,
 }
@@ -284,6 +318,42 @@ impl DenseChartElement {
         } else if !self.at_oldest.swap(true, Ordering::AcqRel) {
             self.data.request_backfill();
         }
+    }
+
+    fn gesture_start(&self) -> Gesture {
+        Gesture {
+            base_visible: self.view.visible() as f64,
+            scale: 1.0,
+            pan_residual: 0.0,
+        }
+    }
+
+    /// Pan by `points`, in whole bars of the last paint's width, within the
+    /// newest bar and the oldest resident bar.
+    fn pan(&mut self, points: f32) {
+        let slot = f32::from_bits(self.slot_width.load(Ordering::Acquire)).max(1e-3);
+        let start = self.gesture_start();
+        let gesture = self.gesture.get_or_insert(start);
+        gesture.pan_residual += points / slot;
+        let whole = gesture.pan_residual.trunc();
+        gesture.pan_residual -= whole;
+        self.view.pan_by(whole as i64);
+        let oldest = self.data.resident().saturating_sub(self.view.visible());
+        if self.view.pan_bars() > oldest {
+            self.view.set_pan_bars(oldest);
+        }
+    }
+
+    fn pinch(&mut self, scale_delta: f32) {
+        let start = self.gesture_start();
+        let gesture = self.gesture.get_or_insert(start);
+        gesture.scale *= 1.0 + f64::from(scale_delta);
+        let visible = (gesture.base_visible / gesture.scale.max(1e-6)).round();
+        self.view.set_visible(visible as usize);
+    }
+
+    fn on_axis(bounds: Rect, x: f32) -> bool {
+        x - bounds.origin.x > paint::plot_area(bounds.size).right()
     }
 
     /// Paint `model`; the text runs it emitted.
@@ -387,11 +457,29 @@ impl Element for DenseChartElement {
         bump(&self.counters.text_runs, texts);
     }
 
+    fn cursor_style_at(&self, local_pos: Point, bounds: Rect) -> Option<CursorStyle> {
+        let plot = paint::plot_area(bounds.size);
+        if local_pos.x > plot.right() {
+            Some(CursorStyle::ResizeNorthSouth)
+        } else if paint::near_drawing(paint::price_pane(bounds.size), local_pos) {
+            Some(CursorStyle::Grab)
+        } else if plot.contains(local_pos) {
+            Some(CursorStyle::Crosshair)
+        } else {
+            None
+        }
+    }
+
     fn element_id(&self) -> ElementId {
         self.id
     }
 
     fn participates_in_hit_testing(&self) -> bool {
+        true
+    }
+
+    /// The pan and pinch channel hit-tests pointer-signal targets only.
+    fn participates_in_pointer_signals(&self) -> bool {
         true
     }
 
@@ -421,10 +509,45 @@ impl Element for DenseChartElement {
 }
 
 impl EventHandler for DenseChartElement {
-    fn on_event(&mut self, event: &InputEvent, _ctx: &EventContext, bounds: Rect) -> EventOutcome {
+    fn on_event(&mut self, event: &InputEvent, ctx: &EventContext, bounds: Rect) -> EventOutcome {
         match event {
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x,
+                y,
+                ..
+            } if Self::on_axis(bounds, *x) => {
+                self.axis_drag = Some(AxisDrag {
+                    start_y: *y,
+                    start_scale: self.view.price_scale(),
+                });
+                self.crosshair = None;
+                self.input_clones();
+                EventOutcome::capture_current(ctx).with_invalidation(EventInvalidation::PAINT)
+            }
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+                ..
+            } if self.axis_drag.is_some() => {
+                self.axis_drag = None;
+                self.input_clones();
+                EventOutcome::release().with_invalidation(EventInvalidation::PAINT)
+            }
+            // The host also ends a capture without a release (a window blur),
+            // and a drag that outlived it would scale the range on hover.
+            InputEvent::PointerCaptureLost { .. } => {
+                self.axis_drag = None;
+                EventOutcome::handled()
+            }
             InputEvent::MouseMoved { x, y, .. } => {
-                self.crosshair = Some(Point::new(x - bounds.origin.x, y - bounds.origin.y));
+                if let Some(drag) = self.axis_drag {
+                    let factor = f64::from((*y - drag.start_y) / AXIS_DRAG_POINTS).exp();
+                    self.view.set_price_scale(drag.start_scale * factor);
+                } else {
+                    self.crosshair = Some(Point::new(x - bounds.origin.x, y - bounds.origin.y));
+                }
                 self.input_clones();
                 EventOutcome::redraw()
             }
@@ -434,6 +557,29 @@ impl EventHandler for DenseChartElement {
             }
             _ => EventOutcome::ignored(),
         }
+    }
+
+    fn on_pointer_gesture(&mut self, event: &PointerGestureEvent, _bounds: Rect) -> EventOutcome {
+        match event {
+            PointerGestureEvent::PanZoomStart { .. } => self.gesture = Some(self.gesture_start()),
+            PointerGestureEvent::PanZoomUpdate {
+                pan_delta,
+                scale_delta,
+                ..
+            } => {
+                if *scale_delta != 0.0 {
+                    self.pinch(*scale_delta);
+                }
+                if pan_delta.0 != 0.0 {
+                    self.pan(pan_delta.0);
+                }
+            }
+            PointerGestureEvent::PanZoomEnd { .. } | PointerGestureEvent::PanZoomCancel { .. } => {
+                self.gesture = None;
+            }
+        }
+        self.input_clones();
+        EventOutcome::redraw()
     }
 }
 
@@ -462,13 +608,16 @@ impl Lifecycle for DenseChartElement {
 #[cfg(test)]
 mod tests {
     use kui::DirtyRegistry;
+    use kui::component::{EventTimestamp, PointerGestureEvent};
     use kui::environment::Environment;
+    use kui::input::CursorStyle;
     use kui_test::Harness;
 
     use super::*;
+    use crate::dense::RESIDENT_BARS;
     use crate::dense::feed::DenseFeed;
     use crate::dense::paint::OUTPUTS_PER_BAR;
-    use crate::probe::move_pointer;
+    use crate::probe::{gesture, move_pointer, press_at};
     use crate::weights::ReplicaWeights;
     use crate::workload::read;
 
@@ -765,5 +914,179 @@ mod tests {
             1,
             "the new source was never asked"
         );
+    }
+
+    fn linked(view: &Arc<ChartView>) -> (DenseChart, Arc<WorkloadCounters>) {
+        let counters = Arc::new(WorkloadCounters::default());
+        let feed = DenseFeed::new(&ReplicaWeights::default(), Arc::clone(&counters));
+        let chart = DenseChart::new(
+            feed as Arc<dyn ChartData>,
+            Arc::clone(view),
+            Arc::clone(&counters),
+            12,
+        );
+        (chart, counters)
+    }
+
+    fn update(harness: &mut Harness, pan: f32, scale: f32) {
+        gesture(
+            harness,
+            PointerGestureEvent::PanZoomUpdate {
+                pan_delta: (pan, 0.0),
+                scale_delta: scale,
+                x: 300.0,
+                y: 200.0,
+                timestamp: EventTimestamp::now(),
+            },
+        );
+    }
+
+    fn start(harness: &mut Harness) {
+        gesture(
+            harness,
+            PointerGestureEvent::PanZoomStart {
+                x: 300.0,
+                y: 200.0,
+                timestamp: EventTimestamp::now(),
+            },
+        );
+    }
+
+    fn end(harness: &mut Harness) {
+        gesture(
+            harness,
+            PointerGestureEvent::PanZoomEnd {
+                x: 300.0,
+                y: 200.0,
+                timestamp: EventTimestamp::now(),
+            },
+        );
+    }
+
+    #[test]
+    fn a_pan_moves_the_linked_view_by_whole_bars() {
+        let view = ChartView::new(500);
+        let (chart, counters) = linked(&view);
+        let mut harness = harness(chart);
+        start(&mut harness);
+        update(&mut harness, 84.0, 0.0);
+        assert_eq!(view.pan_bars(), 80, "84 pt at 520 pt over 500 bars");
+        update(&mut harness, -168.0, 0.0);
+        assert_eq!(view.pan_bars(), 0, "the newest bar stops a pan back");
+        end(&mut harness);
+        assert_eq!(read(&counters.input_events), 4, "every phase clones");
+    }
+
+    #[test]
+    fn a_pan_carries_its_fraction_of_a_bar() {
+        let view = ChartView::new(500);
+        let (chart, _) = linked(&view);
+        let mut harness = harness(chart);
+        start(&mut harness);
+        update(&mut harness, 0.78, 0.0);
+        assert_eq!(view.pan_bars(), 0, "three quarters of a 1.04 pt bar");
+        update(&mut harness, 0.78, 0.0);
+        assert_eq!(view.pan_bars(), 1, "the two fractions make a whole bar");
+        end(&mut harness);
+    }
+
+    #[test]
+    fn a_pan_stops_at_the_oldest_resident_bar() {
+        let view = ChartView::new(500);
+        let (chart, _) = linked(&view);
+        let mut harness = harness(chart);
+        start(&mut harness);
+        update(&mut harness, 10_000.0, 0.0);
+        assert_eq!(view.pan_bars(), RESIDENT_BARS - 500);
+        end(&mut harness);
+    }
+
+    #[test]
+    fn a_pinch_out_and_back_returns_to_its_zoom() {
+        let view = ChartView::new(80);
+        let (chart, _) = linked(&view);
+        let mut harness = harness(chart);
+        start(&mut harness);
+        let out = ((1.0_f64 / 25.0).powf(1.0 / 60.0) - 1.0) as f32;
+        for _ in 0..60 {
+            update(&mut harness, 0.0, out);
+        }
+        assert_eq!(view.visible(), 2_000);
+        let back = (25.0_f64.powf(1.0 / 60.0) - 1.0) as f32;
+        for _ in 0..60 {
+            update(&mut harness, 0.0, back);
+        }
+        assert_eq!(view.visible(), 80);
+        end(&mut harness);
+    }
+
+    #[test]
+    fn dragging_the_price_axis_scales_the_range_until_release() {
+        let view = ChartView::new(500);
+        let (chart, counters) = linked(&view);
+        let mut harness = harness(chart);
+        press_at(&mut harness, true, 580.0, 100.0);
+        assert!(
+            harness.container().interaction_state().captured().is_some(),
+            "the press on the axis captures the pointer"
+        );
+        move_pointer(&mut harness, 580.0, 200.0);
+        assert!(
+            (view.price_scale() - std::f64::consts::E).abs() < 0.01,
+            "100 pt down widens the range by e: {}",
+            view.price_scale()
+        );
+        press_at(&mut harness, false, 580.0, 200.0);
+        assert_eq!(
+            harness.container().interaction_state().captured(),
+            None,
+            "the release ends the capture"
+        );
+        move_pointer(&mut harness, 580.0, 300.0);
+        assert!((view.price_scale() - std::f64::consts::E).abs() < 0.01);
+        assert_eq!(read(&counters.input_events), 4);
+    }
+
+    #[test]
+    fn losing_the_capture_ends_the_axis_drag() {
+        let view = ChartView::new(500);
+        let (chart, _) = linked(&view);
+        let mut harness = harness(chart);
+        press_at(&mut harness, true, 580.0, 100.0);
+        let _ = harness
+            .container_mut()
+            .handle_input_outcome(InputEvent::WindowFocusLost {
+                timestamp: EventTimestamp::now(),
+            });
+        move_pointer(&mut harness, 580.0, 200.0);
+        assert!(
+            (view.price_scale() - 1.0).abs() < 1e-9,
+            "a hover after the blur took the capture scales nothing: {}",
+            view.price_scale()
+        );
+    }
+
+    #[test]
+    fn the_cursor_names_the_axis_a_drawing_and_the_plot() {
+        let (chart, _feed, _) = chart();
+        let mut harness = harness(chart);
+        let size = Size::new(600.0, 450.0);
+        let (from, to) = paint::drawing_segment(paint::price_pane(size), 3);
+        let plot = paint::plot_area(size);
+        for (at, expected) in [
+            (Point::new(580.0, 100.0), CursorStyle::ResizeNorthSouth),
+            (
+                Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5),
+                CursorStyle::Grab,
+            ),
+            (
+                Point::new(plot.right() - 2.0, plot.bottom() - 2.0),
+                CursorStyle::Crosshair,
+            ),
+        ] {
+            move_pointer(&mut harness, at.x, at.y);
+            harness.pump();
+            assert_eq!(harness.current_cursor(), expected, "at {at:?}");
+        }
     }
 }
