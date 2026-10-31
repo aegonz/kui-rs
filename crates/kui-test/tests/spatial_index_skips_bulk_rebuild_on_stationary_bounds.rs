@@ -18,6 +18,7 @@ use kui::component::{
     BuildContext, DirtyFlags, Element, EventContext, EventHandler, EventOutcome, InputEvent,
     InteractionModifiers, LayoutCtx, RebuildOutcome, View, VisualModifiers,
 };
+use kui::frame::Lane;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Rect, Size};
 use kui::overlay::{BarrierBehavior, OverlayRoute, Placement};
@@ -172,7 +173,7 @@ fn stationary_chart_frames_defer_spatial_walk_and_bulk_rebuild() {
 
     let button_presses = presses.clone();
     let tick_for_view = tick.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             // Read the tick so a per-frame `set` re-runs this scope; the
             // value never influences layout, so all measured sizes are
@@ -246,7 +247,7 @@ fn stationary_chart_frames_with_unchanged_popup_still_defer_spatial_walk() {
 
     let button_presses = presses.clone();
     let tick_for_view = tick.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let _ = ctx.read(&tick_for_view);
             let chart: Box<dyn AnyView> = Box::new(ConstantChartView { id: chart_id });
@@ -298,7 +299,7 @@ fn same_id_hit_test_contract_toggle_is_respected_before_layout() {
     let enabled = Observable::new(true);
     let button_presses = presses.clone();
     let enabled_for_view = enabled.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let enabled = ctx.read(&enabled_for_view);
             VStack::new((
@@ -319,13 +320,16 @@ fn same_id_hit_test_contract_toggle_is_respected_before_layout() {
         h.container_mut().rebuild(),
         "the contract toggle must rebuild before the test dispatches input",
     );
+    // A window lays out in the frame that rebuilt; the input lands first, as here.
+    h.request_frame(Lane::Layout);
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseButton {
         button: kui::input::MouseButton::Left,
         pressed: true,
         x: point.x,
         y: point.y,
         modifiers: kui::input::Modifiers::default(),
-        timestamp: kui::component::EventTimestamp::now(),
+        timestamp,
     });
 
     assert_eq!(
@@ -348,7 +352,7 @@ fn reorder_and_hit_test_revocation_in_one_rebuild_miss_before_layout() {
     let factory_presses_b = presses_b.clone();
     let factory_swapped = swapped.clone();
     let factory_a_enabled = a_enabled.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let swapped = ctx.read(&factory_swapped);
             let a_enabled = ctx.read(&factory_a_enabled);
@@ -376,10 +380,11 @@ fn reorder_and_hit_test_revocation_in_one_rebuild_miss_before_layout() {
     });
     h.pump_until_idle();
     let old_a_center = h.bounds_of(id_a).expect("A has initial bounds").center();
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseMoved {
         x: old_a_center.x,
         y: old_a_center.y,
-        timestamp: kui::component::EventTimestamp::now(),
+        timestamp,
     });
 
     swapped.set(true);
@@ -388,13 +393,16 @@ fn reorder_and_hit_test_revocation_in_one_rebuild_miss_before_layout() {
         h.container_mut().rebuild(),
         "the combined topology and contract change must reconcile",
     );
+    // A window lays out in the frame that rebuilt; the input lands first, as here.
+    h.request_frame(Lane::Layout);
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseButton {
         button: kui::input::MouseButton::Left,
         pressed: true,
         x: old_a_center.x,
         y: old_a_center.y,
         modifiers: kui::input::Modifiers::default(),
-        timestamp: kui::component::EventTimestamp::now(),
+        timestamp,
     });
 
     assert_eq!(

@@ -4,19 +4,19 @@
 //! 1. Replays cached primitives on second render when nothing changed.
 //! 2. Drops the cache and refills on size change.
 //!
-//! Without the cache, two consecutive renders against the same harness
-//! produce identical primitive counts but call the child's `render()`
-//! twice. With the cache, the child is invoked once and the second frame's
+//! Without the cache, two consecutive frames produce identical primitive
+//! counts but call the child's `render()` twice. With the cache, the child is invoked once and the second frame's
 //! primitives come from the cache.
 
 use kui::component::VisualModifiers;
 use kui::component::primitives::RectView;
+use kui::frame::Lane;
 use kui::style::Color;
 use kui_test::Harness;
 
 #[test]
 fn repaint_boundary_emits_primitives_at_baseline() {
-    let mut h = Harness::legacy(|| {
+    let mut h = Harness::new(|| {
         Box::new(
             RectView::filled(Color::RED)
                 .size(80.0, 40.0)
@@ -36,7 +36,7 @@ fn repaint_boundary_emits_primitives_at_baseline() {
 
 #[test]
 fn repaint_boundary_replays_cache_on_unchanged_second_render() {
-    let mut h = Harness::legacy(|| {
+    let mut h = Harness::new(|| {
         Box::new(
             RectView::filled(Color::BLUE)
                 .size(120.0, 60.0)
@@ -48,17 +48,29 @@ fn repaint_boundary_replays_cache_on_unchanged_second_render() {
     h.pump_until_idle();
 
     let first = h.render();
-    let second = h.render();
+    let published = h.frames_rendered();
+    h.request_frame(Lane::Paint);
+    h.pump();
+    assert_eq!(
+        h.frames_rendered(),
+        published + 1,
+        "the quiet frame must be a new frame, not the first one read again",
+    );
+    let (second, _ids, slices) = h.render_owned_recording();
     assert_eq!(
         first.len(),
         second.len(),
         "cache replay must produce identical primitive count",
     );
+    assert!(
+        !slices.is_empty() && slices.iter().all(|s| s.cache_hit),
+        "the unchanged second frame must replay the boundary's cache; slices={slices:?}",
+    );
 }
 
 #[test]
 fn repaint_boundary_refills_cache_after_resize() {
-    let mut h = Harness::legacy(|| {
+    let mut h = Harness::new(|| {
         Box::new(
             RectView::filled(Color::GREEN)
                 .size(80.0, 40.0)
@@ -68,7 +80,6 @@ fn repaint_boundary_refills_cache_after_resize() {
     h.pump_until_idle();
     h.resize(800.0, 600.0);
     h.pump_until_idle();
-    let _ = h.render();
 
     h.resize(400.0, 300.0);
     h.pump_until_idle();
@@ -102,7 +113,7 @@ fn repaint_boundary_cache_revalidates_after_paint_only_update() {
 
     let obs = Observable::new(0_i32);
     let obs_factory = obs.clone();
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         let obs = obs_factory.clone();
         Box::new(
             reactive_text(obs, |v: &i32| format!("v={v}"))
@@ -119,12 +130,10 @@ fn repaint_boundary_cache_revalidates_after_paint_only_update() {
     // the propagated `descendant_needs_paint`.
     obs.set(42);
     h.pump_until_idle();
-    // Guarantee at least one render (hence one clear-paint pass) has run
-    // against the post-update tree, independent of whether `pump_until_idle`
-    // renders internally.
-    let _ = h.render();
 
     // Quiet frame — no new state change. The boundary must now HIT.
+    h.request_frame(Lane::Paint);
+    h.pump();
     let (_prims, _ids, slices) = h.render_owned_recording();
     assert!(
         !slices.is_empty(),
@@ -158,7 +167,7 @@ fn static_boundary_sibling_keeps_hitting_while_live_sibling_churns() {
 
     let live = Observable::new(0_i32);
     let live_factory = live.clone();
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         let live = live_factory.clone();
         let live_cell = reactive_text(live, |v: &i32| format!("v={v}"))
             .candidates(vec![Cow::Borrowed("v=99999")]);
@@ -169,7 +178,6 @@ fn static_boundary_sibling_keeps_hitting_while_live_sibling_churns() {
     h.pump_until_idle();
     h.resize(800.0, 600.0);
     h.pump_until_idle();
-    let _ = h.render();
 
     let (_, _, initial_slices) = h.render_owned_recording();
     let initial_capture = initial_slices[0].capture_id;
@@ -177,14 +185,15 @@ fn static_boundary_sibling_keeps_hitting_while_live_sibling_churns() {
     for frame in 1..=5 {
         live.set(frame);
         h.pump_until_idle();
-        let _ = h.render();
         let (_prims, _ids, slices) = h.render_owned_recording();
         assert_eq!(slices.len(), 1);
         assert_eq!(
             slices[0].capture_id, initial_capture,
-            "frame {frame}: sibling churn must retain the original capture; \
-             cache_hit alone cannot distinguish the harness's second render \
-             of a newly captured id",
+            "frame {frame}: sibling churn must retain the original capture",
+        );
+        assert!(
+            slices[0].cache_hit,
+            "frame {frame}: the churn frame must replay the static boundary",
         );
     }
 }

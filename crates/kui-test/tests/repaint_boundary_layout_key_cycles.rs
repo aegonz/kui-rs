@@ -74,17 +74,14 @@ fn harness(safe_area: bool, renders: &Arc<AtomicUsize>) -> Harness {
     // of the window width. All three widths stay in the same size class.
     // The outer clip stays 40x40 too: expanding the window must not rescue
     // stale-key replay by independently expanding the capture's clip.
-    Harness::builder()
-        .legacy_pump()
-        .size(300.0, 100.0)
-        .build(move || {
-            Box::new(kui::VStack::new((LayoutMarker {
-                safe_area,
-                renders: renders.clone(),
-            }
-            .repaint_boundary()
-            .clipped(),)))
-        })
+    Harness::builder().size(300.0, 100.0).build(move || {
+        Box::new(kui::VStack::new((LayoutMarker {
+            safe_area,
+            renders: renders.clone(),
+        }
+        .repaint_boundary()
+        .clipped(),)))
+    })
 }
 
 #[test]

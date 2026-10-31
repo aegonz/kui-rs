@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kui::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View};
+use kui::frame::Lane;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Size};
 use kui::render::RenderContext;
@@ -171,7 +172,7 @@ fn pure_paint_tick_marks_and_clears_in_o_changed_visits() {
     let total_leaves = (FAN * FAN) as u64;
 
     let ids_f = leaf_ids.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         let mids: Vec<Box<dyn AnyView>> = ids_f
             .iter()
             .map(|ids| {
@@ -186,12 +187,14 @@ fn pure_paint_tick_marks_and_clears_in_o_changed_visits() {
     });
     h.pump_until_idle();
     // Settle: the warmup frames recomposed (full clears); one quiet
-    // render establishes the clean baseline.
-    let _ = h.render();
+    // frame establishes the clean baseline.
+    h.request_frame(Lane::Paint);
+    h.pump();
 
     // ── Pure paint tick ──
-    // `pump()` mirrors a production frame (rebuild → layout → render),
-    // so both the index-routed mark and the scoped clear land inside it.
+    // The mark wakes the loop, so `pump()` runs the production frame that
+    // routes it: both the index-routed mark and the scoped clear land
+    // inside it.
     let target = leaf_ids[FAN / 2][FAN / 2];
     h.dirty_registry()
         .mark_dirty_with_kind(target, DirtyKind::Paint);
@@ -213,14 +216,16 @@ fn pure_paint_tick_marks_and_clears_in_o_changed_visits() {
     // ── Input frame: the poison must force the full walk ──
     // `dispatch` poisons the scoped clear at the entry point; the event
     // is ignored by every leaf, so the auto-settle finds no work and
-    // the poison survives to the measured render.
+    // the poison survives to the measured pass: the quiet frame after it.
+    let timestamp = h.next_timestamp();
     let _ = h.dispatch(kui::component::InputEvent::MouseMoved {
         x: 5.0,
         y: 5.0,
-        timestamp: kui::component::EventTimestamp::default(),
+        timestamp,
     });
     let full_before = h.paint_clear_visits();
-    let _ = h.render();
+    h.request_frame(Lane::Paint);
+    h.pump();
     let full_visits = h.paint_clear_visits() - full_before;
 
     assert!(
@@ -245,7 +250,7 @@ fn paint_pass_clears_needs_paint_so_next_quiet_frame_is_clean() {
     let id_f = id;
     let observed_f = observed.clone();
     let count_f = render_count.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(PaintProbeView {
             id: id_f,
             observed_needs_paint: observed_f.clone(),
@@ -254,11 +259,13 @@ fn paint_pass_clears_needs_paint_so_next_quiet_frame_is_clean() {
     });
     h.pump_until_idle();
 
-    // Two paint passes with no intervening state change. The element was
+    // Two quiet frames with no intervening state change. The element was
     // built paint-dirty; the first paint pass services it and MUST clear
     // `needs_paint`, so the second paint pass observes it clean.
-    let _ = h.render();
-    let _ = h.render();
+    h.request_frame(Lane::Paint);
+    h.pump();
+    h.request_frame(Lane::Paint);
+    h.pump();
 
     assert!(
         render_count.load(Ordering::Relaxed) >= 2,

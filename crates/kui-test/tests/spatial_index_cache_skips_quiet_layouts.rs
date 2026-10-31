@@ -7,6 +7,7 @@
 //! test pins the contract that the cache fires on quiet frames.
 
 use kui::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View};
+use kui::frame::Lane;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Size};
 use kui::render::RenderContext;
@@ -87,13 +88,13 @@ impl Element for StableTreeElement {
 // layout-engine-v2 Phase 6 (the incremental dirty-list driver) has landed:
 // quiet frames short-circuit at `ViewContainer::layout`'s `!needs_layout`
 // guard, so the post-layout `rebuild_spatial_index` is never reached and the
-// cached indices survive untouched. This pins `delta == 0` across 5 quiet pumps.
+// cached indices survive untouched. This pins `delta == 0` across 5 quiet frames.
 #[test]
 fn spatial_index_cache_skips_quiet_frames() {
     let view = StableTreeView {
         id: ElementId::new(),
     };
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
+    let mut h = Harness::new(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
     h.pump_until_idle();
 
     let after_mount = h.spatial_index_rebuild_invocations();
@@ -102,25 +103,28 @@ fn spatial_index_cache_skips_quiet_frames() {
         "initial mount should rebuild the spatial index (got {after_mount} rebuilds)"
     );
 
-    // Five quiet frames — no view changes, no input dispatched.
-    // The reconciler should NOT detect any subtree change, so
-    // `tree_version` stays put. `ViewContainer::layout` should
-    // short-circuit at its `!needs_layout` guard before reaching
-    // `rebuild_spatial_index`. Even if some path inside the pump
-    // does call `rebuild_spatial_index`, the cache should hit on
-    // matching `tree_version` and
-    // `layout_changed_since_last_index_rebuild == false`.
+    // Five quiet frames — no view changes, no input dispatched. Each is a
+    // paint frame something outside the tree asked for, so it runs the
+    // rebuild and layout passes. The reconciler should NOT detect any
+    // subtree change, so `tree_version` stays put. `ViewContainer::layout`
+    // should short-circuit at its `!needs_layout` guard before reaching
+    // `rebuild_spatial_index`. Even if some path inside the frame does call
+    // `rebuild_spatial_index`, the cache should hit on matching
+    // `tree_version` and `layout_changed_since_last_index_rebuild == false`.
     //
-    // If the cache wiring is broken, every pump that does reach
+    // If the cache wiring is broken, every frame that does reach
     // `rebuild_spatial_index` will execute the rebuild body and bump
     // the counter. Catch that.
+    let published = h.frames_rendered();
     for _ in 0..5 {
+        h.request_frame(Lane::Paint);
         h.pump();
     }
+    assert_eq!(h.frames_rendered(), published + 5, "five quiet frames ran");
 
     let after_quiet = h.spatial_index_rebuild_invocations();
     let delta = after_quiet - after_mount;
-    // Strict expectation: quiet pumps must not trigger any rebuild.
+    // Strict expectation: quiet frames must not trigger any rebuild.
     // `ViewContainer::layout` short-circuits at its `!needs_layout`
     // guard on quiet frames, so `rebuild_spatial_index` is never
     // entered. Even if some future change makes the harness invoke
@@ -129,7 +133,7 @@ fn spatial_index_cache_skips_quiet_frames() {
     // should turn each call into a no-op.
     assert_eq!(
         delta, 0,
-        "5 quiet pumps yielded {delta} spatial-index rebuilds; expected \
+        "5 quiet frames yielded {delta} spatial-index rebuilds; expected \
          0. after_mount = {after_mount}, after_quiet = {after_quiet}. \
          A non-zero delta means either: (a) the layout short-circuit \
          is not engaging and the post-layout `rebuild_spatial_index` \
