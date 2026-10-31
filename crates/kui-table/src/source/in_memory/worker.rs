@@ -10,7 +10,8 @@
 //! intent arrived; otherwise it computes again, and is never rejected as
 //! stale. A rows job always commits: nothing else writes what it read. While
 //! the worker runs, the snapshot a commit supersedes stays with it until no
-//! table holds it, then drops on the blocking pool.
+//! table holds it, and drops on the blocking pool at the worker's next pass
+//! over its queue (a wake, or the end of a job).
 
 use std::sync::{Arc, Weak};
 
