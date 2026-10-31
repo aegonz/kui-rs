@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use kui_canary::dense::replay::{Playback, RANGE_NS};
 use kui_canary::report::CanaryRunReport;
 use kui_canary::scene::{CanaryScene, FrameClass, SceneConfig, SceneId};
 use kui_canary::scenes::b2_chart_manipulation::ChartManipulationScene;
@@ -91,8 +92,16 @@ fn b3_plays_at_1x_and_coalesces_the_bursts() {
 
 #[test]
 fn b4_drags_commits_and_lands_four_results() {
-    let scene: Arc<dyn CanaryScene> = Arc::new(ScrubSeekScene::new(config()));
+    let typed = Arc::new(ScrubSeekScene::new(config()));
+    let scene: Arc<dyn CanaryScene> = Arc::clone(&typed) as Arc<dyn CanaryScene>;
     let report = run_t1(&scene, 70).expect("b4 t1");
+    let rig = typed.charts().rig();
+    assert_eq!(rig.playback(), Playback::Speed(1), "play resumed");
+    assert!(
+        rig.cursor_ns() < RANGE_NS,
+        "the left-to-right drag committed short of the range's end, so play moves: {}",
+        rig.cursor_ns()
+    );
     assert_eq!(report.scene, SceneId::B4ScrubSeek);
     has_exactly(
         &classes(&report),
