@@ -276,6 +276,17 @@ impl UiThreads {
         }
     }
 
+    /// Signal `reason` on every open window's slot. Never waits and takes no
+    /// lock (`WakeSlot::signal`). A closed window's loop is ending and is
+    /// not signalled. The host signals `EVENT` after it publishes new OS
+    /// activity flags, which every loop reads at the top of its next
+    /// iteration (DLH-i).
+    pub(crate) fn signal_all(&self, reason: WakeReason) {
+        for handle in self.threads.values() {
+            handle.wake.signal(reason);
+        }
+    }
+
     /// Drop every closed window whose thread has ended, with what the host
     /// kept for it, on the calling thread. Never waits; the host calls it
     /// on each turn of its event loop.
@@ -460,6 +471,43 @@ mod tests {
             "no thread was detached"
         );
         assert!(threads.threads.is_empty());
+    }
+
+    /// DLH-i: the host's one call reaches every open window's slot. The
+    /// bodies block on a channel of their own, not on their slot, so no loop
+    /// takes the bit before the check.
+    #[test]
+    fn signal_all_reaches_every_window() {
+        let runtime = runtime();
+        let mut threads = UiThreads::default();
+        let mut gates = Vec::new();
+        let mut slots = Vec::new();
+        for n in 0..3 {
+            let wake = WakeSlot::new();
+            let (release, released) = std_mpsc::channel::<()>();
+            let handle = ui_thread(&format!("kui-ui-signal-all-test-{n}"), &runtime)
+                .spawn_with(Arc::clone(&wake), move |_| {
+                    let _ = released.recv();
+                })
+                .expect("spawn");
+            threads.insert(WindowId::next(), handle);
+            gates.push(release);
+            slots.push(wake);
+        }
+        threads.signal_all(WakeReason::EVENT);
+        for wake in &slots {
+            assert!(
+                wake.pending().contains(WakeReason::EVENT),
+                "every open window's slot is signalled: {:?}",
+                wake.pending()
+            );
+        }
+        drop(gates);
+        assert_eq!(
+            threads.shutdown_all(Duration::from_secs(2)),
+            0,
+            "no thread was detached"
+        );
     }
 
     /// Closing a window never waits on its UI thread, and asks its loop to

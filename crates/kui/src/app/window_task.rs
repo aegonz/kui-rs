@@ -66,6 +66,7 @@ use crate::event::{
 use crate::graphics::{Compositor, GpuCostSample, WindowSurface, select_present_mode};
 use crate::layout::Size;
 use crate::metrics::metrics;
+use crate::platform::{OsActivity, OsActivityCell};
 use crate::text::{DefaultFontFamily, TextMeasurer};
 use crate::view_host::ViewContainer;
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
@@ -111,6 +112,10 @@ pub struct WindowTaskConfig {
     pub default_font_family: Option<String>,
     /// Latency/event-drain policy for this window.
     pub latency_profile: LatencyProfile,
+    /// The host's OS activity flags (Low Power, Reduce Motion; V1-D17),
+    /// which the loop reads at the top of every iteration (DLH-i). The host
+    /// signals `EVENT` after it publishes a change.
+    pub os_activity: Arc<OsActivityCell>,
     /// Shared live GPU handles for the UI-thread offscreen screenshotter
     /// (devtools `Screenshot` command). The render thread owns the on-screen
     /// surface; this carries cloned `Arc<Device>` / `Arc<Queue>` /
@@ -140,6 +145,7 @@ pub(crate) struct WindowTaskParts {
     pub command_tx: AppCommandTx,
     pub size: Size,
     pub latency_profile: LatencyProfile,
+    pub os_activity: Arc<OsActivityCell>,
     #[cfg(feature = "metrics")]
     pub timings: Arc<crate::metrics::WindowTimings>,
 }
@@ -206,6 +212,11 @@ pub struct WindowTask {
     clock: Arc<dyn Clock>,
     /// Key window, occlusion, Low Power and Reduce Motion.
     activity: ActivityState,
+    /// The host's OS activity flags, read at the top of every iteration
+    /// (DLH-i).
+    os_activity: Arc<OsActivityCell>,
+    /// The OS flags the loop last applied to `activity`.
+    os_seen: OsActivity,
     #[cfg(feature = "testing")]
     probe: Option<Arc<super::testing::LoopProbe>>,
     #[cfg(feature = "testing")]
@@ -366,6 +377,7 @@ impl WindowTask {
             size,
             default_font_family,
             latency_profile,
+            os_activity,
             ..
         } = config;
         // Inject the TextMeasurer into the environment for text layout, and
@@ -414,6 +426,7 @@ impl WindowTask {
             command_tx,
             size,
             latency_profile,
+            os_activity,
             #[cfg(feature = "metrics")]
             timings,
         });
@@ -455,6 +468,8 @@ impl WindowTask {
             scheduler,
             clock: parts.clock,
             activity,
+            os_activity: parts.os_activity,
+            os_seen: OsActivity::default(),
             available_present_modes: parts.available_present_modes,
             latency_profile: parts.latency_profile,
             low_latency,
@@ -646,12 +661,15 @@ impl WindowTask {
     ///
     /// Each iteration takes one clock sample, then the channel bits
     /// (`EVENT`, `DEVTOOLS`, `SHUTDOWN`) and drains what they announce:
-    /// devtools requests, then one bounded event batch. It then handles the
-    /// other wake bits (link ticks, deadlines, lane-request edges, `STATE`,
-    /// render retries), feeds the scheduler the presented feedback the
-    /// render thread stored meanwhile (it raises no wake of its own), reads
-    /// the registry's pending lane requests (content demand, which waits for
-    /// L(k)) and the registrations' next wake, and asks the frame scheduler.
+    /// devtools requests, then one bounded event batch. Between the two it
+    /// reads the host's OS activity flags, on every iteration whatever woke
+    /// it, so a change no event carries still applies (DLH-i). It then
+    /// handles the other wake bits (link ticks, deadlines, lane-request
+    /// edges, `STATE`, render retries), feeds the scheduler the presented
+    /// feedback the render thread stored meanwhile (it raises no wake of its
+    /// own), reads the registry's pending lane requests (content demand,
+    /// which waits for L(k)) and the registrations' next wake, and asks the
+    /// frame scheduler.
     /// `Produce` runs the frame step at once and loops. `WaitUntil` arms on
     /// the link thread the earlier of its instant and the due instant of a
     /// present retry still owed (H-3). `Idle` arms an owed retry's due
@@ -692,6 +710,7 @@ impl WindowTask {
             if channels.contains(WakeReason::DEVTOOLS) {
                 self.serve_pending_devtools();
             }
+            self.observe_os_activity();
             match self.event_rx.try_recv() {
                 Ok(first) => {
                     self.step.container.scheduler().resume_reclaim();
@@ -1165,6 +1184,30 @@ impl WindowTask {
         }
     }
 
+    /// DLH-i: apply the host's newest OS flags. The host stores them before
+    /// it signals `EVENT`, and this read follows the take of that bit, so a
+    /// change applies at the latest one iteration after its signal,
+    /// whatever the window's queue holds.
+    ///
+    /// The host's store (`OsActivityCell::replace`, `AcqRel`) is sequenced
+    /// before its signal's `fetch_or`, and the loop's `take_channels` reads
+    /// that bit with `Acquire` before this load, so the load sees the store.
+    /// A signal after the take leaves `EVENT` set, so the next wait returns
+    /// at once and the next iteration reads again. A flag stored with no
+    /// signal applies at the next iteration, whatever wakes it. The read is
+    /// one `Acquire` load of a byte; it allocates nothing.
+    fn observe_os_activity(&mut self) {
+        let read = self.os_activity.load();
+        if read == self.os_seen {
+            return;
+        }
+        self.os_seen = read;
+        if let Some(next) = os_flags_after(self.activity, read.low_power, read.reduce_motion) {
+            // V1-D17: the ambient policy and the scheduler read these.
+            self.set_activity(next);
+        }
+    }
+
     /// The window became key, or stopped being key: a focus event, or the
     /// devtools `window_focus` command standing in for one.
     fn set_key(&mut self, key: bool) {
@@ -1251,15 +1294,6 @@ impl WindowTask {
                     self.low_latency,
                     safe_for_immediate,
                 ));
-            }
-            WindowEvent::OsActivityChanged {
-                low_power,
-                reduce_motion,
-            } => {
-                // V1-D17: the ambient policy and the scheduler read these.
-                if let Some(next) = os_flags_after(self.activity, low_power, reduce_motion) {
-                    self.set_activity(next);
-                }
             }
             WindowEvent::Input(ref input) => {
                 match input {
@@ -1688,6 +1722,7 @@ mod tests {
                 command_tx: control.command_tx.clone(),
                 size: Size::new(400.0, 300.0),
                 latency_profile,
+                os_activity: Arc::default(),
                 #[cfg(feature = "metrics")]
                 timings,
             });

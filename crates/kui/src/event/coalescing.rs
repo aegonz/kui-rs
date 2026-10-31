@@ -114,8 +114,7 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::ThemeChanged { .. }
-        | WindowEvent::AccessibilityAction(_)
-        | WindowEvent::OsActivityChanged { .. } => None,
+        | WindowEvent::AccessibilityAction(_) => None,
     }
 }
 
@@ -367,35 +366,6 @@ mod tests {
             WindowEvent::DisplayCapsChanged {
                 safe_for_immediate: true
             }
-        ));
-    }
-
-    #[test]
-    fn os_activity_changes_pass_through_the_drain_uncoalesced() {
-        let mut drain = CoalescedWindowEventDrain::default();
-        drain.push(WindowEvent::OsActivityChanged {
-            low_power: true,
-            reduce_motion: false,
-        });
-        drain.push(WindowEvent::OsActivityChanged {
-            low_power: false,
-            reduce_motion: true,
-        });
-
-        let (events, stats) = drain.finish();
-        assert_eq!(stats.coalesced_events, 0);
-        assert!(matches!(
-            events.as_slice(),
-            [
-                WindowEvent::OsActivityChanged {
-                    low_power: true,
-                    reduce_motion: false
-                },
-                WindowEvent::OsActivityChanged {
-                    low_power: false,
-                    reduce_motion: true
-                },
-            ]
         ));
     }
 

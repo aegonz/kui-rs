@@ -34,6 +34,7 @@ use crate::event::{
 };
 use crate::graphics::{SkipReason, SurfaceFrameOutcome};
 use crate::layout::Size;
+use crate::platform::{OsActivity, OsActivityCell};
 use crate::render::FrameSnapshot;
 use crate::scheduler::SchedulerBinding;
 use crate::view_host::{ViewContainer, ViewFactory};
@@ -42,7 +43,7 @@ use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 use super::frame_step::NullHost;
 use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
-use super::wake::WakeSlot;
+use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{WindowTask, WindowTaskParts};
 
 pub use super::headless::{HeadlessConfig, HeadlessLink, HeadlessLoop};
@@ -241,6 +242,9 @@ pub struct LoopHarness {
     /// How many death notices the loop's UI thread sent: 1 after it
     /// unwound, 0 otherwise.
     deaths: Arc<AtomicU32>,
+    /// The OS activity flags the loop reads at the top of every iteration,
+    /// as the host's are (DLH-i).
+    os_activity: Arc<OsActivityCell>,
     _control: ControlChannelsTx,
     sent: Sent,
     #[cfg(feature = "devtools")]
@@ -312,6 +316,7 @@ impl LoopHarness {
             render_timings,
         );
         let probe = Arc::new(LoopProbe::default());
+        let os_activity = Arc::new(OsActivityCell::default());
         let mut task = WindowTask::from_parts(WindowTaskParts {
             id,
             session_id,
@@ -327,6 +332,7 @@ impl LoopHarness {
             command_tx: control.command_tx.clone(),
             size: config.size,
             latency_profile: LatencyProfile::default(),
+            os_activity: Arc::clone(&os_activity),
             #[cfg(feature = "metrics")]
             timings,
         });
@@ -359,6 +365,7 @@ impl LoopHarness {
             present_gate,
             thread: Some(thread),
             deaths,
+            os_activity,
             _control: control,
             sent: Sent::default(),
             #[cfg(feature = "devtools")]
@@ -424,6 +431,24 @@ impl LoopHarness {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Publish Low Power and Reduce Motion and wake the loop (`EVENT`), as
+    /// the host does after an OS notification changed them. The loop reads
+    /// them at the top of the iteration that wake starts.
+    pub fn set_os_activity(&self, low_power: bool, reduce_motion: bool) {
+        self.store_os_activity(low_power, reduce_motion);
+        self.wake.signal(WakeReason::EVENT);
+    }
+
+    /// Publish Low Power and Reduce Motion with no wake, as a host whose
+    /// wake was lost would: the loop applies them at its next iteration,
+    /// whatever wakes it.
+    pub fn store_os_activity(&self, low_power: bool, reduce_motion: bool) {
+        self.os_activity.store(OsActivity {
+            low_power,
+            reduce_motion,
+        });
     }
 
     /// The window's scheduler binding, for frame requests from outside the

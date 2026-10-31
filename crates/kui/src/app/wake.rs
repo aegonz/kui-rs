@@ -105,7 +105,9 @@ impl WakeReason {
 
     /// The window's event channel admitted an event, or its last sender
     /// dropped (the window closed). The loop takes it with
-    /// [`WakeSlot::take_channels`] before it drains the channel.
+    /// [`WakeSlot::take_channels`] before it drains the channel. The host
+    /// also signals it after it publishes new OS activity flags, which the
+    /// loop reads at the top of every iteration (DLH-i).
     pub const EVENT: Self = Self(1 << 9);
     /// A devtools request is queued for the window (`devtools`). Taken with
     /// [`WakeSlot::take_channels`].

@@ -42,7 +42,9 @@
 //!   registry's pending request is demand on the next wake of any kind;
 //! - window focus reaches the frame step's activity, also through a devtools
 //!   `window_focus` command, and so do the OS flags (Low Power, Reduce
-//!   Motion; V1-D17);
+//!   Motion; V1-D17), which the loop reads from the host's cell at the top
+//!   of every iteration, with no window event: a flag stored with no wake
+//!   applies at the next iteration, whatever wakes it (DLH-i);
 //! - with `metrics`, every link tick the loop takes and every occlusion
 //!   change reaches the window's hub (V1-D21);
 //! - an overrunning loop (every step longer than its slot) still sees
@@ -392,6 +394,14 @@ impl Manual {
     fn parked_after(&self, parks: u64) -> ProbeState {
         self.harness
             .wait_until(SETTLE, |state| state.parks > parks && state.parked)
+    }
+
+    /// Publish the OS flags and wake the loop, as the host does after an OS
+    /// notification changed them, and wait for the loop to handle the wake.
+    fn set_os_activity(&mut self, low_power: bool, reduce_motion: bool) {
+        let parks = self.harness.probe().parks;
+        self.harness.set_os_activity(low_power, reduce_motion);
+        self.parked_after(parks);
     }
 
     /// How many frames the presenter has received, once the render thread
@@ -2727,25 +2737,21 @@ fn firings_over(run: &mut Manual, log: &Mutex<Vec<Instant>>, ms: u32) -> usize {
     count() - before
 }
 
-/// V1-D17: Low Power and Reduce Motion reach the frame step as
-/// `OsActivityChanged`, with no other demand. Low Power halves an ambient
-/// registration's rate and Reduce Motion pauses it (ADR-047 O1, ADR-046
-/// decision 20(b)); clearing both restores the rate.
+/// V1-D17: Low Power and Reduce Motion reach the frame step as the host
+/// publishes them (its cell, then `EVENT`), with no other demand. Low Power
+/// halves an ambient registration's rate and Reduce Motion pauses it
+/// (ADR-047 O1, ADR-046 decision 20(b)); clearing both restores the rate.
 #[test]
 fn the_os_activity_flags_reach_the_frame_step() {
     const WINDOW_MS: u32 = 720;
-    let os = |low_power, reduce_motion| WindowEvent::OsActivityChanged {
-        low_power,
-        reduce_motion,
-    };
     let mut run = Manual::start(Box::new(empty));
     let (_registration, log) = ambient_registration(&run);
     let full = firings_over(&mut run, &log, WINDOW_MS);
-    run.send(os(true, false));
+    run.set_os_activity(true, false);
     let low_power = firings_over(&mut run, &log, WINDOW_MS);
-    run.send(os(true, true));
+    run.set_os_activity(true, true);
     let reduced = firings_over(&mut run, &log, WINDOW_MS);
-    run.send(os(false, false));
+    run.set_os_activity(false, false);
     let restored = firings_over(&mut run, &log, WINDOW_MS);
     run.harness.shutdown();
     eprintln!(
@@ -2762,6 +2768,62 @@ fn the_os_activity_flags_reach_the_frame_step() {
     );
     assert_eq!(reduced, 0, "Reduce Motion pauses an ambient registration");
     assert!(restored >= 12, "clearing the flags restores it: {restored}");
+}
+
+/// DLH-i: the OS flags reach the loop with no window event, so a full
+/// window queue cannot refuse them: the host's signal wakes the loop, which
+/// reads the cell, and the loop processes no event for it.
+#[test]
+fn os_flags_reach_the_loop_without_a_window_event() {
+    const WINDOW_MS: u32 = 720;
+    let mut run = Manual::start(Box::new(empty));
+    let (_registration, log) = ambient_registration(&run);
+    let full = firings_over(&mut run, &log, WINDOW_MS);
+    let events = run.harness.probe().events_processed;
+    run.set_os_activity(true, false);
+    let low_power = firings_over(&mut run, &log, WINDOW_MS);
+    let processed = run.harness.probe().events_processed - events;
+    run.harness.shutdown();
+    eprintln!("ambient firings over {WINDOW_MS} ms: {full}, Low Power {low_power}");
+    assert_eq!(processed, 0, "no window event carried the flags");
+    assert!(
+        full >= 12,
+        "an ambient registration runs in the key window: {full}"
+    );
+    assert!(
+        low_power >= 6 && low_power * 3 <= full * 2,
+        "Low Power halves the ambient rate: {low_power} of {full}"
+    );
+}
+
+/// DLH-i: a flag the host stored with no wake, the shape a full queue used to
+/// leave when it refused the flags' event, applies at the loop's next
+/// iteration, whatever wakes it: here the next link tick or the deadline
+/// the loop armed.
+#[test]
+fn a_stored_os_flag_applies_at_the_next_iteration() {
+    const WINDOW_MS: u32 = 720;
+    let mut run = Manual::start(Box::new(empty));
+    let (_registration, log) = ambient_registration(&run);
+    let full = firings_over(&mut run, &log, WINDOW_MS);
+    run.harness.store_os_activity(true, false);
+    assert!(
+        wake_slot_is_empty(&run.wake),
+        "a store alone raises no wake: {:?}",
+        run.wake.pending()
+    );
+    let low_power = firings_over(&mut run, &log, WINDOW_MS);
+    run.harness.shutdown();
+    eprintln!("ambient firings over {WINDOW_MS} ms: {full}, Low Power {low_power}");
+    assert!(
+        full >= 12,
+        "an ambient registration runs in the key window: {full}"
+    );
+    assert!(
+        low_power >= 6 && low_power * 3 <= full * 2,
+        "the stored Low Power flag halves the ambient rate from the next \
+         iteration on: {low_power} of {full}"
+    );
 }
 
 /// A devtools `window_focus` changes the window's key state as a focus

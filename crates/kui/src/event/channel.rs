@@ -775,18 +775,6 @@ pub enum WindowEvent {
         /// displays where Immediate could tear.
         safe_for_immediate: bool,
     },
-
-    /// The OS Low Power Mode or Reduce Motion setting changed (V1-D17).
-    ///
-    /// The window task folds it into its `ActivityState`. Unchanged flags do
-    /// nothing; a change asks the scheduler for one produce attempt (clean
-    /// unless a registration fires or marks), so the new policy takes effect.
-    OsActivityChanged {
-        /// Low Power Mode is on.
-        low_power: bool,
-        /// Reduce Motion is on.
-        reduce_motion: bool,
-    },
 }
 
 /// Sender half of a per-window event channel.
@@ -825,8 +813,7 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::ThemeChanged { .. }
-        | WindowEvent::AccessibilityAction(_)
-        | WindowEvent::OsActivityChanged { .. } => None,
+        | WindowEvent::AccessibilityAction(_) => None,
     }
 }
 
@@ -1107,15 +1094,6 @@ mod tests {
             }),
         };
         assert_eq!(momentum.timestamp(), momentum_timestamp);
-    }
-
-    #[test]
-    fn os_activity_changes_are_never_coalesced() {
-        let event = WindowEvent::OsActivityChanged {
-            low_power: true,
-            reduce_motion: false,
-        };
-        assert!(window_event_coalesce_key(&event).is_none());
     }
 
     #[derive(Default)]
