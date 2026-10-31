@@ -50,6 +50,9 @@ const EXCLUDED: &[&str] = &[
     // matches a definition), so they are not excluded.
     "crates/kui/src/view_host/container.rs",
     "crates/kui/src/view_host/container/rebuild.rs",
+    // The anchored-overlay refresh hands the container's animation time to
+    // its build context.
+    "crates/kui/src/view_host/container/overlay_integration.rs",
     // kui's benches drive the binding directly.
     "crates/kui/benches/",
     // Names the removed V1 surfaces.
