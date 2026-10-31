@@ -234,10 +234,11 @@ pub(crate) trait PresentFrame {
     /// Check whether `snapshot`'s composite changes the screen (A9): the
     /// frame the loop took, before the acquire, or a publication that
     /// replaces it, after the acquire. The compositor applies the riders
-    /// still on the snapshot and its forced damage, then diffs, with no
-    /// drawable. `Identical`: the loop acquires nothing and `present_frame`
-    /// skips the frame. Test presenters keep the default: every frame
-    /// changes the screen.
+    /// still on the snapshot and its forced damage, then diffs. The diff
+    /// uses no drawable: a check after the acquire leaves the held one in
+    /// place, unless a rider still on the snapshot drops it. `Identical`:
+    /// the loop acquires nothing and `present_frame` skips the frame. Test
+    /// presenters keep the default: every frame changes the screen.
     fn check(&mut self, _snapshot: &mut FrameSnapshot) -> CompositeCheck {
         CompositeCheck::Changed
     }

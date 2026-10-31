@@ -96,8 +96,8 @@ impl Compositor {
         self.stamps = RenderStageStamps::new();
     }
 
-    /// Diff `snapshot`'s damage against the frames before it, with no
-    /// drawable (A9). `Identical` when the accumulated damage is empty:
+    /// Diff `snapshot`'s damage against the frames before it, without using
+    /// a drawable (A9). `Identical` when the accumulated damage is empty:
     /// nothing on screen would change.
     ///
     /// The render loop calls it before its crate-internal `acquire`, or
