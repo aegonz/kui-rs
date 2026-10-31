@@ -74,6 +74,21 @@ fn frame(h: &mut Harness) -> (BoundaryCaptureId, Vec<Color>) {
     (slices[0].capture_id, seen)
 }
 
+/// Run a quiet frame, one a window draws when something outside the tree asks
+/// for it, and check that it is a new frame: a slot that publishes nothing
+/// leaves the last frame captured, whose capture id matches trivially.
+#[track_caller]
+fn quiet_frame(h: &mut Harness) {
+    let published = h.frames_rendered();
+    h.request_frame(Lane::Paint);
+    h.pump();
+    assert_eq!(
+        h.frames_rendered(),
+        published + 1,
+        "the quiet frame must be a new frame, not the last one read again"
+    );
+}
+
 /// Owns a grid the way a table does: it never rebuilds the grid, and hands it
 /// each new content revision while it lays out, so the grid describes its
 /// retained cells again at layout time.
@@ -167,8 +182,7 @@ fn boundary_in_a_grid_cell_replays_its_capture_on_quiet_frames() {
     h.pump_until_idle();
     let (first, _) = frame(&mut h);
     for quiet in 1..=3 {
-        h.request_frame(Lane::Paint);
-        h.pump();
+        quiet_frame(&mut h);
         assert_eq!(
             frame(&mut h).0,
             first,
@@ -187,8 +201,7 @@ fn theme_change_recaptures_a_boundary_in_a_retained_grid_cell() {
     h.pump_until_idle();
     let (before, fills) = frame(&mut h);
     assert_eq!(fills, [Color::RED]);
-    h.request_frame(Lane::Paint);
-    h.pump();
+    quiet_frame(&mut h);
     assert_eq!(
         frame(&mut h).0,
         before,
@@ -222,8 +235,7 @@ fn theme_change_recaptures_a_cell_its_grid_describes_again_at_layout_time() {
     h.pump_until_idle();
     let (before, fills) = frame(&mut h);
     assert_eq!(fills, [Color::RED]);
-    h.request_frame(Lane::Paint);
-    h.pump();
+    quiet_frame(&mut h);
     assert_eq!(
         frame(&mut h).0,
         before,
