@@ -302,8 +302,6 @@ impl UnifiedRenderer {
                 NonZeroUsize::new(Self::STATIC_GRAPHIC_CACHE_CAPACITY)
                     .expect("static graphic cache capacity must be non-zero"),
             ),
-            shader_engine_bind_group_layout: layouts.shader_engine.clone(),
-            shader_user_bind_group_layout: layouts.shader_user.clone(),
             shader_pipelines,
             pipelines: Arc::clone(pipelines),
             pending_user_pipelines: Vec::new(),
@@ -326,6 +324,8 @@ impl UnifiedRenderer {
             boundary_raster_captures: 0,
             #[cfg(test)]
             boundary_snapshot_measures: 0,
+            #[cfg(test)]
+            shader_paint_uniform_binds: std::cell::Cell::new(0),
             #[cfg(any(test, feature = "test-introspection"))]
             raster_composites: 0,
             frame_work: super::RenderWorkCounts::default(),

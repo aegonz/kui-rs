@@ -27,6 +27,7 @@ use crate::render::{GroupEffect, Primitive, ShaderId, StaticGraphicPrimitive};
 
 use super::boundary_cache::CacheVersion;
 use super::support::DrawBatch;
+use super::uniform_ring::UniformLayout;
 use super::{
     BackdropBlurJob, BlurJob, ShaderEffectJob, ShaderPaintJob, StaticGraphicCacheKey,
     StaticGraphicJob, UnifiedRenderer, blur_group_origin_translation, logical_bounds_to_physical,
@@ -39,9 +40,11 @@ impl UnifiedRenderer {
     /// resolve/cache path.
     /// Emit a shader-paint job + draw batch for a `Primitive::Shader`.
     ///
-    /// Creates engine + user uniform buffers and bind groups eagerly; the
-    /// matching `DrawBatch::ShaderPaint` boundary in the main render pass
-    /// binds the per-id pipeline and draws a 6-vertex quad spanning the
+    /// Stages the engine and user uniforms on the uniform ring, the engine
+    /// uniform at depth 0 until the v2 dispatch path patches the
+    /// primitive's depth into it; the matching `DrawBatch::ShaderPaint`
+    /// boundary in the main render pass binds the per-id pipeline and both
+    /// uniforms at their slots and draws a 6-vertex quad spanning the
     /// primitive's bounds in NDC space. Returns without drawing if the
     /// shader id is unknown or its pipeline is still building; the latter
     /// also flags a skipped primitive.
@@ -83,8 +86,8 @@ impl UnifiedRenderer {
         let ndc_max_y = pixel_y_to_ndc(dest_bottom, viewport_h);
 
         // Phase C.2.2: cache the NDC + UV rects on the job so the v2
-        // dispatch path can rebuild `engine_bind_group` with a patched
-        // depth once `batch_sort`'s value lands. The legacy dispatch
+        // dispatch path can patch the staged engine uniform with
+        // `batch_sort`'s depth once that value lands. The legacy dispatch
         // path leaves `depth: 0.0` here, matching the pre-C.2.2
         // behaviour where the WGSL hard-coded `0.0` into `position.z`.
         let dest_rect_ndc = [ndc_min_x, ndc_min_y, ndc_max_x, ndc_max_y];
@@ -95,28 +98,33 @@ impl UnifiedRenderer {
             depth: 0.0,
             _padding: [0.0; 3],
         };
-        let engine_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.shader_engine_bind_group_layout,
-            Some("kui_shader_engine_bind_group"),
-            bytemuck::bytes_of(&engine_uniforms),
+        let engine_slot = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::ShaderEngine,
+            &engine_uniforms,
         );
 
         // `ShaderLayout::from_schema` pads `total_size` up to a 16-byte
         // multiple with a minimum of 16, so even a zero-uniform schema
-        // produces a buffer satisfying wgpu's UBO minimum-size rule.
-        let user_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.shader_user_bind_group_layout,
-            Some("kui_shader_user_bind_group"),
-            shader.uniforms.bytes(),
+        // produces a slot satisfying wgpu's UBO minimum-size rule.
+        let user_bytes = shader.uniforms.bytes();
+        let user_slot = self.uniform_ring.push_bytes(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::ShaderUser {
+                size: user_bytes.len() as u32,
+            },
+            user_bytes,
         );
 
         let job_index = self.scratch_shader_paint_jobs.len();
         self.scratch_shader_paint_jobs.push(ShaderPaintJob {
             shader_id: shader.shader_id,
-            engine_bind_group,
-            user_bind_group,
+            engine_slot,
+            user_slot,
             dest_rect_ndc,
             uv_rect,
             depth: 0.0,

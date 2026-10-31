@@ -1952,9 +1952,14 @@ impl UnifiedRenderer {
         let Some(Some(pipeline)) = self.shader_pipelines.get(shader_idx) else {
             return;
         };
+        let (engine, engine_offset) = self.uniform_ring.bind(job.engine_slot);
+        let (user, user_offset) = self.uniform_ring.bind(job.user_slot);
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, &job.engine_bind_group, &[0]);
-        render_pass.set_bind_group(1, &job.user_bind_group, &[0]);
+        render_pass.set_bind_group(0, engine, &[engine_offset]);
+        render_pass.set_bind_group(1, user, &[user_offset]);
+        #[cfg(test)]
+        self.shader_paint_uniform_binds
+            .set(self.shader_paint_uniform_binds.get() + 2);
         // Reset the cached pipeline tag so a following geometry batch rebinds.
         state.pipeline = None;
         let mut draws: u64 = 0;
@@ -2501,8 +2506,8 @@ impl UnifiedRenderer {
         // since `BatchKind::Singleton` already routes Shader primitives
         // here (their `barrier_kind_for` is `Some(Singleton)`); the
         // Shader depth gets patched onto the just-pushed `ShaderPaintJob`
-        // below so its `engine_bind_group` can be rebuilt with the
-        // resolved per-primitive depth.
+        // below, into its staged engine uniform, so the quad is drawn at
+        // the resolved per-primitive depth.
         let needs_per_primitive_path = matches!(batch.kind, BatchKind::Singleton)
             || batch.key.pipeline == PipelineTier::Backdrop;
 
@@ -2512,8 +2517,8 @@ impl UnifiedRenderer {
                 let depth = batch.depths.get(pos).copied().unwrap_or(0.0);
                 // Phase C.2.2: Shader primitives carry depth through
                 // the engine uniform. After `tessellate_one_primitive`
-                // returns, rebuild the just-pushed job's engine bind
-                // group with the resolved depth. Mirrors C.2.1's
+                // returns, patch the resolved depth into the just-pushed
+                // job's staged engine uniform. Mirrors C.2.1's
                 // StaticGraphic count-before/count-after safety check
                 // (`tessellate_shader_paint` short-circuits when the
                 // shader pipeline isn't ready, so the push may not
@@ -2895,44 +2900,32 @@ impl UnifiedRenderer {
     }
 
     /// Phase C.2.2: patch the most recently pushed `ShaderPaintJob`'s
-    /// depth and rebuild its `engine_bind_group` so the user shader's
-    /// vertex output `position.z` matches `batch_sort`'s per-primitive
-    /// depth slot.
+    /// depth into its staged engine uniform so the user shader's vertex
+    /// output `position.z` matches `batch_sort`'s per-primitive depth
+    /// slot.
     ///
     /// Called from `emit_v2_batch` immediately after a Shader primitive
-    /// goes through `tessellate_one_primitive` (which pushed a job
-    /// with `depth: 0.0` and an engine bind group built at that depth).
-    /// Caller must guarantee the count grew — the helper unwraps
+    /// goes through `tessellate_one_primitive` (which pushed a job with
+    /// `depth: 0.0` and staged its engine uniform at that depth). The
+    /// ring rewrites the slot's staged bytes, which the frame's flush
+    /// writes after the passes have encoded, so the GPU only ever sees
+    /// the patched depth and no second uniform or bind group is made.
+    /// Caller must guarantee the count grew — the helper patches
     /// `last_mut()` and would corrupt the previous job otherwise.
     fn patch_shader_paint_job_depth(&mut self, depth: f32) {
-        // Read the cached NDC + UV rects before the second `&mut self`
-        // borrow for `frame_arena_pool` — the bind-group allocation
-        // needs the queue + layout from `&self` plus the pool's
-        // `&mut`. Splitting the borrows manually avoids tripping the
-        // borrow checker on `Vec::last_mut()` and the pool at once.
-        let Some((dest_rect_ndc, uv_rect)) = self
-            .scratch_shader_paint_jobs
-            .last()
-            .map(|job| (job.dest_rect_ndc, job.uv_rect))
-        else {
+        let Some(job) = self.scratch_shader_paint_jobs.last_mut() else {
             return;
         };
-        let engine_uniforms = ShaderEngineUniforms {
-            dest_rect_ndc,
-            uv_rect,
-            depth,
-            _padding: [0.0; 3],
-        };
-        let engine_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.shader_engine_bind_group_layout,
-            Some("kui_shader_engine_bind_group_v2_depth"),
-            bytemuck::bytes_of(&engine_uniforms),
+        job.depth = depth;
+        self.uniform_ring.patch(
+            job.engine_slot,
+            &ShaderEngineUniforms {
+                dest_rect_ndc: job.dest_rect_ndc,
+                uv_rect: job.uv_rect,
+                depth,
+                _padding: [0.0; 3],
+            },
         );
-        if let Some(job) = self.scratch_shader_paint_jobs.last_mut() {
-            job.depth = depth;
-            job.engine_bind_group = engine_bind_group;
-        }
     }
 }
 
