@@ -269,7 +269,7 @@ pub enum T3Script {
 }
 
 impl T3Script {
-    /// Every scenario the V0 plan runs.
+    /// Every T3 scenario, in catalogue order.
     pub const CATALOG: [Self; 19] = [
         Self::LiveTicks,
         Self::Crosshair { hz: 120 },
