@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::probe::ReplicaReadings;
 use crate::scene::{ColdTransition, FrameClass, SceneId, T3Script, Tier};
 use crate::weights::ReplicaWeights;
+use crate::workload::WorkloadReadings;
 
 /// Version of [`CanaryRunReport`] and [`ColdTierReport`].
 ///
@@ -201,6 +202,9 @@ impl CanaryRunReport {
                 class.class.name()
             );
         }
+        if let Metric::Measured(workload) = &self.readings.workload {
+            validate_workload(workload)?;
+        }
         match (self.tier, &self.windowed) {
             (Tier::T3, Metric::Measured(extras)) => {
                 ensure!(
@@ -225,6 +229,25 @@ impl CanaryRunReport {
         }
         Ok(())
     }
+}
+
+/// A B scene's measured workload distributions are well formed.
+fn validate_workload(workload: &WorkloadReadings) -> Result<()> {
+    for (field, metric) in [
+        ("primitives_per_frame", &workload.primitives_per_frame),
+        ("text_runs_per_frame", &workload.text_runs_per_frame),
+        ("clone_bytes_per_frame", &workload.clone_bytes_per_frame),
+        ("events_per_frame", &workload.events_per_frame),
+        ("clone_bytes_per_event", &workload.clone_bytes_per_event),
+        ("new_bars_per_frame", &workload.new_bars_per_frame),
+        (
+            "publications_coalesced_per_frame",
+            &workload.publications_coalesced_per_frame,
+        ),
+    ] {
+        metric.validate_distribution(CANARY_REPORT_DOCUMENT, field, None)?;
+    }
+    Ok(())
 }
 
 /// Validate, then write `report` atomically.
@@ -397,6 +420,7 @@ mod tests {
 
     use super::*;
     use crate::probe::ReplicaReadings;
+    use crate::workload::WorkloadTotals;
 
     fn offscreen_app() -> AppReport {
         let context = ReportContext::detect("report_test", DriverMode::Offscreen, 2.0);
@@ -515,6 +539,56 @@ mod tests {
             } else {
                 report.classes[0].alloc_bytes = empty;
             }
+            let error = report.validate().expect_err(field);
+            assert!(error.to_string().contains(field), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_workload_distribution_is_rejected() {
+        let fields = [
+            "primitives_per_frame",
+            "text_runs_per_frame",
+            "clone_bytes_per_frame",
+            "events_per_frame",
+            "clone_bytes_per_event",
+            "new_bars_per_frame",
+            "publications_coalesced_per_frame",
+        ];
+        for field in fields {
+            let well_formed = crate::t1::distribution(&[3, 5, 8]);
+            let mut workload = WorkloadReadings {
+                charts: 6,
+                totals: WorkloadTotals::default(),
+                primitives_per_frame: well_formed.clone(),
+                text_runs_per_frame: well_formed.clone(),
+                clone_bytes_per_frame: well_formed.clone(),
+                events_per_frame: well_formed.clone(),
+                clone_bytes_per_event: well_formed.clone(),
+                new_bars_per_frame: well_formed.clone(),
+                publications_coalesced_per_frame: well_formed,
+            };
+            let mut report = t1_report();
+            report.readings.workload = Metric::Measured(workload.clone());
+            report.validate().expect("well-formed workload readings");
+            let target = match field {
+                "primitives_per_frame" => &mut workload.primitives_per_frame,
+                "text_runs_per_frame" => &mut workload.text_runs_per_frame,
+                "clone_bytes_per_frame" => &mut workload.clone_bytes_per_frame,
+                "events_per_frame" => &mut workload.events_per_frame,
+                "clone_bytes_per_event" => &mut workload.clone_bytes_per_event,
+                "new_bars_per_frame" => &mut workload.new_bars_per_frame,
+                _ => &mut workload.publications_coalesced_per_frame,
+            };
+            *target = Metric::Measured(Distribution {
+                samples: 0,
+                p50: 0,
+                p95: 0,
+                p99: 0,
+                max: 0,
+                mean: 0,
+            });
+            report.readings.workload = Metric::Measured(workload);
             let error = report.validate().expect_err(field);
             assert!(error.to_string().contains(field), "{error:#}");
         }
