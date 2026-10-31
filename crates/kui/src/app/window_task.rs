@@ -945,7 +945,7 @@ impl WindowTask {
             self.observe_presented();
             self.retry.fail(now, self.scheduler.config().period);
         }
-        // FW2', ADR-047 rule 2: the renderer deferred render work that fits
+        // ADR-047 rule 2: the renderer deferred render work that fits
         // a later frame, and its region is in the compositor's damage. A
         // Paint frame records the unchanged tree, and its present draws the
         // region. The scheduler serves the request in the next free slot,

@@ -100,7 +100,7 @@ pub struct ProbeState {
     pub deadlines: u64,
     /// Wakes that carried a render-thread retry request.
     pub retries: u64,
-    /// Wakes that carried a render deferral (`WakeReason::DEFERRED`, FW2').
+    /// Wakes that carried a render deferral (`WakeReason::DEFERRED`).
     pub deferred_wakes: u64,
     /// Presented feedback the loop fed to its scheduler. The render thread
     /// stores the feedback without a wake, so this never adds to `wakes`.
@@ -488,7 +488,7 @@ impl LoopHarness {
     }
 
     /// Make the next submitted present defer render work that would draw
-    /// `region`, as a renderer's `defer_render_work` does (FW2'). Work that
+    /// `region`, as a renderer's `defer_render_work` does. Work that
     /// fits a later frame (`never_fits` false) makes the render thread
     /// signal `WakeReason::DEFERRED`; work that never fits is counted on the
     /// wake slot (`WakeSlot::deferrals_suppressed`).

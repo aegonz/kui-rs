@@ -248,7 +248,7 @@ pub(crate) trait PresentFrame {
     /// for the newer frame.
     fn retire_checked(&mut self, _snapshot: &FrameSnapshot) {}
 
-    /// Take what the renderer deferred in the frame just submitted (FW2').
+    /// Take what the renderer deferred in the frame just submitted.
     /// The render loop calls it for a submitted frame only. Test presenters
     /// defer nothing unless scripted to.
     fn take_render_deferrals(&mut self) -> RenderDeferrals {
@@ -444,7 +444,7 @@ impl PresentFrame for Compositor {
 /// publishes and the feedback at the top of its next iteration.
 ///
 /// A returned present also takes the render work its renderer deferred
-/// (FW2', [`PresentFrame::take_render_deferrals`]). Work that can never
+/// ([`PresentFrame::take_render_deferrals`]). Work that can never
 /// fit r(T) is counted on `wake` before the presented store
 /// ([`WakeSlot::note_deferral_suppressed`]) and re-arms nothing. Work that
 /// fits a later frame, whose region the compositor left in the damage,
@@ -577,8 +577,8 @@ fn render_loop_with_clock(
 
         match outcome.status() {
             SurfaceFrameStatus::Submitted => {
-                // FW2': what the renderer deferred in this frame. Work that
-                // can never fit r(T) is counted before the presented store
+                // What the renderer deferred in this frame. Work that can
+                // never fit r(T) is counted before the presented store
                 // below, so a reader that saw the store sees the count.
                 let deferrals = presenter.take_render_deferrals();
                 if deferrals.never_fits() > 0 {
@@ -623,11 +623,11 @@ fn render_loop_with_clock(
                         exact: false,
                     });
                 }
-                // FW2', ADR-047 rule 2: work that fits a later frame re-arms
-                // one. Its region is in the compositor's damage already
+                // ADR-047 rule 2: work that fits a later frame re-arms one.
+                // Its region is in the compositor's damage already
                 // (`damage_after_submit`); the window task requests Paint.
-                // Signalled after the store, so the loop that takes the bit
-                // has the feedback too.
+                // Signalled after the store, so the feedback is stored
+                // before the wake the bit raises.
                 if deferrals.fitting() > 0 {
                     wake.signal(WakeReason::DEFERRED);
                 }
@@ -4104,8 +4104,8 @@ mod tests {
         assert_eq!(wake.take(), WakeReason::PAINT);
     }
 
-    /// Scripted presenter for FW2': pops one status and the render work
-    /// that frame deferred per dequeued frame.
+    /// Scripted presenter that pops one status and the render work that
+    /// frame deferred per dequeued frame.
     struct DeferringPresenter {
         script: std::vec::IntoIter<(SurfaceFrameStatus, RenderDeferrals)>,
         pending: RenderDeferrals,

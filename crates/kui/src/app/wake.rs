@@ -118,7 +118,7 @@ impl WakeReason {
     pub const SHUTDOWN: Self = Self(1 << 11);
     /// The render thread submitted a frame whose renderer deferred render
     /// work that fits a later frame, and left the work's region in the
-    /// window's damage (FW2'). The window task requests a Paint frame for
+    /// window's damage. The window task requests a Paint frame for
     /// it. A frame bit: [`WakeSlot::take`] returns it. Work that can never
     /// fit is not signalled; [`WakeSlot::deferrals_suppressed`] counts it.
     pub const DEFERRED: Self = Self(1 << 12);
@@ -377,7 +377,7 @@ pub struct WakeSlot {
     /// ns.
     gpu_cost_ns: AtomicU64,
     /// Submitted frames whose renderer deferred work that can never fit the
-    /// render-stage budget (FW2'). Counted, never re-armed.
+    /// render-stage budget. Counted, never re-armed.
     deferrals_suppressed: AtomicU64,
     /// Signals that set a new bit (each unparks the waiter), for tests.
     #[cfg(test)]
@@ -619,14 +619,14 @@ impl WakeSlot {
     }
 
     /// Count a submitted frame whose renderer deferred work that can never
-    /// fit the render-stage budget r(T) (FW2'). Re-arming it would produce a
+    /// fit the render-stage budget r(T). Re-arming it would produce a
     /// frame per slot that defers it again, so it wakes nothing.
     pub(crate) fn note_deferral_suppressed(&self) {
         self.deferrals_suppressed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Submitted frames so far whose renderer deferred work that can never
-    /// fit (FW2'). The render thread counts each before it stores the
+    /// fit. The render thread counts each before it stores the
     /// frame's presented feedback.
     pub fn deferrals_suppressed(&self) -> u64 {
         self.deferrals_suppressed.load(Ordering::Relaxed)
@@ -1360,8 +1360,8 @@ mod tests {
         assert!(receiver.try_recv().is_ok());
     }
 
-    /// FW2': `DEFERRED` is a frame bit. `take` returns it, and
-    /// `take_channels` neither returns nor clears it.
+    /// `DEFERRED` is a frame bit. `take` returns it, and `take_channels`
+    /// neither returns nor clears it.
     #[test]
     fn deferred_is_a_frame_bit_that_take_returns() {
         assert_eq!(WakeReason::DEFERRED.0 & CHANNEL_BITS, 0);
@@ -1372,8 +1372,8 @@ mod tests {
         assert!(slot.take().is_empty());
     }
 
-    /// FW2': the render thread's count of submitted frames that deferred
-    /// work which can never fit.
+    /// The render thread's count of submitted frames that deferred work
+    /// which can never fit.
     #[test]
     fn deferrals_suppressed_counts_each_note() {
         let slot = WakeSlot::new();

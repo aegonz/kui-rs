@@ -1,5 +1,5 @@
-//! The render stage's clock (FW2'): the render-stage budget r(T) of the
-//! frame being rendered and the instant its clock started.
+//! The render stage's clock: the render-stage budget r(T) of the frame
+//! being rendered and the instant its clock started.
 
 use std::time::{Duration, Instant};
 
@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 /// `now`, so a caller reads the time once per decision, and a test can
 /// hold it still.
 ///
-/// The population gate owns the one instance a renderer has, until A23
-/// deletes the gate; the glyph worker's raster cap reads what is left
-/// through `UnifiedRenderer::render_stage_remaining` (GL4).
+/// The population gate owns the one instance a renderer has, for as long
+/// as the boundary caches it gates exist. What is left of the budget is
+/// read through `UnifiedRenderer::render_stage_remaining`, which the glyph
+/// worker's raster cap will read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RenderStageBudget {
     budget: Duration,
@@ -87,7 +88,7 @@ impl RenderStageBudget {
     /// Whether work estimated at `estimate` can never fit a frame: its
     /// estimate alone exceeds r(T), so even a frame that has spent nothing
     /// would overrun. Re-arming such work would produce a frame per slot
-    /// that defers it again (map FW-6).
+    /// that defers it again.
     pub(crate) const fn never_fits(&self, estimate: Duration) -> bool {
         estimate.as_nanos() > self.budget.as_nanos()
     }
