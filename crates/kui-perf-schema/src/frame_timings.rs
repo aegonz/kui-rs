@@ -28,7 +28,11 @@ pub const FRAME_STAGE_NAMES: [&str; 13] = [
     "present_called",
 ];
 
-/// `(field, from stage, to stage)` of every `FrameSpans` field, in field order.
+/// `(field, from stage, to stage)` of every `FrameSpans` field, in field order,
+/// for a frame checked before its acquire (A9).
+///
+/// A frame replaced after the acquire pairs four of them as
+/// [`REPLACED_FRAME_SPAN_STAGES`] does.
 pub const FRAME_SPAN_STAGES: [(&str, &str, &str); 14] = [
     ("ui_ns", "produce_start", "published"),
     ("handoff_ns", "published", "dequeued"),
@@ -38,12 +42,22 @@ pub const FRAME_SPAN_STAGES: [(&str, &str, &str); 14] = [
     ("a11y_ns", "laid_out", "a11y_done"),
     ("record_ns", "a11y_done", "recorded"),
     ("publish_ns", "recorded", "published"),
+    ("acquire_wait_ns", "damage_diffed", "acquired"),
+    ("take_latest_ns", "dequeued", "take_latest"),
+    ("damage_diff_ns", "take_latest", "damage_diffed"),
+    ("encode_ns", "acquired", "encoded"),
+    ("submit_ns", "encoded", "submitted"),
+    ("present_call_ns", "submitted", "present_called"),
+];
+
+/// The four spans a frame replaced after its acquire (A9) pairs in V1's
+/// order: its take and its damage diff follow the acquire. Every other
+/// span pairs as in [`FRAME_SPAN_STAGES`].
+pub const REPLACED_FRAME_SPAN_STAGES: [(&str, &str, &str); 4] = [
     ("acquire_wait_ns", "dequeued", "acquired"),
     ("take_latest_ns", "acquired", "take_latest"),
     ("damage_diff_ns", "take_latest", "damage_diffed"),
     ("encode_ns", "damage_diffed", "encoded"),
-    ("submit_ns", "encoded", "submitted"),
-    ("present_call_ns", "submitted", "present_called"),
 ];
 
 /// Committed records by terminal outcome (`kui_frame::timings::FrameOutcome`).
@@ -105,14 +119,17 @@ pub struct FrameSpans {
     pub record_ns: Metric<Distribution>,
     /// `recorded` to `published`.
     pub publish_ns: Metric<Distribution>,
-    /// `dequeued` to `acquired`: the drawable wait, before the take (V1-D12).
+    /// `damage_diffed` to `acquired`: the drawable wait, after the check (A9);
+    /// a replaced frame's runs from `dequeued`.
     pub acquire_wait_ns: Metric<Distribution>,
-    /// `acquired` to `take_latest`: taking the newest publication.
+    /// `dequeued` to `take_latest`: taking the newest publication, before the
+    /// check; a replaced frame's runs from `acquired`.
     pub take_latest_ns: Metric<Distribution>,
-    /// `take_latest` to `damage_diffed`.
+    /// `take_latest` to `damage_diffed`: the check's damage diff.
     pub damage_diff_ns: Metric<Distribution>,
-    /// `damage_diffed` to `encoded`: prep, encoding and
-    /// `CommandEncoder::finish`, inside which wgpu-core does the real encode.
+    /// `acquired` to `encoded`: prep, encoding and `CommandEncoder::finish`,
+    /// inside which wgpu-core does the real encode; a replaced frame's runs
+    /// from `damage_diffed`.
     pub encode_ns: Metric<Distribution>,
     /// `encoded` to `submitted`: `Queue::submit` alone.
     pub submit_ns: Metric<Distribution>,
@@ -618,14 +635,41 @@ mod tests {
     #[test]
     fn stage_names_and_span_stages_agree() {
         assert_eq!(FRAME_STAGE_NAMES.len(), 13);
-        for (field, from, to) in FRAME_SPAN_STAGES {
-            let from_index = FRAME_STAGE_NAMES.iter().position(|name| *name == from);
-            let to_index = FRAME_STAGE_NAMES.iter().position(|name| *name == to);
+        // A9: a checked frame runs take, check, acquire; a replaced frame
+        // runs V1's acquire, take, check, which is the stage enum's order.
+        let checked_order = [
+            "produce_start",
+            "rebuilt",
+            "laid_out",
+            "a11y_done",
+            "recorded",
+            "published",
+            "dequeued",
+            "take_latest",
+            "damage_diffed",
+            "acquired",
+            "encoded",
+            "submitted",
+            "present_called",
+        ];
+        let forward = |order: &[&str], field: &str, from: &str, to: &str| {
+            let from_index = order.iter().position(|name| *name == from);
+            let to_index = order.iter().position(|name| *name == to);
             assert!(from_index.is_some() && to_index.is_some(), "{field}");
             assert!(
                 from_index < to_index,
                 "{field} must run forward in pipeline order"
             );
+        };
+        for (field, from, to) in FRAME_SPAN_STAGES {
+            forward(&checked_order, field, from, to);
+        }
+        for (field, from, to) in REPLACED_FRAME_SPAN_STAGES {
+            assert!(
+                FRAME_SPAN_STAGES.iter().any(|(name, _, _)| *name == field),
+                "{field}"
+            );
+            forward(&FRAME_STAGE_NAMES, field, from, to);
         }
         let section = section();
         let spans = section.spans.in_order();

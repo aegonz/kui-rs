@@ -95,23 +95,24 @@ pub enum FrameStage {
     Recorded = 4,
     /// UI: snapshot handed to the render-thread mailbox.
     Published = 5,
-    /// Render: the render thread woke for a pending publication. V1 takes
-    /// the snapshot later, at `TakeLatest`, after the acquire. This is the
-    /// wake for the slot, not for the frame taken: on a frame taken in
-    /// place of the one the thread woke for
+    /// Render: the render thread woke for a pending publication. The render
+    /// thread then takes the newest publication, checks it and acquires
+    /// (A9). This is the wake for the slot, not for the frame taken: on a
+    /// frame taken in place of the one the thread woke for
     /// ([`FrameTimings::swapped_after_acquire`]) it precedes that frame's
-    /// own `Published`. The acquire wait is measured from it
+    /// own `Published`. A replaced frame's acquire wait is measured from it
     /// (`Dequeued` → `Acquired`), which is why it stays at the wake.
     Dequeued = 6,
-    /// Render: `Surface::get_current_texture` returned a drawable. V1
-    /// acquires before it takes the newest publication (V1-D12). A frame
-    /// whose rider reconfigured the surface acquires again after
-    /// `DamageDiffed`, and this stamp is that later acquire.
+    /// Render: `Surface::get_current_texture` returned a drawable. After the
+    /// check (A9); a frame replaced after the acquire keeps the acquire's
+    /// stamp. A frame whose rider reconfigured the surface acquires again
+    /// after `DamageDiffed`, and this stamp is that later acquire.
     Acquired = 7,
     /// Render: `FrameMailbox::take_latest` returned the newest publication,
-    /// after the acquire.
+    /// the take of the frame presented: before the check, or after the
+    /// acquire when it replaced the frame first taken.
     TakeLatest = 8,
-    /// Render: damage diff finished.
+    /// Render: the check's damage diff finished (before the acquire, A9).
     DamageDiffed = 9,
     /// Render: `CommandEncoder::finish` returned for the frame's commands
     /// (prep, encode and the retained-frame copy). wgpu-core does the real
