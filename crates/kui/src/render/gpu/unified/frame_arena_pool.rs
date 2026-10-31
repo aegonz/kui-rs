@@ -289,10 +289,6 @@ impl BufferPool {
 
     /// (uniform writes, bind groups created) by [`Self::alloc_uniform_write`]
     /// and [`Self::alloc_uniform_bind_group`] since the last call.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no frame records the arena's counts yet")
-    )]
     pub(super) fn take_frame_counts(&mut self) -> (u64, u64) {
         (
             std::mem::take(&mut self.frame_uniform_writes),

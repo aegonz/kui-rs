@@ -33,7 +33,9 @@ fn target(fixture: &test_gpu_fixture::TestGpuFixture) -> (wgpu::Texture, wgpu::T
     scissor_test_target(fixture, VIEWPORT.width as u32, VIEWPORT.height as u32)
 }
 
-/// `after`'s counts less `before`'s, field by field.
+/// `after`'s prep and effect counts less `before`'s, field by field. The
+/// binding counts stay 0: the tests here pin prep and effect work, and
+/// `steady_bindings` pins the bindings.
 const fn since(after: RenderWorkCounts, before: RenderWorkCounts) -> RenderWorkCounts {
     RenderWorkCounts {
         tessellated_primitives: after.tessellated_primitives - before.tessellated_primitives,
@@ -41,6 +43,8 @@ const fn since(after: RenderWorkCounts, before: RenderWorkCounts) -> RenderWorkC
         effect_copies: after.effect_copies - before.effect_copies,
         effect_blur_passes: after.effect_blur_passes - before.effect_blur_passes,
         effect_composites: after.effect_composites - before.effect_composites,
+        uniform_writes: 0,
+        bind_groups_created: 0,
     }
 }
 
@@ -423,6 +427,7 @@ fn a_full_frame_evaluates_each_effect_once() {
             effect_copies: 2,
             effect_blur_passes: 4,
             effect_composites: 2,
+            ..RenderWorkCounts::default()
         },
         "the blurred rect and the backdrop, each evaluated once"
     );

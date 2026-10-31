@@ -562,6 +562,7 @@ impl UnifiedRenderer {
             self.queue
                 .write_buffer(&self.uniform_buffer, 0, uniform_bytes);
             self.upload_cache.writes += 1;
+            self.frame_work.uniform_writes += 1;
         }
     }
 
@@ -833,6 +834,7 @@ impl UnifiedRenderer {
             self.queue
                 .write_buffer(&self.line_aa_uniform_buffer, 0, line_aa_uniform_bytes);
             self.upload_cache.writes += 1;
+            self.frame_work.uniform_writes += 1;
         }
     }
 
@@ -2152,6 +2154,7 @@ impl UnifiedRenderer {
             &self.device,
             &self.blur_texture_bind_group_layout,
             &self.blur_sampler,
+            &mut self.frame_work.bind_groups_created,
         );
         (uniform_slot, texture_bg)
     }

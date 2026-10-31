@@ -125,6 +125,12 @@ pub struct FrameMetrics {
     /// Effect composite draws the unified renderer issued this frame
     /// ([`RenderWorkCounts::effect_composites`](crate::render::RenderWorkCounts::effect_composites)).
     pub render_effect_composites: u64,
+    /// Uniform buffer writes the unified renderer made this frame
+    /// ([`RenderWorkCounts::uniform_writes`](crate::render::RenderWorkCounts::uniform_writes)).
+    pub render_uniform_writes: u64,
+    /// Bind groups the unified renderer made this frame
+    /// ([`RenderWorkCounts::bind_groups_created`](crate::render::RenderWorkCounts::bind_groups_created)).
+    pub render_bind_groups_created: u64,
     /// Shaped-text cache hits: every lookup (layout, damage, atlas
     /// preparation, tessellation) that found a shape.
     pub text_cache_hits: u64,

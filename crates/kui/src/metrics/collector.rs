@@ -81,6 +81,8 @@ pub struct MetricsCollector {
     render_effect_copies: AtomicU64,
     render_effect_blur_passes: AtomicU64,
     render_effect_composites: AtomicU64,
+    render_uniform_writes: AtomicU64,
+    render_bind_groups_created: AtomicU64,
     text_cache_hits: AtomicU64,
     text_cache_misses: AtomicU64,
     shape_invocations: AtomicU64,
@@ -258,6 +260,8 @@ impl MetricsCollector {
             render_effect_copies: AtomicU64::new(0),
             render_effect_blur_passes: AtomicU64::new(0),
             render_effect_composites: AtomicU64::new(0),
+            render_uniform_writes: AtomicU64::new(0),
+            render_bind_groups_created: AtomicU64::new(0),
             text_cache_hits: AtomicU64::new(0),
             text_cache_misses: AtomicU64::new(0),
             shape_invocations: AtomicU64::new(0),
@@ -350,6 +354,8 @@ impl MetricsCollector {
         self.render_effect_copies.store(0, Ordering::Relaxed);
         self.render_effect_blur_passes.store(0, Ordering::Relaxed);
         self.render_effect_composites.store(0, Ordering::Relaxed);
+        self.render_uniform_writes.store(0, Ordering::Relaxed);
+        self.render_bind_groups_created.store(0, Ordering::Relaxed);
         self.text_cache_hits.store(0, Ordering::Relaxed);
         self.text_cache_misses.store(0, Ordering::Relaxed);
         self.shape_invocations.store(0, Ordering::Relaxed);
@@ -429,6 +435,8 @@ impl MetricsCollector {
             render_effect_copies: self.render_effect_copies.load(Ordering::Relaxed),
             render_effect_blur_passes: self.render_effect_blur_passes.load(Ordering::Relaxed),
             render_effect_composites: self.render_effect_composites.load(Ordering::Relaxed),
+            render_uniform_writes: self.render_uniform_writes.load(Ordering::Relaxed),
+            render_bind_groups_created: self.render_bind_groups_created.load(Ordering::Relaxed),
             text_cache_hits: self.text_cache_hits.load(Ordering::Relaxed),
             text_cache_misses: self.text_cache_misses.load(Ordering::Relaxed),
             text: crate::text::TextCounters {
@@ -889,6 +897,18 @@ impl MetricsCollector {
             .fetch_add(composites, Ordering::Relaxed);
     }
 
+    /// Record one frame's uniform bindings in the unified renderer: the
+    /// uniform buffer writes it made and the bind groups it created (see
+    /// [`crate::render::RenderWorkCounts`]). The renderer calls it once per
+    /// frame.
+    #[inline]
+    pub fn record_render_bindings(&self, uniform_writes: u64, bind_groups_created: u64) {
+        self.render_uniform_writes
+            .fetch_add(uniform_writes, Ordering::Relaxed);
+        self.render_bind_groups_created
+            .fetch_add(bind_groups_created, Ordering::Relaxed);
+    }
+
     /// Count one shaped-text cache hit.
     #[inline]
     pub fn inc_text_cache_hit(&self) {
@@ -1264,6 +1284,10 @@ impl MetricsCollector {
     /// Record one frame's effect work (no-op without `metrics` feature).
     #[inline]
     pub fn record_effect_work(&self, _copies: u64, _blur_passes: u64, _composites: u64) {}
+
+    /// Record one frame's uniform bindings (no-op without `metrics` feature).
+    #[inline]
+    pub fn record_render_bindings(&self, _uniform_writes: u64, _bind_groups_created: u64) {}
 
     /// Count one shaped-text cache hit (no-op without `metrics` feature).
     #[inline]

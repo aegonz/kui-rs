@@ -111,13 +111,18 @@ impl ScratchTexture {
     /// combination would silently receive the first one's bind group.
     /// The pool and those resources share the renderer's lifetime, so
     /// the cached group can never outlive its layout.
+    ///
+    /// The call that makes the group adds 1 to `created`, so the caller
+    /// counts it among its frame's bind groups.
     pub(super) fn blur_texture_bind_group(
         &self,
         device: &Device,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
+        created: &mut u64,
     ) -> Arc<wgpu::BindGroup> {
         Arc::clone(self.blur_texture_bg.get_or_init(|| {
+            *created += 1;
             Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("kui_scratch_blur_texture_bg"),
                 layout,
@@ -275,9 +280,11 @@ mod tests {
         let mut pool = ScratchTexturePool::new(Arc::clone(&fx.device));
         let key = pool.key(100, 100, TextureFormat::Rgba8Unorm);
 
+        let mut created = 0;
         let tex = pool.acquire(key);
-        let first = tex.blur_texture_bind_group(&fx.device, &layout, &sampler);
-        let second = tex.blur_texture_bind_group(&fx.device, &layout, &sampler);
+        let first = tex.blur_texture_bind_group(&fx.device, &layout, &sampler, &mut created);
+        assert_eq!(created, 1, "the first call makes the bind group");
+        let second = tex.blur_texture_bind_group(&fx.device, &layout, &sampler, &mut created);
         assert!(
             Arc::ptr_eq(&first, &second),
             "repeated calls in one frame must return the same bind group"
@@ -287,11 +294,12 @@ mod tests {
         // texture, so the next frame's acquire reuses it too.
         pool.release(tex);
         let tex_again = pool.acquire(key);
-        let third = tex_again.blur_texture_bind_group(&fx.device, &layout, &sampler);
+        let third = tex_again.blur_texture_bind_group(&fx.device, &layout, &sampler, &mut created);
         assert!(
             Arc::ptr_eq(&first, &third),
             "pool release/acquire must preserve the memoized bind group"
         );
+        assert_eq!(created, 1, "a memoized bind group is made once");
     }
 
     #[test]

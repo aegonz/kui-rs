@@ -773,3 +773,19 @@ fn record_effect_work_accumulates_until_reset() {
     assert_eq!(metrics.render_effect_blur_passes, 0);
     assert_eq!(metrics.render_effect_composites, 0);
 }
+
+#[test]
+#[cfg(feature = "metrics")]
+fn record_render_bindings_accumulates_until_reset() {
+    let collector = MetricsCollector::new();
+    collector.record_render_bindings(5, 3);
+    collector.record_render_bindings(1, 0);
+
+    let metrics = collector.collect();
+    assert_eq!(metrics.render_uniform_writes, 6);
+    assert_eq!(metrics.render_bind_groups_created, 3);
+    collector.reset();
+    let metrics = collector.collect();
+    assert_eq!(metrics.render_uniform_writes, 0);
+    assert_eq!(metrics.render_bind_groups_created, 0);
+}
