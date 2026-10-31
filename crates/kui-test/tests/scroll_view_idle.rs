@@ -28,7 +28,7 @@ fn scrollbar_idle_settles_binding_after_animations_complete() {
     // Always-visible scrollbar so the bar appears even without an
     // active hover/scroll input. The strip-thickness + opacity animators
     // run their initial transitions immediately on mount.
-    let mut h = Harness::new(|| -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(|| -> Box<dyn AnyView> {
         Box::new(ScrollView::vertical(Empty).scrollbar_visibility(ScrollbarVisibility::Always))
     });
     h.pump_until_idle();

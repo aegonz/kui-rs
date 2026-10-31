@@ -102,6 +102,7 @@ fn cell_key(row: impl TestIndexValue, col: impl TestIndexValue) -> i64 {
 /// `find_by_key` / `try_find_by_key`.
 fn uniform_grid_harness() -> Harness {
     Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(deterministic_grid(
@@ -223,36 +224,38 @@ fn recycled_cells_unmount_on_the_view_container_runtime() {
     let saw_for_factory = Arc::clone(&saw_unmount);
     let runtime_for_factory = Arc::clone(&used_container_runtime);
 
-    let mut h = Harness::builder()
-        .size(120.0, 80.0)
-        .build(move || -> Box<dyn AnyView> {
-            let saw = Arc::clone(&saw_for_factory);
-            let runtime_matches = Arc::clone(&runtime_for_factory);
-            Box::new(
-                deterministic_grid(
-                    uniform_extents(100, 20.0),
-                    uniform_extents(1, 120.0),
-                    move |cell: CellVicinity| {
-                        let saw = Arc::clone(&saw);
-                        let runtime_matches = Arc::clone(&runtime_matches);
-                        let content = TextView::new(format!("runtime-row-{}", cell.row))
-                            .key(i64::try_from(cell.row.get()).expect("row key fits in i64"));
-                        Some(
-                            Box::new(LifecycleScope::new(content).on_unmount(move |ctx| {
-                                saw.store(true, Ordering::SeqCst);
-                                let ambient = tokio::runtime::Handle::current();
-                                runtime_matches.fetch_and(
-                                    ambient.id() == ctx.runtime().handle().id(),
-                                    Ordering::SeqCst,
-                                );
-                            })) as Box<dyn AnyView>,
-                        )
-                    },
+    let mut h =
+        Harness::builder()
+            .legacy_pump()
+            .size(120.0, 80.0)
+            .build(move || -> Box<dyn AnyView> {
+                let saw = Arc::clone(&saw_for_factory);
+                let runtime_matches = Arc::clone(&runtime_for_factory);
+                Box::new(
+                    deterministic_grid(
+                        uniform_extents(100, 20.0),
+                        uniform_extents(1, 120.0),
+                        move |cell: CellVicinity| {
+                            let saw = Arc::clone(&saw);
+                            let runtime_matches = Arc::clone(&runtime_matches);
+                            let content = TextView::new(format!("runtime-row-{}", cell.row))
+                                .key(i64::try_from(cell.row.get()).expect("row key fits in i64"));
+                            Some(
+                                Box::new(LifecycleScope::new(content).on_unmount(move |ctx| {
+                                    saw.store(true, Ordering::SeqCst);
+                                    let ambient = tokio::runtime::Handle::current();
+                                    runtime_matches.fetch_and(
+                                        ambient.id() == ctx.runtime().handle().id(),
+                                        Ordering::SeqCst,
+                                    );
+                                })) as Box<dyn AnyView>,
+                            )
+                        },
+                    )
+                    .cache_margin(0.0)
+                    .physics(ScrollPhysics::disabled()),
                 )
-                .cache_margin(0.0)
-                .physics(ScrollPhysics::disabled()),
-            )
-        });
+            });
     h.pump_until_idle();
     assert!(h.try_find_by_key(0_i64).is_some());
 
@@ -297,23 +300,23 @@ fn variable_row_heights_produce_correct_cumulative_offsets() {
         .unwrap();
     let expected_row5_height = snapshot.extent_at(fifth_row).unwrap();
 
-    let mut h =
-        Harness::builder()
-            .size(VIEWPORT_W, VIEWPORT_H)
-            .build(move || -> Box<dyn AnyView> {
-                let rows = source_backed_extents(Arc::clone(&row_sizes));
-                Box::new(deterministic_grid(
-                    rows,
-                    uniform_extents(COLS, COL_W),
-                    |cell: CellVicinity| {
-                        let label = format!("v{}c{}", cell.row, cell.col);
-                        Some(
-                            Box::new(TextView::new(label).key(cell_key(cell.row, cell.col)))
-                                as Box<dyn AnyView>,
-                        )
-                    },
-                ))
-            });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(VIEWPORT_W, VIEWPORT_H)
+        .build(move || -> Box<dyn AnyView> {
+            let rows = source_backed_extents(Arc::clone(&row_sizes));
+            Box::new(deterministic_grid(
+                rows,
+                uniform_extents(COLS, COL_W),
+                |cell: CellVicinity| {
+                    let label = format!("v{}c{}", cell.row, cell.col);
+                    Some(
+                        Box::new(TextView::new(label).key(cell_key(cell.row, cell.col)))
+                            as Box<dyn AnyView>,
+                    )
+                },
+            ))
+        });
     h.pump_until_idle();
 
     // Cell (5, 0) must sit at the cumulative row offset 180 (no scroll yet),
@@ -351,6 +354,7 @@ fn estimated_rows_measure_and_keep_cumulative_offsets_consistent() {
     // the estimate — the point is that the estimate→measure loop runs and
     // cumulative offsets stay self-consistent for measured rows.
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(deterministic_grid(
@@ -400,34 +404,34 @@ fn click_on_a_cell_routes_to_that_cell() {
     let clicks = Arc::new(AtomicUsize::new(0));
     let clicks_factory = Arc::clone(&clicks);
 
-    let mut h =
-        Harness::builder()
-            .size(VIEWPORT_W, VIEWPORT_H)
-            .build(move || -> Box<dyn AnyView> {
-                let clicks = Arc::clone(&clicks_factory);
-                Box::new(deterministic_grid(
-                    uniform_extents(ROWS, ROW_H),
-                    uniform_extents(COLS, COL_W),
-                    move |cell: CellVicinity| {
-                        let label = format!("r{}c{}", cell.row, cell.col);
-                        let key = cell_key(cell.row, cell.col);
-                        // Only the (2, 1) cell carries the click counter so a stray
-                        // click elsewhere cannot satisfy the assertion.
-                        if cell == CellVicinity::from_u64(2, 1) {
-                            let clicks = Arc::clone(&clicks);
-                            Some(Box::new(
-                                TextView::new(label)
-                                    .on_tap(move || {
-                                        clicks.fetch_add(1, Ordering::Relaxed);
-                                    })
-                                    .key(key),
-                            ) as Box<dyn AnyView>)
-                        } else {
-                            Some(Box::new(TextView::new(label).key(key)) as Box<dyn AnyView>)
-                        }
-                    },
-                ))
-            });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(VIEWPORT_W, VIEWPORT_H)
+        .build(move || -> Box<dyn AnyView> {
+            let clicks = Arc::clone(&clicks_factory);
+            Box::new(deterministic_grid(
+                uniform_extents(ROWS, ROW_H),
+                uniform_extents(COLS, COL_W),
+                move |cell: CellVicinity| {
+                    let label = format!("r{}c{}", cell.row, cell.col);
+                    let key = cell_key(cell.row, cell.col);
+                    // Only the (2, 1) cell carries the click counter so a stray
+                    // click elsewhere cannot satisfy the assertion.
+                    if cell == CellVicinity::from_u64(2, 1) {
+                        let clicks = Arc::clone(&clicks);
+                        Some(Box::new(
+                            TextView::new(label)
+                                .on_tap(move || {
+                                    clicks.fetch_add(1, Ordering::Relaxed);
+                                })
+                                .key(key),
+                        ) as Box<dyn AnyView>)
+                    } else {
+                        Some(Box::new(TextView::new(label).key(key)) as Box<dyn AnyView>)
+                    }
+                },
+            ))
+        });
     h.pump_until_idle();
 
     let target = h.find_by_key(cell_key(2, 1));
@@ -464,36 +468,34 @@ fn click_after_scroll_routes_to_the_now_visible_cell() {
     let clicks = Arc::new(AtomicUsize::new(0));
     let clicks_factory = Arc::clone(&clicks);
 
-    let mut h =
-        Harness::builder()
-            .size(VIEWPORT_W, VIEWPORT_H)
-            .build(move || -> Box<dyn AnyView> {
-                let clicks = Arc::clone(&clicks_factory);
-                Box::new(deterministic_grid(
-                    uniform_extents(ROWS, ROW_H),
-                    uniform_extents(COLS, COL_W),
-                    move |cell: CellVicinity| {
-                        let label = format!("r{}c{}", cell.row, cell.col);
-                        let key = cell_key(cell.row, cell.col);
-                        // Only the deep target cell carries the counter so a stray
-                        // click on any other cell cannot satisfy the assertion.
-                        if cell
-                            == CellVicinity::new(table_index(TARGET_ROW), table_index(TARGET_COL))
-                        {
-                            let clicks = Arc::clone(&clicks);
-                            Some(Box::new(
-                                TextView::new(label)
-                                    .on_tap(move || {
-                                        clicks.fetch_add(1, Ordering::Relaxed);
-                                    })
-                                    .key(key),
-                            ) as Box<dyn AnyView>)
-                        } else {
-                            Some(Box::new(TextView::new(label).key(key)) as Box<dyn AnyView>)
-                        }
-                    },
-                ))
-            });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(VIEWPORT_W, VIEWPORT_H)
+        .build(move || -> Box<dyn AnyView> {
+            let clicks = Arc::clone(&clicks_factory);
+            Box::new(deterministic_grid(
+                uniform_extents(ROWS, ROW_H),
+                uniform_extents(COLS, COL_W),
+                move |cell: CellVicinity| {
+                    let label = format!("r{}c{}", cell.row, cell.col);
+                    let key = cell_key(cell.row, cell.col);
+                    // Only the deep target cell carries the counter so a stray
+                    // click on any other cell cannot satisfy the assertion.
+                    if cell == CellVicinity::new(table_index(TARGET_ROW), table_index(TARGET_COL)) {
+                        let clicks = Arc::clone(&clicks);
+                        Some(Box::new(
+                            TextView::new(label)
+                                .on_tap(move || {
+                                    clicks.fetch_add(1, Ordering::Relaxed);
+                                })
+                                .key(key),
+                        ) as Box<dyn AnyView>)
+                    } else {
+                        Some(Box::new(TextView::new(label).key(key)) as Box<dyn AnyView>)
+                    }
+                },
+            ))
+        });
     h.pump_until_idle();
 
     // Row 42 starts far below the fold: not realized yet.
@@ -568,22 +570,22 @@ fn horizontal_scroll_changes_the_realized_column_set() {
     // `VirtualGridElement::max_scroll`.)
     let max_scroll_x = total_w - f64::from(VIEWPORT_W); // 1440 - 480 = 960
 
-    let mut h =
-        Harness::builder()
-            .size(VIEWPORT_W, VIEWPORT_H)
-            .build(move || -> Box<dyn AnyView> {
-                Box::new(deterministic_grid(
-                    uniform_extents(ROWS, ROW_H),
-                    uniform_extents(WIDE_COLS, COL_W),
-                    |cell: CellVicinity| {
-                        let label = format!("r{}c{}", cell.row, cell.col);
-                        Some(
-                            Box::new(TextView::new(label).key(wide_cell_key(cell.row, cell.col)))
-                                as Box<dyn AnyView>,
-                        )
-                    },
-                ))
-            });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(VIEWPORT_W, VIEWPORT_H)
+        .build(move || -> Box<dyn AnyView> {
+            Box::new(deterministic_grid(
+                uniform_extents(ROWS, ROW_H),
+                uniform_extents(WIDE_COLS, COL_W),
+                |cell: CellVicinity| {
+                    let label = format!("r{}c{}", cell.row, cell.col);
+                    Some(
+                        Box::new(TextView::new(label).key(wide_cell_key(cell.row, cell.col)))
+                            as Box<dyn AnyView>,
+                    )
+                },
+            ))
+        });
     h.pump_until_idle();
 
     // The far-right column is off-screen initially; the leftmost is realized.
@@ -645,6 +647,7 @@ fn viewport_larger_than_content_clamps_and_does_not_panic() {
     }
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(deterministic_grid(
@@ -700,6 +703,7 @@ fn blank_none_cells_are_absent_while_neighbors_realize() {
     // absent from the tree; their realized neighbors (even rows in col 0, and
     // every cell in col 1) must be present. Nothing may panic.
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(deterministic_grid(
@@ -750,6 +754,7 @@ fn blank_none_cells_are_absent_while_neighbors_realize() {
 fn empty_axis_grid_builds_with_no_realized_cells() {
     // (a) Zero rows: the grid builds and lays out with nothing realized.
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(deterministic_grid(
@@ -778,6 +783,7 @@ fn zero_size_viewport_pumps_without_realizing() {
     // (b) A grid in a 0×0 viewport pumps without panic and realizes nothing:
     // an empty visible window means no cells are mounted.
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(0.0, 0.0)
         .build(|| -> Box<dyn AnyView> {
             Box::new(deterministic_grid(
@@ -804,7 +810,7 @@ fn zero_size_viewport_pumps_without_realizing() {
 fn window_change_invalidates_only_intersecting_realized_cells() {
     let builds = Arc::new(Mutex::new(FxHashMap::<CellVicinity, usize>::default()));
     let update = Observable::new(GridContentUpdate::initial());
-    let mut h = Harness::builder().size(320.0, 160.0).build({
+    let mut h = Harness::builder().legacy_pump().size(320.0, 160.0).build({
         let builds = Arc::clone(&builds);
         let watched_update = update.clone();
         move || {
@@ -867,24 +873,26 @@ fn initial_range_update_still_realizes_unchanged_window_cells() {
             AxisRange::from_u64(0, 1).unwrap(),
         )),
     );
-    let mut h = Harness::builder()
-        .size(200.0, 24.0)
-        .build(move || -> Box<dyn AnyView> {
-            Box::new(
-                deterministic_grid(
-                    uniform_extents(1, 24.0),
-                    uniform_extents(2, 100.0),
-                    |cell| {
-                        Some(Box::new(
-                            TextView::new(format!("{}:{}", cell.row, cell.col))
-                                .key(cell_key(cell.row, cell.col)),
-                        ) as Box<dyn AnyView>)
-                    },
+    let mut h =
+        Harness::builder()
+            .legacy_pump()
+            .size(200.0, 24.0)
+            .build(move || -> Box<dyn AnyView> {
+                Box::new(
+                    deterministic_grid(
+                        uniform_extents(1, 24.0),
+                        uniform_extents(2, 100.0),
+                        |cell| {
+                            Some(Box::new(
+                                TextView::new(format!("{}:{}", cell.row, cell.col))
+                                    .key(cell_key(cell.row, cell.col)),
+                            ) as Box<dyn AnyView>)
+                        },
+                    )
+                    .cache_margin(0.0)
+                    .content_update(update.clone()),
                 )
-                .cache_margin(0.0)
-                .content_update(update.clone()),
-            )
-        });
+            });
     h.pump();
 
     assert!(h.try_find_by_key(cell_key(0, 0)).is_some());
@@ -898,7 +906,7 @@ fn initial_range_update_still_realizes_unchanged_window_cells() {
 fn range_update_keeps_unrelated_cached_blanks_unprobed() {
     let builds = Arc::new(Mutex::new(FxHashMap::<CellVicinity, usize>::default()));
     let update = Observable::new(GridContentUpdate::initial());
-    let mut h = Harness::builder().size(200.0, 24.0).build({
+    let mut h = Harness::builder().legacy_pump().size(200.0, 24.0).build({
         let builds = Arc::clone(&builds);
         let watched_update = update.clone();
         move || {
@@ -965,6 +973,7 @@ fn deep_scroll_keeps_local_bounds_precise() {
     .physics(ScrollPhysics::disabled())
     .scrollbar_visibility(ScrollbarVisibility::Hidden);
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(400.0, 240.0)
         .build(move || Box::new(grid.clone()) as Box<dyn AnyView>);
     h.pump();
@@ -1000,6 +1009,7 @@ fn declared_count_does_not_change_realization_or_work() {
         .physics(ScrollPhysics::disabled())
         .scrollbar_visibility(ScrollbarVisibility::Hidden);
         let mut h = Harness::builder()
+            .legacy_pump()
             .size(400.0, 200.0)
             .build(move || Box::new(grid.clone()) as Box<dyn AnyView>);
         h.pump();
@@ -1015,7 +1025,7 @@ fn declared_count_does_not_change_realization_or_work() {
 #[test]
 fn stable_identity_moves_between_coordinates_without_remounting() {
     let order = Observable::new((1_u64, ["A", "B"]));
-    let mut h = Harness::builder().size(240.0, 80.0).build({
+    let mut h = Harness::builder().legacy_pump().size(240.0, 80.0).build({
         let order = order.clone();
         move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -1055,7 +1065,7 @@ fn stable_identity_moves_between_coordinates_without_remounting() {
 #[test]
 fn duplicate_equal_identities_use_deterministic_revision_scoped_fallbacks() {
     let update = Observable::new(GridContentUpdate::initial());
-    let mut h = Harness::builder().size(240.0, 80.0).build({
+    let mut h = Harness::builder().legacy_pump().size(240.0, 80.0).build({
         let update = update.clone();
         move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -1133,6 +1143,7 @@ fn sparse_axis_window_reports_actual_nonzero_metric_query_work() {
     .physics(ScrollPhysics::disabled())
     .scrollbar_visibility(ScrollbarVisibility::Hidden);
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(400.0, 200.0)
         .build(move || Box::new(grid.clone()) as Box<dyn AnyView>);
     h.pump();
@@ -1226,6 +1237,7 @@ fn momentum_enabled_fling_activates_and_settles() {
     const FLING_ROW_H: f32 = 30.0;
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -1371,6 +1383,7 @@ fn momentum_cancel_discards_velocity_without_launching_fling() {
     const FLING_ROW_H: f32 = 30.0;
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -1444,6 +1457,7 @@ fn momentum_fling_stops_when_bounded_edge_clamps() {
     const EDGE_ROW_H: f32 = 30.0;
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -1561,6 +1575,7 @@ fn scrollbar_always_overflow_renders_thumb() {
     const THUMB_H_UPPER: f32 = VIEWPORT_H * 0.5; // accept up to half-viewport
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -1629,6 +1644,7 @@ fn scrollbar_always_overflow_renders_thumb() {
 #[test]
 fn scrollbar_auto_no_thumb_at_rest() {
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -1683,6 +1699,7 @@ fn scrollbar_drag_thumb_scrolls_body() {
     const THUMB_INSET: f32 = 1.0;
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -1759,6 +1776,7 @@ fn scrollbar_drag_thumb_scrolls_body() {
 #[test]
 fn momentum_explicit_disabled_physics_no_tickers() {
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -1821,6 +1839,7 @@ fn scrollbar_live_during_multiple_recycle_realize_cycles() {
     const STEPS: usize = 5; // number of scroll steps
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT_W, VIEWPORT_H)
         .build(|| -> Box<dyn AnyView> {
             Box::new(

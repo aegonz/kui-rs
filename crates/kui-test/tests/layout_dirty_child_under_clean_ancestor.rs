@@ -162,7 +162,7 @@ fn build_probe(intermediate_ancestor: bool) -> Probe {
     let obs_f = observed.clone();
     let probe_id_f = Arc::clone(&probe_id);
     let sibling_obs_f = Arc::clone(&sibling_obs);
-    let harness = Harness::new(move || {
+    let harness = Harness::legacy(move || {
         // Only the sibling text owns the observable dependency. The probe and
         // both VStack ancestors remain outside that scope, so a sibling write
         // cannot conservatively dirty the invariant's supposedly-clean spine.

@@ -31,7 +31,10 @@ pub fn run(scene: Arc<dyn Scene>, frames: u64) -> Vec<FrameSample> {
     let (w, h) = scene.size();
     let scale = scene.scale_factor();
     let scene_for_factory = Arc::clone(&scene);
-    let mut builder = kui_test::Harness::builder().size(w, h).scale_factor(scale);
+    let mut builder = kui_test::Harness::builder()
+        .legacy_pump()
+        .size(w, h)
+        .scale_factor(scale);
     if scene.deterministic_font() {
         builder = builder.deterministic_font();
     }

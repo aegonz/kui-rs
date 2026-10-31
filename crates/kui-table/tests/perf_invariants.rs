@@ -45,6 +45,7 @@ fn run_counted_workload(rows: u64, columns: u64) -> WorkloadCheckpoint {
     let root_factory_runs = Arc::new(AtomicUsize::new(0));
     let observed_root_factory_runs = Arc::clone(&root_factory_runs);
     let mut harness = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT.width, VIEWPORT.height)
         .build(move || -> Box<dyn AnyView> {
             observed_root_factory_runs.fetch_add(1, Ordering::Relaxed);
@@ -211,6 +212,7 @@ fn source_publish_and_operations_touch_only_intersecting_realized_cells() {
     let source_root_runs = Arc::new(AtomicUsize::new(0));
     let observed_source_root_runs = Arc::clone(&source_root_runs);
     let mut source_harness = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT.width, VIEWPORT.height)
         .build(move || -> Box<dyn AnyView> {
             observed_source_root_runs.fetch_add(1, Ordering::Relaxed);
@@ -237,6 +239,7 @@ fn source_publish_and_operations_touch_only_intersecting_realized_cells() {
     let operation_root_runs = Arc::new(AtomicUsize::new(0));
     let observed_operation_root_runs = Arc::clone(&operation_root_runs);
     let mut operation_harness = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT.width, VIEWPORT.height)
         .build(move || -> Box<dyn AnyView> {
             observed_operation_root_runs.fetch_add(1, Ordering::Relaxed);
@@ -402,6 +405,7 @@ fn selection_drag_autoscroll_retires_layout_owner_records() {
     let selection = Arc::new(TableSelectionController::new());
     let table_selection = Arc::clone(&selection);
     let mut harness = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT.width, VIEWPORT.height)
         .record_dispatch(false)
         .build(move || -> Box<dyn AnyView> {

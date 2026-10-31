@@ -160,6 +160,7 @@ impl Element for LayoutTimeOwnerElement {
 #[test]
 fn boundary_in_a_grid_cell_replays_its_capture_on_quiet_frames() {
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(CELL_W, CELL_H)
         .build(|| Box::new(grid_with_theme_reading_boundary_cell()));
     h.container_mut().set_theme_controller(theme().erased());
@@ -179,6 +180,7 @@ fn boundary_in_a_grid_cell_replays_its_capture_on_quiet_frames() {
 fn theme_change_recaptures_a_boundary_in_a_retained_grid_cell() {
     let theme = theme();
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(CELL_W, CELL_H)
         .build(|| Box::new(grid_with_theme_reading_boundary_cell()));
     h.container_mut().set_theme_controller(theme.erased());
@@ -206,15 +208,18 @@ fn theme_change_recaptures_a_cell_its_grid_describes_again_at_layout_time() {
     let theme = theme();
     let revision = Observable::new(0_u64);
     let state = revision.clone();
-    let mut h = Harness::builder().size(CELL_W, CELL_H).build(move || {
-        let state = state.clone();
-        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
-            LayoutTimeOwner {
-                grid: grid_with_theme_reading_boundary_cell(),
-                revision: cx.read(&state),
-            }
-        }))
-    });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(CELL_W, CELL_H)
+        .build(move || {
+            let state = state.clone();
+            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
+                LayoutTimeOwner {
+                    grid: grid_with_theme_reading_boundary_cell(),
+                    revision: cx.read(&state),
+                }
+            }))
+        });
     h.container_mut().set_theme_controller(theme.erased());
     h.pump_until_idle();
     revision.set(1);

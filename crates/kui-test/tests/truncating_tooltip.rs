@@ -36,6 +36,7 @@ fn harness_with_cell_width(cell_width: f32) -> Harness {
 
 fn harness_with_cell_width_and_delay(cell_width: f32, tooltip_delay: Duration) -> Harness {
     Harness::builder()
+        .legacy_pump()
         .size(400.0, 200.0)
         .deterministic_font()
         .build(move || -> Box<dyn AnyView> {
@@ -156,6 +157,7 @@ fn relayout_from_clipped_to_fits_disarms_tooltip() {
     let cell_width = Observable::new(90.0_f32);
     let cell_for_factory = cell_width.clone();
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(400.0, 200.0)
         .deterministic_font()
         .build(move || -> Box<dyn AnyView> {

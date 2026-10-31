@@ -827,6 +827,7 @@ mod tests {
         let factory = Arc::clone(&scene);
         let (width, height) = scene.size();
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(width, height)
             .scale_factor(scene.scale_factor())
             .build(move || factory.root_blueprint());

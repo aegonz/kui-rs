@@ -172,7 +172,7 @@ fn stationary_chart_frames_defer_spatial_walk_and_bulk_rebuild() {
 
     let button_presses = presses.clone();
     let tick_for_view = tick.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             // Read the tick so a per-frame `set` re-runs this scope; the
             // value never influences layout, so all measured sizes are
@@ -246,7 +246,7 @@ fn stationary_chart_frames_with_unchanged_popup_still_defer_spatial_walk() {
 
     let button_presses = presses.clone();
     let tick_for_view = tick.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let _ = ctx.read(&tick_for_view);
             let chart: Box<dyn AnyView> = Box::new(ConstantChartView { id: chart_id });
@@ -298,7 +298,7 @@ fn same_id_hit_test_contract_toggle_is_respected_before_layout() {
     let enabled = Observable::new(true);
     let button_presses = presses.clone();
     let enabled_for_view = enabled.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let enabled = ctx.read(&enabled_for_view);
             VStack::new((
@@ -348,7 +348,7 @@ fn reorder_and_hit_test_revocation_in_one_rebuild_miss_before_layout() {
     let factory_presses_b = presses_b.clone();
     let factory_swapped = swapped.clone();
     let factory_a_enabled = a_enabled.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let swapped = ctx.read(&factory_swapped);
             let a_enabled = ctx.read(&factory_a_enabled);

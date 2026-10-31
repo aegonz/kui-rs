@@ -60,12 +60,15 @@ mod tests {
     use super::*;
 
     fn harness() -> Harness {
-        let mut harness = Harness::builder().size(400.0, 300.0).build(|| {
-            Box::new(VStack::new((
-                TextView::new("alpha"),
-                CanvasView::new(|_, _| {}).fill_width().frame_height(100.0),
-            )))
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 300.0)
+            .build(|| {
+                Box::new(VStack::new((
+                    TextView::new("alpha"),
+                    CanvasView::new(|_, _| {}).fill_width().frame_height(100.0),
+                )))
+            });
         harness.pump_until_idle();
         harness
     }

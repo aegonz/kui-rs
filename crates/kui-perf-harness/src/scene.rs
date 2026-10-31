@@ -172,7 +172,7 @@ mod tests {
             tick: Observable::new(0),
         });
         let scene_for_root = Arc::clone(&scene);
-        let mut harness = kui_test::Harness::new(move || scene_for_root.root_blueprint());
+        let mut harness = kui_test::Harness::legacy(move || scene_for_root.root_blueprint());
         harness.pump_until_idle();
 
         for frame in 1..=4 {

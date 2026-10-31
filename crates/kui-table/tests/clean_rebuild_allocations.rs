@@ -91,6 +91,7 @@ fn measured_rebuild(harness: &mut Harness) -> (bool, AllocSnapshot) {
 #[test]
 fn table_scroll_frames_rebuild_without_allocating() {
     let mut harness = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT.width, VIEWPORT.height)
         .record_dispatch(false)
         .build(|| -> Box<dyn AnyView> { Box::new(table()) });

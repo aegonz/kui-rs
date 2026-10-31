@@ -16,7 +16,7 @@ use kui_test::Harness;
 
 #[test]
 fn repaint_boundary_emits_primitives_at_baseline() {
-    let mut h = Harness::new(|| {
+    let mut h = Harness::legacy(|| {
         Box::new(
             RectView::filled(Color::RED)
                 .size(80.0, 40.0)
@@ -36,7 +36,7 @@ fn repaint_boundary_emits_primitives_at_baseline() {
 
 #[test]
 fn repaint_boundary_replays_cache_on_unchanged_second_render() {
-    let mut h = Harness::new(|| {
+    let mut h = Harness::legacy(|| {
         Box::new(
             RectView::filled(Color::BLUE)
                 .size(120.0, 60.0)
@@ -58,7 +58,7 @@ fn repaint_boundary_replays_cache_on_unchanged_second_render() {
 
 #[test]
 fn repaint_boundary_refills_cache_after_resize() {
-    let mut h = Harness::new(|| {
+    let mut h = Harness::legacy(|| {
         Box::new(
             RectView::filled(Color::GREEN)
                 .size(80.0, 40.0)
@@ -102,7 +102,7 @@ fn repaint_boundary_cache_revalidates_after_paint_only_update() {
 
     let obs = Observable::new(0_i32);
     let obs_factory = obs.clone();
-    let mut h = Harness::new(move || {
+    let mut h = Harness::legacy(move || {
         let obs = obs_factory.clone();
         Box::new(
             reactive_text(obs, |v: &i32| format!("v={v}"))
@@ -158,7 +158,7 @@ fn static_boundary_sibling_keeps_hitting_while_live_sibling_churns() {
 
     let live = Observable::new(0_i32);
     let live_factory = live.clone();
-    let mut h = Harness::new(move || {
+    let mut h = Harness::legacy(move || {
         let live = live_factory.clone();
         let live_cell = reactive_text(live, |v: &i32| format!("v={v}"))
             .candidates(vec![Cow::Borrowed("v=99999")]);

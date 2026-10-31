@@ -29,19 +29,22 @@ use kui_test::Harness;
 /// emit a `LayoutOverflowEvent`, never panic.
 #[test]
 fn overflow_visible_records_event_but_does_not_panic() {
-    let mut h = Harness::builder().size(800.0, 600.0).build(|| {
-        Box::new(
-            HStack::new((
-                RectView::filled(Color::RED).size(150.0, 30.0),
-                RectView::filled(Color::GREEN).size(150.0, 30.0),
-                RectView::filled(Color::BLUE).size(150.0, 30.0),
-                RectView::filled(Color::WHITE).size(150.0, 30.0),
-                RectView::filled(Color::BLACK).size(150.0, 30.0),
-                RectView::filled(Color::RED).size(150.0, 30.0),
-            ))
-            .frame_width(100.0),
-        )
-    });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(800.0, 600.0)
+        .build(|| {
+            Box::new(
+                HStack::new((
+                    RectView::filled(Color::RED).size(150.0, 30.0),
+                    RectView::filled(Color::GREEN).size(150.0, 30.0),
+                    RectView::filled(Color::BLUE).size(150.0, 30.0),
+                    RectView::filled(Color::WHITE).size(150.0, 30.0),
+                    RectView::filled(Color::BLACK).size(150.0, 30.0),
+                    RectView::filled(Color::RED).size(150.0, 30.0),
+                ))
+                .frame_width(100.0),
+            )
+        });
     h.pump_until_idle();
 
     let events = h.layout_overflows();
@@ -63,20 +66,23 @@ fn overflow_visible_records_event_but_does_not_panic() {
 /// overflow events fire.
 #[test]
 fn overflow_shrink_eliminates_event() {
-    let mut h = Harness::builder().size(800.0, 600.0).build(|| {
-        Box::new(
-            HStack::new((
-                RectView::filled(Color::RED).size(150.0, 30.0),
-                RectView::filled(Color::GREEN).size(150.0, 30.0),
-                RectView::filled(Color::BLUE).size(150.0, 30.0),
-                RectView::filled(Color::WHITE).size(150.0, 30.0),
-                RectView::filled(Color::BLACK).size(150.0, 30.0),
-                RectView::filled(Color::RED).size(150.0, 30.0),
-            ))
-            .overflow_shrink()
-            .frame_width(100.0),
-        )
-    });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(800.0, 600.0)
+        .build(|| {
+            Box::new(
+                HStack::new((
+                    RectView::filled(Color::RED).size(150.0, 30.0),
+                    RectView::filled(Color::GREEN).size(150.0, 30.0),
+                    RectView::filled(Color::BLUE).size(150.0, 30.0),
+                    RectView::filled(Color::WHITE).size(150.0, 30.0),
+                    RectView::filled(Color::BLACK).size(150.0, 30.0),
+                    RectView::filled(Color::RED).size(150.0, 30.0),
+                ))
+                .overflow_shrink()
+                .frame_width(100.0),
+            )
+        });
     h.pump_until_idle();
 
     let events = h.layout_overflows();
@@ -95,17 +101,20 @@ fn overflow_shrink_handles_bounds_tightening_on_resize() {
     // toggles between 800 and 100 to simulate reactive shrinkage.
     // For this test we just exercise two harness sizes: at large+frame=800
     // the children fit; at small+frame=100 they need shrinking.
-    let mut h = Harness::builder().size(800.0, 600.0).build(|| {
-        Box::new(
-            HStack::new((
-                RectView::filled(Color::RED).size(150.0, 30.0),
-                RectView::filled(Color::GREEN).size(150.0, 30.0),
-                RectView::filled(Color::BLUE).size(150.0, 30.0),
-            ))
-            .overflow_shrink()
-            .frame_width(800.0),
-        )
-    });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(800.0, 600.0)
+        .build(|| {
+            Box::new(
+                HStack::new((
+                    RectView::filled(Color::RED).size(150.0, 30.0),
+                    RectView::filled(Color::GREEN).size(150.0, 30.0),
+                    RectView::filled(Color::BLUE).size(150.0, 30.0),
+                ))
+                .overflow_shrink()
+                .frame_width(800.0),
+            )
+        });
     h.pump_until_idle();
     let initial = h.layout_overflows();
     assert!(
@@ -129,7 +138,7 @@ fn overflow_shrink_handles_bounds_tightening_on_resize() {
 /// "no false positives" half of the contract.
 #[test]
 fn no_overflow_for_well_behaved_layout() {
-    let mut h = Harness::new(|| Box::new(Empty));
+    let mut h = Harness::legacy(|| Box::new(Empty));
     h.pump_until_idle();
     assert!(h.layout_overflows().is_empty());
 }

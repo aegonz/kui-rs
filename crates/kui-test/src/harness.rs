@@ -137,6 +137,13 @@ struct LegacyCore {
     frame_slot: u64,
 }
 
+/// Which core [`HarnessBuilder::build`] makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoreKind {
+    /// V1's hand-mirrored pump (`legacy_pump()`).
+    Legacy,
+}
+
 /// The accumulator buffers of the live [`DirtyObserver`]s, held weakly.
 type DirtyObserverList = Mutex<Vec<Weak<Mutex<FxHashSet<ElementId>>>>>;
 
@@ -181,6 +188,7 @@ pub struct HarnessBuilder {
     shader_registry: kui::render::ShaderRegistry,
     deterministic_font: bool,
     record_dispatch: bool,
+    core: CoreKind,
 }
 
 impl Default for HarnessBuilder {
@@ -193,6 +201,7 @@ impl Default for HarnessBuilder {
             shader_registry: kui::render::ShaderRegistry::new(),
             deterministic_font: false,
             record_dispatch: true,
+            core: CoreKind::Legacy,
         }
     }
 }
@@ -212,6 +221,16 @@ impl HarnessBuilder {
     #[must_use]
     pub fn record_dispatch(mut self, record: bool) -> Self {
         self.record_dispatch = record;
+        self
+    }
+
+    /// Run this harness on V1's hand-mirrored pump instead of the
+    /// production frame loop. A migration marker (test-harness plan,
+    /// decision 5): PRs 3 and 4 of that plan remove it suite by suite, and
+    /// HA6 deletes it.
+    #[must_use]
+    pub fn legacy_pump(mut self) -> Self {
+        self.core = CoreKind::Legacy;
         self
     }
 
@@ -354,6 +373,11 @@ impl HarnessBuilder {
         container.handle_input_outcome(InputEvent::WindowFocusGained {
             timestamp: focus_ts,
         });
+        debug_assert_eq!(
+            self.core,
+            CoreKind::Legacy,
+            "the frame core lands in the next commit"
+        );
         let core = Core::Legacy(Box::new(LegacyCore {
             container,
             fake_clock,
@@ -385,6 +409,15 @@ impl Harness {
         F: FnOnce() -> Box<dyn AnyView> + Send + 'static,
     {
         HarnessBuilder::new().build(view_factory)
+    }
+
+    /// [`Harness::new`] on V1's hand-mirrored pump. A migration marker
+    /// (test-harness plan, decision 5), deleted in HA6.
+    pub fn legacy<F>(view_factory: F) -> Self
+    where
+        F: FnOnce() -> Box<dyn AnyView> + Send + 'static,
+    {
+        HarnessBuilder::new().legacy_pump().build(view_factory)
     }
 
     /// Open a builder for explicit configuration.
@@ -1399,7 +1432,7 @@ mod phase_a_tests {
 
     #[test]
     fn dirty_inspection_is_exact_and_non_draining() {
-        let mut harness = Harness::new(|| Box::new(RectView::new()));
+        let mut harness = Harness::legacy(|| Box::new(RectView::new()));
         harness.pump();
 
         harness.dirty_registry().clear();
@@ -1433,7 +1466,7 @@ mod phase_a_tests {
 
     #[test]
     fn accessibility_only_pump_converges_without_factory_layout_or_spatial_work() {
-        let mut harness = Harness::new(|| Box::new(RectView::new()));
+        let mut harness = Harness::legacy(|| Box::new(RectView::new()));
         harness.pump_until_idle();
         let layout_before = harness.full_relayout_passes();
         let spatial_before = harness.spatial_index_bulk_rebuilds();
@@ -1538,13 +1571,16 @@ mod assert_overflow_tests {
     // A clean layout: small children inside a generous frame. No overflow.
     #[test]
     fn assert_no_layout_overflows_passes_on_clean_layout() {
-        let mut h = Harness::builder().size(400.0, 400.0).build(|| {
-            Box::new(VStack::new(vec![Box::new(
-                RectView::filled(Color::rgb(10, 10, 10))
-                    .frame_width(50.0)
-                    .frame_height(50.0),
-            ) as Box<dyn AnyView>]))
-        });
+        let mut h = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 400.0)
+            .build(|| {
+                Box::new(VStack::new(vec![Box::new(
+                    RectView::filled(Color::rgb(10, 10, 10))
+                        .frame_width(50.0)
+                        .frame_height(50.0),
+                ) as Box<dyn AnyView>]))
+            });
         h.pump_until_idle();
         h.assert_no_layout_overflows(); // must not panic
     }
@@ -1554,25 +1590,28 @@ mod assert_overflow_tests {
     fn assert_no_layout_overflows_panics_on_overflow() {
         // Three 300px children in a 596-wide window: the HStack clamps to 596
         // (Invariant 1) and the children spill -> geometric overflow events.
-        let mut h = Harness::builder().size(596.0, 100.0).build(|| {
-            Box::new(HStack::new(vec![
-                Box::new(
-                    RectView::filled(Color::rgb(1, 1, 1))
-                        .frame_width(300.0)
-                        .frame_height(40.0),
-                ) as Box<dyn AnyView>,
-                Box::new(
-                    RectView::filled(Color::rgb(1, 1, 1))
-                        .frame_width(300.0)
-                        .frame_height(40.0),
-                ) as Box<dyn AnyView>,
-                Box::new(
-                    RectView::filled(Color::rgb(1, 1, 1))
-                        .frame_width(300.0)
-                        .frame_height(40.0),
-                ) as Box<dyn AnyView>,
-            ]))
-        });
+        let mut h = Harness::builder()
+            .legacy_pump()
+            .size(596.0, 100.0)
+            .build(|| {
+                Box::new(HStack::new(vec![
+                    Box::new(
+                        RectView::filled(Color::rgb(1, 1, 1))
+                            .frame_width(300.0)
+                            .frame_height(40.0),
+                    ) as Box<dyn AnyView>,
+                    Box::new(
+                        RectView::filled(Color::rgb(1, 1, 1))
+                            .frame_width(300.0)
+                            .frame_height(40.0),
+                    ) as Box<dyn AnyView>,
+                    Box::new(
+                        RectView::filled(Color::rgb(1, 1, 1))
+                            .frame_width(300.0)
+                            .frame_height(40.0),
+                    ) as Box<dyn AnyView>,
+                ]))
+            });
         h.pump_until_idle();
         h.assert_no_layout_overflows();
     }

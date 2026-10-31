@@ -77,6 +77,7 @@ fn a_gpu_error_on_another_device_leaves_the_harness_replaying() {
     const WINDOW: (f32, f32) = (300.0, 100.0);
 
     let mut bare = kui_test::Harness::builder()
+        .legacy_pump()
         .size(WINDOW.0, WINDOW.1)
         .build(|| {
             Box::new(HStack::new((
@@ -89,6 +90,7 @@ fn a_gpu_error_on_another_device_leaves_the_harness_replaying() {
     let want = bare.render_to_image();
 
     let mut bounded = kui_test::Harness::builder()
+        .legacy_pump()
         .size(WINDOW.0, WINDOW.1)
         .build(|| {
             Box::new(HStack::new((

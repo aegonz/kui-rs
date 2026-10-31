@@ -93,7 +93,7 @@ fn spatial_index_cache_skips_quiet_frames() {
     let view = StableTreeView {
         id: ElementId::new(),
     };
-    let mut h = Harness::new(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
     h.pump_until_idle();
 
     let after_mount = h.spatial_index_rebuild_invocations();

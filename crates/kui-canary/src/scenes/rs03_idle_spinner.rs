@@ -236,6 +236,7 @@ mod tests {
         let scene = Arc::new(IdleSpinnerScene::new(config));
         let (width, height) = scene.size();
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(width, height)
             .build(move || scene.root_blueprint());
         harness.pump_until_idle();

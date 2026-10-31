@@ -138,20 +138,20 @@ fn source_backed_table_rasterizes_header_frozen_band_and_scrollbars() {
         })
         .expect("pixel fixture columns are valid");
     let columns: Arc<dyn TableColumnSource<&'static str, u64>> = Arc::new(column_source);
-    let mut harness =
-        Harness::builder()
-            .size(TABLE_WIDTH, TABLE_HEIGHT)
-            .build(move || -> Box<dyn AnyView> {
-                let table = Table::new(Arc::clone(&data), Arc::clone(&columns))
-                    .frozen_columns(TableIndex::new(1))
-                    .style(TableStyle::default().header_background(HEADER_FILL))
-                    .scrollbar_visibility(ScrollbarVisibility::Always);
-                Box::new(
-                    table
-                        .header_height(f64::from(HEADER_HEIGHT))
-                        .expect("pixel fixture header height is valid"),
-                )
-            });
+    let mut harness = Harness::builder()
+        .legacy_pump()
+        .size(TABLE_WIDTH, TABLE_HEIGHT)
+        .build(move || -> Box<dyn AnyView> {
+            let table = Table::new(Arc::clone(&data), Arc::clone(&columns))
+                .frozen_columns(TableIndex::new(1))
+                .style(TableStyle::default().header_background(HEADER_FILL))
+                .scrollbar_visibility(ScrollbarVisibility::Always);
+            Box::new(
+                table
+                    .header_height(f64::from(HEADER_HEIGHT))
+                    .expect("pixel fixture header height is valid"),
+            )
+        });
     harness.pump_until_idle();
     let resting = harness.render_to_image();
     assert_single_scrollbar_pair(&mut harness);

@@ -11,19 +11,22 @@ const ROWS: usize = 400;
 const ROW_HEIGHT: f32 = 24.0;
 
 fn rows() -> Harness {
-    let mut harness = Harness::builder().size(400.0, 300.0).build(|| {
-        let rows: Vec<Box<dyn AnyView>> = (0..ROWS)
-            .map(|row| {
-                Box::new(TextView::new(format!("row {row}")).frame_height(ROW_HEIGHT))
-                    as Box<dyn AnyView>
-            })
-            .collect();
-        Box::new(
-            ScrollView::vertical(VStack::new(rows))
-                .fill_width()
-                .fill_height(),
-        )
-    });
+    let mut harness = Harness::builder()
+        .legacy_pump()
+        .size(400.0, 300.0)
+        .build(|| {
+            let rows: Vec<Box<dyn AnyView>> = (0..ROWS)
+                .map(|row| {
+                    Box::new(TextView::new(format!("row {row}")).frame_height(ROW_HEIGHT))
+                        as Box<dyn AnyView>
+                })
+                .collect();
+            Box::new(
+                ScrollView::vertical(VStack::new(rows))
+                    .fill_width()
+                    .fill_height(),
+            )
+        });
     harness.pump_until_idle();
     harness
 }

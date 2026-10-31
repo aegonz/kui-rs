@@ -144,6 +144,7 @@ fn harness(
     let root_factory_runs = Arc::new(AtomicU64::new(0));
     let observed_root_factory_runs = Arc::clone(&root_factory_runs);
     let mut harness = Harness::builder()
+        .legacy_pump()
         .size(VIEWPORT.width, VIEWPORT.height)
         .record_dispatch(false)
         .build(move || -> Box<dyn AnyView> {
@@ -201,6 +202,7 @@ impl InMemoryOperationHarness {
         let root_factory_runs = Arc::new(AtomicU64::new(0));
         let observed_root_factory_runs = Arc::clone(&root_factory_runs);
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(VIEWPORT.width, VIEWPORT.height)
             .record_dispatch(false)
             .build(move || -> Box<dyn AnyView> {
@@ -306,6 +308,7 @@ impl NonuniformBenchHarness {
         let root_factory_runs = Arc::new(AtomicU64::new(0));
         let observed_root_factory_runs = Arc::clone(&root_factory_runs);
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(VIEWPORT.width, VIEWPORT.height)
             .record_dispatch(false)
             .build(move || -> Box<dyn AnyView> {
@@ -509,6 +512,7 @@ impl TiledBenchHarness {
         let root_factory_runs = Arc::new(AtomicU64::new(0));
         let observed_root_factory_runs = Arc::clone(&root_factory_runs);
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(VIEWPORT.width, VIEWPORT.height)
             .record_dispatch(false)
             .build(move || -> Box<dyn AnyView> {

@@ -407,6 +407,7 @@ mod tests {
         let feed = ChartFeed::new(&weights, FeedConfig::STILL);
         let track = ReplayTrack::new(ReplayClock::new(1), feed);
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(800.0, 100.0)
             .build(move || Box::new(track.clone()));
         harness.pump();
@@ -432,6 +433,7 @@ mod tests {
         let feed = ChartFeed::new(&weights, FeedConfig::STILL);
         let track = ReplayTrack::new(ReplayClock::new(1), feed);
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(800.0, 100.0)
             .build(move || Box::new(track.clone()));
         // The pump mounts the track, which sets `until` from the wall clock;

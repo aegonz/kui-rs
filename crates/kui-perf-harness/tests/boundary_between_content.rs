@@ -59,6 +59,7 @@ fn a_boundary_between_other_content_is_retained_from_its_place_in_the_frame() {
     const FRAMES: usize = 10;
 
     let mut bare = kui_test::Harness::builder()
+        .legacy_pump()
         .size(WINDOW.0, WINDOW.1)
         .build(|| {
             Box::new(HStack::new((
@@ -75,6 +76,7 @@ fn a_boundary_between_other_content_is_retained_from_its_place_in_the_frame() {
     );
 
     let mut bounded = kui_test::Harness::builder()
+        .legacy_pump()
         .size(WINDOW.0, WINDOW.1)
         .build(|| {
             Box::new(HStack::new((

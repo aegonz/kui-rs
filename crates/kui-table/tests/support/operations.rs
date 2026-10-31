@@ -699,6 +699,7 @@ impl OperationFixture {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || {
                 operation_table(
@@ -722,6 +723,7 @@ impl OperationFixture {
         let replacement_columns = Arc::clone(&replacement.columns);
         let tokens = DeterministicIntentTokens::starting_at(NonZeroU64::new(1).unwrap());
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || {
                 Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -745,6 +747,7 @@ impl OperationFixture {
         let columns = Arc::clone(&self.columns);
         let tokens = DeterministicIntentTokens::starting_at(NonZeroU64::new(1).unwrap());
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || {
                 Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -769,6 +772,7 @@ impl OperationFixture {
         let columns = Arc::clone(&self.columns);
         let tokens = DeterministicIntentTokens::starting_at(NonZeroU64::new(1).unwrap());
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || {
                 Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {

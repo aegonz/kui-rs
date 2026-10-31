@@ -499,6 +499,7 @@ fn build_unsettled_harness(model: &Model) -> (Harness, Live) {
     let live = Live::from_model(model);
     let view_live = live.clone();
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(model.window.0, model.window.1)
         .deterministic_font()
         .record_dispatch(false)

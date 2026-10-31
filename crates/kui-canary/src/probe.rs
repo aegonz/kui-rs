@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn records_elements_sections_and_the_relayout_window() {
         let mut harness =
-            Harness::new(|| Box::new(VStack::new((TextView::new("a"), TextView::new("b")))));
+            Harness::legacy(|| Box::new(VStack::new((TextView::new("a"), TextView::new("b")))));
         harness.pump_until_idle();
         let probe = HarnessProbe::new(3);
         probe.after_warmup(&mut harness);
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_scene_without_a_table_reports_none_after_warm_up() {
-        let mut harness = Harness::new(|| Box::new(TextView::new("a")));
+        let mut harness = Harness::legacy(|| Box::new(TextView::new("a")));
         harness.pump_until_idle();
         let probe = HarnessProbe::new(1);
         probe.after_warmup(&mut harness);

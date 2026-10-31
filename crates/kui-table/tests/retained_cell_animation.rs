@@ -86,13 +86,16 @@ fn a_published_recolour_animates(
     let data = Arc::new(InMemoryTableDataSource::new(context, vec![(0, false)]).unwrap());
     let table_data: Arc<dyn TableDataSource<bool, u64, u64>> = data.clone();
     let table_columns: Arc<dyn TableColumnSource<bool, u64>> = columns.clone();
-    let mut harness = Harness::builder().size(320.0, 180.0).build(move || {
-        Box::new(
-            Table::new(Arc::clone(&table_data), Arc::clone(&table_columns))
-                .physics(ScrollPhysics::disabled())
-                .scrollbar_visibility(ScrollbarVisibility::Hidden),
-        ) as Box<dyn AnyView>
-    });
+    let mut harness = Harness::builder()
+        .legacy_pump()
+        .size(320.0, 180.0)
+        .build(move || {
+            Box::new(
+                Table::new(Arc::clone(&table_data), Arc::clone(&table_columns))
+                    .physics(ScrollPhysics::disabled())
+                    .scrollbar_visibility(ScrollbarVisibility::Hidden),
+            ) as Box<dyn AnyView>
+        });
     harness.pump_until_idle();
     assert_eq!(colour_of(label, &harness.render()), Some(RESTING));
     assert_eq!(harness.scheduler().registration_stats().firing(), 0);

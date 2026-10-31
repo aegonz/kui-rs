@@ -212,6 +212,7 @@ impl Element for WrapperElement {
 fn wrapped_reference_frame(wrapper: Wrapper) -> CanonicalFrame {
     let _fresh = FreshScope::enter();
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(320.0, 200.0)
         .deterministic_font()
         .record_dispatch(false)
@@ -335,6 +336,7 @@ fn planted_harness(label: &Observable<String>, hidden: &Hidden, boundary: bool) 
     let label = label.clone();
     let hidden = hidden.clone();
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(320.0, 200.0)
         .deterministic_font()
         .record_dispatch(false)

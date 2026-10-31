@@ -51,6 +51,7 @@ impl ColdRig {
     pub fn mount(self, root: impl FnOnce() -> Box<dyn AnyView> + Send + 'static) -> ColdHarness {
         let (width, height) = LOGICAL_SIZE;
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(width, height)
             .scale_factor(COLD_SCALE)
             .record_dispatch(false)

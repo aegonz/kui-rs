@@ -39,27 +39,30 @@ fn disclosure_harness() -> (Harness, Binding<bool>) {
     // we take it back out once and hand it to the caller.
     let slot: Arc<Mutex<Option<Binding<bool>>>> = Arc::new(Mutex::new(None));
     let factory_slot = Arc::clone(&slot);
-    let mut h = Harness::builder().size(320.0, 600.0).build(move || {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                // `state(slot, init)` returns a `Binding<bool>` keyed to the
-                // scope's reactive slot — the controlled-state source the
-                // `Disclosure` reads and writes. Same API the modal regression test
-                // in `smoke.rs` uses.
-                let expanded: Binding<bool> = ctx.state(0, || false);
-                // Stash a clone so an external test can `binding.set(true)`.
-                *factory_slot.lock().expect("slot mutex poisoned") = Some(expanded.clone());
-                Box::new(
-                    Disclosure::new(
-                        expanded,
-                        TextView::new("Market Data"),
-                        Button::text("Symbol Coverage").accessibility_label("Symbol Coverage"),
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(320.0, 600.0)
+        .build(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    // `state(slot, init)` returns a `Binding<bool>` keyed to the
+                    // scope's reactive slot — the controlled-state source the
+                    // `Disclosure` reads and writes. Same API the modal regression test
+                    // in `smoke.rs` uses.
+                    let expanded: Binding<bool> = ctx.state(0, || false);
+                    // Stash a clone so an external test can `binding.set(true)`.
+                    *factory_slot.lock().expect("slot mutex poisoned") = Some(expanded.clone());
+                    Box::new(
+                        Disclosure::new(
+                            expanded,
+                            TextView::new("Market Data"),
+                            Button::text("Symbol Coverage").accessibility_label("Symbol Coverage"),
+                        )
+                        .name("Market Data"),
                     )
-                    .name("Market Data"),
-                )
-            })
-        }))
-    });
+                })
+            }))
+        });
     // The factory runs on the first rebuild, not eagerly in `build()`, so pump
     // once before taking the binding back out of the slot.
     h.pump_until_idle();
@@ -180,27 +183,30 @@ fn clicking_body_child_fires_its_handler_and_keeps_expanded() {
     // still expanded (body child still present).
     let clicks = Arc::new(AtomicUsize::new(0));
     let factory_clicks = Arc::clone(&clicks);
-    let mut h = Harness::builder().size(320.0, 600.0).build(move || {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                // Start expanded so the body child is mounted and clickable.
-                let expanded: Binding<bool> = ctx.state(0, || true);
-                let sink = Arc::clone(&factory_clicks);
-                Box::new(
-                    Disclosure::new(
-                        expanded,
-                        TextView::new("Market Data"),
-                        Button::text("Symbol Coverage")
-                            .accessibility_label("Symbol Coverage")
-                            .on_click(move || {
-                                sink.fetch_add(1, Ordering::SeqCst);
-                            }),
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(320.0, 600.0)
+        .build(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    // Start expanded so the body child is mounted and clickable.
+                    let expanded: Binding<bool> = ctx.state(0, || true);
+                    let sink = Arc::clone(&factory_clicks);
+                    Box::new(
+                        Disclosure::new(
+                            expanded,
+                            TextView::new("Market Data"),
+                            Button::text("Symbol Coverage")
+                                .accessibility_label("Symbol Coverage")
+                                .on_click(move || {
+                                    sink.fetch_add(1, Ordering::SeqCst);
+                                }),
+                        )
+                        .name("Market Data"),
                     )
-                    .name("Market Data"),
-                )
-            })
-        }))
-    });
+                })
+            }))
+        });
     h.pump_until_idle();
 
     // Precondition: expanded, body child present.
@@ -265,18 +271,21 @@ fn external_binding_set_expands_on_next_pump() {
 #[test]
 fn caret_is_emitted_as_stroked_path_not_two_lines() {
     // Start expanded so the caret is at fraction 1.0 (definitely drawn).
-    let mut h = Harness::builder().size(320.0, 200.0).build(|| {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let expanded: Binding<bool> = ctx.state(0, || true);
-                Box::new(Disclosure::new(
-                    expanded,
-                    TextView::new("Header"),
-                    TextView::new("Body"),
-                ))
-            })
-        }))
-    });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(320.0, 200.0)
+        .build(|| {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let expanded: Binding<bool> = ctx.state(0, || true);
+                    Box::new(Disclosure::new(
+                        expanded,
+                        TextView::new("Header"),
+                        TextView::new("Body"),
+                    ))
+                })
+            }))
+        });
     h.pump_until_idle();
 
     let snap = h.snapshot();
@@ -349,22 +358,25 @@ fn hovering_expanded_body_does_not_resolve_pointer_cursor() {
     // We give the body a FIXED height of 200 px via a Frame wrapper so the body
     // region is always large and predictable, regardless of text metrics.
     use kui::LayoutModifiers;
-    let mut h = Harness::builder().size(320.0, 600.0).build(|| {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let expanded: Binding<bool> = ctx.state(0, || true);
-                Box::new(
-                    Disclosure::new(
-                        expanded,
-                        TextView::new("Market Data"),
-                        // 200-px-tall body → body always taller than header
-                        TextView::new("Body Text").frame_height(200.0),
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(320.0, 600.0)
+        .build(|| {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let expanded: Binding<bool> = ctx.state(0, || true);
+                    Box::new(
+                        Disclosure::new(
+                            expanded,
+                            TextView::new("Market Data"),
+                            // 200-px-tall body → body always taller than header
+                            TextView::new("Body Text").frame_height(200.0),
+                        )
+                        .name("Market Data"),
                     )
-                    .name("Market Data"),
-                )
-            })
-        }))
-    });
+                })
+            }))
+        });
     h.pump_until_idle();
 
     // Get the disclosure element's actual absolute bounds via its a11y id.
@@ -400,25 +412,28 @@ const HOVER_COLOR: Color = Color::rgba(0xDE, 0xAD, 0xBE, 0xFF);
 /// fixed height of 200px so the body region is large and predictable.
 fn hover_bg_harness() -> Harness {
     use kui::LayoutModifiers;
-    Harness::builder().size(320.0, 600.0).build(|| {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let expanded: Binding<bool> = ctx.state(0, || false);
-                Box::new(
-                    Disclosure::new(
-                        expanded,
-                        TextView::new("Header"),
-                        TextView::new("Body").frame_height(200.0),
+    Harness::builder()
+        .legacy_pump()
+        .size(320.0, 600.0)
+        .build(|| {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let expanded: Binding<bool> = ctx.state(0, || false);
+                    Box::new(
+                        Disclosure::new(
+                            expanded,
+                            TextView::new("Header"),
+                            TextView::new("Body").frame_height(200.0),
+                        )
+                        .name("Header")
+                        .style(DisclosureStyle {
+                            header_background_hovered: HOVER_COLOR,
+                            ..DisclosureStyle::default()
+                        }),
                     )
-                    .name("Header")
-                    .style(DisclosureStyle {
-                        header_background_hovered: HOVER_COLOR,
-                        ..DisclosureStyle::default()
-                    }),
-                )
-            })
-        }))
-    })
+                })
+            }))
+        })
 }
 
 /// Without any hover, the snapshot must NOT contain a rect filled with
@@ -505,25 +520,28 @@ fn hover_background_disappears_when_pointer_leaves() {
 fn hover_background_not_shown_when_pointer_over_body() {
     use kui::LayoutModifiers;
     // Start expanded so the body is present.
-    let mut h = Harness::builder().size(320.0, 600.0).build(|| {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let expanded: Binding<bool> = ctx.state(0, || true);
-                Box::new(
-                    Disclosure::new(
-                        expanded,
-                        TextView::new("Header"),
-                        TextView::new("Body").frame_height(200.0),
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(320.0, 600.0)
+        .build(|| {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let expanded: Binding<bool> = ctx.state(0, || true);
+                    Box::new(
+                        Disclosure::new(
+                            expanded,
+                            TextView::new("Header"),
+                            TextView::new("Body").frame_height(200.0),
+                        )
+                        .name("Header")
+                        .style(DisclosureStyle {
+                            header_background_hovered: HOVER_COLOR,
+                            ..DisclosureStyle::default()
+                        }),
                     )
-                    .name("Header")
-                    .style(DisclosureStyle {
-                        header_background_hovered: HOVER_COLOR,
-                        ..DisclosureStyle::default()
-                    }),
-                )
-            })
-        }))
-    });
+                })
+            }))
+        });
     h.pump_until_idle();
 
     // Find the element's absolute bounds via ElementId (the a11y node bounds
@@ -557,18 +575,21 @@ fn hover_background_not_shown_when_pointer_over_body() {
 /// the guard that skips drawing fully-transparent fills must fire.
 #[test]
 fn default_transparent_hover_color_emits_no_rect() {
-    let mut h = Harness::builder().size(320.0, 600.0).build(|| {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let expanded: Binding<bool> = ctx.state(0, || false);
-                Box::new(
-                    Disclosure::new(expanded, TextView::new("Header"), TextView::new("Body"))
-                        .name("Header"),
-                    // DisclosureStyle::default() → header_background_hovered = TRANSPARENT
-                )
-            })
-        }))
-    });
+    let mut h = Harness::builder()
+        .legacy_pump()
+        .size(320.0, 600.0)
+        .build(|| {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let expanded: Binding<bool> = ctx.state(0, || false);
+                    Box::new(
+                        Disclosure::new(expanded, TextView::new("Header"), TextView::new("Body"))
+                            .name("Header"),
+                        // DisclosureStyle::default() → header_background_hovered = TRANSPARENT
+                    )
+                })
+            }))
+        });
     h.pump_until_idle();
 
     let node = h.query().with_label("Header").one();

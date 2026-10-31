@@ -600,21 +600,24 @@ fn integration_columns() -> Arc<dyn TableColumnSource<String, u64>> {
 
 fn integration_harness(slot: Observable<IntegrationSourceSlot>) -> Harness {
     let columns = integration_columns();
-    Harness::builder().size(400.0, 240.0).build(move || {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let Some(source) = ctx.read(&slot).0 else {
-                    return DynView::new(Box::new(Empty) as Box<dyn AnyView>);
-                };
-                let data: Arc<dyn TableDataSource<String, u64, u64>> = source;
-                Box::new(
-                    Table::new(data, Arc::clone(&columns))
-                        .physics(ScrollPhysics::disabled())
-                        .scrollbar_visibility(ScrollbarVisibility::Hidden),
-                )
-            })
-        }))
-    })
+    Harness::builder()
+        .legacy_pump()
+        .size(400.0, 240.0)
+        .build(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let Some(source) = ctx.read(&slot).0 else {
+                        return DynView::new(Box::new(Empty) as Box<dyn AnyView>);
+                    };
+                    let data: Arc<dyn TableDataSource<String, u64, u64>> = source;
+                    Box::new(
+                        Table::new(data, Arc::clone(&columns))
+                            .physics(ScrollPhysics::disabled())
+                            .scrollbar_visibility(ScrollbarVisibility::Hidden),
+                    )
+                })
+            }))
+        })
 }
 
 fn large_integration_harness(
@@ -634,22 +637,25 @@ fn large_integration_harness(
         })
         .unwrap(),
     );
-    Harness::builder().size(480.0, 300.0).build(move || {
-        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-            DynView::new({
-                let Some(source) = ctx.read(&slot).0 else {
-                    return DynView::new(Box::new(Empty) as Box<dyn AnyView>);
-                };
-                let data: Arc<dyn TableDataSource<String, u64, u64>> = source;
-                Box::new(
-                    Table::new(data, Arc::clone(&columns))
-                        .selection_controller(Arc::clone(&selection))
-                        .physics(ScrollPhysics::disabled())
-                        .scrollbar_visibility(ScrollbarVisibility::Hidden),
-                )
-            })
-        }))
-    })
+    Harness::builder()
+        .legacy_pump()
+        .size(480.0, 300.0)
+        .build(move || {
+            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                DynView::new({
+                    let Some(source) = ctx.read(&slot).0 else {
+                        return DynView::new(Box::new(Empty) as Box<dyn AnyView>);
+                    };
+                    let data: Arc<dyn TableDataSource<String, u64, u64>> = source;
+                    Box::new(
+                        Table::new(data, Arc::clone(&columns))
+                            .selection_controller(Arc::clone(&selection))
+                            .physics(ScrollPhysics::disabled())
+                            .scrollbar_visibility(ScrollbarVisibility::Hidden),
+                    )
+                })
+            }))
+        })
 }
 
 fn attach_large_integration_source(

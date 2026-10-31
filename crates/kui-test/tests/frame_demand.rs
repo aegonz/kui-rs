@@ -8,7 +8,7 @@ use kui_test::Harness;
 
 #[test]
 fn a_paint_registration_fires_on_every_pump() {
-    let mut h = Harness::new(|| Box::new(Empty));
+    let mut h = Harness::legacy(|| Box::new(Empty));
     h.pump_until_idle();
     let _frames = h
         .scheduler()
@@ -26,7 +26,7 @@ fn a_paint_registration_fires_on_every_pump() {
 
 #[test]
 fn last_fired_lanes_resets_on_a_pump_without_firings() {
-    let mut h = Harness::new(|| Box::new(Empty));
+    let mut h = Harness::legacy(|| Box::new(Empty));
     h.pump_until_idle();
     let frames = h
         .scheduler()
@@ -48,7 +48,7 @@ fn last_fired_lanes_resets_on_a_pump_without_firings() {
 
 #[test]
 fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
-    let mut h = Harness::new(|| Box::new(Empty));
+    let mut h = Harness::legacy(|| Box::new(Empty));
     h.pump_until_idle();
     let _pulse = h
         .scheduler()
@@ -76,7 +76,7 @@ fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
 fn a_spinner_fires_paint_on_every_slot() {
     use kui::composites::Spinner;
 
-    let mut h = Harness::new(|| Box::new(Spinner::new()));
+    let mut h = Harness::legacy(|| Box::new(Spinner::new()));
     h.pump();
     for _ in 0..10 {
         h.advance_time(Duration::from_millis(8));

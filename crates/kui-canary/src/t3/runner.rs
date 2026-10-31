@@ -252,6 +252,7 @@ fn probe_regions(config: &T3Config) -> Result<Regions> {
     let factory = Arc::clone(&probe);
     let (width, height) = probe.size();
     let mut harness = Harness::builder()
+        .legacy_pump()
         .size(width, height)
         .scale_factor(probe.scale_factor())
         .build(move || factory.root_blueprint());

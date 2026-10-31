@@ -182,16 +182,19 @@ mod tests {
         // that element out is what asks the wrapper for its size again.
         let around_layouts = Arc::new(AtomicUsize::new(0));
         let around = around_layouts.clone();
-        let mut harness = Harness::builder().size(300.0, 100.0).build(move || {
-            Box::new(Reactive::scope(move |ctx| Counted {
-                child: AnimatedTranslate {
-                    translate: (ctx.read(&source), 0.0),
-                    child: body.clone().repaint_boundary(),
-                },
-                layouts: around.clone(),
-                renders: Arc::new(AtomicUsize::new(0)),
-            }))
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(300.0, 100.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx| Counted {
+                    child: AnimatedTranslate {
+                        translate: (ctx.read(&source), 0.0),
+                        child: body.clone().repaint_boundary(),
+                    },
+                    layouts: around.clone(),
+                    renders: Arc::new(AtomicUsize::new(0)),
+                }))
+            });
         harness.pump_until_idle();
         let (_, _, first) = harness.render_owned_recording();
         assert_eq!(first.len(), 1);
@@ -344,23 +347,26 @@ mod tests {
         let observed_renders = renders.clone();
         let canvas =
             CanvasView::new(|ctx, size| ctx.fill_rect(Rect::new(Point::ZERO, size), Color::RED));
-        let mut harness = Harness::builder().size(300.0, 100.0).build(move || {
-            Box::new(Reactive::scope(move |ctx| {
-                let body = Counted {
-                    child: DynView::new(boundary_body(case, &canvas)),
-                    layouts: Arc::new(AtomicUsize::new(0)),
-                    renders: observed_renders.clone(),
-                };
-                AnimatedTranslate {
-                    translate: (ctx.read(&source), 0.0),
-                    child: Counted {
-                        child: body.repaint_boundary(),
-                        layouts: observed_layouts.clone(),
-                        renders: Arc::new(AtomicUsize::new(0)),
-                    },
-                }
-            }))
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(300.0, 100.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx| {
+                    let body = Counted {
+                        child: DynView::new(boundary_body(case, &canvas)),
+                        layouts: Arc::new(AtomicUsize::new(0)),
+                        renders: observed_renders.clone(),
+                    };
+                    AnimatedTranslate {
+                        translate: (ctx.read(&source), 0.0),
+                        child: Counted {
+                            child: body.repaint_boundary(),
+                            layouts: observed_layouts.clone(),
+                            renders: Arc::new(AtomicUsize::new(0)),
+                        },
+                    }
+                }))
+            });
         harness.pump_until_idle();
         let (_, _, slices) = harness.render_owned_recording();
         let capture = slices.first().map(|slice| slice.capture_id);

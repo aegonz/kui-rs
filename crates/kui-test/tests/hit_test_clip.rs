@@ -236,7 +236,7 @@ fn scroll_harness() -> (
 
     let a_count_f = a_count.clone();
     let b_count_f = b_count.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         let b: Box<dyn AnyView> = Box::new(PressRecorderView::new(
             b_id,
             Size::new(CONTENT_W, B_H),
@@ -397,7 +397,7 @@ fn hit_test_margin_does_not_escape_ancestor_clip() {
     let m_count = Arc::new(AtomicUsize::new(0));
 
     let m_count_f = m_count.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         // Content shorter than the viewport (150 + 40 = 190 < 200): the
         // ScrollView never scrolls; only its clip matters here.
         let filler: Box<dyn AnyView> = Box::new(FillerView {
