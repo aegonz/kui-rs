@@ -209,7 +209,7 @@ const C_RESET: &str = "\x1b[0m";
 /// The closed registry of canonical table and virtual-grid benchmarks. Any
 /// listed ID under these prefixes must be one of these, and every one of
 /// them must track allocations.
-const SELECTED_FRAMEWORK_IDS: [&str; 19] = [
+const SELECTED_FRAMEWORK_IDS: [&str; 22] = [
     "frame_steady_state/virtual_grid/vertical_scroll",
     "frame_steady_state/virtual_grid/horizontal_scroll",
     "frame_steady_state/virtual_grid/active_scrollbar_drag",
@@ -229,6 +229,9 @@ const SELECTED_FRAMEWORK_IDS: [&str; 19] = [
     "frame_steady_state/table/count_invariance",
     "frame_steady_state/table/resize_commit",
     "frame_steady_state/table/reorder_commit",
+    "frame_steady_state/table/upsert_1_of_100k",
+    "frame_steady_state/table/upsert_20_of_100k",
+    "frame_steady_state/table/range_update",
 ];
 
 const SELECTED_FRAMEWORK_PREFIXES: [&str; 2] = [
@@ -1407,6 +1410,23 @@ mod tests {
         let mut legacy = universe;
         legacy.insert("frame_steady_state/table/legacy_scroll".to_owned());
         assert!(validate_selected_registry(&legacy).is_err());
+    }
+
+    /// `bench_table_scroll` lists the keyed-upsert rows under the table
+    /// prefix, so a registry without any one of them stops every run before
+    /// it compares a row.
+    #[test]
+    fn the_registry_admits_the_table_upsert_rows() {
+        let upsert_rows = [
+            "frame_steady_state/table/upsert_1_of_100k",
+            "frame_steady_state/table/upsert_20_of_100k",
+            "frame_steady_state/table/range_update",
+        ];
+        let mut universe = ids(&SELECTED_FRAMEWORK_IDS);
+        universe.extend(ids(&upsert_rows));
+        if let Err(error) = validate_selected_registry(&universe) {
+            panic!("{error:#}");
+        }
     }
 
     #[test]
