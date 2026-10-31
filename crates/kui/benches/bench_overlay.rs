@@ -40,10 +40,10 @@ const ALLOCATION_SAMPLE_ITERS: u64 = 128;
 /// Frames produced after the overlay is requested and before the fixed
 /// sample's own eight warm-up frames, so that its one-time growth falls
 /// outside the sample. The modal's frames repeat exactly from the third. The
-/// tooltip's box draws a blurred shadow whose group buffer the render context
-/// keeps in its scratch pool on every clear, one buffer per frame until the
-/// pool holds 32, so its frames repeat exactly only from the 33rd. Forty
-/// frames plus the eight warm-ups start the sample on frame 49.
+/// tooltip's box draws a blurred shadow whose blur group reuses a buffer from
+/// the render context's scratch pool, so the shadow adds no warm-up of its
+/// own. Forty frames plus the eight warm-ups start the sample on frame 49,
+/// well past both rows' transients.
 const SETTLE_FRAMES: usize = 40;
 
 /// Produce one frame's rebuild, layout and render, the part of the window's
