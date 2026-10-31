@@ -149,16 +149,7 @@ impl ScrollViewElement {
         // keeps `shared` consistent inside the removal frame, so a surviving
         // bar collapses in that frame; `add_scrollbar` hands the drag back
         // to a bar restored in the same layout.
-        let mut shared = self.shared.lock();
-        let hovered = shared.hover_axis == Some(axis);
-        let dragged = shared.drag_axis == Some(axis);
-        if hovered {
-            shared.hover_axis = None;
-        }
-        if dragged {
-            shared.drag_axis = None;
-        }
-        hovered || dragged
+        self.shared.lock().release_hold(axis)
     }
 
     /// Park the scrollbar visuals where a fresh build starts them: rest

@@ -281,6 +281,21 @@ impl ScrollbarShared {
     pub(crate) fn take_actions(&mut self) -> SmallVec<[ScrollbarPendingAction; 4]> {
         std::mem::take(&mut self.pending_actions)
     }
+
+    /// Release the hover and drag hold of the bar for `axis`, which its
+    /// owner has just removed. Returns whether that bar was holding the
+    /// scrollbars open (hovered or dragged).
+    pub(crate) fn release_hold(&mut self, axis: Axis) -> bool {
+        let hovered = self.hover_axis == Some(axis);
+        let dragged = self.drag_axis == Some(axis);
+        if hovered {
+            self.hover_axis = None;
+        }
+        if dragged {
+            self.drag_axis = None;
+        }
+        hovered || dragged
+    }
 }
 
 /// A scrollbar-driven request that the scroll view applies on next
