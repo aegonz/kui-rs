@@ -2640,6 +2640,32 @@ mod tests {
     }
 
     #[test]
+    fn late_riders_before_the_acquire_are_bounded_too() {
+        // A resize lands during every configure before the acquire: one
+        // more than `select_newest` re-selects for. After
+        // `LATE_RIDER_ROUNDS` rounds it takes the newest frame with its
+        // rider still on it, which the frame's check applies. No drawable
+        // is held yet, so that configure drops none, and the loop acquires
+        // once.
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        let newest = LATE_RIDER_ROUNDS as u64 + 2;
+        let on_apply = (2..=newest)
+            .map(|frame_id| Some(resizing(frame_id)))
+            .collect();
+        let calls = run_rider_race(on_apply, Vec::new(), &metrics, &RenderTimings::default());
+        let mut expected = vec![APPLY_RESIZE; LATE_RIDER_ROUNDS + 1];
+        expected.extend([
+            PresenterCall::Acquire,
+            PresenterCall::Present {
+                frame_id: newest,
+                late_resize: true,
+                late_mode: false,
+            },
+        ]);
+        assert_eq!(calls, expected);
+    }
+
+    #[test]
     #[cfg(feature = "metrics")]
     fn a_rider_race_keeps_one_terminal_outcome_per_publication() {
         use kui_frame::timings::FrameOutcome;
@@ -3383,15 +3409,16 @@ mod tests {
     /// How long each [`TimedPresenter`] call takes on its clock.
     #[derive(Clone, Copy, Default)]
     struct CallTimes {
-        /// Applying riders that carry a present mode or a resize: the
-        /// surface configure.
+        /// Each configure: applying riders that carry a present mode or a
+        /// resize, in the loop or in the check of a snapshot they still
+        /// ride.
         configure: Duration,
-        /// Each check: the damage diff.
+        /// Each check: the damage diff, after any configure.
         check: Duration,
         /// Each acquire: under Fifo, the wait for a free drawable.
         acquire: Duration,
-        /// A frame's render: from `present_frame`'s entry (after any rider
-        /// left on the snapshot) to the present call's return.
+        /// A frame's render: from `present_frame`'s entry, after any
+        /// re-acquire there, to the present call's return.
         render: Duration,
         /// The same, for a frame that reached `present_frame` with a rider
         /// still on it.
@@ -3401,23 +3428,39 @@ mod tests {
         finalize: Duration,
     }
 
+    /// One present on a [`TimedPresenter`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Shown {
+        frame_id: u64,
+        /// A resize or a present mode still rode the snapshot into its
+        /// check.
+        rider_left: bool,
+        /// The render stage start the loop handed the snapshot.
+        stage_start: Option<Instant>,
+    }
+
     /// Presenter on a [`SteppedClock`]. Each call advances the clock by its
     /// [`CallTimes`], as the compositor's calls take real time, and a
-    /// present returns the instant its present call returned. A frame that
-    /// reaches `present_frame` with a rider still on it first pays the
-    /// configure and one more acquire there, as the compositor's check and
-    /// render do.
+    /// present returns the instant its present call returned. It holds a
+    /// drawable as the compositor does: an acquire takes one, a configure
+    /// drops it and a present spends it. A check applies a rider still on
+    /// its snapshot, a configure, and a present with no drawable held
+    /// acquires one first, as the compositor's render does. So a frame the
+    /// loop took after the acquire with its rider still on it acquires
+    /// again in its present, and one it took before the acquire does not.
     /// Each outcome reports the frame's render time as a fresh GPU cost, so
     /// a test can tell which frame's sample the loop noted.
     ///
-    /// Racers are published from inside the n-th acquire and the n-th
-    /// present, and the last scripted present shuts the mailbox down, so the
-    /// loop runs to its end on the test's thread.
+    /// Racers are published from inside the n-th rider apply, the n-th
+    /// acquire and the n-th present, and the last scripted present shuts
+    /// the mailbox down, so the loop runs to its end on the test's thread.
     struct TimedPresenter<'a> {
         clock: &'a SteppedClock,
         mailbox: &'a FrameMailbox,
         metrics: &'a crate::metrics::MetricsCollector,
         times: CallTimes,
+        /// Published from inside the n-th `apply_surface_riders`.
+        on_apply: VecDeque<Option<FrameSnapshot>>,
         /// Published from inside the n-th `acquire`.
         on_acquire: VecDeque<Option<FrameSnapshot>>,
         /// Published from inside the n-th `present_frame`, once its present
@@ -3425,8 +3468,10 @@ mod tests {
         on_present: VecDeque<Option<FrameSnapshot>>,
         /// Presents left before the mailbox shuts down.
         presents_left: usize,
-        /// Each present's frame id, and whether a rider still rode it.
-        presented: &'a Mutex<Vec<(u64, bool)>>,
+        /// Whether a drawable is held.
+        holds_drawable: bool,
+        /// Each present, in order.
+        presented: &'a Mutex<Vec<Shown>>,
     }
 
     impl TimedPresenter<'_> {
@@ -3435,33 +3480,49 @@ mod tests {
                 publish_as_ui_thread(self.mailbox, self.metrics, &RenderTimings::default(), newer);
             }
         }
+
+        /// Reconfigure the surface, which drops a held drawable.
+        fn configure(&mut self) {
+            self.clock.advance(self.times.configure);
+            self.holds_drawable = false;
+        }
     }
 
     impl PresentFrame for TimedPresenter<'_> {
         fn apply_surface_riders(&mut self, riders: SurfaceRiders) {
             if riders.present_mode.is_some() || riders.pending_geometry.is_some() {
-                self.clock.advance(self.times.configure);
+                self.configure();
             }
+            let racer = self.on_apply.pop_front().flatten();
+            self.publish_racer(racer);
         }
 
-        fn check(&mut self, _snapshot: &mut FrameSnapshot) -> CompositeCheck {
+        fn check(&mut self, snapshot: &mut FrameSnapshot) -> CompositeCheck {
+            // The compositor's check applies a rider still on the snapshot.
+            // This one leaves it on, so the present can log it.
+            if SurfaceRiders::ride(snapshot) {
+                self.configure();
+            }
             self.clock.advance(self.times.check);
             CompositeCheck::Changed
         }
 
         fn acquire(&mut self) {
             self.clock.advance(self.times.acquire);
+            self.holds_drawable = true;
             let racer = self.on_acquire.pop_front().flatten();
             self.publish_racer(racer);
         }
 
         fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
-            let rider_left = snapshot.present_mode.is_some() || snapshot.pending_geometry.is_some();
+            if !self.holds_drawable {
+                // A configure in the check dropped the drawable the loop
+                // acquired, so the render acquires again.
+                self.clock.advance(self.times.acquire);
+            }
+            self.holds_drawable = false;
+            let rider_left = SurfaceRiders::ride(snapshot);
             let render = if rider_left {
-                // The compositor's check applies the rider, whose configure
-                // drops the held drawable, and its render acquires again.
-                self.clock
-                    .advance(self.times.configure + self.times.acquire);
                 self.times.render_after_rider
             } else {
                 self.times.render
@@ -3471,7 +3532,11 @@ mod tests {
             self.presented
                 .lock()
                 .expect("presented log poisoned")
-                .push((snapshot.frame_id, rider_left));
+                .push(Shown {
+                    frame_id: snapshot.frame_id,
+                    rider_left,
+                    stage_start: snapshot.render_started_at,
+                });
             let next = self.on_present.pop_front().flatten();
             self.publish_racer(next);
             self.presents_left -= 1;
@@ -3486,14 +3551,32 @@ mod tests {
     /// The scripted render time of a frame in the render-cost tests.
     const RENDER: Duration = Duration::from_micros(300);
 
-    /// Run `frame` through the render loop on a stepped clock, with each
-    /// presenter call taking its [`CallTimes`], and return the render cost
-    /// the loop noted.
-    fn render_cost_of(frame: FrameSnapshot, times: CallTimes) -> Option<Duration> {
+    /// What [`run_timed`] saw.
+    struct TimedRun {
+        /// The clock's instant when the loop began.
+        began: Instant,
+        /// Each present, in order.
+        presented: Vec<Shown>,
+        wake: Arc<WakeSlot>,
+    }
+
+    /// Publish `first` and run the render loop on a [`TimedPresenter`]
+    /// until it presented `presents` frames, with `on_apply[n]`,
+    /// `on_acquire[n]` and `on_present[n]` published from inside the n-th
+    /// call of each.
+    fn run_timed(
+        first: FrameSnapshot,
+        times: CallTimes,
+        on_apply: Vec<Option<FrameSnapshot>>,
+        on_acquire: Vec<Option<FrameSnapshot>>,
+        on_present: Vec<Option<FrameSnapshot>>,
+        presents: usize,
+    ) -> TimedRun {
         let clock = SteppedClock::new();
+        let began = clock.now();
         let mailbox = FrameMailbox::new();
         let metrics = crate::metrics::MetricsCollector::new();
-        mailbox.publish(frame, &metrics).expect("mailbox is live");
+        mailbox.publish(first, &metrics).expect("mailbox is live");
         let wake = WakeSlot::new();
         let presented = Mutex::new(Vec::new());
         render_loop_with_clock(
@@ -3502,9 +3585,11 @@ mod tests {
                 mailbox: &mailbox,
                 metrics: &metrics,
                 times,
-                on_acquire: VecDeque::new(),
-                on_present: VecDeque::new(),
-                presents_left: 1,
+                on_apply: VecDeque::from(on_apply),
+                on_acquire: VecDeque::from(on_acquire),
+                on_present: VecDeque::from(on_present),
+                presents_left: presents,
+                holds_drawable: false,
                 presented: &presented,
             },
             &mailbox,
@@ -3513,12 +3598,20 @@ mod tests {
             &metrics,
             &RenderTimings::default(),
         );
-        assert_eq!(
-            presented.lock().expect("presented log poisoned").len(),
-            1,
-            "the frame is presented once"
-        );
-        wake.render_cost()
+        TimedRun {
+            began,
+            presented: presented.into_inner().expect("presented log poisoned"),
+            wake,
+        }
+    }
+
+    /// Run `frame` through the render loop on a stepped clock, with each
+    /// presenter call taking its [`CallTimes`], and return the render cost
+    /// the loop noted.
+    fn render_cost_of(frame: FrameSnapshot, times: CallTimes) -> Option<Duration> {
+        let run = run_timed(frame, times, Vec::new(), Vec::new(), Vec::new(), 1);
+        assert_eq!(run.presented.len(), 1, "the frame is presented once");
+        run.wake.render_cost()
     }
 
     #[test]
@@ -3627,6 +3720,44 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_replaced_the_checked_one_starts_its_stage_at_its_own_check() {
+        // A9: frame 2 lands during the acquire and replaces frame 1, so the
+        // loop checks frame 2 after the acquire. Frame 2's render stage and
+        // its `r` hold its own check, and neither frame 1's check nor the
+        // acquire wait between the two.
+        let check = Duration::from_micros(150);
+        let acquire = Duration::from_millis(50);
+        let run = run_timed(
+            snapshot(1),
+            CallTimes {
+                check,
+                acquire,
+                render: RENDER,
+                ..CallTimes::default()
+            },
+            Vec::new(),
+            vec![Some(snapshot(2))],
+            Vec::new(),
+            1,
+        );
+        assert_eq!(
+            run.presented,
+            [Shown {
+                frame_id: 2,
+                rider_left: false,
+                // Frame 1's check and the acquire came first.
+                stage_start: Some(run.began + check + acquire),
+            }],
+            "frame 2's stage starts where its own check began"
+        );
+        assert_eq!(
+            run.wake.render_cost(),
+            Some(check + RENDER),
+            "r holds frame 2's check alone"
+        );
+    }
+
+    #[test]
     fn the_render_cost_excludes_the_rider_configure() {
         // The frame's resize is applied before its check, so `r`, which
         // starts at the end of the selection less the check, follows the
@@ -3673,60 +3804,104 @@ mod tests {
         // render acquires again inside `present_frame`. That is a configure
         // and swapchain backpressure, not render work, so such a frame must
         // leave `r` alone.
-        let clock = SteppedClock::new();
-        let mailbox = FrameMailbox::new();
-        let metrics = crate::metrics::MetricsCollector::new();
-        mailbox
-            .publish(snapshot(1), &metrics)
-            .expect("mailbox is live");
-        let wake = WakeSlot::new();
-        let presented = Mutex::new(Vec::new());
+        //
         // Frame 1 is plain, and notes its cost. Frame 2, with a resize, is
         // published during frame 1's present. A resize then lands during
         // every acquire of the next iteration: one more than the loop
         // re-selects for.
         let newest = LATE_RIDER_ROUNDS as u64 + 3;
-        let mut on_acquire = VecDeque::from([None]);
-        on_acquire.extend((3..=newest).map(|frame_id| Some(resizing(frame_id))));
-        render_loop_with_clock(
-            TimedPresenter {
-                clock: &clock,
-                mailbox: &mailbox,
-                metrics: &metrics,
-                times: CallTimes {
-                    configure: Duration::from_millis(4),
-                    check: Duration::ZERO,
-                    acquire: Duration::from_millis(8),
-                    render: RENDER,
-                    render_after_rider: Duration::from_micros(700),
-                    finalize: Duration::ZERO,
-                },
-                on_acquire,
-                on_present: VecDeque::from([Some(resizing(2))]),
-                presents_left: 2,
-                presented: &presented,
+        let on_acquire = std::iter::once(None)
+            .chain((3..=newest).map(|frame_id| Some(resizing(frame_id))))
+            .collect();
+        let run = run_timed(
+            snapshot(1),
+            CallTimes {
+                configure: Duration::from_millis(4),
+                check: Duration::ZERO,
+                acquire: Duration::from_millis(8),
+                render: RENDER,
+                render_after_rider: Duration::from_micros(700),
+                finalize: Duration::ZERO,
             },
-            &mailbox,
-            &wake,
-            &clock,
-            &metrics,
-            &RenderTimings::default(),
+            Vec::new(),
+            on_acquire,
+            vec![Some(resizing(2))],
+            2,
         );
         assert_eq!(
-            *presented.lock().expect("presented log poisoned"),
+            run.presented
+                .iter()
+                .map(|shown| (shown.frame_id, shown.rider_left))
+                .collect::<Vec<_>>(),
             [(1, false), (newest, true)],
             "the second frame reached present_frame with its rider still on it"
         );
         assert_eq!(
-            wake.render_cost(),
+            run.wake.render_cost(),
             Some(RENDER),
             "the rider frame's configure and re-acquire never enter r: the last noted cost is \
              frame 1's"
         );
         assert_eq!(
-            wake.gpu_cost(),
+            run.wake.gpu_cost(),
             crate::graphics::GpuCostSample::Fresh(Duration::from_micros(700)),
             "a configure does not touch the GPU's time: the rider frame's GPU cost sample is noted"
+        );
+    }
+
+    #[test]
+    fn a_frame_taken_before_the_acquire_with_its_rider_counts_the_configure_in_its_stage() {
+        // A resize lands during every configure before the acquire: one
+        // more than `select_newest` re-selects for. It then takes the
+        // newest frame with its rider still on it, and the frame's check
+        // configures the surface before the loop acquires. The stage start,
+        // the end of the selection less the check, falls one acquire wait
+        // after that check began: the configure counts against r(T), and
+        // the acquire wait does not. The frame acquires once, and the
+        // configure in its check keeps it out of `r` (PF-3).
+        let configure = Duration::from_millis(1);
+        let check = Duration::from_micros(150);
+        let acquire = Duration::from_millis(50);
+        let render_after_rider = Duration::from_micros(700);
+        let newest = LATE_RIDER_ROUNDS as u64 + 2;
+        let run = run_timed(
+            resizing(1),
+            CallTimes {
+                configure,
+                check,
+                acquire,
+                render: RENDER,
+                render_after_rider,
+                finalize: Duration::ZERO,
+            },
+            (2..=newest)
+                .map(|frame_id| Some(resizing(frame_id)))
+                .collect(),
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+        // The loop applied frame 1's rider, then one per round.
+        let rounds = u32::try_from(LATE_RIDER_ROUNDS).expect("a handful of rounds");
+        let check_began = run.began + configure * (rounds + 1);
+        assert_eq!(
+            run.presented,
+            [Shown {
+                frame_id: newest,
+                rider_left: true,
+                stage_start: Some(check_began + acquire),
+            }],
+            "the frame's stage holds the configure in its check, and not the acquire wait"
+        );
+        assert_eq!(
+            run.wake.render_cost(),
+            None,
+            "a frame whose check configured notes no r"
+        );
+        assert_eq!(
+            run.wake.take_presented().map(|presented| presented.at),
+            Some(check_began + configure + check + acquire + render_after_rider),
+            "the configure preceded the acquire, so the present acquired nothing more"
         );
     }
 
