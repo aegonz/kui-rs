@@ -65,6 +65,7 @@ pub use error::SchemaError;
 pub use frame_timings::{
     FRAME_SPAN_STAGES, FRAME_STAGE_NAMES, FrameOutcomeCounts, FrameSpans, FrameTimingsSection,
     GpuTimingSection, GpuTimingState, InputLatencySection, LinkSlotSection, PresentedSourceCounts,
+    REPLACED_FRAME_SPAN_STAGES,
 };
 pub use identity::{
     AllocatorMode, CALIBRATION_ID_ENV, CaptureIdentity, FrameBoundary, GpuAdapterIdentity,

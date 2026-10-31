@@ -41,7 +41,8 @@ use kui_perf_schema::{
     PresentedSourceCounts,
 };
 
-/// The stage pair of every `FrameSpans` field, in `FRAME_SPAN_STAGES` order.
+/// The stage pair of every `FrameSpans` field, in `FRAME_SPAN_STAGES` order,
+/// for a frame checked before its acquire (A9).
 pub const SPAN_STAGE_PAIRS: [(FrameStage, FrameStage); 14] = [
     (FrameStage::ProduceStart, FrameStage::Published),
     (FrameStage::Published, FrameStage::Dequeued),
@@ -51,13 +52,37 @@ pub const SPAN_STAGE_PAIRS: [(FrameStage, FrameStage); 14] = [
     (FrameStage::LaidOut, FrameStage::A11yDone),
     (FrameStage::A11yDone, FrameStage::Recorded),
     (FrameStage::Recorded, FrameStage::Published),
-    (FrameStage::Dequeued, FrameStage::Acquired),
-    (FrameStage::Acquired, FrameStage::TakeLatest),
+    (FrameStage::DamageDiffed, FrameStage::Acquired),
+    (FrameStage::Dequeued, FrameStage::TakeLatest),
     (FrameStage::TakeLatest, FrameStage::DamageDiffed),
-    (FrameStage::DamageDiffed, FrameStage::Encoded),
+    (FrameStage::Acquired, FrameStage::Encoded),
     (FrameStage::Encoded, FrameStage::Submitted),
     (FrameStage::Submitted, FrameStage::PresentCalled),
 ];
+
+/// [`SPAN_STAGE_PAIRS`] for a frame replaced after its acquire (A9): the
+/// four spans of `REPLACED_FRAME_SPAN_STAGES` pair in V1's order.
+pub const REPLACED_SPAN_STAGE_PAIRS: [(FrameStage, FrameStage); 14] = {
+    let mut pairs = SPAN_STAGE_PAIRS;
+    pairs[8] = (FrameStage::Dequeued, FrameStage::Acquired);
+    pairs[9] = (FrameStage::Acquired, FrameStage::TakeLatest);
+    pairs[10] = (FrameStage::TakeLatest, FrameStage::DamageDiffed);
+    pairs[11] = (FrameStage::DamageDiffed, FrameStage::Encoded);
+    pairs
+};
+
+/// The pairs that fit `record`'s own stamps: a take stamped after the
+/// acquire is a replaced frame's (A9). A frame with no acquire (an
+/// identical composite) pairs as a checked one.
+fn span_pairs(record: &FrameTimings) -> &'static [(FrameStage, FrameStage); 14] {
+    match (
+        record.stamp(FrameStage::Acquired),
+        record.stamp(FrameStage::TakeLatest),
+    ) {
+        (Some(acquired), Some(taken)) if taken > acquired => &REPLACED_SPAN_STAGE_PAIRS,
+        _ => &SPAN_STAGE_PAIRS,
+    }
+}
 
 /// One capture interval's records and counters.
 #[derive(Clone, Copy, Debug)]
@@ -91,10 +116,13 @@ pub fn summarize_frame_timings(input: &FrameTimingsInput<'_>) -> FrameTimingsSec
             .iter()
             .filter(|record| record.swapped_after_acquire)
             .count() as u64,
-        spans: FrameSpans::from_array(SPAN_STAGE_PAIRS.map(|(from, to)| {
+        spans: FrameSpans::from_array(std::array::from_fn(|span| {
             let values: Vec<u64> = records
                 .iter()
-                .filter_map(|record| record.span_ns(from, to))
+                .filter_map(|record| {
+                    let (from, to) = span_pairs(record)[span];
+                    record.span_ns(from, to)
+                })
                 .collect();
             population(&values, unstamped)
         })),
@@ -384,7 +412,7 @@ mod tests {
 
     use kui::WindowSessionId;
     use kui_frame::timings::{GpuFrameTiming, stamp_ns, timing_epoch};
-    use kui_perf_schema::{FRAME_SPAN_STAGES, FRAME_STAGE_NAMES};
+    use kui_perf_schema::{FRAME_SPAN_STAGES, FRAME_STAGE_NAMES, REPLACED_FRAME_SPAN_STAGES};
 
     use super::*;
 
@@ -673,6 +701,46 @@ mod tests {
         {
             assert_eq!(from.name(), schema_from, "{field}");
             assert_eq!(to.name(), schema_to, "{field}");
+        }
+        for ((from, to), (field, schema_from, schema_to)) in REPLACED_SPAN_STAGE_PAIRS[8..12]
+            .iter()
+            .zip(REPLACED_FRAME_SPAN_STAGES)
+        {
+            assert_eq!(from.name(), schema_from, "{field}");
+            assert_eq!(to.name(), schema_to, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_checked_frame_and_a_replaced_frame_pair_their_own_stamp_order() {
+        // A9: a checked frame stamps take, check, acquire; a replaced one
+        // acquire, take, check. Each span reads its own frame's order.
+        let base = timing_epoch() + Duration::from_secs(1);
+        let at = |micros: u64| base + Duration::from_micros(micros);
+        let mut checked = record(1, 0, FrameOutcome::Submitted, false);
+        checked.set_stamp(FrameStage::Dequeued, at(700));
+        checked.set_stamp(FrameStage::TakeLatest, at(710));
+        checked.set_stamp(FrameStage::DamageDiffed, at(730));
+        checked.set_stamp(FrameStage::Acquired, at(1_730));
+        checked.set_stamp(FrameStage::Encoded, at(2_030));
+        let mut replaced = record(2, 0, FrameOutcome::Submitted, false);
+        replaced.set_stamp(FrameStage::Dequeued, at(700));
+        replaced.set_stamp(FrameStage::Acquired, at(1_700));
+        replaced.set_stamp(FrameStage::TakeLatest, at(1_720));
+        replaced.set_stamp(FrameStage::DamageDiffed, at(1_750));
+        replaced.set_stamp(FrameStage::Encoded, at(2_050));
+        for (record, wait_ns, take_ns, diff_ns, encode_ns) in [
+            (checked, 1_000_000, 10_000, 20_000, 300_000),
+            (replaced, 1_000_000, 20_000, 30_000, 300_000),
+        ] {
+            let records = [record];
+            let spans =
+                summarize_frame_timings(&input(&records, GpuTimingStatus::NotCompiled)).spans;
+            let max = |span: &Metric<Distribution>| span.measured().map(|span| span.max);
+            assert_eq!(max(&spans.acquire_wait_ns), Some(wait_ns));
+            assert_eq!(max(&spans.take_latest_ns), Some(take_ns));
+            assert_eq!(max(&spans.damage_diff_ns), Some(diff_ns));
+            assert_eq!(max(&spans.encode_ns), Some(encode_ns));
         }
     }
 

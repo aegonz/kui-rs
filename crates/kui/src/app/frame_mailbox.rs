@@ -4,11 +4,13 @@
 //! [`publishes`](FrameMailbox::publish) it without ever blocking on the GPU.
 //! The dedicated render thread parks in
 //! [`wait_for_publication`](FrameMailbox::wait_for_publication) until a
-//! snapshot is published, applies its surface riders, acquires a drawable,
-//! then takes the newest snapshot with
+//! snapshot is published, applies its surface riders, then takes the newest
+//! snapshot with
 //! [`take_latest_settled`](FrameMailbox::take_latest_settled), or with
 //! [`take_latest`](FrameMailbox::take_latest) once its late-rider rounds
-//! are spent. The slot holds at most one snapshot:
+//! are spent. It acquires a drawable only for a snapshot whose composite
+//! changes the screen, and takes again after the acquire, so a snapshot
+//! published meanwhile replaces it (A9). The slot holds at most one snapshot:
 //! publishing while one is already queued drops the older one (latest-wins),
 //! so a fast producer never grows an unbounded backlog and the render thread
 //! always presents the freshest frame. One-shot surface mutations riding a
@@ -241,15 +243,16 @@ impl FrameMailbox {
     /// without taking it (V1-D12).
     ///
     /// Returns `true` when a frame is pending. The render thread then
-    /// applies its surface riders ([`Self::take_surface_riders`]), acquires
-    /// a drawable, and only afterwards takes the newest publication: with
-    /// [`Self::take_latest_settled`], which hands back a rider published
-    /// meanwhile instead, and with [`Self::take_latest`] once the
-    /// late-rider rounds are spent. A frame published while the acquire
-    /// blocked is therefore the one presented. Returns `false` once
-    /// shutdown is requested and the slot is empty; a frame published
-    /// before shutdown is still reported first. The consumer parks here
-    /// with zero CPU between frames.
+    /// applies its surface riders ([`Self::take_surface_riders`]), takes the
+    /// newest publication and checks its composite, and acquires a drawable
+    /// only if the composite changes the screen (A9). After the acquire it
+    /// takes again. Each take uses [`Self::take_latest_settled`], which
+    /// hands back a rider published meanwhile instead, and
+    /// [`Self::take_latest`] once the late-rider rounds are spent. A frame
+    /// published while the acquire blocked is therefore the one presented.
+    /// Returns `false` once shutdown is requested and the slot is empty; a
+    /// frame published before shutdown is still reported first. The
+    /// consumer parks here with zero CPU between frames.
     pub fn wait_for_publication(&self) -> bool {
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
         loop {
@@ -272,10 +275,11 @@ impl FrameMailbox {
     /// Take the newest publication without blocking, or `None` if the slot
     /// is empty. Ignores shutdown.
     ///
-    /// With `metrics`, it sets `FrameTimings::swapped_after_acquire` when
-    /// the frame taken is not the one [`Self::wait_for_publication`]
-    /// reported: a newer publication displaced it while the render thread
-    /// acquired.
+    /// With `metrics`, the first take after [`Self::wait_for_publication`]
+    /// sets `FrameTimings::swapped_after_acquire` when the frame taken is
+    /// not the one it reported: a newer publication displaced it while the
+    /// render thread configured the surface. A later take marks nothing; the
+    /// render thread marks a frame that replaces a checked one itself (A9).
     pub fn take_latest(&self) -> Option<FrameSnapshot> {
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
         Self::take_locked(&mut inner)
@@ -363,10 +367,11 @@ impl Default for FrameMailbox {
 /// The displaced record's input fields are left unchanged. It is committed as
 /// `Overwritten`, and `WindowTimings::commit_frame` feeds only `Submitted`
 /// records to the input-latency histograms, so no input is counted twice
-/// there. Runs under the mailbox lock `publish` already holds, and never
-/// allocates.
+/// there. `publish` runs it under the mailbox lock it already holds, and the
+/// render thread when a newer publication replaces a frame it checked (A9).
+/// It never allocates.
 #[cfg(feature = "metrics")]
-fn fold_displaced_input(
+pub(super) fn fold_displaced_input(
     survivor: &mut kui_frame::timings::FrameTimings,
     displaced: &kui_frame::timings::FrameTimings,
 ) {
