@@ -630,7 +630,38 @@ fn reentrant_publication_preserves_sequence_order_for_every_listener() {
 }
 
 #[test]
-fn concurrent_commits_dispatch_in_committed_sequence_order() {
+fn two_committed_replaces_dispatch_in_committed_sequence_order() {
+    let source = InMemoryTableDataSource::<Row, RowKey, Col>::new_with_paused_worker(
+        sync_runtime(),
+        vec![(RowKey(1), row("A")), (RowKey(2), row("B"))],
+    )
+    .unwrap();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&observed);
+    let _subscription = source
+        .subscribe_and_snapshot(Arc::new(move |change| {
+            let TableChangeSet::Data(change) = change else {
+                panic!("data source emitted a column change");
+            };
+            sink.lock().unwrap().push(change.sequence);
+        }))
+        .unwrap()
+        .subscription;
+    // Each drain commits on this thread and runs the listener before it
+    // returns, so the first replace commits before the second is admitted.
+    let first = source.replace(row_token(), vec![(RowKey(3), row("R3"))]);
+    source.drain_worker_inline();
+    let second = source.replace(row_token(), vec![(RowKey(4), row("R4"))]);
+    source.drain_worker_inline();
+    assert_eq!(
+        [pending_state(&first), pending_state(&second)],
+        [IntentState::Committed, IntentState::Committed]
+    );
+    assert_eq!(*observed.lock().unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn racing_replaces_commit_or_supersede_and_dispatch_in_order() {
     let source = Arc::new(two_row_source());
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&observed);
