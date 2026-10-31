@@ -60,12 +60,21 @@ fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
         ..FOREGROUND
     });
     // 40 ms passes the Ambient cap (30 fps), so only the pause keeps the
-    // pulse from firing. The activity change asks for one frame: assert on
-    // the slot after it.
+    // pulse from firing. The activity change asks for one frame: the pulse
+    // fires neither in it nor in the slot after it. Each pump is checked on
+    // its own, because a pulse that fired in the first would be held back
+    // in the second by the cap alone.
     h.advance_time(Duration::from_millis(40));
     h.pump();
+    assert!(
+        h.last_fired_lanes().is_empty(),
+        "the activity change's frame fires no paused pulse"
+    );
     h.pump();
-    assert!(h.last_fired_lanes().is_empty());
+    assert!(
+        h.last_fired_lanes().is_empty(),
+        "the slot after the activity change fires no paused pulse"
+    );
     assert_eq!(h.registration_stats().paused, 1);
     h.set_activity(FOREGROUND);
     h.advance_time(Duration::from_millis(40));
