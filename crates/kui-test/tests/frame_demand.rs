@@ -1,4 +1,6 @@
-//! Fired-lane demand through the offscreen harness (KUI v2 V1, demand-api).
+//! Fired-lane demand through the offscreen harness (KUI v2 V1, demand-api),
+//! on the production frame loop: each pump is one native slot (test-harness
+//! plan HA3).
 
 use std::time::Duration;
 
@@ -8,7 +10,7 @@ use kui_test::Harness;
 
 #[test]
 fn a_paint_registration_fires_on_every_pump() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     let _frames = h
         .scheduler()
@@ -17,7 +19,6 @@ fn a_paint_registration_fires_on_every_pump() {
         })
         .endless();
     for _ in 0..4 {
-        h.advance_time(Duration::from_millis(8));
         h.pump();
         assert!(h.last_fired_lanes().contains(Lane::Paint));
     }
@@ -26,19 +27,17 @@ fn a_paint_registration_fires_on_every_pump() {
 
 #[test]
 fn last_fired_lanes_resets_on_a_pump_without_firings() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     let frames = h
         .scheduler()
         .on_frame(Lane::Paint, Activity::Essential, None, |_| {
             ControlFlow::Continue
         });
-    h.advance_time(Duration::from_millis(8));
     h.pump();
     assert!(h.last_fired_lanes().contains(Lane::Paint));
 
     frames.pause();
-    h.advance_time(Duration::from_millis(8));
     h.pump();
     assert!(
         h.last_fired_lanes().is_empty(),
@@ -48,7 +47,7 @@ fn last_fired_lanes_resets_on_a_pump_without_firings() {
 
 #[test]
 fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
-    let mut h = Harness::legacy(|| Box::new(Empty));
+    let mut h = Harness::new(|| Box::new(Empty));
     h.pump_until_idle();
     let _pulse = h
         .scheduler()
@@ -60,7 +59,11 @@ fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
         key: false,
         ..FOREGROUND
     });
+    // 40 ms passes the Ambient cap (30 fps), so only the pause keeps the
+    // pulse from firing. The activity change asks for one frame: assert on
+    // the slot after it.
     h.advance_time(Duration::from_millis(40));
+    h.pump();
     h.pump();
     assert!(h.last_fired_lanes().is_empty());
     assert_eq!(h.registration_stats().paused, 1);
@@ -76,10 +79,9 @@ fn ambient_registrations_pause_while_the_harness_reports_a_background_window() {
 fn a_spinner_fires_paint_on_every_slot() {
     use kui::composites::Spinner;
 
-    let mut h = Harness::legacy(|| Box::new(Spinner::new()));
+    let mut h = Harness::new(|| Box::new(Spinner::new()));
     h.pump();
     for _ in 0..10 {
-        h.advance_time(Duration::from_millis(8));
         h.pump();
         assert!(h.last_fired_lanes().contains(Lane::Paint));
     }

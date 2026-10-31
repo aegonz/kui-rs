@@ -7,8 +7,7 @@ use kui::component::data::If;
 use kui::component::primitives::RectView;
 use kui::component::{
     AnyView, BuildContext, DirtyFlags, Element, ElementNode, EventContext, EventHandler,
-    EventOutcome, EventTimestamp, InputEvent, LayoutCtx, LayoutModifiers, RebuildOutcome, View,
-    VisualModifiers,
+    EventOutcome, InputEvent, LayoutCtx, LayoutModifiers, RebuildOutcome, View, VisualModifiers,
 };
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size, Transform2D};
@@ -130,48 +129,45 @@ fn keep_in<V: View + Clone + 'static>(
     let state = tick.clone();
     let counts = Arc::new(Counts::default());
     let observed = counts.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(300.0, 100.0)
-        .build(move || {
-            let state = state.clone();
-            let observed = observed.clone();
-            let body = Probe {
-                child: body(),
-                counts: observed,
-                x: 0.0,
-            }
-            .repaint_boundary();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
-                let n = cx.read(&state);
-                // Stable child descriptions are rebuilt by the scope each turn.
-                let frame = kui::Frame::new(body.clone());
-                let fixed = if stretch {
-                    frame.fill_width().fill_height()
+    let mut h = Harness::builder().size(300.0, 100.0).build(move || {
+        let state = state.clone();
+        let observed = observed.clone();
+        let body = Probe {
+            child: body(),
+            counts: observed,
+            x: 0.0,
+        }
+        .repaint_boundary();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
+            let n = cx.read(&state);
+            // Stable child descriptions are rebuilt by the scope each turn.
+            let frame = kui::Frame::new(body.clone());
+            let fixed = if stretch {
+                frame.fill_width().fill_height()
+            } else {
+                frame
+            };
+            let sibling = If::new(
+                matches!(cause, Cause::Structure) && n > 0,
+                RectView::filled(Color::BLUE).size(10.0, 10.0),
+                RectView::filled(if matches!(cause, Cause::Colour) && n > 0 {
+                    Color::GREEN
                 } else {
-                    frame
-                };
-                let sibling = If::new(
-                    matches!(cause, Cause::Structure) && n > 0,
-                    RectView::filled(Color::BLUE).size(10.0, 10.0),
-                    RectView::filled(if matches!(cause, Cause::Colour) && n > 0 {
-                        Color::GREEN
-                    } else {
-                        Color::BLUE
-                    })
-                    .size(10.0, 10.0),
-                );
-                Probe {
-                    child: HStack::new((fixed, sibling)),
-                    counts: Arc::new(Counts::default()),
-                    x: if matches!(cause, Cause::Translate) {
-                        n as f32
-                    } else {
-                        0.0
-                    },
-                }
-            }))
-        });
+                    Color::BLUE
+                })
+                .size(10.0, 10.0),
+            );
+            Probe {
+                child: HStack::new((fixed, sibling)),
+                counts: Arc::new(Counts::default()),
+                x: if matches!(cause, Cause::Translate) {
+                    n as f32
+                } else {
+                    0.0
+                },
+            }
+        }))
+    });
     h.pump_until_idle();
     let initial = id(&mut h);
     let renders = counts.renders.load(Ordering::Relaxed);
@@ -236,25 +232,22 @@ fn hugging_boundary_inside_stretching_frame_keeps_capture() {
     let state = tick.clone();
     let counts = Arc::new(Counts::default());
     let observed = counts.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(300.0, 100.0)
-        .build(move || {
-            let state = state.clone();
-            let counts = observed.clone();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| Probe {
-                child: Probe {
-                    child: RectView::filled(Color::RED).size(40.0, 40.0),
-                    counts: counts.clone(),
-                    x: 0.0,
-                }
-                .repaint_boundary()
-                .fill_width()
-                .fill_height(),
-                counts: Arc::new(Counts::default()),
-                x: cx.read(&state) as f32,
-            }))
-        });
+    let mut h = Harness::builder().size(300.0, 100.0).build(move || {
+        let state = state.clone();
+        let counts = observed.clone();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| Probe {
+            child: Probe {
+                child: RectView::filled(Color::RED).size(40.0, 40.0),
+                counts: counts.clone(),
+                x: 0.0,
+            }
+            .repaint_boundary()
+            .fill_width()
+            .fill_height(),
+            counts: Arc::new(Counts::default()),
+            x: cx.read(&state) as f32,
+        }))
+    });
     h.pump_until_idle();
     let initial = id(&mut h);
     let renders = counts.renders.load(Ordering::Relaxed);
@@ -279,23 +272,20 @@ fn hugging_root_boundary_keeps_capture_across_full_relayouts() {
     let state = tick.clone();
     let counts = Arc::new(Counts::default());
     let observed = counts.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(300.0, 100.0)
-        .build(move || {
-            let state = state.clone();
-            let counts = observed.clone();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| Probe {
-                child: Probe {
-                    child: RectView::filled(Color::RED).size(40.0, 40.0),
-                    counts: counts.clone(),
-                    x: 0.0,
-                }
-                .repaint_boundary(),
-                counts: Arc::new(Counts::default()),
-                x: cx.read(&state) as f32,
-            }))
-        });
+    let mut h = Harness::builder().size(300.0, 100.0).build(move || {
+        let state = state.clone();
+        let counts = observed.clone();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| Probe {
+            child: Probe {
+                child: RectView::filled(Color::RED).size(40.0, 40.0),
+                counts: counts.clone(),
+                x: 0.0,
+            }
+            .repaint_boundary(),
+            counts: Arc::new(Counts::default()),
+            x: cx.read(&state) as f32,
+        }))
+    });
     h.pump_until_idle();
     let (primitives, _, slices) = h.render_owned_recording();
     let Primitive::Rect(rect) = &primitives[0] else {
@@ -392,15 +382,15 @@ impl EventHandler for RawEventElement {
 }
 fn raw_event_bust(layout_only: bool) {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(80.0, 60.0)
         .build(move || Box::new(RawEventView { layout_only }.repaint_boundary()));
     h.pump_until_idle();
     let before = id(&mut h);
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseMoved {
         x: 20.0,
         y: 20.0,
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
     let (primitives, _, slices) = h.render_owned_recording();
     assert_ne!(
@@ -459,23 +449,21 @@ impl EventHandler for CoverElement {}
 fn pointer_entered_after_layout_busts_capture_in_same_frame() {
     let covered = Observable::new(true);
     let state = covered.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(80.0, 60.0)
-        .build(move || {
-            let state = state.clone();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
-                kui::ZStack::new((
-                    RawEventView { layout_only: false }.repaint_boundary(),
-                    If::new(cx.read(&state), Cover, kui::Empty),
-                ))
-            }))
-        });
+    let mut h = Harness::builder().size(80.0, 60.0).build(move || {
+        let state = state.clone();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
+            kui::ZStack::new((
+                RawEventView { layout_only: false }.repaint_boundary(),
+                If::new(cx.read(&state), Cover, kui::Empty),
+            ))
+        }))
+    });
     h.pump_until_idle();
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseMoved {
         x: 20.0,
         y: 20.0,
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
     let (primitives, _, slices) = h.render_owned_recording();
     let before = slices[0].capture_id;
@@ -494,7 +482,6 @@ fn pointer_entered_after_layout_busts_capture_in_same_frame() {
 #[test]
 fn root_fixed_rect_is_rendered_at_window_size() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(300.0, 100.0)
         .build(|| Box::new(RectView::filled(Color::RED).size(40.0, 40.0)));
     h.pump_until_idle();
@@ -507,7 +494,6 @@ fn root_fixed_rect_is_rendered_at_window_size() {
 #[test]
 fn unframed_canvases_in_stack_emit_no_primitives() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(300.0, 100.0)
         .build(|| Box::new(HStack::new((canvas(), canvas()))));
     h.pump_until_idle();
@@ -521,7 +507,6 @@ fn bust<V: View + 'static>(make: impl Fn(u32) -> V + Send + Sync + 'static) {
     let counts = Arc::new(Counts::default());
     let observed = counts.clone();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(300.0, 100.0)
         .deterministic_font()
         .build(move || {
@@ -601,7 +586,6 @@ fn new_canvas_closure_busts() {
 #[test]
 fn resize_changing_boundary_size_busts() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(300.0, 100.0)
         .build(|| Box::new(RectView::filled(Color::RED).repaint_boundary()));
     h.pump_until_idle();
@@ -614,20 +598,17 @@ fn resize_changing_boundary_size_busts() {
 fn resize_outside_fixed_frame_keeps_boundary_constraints_and_capture() {
     let counts = Arc::new(Counts::default());
     let observed = counts.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(300.0, 100.0)
-        .build(move || {
-            Box::new(
-                Probe {
-                    child: RectView::filled(Color::RED),
-                    counts: observed.clone(),
-                    x: 0.0,
-                }
-                .repaint_boundary()
-                .frame_size(40.0, 40.0),
-            )
-        });
+    let mut h = Harness::builder().size(300.0, 100.0).build(move || {
+        Box::new(
+            Probe {
+                child: RectView::filled(Color::RED),
+                counts: observed.clone(),
+                x: 0.0,
+            }
+            .repaint_boundary()
+            .frame_size(40.0, 40.0),
+        )
+    });
     h.pump_until_idle();
     let before = id(&mut h);
     let renders = counts.renders.load(Ordering::Relaxed);
@@ -643,7 +624,6 @@ fn paint_observable_inside_boundary_busts() {
     let value = Observable::new(0_u32);
     let state = value.clone();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(300.0, 100.0)
         .deterministic_font()
         .build(move || {
@@ -664,7 +644,6 @@ fn font_scope_above_boundary_busts_text() {
     let value = Observable::new(12.0_f32);
     let state = value.clone();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(300.0, 100.0)
         .deterministic_font()
         .build(move || {
@@ -715,7 +694,6 @@ impl Element for InsetElement {
 #[test]
 fn safe_area_change_under_unchanged_boundary_size_busts() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(80.0, 60.0)
         .build(|| Box::new(InsetReader.repaint_boundary().frame_size(80.0, 60.0)));
     h.pump_until_idle();
@@ -740,7 +718,6 @@ fn forced_environment_change_busts_render_time_read() {
         cx.fill_rect(Rect::new(Point::ZERO, size), colour);
     });
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(80.0, 60.0)
         .build(move || Box::new(body.clone().repaint_boundary()));
     h.pump_until_idle();
@@ -770,17 +747,12 @@ fn theme_change_busts_stable_canvas_reading_theme_at_render() {
         cx.fill_rect(Rect::new(Point::ZERO, size), *cx.theme::<Color>().unwrap())
     });
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(80.0, 60.0)
         .build(move || Box::new(body.clone().repaint_boundary()));
     h.container_mut().set_theme_controller(theme.erased());
     h.pump_until_idle();
     let before = id(&mut h);
     theme.set_palette(true);
-    // The theme wakes the host via its redraw signal. Harness::pump gates
-    // rebuild on tree/registry dirtiness, so enter the host rebuild phase
-    // explicitly to synchronize the controller revision before settling.
-    assert!(h.container_mut().rebuild());
     h.pump_until_idle();
     let (primitives, _, slices) = h.render_owned_recording();
     assert_ne!(slices[0].capture_id, before);
@@ -797,21 +769,18 @@ fn animated_width_inside_boundary_busts_on_each_layout_tick() {
     let state = width.clone();
     let counts = Arc::new(Counts::default());
     let observed = counts.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(300.0, 100.0)
-        .build(move || {
-            let state = state.clone();
-            let observed = observed.clone();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
-                Probe {
-                    child: RectView::filled(Color::RED).frame_width(cx.read(&state)),
-                    counts: observed.clone(),
-                    x: 0.0,
-                }
-                .repaint_boundary()
-            }))
-        });
+    let mut h = Harness::builder().size(300.0, 100.0).build(move || {
+        let state = state.clone();
+        let observed = observed.clone();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
+            Probe {
+                child: RectView::filled(Color::RED).frame_width(cx.read(&state)),
+                counts: observed.clone(),
+                x: 0.0,
+            }
+            .repaint_boundary()
+        }))
+    });
     let recording = |h: &mut Harness| {
         let (primitives, _, slices) = h.render_owned_recording();
         assert_eq!(slices.len(), 1);
@@ -825,11 +794,12 @@ fn animated_width_inside_boundary_busts_on_each_layout_tick() {
     with_animation(AnimationSpec::linear(Duration::from_millis(200)), || {
         width.set(100.0)
     });
-    // Rebuild attaches the lazy dimension controller. Advancing time alone
-    // does not fire it: each tick also needs a pump to run the Layout lane.
+    // Rebuild attaches the lazy dimension controller. A tick needs a frame:
+    // `advance_time` moves the clock and the next pump runs the Layout lane
+    // at the new instant.
     h.pump();
     // A controller created during rebuild joins the next scheduler fire.
-    // Prime its first (zero-progress) sample at the same fixed clock time.
+    // The second slot primes its first (zero-progress) sample.
     h.pump();
     let before = recording(&mut h);
     let renders_before = counts.renders.load(Ordering::Relaxed);
@@ -853,7 +823,7 @@ fn animated_width_inside_boundary_busts_on_each_layout_tick() {
 
 #[test]
 fn nested_boundaries_both_drop_on_raw_event() {
-    let mut h = Harness::builder().legacy_pump().size(80.0, 60.0).build(|| {
+    let mut h = Harness::builder().size(80.0, 60.0).build(|| {
         Box::new(
             RawEventView { layout_only: false }
                 .repaint_boundary()
@@ -862,10 +832,11 @@ fn nested_boundaries_both_drop_on_raw_event() {
     });
     h.pump_until_idle();
     let before = id(&mut h);
+    let timestamp = h.next_timestamp();
     h.dispatch(InputEvent::MouseMoved {
         x: 20.0,
         y: 20.0,
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
     let (primitives, _, slices) = h.render_owned_recording();
     assert_ne!(slices[0].capture_id, before);
@@ -955,7 +926,6 @@ impl Element for TextEnvelopeElement {
 #[test]
 fn resize_constraints_rewrap_text_inside_same_sized_boundary() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(390.0, 100.0)
         .deterministic_font()
         .build(|| Box::new(kui::VStack::new((TextEnvelope.repaint_boundary(),))));
@@ -987,29 +957,26 @@ fn hugging_boundary_in_flexible_stack_keeps_capture_across_ten_relayouts() {
     let state = tick.clone();
     let counts = Arc::new(Counts::default());
     let observed = counts.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(300.0, 100.0)
-        .build(move || {
-            let state = state.clone();
-            let counts = observed.clone();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| Probe {
-                x: cx.read(&state) as f32,
-                counts: Arc::new(Counts::default()),
-                child: HStack::new((
-                    Probe {
-                        child: RectView::filled(Color::RED).size(40.0, 40.0),
-                        counts: counts.clone(),
-                        x: 0.0,
-                    }
-                    .repaint_boundary()
-                    .fill_width()
-                    .fill_height()
-                    .flexible(),
-                    RectView::filled(Color::BLUE).size(40.0, 40.0),
-                )),
-            }))
-        });
+    let mut h = Harness::builder().size(300.0, 100.0).build(move || {
+        let state = state.clone();
+        let counts = observed.clone();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| Probe {
+            x: cx.read(&state) as f32,
+            counts: Arc::new(Counts::default()),
+            child: HStack::new((
+                Probe {
+                    child: RectView::filled(Color::RED).size(40.0, 40.0),
+                    counts: counts.clone(),
+                    x: 0.0,
+                }
+                .repaint_boundary()
+                .fill_width()
+                .fill_height()
+                .flexible(),
+                RectView::filled(Color::BLUE).size(40.0, 40.0),
+            )),
+        }))
+    });
     h.pump_until_idle();
     let first = id(&mut h);
     let renders = counts.renders.load(Ordering::Relaxed);

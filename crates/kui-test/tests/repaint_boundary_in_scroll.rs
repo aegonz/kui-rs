@@ -26,6 +26,7 @@ use kui::component::primitives::RectView;
 use kui::component::{AnyView, VisualModifiers};
 use kui::composites::ScrollView;
 use kui::damage::PrimitiveDamageTracker;
+use kui::frame::Lane;
 use kui::layout::Size;
 use kui::render::{Primitive, RecordedPrimitives};
 use kui::style::Color;
@@ -47,12 +48,11 @@ fn scroll_with_boundary_row() -> Box<dyn AnyView> {
 }
 
 fn settled_harness() -> Harness {
-    let mut h = Harness::legacy(|| scroll_with_boundary_row());
+    let mut h = Harness::new(|| scroll_with_boundary_row());
     h.pump_until_idle();
     h.resize(VIEWPORT_W, VIEWPORT_H);
+    // The settle's frames capture the boundary (a miss).
     h.pump_until_idle();
-    // Seed the boundary cache (first render is a capture / miss).
-    let _ = h.render();
     h
 }
 
@@ -104,8 +104,9 @@ fn boundary_inside_scroll_view_records_a_slice() {
 #[test]
 fn quiet_frame_inside_scroll_view_hits_the_boundary_cache() {
     let mut h = settled_harness();
-    // One extra render so the frame under test is unambiguously quiet.
-    let _ = h.render();
+    // A quiet frame: nothing changed since the capture.
+    h.request_frame(Lane::Paint);
+    h.pump();
 
     let (_prims, _ids, slices) = h.render_owned_recording();
     assert!(
@@ -126,9 +127,12 @@ fn quiet_frame_inside_scroll_view_hits_the_boundary_cache() {
 #[test]
 fn quiet_frame_cache_hit_slice_produces_zero_damage() {
     let mut h = settled_harness();
-    let _ = h.render();
 
+    h.request_frame(Lane::Paint);
+    h.pump();
     let (prims_a, ids_a, slices_a) = h.render_owned_recording();
+    h.request_frame(Lane::Paint);
+    h.pump();
     let (prims_b, ids_b, slices_b) = h.render_owned_recording();
     assert!(
         slices_b.iter().all(|slice| slice.cache_hit),
@@ -162,6 +166,7 @@ mod pixel_pins {
     use kui::component::primitives::RectView;
     use kui::component::{AnyView, LayoutModifiers, VisualModifiers};
     use kui::composites::ScrollView;
+    use kui::frame::Lane;
     use kui::style::Color;
     use kui_test::Harness;
 
@@ -189,28 +194,31 @@ mod pixel_pins {
 
     #[test]
     fn overflowing_boundary_content_stays_clipped_across_cache_states() {
-        let mut h =
-            Harness::builder()
-                .legacy_pump()
-                .size(WINDOW, WINDOW)
-                .build(|| -> Box<dyn AnyView> {
-                    Box::new(
-                        ScrollView::vertical(
-                            RectView::filled(Color::RED)
-                                .size(WINDOW, CONTENT_H)
-                                .repaint_boundary(),
-                        )
-                        .frame_size(WINDOW, SCROLL_VIEWPORT_H),
+        let mut h = Harness::builder()
+            .size(WINDOW, WINDOW)
+            .build(|| -> Box<dyn AnyView> {
+                Box::new(
+                    ScrollView::vertical(
+                        RectView::filled(Color::RED)
+                            .size(WINDOW, CONTENT_H)
+                            .repaint_boundary(),
                     )
-                });
+                    .frame_size(WINDOW, SCROLL_VIEWPORT_H),
+                )
+            });
         h.pump_until_idle();
 
         // Frame 1: cache-miss capture. Frame 2: framework cache hit,
         // GPU snapshot (tessellate + mirror into retained slots).
         // Frame 3: framework cache hit, GPU replay from retained slots
         // (scissor comes from the slice wrapper's clip).
+        // The settle's frame is frame 1; frames 2 and 3 are quiet frames.
         let labels = ["cache-miss capture", "GPU snapshot", "GPU slot replay"];
-        for label in labels {
+        for (frame, label) in labels.into_iter().enumerate() {
+            if frame > 0 {
+                h.request_frame(Lane::Paint);
+                h.pump();
+            }
             let img = h.render_to_image();
             let (min_y, max_y) = red_row_span(&img)
                 .unwrap_or_else(|| panic!("{label}: the red boundary row must be visible"));

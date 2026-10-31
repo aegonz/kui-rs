@@ -180,20 +180,17 @@ fn ten_full_relayouts<V: View>(
     let tick = Observable::new(0_u32);
     let state = tick.clone();
     let make = Arc::new(make);
-    let mut harness = Harness::builder()
-        .legacy_pump()
-        .size(360.0, 180.0)
-        .build(move || {
-            let state = state.clone();
-            let observed = observed.clone();
-            let make = make.clone();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
-                FullRelayout {
-                    child: make(CensusLeaf(observed.clone())),
-                    generation: cx.read(&state),
-                }
-            }))
-        });
+    let mut harness = Harness::builder().size(360.0, 180.0).build(move || {
+        let state = state.clone();
+        let observed = observed.clone();
+        let make = make.clone();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
+            FullRelayout {
+                child: make(CensusLeaf(observed.clone())),
+                generation: cx.read(&state),
+            }
+        }))
+    });
     harness.pump_until_idle();
     let mut previous_capture = capture(&mut harness);
     let mut previous_renders = counts.renders.load(Ordering::Relaxed);

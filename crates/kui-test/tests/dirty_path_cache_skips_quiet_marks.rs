@@ -8,6 +8,7 @@
 //! flat. Mirror of `spatial_index_cache_skips_quiet_layouts.rs`.
 
 use kui::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View};
+use kui::frame::Lane;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Size};
 use kui::render::RenderContext;
@@ -78,13 +79,13 @@ impl Element for StableTreeElement {
 // layout-engine-v2 Phase 6 (the incremental dirty-list driver) has landed:
 // clean rebuilds no longer bump `tree_version`, so `DirtyPathIndex::rebuild`
 // short-circuits at its cache check on quiet frames. This pins `delta == 0`
-// across 5 quiet pumps.
+// across 5 quiet frames.
 #[test]
 fn dirty_path_cache_skips_quiet_marks() {
     let view = StableTreeView {
         id: ElementId::new(),
     };
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
+    let mut h = Harness::new(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
     h.pump_until_idle();
 
     let after_mount = h.dirty_path_rebuild_invocations();
@@ -94,18 +95,22 @@ fn dirty_path_cache_skips_quiet_marks() {
     );
 
     // Five quiet frames — no view changes, no dirty marks dispatched.
-    // The reconciler should not detect any subtree change, so
-    // `tree_version` stays put, so `DirtyPathIndex::rebuild` short-
-    // circuits at its cache check.
+    // Each is a paint frame something outside the tree asked for, so it
+    // runs the rebuild that consults the cache. The reconciler should not
+    // detect any subtree change, so `tree_version` stays put, so
+    // `DirtyPathIndex::rebuild` short-circuits at its cache check.
+    let published = h.frames_rendered();
     for _ in 0..5 {
+        h.request_frame(Lane::Paint);
         h.pump();
     }
+    assert_eq!(h.frames_rendered(), published + 5, "five quiet frames ran");
 
     let after_quiet = h.dirty_path_rebuild_invocations();
     let delta = after_quiet - after_mount;
     assert_eq!(
         delta, 0,
-        "5 quiet pumps yielded {delta} dirty-path rebuilds; expected 0. \
+        "5 quiet frames yielded {delta} dirty-path rebuilds; expected 0. \
          after_mount = {after_mount}, after_quiet = {after_quiet}. \
          A non-zero delta means the tree_version cache check is not \
          firing — likely either (a) `tree_version` is being bumped on \

@@ -19,9 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kui::component::{
-    AnyView, BuildContext, DirtyFlags, Element, EventHandler, EventOutcome, EventTimestamp,
-    LayoutCtx, PointerSignalEvent, View,
+    AnyView, BuildContext, DirtyFlags, Element, EventHandler, EventOutcome, LayoutCtx,
+    PointerSignalEvent, View,
 };
+use kui::frame::Lane;
 use kui::input::ScrollDelta;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Rect, Size};
@@ -148,14 +149,10 @@ impl EventHandler for RawFieldElement {
 
 #[test]
 fn pointer_signal_redraw_marks_source_element_paint_dirty() {
-    // `render_count` is wired up into the element via the closure so
-    // each call to `render()` ticks it, but the test does NOT assert
-    // on its value: `Harness::render()` always invokes the element's
-    // render regardless of dirty state, so a count delta cannot
-    // distinguish "framework correctly set needs_paint" from "harness
-    // re-rendered anyway". The load-bearing assertion is
-    // `observed_needs_paint`, which snapshots the flag the framework
-    // is responsible for setting (the ADR-016 contract).
+    // `render_count` ticks on each frame's record pass; the test asserts
+    // the flag the framework sets, not the count. The load-bearing
+    // assertion is `observed_needs_paint`, which snapshots the flag the
+    // framework is responsible for setting (the ADR-016 contract).
     let element_id = ElementId::new();
     let render_count = Arc::new(AtomicUsize::new(0));
     let observed_needs_paint = Arc::new(AtomicBool::new(false));
@@ -164,7 +161,7 @@ fn pointer_signal_redraw_marks_source_element_paint_dirty() {
     let counter_for_factory = render_count.clone();
     let flag_for_factory = observed_needs_paint.clone();
 
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(RawFieldView {
             id: id_for_factory,
             render_count: counter_for_factory.clone(),
@@ -175,7 +172,8 @@ fn pointer_signal_redraw_marks_source_element_paint_dirty() {
 
     // Baseline frame — observation should record `needs_paint = false`
     // because no handler has yet returned PAINT.
-    let _ = h.render();
+    h.request_frame(Lane::Paint);
+    h.pump();
     assert!(
         !observed_needs_paint.load(Ordering::Relaxed),
         "before any PAINT-returning handler runs, the framework must \
@@ -185,14 +183,14 @@ fn pointer_signal_redraw_marks_source_element_paint_dirty() {
     // Dispatch a scroll event whose handler returns PAINT. With the
     // fix, the dispatcher auto-marks the leaf paint-dirty. Without it,
     // the leaf's `needs_paint` flag stays false.
+    let timestamp = h.next_timestamp();
     let _ = h.dispatch_pointer_signal(PointerSignalEvent::Scroll {
         delta: ScrollDelta::Pixels { x: 0.0, y: -1.0 },
         x: 50.0,
         y: 50.0,
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
 
-    let _ = h.render();
     assert!(
         observed_needs_paint.load(Ordering::Relaxed),
         "EventOutcome::redraw() returned from on_pointer_signal must \

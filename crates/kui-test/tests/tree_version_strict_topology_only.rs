@@ -25,7 +25,7 @@ fn text_content_change_does_not_bump_structural_version() {
     let label = Observable::new("Hello".to_string());
     let label_for_view = label.clone();
 
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let text = ctx.read(&label_for_view);
             VStack::new((TextView::new(text),))

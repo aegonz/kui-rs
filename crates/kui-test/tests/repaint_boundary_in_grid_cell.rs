@@ -11,6 +11,7 @@ use kui::composites::{
     TableIndex, VirtualGrid, VirtualGridElement,
 };
 use kui::environment::{SystemColorScheme, ThemeController, ThemeMode, ThemeSelection};
+use kui::frame::Lane;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size};
 use kui::render::{BoundaryCaptureId, Primitive, RenderContext};
@@ -160,14 +161,14 @@ impl Element for LayoutTimeOwnerElement {
 #[test]
 fn boundary_in_a_grid_cell_replays_its_capture_on_quiet_frames() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(CELL_W, CELL_H)
         .build(|| Box::new(grid_with_theme_reading_boundary_cell()));
     h.container_mut().set_theme_controller(theme().erased());
     h.pump_until_idle();
     let (first, _) = frame(&mut h);
     for quiet in 1..=3 {
-        h.pump_until_idle();
+        h.request_frame(Lane::Paint);
+        h.pump();
         assert_eq!(
             frame(&mut h).0,
             first,
@@ -180,13 +181,14 @@ fn boundary_in_a_grid_cell_replays_its_capture_on_quiet_frames() {
 fn theme_change_recaptures_a_boundary_in_a_retained_grid_cell() {
     let theme = theme();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(CELL_W, CELL_H)
         .build(|| Box::new(grid_with_theme_reading_boundary_cell()));
     h.container_mut().set_theme_controller(theme.erased());
     h.pump_until_idle();
     let (before, fills) = frame(&mut h);
     assert_eq!(fills, [Color::RED]);
+    h.request_frame(Lane::Paint);
+    h.pump();
     assert_eq!(
         frame(&mut h).0,
         before,
@@ -194,9 +196,6 @@ fn theme_change_recaptures_a_boundary_in_a_retained_grid_cell() {
     );
 
     theme.set_palette(true);
-    // The theme wakes the host through its redraw signal; the harness pumps a
-    // rebuild only for tree or registry dirt, so enter the rebuild explicitly.
-    assert!(h.container_mut().rebuild());
     h.pump_until_idle();
     let (after, fills) = frame(&mut h);
     assert_ne!(after, before, "the frame of the change takes a new capture");
@@ -208,24 +207,23 @@ fn theme_change_recaptures_a_cell_its_grid_describes_again_at_layout_time() {
     let theme = theme();
     let revision = Observable::new(0_u64);
     let state = revision.clone();
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(CELL_W, CELL_H)
-        .build(move || {
-            let state = state.clone();
-            Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
-                LayoutTimeOwner {
-                    grid: grid_with_theme_reading_boundary_cell(),
-                    revision: cx.read(&state),
-                }
-            }))
-        });
+    let mut h = Harness::builder().size(CELL_W, CELL_H).build(move || {
+        let state = state.clone();
+        Box::new(Reactive::scope(move |cx: &mut ReactiveContext<'_>| {
+            LayoutTimeOwner {
+                grid: grid_with_theme_reading_boundary_cell(),
+                revision: cx.read(&state),
+            }
+        }))
+    });
     h.container_mut().set_theme_controller(theme.erased());
     h.pump_until_idle();
     revision.set(1);
     h.pump_until_idle();
     let (before, fills) = frame(&mut h);
     assert_eq!(fills, [Color::RED]);
+    h.request_frame(Lane::Paint);
+    h.pump();
     assert_eq!(
         frame(&mut h).0,
         before,
@@ -237,7 +235,6 @@ fn theme_change_recaptures_a_cell_its_grid_describes_again_at_layout_time() {
     // after the pass that knew about the theme has ended.
     theme.set_palette(true);
     revision.set(2);
-    assert!(h.container_mut().rebuild());
     h.pump_until_idle();
     let (after, fills) = frame(&mut h);
     assert_eq!(

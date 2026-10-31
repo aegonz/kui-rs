@@ -8,12 +8,13 @@
 //!
 //! - **Direct calls**: measuring one string ten times is one miss and
 //!   nine hits.
-//! - **Steady-state pumps**: ten quiet frames over unchanged text add no
+//! - **Steady-state frames**: ten quiet frames over unchanged text add no
 //!   miss.
 
 use kui::component::AnyView;
 use kui::component::primitives::TextView;
 use kui::environment::Environment;
+use kui::frame::Lane;
 use kui::style::TextStyle;
 use kui::text::TextMeasurer;
 use kui_test::Harness;
@@ -47,7 +48,6 @@ fn shaped_text_cache_hits_on_unchanged_text() {
     env.insert(measurer.clone());
 
     let mut harness = Harness::builder()
-        .legacy_pump()
         .environment(env)
         .build(|| -> Box<dyn AnyView> { Box::new(TextView::new("Hello, world!".to_string())) });
     harness.pump_until_idle();
@@ -59,9 +59,18 @@ fn shaped_text_cache_hits_on_unchanged_text() {
         "mount must shape 'Hello, world!' once through the measurer in the environment"
     );
 
+    // Each quiet frame is a paint frame something outside the tree asked
+    // for, so it records the text again over the unchanged content.
+    let published = harness.frames_rendered();
     for _ in 0..10 {
+        harness.request_frame(Lane::Paint);
         harness.pump();
     }
+    assert_eq!(
+        harness.frames_rendered(),
+        published + 10,
+        "ten quiet frames ran"
+    );
 
     assert_eq!(
         cache.miss_count(),

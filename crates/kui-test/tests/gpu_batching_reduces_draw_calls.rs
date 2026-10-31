@@ -113,15 +113,13 @@ fn draw_one_chart(ctx: &mut RenderContext, x: f32, y: f32, w: f32, h: f32, phase
 
 #[test]
 fn chart_grid_stress_uses_few_draw_calls() {
-    let mut h =
-        Harness::builder()
-            .legacy_pump()
-            .size(1200.0, 800.0)
-            .build(|| -> Box<dyn AnyView> {
-                Box::new(CanvasView::new(|ctx, size| {
-                    draw_chart_grid_stress(ctx, size);
-                }))
-            });
+    let mut h = Harness::builder()
+        .size(1200.0, 800.0)
+        .build(|| -> Box<dyn AnyView> {
+            Box::new(CanvasView::new(|ctx, size| {
+                draw_chart_grid_stress(ctx, size);
+            }))
+        });
     h.pump_until_idle();
 
     // Reset the metrics so we observe just one frame's worth of draws.
