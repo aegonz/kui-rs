@@ -4,10 +4,13 @@ use super::{AtomicU64, ElementId, KeyboardEvent, MouseButton, Ordering, ScrollDe
 use crate::input::CommandScope;
 use crate::layout::Point;
 
-/// Event timestamp with both monotonic time and serializable tick counter.
+/// Event timestamp with two monotonic times and a serializable tick counter.
 ///
-/// This provides two forms of timing information:
-/// - `instant`: High-precision monotonic time for latency measurement (not serializable)
+/// This provides three pieces of timing information:
+/// - `instant`: when the input happened (the OS event time, or the receive
+///   time), for latency measurement (not serializable)
+/// - `received`: when the main thread received the input, on which the
+///   frame scheduler schedules it (not serializable)
 /// - `tick`: Monotonic counter for replay, logging, and serialization
 ///
 /// # Usage

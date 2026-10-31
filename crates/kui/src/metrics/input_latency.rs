@@ -45,7 +45,7 @@ impl InputSpan {
     pub fn note(&mut self, at: Instant, dequeued: Instant) {
         debug_assert!(
             at >= timing_epoch(),
-            "input received before the timing epoch would record a latency too low \
+            "an event time before the timing epoch would record a latency too low \
              by the event-to-epoch gap: EventTimestamp::now must pin the timing \
              epoch before it reads the clock, and EventTimestamp::from_os must \
              raise an earlier instant to it"
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn input_span_tracks_count_oldest_and_newest_receipt() {
+    fn input_span_tracks_count_oldest_and_newest_event_time() {
         let mut span = InputSpan::default();
         assert!(span.is_empty());
         span.note(at_us(3_000), at_us(4_000));
@@ -161,11 +161,11 @@ mod tests {
     }
 
     #[test]
-    fn an_older_final_note_moves_only_the_oldest_receipt() {
+    fn an_older_final_note_moves_only_the_oldest_event_time() {
         let mut span = InputSpan::default();
         span.note(at_us(4_000), at_us(4_100));
         span.note(at_us(6_000), at_us(6_200));
-        // Last noted, but the oldest receipt: it must not become the newest.
+        // Last noted, but the oldest event time: it must not become the newest.
         span.note(at_us(1_000), at_us(7_000));
         assert_eq!(span.count(), 3);
         let mut record = FrameTimings::new(2);
@@ -176,21 +176,21 @@ mod tests {
     }
 
     #[test]
-    fn input_received_at_the_timing_epoch_is_accepted() {
+    fn an_event_time_at_the_timing_epoch_is_accepted() {
         let mut span = InputSpan::default();
         span.note(timing_epoch(), at_us(1));
         let mut record = FrameTimings::new(1);
         span.apply_to(&mut record);
         assert_eq!(
             record.input_newest_ns, 1,
-            "a receipt at the epoch clamps to stamp 1: a 1 ns error"
+            "an event time at the epoch clamps to stamp 1: a 1 ns error"
         );
     }
 
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "must pin the timing epoch")]
-    fn input_received_before_the_timing_epoch_is_rejected_in_debug_builds() {
+    fn an_event_time_before_the_timing_epoch_is_rejected_in_debug_builds() {
         let before_epoch = timing_epoch()
             .checked_sub(Duration::from_nanos(1))
             .expect("the timing epoch is later than the clock origin");

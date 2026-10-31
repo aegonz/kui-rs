@@ -21,9 +21,9 @@
 //! - Input is scheduled on its main-thread receive time, never on the OS
 //!   event time the host also passes, which precedes it by the OS's
 //!   dispatch delay and serves latency attribution only. Key input
-//!   produces at once. A pointer event produces at once
-//!   when its slot is free, and at the next slot's start when another
-//!   frame took it, unless its successor may land before
+//!   produces at once. A pointer event produces at once when its slot is
+//!   free, and at the next slot's start when another frame took it,
+//!   unless its successor may land before
 //!   L(k) = V(k+1) − (p95(u+r+g) + m + h + a) in the slot its frame would take.
 //!   Then the frame waits for the successor, which takes both, and
 //!   produces at L(k) if none comes, which makes the same vsync. The

@@ -294,7 +294,7 @@ fn a_pointer_after_a_taken_slot_ignores_the_os_time() {
     // A key takes slot K - 1. The pointer is received in that slot after the
     // key's frame (2.3 ms before V(K)), or in slot K.
     let mut changes = Vec::new();
-    for (label, received) in [
+    for (label, offset_us) in [
         ("2.3 ms before V(K)", -2_300_i64),
         ("0.1 ms after V(K)", 100),
         ("0.5 ms after V(K)", 500),
@@ -306,9 +306,9 @@ fn a_pointer_after_a_taken_slot_ignores_the_os_time() {
             &|host| {
                 host.warm();
                 host.key(host.vsync(K - 1) + RECEIVED_AFTER_VSYNC);
-                let offset = Duration::from_micros(received.unsigned_abs());
+                let offset = Duration::from_micros(offset_us.unsigned_abs());
                 let vsync = host.vsync(K);
-                host.pointer(if received < 0 {
+                host.pointer(if offset_us < 0 {
                     vsync - offset
                 } else {
                     vsync + offset
