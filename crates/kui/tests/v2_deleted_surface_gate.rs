@@ -449,6 +449,16 @@ const DELETED: &[(&str, &str)] = &[
         "PipelineKind::Composite",
         "prewarm PW2: composites name their kind (PipelineKind::BlurComposite, StaticGraphic)",
     ),
+    // frame-work plan (V2, FW1'): accessibility is built after publish, by
+    // subtree, under the frame step's work budget.
+    (
+        "accessibility_tree_update_if_changed",
+        "FW1': ViewContainer::accessibility_update(changed, budget)",
+    ),
+    (
+        "rebuild_layout_and_accessibility",
+        "FW1': FrameStep::rebuild_and_layout; accessibility is built after publish",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
