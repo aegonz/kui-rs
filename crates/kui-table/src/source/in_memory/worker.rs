@@ -67,8 +67,10 @@ pub(super) struct RowBatch<CellInput, RowKey> {
 /// caller's `Vec` in; the worker validates and applies it: the replace
 /// first, then every batch in admission order. `retired` and
 /// `retired_edits` hold the payloads of superseded intents: dropping rows is
-/// O(rows), so the worker drops them on the blocking pool, never on the
-/// admitting thread.
+/// O(rows), so the next rows job drops them on the blocking pool. Payloads
+/// still waiting when the worker stops drop where its task ends, and a
+/// source torn down before its next rows job drops them, with its store, on
+/// the thread that drops it.
 pub(super) struct PendingRows<CellInput, RowKey> {
     pub(super) replace: Option<PendingReplace<CellInput, RowKey>>,
     pub(super) batches: Vec<RowBatch<CellInput, RowKey>>,
