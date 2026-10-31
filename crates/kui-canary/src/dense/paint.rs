@@ -199,9 +199,12 @@ impl Output {
     /// y at a bar of `candle` whose indicator deviation is `value`.
     ///
     /// The deviation is within ±5, so a price-pane output stays within 0.4
-    /// of the close. A synthetic bar's high and low are at least 0.4 from
-    /// its close, so the output stays inside the pane's price range, where
-    /// the app's clipped plot shows it.
+    /// of the close. A synthetic or snapshot bar's high and low are at least
+    /// 0.4 from its close. A print can make the forming bar's close its high
+    /// or low, but keeps it within 737 ± 1.2, and every window that holds
+    /// the forming bar is the newest 80 or more bars, whose unscaled price
+    /// range spans at least 733.6..740.1. Either way the output stays inside
+    /// the pane's price range, where the app's clipped plot shows it.
     fn y(self, panes: &Panes, candle: &Candle, value: f64) -> f32 {
         let band = value.abs().mul_add(0.04, 0.2);
         match self {
@@ -444,6 +447,7 @@ mod tests {
 
     use super::*;
     use crate::chart::model::synthetic_candle;
+    use crate::dense::feed::{SNAPSHOT_BARS, snapshot_candle};
     use crate::weights::ReplicaWeights;
 
     fn bars(count: usize) -> Vec<Candle> {
@@ -467,9 +471,9 @@ mod tests {
         assert_eq!(compare.primitive_count(), COMPARE_SYMBOLS * 1_999);
     }
 
-    #[test]
-    fn every_series_point_stays_inside_its_pane() {
-        let model = ChartModelReplica::synthetic(&ReplicaWeights::default());
+    /// Every output point and compare segment of the newest 80, 500 and
+    /// 2,000 bars of `model` lies inside its pane.
+    fn assert_inside_panes(model: &ChartModelReplica, case: &str) {
         let inside = |pane: Rect, y: f32| (pane.origin.y..=pane.bottom()).contains(&y);
         for bars in [80, 500, 2_000] {
             let visible = model.visible(bars);
@@ -482,28 +486,52 @@ mod tests {
                     _ => panes.price.plot,
                 };
                 for (index, candle) in visible.iter().enumerate() {
-                    let value = indicator(&model, output.series(), start + index);
+                    let value = indicator(model, output.series(), start + index);
                     let y = output.y(&panes, candle, value);
                     assert!(
                         inside(pane, y),
-                        "{output:?} at bar {index} of {bars}: y {y} outside {pane:?}"
+                        "{case}: {output:?} at bar {index} of {bars}: y {y} outside {pane:?}"
                     );
                 }
             }
             let mut compare = RenderContext::new();
-            paint_compare(&mut compare, &panes, &model, start, visible);
+            paint_compare(&mut compare, &panes, model, start, visible);
             for primitive in compare.primitives() {
                 let Primitive::Line(line) = primitive else {
                     panic!("compare mode draws lines only");
                 };
                 assert!(
                     inside(panes.price.plot, line.start.y) && inside(panes.price.plot, line.end.y),
-                    "a compare segment of {bars} bars leaves the price pane: {:?} to {:?}",
+                    "{case}: a compare segment of {bars} bars leaves the price pane: {:?} to {:?}",
                     line.start,
                     line.end
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_series_point_stays_inside_its_pane() {
+        let synthetic = ChartModelReplica::synthetic(&ReplicaWeights::default());
+        assert_inside_panes(&synthetic, "synthetic");
+        // Prints 16,366 and 8,529 land within 1e-7 of the print range's
+        // ends, 737 ∓ 1.2. Each moves the forming bar's close past its low
+        // or its high, which then equals the close.
+        let mut printed = synthetic.clone();
+        printed.apply_tick(16_366);
+        let forming = printed.candles.last().expect("candles");
+        assert_eq!(forming.low, forming.close, "the print sets the low");
+        assert_inside_panes(&printed, "the lowest print");
+        let mut snapshot = synthetic;
+        let page: Vec<Candle> = (0..SNAPSHOT_BARS)
+            .map(|index| snapshot_candle(1, index))
+            .collect();
+        snapshot.replace_tail(&page);
+        assert_inside_panes(&snapshot, "a snapshot");
+        snapshot.apply_tick(8_529);
+        let forming = snapshot.candles.last().expect("candles");
+        assert_eq!(forming.high, forming.close, "the print sets the high");
+        assert_inside_panes(&snapshot, "a snapshot and the highest print");
     }
 
     #[test]
