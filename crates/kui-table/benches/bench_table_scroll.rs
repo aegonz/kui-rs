@@ -19,8 +19,9 @@ use kui::layout::{Rect, Size};
 use kui::lifecycle::RuntimeContext;
 use kui_table::{
     ColumnCapabilities, ColumnResizeBounds, ColumnWidth, DataRevisions, InMemoryTableColumnSource,
-    IntentToken, JitterSource, LoadedTile, PatternedTableColumnClass, PatternedTableColumnSource,
-    ReorderRequest, ResizeRequest, RowHeight, SelectionRevisions, SyntheticTableColumnSource,
+    InMemoryTableDataSource, IntentState, IntentToken, JitterSource, LoadedTile,
+    PatternedTableColumnClass, PatternedTableColumnSource, ReorderRequest, ResizeRequest,
+    RowHeight, SelectionRevisions, SortDirection, SortRequest, SyntheticTableColumnSource,
     SyntheticTableDataSource, Table, TableClock, TableColumnDescriptor, TableColumnSnapshot,
     TableColumnSource, TableDataError, TableDataSnapshot, TableDataSource, TableDelayFuture,
     TableDemandPin, TableDiagnosticsSnapshot, TableElement, TableLoadState,
@@ -251,6 +252,143 @@ impl InMemoryOperationHarness {
             column: 0,
             before,
         });
+    }
+}
+
+/// A row of the upsert benches: sorted on `sort_key`, shown as its
+/// `payload` in every column. Payloads stay eight digits, so every upsert
+/// changes a value without changing the text's length.
+#[derive(Clone, Debug, PartialEq)]
+struct UpsertRow {
+    sort_key: u64,
+    payload: u64,
+}
+
+impl std::fmt::Display for UpsertRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.payload)
+    }
+}
+
+const UPSERT_ROWS: u64 = 100_000;
+/// The keys one upsert bench frame changes.
+type UpsertKeys = fn(u64) -> Vec<u64>;
+const UPSERT_COLUMNS: u64 = 6;
+const FIRST_PAYLOAD: u64 = 10_000_000;
+
+/// A 100k-row in-memory source sorted on its key, mounted in a table. The
+/// worker is paused: each measured upsert runs its job on the bench thread
+/// (`drain_worker_inline`), where the allocator counts it.
+struct InMemoryUpsertHarness {
+    _runtime: tokio::runtime::Runtime,
+    data: Arc<InMemoryTableDataSource<UpsertRow, u64, u64>>,
+    table: TableBenchHarness,
+    next_payload: u64,
+}
+
+impl InMemoryUpsertHarness {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let context = RuntimeContext::new(runtime.handle().clone());
+        let data = Arc::new(
+            InMemoryTableDataSource::new_with_paused_worker(
+                context.clone(),
+                (0..UPSERT_ROWS)
+                    .map(|key| {
+                        let row = UpsertRow {
+                            sort_key: key,
+                            payload: FIRST_PAYLOAD + key,
+                        };
+                        (key, row)
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        data.register_comparator(
+            0,
+            Arc::new(|left: &UpsertRow, right: &UpsertRow| left.sort_key.cmp(&right.sort_key)),
+        )
+        .unwrap();
+        let sort = data.request_sort(SortRequest::single(
+            0,
+            SortDirection::Ascending,
+            IntentToken::fresh().unwrap(),
+        ));
+        data.drain_worker_inline();
+        assert_eq!(sort.completion().unwrap().state(), IntentState::Committed);
+        let width = ColumnWidth::fixed(COLUMN_WIDTH).unwrap();
+        let descriptors = (0..UPSERT_COLUMNS)
+            .map(|column| {
+                TableColumnDescriptor::text(
+                    column,
+                    format!("Column {column}"),
+                    width,
+                    ColumnCapabilities::default(),
+                )
+            })
+            .collect();
+        let columns: Arc<dyn TableColumnSource<UpsertRow, u64>> =
+            Arc::new(InMemoryTableColumnSource::new(context, descriptors).unwrap());
+        let trait_data: Arc<dyn TableDataSource<UpsertRow, u64, u64>> = data.clone();
+        let root_factory_runs = Arc::new(AtomicU64::new(0));
+        let observed_root_factory_runs = Arc::clone(&root_factory_runs);
+        let mut harness = Harness::builder()
+            .size(VIEWPORT.width, VIEWPORT.height)
+            .record_dispatch(false)
+            .build(move || -> Box<dyn AnyView> {
+                observed_root_factory_runs.fetch_add(1, Ordering::Relaxed);
+                Box::new(
+                    Table::new(Arc::clone(&trait_data), Arc::clone(&columns))
+                        .row_height(RowHeight::uniform(ROW_HEIGHT).unwrap())
+                        .physics(ScrollPhysics::disabled())
+                        .scrollbar_visibility(ScrollbarVisibility::Hidden),
+                )
+            });
+        use_production_accessibility_state(&mut harness);
+        harness.pump();
+        Self {
+            _runtime: runtime,
+            data,
+            table: TableBenchHarness {
+                harness,
+                root_factory_runs,
+            },
+            next_payload: FIRST_PAYLOAD + UPSERT_ROWS,
+        }
+    }
+
+    /// New payloads for `keys`, each different from every earlier one.
+    fn next_rows(&mut self, keys: impl IntoIterator<Item = u64>) -> Vec<(u64, UpsertRow)> {
+        keys.into_iter()
+            .map(|key| {
+                self.next_payload += 1;
+                let row = UpsertRow {
+                    sort_key: key,
+                    payload: self.next_payload,
+                };
+                (key, row)
+            })
+            .collect()
+    }
+
+    /// The measured work: admit the upsert, run its job, pump one frame.
+    fn upsert_and_pump(&mut self, rows: Vec<(u64, UpsertRow)>) {
+        let receipt = self.data.upsert(IntentToken::fresh().unwrap(), rows);
+        self.data.drain_worker_inline();
+        debug_assert_eq!(
+            receipt.completion().unwrap().state(),
+            IntentState::Committed
+        );
+        self.table.harness.pump();
+    }
+
+    fn revisions(&self) -> DataRevisions {
+        self.data.snapshot().revisions()
     }
 }
 
@@ -1794,6 +1932,74 @@ fn bench_table_scroll(criterion: &mut Criterion) {
         );
         bench.table.assert_root_retained("reorder_commit");
     });
+
+    // Each row: Prepare picks the keys and payloads; Measure admits one
+    // upsert, runs its job on this thread and pumps one frame. Value-only
+    // upserts under a sort on the key: no row moves, so ordering never
+    // advances and content advances once a frame. The flag marks a row whose
+    // visible keys reach the grid as ranges: it never resets the window and
+    // reconciles at most those rows' cells.
+    let upsert_rows: [(&str, UpsertKeys, bool); 3] = [
+        // One visible row, cycling through the first sixteen.
+        ("upsert_1_of_100k", |frame: u64| vec![frame % 16], true),
+        // Twenty rows 5,000 apart: twenty ranges, past the table inbox's
+        // detail cap, so the window resets.
+        (
+            "upsert_20_of_100k",
+            |frame: u64| (0..20).map(|step| step * 5_000 + frame % 16).collect(),
+            false,
+        ),
+        // Eight adjacent visible rows: one range.
+        ("range_update", |_: u64| (2..10).collect(), true),
+    ];
+    for (name, keys, reaches_grid_as_ranges) in upsert_rows {
+        group.bench_function(name, |bencher| {
+            let mut bench = InMemoryUpsertHarness::new();
+            bench.table.assert_root_retained(name);
+            let before = bench.revisions();
+            let diagnostics_before = grid_snapshot(&mut bench.table.harness).table;
+            let mut rows = Vec::new();
+            let mut frame = 0_u64;
+            iter_custom_with_fixed_alloc_sample(
+                bencher,
+                &format!("frame_steady_state/table/{name}"),
+                ALLOCATION_SAMPLE_ITERS,
+                |phase| match phase {
+                    BenchIterationPhase::Prepare => {
+                        rows = bench.next_rows(keys(frame));
+                    }
+                    BenchIterationPhase::Measure => {
+                        bench.upsert_and_pump(std::mem::take(&mut rows));
+                    }
+                    BenchIterationPhase::After => {
+                        frame = frame.saturating_add(1);
+                    }
+                },
+            );
+            let after = bench.revisions();
+            assert_eq!(
+                after.content.saturating_sub(before.content),
+                frame,
+                "{name}: every upsert must advance content exactly once",
+            );
+            assert_eq!(after.ordering, before.ordering, "{name}: no row moves");
+            if reaches_grid_as_ranges {
+                let diagnostics = grid_snapshot(&mut bench.table.harness).table;
+                assert_eq!(
+                    diagnostics.full_window_resets, diagnostics_before.full_window_resets,
+                    "{name}: a value-only upsert must not reset the window",
+                );
+                let reconciled =
+                    diagnostics.reconciled_body_cells - diagnostics_before.reconciled_body_cells;
+                let bound = frame * u64::try_from(keys(0).len()).unwrap() * UPSERT_COLUMNS;
+                assert!(
+                    reconciled <= bound,
+                    "{name}: each upsert reconciles at most its rows' cells: {reconciled} > {bound}",
+                );
+            }
+            bench.table.assert_root_retained(name);
+        });
+    }
 
     group.finish();
 }
