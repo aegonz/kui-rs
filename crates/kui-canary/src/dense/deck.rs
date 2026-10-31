@@ -95,6 +95,11 @@ impl Deck {
     /// 0.4 from it as every other bar's are at least, so a window of
     /// placeholders still has a price range and the dense chart's candles
     /// and outputs stay inside its price pane.
+    ///
+    /// Where every shown bar is a placeholder, that range is the 0.8 they
+    /// span plus the chart's 2% pad on each side, so each wick crosses
+    /// about 96% of the price pane: a run of placeholders paints as a block
+    /// of full-height wicks around a one-point flat body.
     pub fn window(&self, last: usize, out: &mut [Candle]) {
         let end = (last + 1).clamp(out.len(), DECK_BARS);
         let start = end - out.len();
