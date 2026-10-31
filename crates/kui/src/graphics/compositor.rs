@@ -11,7 +11,7 @@ use crate::damage::{DamageRegion, FullDamageReason, PrimitiveDamageTracker};
 use crate::graphics::{RenderStageStamps, SurfaceFrameOutcome, SurfaceFrameStatus, WindowSurface};
 use crate::layout::Size;
 use crate::metrics::metrics;
-use crate::render::{FrameSnapshot, LayerTreeDiffer, RecordedPrimitives};
+use crate::render::{FrameSnapshot, LayerTreeDiffer, RecordedPrimitives, RenderDeferrals};
 use crate::text::TextMeasurer;
 use kui_frame::SlotOutcome;
 use wgpu::PresentMode;
@@ -57,6 +57,10 @@ pub struct Compositor {
     /// The stages of the frame in progress: its check's `DamageDiffed`, then
     /// the acquire's `Acquired`.
     stamps: RenderStageStamps,
+    /// The render work the last rendered frame deferred (FW2'). Its fitting
+    /// region goes back into `damage` when the frame is submitted; the
+    /// render thread takes the counts.
+    pending_deferrals: RenderDeferrals,
 }
 
 impl Compositor {
@@ -73,6 +77,7 @@ impl Compositor {
             primitive_damage: PrimitiveDamageTracker::with_text_measurer(text_measurer),
             layer_damage: LayerTreeDiffer::new(),
             stamps: RenderStageStamps::new(),
+            pending_deferrals: RenderDeferrals::default(),
         }
     }
 
@@ -189,6 +194,9 @@ impl Compositor {
             &snapshot.boundary_slices,
             stamps,
         );
+        // FW2': what the renderer deferred in this frame. A frame that is
+        // not submitted drops it in `on_frame_submitted`.
+        self.pending_deferrals = self.surface.take_render_deferrals();
         // A frame whose lazy acquire failed never reaches the renderer or
         // `finalize_frame`. Drop its GPU-timing tag, so that a later render
         // is not timed under its id, and the retained geometry of the
@@ -212,8 +220,10 @@ impl Compositor {
     ///
     /// Once WGPU's present-scheduling call returns, clear accumulated damage
     /// (KUI has submitted the newest content) and
-    /// return `true`. On a [`Skipped`] frame, retain the damage so the next
-    /// returned present submission still paints the right content, and return `false`.
+    /// return `true`. Render work the frame deferred and that fits a later
+    /// frame leaves its region in the damage (FW2'). On a [`Skipped`] frame,
+    /// retain the damage so the next returned present submission still
+    /// paints the right content, and return `false`.
     ///
     /// This is the damage half of the old window-task
     /// `apply_surface_frame_status`; it now lives on the compositor because
@@ -223,14 +233,24 @@ impl Compositor {
     /// [`composite`]: Self::composite
     /// [`Skipped`]: SurfaceFrameStatus::Skipped
     pub fn on_frame_submitted(&mut self, status: SurfaceFrameStatus) -> bool {
-        if status.is_submitted() {
-            self.damage.clear();
-            true
-        } else {
-            // Skipped frame: retain damage so the next returned present submission
-            // paints the right content.
-            false
+        let submitted = damage_after_submit(&mut self.damage, status, &self.pending_deferrals);
+        if !submitted {
+            // The skipped frame's damage is retained whole, deferred
+            // regions included, and nothing it deferred re-arms a frame.
+            self.pending_deferrals = RenderDeferrals::default();
         }
+        submitted
+    }
+
+    /// The render work the frame just submitted deferred (FW2'), once. The
+    /// render thread signals `WakeReason::DEFERRED` for the fitting work and
+    /// counts the rest.
+    #[expect(
+        dead_code,
+        reason = "the render thread takes the deferrals once it signals DEFERRED"
+    )]
+    pub(crate) fn take_render_deferrals(&mut self) -> RenderDeferrals {
+        std::mem::take(&mut self.pending_deferrals)
     }
 
     /// Resize the GPU surface to a new physical size and force full damage.
@@ -442,6 +462,26 @@ fn record_damage_region_metrics(damage: &DamageRegion) {
     );
 }
 
+/// The damage lifecycle after a present call (the body of
+/// [`Compositor::on_frame_submitted`]). A submitted frame clears the damage,
+/// then marks the region of the render work it deferred that fits a later
+/// frame, and returns `true`. A skipped frame retains the damage and
+/// returns `false`.
+fn damage_after_submit(
+    damage: &mut DamageRegion,
+    status: SurfaceFrameStatus,
+    deferrals: &RenderDeferrals,
+) -> bool {
+    if !status.is_submitted() {
+        return false;
+    }
+    damage.clear();
+    if let Some(region) = deferrals.rearm_region() {
+        damage.mark_rect(region);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -467,22 +507,24 @@ mod tests {
         // submitted frame clears accumulated damage and reports `true`.
         let mut damage = DamageRegion::new();
         damage.mark_full(Size::new(320.0, 240.0));
-        assert!(present_lifecycle(
+        assert!(damage_after_submit(
             &mut damage,
-            SurfaceFrameStatus::Submitted
+            SurfaceFrameStatus::Submitted,
+            &RenderDeferrals::default()
         ));
         assert!(damage.is_empty(), "present must clear damage");
     }
 
     #[test]
     fn on_frame_submitted_retains_damage_on_skip() {
-        // A skipped frame retains damage so the next returned present submission
-        // paints the right content, and reports `false`.
+        // A skipped frame retains damage so the next returned present
+        // submission paints the right content, and reports `false`.
         let mut damage = DamageRegion::new();
         damage.mark_full(Size::new(640.0, 480.0));
-        assert!(!present_lifecycle(
+        assert!(!damage_after_submit(
             &mut damage,
-            SurfaceFrameStatus::Skipped(kui_frame::SlotOutcome::SurfaceLost)
+            SurfaceFrameStatus::Skipped(kui_frame::SlotOutcome::SurfaceLost),
+            &RenderDeferrals::default()
         ));
         assert_eq!(
             damage.rect(),
@@ -491,16 +533,36 @@ mod tests {
         );
     }
 
-    /// Mirror of [`Compositor::on_frame_submitted`] operating on a bare
-    /// [`DamageRegion`] so the lifecycle can be unit-tested without a GPU
-    /// surface. Kept in lockstep with the method it documents.
-    fn present_lifecycle(damage: &mut DamageRegion, status: SurfaceFrameStatus) -> bool {
-        if status.is_submitted() {
-            damage.clear();
-            true
-        } else {
-            false
-        }
+    /// FW2': a submitted frame that deferred fitting work leaves that
+    /// work's region in the damage, so the next frame draws it.
+    #[test]
+    fn a_submitted_frame_keeps_the_region_of_work_it_deferred() {
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(320.0, 240.0));
+        let mut deferrals = RenderDeferrals::default();
+        deferrals.defer(Rect::from_xywh(10.0, 10.0, 40.0, 20.0), false);
+        assert!(damage_after_submit(
+            &mut damage,
+            SurfaceFrameStatus::Submitted,
+            &deferrals
+        ));
+        assert_eq!(damage.rect(), Some(Rect::from_xywh(10.0, 10.0, 40.0, 20.0)));
+    }
+
+    /// FW2' (decision 16): work that never fits leaves nothing in the
+    /// damage: a re-marked region would draw it again every frame.
+    #[test]
+    fn a_submitted_frame_drops_the_region_of_work_that_never_fits() {
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(320.0, 240.0));
+        let mut deferrals = RenderDeferrals::default();
+        deferrals.defer(Rect::from_xywh(10.0, 10.0, 40.0, 20.0), true);
+        assert!(damage_after_submit(
+            &mut damage,
+            SurfaceFrameStatus::Submitted,
+            &deferrals
+        ));
+        assert!(damage.is_empty());
     }
 
     #[test]

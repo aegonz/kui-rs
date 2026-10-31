@@ -1658,6 +1658,12 @@ impl WindowSurface {
         self.renderer.begin_render_stage(budget, started);
     }
 
+    /// The render work the renderer deferred in the frame just rendered
+    /// (FW2'), once.
+    pub(crate) fn take_render_deferrals(&mut self) -> crate::render::RenderDeferrals {
+        self.renderer.take_render_deferrals()
+    }
+
     /// Tag this frame's timed passes with `frame_id` (`gpu-timing`).
     #[cfg(feature = "gpu-timing")]
     pub(crate) fn begin_gpu_timing_frame(&mut self, frame_id: u64) {

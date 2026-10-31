@@ -8193,6 +8193,42 @@ fn render_stage_remaining_counts_from_the_stage_start() {
     );
 }
 
+/// FW2': `defer_render_work` sorts deferred work by r(T): work whose
+/// estimate fits re-arms its region, work whose estimate alone exceeds r(T)
+/// is counted, and the render thread takes the frame's deferrals once.
+#[test]
+fn defer_render_work_rearms_what_fits_and_counts_what_never_fits() {
+    use std::time::Duration;
+
+    use crate::layout::Rect;
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (mut renderer, _errors) = renderer_with_error_counter(&fixture);
+    renderer.begin_render_stage(Duration::from_millis(2), None);
+    renderer.defer_render_work(
+        Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+        Duration::from_millis(1),
+    );
+    renderer.defer_render_work(
+        Rect::from_xywh(20.0, 0.0, 10.0, 10.0),
+        Duration::from_millis(2),
+    );
+    renderer.defer_render_work(
+        Rect::from_xywh(0.0, 50.0, 10.0, 10.0),
+        Duration::from_millis(3),
+    );
+    let deferrals = renderer.take_render_deferrals();
+    assert_eq!((deferrals.fitting(), deferrals.never_fits()), (2, 1));
+    assert_eq!(
+        deferrals.rearm_region(),
+        Some(Rect::from_xywh(0.0, 0.0, 30.0, 10.0))
+    );
+    assert!(renderer.take_render_deferrals().is_empty(), "taken once");
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod effect_work;
