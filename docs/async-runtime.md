@@ -15,6 +15,11 @@ thread of its own (`kui-ui-<window id>`) that enters the runtime, so a view can
 still `tokio::spawn` or read `Handle::current()`; the loop itself never awaits,
 and an app task never delays a frame by holding a worker.
 
+A panic on a window's UI thread closes that window and KUI does not restart it:
+the app keeps its other windows, and a build with `panic = "abort"` aborts
+instead. Each UI thread is named `kui-ui-<window id>`, so Instruments, `sample`
+and puffin attribute its time to its window.
+
 ## An app with its own runtime
 
 An app that already runs a tokio runtime hands it to KUI instead of letting KUI

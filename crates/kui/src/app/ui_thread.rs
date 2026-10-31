@@ -25,6 +25,23 @@
 //!   open windows and of windows still closing, within one
 //!   [`UI_THREAD_EXIT_TIMEOUT`], before the host's handler drops its own
 //!   `Arc`s. A thread still running then is detached.
+//!
+//! # Failure and profiling
+//!
+//! Recovery is fail-close, with no restart (H07). A panic on the UI thread
+//! closes its window through the host ([`UiThread::on_death`]): the view's
+//! state went down with the loop, and a restarted loop would likely panic
+//! again, so the window closes and the app keeps its other windows. A build
+//! with `panic = "abort"`, as KUI's own release profile sets, aborts
+//! instead, so this holds in unwind builds only.
+//!
+//! KUI adds no profiler for the UI thread; three existing tools cover it.
+//! The thread's name, `kui-ui-<window id>`, lets Instruments and `sample`
+//! attribute its time to its window. Under `metrics`, a frame's
+//! `FrameTimings` stamps separate its UI stages from its render stages, and
+//! `gpu-timing` adds the GPU pass time. Under `profile-with-puffin`, scopes
+//! on the thread are recorded under its name, and the frame step's
+//! `profiling::finish_frame!` marks each frame it publishes.
 
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;

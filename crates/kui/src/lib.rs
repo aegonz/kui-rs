@@ -93,6 +93,22 @@
 //! link thread ── LINK / DEADLINE ──► UI thread's WakeSlot
 //! ```
 //!
+//! ## Platform support
+//!
+//! kui supports macOS 14 (Sonoma) or later (ADR-046 owner decision 8). On
+//! macOS 14 and later a visible window's frame clock is its view's
+//! `NSView.displayLink`; CVDisplayLink is the fallback when the view link
+//! cannot be created, and a window that is hidden when it is created runs
+//! on KUI's deadline grid. The binary links a symbol that macOS 11 lacks
+//! (Low Power Mode's notification name), so it does not load there. The
+//! crate's `[package.metadata.kui]` table records the floor as
+//! `macos-minimum`.
+//!
+//! A panic on a window's UI thread closes that window and never reopens
+//! it, while [`App::run`] keeps the app's other windows running; a build
+//! with `panic = "abort"`, as KUI's own release profile sets, aborts
+//! instead.
+//!
 //! ## GPU Features
 //!
 //! kui automatically requests modern GPU features when available:
