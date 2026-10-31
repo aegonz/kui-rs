@@ -5,8 +5,8 @@
 //! 2. Drops the cache and refills on size change.
 //!
 //! Without the cache, two consecutive frames produce identical primitive
-//! counts but call the child's `render()` twice. With the cache, the child is invoked once and the second frame's
-//! primitives come from the cache.
+//! counts but call the child's `render()` twice. With the cache, the child
+//! is invoked once and the second frame's primitives come from the cache.
 
 use kui::component::VisualModifiers;
 use kui::component::primitives::RectView;
