@@ -1,0 +1,595 @@
+//! `DenseChart`: B1-B4's chart, with client-app's per-paint costs.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use kui::DirtyRegistry;
+use kui::component::{
+    BuildContext, DirtyFlags, Element, EventContext, EventHandler, EventOutcome, InputEvent,
+    LayoutCtx, Lifecycle, View,
+};
+use kui::frame::{Activity, ControlFlow, Lane};
+use kui::interaction::ElementId;
+use kui::layout::{BoxConstraints, Point, Rect, Size};
+use kui::lifecycle::{LifecycleContext, MountContext};
+use kui::render::{Primitive, RenderContext};
+use kui::scheduler::FrameRegistration;
+use parking_lot::Mutex;
+
+use super::ChartData;
+use super::paint::{self, Panes};
+use crate::chart::model::ChartModelReplica;
+use crate::chart::paint::paint_crosshair;
+use crate::chart::section::{SectionCache, fingerprint};
+use crate::workload::{WorkloadCounters, bump};
+
+/// Fewest visible bars (B1's tightest zoom).
+pub const MIN_VISIBLE: usize = 80;
+/// Most visible bars (B1's widest zoom).
+pub const MAX_VISIBLE: usize = 2_000;
+const MIN_PRICE_SCALE_MILLI: u64 = 100;
+const MAX_PRICE_SCALE_MILLI: u64 = 10_000;
+
+/// Zoom, pan and price scale, shared by the charts that link them.
+#[derive(Debug)]
+pub struct ChartView {
+    visible: AtomicUsize,
+    pan_bars: AtomicUsize,
+    price_scale_milli: AtomicU64,
+}
+
+impl ChartView {
+    /// A view of `visible` bars at the newest bar, scale 1.
+    pub fn new(visible: usize) -> Arc<Self> {
+        Arc::new(Self {
+            visible: AtomicUsize::new(visible.clamp(MIN_VISIBLE, MAX_VISIBLE)),
+            pan_bars: AtomicUsize::new(0),
+            price_scale_milli: AtomicU64::new(1_000),
+        })
+    }
+
+    /// Visible bars.
+    pub fn visible(&self) -> usize {
+        self.visible.load(Ordering::Acquire)
+    }
+
+    /// Show `bars` bars, within 80 and 2,000.
+    pub fn set_visible(&self, bars: usize) {
+        self.visible
+            .store(bars.clamp(MIN_VISIBLE, MAX_VISIBLE), Ordering::Release);
+    }
+
+    /// Bars between the newest bar and the window's end.
+    pub fn pan_bars(&self) -> usize {
+        self.pan_bars.load(Ordering::Acquire)
+    }
+
+    /// Pan to `bars` back from the newest.
+    pub fn set_pan_bars(&self, bars: usize) {
+        self.pan_bars.store(bars, Ordering::Release);
+    }
+
+    /// Pan `bars` toward older bars (positive) or newer (negative); the
+    /// newest bar stops it, and the render clamps the oldest.
+    pub fn pan_by(&self, bars: i64) {
+        let step = bars.unsigned_abs() as usize;
+        let _ = self
+            .pan_bars
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pan| {
+                Some(if bars >= 0 {
+                    pan.saturating_add(step)
+                } else {
+                    pan.saturating_sub(step)
+                })
+            });
+    }
+
+    /// The price range's scale about its middle.
+    pub fn price_scale(&self) -> f64 {
+        self.price_scale_milli.load(Ordering::Acquire) as f64 / 1_000.0
+    }
+
+    /// Multiply the price range by `factor`, within 0.1x and 10x.
+    pub fn scale_price(&self, factor: f64) {
+        let _ = self
+            .price_scale_milli
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |milli| {
+                let next = (milli as f64 * factor).round().max(0.0) as u64;
+                Some(next.clamp(MIN_PRICE_SCALE_MILLI, MAX_PRICE_SCALE_MILLI))
+            });
+    }
+
+    /// Back to the newest bar at scale 1.
+    pub fn reset(&self) {
+        self.pan_bars.store(0, Ordering::Release);
+        self.price_scale_milli.store(1_000, Ordering::Release);
+    }
+}
+
+/// The bars `start..end` a chart shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// First shown bar.
+    pub start: usize,
+    /// One past the last shown bar.
+    pub end: usize,
+    /// The view is panned and its first bar is the oldest resident bar.
+    pub at_oldest: bool,
+}
+
+/// `visible` bars ending `pan_bars` back from the newest of `len`, within
+/// the newest `resident`.
+pub fn window(len: usize, resident: usize, visible: usize, pan_bars: usize) -> Window {
+    let oldest = len.saturating_sub(resident);
+    let span = visible.min(len - oldest);
+    let end = len.saturating_sub(pan_bars).max(oldest + span);
+    let start = end - span;
+    Window {
+        start,
+        end,
+        at_oldest: pan_bars > 0 && start == oldest,
+    }
+}
+
+/// B1-B4's chart.
+#[derive(Clone)]
+pub struct DenseChart {
+    data: Arc<dyn ChartData>,
+    view: Arc<ChartView>,
+    counters: Arc<WorkloadCounters>,
+    rendered: Arc<AtomicU64>,
+    compare: bool,
+    grid_lines: usize,
+}
+
+impl DenseChart {
+    /// A chart over `data`, following `view`, counting into `counters`.
+    pub fn new(
+        data: Arc<dyn ChartData>,
+        view: Arc<ChartView>,
+        counters: Arc<WorkloadCounters>,
+        grid_lines: usize,
+    ) -> Self {
+        Self {
+            data,
+            view,
+            counters,
+            rendered: Arc::new(AtomicU64::new(0)),
+            compare: false,
+            grid_lines,
+        }
+    }
+
+    /// The chart in compare mode, with two overlay symbols.
+    #[must_use]
+    pub fn compare(mut self) -> Self {
+        self.compare = true;
+        self
+    }
+
+    /// The publication this chart last rendered (B3 and B4's group check).
+    pub fn rendered_mark(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.rendered)
+    }
+}
+
+impl View for DenseChart {
+    type Element = DenseChartElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        DenseChartElement {
+            id: ElementId::new(),
+            data: Arc::clone(&self.data),
+            view: Arc::clone(&self.view),
+            counters: Arc::clone(&self.counters),
+            rendered: Arc::clone(&self.rendered),
+            compare: self.compare,
+            grid_lines: self.grid_lines,
+            sections: Mutex::new(DenseSections::default()),
+            at_oldest: AtomicBool::new(false),
+            slot_width: AtomicU32::new(1.0_f32.to_bits()),
+            registry: None,
+            crosshair: None,
+            forming_wake: None,
+            dirty: DirtyFlags::needs_rebuild(),
+        }
+    }
+
+    fn rebuild(&self, element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+        element.dirty.clear_rebuild();
+        let changed = !Arc::ptr_eq(&element.data, &self.data);
+        if changed {
+            element.data.detach(element.id);
+            element.data = Arc::clone(&self.data);
+            if let Some(registry) = &element.registry {
+                element.data.attach(Arc::clone(registry), element.id);
+            }
+            element.dirty.mark_paint();
+        }
+        changed
+    }
+}
+
+#[derive(Default)]
+struct DenseSections {
+    background: SectionCache,
+    time_grid: SectionCache,
+    drawings: SectionCache,
+}
+
+/// Element of [`DenseChart`].
+pub struct DenseChartElement {
+    id: ElementId,
+    data: Arc<dyn ChartData>,
+    view: Arc<ChartView>,
+    counters: Arc<WorkloadCounters>,
+    rendered: Arc<AtomicU64>,
+    compare: bool,
+    grid_lines: usize,
+    sections: Mutex<DenseSections>,
+    at_oldest: AtomicBool,
+    /// The last paint's bar slot width, which converts a pan's points to bars.
+    slot_width: AtomicU32,
+    registry: Option<Arc<DirtyRegistry>>,
+    crosshair: Option<Point>,
+    forming_wake: Option<FrameRegistration>,
+    dirty: DirtyFlags,
+}
+
+impl DenseChartElement {
+    /// The view this chart follows.
+    pub const fn view(&self) -> &Arc<ChartView> {
+        &self.view
+    }
+
+    fn count_clones(&self, model: &ChartModelReplica, clones: u64) -> u64 {
+        let bytes = model.heap_bytes() as u64 * clones;
+        bump(&self.counters.model_clones, clones);
+        bump(&self.counters.clone_bytes, bytes);
+        bytes
+    }
+
+    /// client-app clones the model at least twice per pointer event
+    /// (`workloads.md` §5).
+    fn input_clones(&self) {
+        let (sampled, _) = self.data.sample();
+        let copy = std::hint::black_box(sampled.clone());
+        let bytes = self.count_clones(&copy, 2);
+        bump(&self.counters.input_events, 1);
+        bump(&self.counters.input_clone_bytes, bytes);
+    }
+
+    /// Ask the source for one backfill each time the view reaches the
+    /// oldest resident bar.
+    fn note_window(&self, at_oldest: bool) {
+        if !at_oldest {
+            self.at_oldest.store(false, Ordering::Release);
+        } else if !self.at_oldest.swap(true, Ordering::AcqRel) {
+            self.data.request_backfill();
+        }
+    }
+
+    fn paint_model(&self, ctx: &mut RenderContext, size: Size, model: &ChartModelReplica) {
+        let shown = window(
+            model.candles.len(),
+            self.data.resident(),
+            self.view.visible(),
+            self.view.pan_bars(),
+        );
+        self.note_window(shown.at_oldest);
+        let visible = &model.candles[shown.start..shown.end];
+        if visible.is_empty() {
+            return;
+        }
+        let panes = Panes::new(size, visible, self.view.price_scale());
+        self.slot_width
+            .store(panes.price.slot_width().to_bits(), Ordering::Release);
+        let lines = self.grid_lines;
+        let [width, height] = panes.price.size_key();
+        let bars = visible.len() as u64;
+        {
+            let mut sections = self.sections.lock();
+            sections
+                .background
+                .render(ctx, fingerprint(&[width, height]), |ctx| {
+                    paint::paint_background(ctx, &panes);
+                });
+            let first = visible[0].time_s as u64;
+            sections.time_grid.render(
+                ctx,
+                fingerprint(&[width, height, first, bars, lines as u64]),
+                |ctx| paint::paint_time_grid(ctx, &panes, visible.len(), lines),
+            );
+            let scale = self.view.price_scale().to_bits();
+            sections.drawings.render(
+                ctx,
+                fingerprint(&[width, height, shown.start as u64, bars, scale]),
+                |ctx| paint::paint_drawings(ctx, &panes),
+            );
+        }
+        paint::paint_price_grid(ctx, &panes, lines);
+        paint::paint_bars(ctx, &panes, visible);
+        paint::paint_outputs(ctx, &panes, model, shown.start, visible);
+        if self.compare {
+            paint::paint_compare(ctx, &panes, model, shown.start, visible);
+        }
+        paint::paint_axes(ctx, &panes, visible, lines, model.last_price);
+        if let Some(at) = self.crosshair {
+            paint_crosshair(ctx, &panes.price, at, model);
+        }
+    }
+}
+
+impl Element for DenseChartElement {
+    fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+        let desired = Size::new(
+            if constraints.has_bounded_width() {
+                constraints.max.width
+            } else {
+                0.0
+            },
+            if constraints.has_bounded_height() {
+                constraints.max.height
+            } else {
+                0.0
+            },
+        );
+        constraints.constrain(desired)
+    }
+
+    fn render(&self, ctx: &mut RenderContext, size: Size) {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        // Every emitter adds at most one primitive (an open clip culls the
+        // rest) and a section replays what it recorded, so the count's growth
+        // across this render is what this chart submitted.
+        let from = ctx.primitive_count();
+        // client-app clones its ChartModel twice per chart per paint
+        // (`workloads.md` §5).
+        let (sampled, publication) = self.data.sample();
+        let model = sampled.clone();
+        self.count_clones(&model, 2);
+        self.paint_model(ctx, size, &model);
+        self.rendered.store(publication, Ordering::Release);
+        let emitted = ctx.primitives().get(from..).unwrap_or_default();
+        let texts = emitted
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::Text(_)))
+            .count();
+        bump(&self.counters.chart_primitives, emitted.len() as u64);
+        bump(&self.counters.text_runs, texts as u64);
+    }
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn participates_in_hit_testing(&self) -> bool {
+        true
+    }
+
+    fn as_event_handler(&self) -> Option<&dyn EventHandler> {
+        Some(self)
+    }
+
+    fn as_event_handler_mut(&mut self) -> Option<&mut dyn EventHandler> {
+        Some(self)
+    }
+
+    fn as_lifecycle(&self) -> Option<&dyn Lifecycle> {
+        Some(self)
+    }
+
+    fn as_lifecycle_mut(&mut self) -> Option<&mut dyn Lifecycle> {
+        Some(self)
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+impl EventHandler for DenseChartElement {
+    fn on_event(&mut self, event: &InputEvent, _ctx: &EventContext, bounds: Rect) -> EventOutcome {
+        match event {
+            InputEvent::MouseMoved { x, y, .. } => {
+                self.crosshair = Some(Point::new(x - bounds.origin.x, y - bounds.origin.y));
+                self.input_clones();
+                EventOutcome::redraw()
+            }
+            InputEvent::MouseLeft { .. } => {
+                self.crosshair = None;
+                EventOutcome::redraw()
+            }
+            _ => EventOutcome::ignored(),
+        }
+    }
+}
+
+impl Lifecycle for DenseChartElement {
+    fn on_mount(&mut self, ctx: &mut MountContext) {
+        let Some(registry) = ctx.dirty_registry().map(Arc::clone) else {
+            return;
+        };
+        self.data.attach(Arc::clone(&registry), self.id);
+        self.registry = Some(registry);
+        // Forming animations stay on (`workloads.md` §5): an endless Paint
+        // registration repaints the chart every frame.
+        self.forming_wake = Some(
+            ctx.on_frame(Lane::Paint, Activity::Essential, |_| ControlFlow::Continue)
+                .endless(),
+        );
+    }
+
+    fn on_unmount(&mut self, _ctx: &LifecycleContext) {
+        self.forming_wake = None;
+        self.data.detach(self.id);
+        self.registry = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kui::DirtyRegistry;
+    use kui_test::Harness;
+
+    use super::*;
+    use crate::dense::feed::DenseFeed;
+    use crate::dense::paint::OUTPUTS_PER_BAR;
+    use crate::probe::move_pointer;
+    use crate::weights::ReplicaWeights;
+    use crate::workload::read;
+
+    fn chart() -> (DenseChart, Arc<DenseFeed>, Arc<WorkloadCounters>) {
+        let counters = Arc::new(WorkloadCounters::default());
+        let feed = DenseFeed::new(&ReplicaWeights::default(), Arc::clone(&counters));
+        let data: Arc<dyn ChartData> = Arc::clone(&feed) as Arc<dyn ChartData>;
+        let chart = DenseChart::new(data, ChartView::new(500), Arc::clone(&counters), 12);
+        (chart, feed, counters)
+    }
+
+    fn harness(chart: DenseChart) -> Harness {
+        let mut harness = Harness::builder()
+            .size(600.0, 450.0)
+            .build(move || Box::new(chart.clone()));
+        harness.pump_until_idle();
+        harness
+    }
+
+    #[test]
+    fn the_view_clamps_zoom_and_price_scale() {
+        let view = ChartView::new(10);
+        assert_eq!(view.visible(), MIN_VISIBLE);
+        view.set_visible(9_999);
+        assert_eq!(view.visible(), MAX_VISIBLE);
+        view.scale_price(1_000.0);
+        assert!((view.price_scale() - 10.0).abs() < 1e-9);
+        view.pan_by(-5);
+        assert_eq!(view.pan_bars(), 0);
+        view.pan_by(30);
+        assert_eq!(view.pan_bars(), 30);
+        view.reset();
+        assert_eq!(view.pan_bars(), 0);
+        assert!((view.price_scale() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_window_stops_at_the_oldest_resident_bar() {
+        assert_eq!(
+            window(20_150, 4_000, 500, 0),
+            Window {
+                start: 19_650,
+                end: 20_150,
+                at_oldest: false
+            }
+        );
+        assert_eq!(
+            window(20_150, 4_000, 500, 9_999),
+            Window {
+                start: 16_150,
+                end: 16_650,
+                at_oldest: true
+            }
+        );
+    }
+
+    #[test]
+    fn every_paint_clones_the_model_twice() {
+        let (chart, feed, counters) = chart();
+        let mut harness = harness(chart);
+        let clones = read(&counters.model_clones);
+        let primitives = read(&counters.chart_primitives);
+        let texts = read(&counters.text_runs);
+        feed.publish_print();
+        harness.pump();
+        assert_eq!(read(&counters.model_clones) - clones, 2);
+        let emitted = read(&counters.chart_primitives) - primitives;
+        assert!(
+            emitted >= (OUTPUTS_PER_BAR * 500 - 8) as u64,
+            "series alone are 12V - 8: {emitted}"
+        );
+        assert_eq!(
+            read(&counters.text_runs) - texts,
+            2 * 12 + 2,
+            "the axes' labels"
+        );
+    }
+
+    #[test]
+    fn the_forming_wake_asks_for_a_paint_every_frame() {
+        let (chart, _feed, _counters) = chart();
+        let mut harness = harness(chart);
+        assert_eq!(harness.registration_stats().endless, 1);
+        for _ in 0..3 {
+            harness.pump();
+            assert!(harness.last_fired_lanes().contains(Lane::Paint));
+        }
+    }
+
+    #[test]
+    fn a_pointer_move_clones_twice_and_counts_as_input() {
+        let (chart, _feed, counters) = chart();
+        let mut harness = harness(chart);
+        let clones = read(&counters.model_clones);
+        move_pointer(&mut harness, 300.0, 200.0);
+        assert_eq!(read(&counters.input_events), 1);
+        assert_eq!(read(&counters.model_clones) - clones, 2);
+        assert!(
+            read(&counters.input_clone_bytes) > 2_000_000,
+            "two ChartModel-sized clones"
+        );
+    }
+
+    struct Fixed {
+        model: ChartModelReplica,
+        backfills: AtomicU64,
+    }
+
+    impl ChartData for Fixed {
+        fn sample(&self) -> (ChartModelReplica, u64) {
+            (self.model.clone(), 0)
+        }
+
+        fn attach(&self, _registry: Arc<DirtyRegistry>, _id: ElementId) {}
+
+        fn detach(&self, _id: ElementId) {}
+
+        fn request_backfill(&self) {
+            self.backfills.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn the_oldest_resident_bar_requests_one_backfill() {
+        let data = Arc::new(Fixed {
+            model: ChartModelReplica::synthetic(&ReplicaWeights::default()),
+            backfills: AtomicU64::new(0),
+        });
+        let view = ChartView::new(500);
+        view.set_pan_bars(10_000);
+        let chart = DenseChart::new(
+            Arc::clone(&data) as Arc<dyn ChartData>,
+            Arc::clone(&view),
+            Arc::new(WorkloadCounters::default()),
+            12,
+        );
+        let mut harness = harness(chart);
+        harness.pump();
+        harness.pump();
+        assert_eq!(
+            data.backfills.load(Ordering::Acquire),
+            1,
+            "once until the view leaves the oldest bar"
+        );
+        view.set_pan_bars(0);
+        harness.pump();
+        view.set_pan_bars(10_000);
+        harness.pump();
+        assert_eq!(data.backfills.load(Ordering::Acquire), 2);
+    }
+}

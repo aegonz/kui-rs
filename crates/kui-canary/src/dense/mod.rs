@@ -1,5 +1,6 @@
 //! The dense chart B1-B4 share, and the data sources it samples.
 
+pub mod chart;
 pub mod feed;
 pub mod paint;
 
