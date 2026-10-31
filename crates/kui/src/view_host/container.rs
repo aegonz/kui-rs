@@ -1578,7 +1578,9 @@ impl ViewContainer {
     }
 
     /// Apply a system color-scheme update. It arrives as a window event,
-    /// outside a frame, so it asks for the frame that reconciles the theme.
+    /// outside a frame. The controller's change asks this container's
+    /// attached signal for the `Rebuild` frame that reconciles the theme
+    /// (the window task asks too); the sync here only installs and marks.
     pub fn set_system_color_scheme(&mut self, scheme: SystemColorScheme) -> bool {
         let Some(controller) = self.theme_controller.clone() else {
             return false;
@@ -1586,9 +1588,7 @@ impl ViewContainer {
         if !controller.set_system_color_scheme(scheme) {
             return false;
         }
-        if self.sync_theme_controller() {
-            self.request_redraw();
-        }
+        self.sync_theme_controller();
         true
     }
 
@@ -1596,10 +1596,13 @@ impl ViewContainer {
     /// install, and mark the whole tree for the next rebuild's reconcile.
     /// Returns whether it installed one.
     ///
-    /// It asks for no frame. `rebuild()` calls it before it takes the
-    /// reconcile reasons, so the frame that applies a theme switch reconciles
-    /// it, and a request from there would only make the next frame draw the
-    /// same pixels again. A caller outside a frame asks for the frame itself.
+    /// It asks for no frame. The controller moves its revision only together
+    /// with a `Rebuild` request to every attached window signal, this
+    /// container's included (`set_theme_controller` attaches it), so the
+    /// change already asked for its frame. `rebuild()` calls the sync before
+    /// it takes the reconcile reasons, so that frame reconciles the theme,
+    /// and a request from there would only make the next frame draw the same
+    /// pixels again.
     fn sync_theme_controller(&mut self) -> bool {
         let Some(controller) = self.theme_controller.clone() else {
             return false;
