@@ -348,7 +348,9 @@ pub struct ViewContainer {
     /// step's deadline while a step runs. Layout and rebuild read it.
     work: FrameWorkBudget,
     /// What this frame's rebuild deferred (FW1'); layout's deferrals wait
-    /// in the layout owner. [`Self::take_deferred_work_into`] drains both.
+    /// in the layout owner. [`Self::take_deferred_work_into`] drains both
+    /// in a frame step; outside one, the rebuild or layout that deferred
+    /// re-arms them as it returns ([`Self::rearm_deferred_outside_step`]).
     deferred_work: Vec<DeferredWork>,
     /// Retained buffer the owner's relayout-boundary queue is swapped into by
     /// [`Self::drain_dirty_boundaries`]. Always empty between drains; its
@@ -1748,6 +1750,29 @@ impl ViewContainer {
         self.layout_owner.take_deferred_into(out);
     }
 
+    /// Re-arm what a rebuild or layout deferred while no frame step runs
+    /// (FW1', ADR-047 rule 2). A step takes its own pass's deferrals and
+    /// re-arms them after publish; a pass outside a step (an event's
+    /// pending layout, the devtools pump) has no step to do that, so each
+    /// lane item marks its target here, as the step's re-arm does, and the
+    /// dirty registry's wake makes the frame that continues it. The budget
+    /// is unbounded outside a step, so only work that defers without a
+    /// failing budget check gets here. Inside a step this does nothing.
+    fn rearm_deferred_outside_step(&mut self) {
+        if self.work.is_open() {
+            return;
+        }
+        self.layout_owner
+            .take_deferred_into(&mut self.deferred_work);
+        for &work in &self.deferred_work {
+            if let DeferredWork::Lane { target, lane } = work {
+                self.dirty_registry.mark_lane(target, lane);
+            }
+        }
+        // Cleared, not consumed: the buffer is the next pass's.
+        self.deferred_work.clear();
+    }
+
     /// Release oversized dirty buffers when parking with the link stopped.
     ///
     /// The window task calls this after Idle or a stopped-link WaitUntil,
@@ -2427,9 +2452,18 @@ impl ViewContainer {
 
     /// Perform layout on the element tree.
     ///
-    /// Returns the computed size of the root element.
-    #[allow(clippy::too_many_lines)] // frame-orchestration method: prune → animation gate → incremental/full layout → focus → overlays → hover settle
+    /// Returns the computed size of the root element. Outside a frame step,
+    /// the layout marks the target of the work it deferred on its lane as
+    /// it returns, since no step takes that work.
     pub fn layout(&mut self) -> Size {
+        let size = self.layout_pass();
+        self.rearm_deferred_outside_step();
+        size
+    }
+
+    /// [`Self::layout`]'s pass.
+    #[allow(clippy::too_many_lines)] // frame-orchestration method: prune → animation gate → incremental/full layout → focus → overlays → hover settle
+    fn layout_pass(&mut self) -> Size {
         profiling::scope!("ViewContainer::layout");
         // The main view tree's `prune_completed_removals` is an O(tree)
         // recursive walk. Gate it on the retained-removal census (a single

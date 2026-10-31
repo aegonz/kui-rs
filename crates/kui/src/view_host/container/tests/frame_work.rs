@@ -192,6 +192,91 @@ fn outside_a_frame_step_the_budget_is_unbounded_and_nothing_is_deferred() {
     assert_eq!(left.load(Ordering::SeqCst), 0, "all three chunks ran");
 }
 
+/// A leaf whose layout does one piece of work per pass and defers the
+/// rest whatever its budget, as work chunked by count does: it defers
+/// outside a frame step too, where the budget is unbounded.
+struct OnePerLayout {
+    id: ElementId,
+    left: Arc<AtomicUsize>,
+}
+
+struct OnePerLayoutElement {
+    id: ElementId,
+    left: Arc<AtomicUsize>,
+    dirty: DirtyFlags,
+}
+
+impl View for OnePerLayout {
+    type Element = OnePerLayoutElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        OnePerLayoutElement {
+            id: self.id,
+            left: Arc::clone(&self.left),
+            dirty: DirtyFlags::default(),
+        }
+    }
+
+    fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+        false
+    }
+}
+
+impl Element for OnePerLayoutElement {
+    fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+        if self.left.load(Ordering::SeqCst) > 0 {
+            self.left.fetch_sub(1, Ordering::SeqCst);
+        }
+        if self.left.load(Ordering::SeqCst) > 0 {
+            ctx.defer(Lane::Layout);
+        }
+        constraints.constrain(Size::new(40.0, 40.0))
+    }
+
+    fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+/// No frame step collects what a layout outside one defers (an event's
+/// pending layout, the devtools pump), so that layout re-arms it as it
+/// returns: the window does not idle with work owed. Each pass does one
+/// piece and re-arms the next.
+#[test]
+fn a_layout_outside_a_frame_step_re_arms_what_it_deferred() {
+    let clock = StepClock::new();
+    let id = ElementId::new();
+    let left = Arc::new(AtomicUsize::new(0));
+    let view = OnePerLayout {
+        id,
+        left: Arc::clone(&left),
+    };
+    let mut container = mount(Box::new(move || Box::new(view) as Box<dyn AnyView>), &clock);
+    left.store(3, Ordering::SeqCst);
+    container.dirty_registry().mark_lane(id, Lane::Layout);
+    let mut deferred = Vec::new();
+    let mut layouts = 0;
+    while container.dirty_registry().has_layout_changed() {
+        assert!(layouts < 10, "still re-armed after {layouts} layouts");
+        container.layout_outside_frame();
+        layouts += 1;
+        container.take_deferred_work_into(&mut deferred);
+        assert!(deferred.is_empty(), "left for a step: {deferred:?}");
+    }
+    assert_eq!(layouts, 3, "each layout re-armed the next");
+    assert_eq!(left.load(Ordering::SeqCst), 0);
+}
+
 /// A view that applies queued results (task results) in its rebuild while
 /// the budget has room, and defers the rest on `Lane::Rebuild`. It keeps
 /// `defer`'s progress contract (decision 19): one result before the first
@@ -289,6 +374,66 @@ fn task_results_split_across_frames_under_the_budget_with_none_lost() {
     assert_eq!(deferred, [item; 9]);
     assert!(queue.lock().is_empty());
     assert_eq!(*applied.lock(), (0..RESULTS).collect::<Vec<_>>());
+}
+
+/// A view that applies one queued result per rebuild and defers the rest
+/// whatever its budget, as work chunked by count does.
+struct OnePerRebuild {
+    id: ElementId,
+    queue: Arc<Mutex<VecDeque<u32>>>,
+    applied: Arc<Mutex<Vec<u32>>>,
+}
+
+impl View for OnePerRebuild {
+    type Element = ApplierElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        ApplierElement {
+            id: self.id,
+            dirty: DirtyFlags::default(),
+        }
+    }
+
+    fn rebuild(&self, _element: &mut Self::Element, ctx: &mut BuildContext) -> bool {
+        let mut queue = self.queue.lock();
+        let Some(value) = queue.pop_front() else {
+            return false;
+        };
+        self.applied.lock().push(value);
+        if !queue.is_empty() {
+            ctx.defer(Lane::Rebuild);
+        }
+        true
+    }
+}
+
+/// The same holds for a rebuild outside a frame step: the devtools pump
+/// rebuilds, and lays out only when layout is pending.
+#[test]
+fn a_rebuild_outside_a_frame_step_re_arms_what_it_deferred() {
+    let clock = StepClock::new();
+    let id = ElementId::new();
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let view = OnePerRebuild {
+        id,
+        queue: Arc::clone(&queue),
+        applied: Arc::clone(&applied),
+    };
+    let mut container = mount(Box::new(move || Box::new(view) as Box<dyn AnyView>), &clock);
+    queue.lock().extend(0..3);
+    container.dirty_registry().mark_lane(id, Lane::Rebuild);
+    let mut deferred = Vec::new();
+    let mut rebuilds = 0;
+    while container.needs_rebuild() {
+        assert!(rebuilds < 10, "still re-armed after {rebuilds} rebuilds");
+        container.rebuild();
+        rebuilds += 1;
+        container.take_deferred_work_into(&mut deferred);
+        assert!(deferred.is_empty(), "left for a step: {deferred:?}");
+    }
+    assert_eq!(rebuilds, 3, "each rebuild re-armed the next");
+    assert_eq!(*applied.lock(), [0, 1, 2]);
 }
 
 /// `defer` targets the context's current element, which a scoped

@@ -40,7 +40,9 @@ impl ViewContainer {
     /// Rebuild the view tree if the widget provides a view.
     ///
     /// Reconciles explicit full-tree invalidations or exact dirty element
-    /// paths against the retained root blueprint.
+    /// paths against the retained root blueprint. Outside a frame step,
+    /// the rebuild marks the target of the work it deferred on its lane as
+    /// it returns, since no step takes that work.
     ///
     /// Returns `true` if the tree was rebuilt.
     pub fn rebuild(&mut self) -> bool {
@@ -220,6 +222,8 @@ impl ViewContainer {
         // id this rebuild retired and re-mounted; the re-mounted element's
         // fresh record is written by the next layout, after this drain.
         self.forget_retired_layout_nodes();
+        // Outside a frame step no step takes what this rebuild deferred.
+        self.rearm_deferred_outside_step();
         should_rebuild_tree || overlay_change.any()
     }
 
