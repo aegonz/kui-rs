@@ -50,6 +50,7 @@ pub(super) mod pipeline_variant;
 pub(super) mod pipelines;
 mod population_gate;
 mod render_passes;
+mod render_stage;
 mod scratch_textures;
 mod shapes;
 mod slot_allocator;
@@ -1003,6 +1004,19 @@ impl UnifiedRenderer {
     #[cfg(test)]
     pub(crate) fn set_population_budget(&mut self, budget: std::time::Duration) {
         self.population_gate.set_budget(budget);
+    }
+
+    /// What is left of the render-stage budget r(T) of the frame being
+    /// rendered (FW2'): r(T) less the time since its render stage began,
+    /// zero once it is spent, and r(T) itself outside a frame (before any
+    /// stage was begun, the population gate's default budget,
+    /// `DEFAULT_RENDER_BUDGET`). One clock read. The glyph worker's raster
+    /// cap reads it (GL4).
+    ///
+    /// Public so it is not dead code before GL4 calls it.
+    pub fn render_stage_remaining(&self) -> std::time::Duration {
+        let gate = &self.population_gate;
+        gate.stage().remaining(gate.now())
     }
 
     /// Load a font from bytes.

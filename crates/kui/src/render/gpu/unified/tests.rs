@@ -8149,6 +8149,50 @@ fn a_shader_effect_group_whose_pipeline_builds_is_skipped_and_flagged() {
     assert!(renderer.take_skipped_primitive());
 }
 
+/// FW2': `render_stage_remaining` is r(T) less the time since the stage
+/// began, with one clock read, and r(T) outside a frame. Before any stage
+/// was begun it is the gate's default budget.
+#[test]
+fn render_stage_remaining_counts_from_the_stage_start() {
+    use std::time::{Duration, Instant};
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (mut renderer, _errors) = renderer_with_error_counter(&fixture);
+    let taken = Instant::now();
+    renderer
+        .population_gate
+        .stop_clock(taken + Duration::from_micros(500), &[]);
+    assert_eq!(
+        renderer.render_stage_remaining(),
+        population_gate::PopulationGate::DEFAULT_BUDGET,
+        "no stage yet: the default r(T)"
+    );
+    let budget = Duration::from_millis(2);
+    renderer.begin_render_stage(budget, Some(taken));
+    renderer
+        .population_gate
+        .begin_frame(|| unreachable!("the stage start is the frame's clock"));
+    let reads = renderer.population_gate.clock_reads();
+    assert_eq!(
+        renderer.render_stage_remaining(),
+        Duration::from_micros(1_500)
+    );
+    assert_eq!(
+        renderer.population_gate.clock_reads(),
+        reads + 1,
+        "one clock read"
+    );
+    renderer.population_gate.end_frame();
+    assert_eq!(
+        renderer.render_stage_remaining(),
+        budget,
+        "outside a frame: r(T)"
+    );
+}
+
 mod block_copies;
 mod boundary_blocks;
 mod effect_work;

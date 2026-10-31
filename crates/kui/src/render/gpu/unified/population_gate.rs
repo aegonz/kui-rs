@@ -33,6 +33,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::render_stage::RenderStageBudget;
+
 /// Whether a boundary slice may populate the retained geometry cache now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Population {
@@ -95,7 +97,9 @@ fn median(of: [f64; 3]) -> f64 {
 /// populations, and stays near the rates it was built with.
 #[derive(Debug)]
 pub(super) struct PopulationGate {
-    budget: Duration,
+    /// The render stage's clock: r(T), the handed-over stage start and the
+    /// frame start (FW2'). The glyph worker's cap reads the same clock.
+    stage: RenderStageBudget,
     /// The rates the gate was built with. A learned rate stays within
     /// fixed factors of its own ([`Self::record`]).
     seed: UploadCost,
@@ -107,10 +111,6 @@ pub(super) struct PopulationGate {
     /// How many more populations the gate is handed before it learns from
     /// one ([`Self::COLD_POPULATIONS`]).
     cold_populations: u32,
-    /// The start of the frame's render stage, handed over before the frame
-    /// by a caller that knows it: [`Self::begin_frame`] takes it.
-    stage_started: Option<Instant>,
-    frame_started: Option<Instant>,
     /// A clock a test holds still: [`Self::now`] reads it in place of the
     /// wall clock.
     #[cfg(test)]
@@ -272,13 +272,11 @@ impl PopulationGate {
     /// and never with rates far from it.
     pub(super) fn new(budget: Duration, seed: UploadCost) -> Self {
         Self {
-            budget,
+            stage: RenderStageBudget::new(budget),
             seed,
             cost: seed,
             measured: [[seed.fixed_ns; 3], [seed.segment_ns; 3]],
             cold_populations: Self::COLD_POPULATIONS,
-            stage_started: None,
-            frame_started: None,
             #[cfg(test)]
             stopped_clock: None,
             #[cfg(test)]
@@ -298,8 +296,7 @@ impl PopulationGate {
     /// The stage start bounds the next frame only: [`Self::begin_frame`]
     /// takes it, and [`Self::end_frame`] drops one no frame took.
     pub(super) fn begin_stage(&mut self, budget: Duration, stage_started: Option<Instant>) {
-        self.budget = budget;
-        self.stage_started = stage_started;
+        self.stage.begin_stage(budget, stage_started);
     }
 
     /// Start a frame's budget clock: at the render stage start
@@ -307,14 +304,14 @@ impl PopulationGate {
     /// renderer's own frame start. The clock is read only in the second
     /// case.
     pub(super) fn begin_frame(&mut self, own_start: impl FnOnce() -> Instant) {
-        self.frame_started = Some(self.stage_started.take().unwrap_or_else(own_start));
+        self.stage.begin_frame(own_start);
     }
 
     /// Use `budget` for the frames that follow. They are handed no render
     /// stage start, so each runs from its own.
     #[cfg(test)]
     pub(super) fn set_budget(&mut self, budget: Duration) {
-        self.budget = budget;
+        self.stage.set_budget(budget);
     }
 
     /// Past the populations a gate learns nothing from
@@ -389,9 +386,7 @@ impl PopulationGate {
 
     /// Time spent in the current frame at `now`: zero outside a frame.
     pub(super) fn elapsed(&self, now: Instant) -> Duration {
-        self.frame_started.map_or(Duration::ZERO, |started| {
-            now.saturating_duration_since(started)
-        })
+        self.stage.elapsed(now)
     }
 
     /// Estimated cost of `upload`.
@@ -405,7 +400,7 @@ impl PopulationGate {
     /// over budget: a population that does not fit is deferred however
     /// often it is retried (ADR-046:368).
     pub(super) fn admit(&self, upload: Upload, elapsed: Duration) -> Population {
-        if elapsed.saturating_add(self.estimate(upload)) <= self.budget {
+        if elapsed.saturating_add(self.estimate(upload)) <= self.stage.budget() {
             Population::Now
         } else {
             Population::Defer
@@ -500,8 +495,13 @@ impl PopulationGate {
     /// frame took goes too: the frame it was handed over for was skipped
     /// before it reached the renderer.
     pub(super) fn end_frame(&mut self) {
-        self.frame_started = None;
-        self.stage_started = None;
+        self.stage.end_frame();
+    }
+
+    /// The render stage's clock, for the one read the renderer offers the
+    /// glyph worker (`UnifiedRenderer::render_stage_remaining`).
+    pub(super) const fn stage(&self) -> &RenderStageBudget {
+        &self.stage
     }
 }
 
