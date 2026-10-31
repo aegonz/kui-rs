@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use kui::component::layout::HStackElement;
 use kui::component::{BuildContext, RebuildOutcome};
 use kui::damage::DamageRegion;
+use kui::frame::Lane;
 use kui::incremental_oracle::{self, FrameDamage, PrimitiveDamage};
 use kui::layout::VerticalAlignment;
 use kui::prelude::*;
@@ -490,16 +491,21 @@ pub fn build_harness(model: &Model) -> (Harness, Live) {
 /// clock at the same instant rather than at the wall-clock time it was
 /// built. Only durations from it then reach a frame, and a replay of a
 /// seed drives the same clock readings as the run that failed.
+///
+/// It is read after the FrameTimings epoch is pinned: the frame loop's
+/// clock must not start before that epoch (`HeadlessLoop::new`).
 pub fn clock_anchor() -> Instant {
     static ANCHOR: OnceLock<Instant> = OnceLock::new();
-    *ANCHOR.get_or_init(Instant::now)
+    *ANCHOR.get_or_init(|| {
+        let _ = kui_frame::timings::timing_epoch();
+        Instant::now()
+    })
 }
 
 fn build_unsettled_harness(model: &Model) -> (Harness, Live) {
     let live = Live::from_model(model);
     let view_live = live.clone();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(model.window.0, model.window.1)
         .deterministic_font()
         .record_dispatch(false)
@@ -519,8 +525,8 @@ const SETTLE_JUMP: Duration = Duration::from_secs(3);
 ///
 /// `pump_until_idle` does not wait for a registration parked on a deadline,
 /// even one the advanced clock has passed (a host wakes for it), so each
-/// round pumps one frame after the jump to fire what came due. Two rounds
-/// cover a deadline armed by the first round's frames.
+/// round pumps one slot after the jump, which fires what came due. Two
+/// rounds cover a deadline armed by the first round's frames.
 pub fn settle(h: &mut Harness) {
     h.pump_until_idle();
     for _ in 0..2 {
@@ -961,13 +967,13 @@ impl CanonicalFrame {
     }
 }
 
-/// Pump `h` once and return the frame that pump drew. On a settled harness
-/// that is a frame with nothing to apply.
+/// Pump `h` once and return the frame on screen after it: the frame that
+/// pump published, or, after a clean slot (a settled harness), the frame
+/// before it, which a window keeps showing.
 pub fn pumped_frame(h: &mut Harness) -> CanonicalFrame {
     let measurer = measurer_of(h);
-    let drawn = h
-        .pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
-        .expect("the legacy pump renders on every pump");
+    h.pump();
+    let drawn = h.inspect_frame(|recorded| Drawn::from_recorded(recorded, &measurer));
     CanonicalFrame::new(&drawn, h)
 }
 
@@ -1194,15 +1200,15 @@ fn changed_primitives<'a>(
 }
 
 /// A harness the oracle drives, with the damage the compositor would compute
-/// for every frame it renders, checked against what the frame changed.
+/// for every frame it publishes, checked against what the frame changed.
 pub struct Driven {
     pub harness: Harness,
     damage: FrameDamage,
     pub measurer: TextMeasurer,
-    /// The last frame the harness rendered, and the damage computed for it.
+    /// The last frame the harness published, and the damage computed for it.
     pub last: Option<Drawn>,
     pub last_damage: Option<DamageRegion>,
-    /// Frames the harness had rendered before it was handed to
+    /// Frames the harness had published before it was handed to
     /// [`Driven::new`] (0 for the oracle's harnesses, which are built
     /// unsettled; a planted-defect test hands over a settled one).
     pub frames_before: u64,
@@ -1215,6 +1221,11 @@ pub struct Driven {
     /// smaller than the window.
     pub damage_checked_partial: u64,
     pub moved_replays: u64,
+    /// Frames a slot published before the newest one it published (an
+    /// input frame, then a content frame at L(k)). The capture keeps the
+    /// newest, so their changes were damage-checked together with its, as
+    /// a render thread that found both in its mailbox composites them.
+    pub merged_frames: u64,
 }
 
 /// The harness's text measurer: the deterministic font's, the one layout
@@ -1243,33 +1254,47 @@ impl Driven {
             full_damage_frames: 0,
             damage_checked_partial: 0,
             moved_replays: 0,
+            merged_frames: 0,
         };
         driven.settle();
+        if driven.last.is_none() {
+            // A settled harness was handed over: its frame is on screen and
+            // every settle slot was clean.
+            driven.adopt_retained_frame();
+        }
         driven
     }
 
-    /// Pump one frame, check its damage, and keep it as the last frame.
-    /// Panics if the damage misses a change, or if the harness rendered a
-    /// frame since the last one this method rendered: every frame must go
+    /// Pump one native slot. When it published a frame, check that frame's
+    /// damage and keep it as the last frame; a clean slot changes nothing,
+    /// as a window draws nothing in it. Returns whether the slot published.
+    /// Panics if the damage misses a change, or if the harness published a
+    /// frame outside this method since the last one: every frame must go
     /// through here, so none escapes the damage check.
-    pub fn pump(&mut self) {
+    pub fn pump(&mut self) -> bool {
         self.assert_every_frame_driven();
+        let before = self.harness.frames_rendered();
+        self.harness.pump();
+        let published = self.harness.frames_rendered() - before;
+        if published == 0 {
+            return false;
+        }
+        // A resize's geometry is applied by the frame: read the viewport
+        // after it.
         let viewport = self.harness.container_mut().size();
         let damage = &mut self.damage;
         let measurer = &self.measurer;
         // The recompute checks cover kui's frame, not the oracle's own
-        // measuring of it: keep them off from the end of the render (where
-        // `inspect` runs) to the end of the damage check.
+        // measuring of it: keep them off from the end of the frame to the
+        // end of the damage check.
         let checks = incremental_oracle::recompute_on_hit();
-        let (drawn, region) = self
-            .harness
-            .pump_with(|recorded| {
-                incremental_oracle::set_recompute_on_hit(false);
-                let drawn = Drawn::from_recorded(recorded, measurer);
-                let region = damage.diff(recorded, viewport);
-                (drawn, region)
-            })
-            .expect("the legacy pump renders on every pump");
+        incremental_oracle::set_recompute_on_hit(false);
+        let (drawn, region) = self.harness.inspect_frame(|recorded| {
+            (
+                Drawn::from_recorded(recorded, measurer),
+                damage.diff(recorded, viewport),
+            )
+        });
         let window = Rect::from_xywh(0.0, 0.0, viewport.width, viewport.height);
         let full_window = incremental_oracle::uncovered(window, &region).is_empty();
         self.full_damage_frames += u64::from(full_window);
@@ -1285,15 +1310,33 @@ impl Driven {
             }
         }
         incremental_oracle::set_recompute_on_hit(checks);
-        self.frames += 1;
+        self.frames += published;
+        self.merged_frames += published - 1;
         self.moved_replays += drawn.moved_replays;
+        self.last = Some(drawn);
+        self.last_damage = Some(region);
+        true
+    }
+
+    /// Take the frame on screen as the last frame, without a pump: the
+    /// damage baseline for the next one.
+    fn adopt_retained_frame(&mut self) {
+        let viewport = self.harness.container_mut().size();
+        let damage = &mut self.damage;
+        let measurer = &self.measurer;
+        let (drawn, region) = self.harness.inspect_frame(|recorded| {
+            (
+                Drawn::from_recorded(recorded, measurer),
+                damage.diff(recorded, viewport),
+            )
+        });
         self.last = Some(drawn);
         self.last_damage = Some(region);
     }
 
-    /// Panics unless every frame the harness rendered since [`Self::new`]
+    /// Panics unless every frame the harness published since [`Self::new`]
     /// went through [`Self::pump`] (a helper that pumps internally would
-    /// render frames the damage check never sees).
+    /// publish frames the damage check never sees).
     pub fn assert_every_frame_driven(&self) {
         let rendered = self.harness.frames_rendered() - self.frames_before;
         assert_eq!(
@@ -1321,34 +1364,33 @@ impl Driven {
     }
 
     /// `Harness::pump_until_idle`, with every frame through [`Self::pump`],
-    /// and one more reason to pump: a wake due now (a lane request such as a
-    /// scrollbar's attributed relayout, which marks nothing dirty but makes
-    /// a window render the next slot). So the frames rendered are the ones a
-    /// window renders, in order, not a subsequence of them.
+    /// and one more reason to pump: a registration wake due now, which a
+    /// window takes in its next slot. So the frames published are the ones
+    /// a window publishes, in order.
     pub fn pump_until_idle(&mut self) {
-        const FRAME_TICK: Duration = Duration::from_millis(16);
         const MAX_ITERATIONS: u32 = 256;
         let mut iterations = 0_u32;
+        let mut silent = 0_u32;
         loop {
-            let container = self.harness.container_mut();
-            let scheduler = container.scheduler();
-            let wake_due = scheduler
+            let now = self.harness.now();
+            let wake_due = self
+                .harness
+                .scheduler()
                 .next_wake()
-                .is_some_and(|at| at <= scheduler.current_frame_time());
-            let needs_work = container.dirty_registry().has_dirty()
-                || container.needs_rebuild()
-                || container.needs_layout()
-                || scheduler.registration_stats().finite > 0
-                || wake_due;
-            if !needs_work {
+                .is_some_and(|at| at <= now);
+            if self.harness.is_idle() && !wake_due {
                 break;
             }
-            self.harness.advance_time(FRAME_TICK);
-            self.pump();
+            silent = if self.pump() { 0 } else { silent + 1 };
             iterations += 1;
             assert!(
+                silent < 2 || self.harness.is_idle(),
+                "A5: the oracle tree left work that asked for no frame in two slots \
+                 (test-harness plan C9)"
+            );
+            assert!(
                 iterations < MAX_ITERATIONS,
-                "the oracle tree did not settle after {MAX_ITERATIONS} frames"
+                "the oracle tree did not settle after {MAX_ITERATIONS} slots"
             );
         }
     }
@@ -1841,7 +1883,6 @@ impl Incremental {
     /// not on any other memo of the frame: the write marks only the row's
     /// price scope, under the row's equal `Memo<Quote>`. It panics otherwise.
     pub fn apply(&mut self, op: &Op) {
-        const FRAME_TICK: Duration = Duration::from_millis(16);
         // `Observable::set` notifies only on a change, so only a write that
         // changes the price reaches the tree.
         let price_changes = match op {
@@ -1901,7 +1942,6 @@ impl Incremental {
                 }
                 let left_work = side.driven.pending_work();
                 let next = left_work.filter(|_| one_frame).map(|_| {
-                    side.driven.harness.advance_time(FRAME_TICK);
                     side.driven.pump();
                     side.driven.frame()
                 });
@@ -2201,6 +2241,9 @@ pub fn fresh_frame(model: &Model, scroll: ScrollOffset, pointer: Option<Point>) 
                 .set_scroll_offset(scroll);
         }
         h.container_mut().force_full_relayout();
+        // The hook marks the tree and asks for no frame; a window lays out
+        // only in a frame something asked for.
+        h.request_frame(Lane::Layout);
         settle(&mut h);
     }
     if let Some(pointer) = pointer {
@@ -2222,11 +2265,11 @@ pub fn checked_reference_frame(h: &mut Harness) -> CanonicalFrame {
         incremental_oracle::bypass_caches() && incremental_oracle::record_visit_ids(),
         "A5: a reference frame is built under a FreshScope"
     );
-    // The forced reconcile runs in the next frame's rebuild: check that one
-    // frame's rebuilds alone, before the settle's frames add their own.
+    // The forced reconcile asks for a Rebuild frame and runs in its rebuild:
+    // check that one frame's rebuilds alone, before the settle's frames add
+    // their own.
     h.container_mut().force_full_tree_reconcile();
     incremental_oracle::reset_visits();
-    h.advance_time(Duration::from_millis(16));
     h.pump();
     let rebuilt = incremental_oracle::visited_ids().rebuilt;
     let unreconciled = element_names_where(h, &|element| {
@@ -2240,8 +2283,15 @@ pub fn checked_reference_frame(h: &mut Harness) -> CanonicalFrame {
     );
     settle(h);
     h.container_mut().force_full_relayout();
+    h.request_frame(Lane::Layout);
     incremental_oracle::reset_visits();
+    let published = h.frames_rendered();
     let frame = pumped_frame(h);
+    assert_eq!(
+        h.frames_rendered(),
+        published + 1,
+        "A5: the fresh reference frame must be a frame the pump published",
+    );
     let visits = incremental_oracle::visits();
     let laid_out = incremental_oracle::visited_ids().laid_out;
     assert_eq!(

@@ -33,6 +33,7 @@ use incremental_oracle_support::{
     checked_reference_frame, diff_frames, fresh_frame, measurer_of, pumped_frame, settle,
 };
 use kui::component::{AnyView, BuildContext, DirtyFlags, Element, ElementNode, LayoutCtx, View};
+use kui::frame::Lane;
 use kui::incremental_oracle;
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Point, Rect, Size};
@@ -212,7 +213,6 @@ impl Element for WrapperElement {
 fn wrapped_reference_frame(wrapper: Wrapper) -> CanonicalFrame {
     let _fresh = FreshScope::enter();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(320.0, 200.0)
         .deterministic_font()
         .record_dispatch(false)
@@ -336,7 +336,6 @@ fn planted_harness(label: &Observable<String>, hidden: &Hidden, boundary: bool) 
     let label = label.clone();
     let hidden = hidden.clone();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(320.0, 200.0)
         .deterministic_font()
         .record_dispatch(false)
@@ -442,7 +441,10 @@ fn the_damage_check_sees_a_replayed_colour_the_damage_misses() {
     let before = driven.last.clone().expect("the harness has rendered");
     hidden.blue.store(1, Ordering::Relaxed);
     label.set("lebal".to_owned());
-    driven.pump();
+    assert!(
+        driven.pump(),
+        "the label write's frame is published in its slot"
+    );
     let drawn = driven.last.as_ref().expect("the pump rendered");
     assert_eq!(
         drawn.moved_replays, 0,
@@ -458,10 +460,9 @@ fn the_damage_check_sees_a_replayed_colour_the_damage_misses() {
         .expect("the pump computed damage");
     let fresh = {
         let _fresh = FreshScope::enter();
-        let mut h = planted_harness(&Observable::new("lebal".to_owned()), &hidden, true);
+        let h = planted_harness(&Observable::new("lebal".to_owned()), &hidden, true);
         let measurer = measurer_of(&h);
-        h.pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
-            .expect("the legacy pump renders on every pump")
+        h.inspect_frame(|recorded| Drawn::from_recorded(recorded, &measurer))
     };
     let viewport = driven.harness.container_mut().size();
     let measurer = driven.harness.environment().get::<TextMeasurer>().cloned();
@@ -477,9 +478,10 @@ fn the_damage_check_sees_a_replayed_colour_the_damage_misses() {
 /// The damage check as the oracle runs it, inside `Driven::pump`, must stop
 /// the run on a miss. Planted here: the frame `Driven` keeps as the last one
 /// is swapped for a fresh build that draws the planted element blue, while
-/// the harness keeps drawing it red. The next frame applies nothing, so the
-/// compositor's damage for it covers nothing, and against the swapped frame
-/// the red rect is a change that damage misses.
+/// the harness keeps drawing it red. The next frame is a quiet frame the test
+/// asks for: it applies nothing, so the compositor's damage for it covers
+/// nothing, and against the swapped frame the red rect is a change that
+/// damage misses.
 #[test]
 fn the_damage_check_in_the_oracles_pump_fails_on_a_miss() {
     let label = Observable::new("label".to_owned());
@@ -488,10 +490,9 @@ fn the_damage_check_in_the_oracles_pump_fails_on_a_miss() {
     hidden.blue.store(1, Ordering::Relaxed);
     let blue_frame = {
         let _fresh = FreshScope::enter();
-        let mut h = planted_harness(&Observable::new("label".to_owned()), &hidden, false);
+        let h = planted_harness(&Observable::new("label".to_owned()), &hidden, false);
         let measurer = measurer_of(&h);
-        h.pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
-            .expect("the legacy pump renders on every pump")
+        h.inspect_frame(|recorded| Drawn::from_recorded(recorded, &measurer))
     };
     hidden.blue.store(0, Ordering::Relaxed);
     let red_frame = driven
@@ -502,6 +503,9 @@ fn the_damage_check_in_the_oracles_pump_fails_on_a_miss() {
         red_frame.display, blue_frame.display,
         "the swapped frame must draw something else"
     );
+    // A slot nothing asked a frame for publishes none, and so checks no
+    // damage: ask for the quiet frame a window draws on an outside request.
+    driven.harness.request_frame(Lane::Paint);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driven.pump()))
         .expect_err("the damage misses the red rect, so the pump must panic");
     let message = caught
@@ -518,13 +522,17 @@ fn the_damage_check_in_the_oracles_pump_fails_on_a_miss() {
 
 /// Every frame of a driven harness must go through `Driven::pump`, or its
 /// damage goes unchecked. Planted here: a dispatching helper that pumps one
-/// frame itself; the next `Driven::pump` must refuse to run.
+/// frame itself, which publishes the frame a label write asked for; the
+/// next `Driven::pump` must refuse to run.
 #[test]
 #[should_panic(expected = "a frame was rendered outside Driven::pump")]
 fn the_every_frame_check_fails_on_a_frame_a_helper_rendered() {
     let label = Observable::new("label".to_owned());
     let hidden = Hidden::new(40);
     let mut driven = Driven::new(planted_harness(&label, &hidden, false));
+    // The pointer move over the label asks for no frame of its own: the
+    // write gives the helper's pump a frame to publish.
+    label.set("lebal".to_owned());
     driven.harness.move_mouse_settle_once(10.0, 10.0);
     driven.pump();
 }
