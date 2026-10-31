@@ -12,6 +12,8 @@
 //! - Pending work that asked for no frame fails loudly.
 //! - `HarnessBuilder::link` sets the slot; `legacy_pump()` keeps V1's pump
 //!   until HA6 deletes it.
+//! - `is_idle`, `next_timestamp` and an occluded window's `pump_until_idle`
+//!   (HA3).
 //!
 //! Run: `cargo test -p kui-test --test frame_core`.
 
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 use kui::accessibility::AccessibilityRole;
 use kui::component::primitives::RectView;
 use kui::composites::Button;
-use kui::frame::Lane;
+use kui::frame::{ActivityState, FOREGROUND, Lane};
 use kui::interaction::ElementId;
 use kui::layout::Size;
 use kui::style::Color;
@@ -227,4 +229,56 @@ fn the_legacy_marker_keeps_the_v1_pump() {
         h.pump_with(|_| ()).is_some(),
         "the legacy pump renders on every pump"
     );
+}
+
+#[test]
+fn is_idle_tracks_pending_work() {
+    let mut h = white_rect(origin());
+    assert!(!h.is_idle(), "the initial frame is staged");
+    h.pump_until_idle();
+    assert!(h.is_idle());
+    h.request_frame(Lane::Paint);
+    assert!(!h.is_idle(), "a requested lane is pending work");
+    h.pump();
+    assert!(h.is_idle(), "the request's frame drained it");
+}
+
+#[test]
+fn next_timestamp_reads_the_loop_clock() {
+    let mut h = white_rect(origin());
+    h.pump();
+    let first = h.next_timestamp();
+    let second = h.next_timestamp();
+    assert_eq!(first.instant, h.now(), "a window stamps input at receipt");
+    assert_eq!(
+        second.instant, first.instant,
+        "two events in one instant share it"
+    );
+    assert!(second.tick > first.tick, "the tick orders them");
+}
+
+#[test]
+fn pump_until_idle_returns_at_once_while_occluded() {
+    let mut h = white_rect(origin());
+    h.pump_until_idle();
+    h.set_activity(ActivityState {
+        occluded: true,
+        ..FOREGROUND
+    });
+    h.request_frame(Lane::Paint);
+    let published = h.frames_rendered();
+    h.pump_until_idle();
+    assert_eq!(
+        h.frames_rendered(),
+        published,
+        "an occluded window draws nothing"
+    );
+    assert!(!h.is_idle(), "the request waits for the window to show");
+    h.set_activity(FOREGROUND);
+    h.pump_until_idle();
+    assert!(
+        h.frames_rendered() > published,
+        "it draws once the window shows"
+    );
+    assert!(h.is_idle());
 }
