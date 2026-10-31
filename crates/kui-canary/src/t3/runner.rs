@@ -935,9 +935,10 @@ fn chart_gestures(injector: impl ScriptInput, chart: Option<Rect>, stop: &Atomic
     }
 }
 
-/// B4's scrub drags at `hz`: the whole track in 1 s, then in 5 s, left to
-/// right, then both right to left, and again. Each release commits and
-/// `SEEK_SETTLE` follows it. A stop in mid-drag still releases.
+/// B4's scrub drags at `hz`: across the track in 1 s, then in 5 s, left to
+/// right, then both right to left, and again, each between the lane's left
+/// end and one move short of its right end (`track_point`). Each release
+/// commits and `SEEK_SETTLE` follows it. A stop in mid-drag still releases.
 fn scrub_drags(injector: impl ScriptInput, track: Option<Rect>, hz: u32, stop: &AtomicBool) {
     let Some(track) = track else {
         tracing::warn!("no scrub track; the drags are skipped");

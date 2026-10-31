@@ -2,8 +2,9 @@
 //! decks (`workloads.md` §5 B4).
 //!
 //! B3's group, paused, over a 100,000-bar deck per chart. The scrub thumb is
-//! dragged across the whole range at 120 and 1000 Hz. Each drag commits with
-//! the logged acquisition latencies, and play resumes once the results land.
+//! dragged across the range at 120 and 1000 Hz, to one move short of its
+//! end. Each drag commits with the logged acquisition latencies, and play
+//! resumes once the results land.
 
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
@@ -285,6 +286,7 @@ impl CanaryScene for ScrubSeekScene {
 mod tests {
     use super::*;
     use crate::dense::replay::Playback;
+    use crate::dense::scrub::{cursor_at, lane};
     use crate::weights::ReplicaWeights;
 
     #[test]
@@ -301,6 +303,25 @@ mod tests {
         assert_eq!(classes[67], FrameClass::Replay1x);
         assert_eq!(classes[209], FrameClass::SeekLanding);
         assert_eq!(classes[210], FrameClass::Replay1x);
+    }
+
+    #[test]
+    fn a_left_to_right_drag_commits_with_a_settle_of_play_ahead() {
+        let track = Rect::from_xywh(0.0, 900.0, 1_512.0, 48.0);
+        let settle = u64::try_from(SEEK_SETTLE.as_nanos()).expect("ns");
+        let t3 = [120, 1_000]
+            .into_iter()
+            .flat_map(|hz| DRAG_LENGTHS.map(|length| hz * length.as_secs()));
+        for total in [DRAG_A_STEPS, DRAG_B_STEPS].into_iter().chain(t3) {
+            let (x, _) = track_point(track, total - 1, total);
+            let commit = cursor_at(lane(track.size), x - track.origin.x);
+            assert!(
+                commit + settle <= RANGE_NS,
+                "a {total}-step drag commits at {commit}, under a settle from the range's end"
+            );
+            let (start, _) = track_point(track, 0, total);
+            assert_eq!(cursor_at(lane(track.size), start - track.origin.x), 0);
+        }
     }
 
     #[test]

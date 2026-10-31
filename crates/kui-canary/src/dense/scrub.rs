@@ -76,12 +76,16 @@ pub fn x_of(lane: Rect, cursor_ns: u64) -> f32 {
 }
 
 /// Window point of drag step `step` of `steps` across a track at window
-/// bounds `track`: the lane's left end first, its right end last, at the
-/// lane's middle height.
+/// bounds `track`, at the lane's middle height.
+///
+/// The lane's left end comes first, and each later step is a `steps`-th of
+/// the lane further. The last step stops one such step short of the right
+/// end, so a drag released there commits a playhead with tape still ahead
+/// of it to play.
 pub fn track_point(track: Rect, step: u64, steps: u64) -> (f32, f32) {
     let lane = lane(track.size);
-    let last = steps.saturating_sub(1).max(1);
-    let fraction = step.min(last) as f32 / last as f32;
+    let steps = steps.max(1);
+    let fraction = step.min(steps - 1) as f32 / steps as f32;
     (
         track.origin.x + lane.size.width.mul_add(fraction, lane.origin.x),
         track.origin.y + lane.size.height.mul_add(0.5, lane.origin.y),
@@ -432,7 +436,11 @@ mod tests {
         assert!((x_of(lane, RANGE_NS / 2) - 308.0).abs() < 1e-3);
         let track = Rect::from_xywh(0.0, 900.0, 616.0, TRACK_HEIGHT);
         assert_eq!(track_point(track, 0, 120), (8.0, 918.0));
-        assert_eq!(track_point(track, 119, 120), (608.0, 918.0));
+        assert_eq!(
+            track_point(track, 119, 120),
+            (603.0, 918.0),
+            "one step short of the right end"
+        );
     }
 
     #[test]
