@@ -197,13 +197,19 @@ impl Output {
     }
 
     /// y at a bar of `candle` whose indicator deviation is `value`.
+    ///
+    /// The deviation is within ±5, so a price-pane output stays within 0.4
+    /// of the close. A synthetic bar's high and low are at least 0.4 from
+    /// its close, so the output stays inside the pane's price range, where
+    /// the app's clipped plot shows it.
     fn y(self, panes: &Panes, candle: &Candle, value: f64) -> f32 {
+        let band = value.abs().mul_add(0.04, 0.2);
         match self {
-            Self::Sma => panes.price.y_of(value.mul_add(0.2, candle.close)),
-            Self::BollingerUpper => panes.price.y_of(candle.close + 1.0 + value.abs() * 0.2),
-            Self::BollingerLower => panes.price.y_of(candle.close - 1.0 - value.abs() * 0.2),
-            Self::Ema => panes.price.y_of(value.mul_add(0.15, candle.close)),
-            Self::Vwap => panes.price.y_of(value.mul_add(-0.1, candle.close)),
+            Self::Sma => panes.price.y_of(value.mul_add(0.08, candle.close)),
+            Self::BollingerUpper => panes.price.y_of(candle.close + band),
+            Self::BollingerLower => panes.price.y_of(candle.close - band),
+            Self::Ema => panes.price.y_of(value.mul_add(0.06, candle.close)),
+            Self::Vwap => panes.price.y_of(value.mul_add(-0.04, candle.close)),
             Self::Rsi => panes.rsi.y(value.mul_add(8.0, 50.0)),
             Self::Macd => panes.macd.y(value),
             Self::MacdSignal => panes.macd.y(value * 0.8),
@@ -363,7 +369,8 @@ pub fn paint_outputs(
     }
 }
 
-/// Uncached: compare mode, one line per overlay symbol.
+/// Uncached: compare mode, one line per overlay symbol, within 0.4 of the
+/// close as the price-pane outputs are.
 pub fn paint_compare(
     ctx: &mut RenderContext,
     panes: &Panes,
@@ -378,7 +385,7 @@ pub fn paint_compare(
             let value = indicator(model, 5 + symbol, start + index);
             let point = Point::new(
                 panes.price.x_of(index),
-                panes.price.y_of(candle.close * value.mul_add(0.002, 1.0)),
+                panes.price.y_of(value.mul_add(0.08, candle.close)),
             );
             if let Some(from) = previous {
                 ctx.draw_line(from, point, stroke);
@@ -458,6 +465,45 @@ mod tests {
         let mut compare = RenderContext::new();
         paint_compare(&mut compare, &panes, &model, start, visible);
         assert_eq!(compare.primitive_count(), COMPARE_SYMBOLS * 1_999);
+    }
+
+    #[test]
+    fn every_series_point_stays_inside_its_pane() {
+        let model = ChartModelReplica::synthetic(&ReplicaWeights::default());
+        let inside = |pane: Rect, y: f32| (pane.origin.y..=pane.bottom()).contains(&y);
+        for bars in [80, 500, 2_000] {
+            let visible = model.visible(bars);
+            let start = model.candles.len() - bars;
+            let panes = Panes::new(SIZE, visible, 1.0);
+            for output in Output::ALL {
+                let pane = match output {
+                    Output::Rsi => panes.rsi.rect,
+                    Output::Macd | Output::MacdSignal | Output::MacdHistogram => panes.macd.rect,
+                    _ => panes.price.plot,
+                };
+                for (index, candle) in visible.iter().enumerate() {
+                    let value = indicator(&model, output.series(), start + index);
+                    let y = output.y(&panes, candle, value);
+                    assert!(
+                        inside(pane, y),
+                        "{output:?} at bar {index} of {bars}: y {y} outside {pane:?}"
+                    );
+                }
+            }
+            let mut compare = RenderContext::new();
+            paint_compare(&mut compare, &panes, &model, start, visible);
+            for primitive in compare.primitives() {
+                let Primitive::Line(line) = primitive else {
+                    panic!("compare mode draws lines only");
+                };
+                assert!(
+                    inside(panes.price.plot, line.start.y) && inside(panes.price.plot, line.end.y),
+                    "a compare segment of {bars} bars leaves the price pane: {:?} to {:?}",
+                    line.start,
+                    line.end
+                );
+            }
+        }
     }
 
     #[test]
