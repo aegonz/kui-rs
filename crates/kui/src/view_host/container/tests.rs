@@ -36,6 +36,7 @@ mod event_path_id_verification;
 mod exclusive_session_conformance;
 mod fired_demand;
 mod focus_management;
+mod frame_work;
 mod gesture_claimed_release;
 mod hover_contract;
 mod hover_reactions_in_frame;
