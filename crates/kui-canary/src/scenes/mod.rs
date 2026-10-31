@@ -31,6 +31,7 @@ pub fn build_scene(id: SceneId, config: SceneConfig) -> Option<Arc<dyn CanarySce
         SceneId::Rs06 => None,
         SceneId::Rs07 => Some(Arc::new(rs07_table_100k::Table100kScene::new(config))),
         SceneId::Rs08 => None,
+        SceneId::B1DenseLive => None,
     }
 }
 
