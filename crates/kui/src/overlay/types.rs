@@ -286,6 +286,25 @@ impl OverlayKind {
             follow_cursor: false,
         }
     }
+
+    /// The anchor rect of a popup or tooltip. A modal has none.
+    #[inline]
+    pub(crate) const fn anchor(&self) -> Option<Rect> {
+        match self {
+            Self::Popup { anchor, .. } | Self::Tooltip { anchor, .. } => Some(*anchor),
+            Self::Modal => None,
+        }
+    }
+
+    /// Mutable access to the anchor rect of a popup or tooltip. A modal has
+    /// none.
+    #[inline]
+    pub(crate) const fn anchor_mut(&mut self) -> Option<&mut Rect> {
+        match self {
+            Self::Popup { anchor, .. } | Self::Tooltip { anchor, .. } => Some(anchor),
+            Self::Modal => None,
+        }
+    }
 }
 
 /// Unique identifier for an overlay instance.

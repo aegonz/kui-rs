@@ -26,6 +26,14 @@ impl ScrollViewElement {
 
     /// Set the scroll offset programmatically. Cancels any in-flight
     /// momentum so external callers stay in control.
+    ///
+    /// This moves the content's bounds without a layout pass and schedules
+    /// nothing itself. The event handler that calls it reports the move in
+    /// its outcome with a hit-test invalidation beside the repaint, as in
+    /// `EventOutcome::redraw().or(EventOutcome::hit_test())`, so that hover,
+    /// hit testing and a popup or tooltip anchored inside the content follow
+    /// the content on the next frame. An outcome that only repaints leaves
+    /// them where the content was.
     pub fn set_scroll_offset(&mut self, offset: ScrollOffset) {
         self.set_activity(ScrollActivity::Idle);
         self.scroll_offset = offset;
@@ -34,6 +42,8 @@ impl ScrollViewElement {
     }
 
     /// Scroll to make a specific position visible.
+    ///
+    /// The caller reports the move as for [`Self::set_scroll_offset`].
     pub fn scroll_to(&mut self, position: crate::layout::Point) {
         self.set_activity(ScrollActivity::Idle);
 
@@ -54,6 +64,8 @@ impl ScrollViewElement {
     }
 
     /// Scroll to the top.
+    ///
+    /// The caller reports the move as for [`Self::set_scroll_offset`].
     pub fn scroll_to_top(&mut self) {
         self.set_activity(ScrollActivity::Idle);
         self.scroll_offset.y = 0.0;
@@ -61,6 +73,8 @@ impl ScrollViewElement {
     }
 
     /// Scroll to the bottom.
+    ///
+    /// The caller reports the move as for [`Self::set_scroll_offset`].
     pub fn scroll_to_bottom(&mut self) {
         self.set_activity(ScrollActivity::Idle);
         self.scroll_offset.y = (self.content_size.height - self.viewport_size.height).max(0.0);

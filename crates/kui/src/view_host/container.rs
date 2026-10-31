@@ -2293,8 +2293,10 @@ impl ViewContainer {
     /// Lay out and place every overlay in the layer, through a fresh
     /// `LayoutCtx`: the root-layout ctx is dropped by then, and the anchor
     /// refresh that runs before needs `&mut self`. Overlay subtrees record
-    /// into the same owner as the main tree. Returns whether an overlay's
-    /// placed bounds changed.
+    /// into the same owner as the main tree. Returns whether an element
+    /// inside an overlay may have moved: an overlay was placed elsewhere or
+    /// its content was laid out again (see
+    /// [`OverlayLayerElement::layout_overlays`]).
     fn layout_overlay_layer(
         &mut self,
         environment: &Environment,
@@ -2512,22 +2514,27 @@ impl ViewContainer {
                 self.a11y_dirty |= refresh.changed;
                 anchors_in_overlays = refresh.anchor_in_overlay;
             }
-            let mut overlays_moved = self.layout_overlay_layer(&frame_environment, &transaction);
+            let mut overlay_geometry_changed =
+                self.layout_overlay_layer(&frame_environment, &transaction);
             // The refresh resolved an anchor inside an overlay's content
-            // against where the layer had placed that overlay before this
-            // pass. When this pass moved an overlay, resolve such anchors and
-            // place the overlays again, so a popup inside a modal follows the
-            // modal on this frame. Each round settles one more level of
-            // nesting; a round that changes no anchor ends it.
+            // against that overlay's placement and content layout from
+            // before this pass. When this pass placed an overlay elsewhere or
+            // laid its content out again (a reflow can move an anchor inside
+            // unchanged overlay bounds), resolve such anchors and place the
+            // overlays again, so a popup inside a modal follows the modal and
+            // its content on this frame. Each round settles one more level of
+            // nesting; a round that changes no anchor ends it. A pass that
+            // touched no overlay geometry runs no extra round.
             let mut rounds = self.overlay_layer().map_or(0, OverlayLayerElement::len);
-            while anchors_in_overlays && overlays_moved && rounds > 0 {
+            while anchors_in_overlays && overlay_geometry_changed && rounds > 0 {
                 rounds -= 1;
                 let refresh = self.refresh_declarative_anchor_overlays(&frame_environment);
                 self.a11y_dirty |= refresh.changed;
                 if !refresh.changed {
                     break;
                 }
-                overlays_moved = self.layout_overlay_layer(&frame_environment, &transaction);
+                overlay_geometry_changed =
+                    self.layout_overlay_layer(&frame_environment, &transaction);
             }
             // Layout-time recycling (VirtualGrid cells, table headers) and the
             // anchored-overlay refresh above retire elements mid-frame without

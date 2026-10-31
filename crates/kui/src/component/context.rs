@@ -1681,6 +1681,17 @@ impl<'a> LayoutCtx<'a> {
         self.layout_child_core(child, constraints, parent_uses_size, env)
     }
 
+    /// Whether laying out `id` under `constraints` recurses into it rather
+    /// than returning the owner's cached size: the node is dirty, was last
+    /// laid out under other constraints, or was never laid out.
+    pub(crate) fn would_relayout(&self, id: ElementId, constraints: BoxConstraints) -> bool {
+        #[cfg(feature = "incremental-oracle")]
+        if crate::incremental_oracle::bypass_caches() {
+            return true;
+        }
+        self.owner.cached_size(id, constraints).is_none()
+    }
+
     /// Force `needs_layout` across an element subtree, so the next layout
     /// of each node misses the owner's (id, constraints) cache and
     /// re-measures (audit H7).

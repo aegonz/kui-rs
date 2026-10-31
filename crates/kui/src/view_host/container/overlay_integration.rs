@@ -19,28 +19,11 @@ pub(super) struct AnchorRefresh {
     pub(super) anchor_in_overlay: bool,
 }
 
-/// The anchor rect of a popup or tooltip kind. A modal has none.
-const fn kind_anchor(kind: &OverlayKind) -> Option<Rect> {
-    match kind {
-        OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => Some(*anchor),
-        OverlayKind::Modal => None,
-    }
-}
-
-/// Mutable access to the anchor rect of a popup or tooltip kind.
-const fn kind_anchor_mut(kind: &mut OverlayKind) -> Option<&mut Rect> {
-    match kind {
-        OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => Some(anchor),
-        OverlayKind::Modal => None,
-    }
-}
-
 /// The local anchor rect of a request whose anchor the post-layout refresh
 /// resolves from its anchor element. `None` when the kind's anchor is used
 /// as it is.
 fn element_local_anchor(request: &OverlayRequest) -> Option<Rect> {
-    request.anchor_element?;
-    kind_anchor(&request.kind)
+    request.anchor_element.and(request.kind.anchor())
 }
 
 /// Result of resolving one registered overlay provider through its
@@ -331,7 +314,7 @@ impl ViewContainer {
             if let Some(state) = self.declarative_overlays.get_mut(&request.key)
                 && let Some((previous_focus_scope, entry_anchor)) = layer
                     .get(state.overlay_id)
-                    .map(|entry| (entry.focus_scope, kind_anchor(&entry.kind)))
+                    .map(|entry| (entry.focus_scope, entry.kind.anchor()))
             {
                 // The request carries its anchor element's local rect, while
                 // the entry holds the window rect the post-layout refresh
@@ -344,7 +327,7 @@ impl ViewContainer {
                 if local_anchor.is_some()
                     && local_anchor == state.local_anchor
                     && let Some(resolved) = entry_anchor
-                    && let Some(anchor) = kind_anchor_mut(&mut request.kind)
+                    && let Some(anchor) = request.kind.anchor_mut()
                 {
                     *anchor = resolved;
                 }
@@ -522,13 +505,9 @@ impl ViewContainer {
             // anchor verbatim.
             if let Some(anchor_id) = request.anchor_element
                 && let Some(abs) = self.element_bounds_current_geometry(anchor_id)
+                && let Some(anchor) = request.kind.anchor_mut()
             {
-                match &mut request.kind {
-                    OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => {
-                        *anchor = crate::layout::Rect::new(abs.origin, anchor.size);
-                    }
-                    OverlayKind::Modal => {}
-                }
+                *anchor = Rect::new(abs.origin, anchor.size);
             }
             let Some(state) = self.declarative_overlays.get_mut(&request.key) else {
                 continue;
