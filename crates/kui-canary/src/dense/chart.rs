@@ -197,13 +197,30 @@ impl View for DenseChart {
 
     fn rebuild(&self, element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
         element.dirty.clear_rebuild();
-        let changed = !Arc::ptr_eq(&element.data, &self.data);
-        if changed {
+        let new_data = !Arc::ptr_eq(&element.data, &self.data);
+        if new_data {
             element.data.detach(element.id);
             element.data = Arc::clone(&self.data);
             if let Some(registry) = &element.registry {
                 element.data.attach(Arc::clone(registry), element.id);
             }
+            // The new source has not been asked for a backfill yet.
+            element.at_oldest.store(false, Ordering::Release);
+        }
+        // The element paints what its latest chart describes: the view it
+        // follows, the counters and mark it writes, its grid and compare mode.
+        let changed = new_data
+            || !Arc::ptr_eq(&element.view, &self.view)
+            || !Arc::ptr_eq(&element.counters, &self.counters)
+            || !Arc::ptr_eq(&element.rendered, &self.rendered)
+            || element.compare != self.compare
+            || element.grid_lines != self.grid_lines;
+        if changed {
+            element.view = Arc::clone(&self.view);
+            element.counters = Arc::clone(&self.counters);
+            element.rendered = Arc::clone(&self.rendered);
+            element.compare = self.compare;
+            element.grid_lines = self.grid_lines;
             element.dirty.mark_paint();
         }
         changed
@@ -635,5 +652,118 @@ mod tests {
         view.set_pan_bars(10_000);
         harness.pump();
         assert_eq!(data.backfills.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn a_rebuild_takes_every_field_of_the_new_chart() {
+        let (chart, feed, counters) = chart();
+        let env = Environment::new();
+        let mut ctx = BuildContext::new(&env);
+        let mut element = chart.build(&mut ctx);
+        let size = Size::new(600.0, 450.0);
+        element.render(&mut RenderContext::new(), size);
+        let plain = read(&counters.chart_primitives);
+        let view = ChartView::new(500);
+        let fresh = Arc::new(WorkloadCounters::default());
+        let next = DenseChart::new(
+            Arc::clone(&chart.data),
+            Arc::clone(&view),
+            Arc::clone(&fresh),
+            6,
+        )
+        .compare();
+        assert!(
+            next.rebuild(&mut element, &mut ctx),
+            "a new view, counters, mark, grid and compare mode"
+        );
+        assert!(Arc::ptr_eq(element.view(), &view));
+        feed.publish_print();
+        element.render(&mut RenderContext::new(), size);
+        assert_eq!(
+            read(&counters.model_clones),
+            2,
+            "the old counters saw the first paint only"
+        );
+        assert_eq!(read(&fresh.model_clones), 2);
+        assert_eq!(read(&fresh.text_runs), 2 * 6 + 2, "six grid lines");
+        assert_eq!(
+            read(&fresh.chart_primitives),
+            plain - 4 * 6 + 2 * 499,
+            "two compare lines of 499 segments; six grid lines fewer, four primitives each"
+        );
+        assert_eq!(next.rendered_mark().load(Ordering::Acquire), 1);
+        assert!(
+            !next.clone().rebuild(&mut element, &mut ctx),
+            "the same chart again changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_rebuild_that_changes_any_one_field_is_a_change() {
+        let (chart, _feed, _counters) = chart();
+        let env = Environment::new();
+        let mut ctx = BuildContext::new(&env);
+        let variants = [
+            DenseChart {
+                view: ChartView::new(500),
+                ..chart.clone()
+            },
+            DenseChart {
+                counters: Arc::new(WorkloadCounters::default()),
+                ..chart.clone()
+            },
+            DenseChart {
+                rendered: Arc::new(AtomicU64::new(0)),
+                ..chart.clone()
+            },
+            DenseChart {
+                grid_lines: 6,
+                ..chart.clone()
+            },
+            chart.clone().compare(),
+        ];
+        for (index, variant) in variants.iter().enumerate() {
+            let mut element = chart.build(&mut ctx);
+            assert!(variant.rebuild(&mut element, &mut ctx), "variant {index}");
+            assert!(
+                !variant.rebuild(&mut element, &mut ctx),
+                "variant {index} again"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rebuild_onto_a_new_source_asks_it_for_its_own_backfill() {
+        let fixed = || {
+            Arc::new(Fixed {
+                model: ChartModelReplica::synthetic(&ReplicaWeights::default()),
+                backfills: AtomicU64::new(0),
+            })
+        };
+        let (first, second) = (fixed(), fixed());
+        let view = ChartView::new(500);
+        view.set_pan_bars(10_000);
+        let counters = Arc::new(WorkloadCounters::default());
+        let chart = |data: &Arc<Fixed>| {
+            DenseChart::new(
+                Arc::clone(data) as Arc<dyn ChartData>,
+                Arc::clone(&view),
+                Arc::clone(&counters),
+                12,
+            )
+        };
+        let env = Environment::new();
+        let mut ctx = BuildContext::new(&env);
+        let mut element = chart(&first).build(&mut ctx);
+        let size = Size::new(600.0, 450.0);
+        element.render(&mut RenderContext::new(), size);
+        assert!(chart(&second).rebuild(&mut element, &mut ctx));
+        element.render(&mut RenderContext::new(), size);
+        assert_eq!(first.backfills.load(Ordering::Acquire), 1);
+        assert_eq!(
+            second.backfills.load(Ordering::Acquire),
+            1,
+            "the new source was never asked"
+        );
     }
 }
