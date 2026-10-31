@@ -270,8 +270,8 @@ impl HarnessBuilder {
 
     /// Run this harness on V1's hand-mirrored pump instead of the
     /// production frame loop. A migration marker (test-harness plan,
-    /// decision 5): PRs 3 and 4 of that plan remove it suite by suite, and
-    /// HA6 deletes it.
+    /// decision 5): kui-test's suites left it in HA3, the other crates'
+    /// leave it in HA4 and HA7, and HA6 deletes it.
     #[must_use]
     pub fn legacy_pump(mut self) -> Self {
         self.core = CoreKind::Legacy;
