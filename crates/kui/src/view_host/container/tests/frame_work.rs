@@ -1,5 +1,6 @@
 //! FW1': the frame step's work budget reaches layout and rebuild, and what
-//! they defer reaches the step as `DeferredWork`.
+//! they defer reaches the step as `DeferredWork`. A frame that reconciles
+//! hands its rebuild the window's environment without copying it.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -8,6 +9,7 @@ use kui_frame::Clock as _;
 use parking_lot::Mutex;
 
 use super::*;
+use crate::alloc_counter::AllocSnapshot;
 use crate::component::{BuildContext, DirtyFlags, Element, LayoutCtx, View};
 use crate::environment::Environment;
 use crate::frame::{DeferredWork, Lane, WorkBudget};
@@ -325,5 +327,63 @@ fn a_scoped_environment_keeps_the_budget_and_the_deferrals() {
                 lane: Lane::Layout
             },
         ]
+    );
+}
+
+/// A distinct type per `N`, so each one inserted is its own environment
+/// entry.
+struct Filler<const N: usize>;
+
+/// Run one frame whose rebuild reconciles `id`, and measure its
+/// `rebuild()` call alone.
+fn reconciling_frame(container: &mut ViewContainer, id: ElementId) -> AllocSnapshot {
+    container.dirty_registry().mark_lane(id, Lane::Rebuild);
+    let before = AllocSnapshot::current_thread();
+    let rebuilt = container.rebuild();
+    let delta = AllocSnapshot::current_thread().delta_since(before);
+    assert!(rebuilt, "the frame reconciles its marked element");
+    container.layout();
+    delta
+}
+
+/// [`reconciling_frame`] after three unmeasured ones, which let one-time
+/// scratch growth settle first.
+fn settled_reconciling_frame(container: &mut ViewContainer, id: ElementId) -> AllocSnapshot {
+    for _ in 0..3 {
+        reconciling_frame(container, id);
+    }
+    reconciling_frame(container, id)
+}
+
+/// A reconciling frame hands the window's environment to its reconcile
+/// without copying it: what its `rebuild()` allocates does not depend on
+/// how many values the environment holds.
+#[test]
+fn a_reconciling_frame_shares_the_environment_instead_of_copying_it() {
+    let clock = StepClock::new();
+    let id = ElementId::new();
+    let view = Applier {
+        id,
+        queue: Arc::default(),
+        applied: Arc::default(),
+        clock: Arc::clone(&clock),
+    };
+    let mut container = mount(Box::new(move || Box::new(view) as Box<dyn AnyView>), &clock);
+    let small = settled_reconciling_frame(&mut container, id);
+
+    let environment = container.environment_mut();
+    macro_rules! fill {
+        ($($n:literal)*) => { $(environment.insert(Filler::<$n>);)* };
+    }
+    fill!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23);
+    // The write asked for a full-tree reconcile; let it run.
+    container.rebuild();
+    container.layout();
+    let large = settled_reconciling_frame(&mut container, id);
+
+    assert_eq!(
+        large, small,
+        "a reconciling frame's rebuild() allocated more with 24 more \
+         environment values: it copied the environment"
     );
 }
