@@ -1579,8 +1579,8 @@ impl ViewContainer {
 
     /// Apply a system color-scheme update. It arrives as a window event,
     /// outside a frame. The controller's change asks this container's
-    /// attached signal for the `Rebuild` frame that reconciles the theme
-    /// (the window task asks too); the sync here only installs and marks.
+    /// attached signal for the `Rebuild` frame that reconciles the theme;
+    /// the sync here only installs and marks.
     pub fn set_system_color_scheme(&mut self, scheme: SystemColorScheme) -> bool {
         let Some(controller) = self.theme_controller.clone() else {
             return false;
@@ -1790,7 +1790,9 @@ impl ViewContainer {
 
     /// Mark a full-tree reconcile for the next rebuild without asking for a
     /// frame: the caller is inside a frame whose rebuild takes the mark, or
-    /// asks for the frame itself.
+    /// the frame has already been asked for elsewhere (for a theme sync
+    /// outside a frame, by the controller's `Rebuild` request to the attached
+    /// signal; see `sync_theme_controller`).
     fn mark_full_tree_reconcile(&mut self, reason: FullTreeReconcileReason) {
         self.full_tree_reconcile_reason = Some(reason);
         self.reconciler.force_full_tree_reconcile();

@@ -364,6 +364,10 @@ pub trait AnyThemeController: Send + Sync {
     fn attach_redraw_signal(&self, signal: crate::scheduler::RedrawSignal) -> ThemeSignalHandle;
 
     /// Monotonic revision that changes whenever resolved visual theme changes.
+    ///
+    /// Every move of the revision comes with a `Rebuild` request to every
+    /// attached signal. `ViewContainer::sync_theme_controller` installs the
+    /// theme without asking for a frame on that basis.
     fn revision(&self) -> u64;
 
     /// Apply a system color-scheme change.
