@@ -117,7 +117,7 @@ struct Windows {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Regions {
     pointer: Option<Rect>,
-    /// RS-07's vertical scrollbar track.
+    /// The track a drag script uses: RS-07's scrollbar, B4's scrub track.
     drag_track: Option<Rect>,
     /// B2's gesture target: the first chart.
     gesture: Option<Rect>,
@@ -274,7 +274,7 @@ fn probe_regions(config: &T3Config) -> Result<Regions> {
     })
 }
 
-/// Refuse a table script whose target the headless probe did not find.
+/// Refuse a script whose target the headless probe did not find.
 ///
 /// Its driver would inject nothing, yet the run would still report its
 /// frames under the script's class. The driver needs the returned
