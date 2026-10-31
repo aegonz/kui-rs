@@ -208,6 +208,7 @@ impl CaptureSink {
             let mut record = snapshot.timings;
             record.frame_id = snapshot.frame_id;
             record.outcome = kui_frame::timings::FrameOutcome::Submitted;
+            timings.note_slot_outcome(kui_frame::SlotOutcome::Produced);
             timings.commit_frame(record);
         }
         snapshot.timings = kui_frame::timings::FrameTimings::default();
@@ -448,6 +449,8 @@ impl FrameStep {
             #[cfg(feature = "metrics")]
             {
                 self.timings.note_clean_skip(now);
+                self.timings
+                    .note_slot_outcome(kui_frame::SlotOutcome::Clean);
                 self.pending_input.clear();
             }
             return StepOutcome::Clean;
@@ -1374,11 +1377,26 @@ mod tests {
             "a clean run keeps the captured frame"
         );
         #[cfg(feature = "metrics")]
-        assert_eq!(
-            step.timings.ring().total_committed(),
-            2,
-            "each captured frame's record reaches the window's own timings hub"
-        );
+        {
+            use kui_frame::SlotOutcome;
+
+            assert_eq!(
+                step.timings.ring().total_committed(),
+                2,
+                "each captured frame's record reaches the window's own timings hub"
+            );
+            let counts = step.timings.slot_outcomes(third.info.now);
+            assert_eq!(
+                counts.get(SlotOutcome::Produced),
+                2,
+                "a captured frame counts as a render thread's submitted one"
+            );
+            assert_eq!(
+                counts.get(SlotOutcome::Clean),
+                1,
+                "the clean run counts once"
+            );
+        }
     }
 
     /// The step builds accessibility after it records and publishes the

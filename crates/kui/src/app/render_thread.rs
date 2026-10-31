@@ -403,7 +403,10 @@ impl PresentFrame for Compositor {
 /// (V1-D14). A replaced frame records `Overwritten`, as a mailbox overwrite
 /// does, but the collector counts it with the last two, under
 /// `record_present_submission_failure`; those differ in the frame's
-/// `FrameOutcome`. A returned [`wgpu::Queue::present`] call contributes a
+/// `FrameOutcome`. Every outcome but the mailbox overwrite also counts a
+/// [`kui_frame::SlotOutcome`] on the window's timings: `Replaced`,
+/// `Produced` for a returned present, or the skip's own outcome. A
+/// returned [`wgpu::Queue::present`] call contributes a
 /// publish-to-present-submission sample when its monotonic timestamp exists.
 /// This is only a scheduling boundary; WGPU exposes no portable compositor or
 /// display-completion callback, so KUI does not claim input-to-photon latency.
@@ -638,7 +641,8 @@ fn render_loop_with_clock(
 
 /// Copy the render-stage stamps and terminal outcome onto the frame's
 /// record, apply the V0 presented-time fallback (present-call lower bound),
-/// and commit the record to the window's FrameTimings.
+/// count the frame's slot outcome, and commit the record to the window's
+/// FrameTimings.
 #[cfg(feature = "metrics")]
 fn commit_render_timings(
     timings: &RenderTimings,
@@ -676,6 +680,10 @@ fn commit_render_timings(
     if record.outcome == FrameOutcome::Submitted {
         record.set_presented_lower_bound();
     }
+    sink.note_slot_outcome(match outcome.status() {
+        SurfaceFrameStatus::Submitted => SlotOutcome::Produced,
+        SurfaceFrameStatus::Skipped(skipped) => skipped,
+    });
     sink.commit_frame(*record);
 }
 
@@ -839,11 +847,12 @@ fn check_and_acquire(
 /// Retire `old`, a checked snapshot that `newer` replaced after the
 /// acquire, and check `newer` (A9).
 ///
-/// `old` keeps one terminal outcome: `Overwritten` in its record, and the
-/// present-submission collector counts it with the pre-present outcomes.
-/// Its consumed input reaches the screen with `newer`, as a mailbox
-/// overwrite's does. A frame that replaces a changed one is changed too,
-/// because `old`'s damage stays in the region.
+/// `old` keeps one terminal outcome: `Overwritten` in its record and
+/// `Replaced` in the slot counts, and the present-submission collector
+/// counts it with the pre-present outcomes. Its consumed input reaches the
+/// screen with `newer`, as a mailbox overwrite's does. A frame that
+/// replaces a changed one is changed too, because `old`'s damage stays in
+/// the region.
 #[cfg_attr(not(feature = "metrics"), allow(unused_variables, unused_mut))]
 fn replace(
     presenter: &mut impl PresentFrame,
@@ -864,6 +873,9 @@ fn replace(
         newer.timings.swapped_after_acquire = true;
         super::frame_mailbox::fold_displaced_input(&mut newer.timings, &spent.timings);
         metrics.record_present_submission_failure();
+        if let Some(sink) = timings.sink() {
+            sink.note_slot_outcome(kui_frame::SlotOutcome::Replaced);
+        }
         retire_displaced(timings, spent)
     };
     recycle_spent(mailbox, spent);
@@ -1647,7 +1659,8 @@ mod tests {
     }
 
     /// The per-frame record keeps its variants: each skip outcome a surface
-    /// reports records as the `FrameOutcome` it always did.
+    /// reports records as the `FrameOutcome` it always did, and counts once
+    /// in the slot counts as itself.
     #[test]
     #[cfg(feature = "metrics")]
     fn each_skip_outcome_commits_the_frame_outcome_it_maps_to() {
@@ -1665,9 +1678,21 @@ mod tests {
             ),
             (SlotOutcome::NoDamage, FrameOutcome::SkippedEmptyDamage),
         ] {
-            let (record, _) =
+            let (record, timings) =
                 commit_one_frame(3, dequeued_at, SurfaceFrameOutcome::skipped(outcome));
             assert_eq!(record.outcome, recorded, "{outcome:?}");
+            let counts = timings.slot_outcomes(dequeued_at);
+            // `SkippedMissed` is the link-slot accountant's, not a commit's.
+            for counted in SlotOutcome::ALL
+                .into_iter()
+                .filter(|counted| *counted != SlotOutcome::SkippedMissed)
+            {
+                assert_eq!(
+                    counts.get(counted),
+                    u64::from(counted == outcome),
+                    "a {outcome:?} skip counted as {counted:?}"
+                );
+            }
         }
     }
 
@@ -2869,6 +2894,9 @@ mod tests {
             delivery.inflight_frame_count, 0,
             "every publication is terminal"
         );
+        let counts = timings.slot_outcomes(Instant::now());
+        assert_eq!(counts.get(SlotOutcome::Replaced), 1);
+        assert_eq!(counts.get(SlotOutcome::Produced), 1);
     }
 
     #[test]
@@ -2888,6 +2916,12 @@ mod tests {
         timings.ring().read_since(0, 0, &mut records);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].outcome, FrameOutcome::SkippedEmptyDamage);
+        assert_eq!(
+            timings
+                .slot_outcomes(Instant::now())
+                .get(SlotOutcome::IdenticalComposite),
+            1
+        );
     }
 
     /// One call [`check_one_frame`], [`present_checked`] or [`apply_riders`]
