@@ -438,10 +438,10 @@ impl PresentFrame for Compositor {
 /// an acquire (A9, `design.md` §3). After the acquire it takes again
 /// ([`check_and_acquire`]). A publication that landed during the acquire
 /// replaces the checked frame, which retires ([`replace`]); a rider
-/// published during the acquire is applied, the drawable acquired again
-/// and the frame checked again, so a publication that lands during the
-/// re-acquire is the one presented. After [`LATE_RIDER_ROUNDS`] such
-/// rounds, a rider still pending rides the newest snapshot: its check
+/// published during the acquire is applied and the drawable acquired
+/// again, and the publication it rode, or a newer one that landed during
+/// the re-acquire, replaces the checked frame. After [`LATE_RIDER_ROUNDS`]
+/// such rounds, a rider still pending rides the newest snapshot: its check
 /// applies it, which drops the held drawable, and the composite
 /// re-acquires once. Forced full damage is applied before each check. A
 /// `Skipped` status retains damage (via
@@ -505,10 +505,9 @@ fn render_loop_with_clock(
     // replaces the checked frame, so the frame presented is the newest
     // after the last acquire, not the one that woke this thread. A rider it
     // carries (a late rider) is applied by `check_and_acquire`, which
-    // acquires again, checks again and selects again. wgpu-hal checks
-    // occlusion before `nextDrawable`, so an occluded window never blocks
-    // here, and an idle window or an identical composite never reaches the
-    // acquire at all.
+    // acquires again and selects again. wgpu-hal checks occlusion before
+    // `nextDrawable`, so an occluded window never blocks here, and an idle
+    // window or an identical composite never reaches the acquire at all.
     while mailbox.wait_for_publication() {
         #[cfg(feature = "metrics")]
         let render_thread_started_at = clock.now();
@@ -724,20 +723,21 @@ fn amend_gpu_timings(
 /// A late rider is a present-mode or resize rider published during the
 /// configure or the acquire. Before the acquire a round applies it and
 /// takes again ([`select_newest`]). After it a round applies it, which
-/// drops the held drawable, acquires again, checks again and selects again
-/// ([`check_and_acquire`]), so a publication that lands during that
-/// re-acquire is the one presented. The bound keeps a stream of resizes,
-/// one per slot, from holding the thread in configure and acquire with
-/// nothing presented. Two rounds cover a rider during the acquire and
-/// another during the re-acquire it forces.
+/// drops the held drawable, acquires again and selects again
+/// ([`check_and_acquire`]); the publication it rode replaces the checked
+/// frame, or a publication that lands during that re-acquire does, and
+/// that one is presented. The bound keeps a stream of resizes, one per
+/// slot, from holding the thread in configure and acquire with nothing
+/// presented. Two rounds cover a rider during the acquire and another
+/// during the re-acquire it forces.
 const LATE_RIDER_ROUNDS: usize = 2;
 
 /// What the loop presents after the check and the acquire (A9).
 struct Checked {
     snapshot: FrameSnapshot,
     check: CompositeCheck,
-    /// Time spent checking the snapshot presented, re-checks included:
-    /// part of its render cost `r`.
+    /// Time spent checking the snapshot presented: part of its render cost
+    /// `r`.
     check_cost: Duration,
     /// A reconfiguring rider rode the snapshot into a check (PF-3).
     rider_left: bool,
@@ -823,18 +823,13 @@ fn check_and_acquire(
                 checked = replace(presenter, mailbox, clock, metrics, timings, checked, newer);
             }
             Err(riders) => {
+                // The publication the riders came off stays pending, and
+                // only this thread takes, so a later take in this call
+                // returns it and `replace` checks it: the frame in hand is
+                // not checked again. That check seeds the damage trackers
+                // after the riders' full damage.
                 presenter.apply_surface_riders(riders);
                 presenter.acquire();
-                // The riders forced full damage: check the frame again so
-                // the damage trackers are seeded with it.
-                let Checked {
-                    snapshot,
-                    check_cost,
-                    rider_left,
-                    ..
-                } = checked;
-                checked = Checked::check(presenter, clock, snapshot, rider_left);
-                checked.check_cost += check_cost;
             }
         }
     }
@@ -2709,8 +2704,9 @@ mod tests {
 
     /// Presenter that answers `check` from a script (`Identical` for the
     /// frame ids in `identical`), publishes `on_acquire[n]` from inside the
-    /// n-th acquire, and records every call. A present of an identical
-    /// frame skips as the compositor's `render_checked` does.
+    /// n-th acquire, and records every call, a rider apply only when the
+    /// riders carry something. A present of an identical frame skips as the
+    /// compositor's `render_checked` does.
     struct CheckingPresenter {
         mailbox: Arc<FrameMailbox>,
         metrics: Arc<crate::metrics::MetricsCollector>,
@@ -2721,6 +2717,18 @@ mod tests {
     }
 
     impl PresentFrame for CheckingPresenter {
+        fn apply_surface_riders(&mut self, riders: SurfaceRiders) {
+            let (resize, mode) = (
+                riders.pending_geometry.is_some(),
+                riders.present_mode.is_some(),
+            );
+            if resize || mode {
+                self.calls_tx
+                    .send(PresenterCall::ApplyRiders { resize, mode })
+                    .expect("test receiver alive");
+            }
+        }
+
         fn check(&mut self, snapshot: &mut FrameSnapshot) -> CompositeCheck {
             let identical = self.identical.contains(&snapshot.frame_id);
             self.calls_tx
@@ -2857,6 +2865,34 @@ mod tests {
             calls,
             [
                 checked(1, false),
+                PresenterCall::Acquire,
+                PresenterCall::Retire { frame_id: 1 },
+                checked(2, false),
+                present_settled(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_late_rider_after_the_acquire_leaves_the_frame_it_replaces_unchecked() {
+        // Frame 2 lands during the acquire carrying a resize. The take hands
+        // the rider back and leaves frame 2 pending, so once the loop has
+        // applied the rider and acquired again, frame 2 replaces frame 1.
+        // Checking frame 1 again in between would diff a frame no one
+        // renders.
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        let (calls, _) = run_check(
+            Vec::new(),
+            vec![Some(resizing(2))],
+            &metrics,
+            &RenderTimings::default(),
+        );
+        assert_eq!(
+            calls,
+            [
+                checked(1, false),
+                PresenterCall::Acquire,
+                APPLY_RESIZE,
                 PresenterCall::Acquire,
                 PresenterCall::Retire { frame_id: 1 },
                 checked(2, false),
