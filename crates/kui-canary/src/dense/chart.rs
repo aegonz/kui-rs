@@ -526,11 +526,9 @@ impl EventHandler for DenseChartElement {
                 self.input_clones();
                 EventOutcome::capture_current(ctx).with_invalidation(EventInvalidation::PAINT)
             }
-            InputEvent::MouseButton {
-                button: MouseButton::Left,
-                pressed: false,
-                ..
-            } if self.axis_drag.is_some() => {
+            // kui ends a capture on any button's release, so the drag ends
+            // with it rather than waiting for the left button.
+            InputEvent::MouseButton { pressed: false, .. } if self.axis_drag.is_some() => {
                 self.axis_drag = None;
                 self.input_clones();
                 EventOutcome::release().with_invalidation(EventInvalidation::PAINT)
@@ -610,7 +608,7 @@ mod tests {
     use kui::DirtyRegistry;
     use kui::component::{EventTimestamp, PointerGestureEvent};
     use kui::environment::Environment;
-    use kui::input::CursorStyle;
+    use kui::input::{CursorStyle, Modifiers};
     use kui_test::Harness;
 
     use super::*;
@@ -1045,6 +1043,37 @@ mod tests {
         move_pointer(&mut harness, 580.0, 300.0);
         assert!((view.price_scale() - std::f64::consts::E).abs() < 0.01);
         assert_eq!(read(&counters.input_events), 4);
+    }
+
+    #[test]
+    fn any_button_release_ends_the_axis_drag_with_its_capture() {
+        let view = ChartView::new(500);
+        let (chart, _) = linked(&view);
+        let mut harness = harness(chart);
+        press_at(&mut harness, true, 580.0, 100.0);
+        for pressed in [true, false] {
+            let _ = harness
+                .container_mut()
+                .handle_input_outcome(InputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    pressed,
+                    modifiers: Modifiers::empty(),
+                    x: 580.0,
+                    y: 100.0,
+                    timestamp: EventTimestamp::now(),
+                });
+        }
+        assert_eq!(
+            harness.container().interaction_state().captured(),
+            None,
+            "kui releases a capture on any button's release"
+        );
+        move_pointer(&mut harness, 580.0, 200.0);
+        assert!(
+            (view.price_scale() - 1.0).abs() < 1e-9,
+            "a hover after the capture ended scales nothing: {}",
+            view.price_scale()
+        );
     }
 
     #[test]
