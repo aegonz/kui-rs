@@ -7790,6 +7790,66 @@ fn a_blur_group_wider_than_the_device_allows_renders_without_a_gpu_error() {
     );
 }
 
+/// A blur group's offscreen inner pass draws through every geometry
+/// pipeline: sharp rects, rounded rects, lines and paths. Each binds its
+/// uniforms with the one dynamic offset its layout declares, so the frame
+/// raises no GPU error and every child shows through the blur.
+#[test]
+fn a_blur_group_draws_every_geometry_pipeline_without_a_gpu_error() {
+    use crate::layout::{CornerRadii, Point, Rect};
+    use crate::render::primitives::{PathCommand, PathPrimitive, RectPrimitive};
+    use crate::style::{Color, Stroke};
+
+    let Some(fixture) = test_gpu_fixture::TestGpuFixture::try_new() else {
+        eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+        return;
+    };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    // Four red bands, each 60 px wide from x = 20, centred on these rows.
+    let rows = [
+        ("sharp rect", 12),
+        ("rounded rect", 37),
+        ("line", 62),
+        ("path", 87),
+    ];
+    let children = vec![
+        Primitive::filled_rect(Rect::from_xywh(20.0, 2.0, 60.0, 20.0), Color::RED),
+        Primitive::Rect(
+            RectPrimitive::new(Rect::from_xywh(20.0, 27.0, 60.0, 20.0))
+                .fill(Color::RED)
+                .corner_radii(CornerRadii::all(6.0)),
+        ),
+        Primitive::line(
+            Point::new(20.0, 62.0),
+            Point::new(80.0, 62.0),
+            Stroke::new(Color::RED, 10.0),
+        ),
+        Primitive::Path(
+            PathPrimitive::new(vec![
+                PathCommand::MoveTo(Point::new(20.0, 87.0)),
+                PathCommand::LineTo(Point::new(80.0, 87.0)),
+            ])
+            .stroke(Stroke::new(Color::RED, 10.0)),
+        ),
+    ];
+
+    let rgba = render_drift_frame(
+        &fixture,
+        &mut renderer,
+        &[Primitive::blur_group(children, 2.0)],
+        &[],
+    );
+
+    assert_eq!(errors.get(), 0, "every inner-pass bind matches its layout");
+    for (pipeline, y) in rows {
+        assert_eq!(
+            paint_at(&rgba, DRIFT_VIEWPORT.0, 50, y),
+            Paint::Red,
+            "{pipeline}"
+        );
+    }
+}
+
 // ---------- Compile counts (ADR-047 rule 5) ----------
 
 /// A renderer with no user shader and no error handler installed on the
