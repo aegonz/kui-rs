@@ -228,10 +228,6 @@ impl UniformRing {
 
     /// Rewrites a staged slot with `value`. Valid until the frame's flush;
     /// creates nothing.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no frame path patches a staged uniform yet")
-    )]
     pub(super) fn patch<T: bytemuck::Pod>(&mut self, slot: UniformSlot, value: &T) {
         let bytes = bytemuck::bytes_of(value);
         assert_eq!(

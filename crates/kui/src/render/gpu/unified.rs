@@ -343,8 +343,8 @@ fn pixel_y_to_ndc(y: f32, viewport_height: f32) -> f32 {
 // `DeviceExt::create_buffer_init_uniform` (the old per-frame
 // uniform-buffer helper) was removed in Phase B.2.2. Per-frame uniforms
 // live in the frame arena (`frame_arena_pool.rs`). Those of blur jobs,
-// backdrop blurs, static graphics and shader effects are staged on the
-// uniform ring (`uniform_ring.rs`); the others (shader paint, boundary
+// backdrop blurs, static graphics, shader effects and shader paint are
+// staged on the uniform ring (`uniform_ring.rs`); the others (boundary
 // overrides, raster composites and captures) each get a bind group of
 // their own from `BufferPool::alloc_uniform_bind_group`.
 
@@ -700,12 +700,6 @@ pub struct UnifiedRenderer {
     /// Reusable static vector artwork cache keyed by document and target.
     static_graphic_cache: LruCache<StaticGraphicCacheKey, StaticGraphicCacheEntry>,
 
-    /// Bind group layout for the engine-side uniforms bound at
-    /// `@group(0)` of every user shader.
-    shader_engine_bind_group_layout: BindGroupLayout,
-    /// Bind group layout for the user-side uniforms bound at
-    /// `@group(1)` of every user shader.
-    shader_user_bind_group_layout: BindGroupLayout,
     /// Pipelines for registered user shaders, indexed by `ShaderId::raw()`,
     /// cloned out of the device's pipeline set. Each declares a
     /// depth-stencil state matching the main pass (paint: `Translucent`,
@@ -792,6 +786,11 @@ pub struct UnifiedRenderer {
     /// tests that say "measured once" count them.
     #[cfg(test)]
     boundary_snapshot_measures: u64,
+    /// How many uniform groups shader-paint draws have bound. The test that
+    /// says a shader-paint job binds two uniform groups counts them;
+    /// binding is `&self`, so this is a `Cell`.
+    #[cfg(test)]
+    shader_paint_uniform_binds: std::cell::Cell<u64>,
     /// How many `RasterCacheComposite` batches have reached the main passes
     /// ([`Self::raster_composites`]).
     #[cfg(any(test, feature = "test-introspection"))]
@@ -917,36 +916,39 @@ pub struct UnifiedRenderer {
 
 /// Per-frame work emitted by tessellation for one `Primitive::Shader`.
 ///
-/// Holds the GPU resources the renderer needs at the matching
+/// Holds what the renderer needs at the matching
 /// [`DrawBatch::ShaderPaint`](super::unified::DrawBatch::ShaderPaint) boundary:
-/// the engine + user uniform bind groups, plus the destination rect for
-/// scissor coalescing.
+/// the uniform slots of the engine and user uniforms, staged on the
+/// uniform ring when the primitive was tessellated.
 ///
 /// Phase C.2.2: the `depth` field plus the cached `dest_rect_ndc` /
-/// `uv_rect` let the v2 dispatch path rebuild the engine bind group
-/// with a patched depth from `batch_sort` after
-/// `tessellate_one_primitive` returns. The legacy dispatch path leaves
-/// `depth` at `0.0` (matching the pre-C.2.2 behaviour where the WGSL
-/// hard-coded `0.0` into `position.z`) and reuses the
-/// `engine_bind_group` allocated at tessellation time.
+/// `uv_rect` let the v2 dispatch path patch `batch_sort`'s depth into
+/// the staged engine uniform after `tessellate_one_primitive` returns.
+/// The patch rewrites the slot's staged bytes before the frame's flush,
+/// so the GPU sees only the patched depth and the job keeps its one
+/// engine slot. The legacy dispatch path leaves `depth` at `0.0`
+/// (matching the pre-C.2.2 behaviour where the WGSL hard-coded `0.0` into
+/// `position.z`).
 #[derive(Debug)]
 pub(super) struct ShaderPaintJob {
     pub(super) shader_id: ShaderId,
-    pub(super) engine_bind_group: BindGroup,
-    pub(super) user_bind_group: BindGroup,
+    /// `ShaderEngineUniforms`, bound at `@group(0)`.
+    engine_slot: uniform_ring::UniformSlot,
+    /// The shader's own uniforms, bound at `@group(1)`.
+    user_slot: uniform_ring::UniformSlot,
     /// NDC-space top-left (xy) and bottom-right (zw) of the composite
-    /// quad — needed to rebuild `engine_bind_group` under v2 dispatch
+    /// quad — needed to rewrite the engine uniform under v2 dispatch
     /// once `depth` has been patched.
     pub(super) dest_rect_ndc: [f32; 4],
     /// UV-space top-left (xy) and bottom-right (zw) of the composite
     /// quad — always `[0, 0, 1, 1]` for paint-flavor; stored for the
-    /// same v2-rebuild reason as `dest_rect_ndc`.
+    /// same v2-patch reason as `dest_rect_ndc`.
     pub(super) uv_rect: [f32; 4],
     /// Per-primitive depth slot from `batch_sort`'s monotonic depth
     /// assignment. The legacy dispatch path leaves this at 0.0; the
     /// v2 dispatch path overrides it from `batch.depths[0]` after
-    /// `tessellate_one_primitive` returns and rebuilds
-    /// `engine_bind_group` with the patched value.
+    /// `tessellate_one_primitive` returns and patches it into the
+    /// staged engine uniform.
     pub(super) depth: f32,
 }
 

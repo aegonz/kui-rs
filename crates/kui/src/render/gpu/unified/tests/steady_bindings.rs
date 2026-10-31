@@ -7,6 +7,11 @@
 //! from frame 5 on every arena is warm. Each test reads frame 6, a margin
 //! past the first repeat. It reads its own renderer's ring and arena, so
 //! tests drawing in parallel do not see each other's work.
+//!
+//! Shader paint stages its engine uniform when its primitive is
+//! tessellated and patches the primitive's depth into it before the flush.
+//! The last tests pin the uniform groups a shader-paint job binds and the
+//! depth its quad is drawn at.
 
 use super::boundary_blocks::gpu;
 use super::*;
@@ -260,5 +265,173 @@ fn a_warm_shader_effect_creates_no_bind_group() {
 
     let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
     assert_warm_frames_create_no_bind_group(&steady, 4, (1, 0, 1), &[(MIDDLE, Paint::Red)]);
+    assert_eq!(errors.get(), 0);
+}
+
+/// A renderer with the `solid_color` paint shader registered, which paints
+/// its `color` uniform (16 bytes of user uniforms), and a maker of its
+/// primitives: a 40 px square of `color` with its top-left corner at
+/// (`x`, 30).
+fn paint_shader_renderer(
+    fixture: &test_gpu_fixture::TestGpuFixture,
+) -> (
+    UnifiedRenderer,
+    crate::graphics::GpuErrorCount,
+    impl Fn([f32; 4], f32) -> Primitive,
+) {
+    let (registry, shader) = registry_with_a_paint_shader();
+    let layout = Arc::clone(&registry.lookup(shader).layout);
+    let errors = crate::graphics::install_gpu_error_handlers(&fixture.device);
+    let renderer = UnifiedRenderer::new(
+        Arc::clone(&fixture.device),
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        &registry,
+        errors.clone(),
+    );
+    let square = move |color: [f32; 4], x: f32| {
+        let mut uniforms = ShaderUniforms::new(Arc::clone(&layout));
+        uniforms.set_vec4("color", color);
+        Primitive::shader(Rect::from_xywh(x, 30.0, 40.0, 40.0), shader, uniforms)
+    };
+    (renderer, errors, square)
+}
+
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// A shader-paint job binds two uniform groups, its engine uniforms and the
+/// shader's own, and makes no group it does not bind: the depth patch
+/// rewrites the staged engine uniform instead of making a third. So a cold
+/// frame of two jobs makes one group per layout, which both jobs bind at
+/// their own offsets: the red square lands left of the middle and the blue
+/// one right of it. Only uniforms take the frame arena, and each job stages
+/// two, so the frame's uniforms fit four aligned slots.
+#[test]
+fn shader_paint_binds_two_uniform_groups() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
+    let primitives = [square(RED, 20.0), square(BLUE, 140.0)];
+    let _ = renderer.uniform_ring.take_frame_counts();
+    let _ = renderer.frame_arena_pool.take_frame_counts();
+
+    let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
+
+    let (_, ring_groups) = renderer.uniform_ring.take_frame_counts();
+    let (_, arena_groups) = renderer.frame_arena_pool.take_frame_counts();
+    assert_eq!(
+        renderer.shader_paint_uniform_binds.get(),
+        4,
+        "uniform groups bound by two shader-paint jobs"
+    );
+    assert_eq!(
+        ring_groups + arena_groups,
+        2,
+        "bind groups made by a cold frame of two shader-paint jobs"
+    );
+    let alignment = renderer.frame_arena_pool.uniform_alignment();
+    assert!(
+        renderer.frame_arena_pool.current_cursor() <= 4 * alignment,
+        "two shader-paint jobs staged more than four uniforms"
+    );
+    let width = DRIFT_VIEWPORT.0;
+    assert_eq!(paint_at(&pixels, width, 40, 50), Paint::Red);
+    assert_eq!(paint_at(&pixels, width, MIDDLE.0, MIDDLE.1), Paint::Neither);
+    assert_eq!(paint_at(&pixels, width, 160, 50), Paint::Blue);
+    assert_eq!(errors.get(), 0);
+}
+
+/// Shader paint binds 2 uniforms: its engine uniforms, depth patched in
+/// place, and the shader's own (16 bytes for a `vec4` color).
+#[test]
+fn a_warm_shader_paint_frame_creates_no_bind_group() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
+    let primitives = [square(RED, 80.0)];
+
+    let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
+    assert_warm_frames_create_no_bind_group(&steady, 2, (0, 0, 0), &[(MIDDLE, Paint::Red)]);
+    assert_eq!(errors.get(), 0);
+}
+
+/// A shader-paint quad is drawn at the depth `batch_sort` gave its
+/// primitive, which reaches the GPU only through the depth patch: the
+/// engine uniform is staged at depth 0 when the primitive is tessellated.
+/// The paint pipeline tests `GreaterEqual` and writes no depth. So the red
+/// square painted after the opaque blue rect on the left shows only at its
+/// patched depth; at depth 0 the depth the rect wrote rejects it. The red
+/// square under the opaque blue rect on the right stays hidden.
+///
+/// A frame's first primitive is drawn at depth 0, where a quad at depth 0
+/// passes too, so a strip along the bottom comes first and the left rect
+/// is drawn above depth 0.
+#[test]
+fn the_patched_depth_reaches_the_gpu() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
+    let primitives = [
+        Primitive::filled_rect(Rect::from_xywh(0.0, 90.0, 200.0, 10.0), Color::BLUE),
+        Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 100.0, 80.0), Color::BLUE),
+        square(RED, 30.0),
+        square(RED, 130.0),
+        Primitive::filled_rect(Rect::from_xywh(100.0, 0.0, 100.0, 80.0), Color::BLUE),
+    ];
+
+    let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
+
+    let width = DRIFT_VIEWPORT.0;
+    assert_eq!(
+        paint_at(&pixels, width, 50, 50),
+        Paint::Red,
+        "the shader painted over the opaque rect"
+    );
+    assert_eq!(paint_at(&pixels, width, 10, 50), Paint::Blue);
+    assert_eq!(
+        paint_at(&pixels, width, 150, 50),
+        Paint::Blue,
+        "the shader under the opaque rect"
+    );
+    assert_eq!(errors.get(), 0);
+}
+
+/// Shader paint stages its uniforms when its primitive is tessellated,
+/// before the frame knows whether it has a pass to draw in. A frame that
+/// returns before its passes still writes what it staged, so the next
+/// frame, which stages into another arena, starts with nothing staged.
+#[test]
+fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
+    let primitives = [square(RED, 80.0)];
+    let (width, height) = DRIFT_VIEWPORT;
+    let (texture, view) = scissor_test_target(&fixture, width, height);
+    let _ = renderer.uniform_ring.take_frame_counts();
+
+    // An unclipped shader batches whatever the viewport, and a viewport
+    // without pixels has no scissor: the frame returns before its passes.
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &primitives,
+        &[],
+        Size::new(0.0, 0.0),
+    );
+    assert!(!renderer.scratch_batches.is_empty(), "the shader batched");
+    assert_eq!(
+        renderer.uniform_ring.take_frame_counts().0,
+        1,
+        "uniform writes of the frame without a pass"
+    );
+
+    let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
+    assert_eq!(
+        renderer.uniform_ring.take_frame_counts().0,
+        1,
+        "uniform writes of the next frame"
+    );
+    assert_eq!(paint_at(&pixels, width, MIDDLE.0, MIDDLE.1), Paint::Red);
     assert_eq!(errors.get(), 0);
 }
