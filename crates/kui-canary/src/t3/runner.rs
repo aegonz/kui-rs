@@ -958,6 +958,8 @@ fn build_report(
             render_cpu_ns: outcome.primary.spans.render_cpu_ns.clone(),
             gpu_busy_ns: outcome.primary.gpu.busy_ns.clone(),
             primitives: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+            allocs: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+            alloc_bytes: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
         }]
     };
     let extras = WindowedExtras {
@@ -975,8 +977,9 @@ fn build_report(
         sampler_missed_submissions: outcome.missed_submissions,
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
+    let scene_readings = windows.primary.readings();
     if windows.report_scene == SceneId::Rs07
-        && let Metric::Measured(mut table) = windows.primary.readings().table
+        && let Metric::Measured(mut table) = scene_readings.table
     {
         // The feed's caller times and intent counts (AT-06) come from the
         // scene; the drag's cell counts need a harness, so they stay T1's.
@@ -984,6 +987,10 @@ fn build_report(
         table.drag_cells_built = unread.clone();
         table.drag_realized_cells = unread;
         readings.table = Metric::Measured(table);
+    }
+    // A B scene counts on the window's UI thread; T3 has totals only.
+    if let Metric::Measured(workload) = scene_readings.workload {
+        readings.workload = Metric::Measured(workload);
     }
     let report = CanaryRunReport {
         schema_version: CANARY_REPORT_VERSION,
@@ -1009,6 +1016,8 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
+    use crate::scene::FrameClass;
+    use crate::workload::{WorkloadCounters, WorkloadProbe, WorkloadReadings, bump};
 
     fn config(script: T3Script) -> T3Config {
         T3Config {
@@ -1487,6 +1496,83 @@ mod tests {
         let unread = Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
         assert_eq!(table.drag_cells_built, unread);
         assert_eq!(table.drag_realized_cells, unread);
+    }
+
+    /// A scene whose readings carry a workload, as a B scene's do in T3, and
+    /// an element count, which only a harness reads.
+    struct WorkloadScene {
+        config: SceneConfig,
+        workload: WorkloadReadings,
+    }
+
+    impl kui_perf_harness::Scene for WorkloadScene {
+        fn name(&self) -> &'static str {
+            "workload_scene"
+        }
+
+        fn root_blueprint(&self) -> Box<dyn kui::component::AnyView> {
+            Box::new(kui::Empty)
+        }
+    }
+
+    impl CanaryScene for WorkloadScene {
+        fn id(&self) -> SceneId {
+            SceneId::Rs01
+        }
+
+        fn config(&self) -> &SceneConfig {
+            &self.config
+        }
+
+        fn frames(&self) -> u64 {
+            1
+        }
+
+        fn frame_class(&self, _frame: u64) -> FrameClass {
+            FrameClass::LiveTick
+        }
+
+        fn readings(&self) -> ReplicaReadings {
+            let mut readings = ReplicaReadings::not_captured(NotCapturedReason::NoFramesRecorded);
+            readings.element_count = Metric::Measured(7);
+            readings.workload = Metric::Measured(self.workload.clone());
+            readings
+        }
+
+        fn t3_scripts(&self) -> &'static [T3Script] {
+            &[T3Script::LiveTicks]
+        }
+    }
+
+    #[test]
+    fn a_b_scene_run_reports_its_workload_totals() {
+        let config = config(T3Script::LiveTicks);
+        let counters = Arc::new(WorkloadCounters::default());
+        bump(&counters.model_clones, 12);
+        bump(&counters.prints_published, 40);
+        // No harness hook runs in T3, so the probe has totals only.
+        let workload = WorkloadProbe::new(6, counters, 0).readings();
+        let windows = Windows {
+            report_scene: SceneId::Rs01,
+            primary: Arc::new(WorkloadScene {
+                config: SceneConfig::t3(config.script, config.weights.clone()),
+                workload: workload.clone(),
+            }),
+            secondary: None,
+        };
+        let report = build_report(
+            &config,
+            &windows,
+            outcome(0..=u64::MAX),
+            &PresentSubmissionMetrics::default(),
+        )
+        .expect("a valid report");
+        assert_eq!(report.readings.workload, Metric::Measured(workload));
+        assert_eq!(
+            report.readings.element_count,
+            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+            "the harness readings stay T1's"
+        );
     }
 
     #[test]
