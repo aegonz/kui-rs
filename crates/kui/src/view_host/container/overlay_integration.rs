@@ -19,11 +19,11 @@ pub(super) struct AnchorRefresh {
     pub(super) anchor_in_overlay: bool,
 }
 
-/// The local anchor rect of a request whose anchor the post-layout refresh
-/// resolves from its anchor element. `None` when the kind's anchor is used
-/// as it is.
-fn element_local_anchor(request: &OverlayRequest) -> Option<Rect> {
-    request.anchor_element.and(request.kind.anchor())
+/// The anchor element and local anchor rect of a request whose anchor the
+/// post-layout refresh resolves from that element. `None` when the kind's
+/// anchor is used as it is.
+fn element_local_anchor(request: &OverlayRequest) -> Option<(ElementId, Rect)> {
+    request.anchor_element.zip(request.kind.anchor())
 }
 
 /// Result of resolving one registered overlay provider through its
@@ -319,11 +319,20 @@ impl ViewContainer {
                 // The request carries its anchor element's local rect, while
                 // the entry holds the window rect the post-layout refresh
                 // resolved from the local rect it last saw. While the request
-                // carries that same local rect, give it the entry's anchor,
-                // so the layer compares window with window and an unchanged
-                // anchor reports no change. A different local rect is applied
-                // as it is: the layer reports a positional change, and the
-                // refresh after that layout pass resolves the new rect.
+                // names that same element with that same local rect, give it
+                // the entry's anchor, so the layer compares window with
+                // window and an unchanged anchor reports no change.
+                //
+                // A provider records a new local rect only while it is laid
+                // out, and the refresh rounds in `layout()` resolve it in that
+                // same pass: after the main tree for an anchor in the user
+                // view, after the overlay placement for one in overlay
+                // content. So the sync normally sees a rect the refresh has
+                // already resolved, and this equality is the fallback for one
+                // it has not, such as when the refresh rounds stop at their
+                // cap: that request is applied as it is, the layer reports a
+                // positional change, and the refresh after the next layout
+                // pass resolves the new rect.
                 if local_anchor.is_some()
                     && local_anchor == state.local_anchor
                     && let Some(resolved) = entry_anchor
@@ -486,14 +495,6 @@ impl ViewContainer {
                 continue;
             }
             let local_anchor = element_local_anchor(&request);
-            // An anchor element outside the user view is inside overlay
-            // content: its window rect depends on where the layer places
-            // that overlay, and the layer places overlays after this pass.
-            refresh.anchor_in_overlay |= request.anchor_element.is_some_and(|anchor_id| {
-                self.id_to_path
-                    .get(&anchor_id)
-                    .is_none_or(|path| path.first() != Some(&OverlayHostElement::USER_VIEW))
-            });
             // Resolve the absolute anchor. Anchored providers (popup,
             // tooltip) captured only a LOCAL anchor rect at single-pass
             // `layout` time — every such overlay would otherwise anchor at
@@ -523,6 +524,16 @@ impl ViewContainer {
             if layer.get(overlay_id).is_none() {
                 continue;
             }
+            // An anchor element outside the user view is inside overlay
+            // content: its window rect depends on where the layer places
+            // that overlay, and the layer places overlays after this pass.
+            // Only a request this pass applies counts, so a skipped one arms
+            // no extra round in `layout()`.
+            refresh.anchor_in_overlay |= request.anchor_element.is_some_and(|anchor_id| {
+                self.id_to_path
+                    .get(&anchor_id)
+                    .is_none_or(|path| path.first() != Some(&OverlayHostElement::USER_VIEW))
+            });
             let mut options = OverlayShowOptions::new(request.barrier, request.focus_scope)
                 .with_dismiss_on_outside_press(request.dismiss_on_outside_press)
                 .with_dismiss_on_escape(request.dismiss_on_escape);
@@ -561,6 +572,45 @@ impl ViewContainer {
         }
 
         refresh
+    }
+
+    /// Whether bounds that moved without a layout pass may carry the anchor
+    /// element of a shown anchored overlay, whose window rect only the
+    /// post-layout refresh resolves. `moved_root` is the root of the rigid
+    /// translation the event outcome attributed, if any; only an anchor at or
+    /// under it moved. An unattributed move, or a root or anchor whose cached
+    /// index path the live tree does not confirm, may carry any anchor.
+    ///
+    /// Costs one hash lookup and one walk down the tree's depth for the root
+    /// and for each anchored overlay, with no allocation.
+    pub(super) fn moved_bounds_may_carry_an_overlay_anchor(
+        &self,
+        moved_root: Option<ElementId>,
+    ) -> bool {
+        let mut anchors = self
+            .declarative_overlays
+            .values()
+            .filter_map(|state| state.local_anchor.map(|(anchor, _)| anchor))
+            .peekable();
+        if anchors.peek().is_none() {
+            return false;
+        }
+        let Some(root_path) = moved_root.and_then(|root| self.live_index_path(root)) else {
+            return true;
+        };
+        anchors.any(|anchor| {
+            self.live_index_path(anchor)
+                .is_none_or(|path| path.starts_with(root_path))
+        })
+    }
+
+    /// The cached index path of `id`, when the live tree still holds `id` at
+    /// that path.
+    fn live_index_path(&self, id: ElementId) -> Option<&[usize]> {
+        self.id_to_path
+            .get(&id)
+            .map(AsRef::as_ref)
+            .filter(|path| self.element_id_at_index_path(path) == Some(id))
     }
 
     /// Dismiss overlays that requested dismiss (e.g. backdrop click) and run callbacks.

@@ -225,13 +225,15 @@ struct DeclarativeOverlayState {
     /// the sync skips the content build + force-marked reconcile and
     /// only updates the overlay's presentation (kind, dismiss policies).
     content_generation: u64,
-    /// For a popup or tooltip whose request names an anchor element, the
-    /// anchor's local rect in the last request applied to the layer entry.
-    /// The post-layout refresh resolves the entry's anchor to window
-    /// coordinates from this rect, so while a request carries the same rect
-    /// the entry's anchor is the current resolution of it. `None` for an
-    /// overlay whose kind carries its anchor as it is.
-    local_anchor: Option<Rect>,
+    /// For a popup or tooltip whose request names an anchor element, that
+    /// element and its local rect in the last request applied to the layer
+    /// entry. The post-layout refresh resolves the entry's anchor to window
+    /// coordinates from this rect, so while a request names the same element
+    /// with the same rect the entry's anchor is the current resolution of
+    /// it. A move of bounds without a layout pass checks the element against
+    /// the moved subtree. `None` for an overlay whose kind carries its anchor
+    /// as it is.
+    local_anchor: Option<(ElementId, Rect)>,
     on_dismiss: Option<OverlayDismissCallback>,
     on_pop_attempt: Option<crate::overlay::OverlayPopAttemptCallback>,
 }
@@ -1864,12 +1866,15 @@ impl ViewContainer {
             }
             // An anchored overlay follows its anchor element's window rect
             // only through the refresh after a layout pass, and these bounds
-            // moved without one: lay out while such an overlay is shown.
-            if self
-                .declarative_overlays
-                .values()
-                .any(|state| state.local_anchor.is_some())
-            {
+            // moved without one: lay out when the move may carry a shown
+            // overlay's anchor element. A scroll elsewhere lays nothing out.
+            // An outcome with REBUILD never reaches here: REBUILD implies
+            // LAYOUT, which set `needs_layout` above.
+            if self.moved_bounds_may_carry_an_overlay_anchor(
+                result
+                    .translated_subtree
+                    .map(|translation| translation.root_id),
+            ) {
                 self.needs_layout = true;
             }
             self.rehit_test_hover_at_cursor_from_authoritative_geometry();
