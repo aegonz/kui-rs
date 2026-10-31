@@ -397,8 +397,9 @@ fn the_patched_depth_reaches_the_gpu() {
 
 /// Shader paint stages its uniforms when its primitive is tessellated,
 /// before the frame knows whether it has a pass to draw in. A frame that
-/// returns before its passes still writes what it staged, so the next
-/// frame, which stages into another arena, starts with nothing staged.
+/// returns before its passes, on either of the two returns, still writes
+/// what it staged, so the next frame, which stages into another arena,
+/// starts with nothing staged.
 #[test]
 fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     let Some(fixture) = gpu() else { return };
@@ -406,10 +407,33 @@ fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     let primitives = [square(RED, 80.0)];
     let (width, height) = DRIFT_VIEWPORT;
     let (texture, view) = scissor_test_target(&fixture, width, height);
+    let surface = Size::new(width as f32, height as f32);
     let _ = renderer.uniform_ring.take_frame_counts();
 
+    // A shader under a clip right of the surface is tessellated, and its
+    // batch is culled: the frame has nothing to draw.
+    let clipped_off = [Primitive::clipped_group(
+        vec![square(RED, 80.0)],
+        Rect::from_xywh(300.0, 0.0, 50.0, 50.0),
+    )];
+    render_scissor_test_frame(
+        &fixture,
+        &mut renderer,
+        &texture,
+        &view,
+        &clipped_off,
+        &[],
+        surface,
+    );
+    assert!(renderer.scratch_batches.is_empty(), "nothing to draw");
+    assert_eq!(
+        renderer.uniform_ring.take_frame_counts().0,
+        1,
+        "uniform writes of the frame with nothing to draw"
+    );
+
     // An unclipped shader batches whatever the viewport, and a viewport
-    // without pixels has no scissor: the frame returns before its passes.
+    // without pixels has no scissor.
     render_scissor_test_frame(
         &fixture,
         &mut renderer,
@@ -423,7 +447,7 @@ fn a_shader_paint_frame_without_a_pass_writes_what_it_staged() {
     assert_eq!(
         renderer.uniform_ring.take_frame_counts().0,
         1,
-        "uniform writes of the frame without a pass"
+        "uniform writes of the frame without a scissor"
     );
 
     let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
