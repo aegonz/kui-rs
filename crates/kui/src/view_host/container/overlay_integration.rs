@@ -1,11 +1,47 @@
 use std::sync::Arc;
 
 use super::{
-    AnyElement, BuildContext, DeclarativeOverlayState, ElementId, FocusDomain, FocusReason,
-    FocusScopeBehavior, FocusedElement, HashSet, MountContext, OverlayFocusRestore, OverlayKind,
-    OverlayRequest, OverlayRequestKey, OverlayShowOptions, ViewContainer,
+    AnyElement, BuildContext, DeclarativeOverlayState, ElementId, Environment, FocusDomain,
+    FocusReason, FocusScopeBehavior, FocusedElement, HashSet, MountContext, OverlayFocusRestore,
+    OverlayHostElement, OverlayKind, OverlayRequest, OverlayRequestKey, OverlayShowOptions, Rect,
+    ViewContainer,
 };
 use crate::overlay::OverlayChange;
+
+/// What one post-layout anchor refresh did.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AnchorRefresh {
+    /// An active overlay's kind or policies changed.
+    pub(super) changed: bool,
+    /// An anchor element sits inside overlay content (or could not be shown
+    /// to sit in the user view), so its window rect depends on where the
+    /// layer places that overlay.
+    pub(super) anchor_in_overlay: bool,
+}
+
+/// The anchor rect of a popup or tooltip kind. A modal has none.
+const fn kind_anchor(kind: &OverlayKind) -> Option<Rect> {
+    match kind {
+        OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => Some(*anchor),
+        OverlayKind::Modal => None,
+    }
+}
+
+/// Mutable access to the anchor rect of a popup or tooltip kind.
+const fn kind_anchor_mut(kind: &mut OverlayKind) -> Option<&mut Rect> {
+    match kind {
+        OverlayKind::Popup { anchor, .. } | OverlayKind::Tooltip { anchor, .. } => Some(anchor),
+        OverlayKind::Modal => None,
+    }
+}
+
+/// The local anchor rect of a request whose anchor the post-layout refresh
+/// resolves from its anchor element. `None` when the kind's anchor is used
+/// as it is.
+fn element_local_anchor(request: &OverlayRequest) -> Option<Rect> {
+    request.anchor_element?;
+    kind_anchor(&request.kind)
+}
 
 /// Result of resolving one registered overlay provider through its
 /// cached `id_to_path` entry (audit C-019).
@@ -273,8 +309,9 @@ impl ViewContainer {
         let mut active_keys = HashSet::with_capacity(requests.len());
         let mut changed = OverlayChange::NONE;
 
-        for request in requests {
+        for mut request in requests {
             active_keys.insert(request.key);
+            let local_anchor = element_local_anchor(&request);
             let mut options = OverlayShowOptions::new(request.barrier, request.focus_scope)
                 .with_dismiss_on_outside_press(request.dismiss_on_outside_press)
                 .with_dismiss_on_escape(request.dismiss_on_escape);
@@ -292,9 +329,26 @@ impl ViewContainer {
                 continue;
             };
             if let Some(state) = self.declarative_overlays.get_mut(&request.key)
-                && let Some(previous_focus_scope) =
-                    layer.get(state.overlay_id).map(|entry| entry.focus_scope)
+                && let Some((previous_focus_scope, entry_anchor)) = layer
+                    .get(state.overlay_id)
+                    .map(|entry| (entry.focus_scope, kind_anchor(&entry.kind)))
             {
+                // The request carries its anchor element's local rect, while
+                // the entry holds the window rect the post-layout refresh
+                // resolved from the local rect it last saw. While the request
+                // carries that same local rect, give it the entry's anchor,
+                // so the layer compares window with window and an unchanged
+                // anchor reports no change. A different local rect is applied
+                // as it is: the layer reports a positional change, and the
+                // refresh after that layout pass resolves the new rect.
+                if local_anchor.is_some()
+                    && local_anchor == state.local_anchor
+                    && let Some(resolved) = entry_anchor
+                    && let Some(anchor) = kind_anchor_mut(&mut request.kind)
+                {
+                    *anchor = resolved;
+                }
+                state.local_anchor = local_anchor;
                 let overlay_id = state.overlay_id;
                 if gate_content_refresh && state.content_generation == request.content_generation {
                     // The provider has not rebuilt since the last full
@@ -357,6 +411,7 @@ impl ViewContainer {
                 DeclarativeOverlayState {
                     overlay_id,
                     content_generation: request.content_generation,
+                    local_anchor,
                     on_dismiss: request.on_dismiss,
                     on_pop_attempt: request.on_pop_attempt,
                 },
@@ -416,15 +471,29 @@ impl ViewContainer {
     /// ignores modal requests so exit transitions are not reset mid-flight.
     pub(super) fn refresh_declarative_anchor_overlays(
         &mut self,
-        build_ctx: &mut BuildContext,
-        mount_ctx: &mut MountContext,
-    ) -> bool {
+        environment: &Environment,
+    ) -> AnchorRefresh {
         #[cfg(any(test, feature = "test-introspection"))]
         {
             self.overlay_collect_walks += 1;
         }
+        let mut build_ctx = BuildContext::with_state_support(
+            environment,
+            self.dirty_registry.clone(),
+            self.state_storage.clone(),
+            self.redraw_signal.clone(),
+        );
+        build_ctx.set_animation_time(self.animation_time);
+        build_ctx.set_services(self.services.clone());
+        build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
+        let mut mount_ctx = MountContext::with_runtime_context_and_services(
+            self.runtime_context.clone(),
+            self.services.clone(),
+        )
+        .with_dirty_registry(self.dirty_registry.clone())
+        .with_overlay_providers(self.overlay_providers.clone());
         let requests = self.collect_overlay_requests();
-        let mut changed = false;
+        let mut refresh = AnchorRefresh::default();
 
         for mut request in requests {
             if !matches!(
@@ -433,6 +502,15 @@ impl ViewContainer {
             ) {
                 continue;
             }
+            let local_anchor = element_local_anchor(&request);
+            // An anchor element outside the user view is inside overlay
+            // content: its window rect depends on where the layer places
+            // that overlay, and the layer places overlays after this pass.
+            refresh.anchor_in_overlay |= request.anchor_element.is_some_and(|anchor_id| {
+                self.id_to_path
+                    .get(&anchor_id)
+                    .is_none_or(|path| path.first() != Some(&OverlayHostElement::USER_VIEW))
+            });
             // Resolve the absolute anchor. Anchored providers (popup,
             // tooltip) captured only a LOCAL anchor rect at single-pass
             // `layout` time — every such overlay would otherwise anchor at
@@ -452,7 +530,7 @@ impl ViewContainer {
                     OverlayKind::Modal => {}
                 }
             }
-            let Some(state) = self.declarative_overlays.get(&request.key) else {
+            let Some(state) = self.declarative_overlays.get_mut(&request.key) else {
                 continue;
             };
             let overlay_id = state.overlay_id;
@@ -480,28 +558,30 @@ impl ViewContainer {
                 // layout), so this post-layout pass only rewrites the
                 // kind's anchor origin — no second content build +
                 // force-marked reconcile per frame.
-                changed |= layer
-                    .update_overlay_presentation(overlay_id, request.kind, mount_ctx, options)
+                refresh.changed |= layer
+                    .update_overlay_presentation(overlay_id, request.kind, &mut mount_ctx, options)
                     .any();
             } else {
                 let view = request.build_view();
-                changed |= layer
+                refresh.changed |= layer
                     .update_overlay(
                         overlay_id,
                         request.kind,
                         view.as_ref(),
-                        build_ctx,
-                        mount_ctx,
+                        &mut build_ctx,
+                        &mut mount_ctx,
                         options,
                     )
                     .any();
-                if let Some(state) = self.declarative_overlays.get_mut(&request.key) {
-                    state.content_generation = request.content_generation;
-                }
+                state.content_generation = request.content_generation;
             }
+            // The entry's anchor is now resolved from this local rect; the
+            // next sync compares the request with it (see
+            // `sync_declarative_overlays`).
+            state.local_anchor = local_anchor;
         }
 
-        changed
+        refresh
     }
 
     /// Dismiss overlays that requested dismiss (e.g. backdrop click) and run callbacks.

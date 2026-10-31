@@ -577,7 +577,11 @@ impl OverlayLayerElement {
     /// Lay out every overlay content subtree: center modal presentation and
     /// anchor/flip/clamp popups and tooltips. The layer's ordinary
     /// [`Element::layout`] pass sizes modal barriers independently.
-    pub fn layout_overlays(&mut self, parent_ctx: &mut LayoutCtx<'_>) {
+    ///
+    /// Returns whether any overlay's placed bounds changed, a first placement
+    /// included.
+    pub fn layout_overlays(&mut self, parent_ctx: &mut LayoutCtx<'_>) -> bool {
+        let mut moved = false;
         let window_size = self.window_size;
         let popup_gap = self.popup_gap;
         let animation_policy = parent_ctx.animation_policy();
@@ -718,10 +722,12 @@ impl OverlayLayerElement {
             // `layout_overlays` is the single writer of overlay
             // geometry — every other path on the layer treats
             // `entry.bounds` as read-only.
+            moved |= self.entries[entry_pos].bounds != Some(final_bounds);
             self.entries[entry_pos].bounds = Some(final_bounds);
             self.entries[entry_pos].resolved_placement = resolved_placement;
             self.set_overlay_bounds(id, final_bounds);
         }
+        moved
     }
 
     /// Constrain an overlay position to stay within window bounds.

@@ -225,6 +225,13 @@ struct DeclarativeOverlayState {
     /// the sync skips the content build + force-marked reconcile and
     /// only updates the overlay's presentation (kind, dismiss policies).
     content_generation: u64,
+    /// For a popup or tooltip whose request names an anchor element, the
+    /// anchor's local rect in the last request applied to the layer entry.
+    /// The post-layout refresh resolves the entry's anchor to window
+    /// coordinates from this rect, so while a request carries the same rect
+    /// the entry's anchor is the current resolution of it. `None` for an
+    /// overlay whose kind carries its anchor as it is.
+    local_anchor: Option<Rect>,
     on_dismiss: Option<OverlayDismissCallback>,
     on_pop_attempt: Option<crate::overlay::OverlayPopAttemptCallback>,
 }
@@ -1855,6 +1862,16 @@ impl ViewContainer {
             {
                 self.mark_spatial_geometry_unknown();
             }
+            // An anchored overlay follows its anchor element's window rect
+            // only through the refresh after a layout pass, and these bounds
+            // moved without one: lay out while such an overlay is shown.
+            if self
+                .declarative_overlays
+                .values()
+                .any(|state| state.local_anchor.is_some())
+            {
+                self.needs_layout = true;
+            }
             self.rehit_test_hover_at_cursor_from_authoritative_geometry();
             self.interaction_state.invalidate_cursor();
             self.refresh_cursor_for_current_position();
@@ -2273,6 +2290,35 @@ impl ViewContainer {
         (root_size, relaid_any)
     }
 
+    /// Lay out and place every overlay in the layer, through a fresh
+    /// `LayoutCtx`: the root-layout ctx is dropped by then, and the anchor
+    /// refresh that runs before needs `&mut self`. Overlay subtrees record
+    /// into the same owner as the main tree. Returns whether an overlay's
+    /// placed bounds changed.
+    fn layout_overlay_layer(
+        &mut self,
+        environment: &Environment,
+        transaction: &crate::animation::Transaction,
+    ) -> bool {
+        let mut ctx = LayoutCtx::new(
+            &mut self.layout_owner,
+            environment,
+            transaction,
+            self.animation_time,
+            Some(&self.services),
+            Some(&self.runtime_context),
+            Some(&self.state_storage),
+            self.root_safe_area_insets,
+        );
+        let Some(layer) = Self::overlay_layer_mut_static(&mut self.reconciler) else {
+            return false;
+        };
+        // Ensure the layer's window_size matches the container's current
+        // size — `resize()` may have fired before the layer existed.
+        layer.set_window_size(self.size);
+        layer.layout_overlays(&mut ctx)
+    }
+
     /// Perform layout on the element tree.
     ///
     /// Returns the computed size of the root element.
@@ -2458,52 +2504,30 @@ impl ViewContainer {
             // overlays; the rebuild sync owns creation. With none installed,
             // every collected request would be skipped, so avoid collecting
             // providers and allocating an unused BuildContext.
+            let mut anchors_in_overlays = false;
             if !self.declarative_overlays.is_empty() {
-                let mut overlay_build_ctx = BuildContext::with_state_support(
-                    &frame_environment,
-                    self.dirty_registry.clone(),
-                    self.state_storage.clone(),
-                    self.redraw_signal.clone(),
-                );
-                overlay_build_ctx.set_animation_time(self.animation_time);
-                overlay_build_ctx.set_services(self.services.clone());
-                overlay_build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
-                let mut overlay_mount_ctx = MountContext::with_runtime_context_and_services(
-                    self.runtime_context.clone(),
-                    self.services.clone(),
-                )
-                .with_dirty_registry(self.dirty_registry.clone())
-                .with_overlay_providers(self.overlay_providers.clone());
                 // An anchored-overlay refresh that changed an overlay moves
                 // overlay bounds/content the a11y tree carries (audit G7).
-                let anchored_overlays_changed = self.refresh_declarative_anchor_overlays(
-                    &mut overlay_build_ctx,
-                    &mut overlay_mount_ctx,
-                );
-                self.a11y_dirty |= anchored_overlays_changed;
+                let refresh = self.refresh_declarative_anchor_overlays(&frame_environment);
+                self.a11y_dirty |= refresh.changed;
+                anchors_in_overlays = refresh.anchor_in_overlay;
             }
-
-            // Lay out overlays through a fresh LayoutCtx (the root-layout ctx
-            // was dropped at the size block; `refresh_declarative_anchor_overlays`
-            // above needed `&mut self`). Overlay subtrees record into the same
-            // owner cleared at the top of this pass.
-            {
-                let mut ctx = LayoutCtx::new(
-                    &mut self.layout_owner,
-                    &frame_environment,
-                    &transaction,
-                    self.animation_time,
-                    Some(&self.services),
-                    Some(&self.runtime_context),
-                    Some(&self.state_storage),
-                    self.root_safe_area_insets,
-                );
-                if let Some(layer) = Self::overlay_layer_mut_static(&mut self.reconciler) {
-                    // Ensure the layer's window_size matches the container's
-                    // current size — `resize()` may have fired before the layer existed.
-                    layer.set_window_size(self.size);
-                    layer.layout_overlays(&mut ctx);
+            let mut overlays_moved = self.layout_overlay_layer(&frame_environment, &transaction);
+            // The refresh resolved an anchor inside an overlay's content
+            // against where the layer had placed that overlay before this
+            // pass. When this pass moved an overlay, resolve such anchors and
+            // place the overlays again, so a popup inside a modal follows the
+            // modal on this frame. Each round settles one more level of
+            // nesting; a round that changes no anchor ends it.
+            let mut rounds = self.overlay_layer().map_or(0, OverlayLayerElement::len);
+            while anchors_in_overlays && overlays_moved && rounds > 0 {
+                rounds -= 1;
+                let refresh = self.refresh_declarative_anchor_overlays(&frame_environment);
+                self.a11y_dirty |= refresh.changed;
+                if !refresh.changed {
+                    break;
                 }
+                overlays_moved = self.layout_overlay_layer(&frame_environment, &transaction);
             }
             // Layout-time recycling (VirtualGrid cells, table headers) and the
             // anchored-overlay refresh above retire elements mid-frame without
