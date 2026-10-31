@@ -487,8 +487,9 @@ fn container_reacts_to_system_theme_only_for_system_mode() {
 /// The frame a theme switch asks for applies it whole: its `rebuild()`
 /// installs the theme and reconciles the tree, so it asks for no frame
 /// after it, which would draw the same pixels again. A switch applied
-/// outside a frame (a system scheme change from a window event) still asks
-/// for the frame that reconciles it.
+/// outside a frame (a system scheme change from a window event) still gets
+/// the frame that reconciles it, through the controller's request to the
+/// container's attached signal, and that frame asks for no other either.
 #[test]
 fn the_frame_that_applies_a_theme_switch_asks_for_no_other() {
     use crate::frame::Lane;
@@ -529,17 +530,29 @@ fn the_frame_that_applies_a_theme_switch_asks_for_no_other() {
         "the frame that applies the switch asks for no other"
     );
 
-    // Detach the controller's redraw signal, so the request below is the
-    // container's own and not the controller's notification.
-    container.theme_signal = None;
+    // A system scheme change arrives as a window event, outside a frame.
     assert!(container.set_system_color_scheme(SystemColorScheme::Light));
     assert_eq!(
         container.pending_full_tree_reconcile_reason(),
         Some(FullTreeReconcileReason::Theme)
     );
+    let fired = scheduler.fire_at(scheduler.current_frame_time());
     assert!(
-        scheduler.requested_lanes().contains(Lane::Rebuild),
+        fired.lanes.contains(Lane::Rebuild),
         "outside a frame the switch asks for the frame that reconciles it"
+    );
+    assert!(container.rebuild(), "that frame reconciles the tree");
+    assert_eq!(
+        container
+            .environment()
+            .app_theme::<TestTheme>()
+            .map(|t| t.0),
+        Some("b-light")
+    );
+    assert_eq!(container.pending_full_tree_reconcile_reason(), None);
+    assert!(
+        scheduler.requested_lanes().is_empty(),
+        "that frame asks for no other"
     );
 }
 

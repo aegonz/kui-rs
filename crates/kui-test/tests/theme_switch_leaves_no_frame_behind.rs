@@ -8,9 +8,10 @@
 //! (`request_full_tree_reconcile`, then `request_redraw`); the request
 //! arrived after the frame fired its lanes, so it stayed pending for the
 //! next slot, and a window rendered one more frame that rebuilt nothing and
-//! drew the same frame again. The sync now only marks the reconcile; a
-//! caller outside a frame (`ViewContainer::set_system_color_scheme`) asks
-//! for the frame itself.
+//! drew the same frame again. The sync now only marks the reconcile; the
+//! controller's change already asked every attached window for the frame,
+//! also when it arrives outside a frame
+//! (`ViewContainer::set_system_color_scheme`).
 //!
 //! This test switches the seed-1 screen to light and checks that the frame
 //! that applies the switch leaves no work for a next frame. The oracle
