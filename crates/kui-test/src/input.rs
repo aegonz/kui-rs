@@ -225,19 +225,12 @@ impl Harness {
             y,
             timestamp: up_ts,
         };
-        // Enter the tokio runtime around dispatch so any `tokio::spawn`
-        // fired by a synchronous click handler (e.g. opening a popover
-        // whose `on_open` enqueues an async fetch) finds an ambient
-        // context. Mirrors `Self::dispatch`, which already does this for
-        // single-event dispatch — `click_at` bypasses `dispatch` so the
-        // press/release pair can land back-to-back without an
-        // intermediate `pump_until_idle`, but it still needs the guard.
-        let handle = self.runtime_handle();
-        {
-            let _runtime_guard = handle.enter();
-            let _ = self.container_mut().handle_input_outcome(down);
-            let _ = self.container_mut().handle_input_outcome(up);
-        }
+        // Back to back, with no settle between them (see above). Each
+        // dispatch enters the runtime, so a click handler's `tokio::spawn`
+        // (e.g. opening a popover whose `on_open` enqueues an async fetch)
+        // finds an ambient context.
+        let _ = self.dispatch_unpumped(down);
+        let _ = self.dispatch_unpumped(up);
         self.pump_until_idle();
     }
 
@@ -362,8 +355,9 @@ impl Harness {
     /// does not pump to idle.
     ///
     /// The sequence id is fresh per call, so a tail only reaches the target
-    /// its own direct phase latched. Timestamps step 16 ms per phase, inside
-    /// the 50 ms direct-to-tail handoff window.
+    /// its own direct phase latched. Timestamps step one native slot per
+    /// phase on the frame loop (8.333 ms at 120 Hz) and 16 ms on the legacy
+    /// pump, inside the 50 ms direct-to-tail handoff window.
     pub fn scroll_momentum(&mut self, phases: &[ScrollPhase], at_x: f32, at_y: f32) {
         let mut sequence = None;
         for phase in phases {
@@ -449,13 +443,6 @@ impl Harness {
     }
 
     fn dispatch_keyboard(&mut self, event: KeyboardEvent, timestamp: EventTimestamp) {
-        // Use container_mut directly to skip the auto-pump after each
-        // keyboard event — chained press/release pairs should ideally pump
-        // only at the end, but the simplest correct behavior is to pump on
-        // every dispatch and let the harness reach idle each time.
-        let _ = self
-            .container_mut()
-            .handle_input_outcome(InputEvent::Keyboard { event, timestamp });
-        self.pump_until_idle();
+        let _ = self.dispatch(InputEvent::Keyboard { event, timestamp });
     }
 }

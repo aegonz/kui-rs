@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use kui::app::testing::{HeadlessConfig, HeadlessLink, HeadlessLoop};
 use kui::component::{
     AnyView, EventOutcome, EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent,
 };
@@ -25,6 +26,7 @@ use kui::layout::{
     install_overflow_sink, peek_layout_overflow_count,
 };
 use kui::reactive::DirtyRegistry;
+use kui::render::{FrameSnapshot, RecordedPrimitives};
 use kui::scheduler::RegistrationStats;
 use kui::view_host::{ViewContainer, ViewFactory};
 use kui::{AnimationClock, FakeAnimationClock};
@@ -72,12 +74,14 @@ pub struct Harness {
     /// `tokio::time::sleep` futures (tooltip delay, scrollbar idle fade,
     /// caret-blink wake schedule) wake at the right virtual time.
     runtime: TestRuntime,
-    /// Frames rendered so far: one per pump, whichever method ran it, and
-    /// one per render outside a pump (`Self::frames_rendered`).
+    /// The legacy pump's frame count: one per pump, whichever method ran
+    /// it, and one per render outside a pump (`Self::frames_rendered`). The
+    /// frame loop counts its published frames itself.
     frames_rendered: u64,
     /// The activity reported to the frame policy: a key window by default.
     activity: ActivityState,
-    /// The lanes that fired in the most recent pump.
+    /// The union of the lanes the most recent pump's frames fired; empty
+    /// after a pump that fired nothing.
     last_fired_lanes: FrameDemand,
     timestamps: TimestampCursor,
     /// Live [`DirtyObserver`] accumulator buffers. Held weakly so a
@@ -127,6 +131,9 @@ enum Core {
     /// V1's hand-mirrored pump (`HarnessBuilder::legacy_pump`), kept while
     /// the suites migrate (test-harness plan, decision 5). HA6 deletes it.
     Legacy(Box<LegacyCore>),
+    /// A window's production frame loop on a manual clock (map D2 (a)):
+    /// the default.
+    Frame(Box<HeadlessLoop>),
 }
 
 /// The legacy pump's state.
@@ -142,6 +149,8 @@ struct LegacyCore {
 enum CoreKind {
     /// V1's hand-mirrored pump (`legacy_pump()`).
     Legacy,
+    /// The production frame loop (the default).
+    Frame,
 }
 
 /// The accumulator buffers of the live [`DirtyObserver`]s, held weakly.
@@ -178,6 +187,34 @@ fn advance_tokio(runtime: &tokio::runtime::Runtime, dt: Duration) {
     });
 }
 
+/// What `Harness::pump_until_idle` waits for: V1's predicate (a rebuild, a
+/// layout, dirty marks, a finite registration), plus, on the frame loop,
+/// work staged on the frame step or requested on the binding.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    needs_rebuild: bool,
+    needs_layout: bool,
+    registry_dirty: bool,
+    finite: bool,
+    staged: bool,
+}
+
+impl Pending {
+    const fn any(self) -> bool {
+        self.needs_rebuild || self.needs_layout || self.registry_dirty || self.finite || self.staged
+    }
+}
+
+/// A captured frame as the borrowed recording the damage and GPU paths take.
+fn recorded(frame: &FrameSnapshot) -> RecordedPrimitives<'_> {
+    RecordedPrimitives::with_layer_tree(
+        &frame.primitives,
+        &frame.primitive_ids,
+        &frame.boundary_slices,
+        frame.layer_root.as_ref(),
+    )
+}
+
 /// Builder for [`Harness`] letting tests customize size, scale factor,
 /// environment, and clock start point before construction.
 pub struct HarnessBuilder {
@@ -189,6 +226,7 @@ pub struct HarnessBuilder {
     deterministic_font: bool,
     record_dispatch: bool,
     core: CoreKind,
+    link: Option<HeadlessLink>,
 }
 
 impl Default for HarnessBuilder {
@@ -201,7 +239,8 @@ impl Default for HarnessBuilder {
             shader_registry: kui::render::ShaderRegistry::new(),
             deterministic_font: false,
             record_dispatch: true,
-            core: CoreKind::Legacy,
+            core: CoreKind::Frame,
+            link: None,
         }
     }
 }
@@ -231,6 +270,15 @@ impl HarnessBuilder {
     #[must_use]
     pub fn legacy_pump(mut self) -> Self {
         self.core = CoreKind::Legacy;
+        self
+    }
+
+    /// The display link the frame loop runs. Default
+    /// [`HeadlessLink::DEFAULT`] (120 Hz steady); `HeadlessLink::Script`
+    /// scripts jitter, late callbacks and skips (kui-frame's `LinkScript`).
+    #[must_use]
+    pub fn link(mut self, link: HeadlessLink) -> Self {
+        self.link = Some(link);
         self
     }
 
@@ -273,6 +321,11 @@ impl HarnessBuilder {
 
     /// Pin the harness's virtual clock to a specific start instant. Default
     /// is `Instant::now()` at build time.
+    ///
+    /// On the frame loop the instant must not precede
+    /// `kui_frame::timings::timing_epoch()`, which is pinned on its first
+    /// read: read the epoch before the instant passed here
+    /// (`HeadlessLoop::new` refuses an earlier clock).
     pub fn clock_start(mut self, start: Instant) -> Self {
         self.clock_start = Some(start);
         self
@@ -310,11 +363,13 @@ impl HarnessBuilder {
     where
         F: FnOnce() -> Box<dyn AnyView> + Send + 'static,
     {
+        assert!(
+            self.core == CoreKind::Frame || self.link.is_none(),
+            "kui-test: `.link(..)` needs the frame loop; drop `.legacy_pump()` or the link"
+        );
         let scale_factor = self.scale_factor;
         let runtime = TestRuntime::new();
         let factory: ViewFactory = Box::new(view_factory);
-        let handle = runtime.runtime.handle().clone();
-        let tx = Arc::clone(&runtime.wake);
 
         // Install the layout-overflow sink BEFORE constructing the container,
         // so the harness owns it. When the debug overlay is enabled (the
@@ -326,28 +381,19 @@ impl HarnessBuilder {
         let overflow_sink_guard = install_overflow_sink();
 
         // When deterministic fonts are requested, build one bundled
-        // `TextSystem`, install a measurer over it into the environment
-        // (so `TextElement` layout shapes against it), and keep the shared
-        // handle so the pixel renderer can reuse the SAME system instead
-        // of its default system-font one.
-        let mut environment = self.environment;
-        let deterministic_text_system = if self.deterministic_font {
+        // `TextSystem` and a measurer over it (so `TextElement` layout
+        // shapes against it), and keep the shared handle so the pixel
+        // renderer can reuse the SAME system instead of its default
+        // system-font one.
+        let (measurer, deterministic_text_system) = if self.deterministic_font {
             let measurer = crate::fonts::text_measurer();
             let shared = measurer.shared();
-            environment
-                .get_or_insert_with(Environment::new)
-                .insert(measurer);
-            Some(shared)
+            (Some(measurer), Some(shared))
         } else {
-            None
+            (None, None)
         };
 
-        let mut container = match environment {
-            Some(env) => ViewContainer::with_environment(factory, env, handle, tx),
-            None => ViewContainer::new(factory, handle, tx),
-        };
-
-        // Install the dispatch-channel recorder before any input is
+        // The dispatch-channel recorder, installed before any input is
         // dispatched when requested. The container retains the boxed
         // observer for its lifetime; the `Arc` lets the harness side keep a
         // read/clear handle on the same underlying buffer. Performance
@@ -355,34 +401,86 @@ impl HarnessBuilder {
         // matches production routing.
         let dispatch_recorder: Arc<Mutex<DispatchRecorder>> =
             Arc::new(Mutex::new(DispatchRecorder::default()));
-        if self.record_dispatch {
-            container.set_dispatch_observer(Box::new(SharedRecorder(dispatch_recorder.clone())));
-        }
-
-        let start = self.clock_start.unwrap_or_else(Instant::now);
-        let fake_clock = FakeAnimationClock::new(start);
-        let mut timestamps = TimestampCursor::new(start);
-
-        container.resize(self.size);
-        container.set_animation_time(start);
-        // Mirror production: real winit windows receive `Focused(true)`
-        // immediately after `window.set_visible(true)`. Without this,
-        // keyboard input is gated and click activation is partly stubbed,
-        // forcing every caller to dispatch `WindowFocusGained` by hand.
-        let focus_ts = timestamps.next();
-        container.handle_input_outcome(InputEvent::WindowFocusGained {
-            timestamp: focus_ts,
+        let recorder = self
+            .record_dispatch
+            .then(|| Box::new(SharedRecorder(Arc::clone(&dispatch_recorder))));
+        let dirty_observers: Arc<DirtyObserverList> = Arc::default();
+        let core_kind = self.core;
+        let start = self.clock_start.unwrap_or_else(|| {
+            if core_kind == CoreKind::Frame {
+                // `HeadlessLoop::new` refuses a clock that starts before the
+                // FrameTimings epoch, which is pinned on its first read: pin
+                // it before the instant the clock starts from.
+                let _ = kui_frame::timings::timing_epoch();
+            }
+            Instant::now()
         });
-        debug_assert_eq!(
-            self.core,
-            CoreKind::Legacy,
-            "the frame core lands in the next commit"
-        );
-        let core = Core::Legacy(Box::new(LegacyCore {
-            container,
-            fake_clock,
-            frame_slot: 0,
-        }));
+        let mut timestamps = TimestampCursor::new(start);
+        let handle = runtime.runtime.handle().clone();
+        let wake = Arc::clone(&runtime.wake);
+
+        let core = match core_kind {
+            CoreKind::Legacy => {
+                let mut environment = self.environment;
+                if let Some(measurer) = measurer {
+                    environment
+                        .get_or_insert_with(Environment::new)
+                        .insert(measurer);
+                }
+                let mut container = match environment {
+                    Some(env) => ViewContainer::with_environment(factory, env, handle, wake),
+                    None => ViewContainer::new(factory, handle, wake),
+                };
+                if let Some(recorder) = recorder {
+                    container.set_dispatch_observer(recorder);
+                }
+                container.resize(self.size);
+                container.set_animation_time(start);
+                // Mirror production: real winit windows receive
+                // `Focused(true)` immediately after `window.set_visible(true)`.
+                // Without this, keyboard input is gated and click activation
+                // is partly stubbed, forcing every caller to dispatch
+                // `WindowFocusGained` by hand.
+                let focus_ts = timestamps.next();
+                container.handle_input_outcome(InputEvent::WindowFocusGained {
+                    timestamp: focus_ts,
+                });
+                Core::Legacy(Box::new(LegacyCore {
+                    container,
+                    fake_clock: FakeAnimationClock::new(start),
+                    frame_slot: 0,
+                }))
+            }
+            CoreKind::Frame => {
+                let mut frame_loop = HeadlessLoop::new(
+                    HeadlessConfig {
+                        size: self.size,
+                        link: self.link.unwrap_or(HeadlessLink::DEFAULT),
+                        start,
+                        runtime: handle,
+                        wake,
+                        environment: self.environment,
+                        text_measurer: measurer,
+                    },
+                    factory,
+                );
+                if let Some(recorder) = recorder {
+                    frame_loop.container_mut().set_dispatch_observer(recorder);
+                }
+                let observers = Arc::clone(&dirty_observers);
+                frame_loop.set_rebuild_observer(move |registry| {
+                    feed_observers(&observers, registry);
+                });
+                // A window gets `Focused(true)` as it shows; the loop takes it
+                // as input at its start instant, as the window task's Input
+                // arm does.
+                let focus_ts = timestamps.next_at(start);
+                frame_loop.input(InputEvent::WindowFocusGained {
+                    timestamp: focus_ts,
+                });
+                Core::Frame(Box::new(frame_loop))
+            }
+        };
         Harness {
             core,
             runtime,
@@ -390,7 +488,7 @@ impl HarnessBuilder {
             activity: FOREGROUND,
             last_fired_lanes: FrameDemand::EMPTY,
             timestamps,
-            dirty_observers: Arc::default(),
+            dirty_observers,
             scale_factor,
             deterministic_text_system,
             #[cfg(feature = "pixels")]
@@ -427,8 +525,16 @@ impl Harness {
 
     /// Resize the viewport. Triggers a rebuild on size-class changes and a
     /// layout pass on every change.
+    ///
+    /// On the frame loop the geometry rides the next frame, as a window
+    /// resize does: pump before reading sizes or bounds. The legacy pump
+    /// applies it at once.
     pub fn resize(&mut self, width: f32, height: f32) {
-        self.container_mut().resize(Size::new(width, height));
+        let size = Size::new(width, height);
+        match &mut self.core {
+            Core::Legacy(core) => core.container.resize(size),
+            Core::Frame(frame_loop) => frame_loop.resize(size),
+        }
     }
 
     /// Drain and return every layout-overflow event recorded on the
@@ -482,9 +588,68 @@ impl Harness {
         panic!("{msg}");
     }
 
-    /// Run one frame: drive the scheduler binding's frame loop so any active
-    /// frame registrations (caret blink, `AnimationController`, spinner, …)
-    /// fire, then rebuild, lay out and render.
+    /// Run one frame slot.
+    ///
+    /// On the frame loop (the default) that is one native slot of the
+    /// production loop, 8.333 ms at the default 120 Hz link: the loop takes
+    /// the link ticks, wake bits, registrations and input a window would,
+    /// and `FrameStep::run` produces a frame only when something asked for
+    /// one. A clean slot publishes nothing and keeps the captured frame.
+    /// With `legacy_pump()` it is V1's mirrored frame, which fires,
+    /// rebuilds, lays out and records on every pump (`legacy_frame`).
+    pub fn pump(&mut self) {
+        if matches!(self.core, Core::Legacy(_)) {
+            let _ = self.legacy_frame(|_| ());
+        } else {
+            let _ = self.run_slot();
+        }
+    }
+
+    /// Same work as [`Self::pump`] but returns per-phase wall-clock
+    /// durations for the rebuild, layout, and render steps. Useful for
+    /// perf harnesses that need to attribute frame time to individual
+    /// phases without re-running the work.
+    ///
+    /// The split mirrors `app::window_task`'s production phase boundaries.
+    ///
+    /// # Panics
+    ///
+    /// On the frame loop: it times the legacy pump's mirrored frame.
+    pub fn pump_timed(&mut self) -> PumpTiming {
+        assert!(
+            matches!(self.core, Core::Legacy(_)),
+            "kui-test: pump_timed is the legacy pump's (HA7 moves its last caller, HA6 deletes it)"
+        );
+        self.legacy_frame(|_| ()).0
+    }
+
+    /// Same work as [`Self::pump`], and hands the frame this pump rendered
+    /// to `inspect` (primitives, ids, boundary slices and layer tree, as
+    /// `ViewContainer::render_recorded` returns them).
+    ///
+    /// Use it to look at the frame a window would present for this pump
+    /// rather than a frame rendered again afterwards: the KUI v2 A5 oracle
+    /// compares the first frame after an input this way, and feeds every
+    /// frame to a damage tracker.
+    ///
+    /// Returns `None` when the pump published nothing (a clean slot on the
+    /// frame loop); the legacy pump always returns `Some`. When a slot
+    /// published more than one frame, `inspect` sees the newest.
+    pub fn pump_with<R>(&mut self, inspect: impl FnOnce(RecordedPrimitives<'_>) -> R) -> Option<R> {
+        if matches!(self.core, Core::Legacy(_)) {
+            return Some(self.legacy_frame(inspect).1);
+        }
+        if self.run_slot() {
+            Some(inspect(recorded(self.captured())))
+        } else {
+            None
+        }
+    }
+
+    /// V1's mirrored frame, for the legacy pump: drive the scheduler
+    /// binding's frame loop so any active frame registrations (caret blink,
+    /// `AnimationController`, spinner, …) fire, then rebuild, lay out and
+    /// render.
     ///
     /// `ViewContainer::rebuild` runs on every pump, as production
     /// `FrameStep` calls it on every frame it produces: it reconciles only
@@ -503,40 +668,13 @@ impl Harness {
     /// Rendering is included so tests observe the same retained-paint work
     /// and post-layout removal lifecycle as a production frame. Animation
     /// completion itself is push-driven by controller ticks.
-    pub fn pump(&mut self) {
-        let _ = self.pump_timed();
-    }
-
-    /// Same work as [`Self::pump`] but returns per-phase wall-clock
-    /// durations for the rebuild, layout, and render steps. Useful for
-    /// perf harnesses that need to attribute frame time to individual
-    /// phases without re-running the work.
-    ///
-    /// The split mirrors `app::window_task`'s production phase boundaries.
-    pub fn pump_timed(&mut self) -> PumpTiming {
-        self.legacy_frame(|_| ()).0
-    }
-
-    /// Same work as [`Self::pump`], and hands the frame this pump rendered
-    /// to `inspect` (primitives, ids, boundary slices and layer tree, as
-    /// `ViewContainer::render_recorded` returns them).
-    ///
-    /// Use it to look at the frame a window would present for this pump
-    /// rather than a frame rendered again afterwards: the KUI v2 A5 oracle
-    /// compares the first frame after an input this way, and feeds every
-    /// frame to a damage tracker.
-    pub fn pump_with<R>(
-        &mut self,
-        inspect: impl FnOnce(kui::render::RecordedPrimitives<'_>) -> R,
-    ) -> R {
-        self.legacy_frame(inspect).1
-    }
-
     fn legacy_frame<R>(
         &mut self,
-        inspect: impl FnOnce(kui::render::RecordedPrimitives<'_>) -> R,
+        inspect: impl FnOnce(RecordedPrimitives<'_>) -> R,
     ) -> (PumpTiming, R) {
-        let Core::Legacy(core) = &mut self.core;
+        let Core::Legacy(core) = &mut self.core else {
+            unreachable!("legacy_frame is the legacy pump's");
+        };
         // Enter the tokio runtime so any spawn from an element lifecycle
         // callback (mount/unmount/animation tick) finds an ambient
         // context. Mirrors production, where the scheduler frame loop is
@@ -598,18 +736,104 @@ impl Harness {
         )
     }
 
-    /// Run `pump` repeatedly until the container is fully quiescent or a
-    /// runaway-rebuild guard trips.
+    /// Run one native slot on the frame loop; whether it published a frame.
+    /// The loop moves tokio's paused clock with its own, so a timer due by
+    /// an instant has run before the loop iterates there.
+    fn run_slot(&mut self) -> bool {
+        let Core::Frame(frame_loop) = &mut self.core else {
+            unreachable!("run_slot is the frame loop's");
+        };
+        let runtime = &self.runtime.runtime;
+        let before = frame_loop.published();
+        frame_loop.clear_produced();
+        frame_loop.pump(|dt| advance_tokio(runtime, dt));
+        self.last_fired_lanes = frame_loop.take_fired();
+        frame_loop.published() > before
+    }
+
+    /// What `pump_until_idle` waits for.
+    fn pending(&self) -> Pending {
+        let container = self.container();
+        Pending {
+            needs_rebuild: container.needs_rebuild(),
+            needs_layout: container.needs_layout(),
+            registry_dirty: container.dirty_registry().has_dirty(),
+            finite: container.scheduler().registration_stats().finite > 0,
+            staged: match &self.core {
+                Core::Legacy(_) => false,
+                Core::Frame(frame_loop) => frame_loop.has_staged_work(),
+            },
+        }
+    }
+
+    /// The newest frame the frame loop captured.
     ///
-    /// Per iteration: advance the fake animation clock by one nominal
-    /// frame (~16 ms) and pump. Continues while rebuilds, layout, dirty
-    /// marks or a finite registration (an animation, momentum) are
-    /// pending. Endless, Ambient, waiting and paused registrations never
-    /// block settling.
+    /// # Panics
+    ///
+    /// On the legacy pump, or before the first frame.
+    fn captured(&self) -> &FrameSnapshot {
+        match &self.core {
+            Core::Frame(frame_loop) => frame_loop
+                .frame()
+                .expect("kui-test: no frame captured yet; pump the harness first"),
+            Core::Legacy(_) => unreachable!("the legacy pump captures no frame"),
+        }
+    }
+
+    /// Pump until nothing is left for a frame to do, or a guard trips.
+    ///
+    /// Stops when there is no rebuild, layout, dirty mark or finite
+    /// registration (an animation, momentum) pending and, on the frame
+    /// loop, nothing staged on the frame step or requested on the binding.
+    /// Endless, Ambient, waiting and paused registrations never block it.
+    ///
+    /// # Panics
+    ///
+    /// After 256 iterations (a rebuild feedback loop in the view under
+    /// test), and, on the frame loop, when work is pending but two slots in
+    /// a row published nothing: nothing asked the window for a frame, so a
+    /// window would never draw that work (STATE-13's class of bug).
+    pub fn pump_until_idle(&mut self) {
+        const MAX_ITERATIONS: u32 = 256;
+        if matches!(self.core, Core::Legacy(_)) {
+            self.legacy_pump_until_idle();
+            return;
+        }
+        let mut iterations = 0_u32;
+        let mut silent = 0_u32;
+        loop {
+            let pending = self.pending();
+            if !pending.any() {
+                break;
+            }
+            silent = if self.run_slot() { 0 } else { silent + 1 };
+            iterations += 1;
+            assert!(
+                silent < 2,
+                "kui-test: pump_until_idle: pending work asked for no frame in two slots (a \
+                 window would never draw it): {pending:?}. Ask for the frame \
+                 (Harness::request_frame), or fix the code that left the work without one."
+            );
+            if iterations >= MAX_ITERATIONS {
+                let stats = self.registration_stats();
+                panic!(
+                    "kui-test: pump_until_idle did not converge after {MAX_ITERATIONS} iterations; \
+                     last predicates: {pending:?} registrations={stats:?}"
+                );
+            }
+        }
+    }
+
+    /// V1's settle loop, for the legacy pump: 16 ms of fake time and one
+    /// pump per iteration.
+    ///
+    /// Continues while rebuilds, layout, dirty marks or a finite
+    /// registration (an animation, momentum) are pending. Endless,
+    /// Ambient, waiting and paused registrations never block settling.
     ///
     /// Iteration is capped at 256 as a defensive guard against a real
     /// rebuild feedback loop in the view under test.
-    pub fn pump_until_idle(&mut self) {
+    fn legacy_pump_until_idle(&mut self) {
         const FRAME_TICK: Duration = Duration::from_millis(16);
         const MAX_ITERATIONS: u32 = 256;
         let mut iterations = 0_u32;
@@ -637,8 +861,9 @@ impl Harness {
         }
     }
 
-    /// Pump exactly `n` frames, advancing virtual time by one nominal
-    /// frame interval (~16 ms) between each pump. Does not check for
+    /// Pump exactly `n` frames, each one native slot on the frame loop
+    /// (8.333 ms at 120 Hz, so `pump_n(6)` covers 50 ms), or 16 ms of fake
+    /// time and one pump on the legacy pump. Does not check for
     /// quiescence — tests use this when [`Self::pump_until_idle`] is
     /// inappropriate because the view-under-test is genuinely
     /// non-quiescent (a live data feed that fires periodic ticks, a
@@ -650,26 +875,38 @@ impl Harness {
     /// Pick `n` to comfortably exceed whatever async work the test
     /// needs to land. For a chart widget that needs to surface its
     /// first `Seed`, a single pump is typically enough; for a fade-in
-    /// that should be visible mid-animation, ~6 frames at 16 ms each
-    /// gives ~100 ms of animation progression.
+    /// that should be visible mid-animation, ~12 slots at 120 Hz give
+    /// 100 ms of animation progression.
     pub fn pump_n(&mut self, n: u32) {
         const FRAME_TICK: Duration = Duration::from_millis(16);
         for _ in 0..n {
-            self.advance_time(FRAME_TICK);
+            if matches!(self.core, Core::Legacy(_)) {
+                self.advance_time(FRAME_TICK);
+            }
             self.pump();
         }
     }
 
-    /// Render the current frame and return a snapshot of the resulting
-    /// primitive list.
+    /// The newest frame's primitive list: the captured frame on the frame
+    /// loop (pump first; a clean slot keeps the last one), or a fresh
+    /// recording of the container on the legacy pump.
+    ///
+    /// # Panics
+    ///
+    /// On the frame loop, before the first frame.
     pub fn render(&mut self) -> Vec<kui::render::Primitive> {
-        self.frames_rendered += 1;
-        self.container_mut().render().to_vec()
+        if let Core::Legacy(core) = &mut self.core {
+            self.frames_rendered += 1;
+            return core.container.render().to_vec();
+        }
+        self.captured().primitives.clone()
     }
 
-    /// Render the current frame and return owned copies of the
-    /// primitive stream, the per-primitive `PrimitiveId`s, and the
-    /// `BoundarySlice` annotations.
+    /// Owned copies of the newest frame's primitive stream, its
+    /// per-primitive `PrimitiveId`s, and its `BoundarySlice` annotations:
+    /// the captured frame on the frame loop (pump first; a clean slot
+    /// keeps the last one), or a fresh recording of the container on the
+    /// legacy pump.
     ///
     /// Useful for tests that need to feed the recorded output into a
     /// `PrimitiveDamageTracker` (via
@@ -677,6 +914,10 @@ impl Harness {
     /// to exercise the production `diff_segmented` code path — the
     /// borrowed `render_recorded()` API alone can't outlive the next
     /// `pump`/`render`, which makes A-then-B frame comparisons awkward.
+    ///
+    /// # Panics
+    ///
+    /// On the frame loop, before the first frame.
     pub fn render_owned_recording(
         &mut self,
     ) -> (
@@ -684,24 +925,56 @@ impl Harness {
         Vec<kui::render::PrimitiveId>,
         Vec<kui::render::BoundarySlice>,
     ) {
-        self.frames_rendered += 1;
-        let recorded = self.container_mut().render_recorded();
+        if let Core::Legacy(core) = &mut self.core {
+            self.frames_rendered += 1;
+            let recorded = core.container.render_recorded();
+            return (
+                recorded.primitives().to_vec(),
+                recorded.ids().to_vec(),
+                recorded.boundary_slices().to_vec(),
+            );
+        }
+        let frame = self.captured();
         (
-            recorded.primitives().to_vec(),
-            recorded.ids().to_vec(),
-            recorded.boundary_slices().to_vec(),
+            frame.primitives.clone(),
+            frame.primitive_ids.clone(),
+            frame.boundary_slices.clone(),
         )
     }
 
-    /// Render the current frame and wrap it in a [`PrimitiveSnapshot`]
-    /// for assertions on the resulting primitive list.
+    /// The newest frame wrapped in a
+    /// [`PrimitiveSnapshot`](crate::snapshot::PrimitiveSnapshot) for assertions
+    /// on its primitive list: the captured frame on the frame loop (pump
+    /// first; a clean slot keeps the last one), or a fresh recording of the
+    /// container on the legacy pump.
     ///
     /// Equivalent to `PrimitiveSnapshot::new(self.render())` — provided
     /// because almost every test that calls `render` immediately wraps
     /// it, and the snapshot's flattening accessors are the usual
     /// vocabulary for primitive-list assertions.
+    ///
+    /// # Panics
+    ///
+    /// On the frame loop, before the first frame.
     pub fn snapshot(&mut self) -> crate::snapshot::PrimitiveSnapshot {
         crate::snapshot::PrimitiveSnapshot::new(self.render())
+    }
+
+    /// Hand the newest captured frame to `inspect` without pumping: the
+    /// primitives, ids, boundary slices and layer tree the render thread
+    /// would get.
+    ///
+    /// # Panics
+    ///
+    /// On the legacy pump (it captures nothing; use [`Self::pump_with`]),
+    /// or before the first frame.
+    pub fn inspect_frame<R>(&self, inspect: impl FnOnce(RecordedPrimitives<'_>) -> R) -> R {
+        assert!(
+            matches!(self.core, Core::Frame(_)),
+            "kui-test: inspect_frame reads the frame loop's captured frame; this harness \
+             was built with legacy_pump()"
+        );
+        inspect(recorded(self.captured()))
     }
 
     /// Register a user WGSL shader against the harness's pixel renderer.
@@ -721,13 +994,19 @@ impl Harness {
 
     /// Render the current frame to an off-screen wgpu texture (using
     /// the software fallback adapter) and return the result as an
-    /// [`image::RgbaImage`].
+    /// [`image::RgbaImage`]. The current frame is the newest captured one
+    /// on the frame loop (pump first), or a fresh recording of the
+    /// container on the legacy pump.
     ///
     /// Lazily initializes a [`crate::pixels::PixelRenderer`] on first
     /// call. The pixel target is sized at
     /// `harness_size × scale_factor` physical pixels.
     ///
     /// Only available with the `pixels` feature.
+    ///
+    /// # Panics
+    ///
+    /// On the frame loop, before the first frame.
     #[cfg(feature = "pixels")]
     pub fn render_to_image(&mut self) -> image::RgbaImage {
         let (image, _) = self.render_to_image_with_timing();
@@ -745,7 +1024,6 @@ impl Harness {
     pub fn render_to_image_with_timing(
         &mut self,
     ) -> (image::RgbaImage, crate::pixels::RenderTiming) {
-        let logical = self.container().size();
         let scale = self.scale_factor;
         // Capture `RecordedPrimitives` so we can thread both the
         // primitive stream AND the boundary-slice annotations through
@@ -755,13 +1033,27 @@ impl Harness {
         // path always wins). Both ADR-002 (B5 raster cache GPU path)
         // and ADR-003 Phase 4 (translate-only snapshot reuse) depend
         // on these annotations.
-        self.frames_rendered += 1;
-        let (primitives, boundary_slices) = {
-            let recorded = self.container_mut().render_recorded();
-            (
-                recorded.primitives().to_vec(),
-                recorded.boundary_slices().to_vec(),
-            )
+        let (logical, primitives, boundary_slices) = match &mut self.core {
+            Core::Legacy(core) => {
+                self.frames_rendered += 1;
+                let logical = core.container.size();
+                let recorded = core.container.render_recorded();
+                (
+                    logical,
+                    recorded.primitives().to_vec(),
+                    recorded.boundary_slices().to_vec(),
+                )
+            }
+            Core::Frame(frame_loop) => {
+                let frame = frame_loop
+                    .frame()
+                    .expect("kui-test: no frame captured yet; pump the harness first");
+                (
+                    frame.viewport,
+                    frame.primitives.clone(),
+                    frame.boundary_slices.clone(),
+                )
+            }
         };
         let registry = &self.shader_registry;
         // Reuse the bundled deterministic `TextSystem` (from
@@ -787,12 +1079,13 @@ impl Harness {
     /// the higher-level helpers in `crate::input` (e.g., `click_at`,
     /// `type_text`). After dispatch the harness automatically pumps until
     /// idle so the next assertion observes the post-event state.
+    ///
+    /// On the frame loop each event takes the window task's `Input` path
+    /// (`HeadlessLoop::input` and its peers): the scheduler sees
+    /// `SchedulerEvent::Input`, and an outcome that needs a frame becomes
+    /// consumed input on the frame step.
     pub fn dispatch(&mut self, event: InputEvent) -> EventOutcome {
-        // Enter the tokio runtime around input dispatch in case the
-        // synthetic event drives a rebuild → unmount path that spawns
-        // cleanup tasks.
-        let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container_mut().handle_input_outcome(event);
+        let outcome = self.dispatch_unpumped(event);
         self.pump_until_idle();
         outcome
     }
@@ -802,28 +1095,68 @@ impl Harness {
     /// each frame the event causes. The KUI v2 A5 oracle uses this to feed
     /// every rendered frame to its damage check.
     pub fn dispatch_unpumped(&mut self, event: InputEvent) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        self.container_mut().handle_input_outcome(event)
+        match &mut self.core {
+            Core::Legacy(core) => {
+                // Enter the tokio runtime around input dispatch in case the
+                // synthetic event drives a rebuild → unmount path that
+                // spawns cleanup tasks.
+                let _runtime_guard = self.runtime.runtime.enter();
+                core.container.handle_input_outcome(event)
+            }
+            Core::Frame(frame_loop) => frame_loop.input(event),
+        }
     }
 
     /// Pointer-signal (wheel / precision-scroll) counterpart to
     /// [`Self::dispatch_unpumped`]: dispatch and run no frame.
     pub fn dispatch_pointer_signal_unpumped(&mut self, event: PointerSignalEvent) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        self.container_mut().handle_pointer_signal_input(event)
+        match &mut self.core {
+            Core::Legacy(core) => {
+                let _runtime_guard = self.runtime.runtime.enter();
+                core.container.handle_pointer_signal_input(event)
+            }
+            Core::Frame(frame_loop) => frame_loop.pointer_signal(event),
+        }
     }
 
-    /// Frames this harness has rendered: one per pump, whichever method
-    /// ran it ([`Self::pump`], [`Self::pump_with`], or the pumps inside
-    /// [`Self::pump_until_idle`] and the dispatching helpers), plus one per
-    /// render of the current frame outside a pump ([`Self::render`],
+    /// Wheel-sequence counterpart to [`Self::dispatch_unpumped`]: dispatch one
+    /// host-classified direct or momentum phase and run no frame.
+    pub fn dispatch_wheel_sequence_unpumped(&mut self, event: WheelSequenceEvent) -> EventOutcome {
+        match &mut self.core {
+            Core::Legacy(core) => {
+                let _runtime_guard = self.runtime.runtime.enter();
+                core.container.handle_wheel_sequence_input(event)
+            }
+            Core::Frame(frame_loop) => frame_loop.wheel_sequence(event),
+        }
+    }
+
+    /// Pointer-gesture counterpart to [`Self::dispatch_unpumped`].
+    fn dispatch_pointer_gesture_unpumped(&mut self, event: PointerGestureEvent) -> EventOutcome {
+        match &mut self.core {
+            Core::Legacy(core) => {
+                let _runtime_guard = self.runtime.runtime.enter();
+                core.container.handle_pointer_gesture_input(event)
+            }
+            Core::Frame(frame_loop) => frame_loop.pointer_gesture(event),
+        }
+    }
+
+    /// Frames published so far on the frame loop (a clean slot publishes
+    /// none). On the legacy pump, frames rendered: one per pump, whichever
+    /// method ran it ([`Self::pump`], [`Self::pump_with`], or the pumps
+    /// inside [`Self::pump_until_idle`] and the dispatching helpers), plus
+    /// one per render of the current frame outside a pump ([`Self::render`],
     /// [`Self::snapshot`], [`Self::render_owned_recording`] and the pixel
     /// renders), each of which records the frame again through the
     /// container. A test that drives every frame itself can compare it with
     /// its own count to prove no helper rendered a frame behind its back.
     #[must_use]
     pub fn frames_rendered(&self) -> u64 {
-        self.frames_rendered
+        match &self.core {
+            Core::Legacy(_) => self.frames_rendered,
+            Core::Frame(frame_loop) => frame_loop.published(),
+        }
     }
 
     /// Dispatch an input event and run exactly ONE frame, instead of
@@ -832,10 +1165,7 @@ impl Harness {
     /// `pump_until_idle` would never converge. The caller drives
     /// subsequent frames explicitly via [`Self::pump`].
     pub fn dispatch_settle_once(&mut self, event: InputEvent) -> EventOutcome {
-        let handle = self.runtime.runtime.handle().clone();
-        let _runtime_guard = handle.enter();
-        let outcome = self.container_mut().handle_input_outcome(event);
-        drop(_runtime_guard);
+        let outcome = self.dispatch_unpumped(event);
         self.pump();
         outcome
     }
@@ -847,10 +1177,7 @@ impl Harness {
         &mut self,
         event: PointerSignalEvent,
     ) -> EventOutcome {
-        let handle = self.runtime.runtime.handle().clone();
-        let _runtime_guard = handle.enter();
-        let outcome = self.container_mut().handle_pointer_signal_input(event);
-        drop(_runtime_guard);
+        let outcome = self.dispatch_pointer_signal_unpumped(event);
         self.pump();
         outcome
     }
@@ -862,10 +1189,7 @@ impl Harness {
         &mut self,
         event: PointerGestureEvent,
     ) -> EventOutcome {
-        let handle = self.runtime.runtime.handle().clone();
-        let _runtime_guard = handle.enter();
-        let outcome = self.container_mut().handle_pointer_gesture_input(event);
-        drop(_runtime_guard);
+        let outcome = self.dispatch_pointer_gesture_unpumped(event);
         self.pump();
         outcome
     }
@@ -877,10 +1201,7 @@ impl Harness {
         &mut self,
         event: WheelSequenceEvent,
     ) -> EventOutcome {
-        let handle = self.runtime.runtime.handle().clone();
-        let _runtime_guard = handle.enter();
-        let outcome = self.container_mut().handle_wheel_sequence_input(event);
-        drop(_runtime_guard);
+        let outcome = self.dispatch_wheel_sequence_unpumped(event);
         self.pump();
         outcome
     }
@@ -891,8 +1212,7 @@ impl Harness {
     /// (e.g., `scroll`). After dispatch the harness automatically pumps
     /// until idle so the next assertion observes the post-event state.
     pub fn dispatch_pointer_signal(&mut self, event: PointerSignalEvent) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container_mut().handle_pointer_signal_input(event);
+        let outcome = self.dispatch_pointer_signal_unpumped(event);
         self.pump_until_idle();
         outcome
     }
@@ -903,8 +1223,7 @@ impl Harness {
     /// `pan_zoom_end`). After dispatch the harness automatically pumps
     /// until idle so the next assertion observes the post-event state.
     pub fn dispatch_pointer_gesture(&mut self, event: PointerGestureEvent) -> EventOutcome {
-        let _runtime_guard = self.runtime.runtime.enter();
-        let outcome = self.container_mut().handle_pointer_gesture_input(event);
+        let outcome = self.dispatch_pointer_gesture_unpumped(event);
         self.pump_until_idle();
         outcome
     }
@@ -1181,7 +1500,8 @@ impl Harness {
         self.container().scheduler().registration_stats()
     }
 
-    /// The lanes that fired in the most recent pump.
+    /// The union of the lanes the most recent pump's frames fired; empty
+    /// after a pump that fired nothing (a clean slot on the frame loop).
     pub fn last_fired_lanes(&self) -> FrameDemand {
         self.last_fired_lanes
     }
@@ -1189,8 +1509,14 @@ impl Harness {
     /// Report `activity` to the frame policy from the next pump on. For
     /// example, `ActivityState { key: false, ..FOREGROUND }` pauses Ambient
     /// registrations, as a background window does.
+    ///
+    /// On the frame loop it is the window task's activity change: a change
+    /// asks for one frame, and an occluded window produces none.
     pub fn set_activity(&mut self, activity: ActivityState) {
         self.activity = activity;
+        if let Core::Frame(frame_loop) = &mut self.core {
+            frame_loop.set_activity(activity);
+        }
     }
 
     /// Advance the virtual animation clock by `dt` and propagate the new
@@ -1204,6 +1530,11 @@ impl Harness {
     /// after every newly-ready task has been polled to its next park
     /// point, so the side effects of those sleeps (atomic stores,
     /// `request_frame` wakes) are observable to the next `pump`.
+    ///
+    /// On the frame loop it moves the loop clock and runs no frame: the next
+    /// pump runs the new instant first, with every link tick it passed
+    /// delivered there, and that frame sets the container's animation time
+    /// from `FrameInfo::now`.
     pub fn advance_time(&mut self, dt: Duration) {
         match &mut self.core {
             Core::Legacy(core) => {
@@ -1211,6 +1542,7 @@ impl Harness {
                 let now = core.fake_clock.now();
                 core.container.set_animation_time(now);
             }
+            Core::Frame(frame_loop) => frame_loop.advance(dt),
         }
         advance_tokio(&self.runtime.runtime, dt);
     }
@@ -1372,10 +1704,15 @@ impl Harness {
         })
     }
 
-    /// Generate the next monotonic synthetic timestamp. Used by the input
+    /// The next synthetic timestamp: the loop clock's reading on the frame
+    /// loop (a window stamps input at receipt), 16 ms after the last one on
+    /// the legacy pump. The tick counts events on both. Used by the input
     /// helpers in `crate::input`.
     pub(crate) fn next_timestamp(&mut self) -> EventTimestamp {
-        self.timestamps.next()
+        match &self.core {
+            Core::Legacy(_) => self.timestamps.next(),
+            Core::Frame(frame_loop) => self.timestamps.next_at(frame_loop.now()),
+        }
     }
 
     /// The window's container: queries and test hooks.
@@ -1383,6 +1720,7 @@ impl Harness {
     pub fn container(&self) -> &ViewContainer {
         match &self.core {
             Core::Legacy(core) => &core.container,
+            Core::Frame(frame_loop) => frame_loop.container(),
         }
     }
 
@@ -1395,6 +1733,7 @@ impl Harness {
     pub fn container_mut(&mut self) -> &mut ViewContainer {
         match &mut self.core {
             Core::Legacy(core) => &mut core.container,
+            Core::Frame(frame_loop) => frame_loop.container_mut(),
         }
     }
 
@@ -1404,6 +1743,7 @@ impl Harness {
     pub fn now(&self) -> Instant {
         match &self.core {
             Core::Legacy(core) => core.fake_clock.now(),
+            Core::Frame(frame_loop) => frame_loop.now(),
         }
     }
 
@@ -1412,15 +1752,6 @@ impl Harness {
     /// L(k) of the next free slot.
     pub fn request_frame(&self, lane: Lane) {
         self.scheduler().request_frame(lane);
-    }
-
-    /// Clone the tokio runtime handle. Used by input helpers that need
-    /// to hold a runtime guard alongside a `&mut` borrow of the
-    /// container — `Handle::enter()` only needs `&self`, so cloning the
-    /// handle once up front lets the dispatch borrow and the runtime
-    /// guard coexist for the duration of the synchronous handler chain.
-    pub(crate) fn runtime_handle(&self) -> tokio::runtime::Handle {
-        self.runtime.runtime.handle().clone()
     }
 }
 

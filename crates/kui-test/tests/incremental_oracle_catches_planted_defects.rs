@@ -461,6 +461,7 @@ fn the_damage_check_sees_a_replayed_colour_the_damage_misses() {
         let mut h = planted_harness(&Observable::new("lebal".to_owned()), &hidden, true);
         let measurer = measurer_of(&h);
         h.pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
+            .expect("the legacy pump renders on every pump")
     };
     let viewport = driven.harness.container_mut().size();
     let measurer = driven.harness.environment().get::<TextMeasurer>().cloned();
@@ -490,6 +491,7 @@ fn the_damage_check_in_the_oracles_pump_fails_on_a_miss() {
         let mut h = planted_harness(&Observable::new("label".to_owned()), &hidden, false);
         let measurer = measurer_of(&h);
         h.pump_with(|recorded| Drawn::from_recorded(recorded, &measurer))
+            .expect("the legacy pump renders on every pump")
     };
     hidden.blue.store(0, Ordering::Relaxed);
     let red_frame = driven
