@@ -439,6 +439,16 @@ const DELETED: &[(&str, &str)] = &[
         "prepare_query_transition",
         "tables TB1: in-memory mailbox worker",
     ),
+    // prewarm plan (V2: PW1-PW4), PR 2: the bound-pipeline tag carries the
+    // public kind and variant.
+    (
+        "GeometryPipelineVariant",
+        "prewarm PW2: kui::render::PipelineVariant",
+    ),
+    (
+        "PipelineKind::Composite",
+        "prewarm PW2: composites name their kind (PipelineKind::BlurComposite, StaticGraphic)",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
