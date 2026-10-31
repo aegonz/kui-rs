@@ -17,9 +17,9 @@
 //! too, up to its closing brace; the production code after it is read. An
 //! out-of-line `#[cfg(test)] mod name;` skips nothing: its file is a unit
 //! test file by name (`tests.rs`, `tests/`) or is read as any other. The
-//! needles are built with `concat!` and the self-tests build their samples
-//! with `format!`, so this file holds no needle and needs no exclusion of
-//! its own.
+//! needles and the self-tests' samples are built with `concat!` or
+//! `format!`, so this file holds no needle and needs no exclusion of its
+//! own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -145,16 +145,25 @@ fn frames_are_opened_only_by_the_frame_step() {
 
 #[test]
 fn needles_match_the_calls_and_nothing_near_them() {
-    let fire = format!("        let fired = scheduler{FIRE}&info, &self.activity);");
+    // Each call is written out in two fragments, apart from the needle it
+    // is checked against, so a wrong needle fails here.
+    let fire = concat!(
+        "        let fired = scheduler.fi",
+        "re(&info, &self.activity);"
+    );
     assert!(fire.contains(FIRE));
-    let split = format!("        let fired = harness.scheduler(){FIRE}");
+    let split = concat!("        let fired = harness.scheduler().fi", "re(");
     assert!(
         split.contains(FIRE),
         "a call that breaks the line still matches"
     );
     assert!(!"self.harness.fire_deadline(at);".contains(FIRE));
-    let screenshot =
-        format!("let snap = self.step.container.{RENDER_OWNED_SNAPSHOT}_reusing(None);");
+    let clock = concat!("        self.container.set_animation", "_time(info.now);");
+    assert!(clock.contains(SET_ANIMATION_TIME));
+    let screenshot = concat!(
+        "let snap = self.step.container.render_owned",
+        "_snapshot_reusing(None);"
+    );
     assert!(screenshot.contains(RENDER_OWNED_SNAPSHOT));
     assert!(
         !"    pub fn set_animation_time(&mut self, animation_time: Instant) {"
