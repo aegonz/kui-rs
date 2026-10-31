@@ -15,6 +15,18 @@ thread of its own (`kui-ui-<window id>`) that enters the runtime, so a view can
 still `tokio::spawn` or read `Handle::current()`; the loop itself never awaits,
 and an app task never delays a frame by holding a worker.
 
+## An app with its own runtime
+
+An app that already runs a tokio runtime hands it to KUI instead of letting KUI
+build a second one: under a multi-thread `#[tokio::main]`, call
+`App::new().with_tokio_handle(tokio::runtime::Handle::current())` before
+`run()`. KUI's tasks and every `RuntimeContext` then use the app's runtime. At
+exit KUI drains its own supervised tasks and never stops the app's runtime. A
+current-thread runtime is refused, and so is `App::run` inside a tokio runtime
+without `with_tokio_handle`; both panic with a message that says why. The
+runtime needs its time driver (`#[tokio::main]` and `Builder::enable_all` turn
+it on), because KUI's exit waits on a tokio timer.
+
 ## App-wide services
 
 Create long-lived services with `App::env_with_runtime_context`. The service
