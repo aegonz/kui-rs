@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use kui::LatencyProfile;
 use kui_perf_schema::{
-    AppReport, CaptureIdentity, Distribution, FrameTimingsSection, Metric, write_json_atomic,
+    AllocatorMode, AppReport, CaptureIdentity, Distribution, FrameTimingsSection, Metric,
+    write_json_atomic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::weights::ReplicaWeights;
 /// Version of [`CanaryRunReport`] and [`ColdTierReport`].
 ///
 /// 4: `ColdSample` carries four compile and scan counts and `ColdTierReport` their maxima.
-pub const CANARY_REPORT_VERSION: u32 = 4;
+/// 5: `ClassSection` carries allocations per frame and `ReplicaReadings` the B scenes' workload.
+pub const CANARY_REPORT_VERSION: u32 = 5;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -38,6 +40,10 @@ pub struct ClassSection {
     pub gpu_busy_ns: Metric<Distribution>,
     /// Primitives per frame.
     pub primitives: Metric<Distribution>,
+    /// Allocations per frame (T1; T2 and T3 do not count them per class).
+    pub allocs: Metric<Distribution>,
+    /// Bytes allocated per frame.
+    pub alloc_bytes: Metric<Distribution>,
 }
 
 impl ClassSection {
@@ -56,6 +62,8 @@ impl ClassSection {
             ("render_cpu_ns", &self.render_cpu_ns),
             ("gpu_busy_ns", &self.gpu_busy_ns),
             ("primitives", &self.primitives),
+            ("allocs", &self.allocs),
+            ("alloc_bytes", &self.alloc_bytes),
         ] {
             metric.validate_distribution(CANARY_REPORT_DOCUMENT, field, None)?;
         }
@@ -178,8 +186,20 @@ impl CanaryRunReport {
         if let Metric::Measured(app) = &self.app {
             app.validate()?;
         }
+        // Another allocator leaves the counters at zero, which would read as
+        // frames that allocated nothing.
+        let counting = matches!(
+            &self.app,
+            Metric::Measured(app) if app.instrumentation.allocator == AllocatorMode::Counting
+        );
         for class in &self.classes {
             class.validate()?;
+            let allocations = class.allocs.is_measured() || class.alloc_bytes.is_measured();
+            ensure!(
+                counting || !allocations,
+                "{CANARY_REPORT_DOCUMENT}: class {} allocations need the counting allocator",
+                class.class.name()
+            );
         }
         match (self.tier, &self.windowed) {
             (Tier::T3, Metric::Measured(extras)) => {
@@ -416,9 +436,21 @@ mod tests {
                 render_cpu_ns: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
                 gpu_busy_ns: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
                 primitives: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+                allocs: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+                alloc_bytes: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
             }],
             windowed: Metric::NotCaptured(NotCapturedReason::OffscreenDriver),
         }
+    }
+
+    /// `t1_report` as a process with the counting allocator writes it.
+    fn counting_t1_report() -> CanaryRunReport {
+        let mut report = t1_report();
+        let Metric::Measured(app) = &mut report.app else {
+            unreachable!("t1_report carries its app report");
+        };
+        app.instrumentation.allocator = AllocatorMode::Counting;
+        report
     }
 
     #[test]
@@ -448,6 +480,64 @@ mod tests {
         let mut report = t1_report();
         report.classes[0].frames = 0;
         assert!(report.validate().is_err());
+    }
+
+    #[test]
+    fn a_class_carries_its_allocations() {
+        let mut report = counting_t1_report();
+        report.classes[0].allocs = crate::t1::distribution(&[0, 4, 9]);
+        let json = serde_json::to_value(&report).expect("serialize");
+        assert_eq!(json["classes"][0]["allocs"]["measured"]["max"], 9);
+        assert_eq!(
+            json["classes"][0]["alloc_bytes"]["not_captured"],
+            "driver_lacks_measurement"
+        );
+        assert_eq!(
+            parse_canary_report(&json.to_string()).expect("parse"),
+            report
+        );
+    }
+
+    #[test]
+    fn a_malformed_allocation_distribution_is_rejected() {
+        for field in ["allocs", "alloc_bytes"] {
+            let mut report = counting_t1_report();
+            let empty = Metric::Measured(Distribution {
+                samples: 0,
+                p50: 0,
+                p95: 0,
+                p99: 0,
+                max: 0,
+                mean: 0,
+            });
+            if field == "allocs" {
+                report.classes[0].allocs = empty;
+            } else {
+                report.classes[0].alloc_bytes = empty;
+            }
+            let error = report.validate().expect_err(field);
+            assert!(error.to_string().contains(field), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn class_allocations_need_the_counting_allocator() {
+        let mut report = counting_t1_report();
+        report.classes[0].alloc_bytes = crate::t1::distribution(&[64]);
+        report
+            .validate()
+            .expect("a counting process measures allocations");
+        let Metric::Measured(app) = &mut report.app else {
+            unreachable!("t1_report carries its app report");
+        };
+        app.instrumentation.allocator = AllocatorMode::NotCounting;
+        let error = report
+            .validate()
+            .expect_err("zeros from an allocator that does not count");
+        assert!(
+            error.to_string().contains("counting allocator"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -530,5 +620,10 @@ mod tests {
     #[test]
     fn cold_samples_carry_counts_from_report_version_4() {
         const { assert!(CANARY_REPORT_VERSION >= 4) };
+    }
+
+    #[test]
+    fn workload_readings_are_report_version_5() {
+        const { assert!(CANARY_REPORT_VERSION >= 5) };
     }
 }

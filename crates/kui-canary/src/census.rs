@@ -1,6 +1,7 @@
 //! Element-tree census: counts and typed lookups over a mounted tree.
 
 use kui::component::AnyElement;
+use kui::interaction::ElementId;
 use kui::layout::Rect;
 use kui_test::Harness;
 
@@ -51,6 +52,30 @@ pub fn bounds_of_first<E: 'static>(harness: &mut Harness) -> Option<Rect> {
     harness.bounds_of(id)
 }
 
+/// Window-space bounds of every element of type `E`, in pre-order.
+pub fn bounds_of_all<E: 'static>(harness: &mut Harness) -> Vec<Rect> {
+    let ids = {
+        let Some(root) = harness.container_mut().reconciler().root() else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        collect_ids::<E>(root, &mut ids);
+        ids
+    };
+    ids.into_iter()
+        .filter_map(|id| harness.bounds_of(id))
+        .collect()
+}
+
+fn collect_ids<E: 'static>(element: &dyn AnyElement, ids: &mut Vec<ElementId>) {
+    if element.as_any().is::<E>() {
+        ids.push(element.element_id());
+    }
+    for child in element.children() {
+        collect_ids::<E>(child.as_element(), ids);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kui::component::primitives::CanvasElement;
@@ -85,5 +110,19 @@ mod tests {
         assert!(contains::<CanvasElement>(&mut harness));
         let bounds = bounds_of_first::<CanvasElement>(&mut harness).expect("canvas bounds");
         assert!((bounds.size.height - 100.0).abs() < 0.5, "{bounds:?}");
+    }
+
+    #[test]
+    fn finds_the_bounds_of_every_typed_element() {
+        let mut harness = Harness::builder().size(400.0, 300.0).build(|| {
+            Box::new(VStack::new((
+                CanvasView::new(|_, _| {}).fill_width().frame_height(100.0),
+                CanvasView::new(|_, _| {}).fill_width().frame_height(60.0),
+            )))
+        });
+        harness.pump_until_idle();
+        let bounds = bounds_of_all::<CanvasElement>(&mut harness);
+        assert_eq!(bounds.len(), 2);
+        assert!((bounds[1].size.height - 60.0).abs() < 0.5, "{bounds:?}");
     }
 }

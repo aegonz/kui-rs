@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::census::harness_element_count;
+use crate::workload::WorkloadReadings;
 
 /// Structural readings of a replica (K-replica, K-reproduce).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -27,6 +28,8 @@ pub struct ReplicaReadings {
     pub relayout_frames: u64,
     /// RS-07's table readings (AT-05, AT-06); not captured elsewhere.
     pub table: Metric<TableReadings>,
+    /// The B scenes' workload readings; not captured elsewhere.
+    pub workload: Metric<WorkloadReadings>,
 }
 
 impl ReplicaReadings {
@@ -38,6 +41,7 @@ impl ReplicaReadings {
             full_relayout_passes: Metric::NotCaptured(reason),
             relayout_frames: 0,
             table: Metric::NotCaptured(reason),
+            workload: Metric::NotCaptured(reason),
         }
     }
 }
@@ -105,6 +109,8 @@ impl HarnessProbe {
         state.readings.boundary_sections = Metric::Measured(sections);
         // A table scene replaces this with its own readings.
         state.readings.table = Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
+        // A B scene replaces this with its own readings.
+        state.readings.workload = Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
     }
 
     /// Call first in `Scene::drive_input`: frames before `frame` are complete.
@@ -208,6 +214,7 @@ mod tests {
         let readings = HarnessProbe::new(10).readings();
         assert!(!readings.element_count.is_measured());
         assert!(!readings.table.is_measured());
+        assert!(!readings.workload.is_measured());
         assert_eq!(readings.relayout_frames, 0);
     }
 
@@ -219,6 +226,10 @@ mod tests {
         probe.after_warmup(&mut harness);
         assert_eq!(
             probe.readings().table,
+            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+        );
+        assert_eq!(
+            probe.readings().workload,
             Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
         );
     }
