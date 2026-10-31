@@ -756,6 +756,8 @@ impl HeadlessLoop {
             at: now,
             period: produce.info.period,
             published: matches!(outcome, StepOutcome::Published { .. }),
+            deferrals_total: self.step.deferrals_total(),
+            stalled_deferrals: self.step.stalled_deferrals(),
         });
         if let StepOutcome::Published { frame_id, ui } = outcome {
             let budgets = self.scheduler.budgets();

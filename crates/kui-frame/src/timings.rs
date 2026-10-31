@@ -87,8 +87,9 @@ pub enum FrameStage {
     Rebuilt = 1,
     /// UI: layout plus cursor, focus and scene sync finished.
     LaidOut = 2,
-    /// UI: the accessibility update was built and sent, or skipped by its
-    /// gate.
+    /// Kept for the record layout. Since FW1' accessibility is built after
+    /// publish, off the frame's path, so the step stamps this at `LaidOut`:
+    /// `a11y_ns` reads 0 and `record_ns` still spans the record.
     A11yDone = 3,
     /// UI: primitives recorded into the snapshot.
     Recorded = 4,
@@ -257,6 +258,10 @@ pub struct FrameTimings {
     /// precedes its `Published` stamp: [`Self::handoff_ns`] reads 0, and
     /// [`Self::render_cpu_ns`] starts before the frame was published.
     pub swapped_after_acquire: bool,
+    /// Work items this frame's rebuild and layout deferred to a later frame
+    /// (FW1'). Accessibility, built after publish, is not counted here; the
+    /// window's running total is `FrameStep::deferrals_total` in kui.
+    pub deferred_items: u32,
     /// Main-pass GPU timing, amended frames later (`gpu-timing`). Frames are
     /// sampled, with at most one timed frame in flight: 1 frame in 2 is
     /// timed when frames are paced, roughly 1 in 3 when a swapchain bounds

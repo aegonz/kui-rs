@@ -1018,6 +1018,8 @@ impl WindowTask {
                     at: now,
                     period: produce.info.period,
                     published: published.is_some(),
+                    deferrals_total: self.step.deferrals_total(),
+                    stalled_deferrals: self.step.stalled_deferrals(),
                 },
                 published,
             );

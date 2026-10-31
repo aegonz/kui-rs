@@ -61,6 +61,11 @@ pub struct ProducedFrame {
     pub period: Duration,
     /// `false` for a clean step.
     pub published: bool,
+    /// The window's `FrameStep::deferrals_total` after this step (FW1').
+    pub deferrals_total: u64,
+    /// The window's `FrameStep::stalled_deferrals` after this step (FW1'
+    /// decision 19).
+    pub stalled_deferrals: u64,
 }
 
 /// A frame the counting presenter received.
