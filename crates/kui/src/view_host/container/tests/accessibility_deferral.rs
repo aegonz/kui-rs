@@ -304,7 +304,15 @@ fn an_inactive_adapter_drops_what_is_left_and_activation_sends_a_whole_tree() {
     assert!(!container.accessibility_continuation_pending());
     let AccessibilityEmit { update, deferred } = container.accessibility_update(false, spent());
     assert!(update.is_none() && !deferred);
+    assert!(
+        container.a11y_pending.is_empty() && container.a11y_sent.is_empty(),
+        "an inactive adapter holds nothing and is owed nothing"
+    );
     latch.store(true, Ordering::Release);
+    assert!(
+        !container.accessibility_continuation_pending(),
+        "the next adapter is owed a whole tree, not what the last one was"
+    );
     let AccessibilityEmit { update, deferred } = container.accessibility_update(false, spent());
     assert!(!deferred);
     assert_eq!(
