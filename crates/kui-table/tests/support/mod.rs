@@ -843,6 +843,15 @@ pub struct InMemorySourceFixture {
 
 impl InMemorySourceFixture {
     pub fn new(rows: u64, columns: u64) -> Self {
+        Self::build(rows, columns, false)
+    }
+
+    /// A fixture whose data worker runs only in [`Self::upsert_inline`].
+    pub fn new_paused(rows: u64, columns: u64) -> Self {
+        Self::build(rows, columns, true)
+    }
+
+    fn build(rows: u64, columns: u64, paused: bool) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -852,10 +861,15 @@ impl InMemorySourceFixture {
         let materialized_rows = (0..rows)
             .map(|ordinal| (TestRowKey::new(ordinal), TestRow { ordinal }))
             .collect();
-        let data = Arc::new(
+        let data = if paused {
+            InMemoryTableDataSource::new_with_paused_worker(
+                runtime_context.clone(),
+                materialized_rows,
+            )
+        } else {
             InMemoryTableDataSource::new(runtime_context.clone(), materialized_rows)
-                .expect("fixture rows must be valid"),
-        );
+        };
+        let data = Arc::new(data.expect("fixture rows must be valid"));
         let controls = data.controls();
         let descriptors = (0..columns)
             .map(|column| {
@@ -919,6 +933,20 @@ impl InMemorySourceFixture {
             .controls
             .request_filter(token, Some(Arc::new(predicate) as InMemoryFilter<TestRow>));
         self.settle(token, &receipt);
+    }
+
+    /// Upsert `rows` and run the paused worker's job on this thread, so the
+    /// table's listener has the change when this returns.
+    pub fn upsert_inline(&self, rows: impl IntoIterator<Item = (TestRowKey, TestRow)>) {
+        let receipt = self.data.upsert(self.next_token(), rows);
+        self.data.drain_worker_inline();
+        assert_eq!(
+            receipt
+                .completion()
+                .expect("the in-memory source accepts this intent")
+                .state(),
+            IntentState::Committed
+        );
     }
 
     pub fn request_page_and_wait(&self, index: u64, size: NonZeroU64) {

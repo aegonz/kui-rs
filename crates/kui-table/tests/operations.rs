@@ -19,8 +19,8 @@ use kui_table::{
     TableLoadState, TableStyle,
 };
 
-use support::TableHarnessExt;
 use support::operations::{OperationFixture, ReceiptBehavior};
+use support::{InMemorySourceFixture, TableHarnessExt, TestRow, TestRowKey};
 
 fn find_table(element: &dyn AnyElement) -> Option<&TableElement> {
     if let Some(table) = element.as_any().downcast_ref::<TableElement>() {
@@ -1004,4 +1004,23 @@ fn body_cell_layouts_follow_realized_body_cells() {
     harness.pump();
     let scrolled = harness.table_diagnostics();
     assert!(scrolled.body_cell_layouts > settled.body_cell_layouts);
+}
+
+#[test]
+fn one_upsert_reconciles_only_its_cells() {
+    // The dimensions of `body_cell_layouts_follow_realized_body_cells`: 200
+    // rows of 6 columns at 320x180, so row 2 and four columns are realized.
+    let fixture = InMemorySourceFixture::new_paused(200, 6);
+    let mut harness = fixture.harness(Size::new(320.0, 180.0));
+    harness.pump();
+    let before = harness.table_diagnostics();
+    fixture.upsert_inline([(TestRowKey::new(2), TestRow { ordinal: 1_002 })]);
+    harness.pump();
+    let after = harness.table_diagnostics();
+    let reconciled = after.reconciled_body_cells - before.reconciled_body_cells;
+    assert!(
+        (1..=6).contains(&reconciled),
+        "a one-row upsert reconciles at most that row's cells: {reconciled}"
+    );
+    assert_eq!(after.full_window_resets, before.full_window_resets);
 }
