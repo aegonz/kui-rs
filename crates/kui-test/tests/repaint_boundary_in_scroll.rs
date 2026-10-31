@@ -56,6 +56,22 @@ fn settled_harness() -> Harness {
     h
 }
 
+/// Run a quiet frame, one a window draws when something outside the tree
+/// asks for it, and check that it is a new frame: a slot that publishes
+/// nothing leaves the last frame captured, so every later read would look
+/// at that frame again.
+#[track_caller]
+fn quiet_frame(h: &mut Harness, label: &str) {
+    let published = h.frames_rendered();
+    h.request_frame(Lane::Paint);
+    h.pump();
+    assert_eq!(
+        h.frames_rendered(),
+        published + 1,
+        "{label}: the quiet frame must be a new frame, not the last one read again",
+    );
+}
+
 /// World-space bounds of every red leaf rect, recursing through clip
 /// groups. The boundary row is the only red content in the fixture.
 fn red_rect_origins(primitives: &[Primitive]) -> Vec<(f32, f32)> {
@@ -105,8 +121,7 @@ fn boundary_inside_scroll_view_records_a_slice() {
 fn quiet_frame_inside_scroll_view_hits_the_boundary_cache() {
     let mut h = settled_harness();
     // A quiet frame: nothing changed since the capture.
-    h.request_frame(Lane::Paint);
-    h.pump();
+    quiet_frame(&mut h, "quiet frame");
 
     let (_prims, _ids, slices) = h.render_owned_recording();
     assert!(
@@ -128,11 +143,9 @@ fn quiet_frame_inside_scroll_view_hits_the_boundary_cache() {
 fn quiet_frame_cache_hit_slice_produces_zero_damage() {
     let mut h = settled_harness();
 
-    h.request_frame(Lane::Paint);
-    h.pump();
+    quiet_frame(&mut h, "first quiet frame");
     let (prims_a, ids_a, slices_a) = h.render_owned_recording();
-    h.request_frame(Lane::Paint);
-    h.pump();
+    quiet_frame(&mut h, "second quiet frame");
     let (prims_b, ids_b, slices_b) = h.render_owned_recording();
     assert!(
         slices_b.iter().all(|slice| slice.cache_hit),
@@ -166,7 +179,6 @@ mod pixel_pins {
     use kui::component::primitives::RectView;
     use kui::component::{AnyView, LayoutModifiers, VisualModifiers};
     use kui::composites::ScrollView;
-    use kui::frame::Lane;
     use kui::style::Color;
     use kui_test::Harness;
 
@@ -206,19 +218,39 @@ mod pixel_pins {
                     .frame_size(WINDOW, SCROLL_VIEWPORT_H),
                 )
             });
-        h.pump_until_idle();
 
         // Frame 1: cache-miss capture. Frame 2: framework cache hit,
         // GPU snapshot (tessellate + mirror into retained slots).
         // Frame 3: framework cache hit, GPU replay from retained slots
         // (scissor comes from the slice wrapper's clip).
-        // The settle's frame is frame 1; frames 2 and 3 are quiet frames.
-        let labels = ["cache-miss capture", "GPU snapshot", "GPU slot replay"];
-        for (frame, label) in labels.into_iter().enumerate() {
+        // Frame 1 is the harness's first frame, which captures the
+        // boundary: a settled harness has already replayed that capture.
+        // Frames 2 and 3 are the next two frames, each asked for as a quiet
+        // frame. `render_to_image` draws the captured frame, so each frame's
+        // cache state is checked before its pixels.
+        h.pump();
+        assert_eq!(
+            h.frames_rendered(),
+            1,
+            "cache-miss capture: the harness's first slot must publish its first frame",
+        );
+        let frames = [
+            ("cache-miss capture", false),
+            ("GPU snapshot", true),
+            ("GPU slot replay", true),
+        ];
+        for (frame, (label, cache_hit)) in frames.into_iter().enumerate() {
             if frame > 0 {
-                h.request_frame(Lane::Paint);
-                h.pump();
+                super::quiet_frame(&mut h, label);
             }
+            let in_cache_state = h.inspect_frame(|recorded| {
+                let slices = recorded.boundary_slices();
+                !slices.is_empty() && slices.iter().all(|slice| slice.cache_hit == cache_hit)
+            });
+            assert!(
+                in_cache_state,
+                "{label}: the frame must record the boundary's slice with cache_hit = {cache_hit}",
+            );
             let img = h.render_to_image();
             let (min_y, max_y) = red_row_span(&img)
                 .unwrap_or_else(|| panic!("{label}: the red boundary row must be visible"));
