@@ -126,10 +126,7 @@ fn a_scrollbar_holds_a_session(h: &mut Harness) -> bool {
                 .iter()
                 .any(|child| holds(child.as_element()))
     }
-    h.container_mut()
-        .reconciler()
-        .root()
-        .is_some_and(|root| holds(root))
+    h.container_mut().reconciler().root().is_some_and(holds)
 }
 
 /// The settled frame of `h` against a fresh build with the same rows and
