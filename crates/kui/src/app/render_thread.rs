@@ -23,7 +23,7 @@ use wgpu::PresentMode;
 use crate::damage::FullDamageReason;
 use crate::graphics::{CompositeCheck, Compositor, SurfaceFrameOutcome, SurfaceFrameStatus};
 use crate::layout::Size;
-use crate::render::FrameSnapshot;
+use crate::render::{FrameSnapshot, RenderDeferrals};
 
 use super::frame_mailbox::{FrameMailbox, SurfaceRiders};
 use super::wake::{WakeReason, WakeSlot};
@@ -248,6 +248,13 @@ pub(crate) trait PresentFrame {
     /// for the newer frame.
     fn retire_checked(&mut self, _snapshot: &FrameSnapshot) {}
 
+    /// Take what the renderer deferred in the frame just submitted (FW2').
+    /// The render loop calls it for a submitted frame only. Test presenters
+    /// defer nothing unless scripted to.
+    fn take_render_deferrals(&mut self) -> RenderDeferrals {
+        RenderDeferrals::default()
+    }
+
     /// Present one checked snapshot, returning the surface frame status.
     /// After an `Identical` check it must skip without an acquire.
     ///
@@ -383,6 +390,10 @@ impl PresentFrame for Compositor {
         Compositor::retire_checked(self, snapshot);
     }
 
+    fn take_render_deferrals(&mut self) -> RenderDeferrals {
+        Compositor::take_render_deferrals(self)
+    }
+
     fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
         present_checked(self, snapshot)
     }
@@ -431,6 +442,13 @@ impl PresentFrame for Compositor {
 /// present call returned, a lower bound on when the frame is shown. No
 /// store wakes the window task, which reads the costs when it next
 /// publishes and the feedback at the top of its next iteration.
+///
+/// A returned present also takes the render work its renderer deferred
+/// (FW2', [`PresentFrame::take_render_deferrals`]). Work that can never
+/// fit r(T) is counted on `wake` before the presented store
+/// ([`WakeSlot::note_deferral_suppressed`]) and re-arms nothing. Work that
+/// fits a later frame, whose region the compositor left in the damage,
+/// signals `WakeReason::DEFERRED` after the store (ADR-047 rule 2).
 ///
 /// Each iteration waits for a publication and applies its pending surface
 /// riders (present mode, then resize). It then takes the newest publication
@@ -559,6 +577,13 @@ fn render_loop_with_clock(
 
         match outcome.status() {
             SurfaceFrameStatus::Submitted => {
+                // FW2': what the renderer deferred in this frame. Work that
+                // can never fit r(T) is counted before the presented store
+                // below, so a reader that saw the store sees the count.
+                let deferrals = presenter.take_render_deferrals();
+                if deferrals.never_fits() > 0 {
+                    wake.note_deferral_suppressed();
+                }
                 let present_returned_at = outcome.present_returned_at();
                 // A rider still on the snapshot survived the late-rider
                 // rounds: its check applied it, a configure. On a frame
@@ -597,6 +622,14 @@ fn render_loop_with_clock(
                         at,
                         exact: false,
                     });
+                }
+                // FW2', ADR-047 rule 2: work that fits a later frame re-arms
+                // one. Its region is in the compositor's damage already
+                // (`damage_after_submit`); the window task requests Paint.
+                // Signalled after the store, so the loop that takes the bit
+                // has the feedback too.
+                if deferrals.fitting() > 0 {
+                    wake.signal(WakeReason::DEFERRED);
                 }
                 #[cfg(feature = "metrics")]
                 {
@@ -4069,5 +4102,102 @@ mod tests {
         let wake = WakeSlot::new();
         paint_request(&wake).request();
         assert_eq!(wake.take(), WakeReason::PAINT);
+    }
+
+    /// Scripted presenter for FW2': pops one status and the render work
+    /// that frame deferred per dequeued frame.
+    struct DeferringPresenter {
+        script: std::vec::IntoIter<(SurfaceFrameStatus, RenderDeferrals)>,
+        pending: RenderDeferrals,
+        consumed_tx: std_mpsc::Sender<u64>,
+    }
+
+    impl PresentFrame for DeferringPresenter {
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            let (status, deferrals) = self.script.next().expect("present script exhausted");
+            self.pending = deferrals;
+            self.consumed_tx
+                .send(snapshot.frame_id)
+                .expect("test receiver alive");
+            SurfaceFrameOutcome::for_test(status)
+        }
+
+        fn take_render_deferrals(&mut self) -> RenderDeferrals {
+            std::mem::take(&mut self.pending)
+        }
+    }
+
+    /// Run `render_loop` over one frame that ends in `status` after
+    /// deferring `deferrals`, and return the window's wake slot once the
+    /// loop has stopped.
+    fn wake_after_deferring(
+        status: SurfaceFrameStatus,
+        deferrals: RenderDeferrals,
+    ) -> Arc<crate::app::wake::WakeSlot> {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let wake = crate::app::wake::WakeSlot::new();
+        let (consumed_tx, consumed_rx) = std_mpsc::channel();
+        let presenter = DeferringPresenter {
+            script: vec![(status, deferrals)].into_iter(),
+            pending: RenderDeferrals::default(),
+            consumed_tx,
+        };
+        let consumer = Arc::clone(&mailbox);
+        let loop_wake = Arc::clone(&wake);
+        let handle = std::thread::spawn(move || {
+            render_loop(presenter, &consumer, &loop_wake, &RenderTimings::default());
+        });
+        publish(&mailbox, snapshot(1));
+        consumed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("render loop must consume the published frame");
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        wake
+    }
+
+    fn deferring(fitting: bool, never_fits: bool) -> RenderDeferrals {
+        let mut deferrals = RenderDeferrals::default();
+        let region = crate::layout::Rect::from_xywh(0.0, 0.0, 8.0, 8.0);
+        if fitting {
+            deferrals.defer(region, false);
+        }
+        if never_fits {
+            deferrals.defer(region, true);
+        }
+        deferrals
+    }
+
+    #[test]
+    fn fitting_render_work_signals_deferred() {
+        let wake = wake_after_deferring(SurfaceFrameStatus::Submitted, deferring(true, false));
+        assert!(wake.take().contains(WakeReason::DEFERRED));
+        assert_eq!(wake.deferrals_suppressed(), 0);
+    }
+
+    #[test]
+    fn render_work_that_never_fits_is_counted_and_not_rearmed() {
+        let wake = wake_after_deferring(SurfaceFrameStatus::Submitted, deferring(false, true));
+        assert!(!wake.take().contains(WakeReason::DEFERRED));
+        assert_eq!(wake.deferrals_suppressed(), 1);
+    }
+
+    #[test]
+    fn a_frame_with_both_rearms_the_fitting_work_and_counts_the_rest() {
+        let wake = wake_after_deferring(SurfaceFrameStatus::Submitted, deferring(true, true));
+        assert!(wake.take().contains(WakeReason::DEFERRED));
+        assert_eq!(wake.deferrals_suppressed(), 1);
+    }
+
+    #[test]
+    fn a_skipped_frame_defers_nothing() {
+        let wake = wake_after_deferring(
+            SurfaceFrameStatus::Skipped(kui_frame::SlotOutcome::SurfaceLost),
+            deferring(true, true),
+        );
+        let reasons = wake.take();
+        assert!(reasons.contains(WakeReason::RETRY));
+        assert!(!reasons.contains(WakeReason::DEFERRED));
+        assert_eq!(wake.deferrals_suppressed(), 0);
     }
 }

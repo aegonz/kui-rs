@@ -116,6 +116,12 @@ impl WakeReason {
     /// window closed (`UiThreads::release`) or the app is exiting. Once
     /// signalled it stays set.
     pub const SHUTDOWN: Self = Self(1 << 11);
+    /// The render thread submitted a frame whose renderer deferred render
+    /// work that fits a later frame, and left the work's region in the
+    /// window's damage (FW2'). The window task requests a Paint frame for
+    /// it. A frame bit: [`WakeSlot::take`] returns it. Work that can never
+    /// fit is not signalled; [`WakeSlot::deferrals_suppressed`] counts it.
+    pub const DEFERRED: Self = Self(1 << 12);
 
     /// The reason bit of `lane`.
     pub const fn from_lane(lane: Lane) -> Self {
@@ -370,6 +376,9 @@ pub struct WakeSlot {
     /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
     /// ns.
     gpu_cost_ns: AtomicU64,
+    /// Submitted frames whose renderer deferred work that can never fit the
+    /// render-stage budget (FW2'). Counted, never re-armed.
+    deferrals_suppressed: AtomicU64,
     /// Signals that set a new bit (each unparks the waiter), for tests.
     #[cfg(test)]
     notifies: std::sync::atomic::AtomicUsize,
@@ -396,6 +405,7 @@ impl WakeSlot {
             presented: PresentedCell::new(),
             render_cost_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
+            deferrals_suppressed: AtomicU64::new(0),
             #[cfg(test)]
             notifies: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -606,6 +616,20 @@ impl WakeSlot {
                 .clamp(1, GPU_COST_STALE - 1),
         };
         self.gpu_cost_ns.store(encoded, Ordering::Relaxed);
+    }
+
+    /// Count a submitted frame whose renderer deferred work that can never
+    /// fit the render-stage budget r(T) (FW2'). Re-arming it would produce a
+    /// frame per slot that defers it again, so it wakes nothing.
+    pub(crate) fn note_deferral_suppressed(&self) {
+        self.deferrals_suppressed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Submitted frames so far whose renderer deferred work that can never
+    /// fit (FW2'). The render thread counts each before it stores the
+    /// frame's presented feedback.
+    pub fn deferrals_suppressed(&self) -> u64 {
+        self.deferrals_suppressed.load(Ordering::Relaxed)
     }
 
     /// The last [`Self::note_gpu_cost`].
@@ -1286,6 +1310,7 @@ mod tests {
             WakeReason::EVENT,
             WakeReason::DEVTOOLS,
             WakeReason::SHUTDOWN,
+            WakeReason::DEFERRED,
         ];
         for (index, a) in all.iter().enumerate() {
             assert_eq!(a.0 & (1 << 31), 0, "{a:?} takes the reserved bit 31");
@@ -1297,6 +1322,7 @@ mod tests {
             WakeReason::EVENT,
             WakeReason::DEVTOOLS,
             WakeReason::SHUTDOWN,
+            WakeReason::DEFERRED,
         ] {
             assert!(bit.lanes().is_empty(), "{bit:?} requests no lane");
         }
@@ -1332,5 +1358,29 @@ mod tests {
             "the last sender's drop signals EVENT"
         );
         assert!(receiver.try_recv().is_ok());
+    }
+
+    /// FW2': `DEFERRED` is a frame bit. `take` returns it, and
+    /// `take_channels` neither returns nor clears it.
+    #[test]
+    fn deferred_is_a_frame_bit_that_take_returns() {
+        assert_eq!(WakeReason::DEFERRED.0 & CHANNEL_BITS, 0);
+        let slot = WakeSlot::new();
+        slot.signal(WakeReason::DEFERRED);
+        assert!(slot.take_channels().is_empty());
+        assert!(slot.take().contains(WakeReason::DEFERRED));
+        assert!(slot.take().is_empty());
+    }
+
+    /// FW2': the render thread's count of submitted frames that deferred
+    /// work which can never fit.
+    #[test]
+    fn deferrals_suppressed_counts_each_note() {
+        let slot = WakeSlot::new();
+        assert_eq!(slot.deferrals_suppressed(), 0);
+        slot.note_deferral_suppressed();
+        slot.note_deferral_suppressed();
+        assert_eq!(slot.deferrals_suppressed(), 2);
+        assert!(slot.take().is_empty(), "a suppression wakes nothing");
     }
 }

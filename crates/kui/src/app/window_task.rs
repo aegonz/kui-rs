@@ -890,6 +890,9 @@ impl WindowTask {
                 reasons.contains(WakeReason::DEADLINE),
                 reasons.contains(WakeReason::RETRY),
             );
+            if reasons.contains(WakeReason::DEFERRED) {
+                probe.deferred_wake();
+            }
         }
         // A lane is not in this list. A request that wakes the window
         // resumes a parked destructor chain where it is made
@@ -902,6 +905,7 @@ impl WindowTask {
         if reasons.contains(WakeReason::LINK)
             || reasons.contains(WakeReason::DEADLINE)
             || reasons.contains(WakeReason::RETRY)
+            || reasons.contains(WakeReason::DEFERRED)
         {
             self.step.container.scheduler().resume_reclaim();
         }
@@ -940,6 +944,15 @@ impl WindowTask {
             // drop the retry the failure owes.
             self.observe_presented();
             self.retry.fail(now, self.scheduler.config().period);
+        }
+        // FW2', ADR-047 rule 2: the renderer deferred render work that fits
+        // a later frame, and its region is in the compositor's damage. A
+        // Paint frame records the unchanged tree, and its present draws the
+        // region. The scheduler serves the request in the next free slot,
+        // so a renderer that defers every frame gets one frame per slot. An
+        // occluded window owes none: exposure repaints with full damage.
+        if reasons.contains(WakeReason::DEFERRED) && !self.activity.occluded {
+            self.request(Lane::Paint, now);
         }
         if !lanes.is_empty() {
             self.step.request_lanes(lanes);

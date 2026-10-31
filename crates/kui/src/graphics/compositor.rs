@@ -245,10 +245,6 @@ impl Compositor {
     /// The render work the frame just submitted deferred (FW2'), once. The
     /// render thread signals `WakeReason::DEFERRED` for the fitting work and
     /// counts the rest.
-    #[expect(
-        dead_code,
-        reason = "the render thread takes the deferrals once it signals DEFERRED"
-    )]
     pub(crate) fn take_render_deferrals(&mut self) -> RenderDeferrals {
         std::mem::take(&mut self.pending_deferrals)
     }

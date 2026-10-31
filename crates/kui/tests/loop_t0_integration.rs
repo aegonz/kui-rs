@@ -85,7 +85,7 @@ use kui::event::{WindowEvent, WindowGeometry};
 use kui::graphics::GpuCostSample;
 use kui::input::{Modifiers, MouseButton};
 use kui::interaction::ElementId;
-use kui::layout::{BoxConstraints, Size};
+use kui::layout::{BoxConstraints, Rect, Size};
 use kui::render::RenderContext;
 use kui::scheduler::{FrameRegistration, SchedulerBinding};
 use kui::state::Observable;
@@ -4652,5 +4652,71 @@ fn a_resize_across_a_size_class_produces_one_frame() {
     let frames = state.frames[before.frames.len()..].to_vec();
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert!(frames[0].published);
+    run.harness.shutdown();
+}
+
+/// FW2' (ADR-047 rule 2): render work a renderer deferred that fits a later
+/// frame re-arms one frame through `WakeReason::DEFERRED`, in the next
+/// slot, and then the window idles.
+#[test]
+fn a_fitting_render_deferral_rearms_one_frame() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let before = run.settle();
+    let presented = run.presented_count();
+    run.harness
+        .defer_next_render(Rect::from_xywh(0.0, 0.0, 40.0, 40.0), false);
+    let at = run.now();
+    run.send(pointer(at, 1)); // the pointer leaves: a redraw, rendered at once
+    run.harness.wait_until(SETTLE, |state| {
+        state.deferred_wakes == before.deferred_wakes + 1 && state.parked
+    });
+    run.steps(16);
+    let state = run.settle();
+    let frames = published(&state)[published(&before).len()..].to_vec();
+    assert_eq!(
+        frames.len(),
+        2,
+        "the pointer frame and the re-armed one: {frames:?}"
+    );
+    assert_one_per_slot(&frames);
+    assert_eq!(run.presented_count(), presented + 2);
+    run.steps(40);
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        state.frames.len(),
+        "then idle"
+    );
+    run.harness.shutdown();
+}
+
+/// FW2' (decision 16): render work that can never fit r(T) is counted on
+/// the wake slot and re-arms nothing, so the window does not produce a
+/// frame per slot that defers it again.
+#[test]
+fn a_render_deferral_that_never_fits_is_counted_and_not_rearmed() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let before = run.settle();
+    let presented = run.presented_count();
+    let suppressed = run.wake.deferrals_suppressed();
+    run.harness
+        .defer_next_render(Rect::from_xywh(0.0, 0.0, 40.0, 40.0), true);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    // The render thread counts the suppression before it stores the
+    // frame's presented feedback, which this waits for, and then gives the
+    // loop the time to handle a wake if one were raised.
+    run.wait_presented(presented + 1);
+    assert_eq!(run.wake.deferrals_suppressed(), suppressed + 1);
+    run.steps(40);
+    let state = run.settle();
+    assert_eq!(
+        published(&state).len(),
+        published(&before).len() + 1,
+        "the pointer frame only: {:?}",
+        state.frames
+    );
+    assert_eq!(state.deferred_wakes, before.deferred_wakes);
     run.harness.shutdown();
 }
