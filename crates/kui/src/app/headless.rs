@@ -831,17 +831,16 @@ impl HeadlessLoop {
     }
 }
 
-#[cfg(all(test, feature = "metrics"))]
+#[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use kui_frame::{ActivityState, SchedulerEvent};
+    use kui_frame::SchedulerEvent;
 
     use super::{HeadlessConfig, HeadlessLink, HeadlessLoop};
     use crate::app::wake::WakeSlot;
-    use crate::component::{AnyView, EventOutcome, EventTimestamp, InputEvent, RectView};
+    use crate::component::{AnyView, EventTimestamp, InputEvent, RectView};
     use crate::layout::Size;
-    use crate::metrics::InputSpan;
     use crate::style::Color;
 
     fn test_runtime() -> tokio::runtime::Runtime {
@@ -912,67 +911,82 @@ mod tests {
         );
     }
 
-    /// Input that asks for a frame, seen by the OS 3 ms before the main
-    /// thread received it: `note_input`, the window task's `input` mirror,
-    /// schedules it on its receipt and adds its OS time to the frame's
-    /// input-latency span.
-    #[test]
-    fn input_is_scheduled_on_its_receipt_and_measured_from_its_os_time() {
-        let runtime = test_runtime();
-        let mut frame_loop = white_window(&runtime);
-        frame_loop.pump(|_| {});
-        frame_loop.advance(Duration::from_millis(50));
-        let received = frame_loop.now();
-        let at = received - Duration::from_millis(3);
-        let mut by_receipt = frame_loop.scheduler.clone();
-        by_receipt.observe(SchedulerEvent::Input {
-            at: received,
-            received,
-            pointer: true,
-        });
-        frame_loop.note_input(
-            EventTimestamp {
-                instant: at,
-                received,
-                tick: 0,
-            },
-            true,
-            &EventOutcome::redraw(),
-        );
-        assert_eq!(
-            format!("{:?}", frame_loop.scheduler),
-            format!("{by_receipt:?}"),
-            "scheduled on the receipt"
-        );
-        let mut measured = InputSpan::default();
-        measured.note(at, received);
-        assert_eq!(
-            frame_loop.step.pending_input, measured,
-            "measured from the OS time"
-        );
-    }
+    /// The input-latency halves, which read the step's `InputSpan` and so
+    /// need the `metrics` feature. The scheduling check above runs under
+    /// `testing` alone.
+    #[cfg(feature = "metrics")]
+    mod latency {
+        use std::time::Duration;
 
-    /// Covering the window drops the input it consumed before, as the
-    /// window task's `Occluded` arm does: the span must not reach the frame
-    /// that shows the window again, whose latency would then include the
-    /// time the window was covered.
-    #[test]
-    fn occlusion_drops_the_consumed_input_span() {
-        let runtime = test_runtime();
-        let mut frame_loop = white_window(&runtime);
-        frame_loop.pump(|_| {});
-        // An input that asked for a frame, consumed while the window shows.
-        let now = frame_loop.now();
-        frame_loop.step.note_input(now, now, false);
-        assert!(!frame_loop.step.pending_input.is_empty());
-        let shown = frame_loop.activity();
-        frame_loop.set_activity(ActivityState {
-            occluded: true,
-            ..shown
-        });
-        assert!(
-            frame_loop.step.pending_input.is_empty(),
-            "occlusion dropped the consumed input"
-        );
+        use kui_frame::{ActivityState, SchedulerEvent};
+
+        use super::{test_runtime, white_window};
+        use crate::component::{EventOutcome, EventTimestamp};
+        use crate::metrics::InputSpan;
+
+        /// Input that asks for a frame, seen by the OS 3 ms before the main
+        /// thread received it: `note_input`, the window task's `input`
+        /// mirror, schedules it on its receipt and adds its OS time to the
+        /// frame's input-latency span.
+        #[test]
+        fn input_is_scheduled_on_its_receipt_and_measured_from_its_os_time() {
+            let runtime = test_runtime();
+            let mut frame_loop = white_window(&runtime);
+            frame_loop.pump(|_| {});
+            frame_loop.advance(Duration::from_millis(50));
+            let received = frame_loop.now();
+            let at = received - Duration::from_millis(3);
+            let mut by_receipt = frame_loop.scheduler.clone();
+            by_receipt.observe(SchedulerEvent::Input {
+                at: received,
+                received,
+                pointer: true,
+            });
+            frame_loop.note_input(
+                EventTimestamp {
+                    instant: at,
+                    received,
+                    tick: 0,
+                },
+                true,
+                &EventOutcome::redraw(),
+            );
+            assert_eq!(
+                format!("{:?}", frame_loop.scheduler),
+                format!("{by_receipt:?}"),
+                "scheduled on the receipt"
+            );
+            let mut measured = InputSpan::default();
+            measured.note(at, received);
+            assert_eq!(
+                frame_loop.step.pending_input, measured,
+                "measured from the OS time"
+            );
+        }
+
+        /// Covering the window drops the input it consumed before, as the
+        /// window task's `Occluded` arm does: the span must not reach the
+        /// frame that shows the window again, whose latency would then
+        /// include the time the window was covered.
+        #[test]
+        fn occlusion_drops_the_consumed_input_span() {
+            let runtime = test_runtime();
+            let mut frame_loop = white_window(&runtime);
+            frame_loop.pump(|_| {});
+            // An input that asked for a frame, consumed while the window
+            // shows.
+            let now = frame_loop.now();
+            frame_loop.step.note_input(now, now, false);
+            assert!(!frame_loop.step.pending_input.is_empty());
+            let shown = frame_loop.activity();
+            frame_loop.set_activity(ActivityState {
+                occluded: true,
+                ..shown
+            });
+            assert!(
+                frame_loop.step.pending_input.is_empty(),
+                "occlusion dropped the consumed input"
+            );
+        }
     }
 }
