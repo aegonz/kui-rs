@@ -119,10 +119,11 @@ impl UnifiedRenderer {
     /// frame with more of them grows the list once.
     const RETIRED_BLOCKS_RESERVED: usize = 8;
 
-    /// Create a renderer with its own pipeline set, built now on the calling
-    /// thread. An app's windows use [`Self::with_pipelines`] over the
-    /// device's set instead, so each pipeline is built once per device and
-    /// format.
+    /// Create a renderer with its own pipeline set, built now: the set's
+    /// worker and the calling thread build it together, so every pipeline
+    /// exists when this returns. An app's windows use
+    /// [`Self::with_pipelines`] over the device's set instead, so each
+    /// pipeline is built once per device and format.
     pub fn new(
         device: Arc<Device>,
         queue: Arc<Queue>,

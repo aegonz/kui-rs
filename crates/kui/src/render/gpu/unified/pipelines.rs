@@ -397,6 +397,10 @@ impl PipelineSet {
     /// queued descriptor takes one short lock, to find it; the first ask for
     /// an unbuilt one also takes the worker's queue lock, to queue it.
     ///
+    /// A set with no worker (none started, or a build panicked on it) builds
+    /// nothing asked for here: the answer stays `Pending` until a caller
+    /// [waits](Self::wait) for the pipeline, off the frame path.
+    ///
     /// # Panics
     ///
     /// If `desc` names a user shader this set's registry did not issue.
@@ -414,7 +418,8 @@ impl PipelineSet {
     /// once when it lands. The readiness check and the registration happen
     /// under the slot's waiter lock, which the builder takes after setting
     /// the pipeline, so the wake cannot be lost. One handle registers once
-    /// however often it asks.
+    /// however often it asks. On a set with no worker, `repaint` is called
+    /// only once a caller waits for the pipeline.
     pub(crate) fn get_or_notify(&self, desc: PipelineDesc, repaint: &Repaint) -> PipelineReady {
         self.shared.check(desc);
         let slot = self.shared.slot(desc);

@@ -243,9 +243,11 @@ impl App {
     /// registry. Returns a [`ShaderId`](crate::render::ShaderId) usable
     /// in `Primitive::Shader` or `GroupEffect::Shader`.
     ///
-    /// Shaders registered here are compiled into render pipelines when
-    /// the first window opens. Registration after [`App::run`] is not
-    /// supported.
+    /// Shaders registered here are built into render pipelines by the
+    /// device's pipeline set, which [`App::run`] starts on the guessed
+    /// surface format before any window exists; a window whose surface
+    /// format differs builds that format when it opens. Registration after
+    /// [`App::run`] is not supported.
     ///
     /// # Panics
     ///
