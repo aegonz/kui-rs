@@ -3668,10 +3668,11 @@ mod tests {
     #[test]
     fn a_frame_that_still_carried_a_rider_notes_no_render_cost() {
         // PF-3: after `LATE_RIDER_ROUNDS` late-rider rounds the newest frame
-        // is taken with its rider still on it: its check configures the
-        // surface, and its render acquires again inside `present_frame`.
-        // That is a configure and swapchain backpressure, not render work,
-        // so such a frame must leave `r` alone.
+        // is taken after the acquire with its rider still on it: its check
+        // configures the surface, which drops the held drawable, and its
+        // render acquires again inside `present_frame`. That is a configure
+        // and swapchain backpressure, not render work, so such a frame must
+        // leave `r` alone.
         let clock = SteppedClock::new();
         let mailbox = FrameMailbox::new();
         let metrics = crate::metrics::MetricsCollector::new();
