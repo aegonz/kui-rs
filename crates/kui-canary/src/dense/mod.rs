@@ -7,15 +7,20 @@ pub mod paint;
 use std::sync::Arc;
 use std::time::Instant;
 
-use kui::DirtyRegistry;
-use kui::component::DirtyKind;
+use kui::component::{AnyView, DirtyKind};
 use kui::interaction::ElementId;
+use kui::style::Color;
+use kui::{DirtyRegistry, DynView, HStack, LayoutModifiers, RectView, VStack, VisualModifiers};
 use parking_lot::Mutex;
 
+use self::chart::DenseChart;
 use crate::chart::model::ChartModelReplica;
+use crate::chrome::{self, ChromeHandles};
 
 /// The newest bars a chart keeps resident (`workloads.md` §5 B1).
 pub const RESIDENT_BARS: usize = 4_000;
+/// Charts per grid row.
+pub const GRID_COLUMNS: usize = 3;
 
 const MAX_STAMPS: usize = 1 << 20;
 
@@ -79,4 +84,37 @@ impl Stamps {
     pub fn to_vec(&self) -> Vec<u64> {
         self.0.lock().clone()
     }
+}
+
+/// B1's window: the top bar, `charts` in rows of three, the status bar.
+pub fn dense_workspace(charts: Vec<DenseChart>, handles: &ChromeHandles) -> Box<dyn AnyView> {
+    let mut rows: Vec<Box<dyn AnyView>> = Vec::new();
+    let mut cells: Vec<Box<dyn AnyView>> = Vec::with_capacity(GRID_COLUMNS);
+    for chart in charts {
+        cells.push(Box::new(
+            DynView::new(Box::new(chart)).fill_width().fill_height(),
+        ));
+        if cells.len() == GRID_COLUMNS {
+            rows.push(Box::new(
+                HStack::new(std::mem::take(&mut cells))
+                    .spacing(4.0)
+                    .fill_width()
+                    .fill_height(),
+            ));
+        }
+    }
+    if !cells.is_empty() {
+        rows.push(Box::new(
+            HStack::new(cells).spacing(4.0).fill_width().fill_height(),
+        ));
+    }
+    Box::new(
+        VStack::new((
+            DynView::new(chrome::top_bar(handles)),
+            VStack::new(rows).spacing(4.0).fill_width().fill_height(),
+            DynView::new(chrome::status_bar()),
+        ))
+        .spacing(2.0)
+        .background(RectView::new().fill(Color::rgb(0x0e, 0x0e, 0x16))),
+    )
 }
