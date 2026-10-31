@@ -439,6 +439,12 @@ const DELETED: &[(&str, &str)] = &[
         "prepare_query_transition",
         "tables TB1: in-memory mailbox worker",
     ),
+    // TB2: snapshots share a persistent row store; replace runs on the worker.
+    (
+        "retains_rows",
+        "tables TB2: snapshots share a persistent row store",
+    ),
+    ("replace_parts", "tables TB2: replace runs on the worker"),
     // prewarm plan (V2: PW1-PW4), PR 2: the bound-pipeline tag carries the
     // public kind and variant.
     (
@@ -459,12 +465,6 @@ const DELETED: &[(&str, &str)] = &[
         "rebuild_layout_and_accessibility",
         "FW1': FrameStep::rebuild_and_layout; accessibility is built after publish",
     ),
-    // TB2: snapshots share a persistent row store; replace runs on the worker.
-    (
-        "retains_rows",
-        "tables TB2: snapshots share a persistent row store",
-    ),
-    ("replace_parts", "tables TB2: replace runs on the worker"),
 ];
 
 /// Directories scanned, relative to the workspace root.
