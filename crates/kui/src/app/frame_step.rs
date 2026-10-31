@@ -5,7 +5,10 @@
 //! and the per-frame instrumentation. The window task's loop decides WHEN a
 //! frame runs (a `kui_frame::FrameScheduler` `Produce`); [`FrameStep::run`]
 //! does the WHAT, in order: fire lanes → clean check → apply geometry →
-//! rebuild → layout → host sync → accessibility → record → publish.
+//! rebuild → layout → host sync → record → publish → accessibility →
+//! deferred work. The step runs under a work budget (FW1'): what rebuild,
+//! layout and the accessibility build cannot fit is deferred, and each
+//! deferral re-arms demand.
 //!
 //! Headless, the step publishes into a [`CaptureSink`] instead of a render
 //! thread (`FrameStep::headless`, feature `testing`), and
@@ -18,13 +21,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kui_frame::vsync::rate::NATIVE_PERIOD_PRECISION_DIVISOR;
-use kui_frame::{ActivityState, Clock, FrameDemand, Lane, Produce};
+use kui_frame::{
+    ActivityState, Clock, FrameDemand, FrameKind, LATCH_RESERVE, Lane, Produce, StageBudgets,
+};
 use wgpu::PresentMode;
 use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 use crate::damage::FullDamageReason;
 use crate::event::wake_queue::HostSendError;
 use crate::event::{AppCommand, AppCommandTx, WindowGeometry};
+use crate::frame::DeferredWork;
 use crate::layout::Size;
 use crate::render::PendingWindowGeometry;
 use crate::scene::SceneId;
@@ -255,7 +261,8 @@ pub struct FrameStepParts {
     pub(crate) command_tx: AppCommandTx,
     /// The window's initial logical size.
     pub(crate) size: Size,
-    /// The loop's clock; the step reads it once, after publish, for `u`.
+    /// The loop's clock. The step reads it after publish for `u`, and the
+    /// work budget reads it (FW1').
     pub(crate) clock: Arc<dyn Clock>,
     /// The window's FrameTimings hub.
     #[cfg(feature = "metrics")]
@@ -310,6 +317,17 @@ pub struct FrameStep {
     ime_allowed_applied: Option<bool>,
     /// Monotonic per-window frame counter, stamped onto each snapshot.
     pub(super) frame_id: u64,
+    /// The running step's work deadline on the loop's clock (FW1'); `None`
+    /// between steps. The accessibility build after publish runs under it.
+    work_deadline: Option<Instant>,
+    /// What this step's rebuild and layout deferred, applied after publish
+    /// (FW1'). Kept between steps to reuse its buffer.
+    deferred: Vec<DeferredWork>,
+    /// Work items deferred since the window opened (FW1').
+    deferrals_total: u64,
+    /// Steps in a row each lane target was re-armed, and the runs that
+    /// reached the stall threshold (FW1' decision 19).
+    deferral_runs: DeferralRuns,
     clock: Arc<dyn Clock>,
     /// This window's FrameTimings hub, shared with the render thread.
     #[cfg(feature = "metrics")]
@@ -340,12 +358,15 @@ impl FrameStep {
     /// with `FullDamageReason::InitialFrame`.
     pub fn new(parts: FrameStepParts) -> Self {
         let initial_geometry = WindowGeometry::new(parts.size, 1.0);
+        let mut container = parts.container;
+        // FW1': layout and rebuild read the work budget on the loop's clock.
+        container.set_work_clock(Arc::clone(&parts.clock));
         Self {
             id: parts.id,
             session_id: parts.session_id,
             host: parts.host,
             publisher: parts.publisher,
-            container: parts.container,
+            container,
             command_tx: parts.command_tx,
             size: parts.size,
             scale_factor: 1.0,
@@ -363,6 +384,10 @@ impl FrameStep {
             reported_native_period: None,
             ime_allowed_applied: None,
             frame_id: 0,
+            work_deadline: None,
+            deferred: Vec::new(),
+            deferrals_total: 0,
+            deferral_runs: DeferralRuns::default(),
             clock: parts.clock,
             #[cfg(feature = "metrics")]
             timings: parts.timings,
@@ -396,6 +421,11 @@ impl FrameStep {
         // Allocation accounting baseline (`metrics` only).
         #[cfg(feature = "metrics")]
         let alloc_snapshot_start = crate::alloc_counter::snapshot();
+        // FW1': the step's work budget runs from its start on the loop's
+        // clock: u(T), or u_tr(T) for a window's first frame (R1, R2).
+        let work_deadline = now + step_budget(produce);
+        self.work_deadline = Some(work_deadline);
+        self.container.begin_frame_work(work_deadline);
         self.container.set_animation_time(info.now);
         let scheduler = self.container.scheduler().clone();
         // ADR-047 rule 2: fire this slot's registrations. What fired is
@@ -408,6 +438,7 @@ impl FrameStep {
             self.last_fired = lanes;
         }
         if self.is_clean(lanes) {
+            self.end_step();
             #[cfg(feature = "metrics")]
             {
                 self.timings.note_clean_skip(now);
@@ -424,9 +455,9 @@ impl FrameStep {
             observe(&self.container.dirty_registry());
         }
         #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
-        let (after_rebuild, after_layout) = self.rebuild_layout_and_accessibility();
-        #[cfg(feature = "metrics")]
-        let after_a11y = Instant::now();
+        let (tree_or_overlay_changed, after_rebuild, after_layout) = self.rebuild_and_layout();
+        // FW1': what rebuild and layout deferred, applied after publish.
+        self.container.take_deferred_work_into(&mut self.deferred);
         let mut snapshot = {
             profiling::scope!("kui::collect_primitives");
             // Recycle a spent snapshot shell when one is pooled (audits C7
@@ -468,10 +499,10 @@ impl FrameStep {
                 produce_start: now,
                 rebuilt: after_rebuild,
                 laid_out: after_layout,
-                a11y_done: after_a11y,
                 recorded: after_render,
             },
             !lanes.is_empty(),
+            u32::try_from(self.deferred.len()).unwrap_or(u32::MAX),
         );
 
         // Append the visible devtools cursor marker over the recorded frame.
@@ -501,18 +532,24 @@ impl FrameStep {
             }
         }
         let after_publish = self.clock.now();
-
         #[cfg(feature = "metrics")]
-        record_frame_phase_metrics(
-            FramePhaseStamps {
-                start: now,
-                after_rebuild,
-                after_layout,
-                after_render,
-                after_publish: Instant::now(),
-            },
-            alloc_snapshot_start,
-        );
+        let phase_stamps = FramePhaseStamps {
+            start: now,
+            after_rebuild,
+            after_layout,
+            after_render,
+            after_publish: Instant::now(),
+        };
+        // FW1': accessibility is built after publish, off the
+        // input-to-present path (design §1 step 12); then what this frame
+        // deferred re-arms demand (ADR-047 rule 2).
+        self.emit_accessibility(tree_or_overlay_changed);
+        self.apply_deferred();
+        self.end_step();
+        // The allocation delta still covers the accessibility build, as it
+        // did before it moved, so the allocation rows stay comparable.
+        #[cfg(feature = "metrics")]
+        record_frame_phase_metrics(phase_stamps, alloc_snapshot_start);
         // Frame marker for the optional Puffin CPU profiler.
         profiling::finish_frame!();
         StepOutcome::Published {
@@ -708,9 +745,11 @@ impl FrameStep {
         Some(pending)
     }
 
-    /// Rebuild → layout → cursor, focus and scene sync → accessibility send.
-    /// Returns `(after_rebuild, after_layout)`.
-    fn rebuild_layout_and_accessibility(&mut self) -> (Instant, Instant) {
+    /// Rebuild → layout → cursor, focus and scene sync. Returns whether the
+    /// tree or an overlay changed (the accessibility gate's input) and the
+    /// instants after rebuild and after layout. Accessibility is built
+    /// after publish ([`Self::emit_accessibility`], FW1').
+    fn rebuild_and_layout(&mut self) -> (bool, Instant, Instant) {
         let tree_or_overlay_changed = {
             profiling::scope!("kui::rebuild");
             self.container.rebuild()
@@ -727,21 +766,48 @@ impl FrameStep {
         self.update_global_focus_snapshot();
         self.sync_active_scene_state();
         let after_layout = Instant::now();
-        // Accessibility change gate: rebuild and send the AccessKit tree only
-        // when something it depends on changed. A paint-only frame (the
-        // mouse-move hot path) skips the full-tree walk and the send.
-        if let Some(update) = {
+        (tree_or_overlay_changed, after_rebuild, after_layout)
+    }
+
+    /// Build and send the accessibility update, after publish (FW1'). The
+    /// change gate is unchanged: a paint-only frame (the mouse-move hot
+    /// path) builds and sends nothing.
+    fn emit_accessibility(&mut self, tree_or_overlay_changed: bool) {
+        let update = {
             profiling::scope!("kui::accessibility_update");
             self.container
                 .accessibility_tree_update_if_changed(tree_or_overlay_changed)
-        } {
+        };
+        if let Some(update) = update {
             profiling::scope!("kui::accessibility_send");
             let _ = self.command_tx.send(AppCommand::AccessibilityUpdate {
                 session_id: self.session_id,
                 update,
             });
         }
-        (after_rebuild, after_layout)
+    }
+
+    /// Re-arm what this step deferred (FW1'), and note each lane target's
+    /// run of re-arms (decision 19). Every step that reaches here notes its
+    /// batch, empty or not. A clean step notes nothing: it runs only with
+    /// no mark pending, so it follows a step that re-armed no lane item,
+    /// unless a layout outside a step (an event's) serviced a re-arm's mark
+    /// first; that run then goes on to the next step that notes.
+    fn apply_deferred(&mut self) {
+        let mut deferred = std::mem::take(&mut self.deferred);
+        self.deferral_runs.note_step(&deferred);
+        for &work in &deferred {
+            self.defer(work);
+        }
+        // Cleared, not consumed: the buffer is the next step's.
+        deferred.clear();
+        self.deferred = deferred;
+    }
+
+    /// Close the step's work window (FW1').
+    const fn end_step(&mut self) {
+        self.work_deadline = None;
+        self.container.end_frame_work();
     }
 
     /// Stamp the UI stages, the frame's slot and link boundaries and its
@@ -754,6 +820,7 @@ impl FrameStep {
         info: &kui_frame::FrameInfo,
         ui: UiStageInstants,
         lane_continues: bool,
+        deferred_items: u32,
     ) {
         self.timings
             .note_produced_in_slot(info, ui.produce_start, lane_continues);
@@ -762,6 +829,7 @@ impl FrameStep {
             info,
             ui,
             std::mem::take(&mut self.pending_input),
+            deferred_items,
         );
     }
 }
@@ -805,6 +873,21 @@ impl FrameStep {
         self.update_global_focus_snapshot();
         self.sync_active_scene_state();
         self.apply_cursor_if_changed();
+    }
+
+    /// Defer `work` to a later frame and re-arm demand now (FW1', ADR-047
+    /// rule 2). A lane item marks its target on the dirty registry, whose
+    /// clean-to-dirty wake goes through `RedrawSignal`, as a fired target's
+    /// mark does. An accessibility item wakes the window with `STATE`; the
+    /// window task treats that wake as demand while the build is pending.
+    pub(crate) fn defer(&mut self, work: DeferredWork) {
+        self.deferrals_total = self.deferrals_total.saturating_add(1);
+        match work {
+            DeferredWork::Lane { target, lane } => {
+                self.container.dirty_registry().mark_lane(target, lane);
+            }
+            DeferredWork::Accessibility => self.container.scheduler().wake(),
+        }
     }
 }
 
@@ -869,6 +952,22 @@ impl FrameStep {
         self.last_fired
     }
 
+    /// Work items deferred since the window opened (FW1'): rebuild and
+    /// layout items, and accessibility builds left over.
+    #[must_use]
+    pub const fn deferrals_total(&self) -> u64 {
+        self.deferrals_total
+    }
+
+    /// Lane targets whose run of re-arms reached `STALLED_DEFERRAL_RUN`
+    /// (120 steps in a row) since the window opened: each likely breaks
+    /// `defer`'s progress contract (FW1' decision 19). 0 in a healthy
+    /// window.
+    #[must_use]
+    pub const fn stalled_deferrals(&self) -> u64 {
+        self.deferral_runs.stalled()
+    }
+
     /// Call `observer` with the window's dirty registry before each
     /// produced frame's rebuild drains it.
     pub fn set_rebuild_observer(
@@ -888,6 +987,90 @@ pub(super) const fn full_damage_to_ride(
     staged: Option<FullDamageReason>,
 ) -> Option<FullDamageReason> {
     if has_pending_geometry { None } else { staged }
+}
+
+/// A step's work budget (FW1'): u(T) of the frame's native period as the
+/// scheduler sized it (`Produce::budget`, ADR-047 rule R1), or the
+/// transition maximum u_tr(T) for a window's first frame (rule R2).
+///
+/// u_tr uses the default m, [`LATCH_RESERVE`]: every kui host configures
+/// its scheduler with it (the window task and HA1's `window_scheduler`), so
+/// R1 and R2 see the same m, as the snapshot's render budget does. A host
+/// that configures a larger m passes it here through `FrameStepParts`.
+fn step_budget(produce: &Produce) -> Duration {
+    if matches!(produce.info.kind, FrameKind::Initial) {
+        StageBudgets::transition_maxima(produce.info.native_period, LATCH_RESERVE).ui
+    } else {
+        produce.budget
+    }
+}
+
+/// A lane target re-armed in this many steps in a row is reported (FW1'
+/// decision 19): one second of slots at 120 Hz (estimate). Legitimate
+/// chunked work can run longer (50,000 task results at 100 a frame take
+/// 500 frames, computed), so the report warns and never drops work.
+const STALLED_DEFERRAL_RUN: u32 = 120;
+
+/// Steps in a row in which each lane target was re-armed (FW1' decision
+/// 19). A target that breaks `defer`'s progress contract is re-armed every
+/// step for nothing; when its run reaches [`STALLED_DEFERRAL_RUN`] the step
+/// warns once and counts it. Two buffers, swapped and reused: no allocation
+/// once warm, and nothing to do while nothing defers. Each note is linear
+/// in this step's items times the last step's, a handful in practice.
+#[derive(Debug, Default)]
+struct DeferralRuns {
+    /// The last step's lane items and their run lengths.
+    runs: Vec<(DeferredWork, u32)>,
+    /// Scratch for the step being noted.
+    next: Vec<(DeferredWork, u32)>,
+    /// Runs that reached the threshold since the window opened.
+    stalled: u64,
+}
+
+impl DeferralRuns {
+    /// Note the items one step re-armed. Returns how many lane targets'
+    /// runs reached [`STALLED_DEFERRAL_RUN`] in this step; each run is
+    /// reported once. Accessibility items are not counted: every
+    /// accessibility emit makes progress (decision 10).
+    fn note_step(&mut self, step: &[DeferredWork]) -> u32 {
+        if step.is_empty() && self.runs.is_empty() {
+            return 0;
+        }
+        self.next.clear();
+        let mut reached = 0;
+        for &work in step {
+            if !matches!(work, DeferredWork::Lane { .. })
+                || self.next.iter().any(|&(held, _)| held == work)
+            {
+                continue;
+            }
+            let run = self
+                .runs
+                .iter()
+                .find(|&&(held, _)| held == work)
+                .map_or(1, |&(_, run)| run.saturating_add(1));
+            if run == STALLED_DEFERRAL_RUN {
+                reached += 1;
+                tracing::warn!(
+                    target: "kui::frame",
+                    ?work,
+                    run,
+                    "a deferred item was re-armed in every step of a run; does its \
+                     element make progress in each frame it runs? (FW1' defer contract)"
+                );
+            }
+            self.next.push((work, run));
+        }
+        std::mem::swap(&mut self.runs, &mut self.next);
+        self.stalled = self.stalled.saturating_add(u64::from(reached));
+        reached
+    }
+
+    /// Runs that reached the threshold since the window opened.
+    #[cfg(any(test, feature = "testing"))]
+    const fn stalled(&self) -> u64 {
+        self.stalled
+    }
 }
 
 /// Report the link's native period through `send` when it moved away from
@@ -934,7 +1117,6 @@ struct UiStageInstants {
     produce_start: Instant,
     rebuilt: Instant,
     laid_out: Instant,
-    a11y_done: Instant,
     recorded: Instant,
 }
 
@@ -946,6 +1128,7 @@ fn ui_frame_timings(
     info: &kui_frame::FrameInfo,
     ui: UiStageInstants,
     input: crate::metrics::InputSpan,
+    deferred_items: u32,
 ) -> kui_frame::timings::FrameTimings {
     use kui_frame::timings::{FrameStage, FrameTimings};
 
@@ -955,8 +1138,10 @@ fn ui_frame_timings(
     record.set_stamp(FrameStage::ProduceStart, ui.produce_start);
     record.set_stamp(FrameStage::Rebuilt, ui.rebuilt);
     record.set_stamp(FrameStage::LaidOut, ui.laid_out);
-    record.set_stamp(FrameStage::A11yDone, ui.a11y_done);
+    // FW1': accessibility is built after publish; the stage keeps its slot.
+    record.set_stamp(FrameStage::A11yDone, ui.laid_out);
     record.set_stamp(FrameStage::Recorded, ui.recorded);
+    record.deferred_items = deferred_items;
     input.apply_to(&mut record);
     record
 }
@@ -1170,6 +1355,283 @@ mod tests {
         );
     }
 
+    /// The step builds accessibility after it records and publishes the
+    /// frame, off the input-to-present path (FW1'; design §1 step 12). A
+    /// leaf logs when the record renders it and when the accessibility
+    /// build reads it; the window's first frame does both.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn accessibility_is_built_after_the_frame_is_recorded() {
+        use kui_frame::{Decision, ManualClock, TickArrival};
+        use parking_lot::Mutex;
+
+        use super::super::wake::WakeSlot;
+        use super::super::window_task::window_scheduler;
+        use crate::accessibility::AccessibilityNode;
+        use crate::component::{
+            Accessible, AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View,
+        };
+        use crate::interaction::ElementId;
+        use crate::layout::BoxConstraints;
+        use crate::render::RenderContext;
+
+        type Log = Arc<Mutex<Vec<&'static str>>>;
+
+        struct Logged {
+            log: Log,
+        }
+
+        struct LoggedElement {
+            id: ElementId,
+            log: Log,
+            dirty: DirtyFlags,
+        }
+
+        impl View for Logged {
+            type Element = LoggedElement;
+
+            fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+                LoggedElement {
+                    id: ElementId::new(),
+                    log: Arc::clone(&self.log),
+                    dirty: DirtyFlags::default(),
+                }
+            }
+
+            fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+                false
+            }
+        }
+
+        impl Element for LoggedElement {
+            fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+                constraints.constrain(Size::new(40.0, 40.0))
+            }
+
+            fn render(&self, _ctx: &mut RenderContext, _size: Size) {
+                self.log.lock().push("record");
+            }
+
+            fn element_id(&self) -> ElementId {
+                self.id
+            }
+
+            fn dirty_flags(&self) -> DirtyFlags {
+                self.dirty
+            }
+
+            fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+                Some(&mut self.dirty)
+            }
+
+            fn as_accessible(&self) -> Option<&dyn Accessible> {
+                Some(self)
+            }
+        }
+
+        impl Accessible for LoggedElement {
+            fn accessibility(&self) -> Option<AccessibilityNode> {
+                self.log.lock().push("accessibility");
+                None
+            }
+        }
+
+        const PERIOD: Duration = Duration::from_nanos(8_333_333);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let log: Log = Arc::default();
+        let view_log = Arc::clone(&log);
+        let container = ViewContainer::new(
+            Box::new(move || {
+                Box::new(Logged {
+                    log: Arc::clone(&view_log),
+                }) as Box<dyn AnyView>
+            }),
+            runtime.handle().clone(),
+            WakeSlot::new(),
+        );
+        let start = Instant::now();
+        let mut step = FrameStep::headless(
+            container,
+            Size::new(200.0, 100.0),
+            PERIOD,
+            Arc::new(ManualClock::new(start)) as Arc<dyn Clock>,
+        );
+        let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+        let Decision::Produce(first) = scheduler.step(start) else {
+            panic!("the window's scheduler asks for the first frame on its first step");
+        };
+        assert!(matches!(
+            step.run(&first, start),
+            StepOutcome::Published { frame_id: 1, .. }
+        ));
+        assert_eq!(
+            *log.lock(),
+            ["record", "accessibility"],
+            "the first frame is recorded, then its accessibility tree is built"
+        );
+    }
+
+    /// The step's work budget is bounded only while the step runs (FW1'):
+    /// a layout inside a step reads the step's deadline, and a layout
+    /// outside one, after a clean step and after a published step, reads
+    /// an unbounded budget.
+    #[cfg(feature = "testing")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn the_work_budget_is_bounded_only_inside_a_step() {
+        use kui_frame::{Decision, FrameKind, ManualClock, SlotIndex, TickArrival};
+        use parking_lot::Mutex;
+
+        use super::super::wake::WakeSlot;
+        use super::super::window_task::window_scheduler;
+        use crate::component::{AnyView, BuildContext, DirtyFlags, Element, LayoutCtx, View};
+        use crate::interaction::ElementId;
+        use crate::layout::BoxConstraints;
+        use crate::render::RenderContext;
+
+        /// Whether each layout of the leaf read an unbounded budget.
+        type Reads = Arc<Mutex<Vec<bool>>>;
+
+        struct BudgetProbe {
+            id: ElementId,
+            reads: Reads,
+        }
+
+        struct BudgetProbeElement {
+            id: ElementId,
+            reads: Reads,
+            dirty: DirtyFlags,
+        }
+
+        impl View for BudgetProbe {
+            type Element = BudgetProbeElement;
+
+            fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+                BudgetProbeElement {
+                    id: self.id,
+                    reads: Arc::clone(&self.reads),
+                    dirty: DirtyFlags::default(),
+                }
+            }
+
+            fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+                false
+            }
+        }
+
+        impl Element for BudgetProbeElement {
+            fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+                self.reads.lock().push(ctx.budget().is_unbounded());
+                constraints.constrain(Size::new(40.0, 40.0))
+            }
+
+            fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+            fn element_id(&self) -> ElementId {
+                self.id
+            }
+
+            fn dirty_flags(&self) -> DirtyFlags {
+                self.dirty
+            }
+
+            fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+                Some(&mut self.dirty)
+            }
+        }
+
+        const PERIOD: Duration = Duration::from_nanos(8_333_333);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let id = ElementId::new();
+        let reads: Reads = Arc::default();
+        let view_reads = Arc::clone(&reads);
+        let container = ViewContainer::new(
+            Box::new(move || {
+                Box::new(BudgetProbe {
+                    id,
+                    reads: Arc::clone(&view_reads),
+                }) as Box<dyn AnyView>
+            }),
+            runtime.handle().clone(),
+            WakeSlot::new(),
+        );
+        let start = Instant::now();
+        let mut step = FrameStep::headless(
+            container,
+            Size::new(200.0, 100.0),
+            PERIOD,
+            Arc::new(ManualClock::new(start)) as Arc<dyn Clock>,
+        );
+        // Re-lays the leaf outside any step and returns what each layout
+        // of it read.
+        let layout_outside_a_step = |step: &mut FrameStep| {
+            let before = reads.lock().len();
+            step.container.dirty_registry().mark_lane(id, Lane::Layout);
+            step.container.rebuild();
+            step.container.layout();
+            reads.lock()[before..].to_vec()
+        };
+
+        let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+        let Decision::Produce(first) = scheduler.step(start) else {
+            panic!("the window's scheduler asks for the first frame on its first step");
+        };
+        assert!(matches!(
+            step.run(&first, start),
+            StepOutcome::Published { .. }
+        ));
+        assert_eq!(
+            *reads.lock(),
+            [false],
+            "the first frame's layout is budgeted"
+        );
+        // Runs the `k`th slot after the first, labelled as the scheduler
+        // labels content frames.
+        let run_slot = |step: &mut FrameStep, k: u32| {
+            let begin = first.info.begin + PERIOD * k;
+            let mut produce = first;
+            produce.info.slot = SlotIndex(first.info.slot.0 + u64::from(k));
+            produce.info.begin = begin;
+            produce.info.now = begin;
+            produce.info.target = begin + PERIOD;
+            produce.info.deadline = begin + PERIOD - LATCH_RESERVE;
+            produce.info.kind = FrameKind::Content;
+            step.run(&produce, begin)
+        };
+
+        // A lane request makes the next slot publish; the slot after it,
+        // with nothing pending, is clean.
+        step.container.scheduler().request_frame(Lane::Paint);
+        assert!(matches!(
+            run_slot(&mut step, 1),
+            StepOutcome::Published { .. }
+        ));
+        assert!(
+            matches!(run_slot(&mut step, 2), StepOutcome::Clean),
+            "nothing was pending"
+        );
+        assert_eq!(
+            layout_outside_a_step(&mut step),
+            [true],
+            "a clean step closes its work window"
+        );
+
+        step.container.scheduler().request_frame(Lane::Paint);
+        assert!(matches!(
+            run_slot(&mut step, 3),
+            StepOutcome::Published { .. }
+        ));
+        assert_eq!(
+            layout_outside_a_step(&mut step),
+            [true],
+            "a published step closes its work window"
+        );
+    }
+
     #[test]
     fn a_native_period_change_is_reported_once() {
         // S-05: the link ticks at 120 Hz, the panel is set to a fixed
@@ -1274,10 +1736,9 @@ mod tests {
             produce_start: at(200),
             rebuilt: at(260),
             laid_out: at(300),
-            a11y_done: at(320),
             recorded: at(400),
         };
-        let record = ui_frame_timings(7, &info, ui, input);
+        let record = ui_frame_timings(7, &info, ui, input, 2);
         assert_eq!(record.frame_id, 7);
         assert_eq!(record.slot_index, 42);
         assert_eq!(record.link_timestamp, stamp_ns(at(0)));
@@ -1288,7 +1749,12 @@ mod tests {
         );
         assert_eq!(record.stamp(FrameStage::Rebuilt), Some(stamp_ns(at(260))));
         assert_eq!(record.stamp(FrameStage::LaidOut), Some(stamp_ns(at(300))));
-        assert_eq!(record.stamp(FrameStage::A11yDone), Some(stamp_ns(at(320))));
+        assert_eq!(
+            record.stamp(FrameStage::A11yDone),
+            Some(stamp_ns(at(300))),
+            "stamped at LaidOut since FW1'"
+        );
+        assert_eq!(record.deferred_items, 2);
         assert_eq!(record.stamp(FrameStage::Recorded), Some(stamp_ns(at(400))));
         assert_eq!(record.input_count, 1);
         assert_eq!(record.input_pickup_ns(), Some(50_000));
@@ -1297,5 +1763,118 @@ mod tests {
             None,
             "RenderThread::publish stamps Published"
         );
+    }
+
+    fn produce_of(
+        kind: kui_frame::FrameKind,
+        native_period: Duration,
+        budget: Duration,
+    ) -> Produce {
+        let begin = Instant::now();
+        Produce {
+            info: kui_frame::FrameInfo {
+                slot: kui_frame::SlotIndex(1),
+                begin,
+                now: begin,
+                target: begin + native_period,
+                deadline: begin + native_period,
+                period: native_period,
+                native_period,
+                kind,
+            },
+            budget,
+        }
+    }
+
+    /// FW1': the first frame runs under u_tr(T) (ADR-047 rule R2), every
+    /// other frame under the scheduler's u(T). At T = 8 ms (computed):
+    /// u_tr = 5,736,263 ns and u = 1,907,692 ns.
+    #[test]
+    fn a_first_frame_runs_under_the_transition_maximum() {
+        use kui_frame::FrameKind;
+        let period = Duration::from_millis(8);
+        let steady = Duration::from_nanos(1_907_692);
+        assert_eq!(
+            step_budget(&produce_of(FrameKind::Initial, period, steady)),
+            Duration::from_nanos(5_736_263)
+        );
+        for kind in [
+            FrameKind::Input,
+            FrameKind::Content,
+            FrameKind::Animation,
+            FrameKind::Resize,
+        ] {
+            assert_eq!(
+                step_budget(&produce_of(kind, period, steady)),
+                steady,
+                "{kind:?}"
+            );
+        }
+    }
+
+    fn lane_item(lane: Lane) -> DeferredWork {
+        DeferredWork::Lane {
+            target: crate::interaction::ElementId::new(),
+            lane,
+        }
+    }
+
+    /// FW1' decision 19: a lane target re-armed in every step is reported
+    /// once, in the step its run reaches `STALLED_DEFERRAL_RUN`.
+    #[test]
+    fn a_target_re_armed_in_every_step_is_reported_once_at_the_threshold() {
+        let item = lane_item(Lane::Layout);
+        let mut runs = DeferralRuns::default();
+        for _ in 1..STALLED_DEFERRAL_RUN {
+            assert_eq!(runs.note_step(&[item]), 0);
+        }
+        assert_eq!(runs.note_step(&[item]), 1, "the run reached the threshold");
+        for _ in 0..STALLED_DEFERRAL_RUN {
+            assert_eq!(runs.note_step(&[item]), 0, "reported once per run");
+        }
+        assert_eq!(runs.stalled(), 1);
+    }
+
+    /// A step that does not re-arm a target ends its run.
+    #[test]
+    fn a_step_that_does_not_re_arm_a_target_ends_its_run() {
+        let item = lane_item(Lane::Rebuild);
+        let mut runs = DeferralRuns::default();
+        for _ in 0..3 {
+            for _ in 1..STALLED_DEFERRAL_RUN {
+                assert_eq!(runs.note_step(&[item]), 0);
+            }
+            assert_eq!(runs.note_step(&[]), 0, "a step without it ends the run");
+        }
+        assert_eq!(runs.stalled(), 0);
+    }
+
+    /// Two targets run apart, and a target deferred twice in one step
+    /// counts once.
+    #[test]
+    fn targets_run_apart_and_a_repeat_in_one_step_counts_once() {
+        let first = lane_item(Lane::Layout);
+        let second = lane_item(Lane::Layout);
+        let mut runs = DeferralRuns::default();
+        for _ in 1..STALLED_DEFERRAL_RUN {
+            assert_eq!(runs.note_step(&[first, first]), 0);
+        }
+        assert_eq!(
+            runs.note_step(&[second, first, first]),
+            1,
+            "only the first target's run reached the threshold"
+        );
+        assert_eq!(runs.stalled(), 1);
+    }
+
+    /// Accessibility items are not counted: every emit makes progress
+    /// (decision 10).
+    #[test]
+    fn accessibility_items_are_not_counted() {
+        let mut runs = DeferralRuns::default();
+        for _ in 0..=STALLED_DEFERRAL_RUN {
+            assert_eq!(runs.note_step(&[DeferredWork::Accessibility]), 0);
+        }
+        assert_eq!(runs.stalled(), 0);
     }
 }

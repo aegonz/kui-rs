@@ -74,14 +74,16 @@ use kui::app::testing::{
 };
 use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{
-    AnyView, Empty, EventTimestamp, InputEvent, InteractionModifiers, LayoutModifiers, RectView,
-    VStack,
+    AnyView, BuildContext, DirtyFlags, Element, Empty, EventTimestamp, InputEvent,
+    InteractionModifiers, LayoutCtx, LayoutModifiers, RectView, VStack, View,
 };
 use kui::composites::{Button, PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
 use kui::graphics::GpuCostSample;
 use kui::input::{Modifiers, MouseButton};
-use kui::layout::Size;
+use kui::interaction::ElementId;
+use kui::layout::{BoxConstraints, Size};
+use kui::render::RenderContext;
 use kui::scheduler::{FrameRegistration, SchedulerBinding};
 use kui::state::Observable;
 use kui::view_host::ViewFactory;
@@ -4218,6 +4220,250 @@ fn a_devtools_request_resumes_a_parked_destructor_chain_in_an_occluded_window() 
         (after.frames.len(), run.link.lock().starts),
         (before.frames.len(), starts),
         "an occluded window produces no frame and starts no link"
+    );
+    run.harness.shutdown();
+}
+
+/// FW1': the loop's clock, handed to a test view after `Manual::start`
+/// created it.
+type ClockSlot = Arc<Mutex<Option<Arc<ManualClock>>>>;
+
+fn clock_of(slot: &ClockSlot) -> Option<Arc<ManualClock>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+const CHUNK: Duration = Duration::from_millis(1);
+
+/// A leaf whose layout runs `chunks` pieces of 1 ms of work on the loop's
+/// clock while the step's budget has room, and defers the rest. It keeps
+/// `defer`'s progress contract (decision 19): one piece before the first
+/// budget check.
+struct ChunkedLayout {
+    id: ElementId,
+    chunks: Arc<AtomicU32>,
+    clock: ClockSlot,
+}
+
+struct ChunkedLayoutElement {
+    id: ElementId,
+    chunks: Arc<AtomicU32>,
+    clock: ClockSlot,
+    dirty: DirtyFlags,
+}
+
+impl View for ChunkedLayout {
+    type Element = ChunkedLayoutElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        ChunkedLayoutElement {
+            id: self.id,
+            chunks: Arc::clone(&self.chunks),
+            clock: Arc::clone(&self.clock),
+            dirty: DirtyFlags::default(),
+        }
+    }
+
+    fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+        false
+    }
+}
+
+impl Element for ChunkedLayoutElement {
+    fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+        if let Some(clock) = clock_of(&self.clock) {
+            while self.chunks.load(Ordering::SeqCst) > 0 {
+                clock.advance(CHUNK);
+                self.chunks.fetch_sub(1, Ordering::SeqCst);
+                if !ctx.budget().has(CHUNK) {
+                    break;
+                }
+            }
+        }
+        if self.chunks.load(Ordering::SeqCst) > 0 {
+            ctx.defer(Lane::Layout);
+        }
+        constraints.constrain(Size::new(40.0, 40.0))
+    }
+
+    fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+/// FW1' (ADR-047 rules 2 and 5): three 1 ms chunks against u(T) =
+/// 1.91 ms at `PERIOD` (computed) run one per frame: the first runs, and
+/// the check for a second fails. Each deferral re-arms demand, so the
+/// window produces three frames in three slots with no other demand, and
+/// then idles.
+#[test]
+fn a_layout_deferral_produces_one_frame_per_slot_until_done() {
+    let chunks = Arc::new(AtomicU32::new(0));
+    let slot: ClockSlot = Arc::default();
+    let view = {
+        let chunks = Arc::clone(&chunks);
+        let slot = Arc::clone(&slot);
+        move || {
+            Box::new(ChunkedLayout {
+                id: ElementId::new(),
+                chunks,
+                clock: slot,
+            }) as Box<dyn AnyView>
+        }
+    };
+    let mut run = Manual::start(Box::new(view));
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&run.clock));
+    run.steps(40);
+    let before = run.harness.probe();
+    let base = before
+        .frames
+        .last()
+        .map_or(0, |frame| frame.deferrals_total);
+    chunks.store(3, Ordering::SeqCst);
+    // A resize re-lays the tree, the chunked leaf with it.
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(401, 300, 1.0),
+    });
+    run.steps(80);
+    let state = run.harness.probe();
+    let frames = published(&state)[published(&before).len()..].to_vec();
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert_one_per_slot(&frames);
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame.deferrals_total - base)
+            .collect::<Vec<_>>(),
+        [1, 2, 2],
+        "the first two frames defer once each"
+    );
+    assert_eq!(chunks.load(Ordering::SeqCst), 0);
+    run.steps(40);
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        state.frames.len(),
+        "then idle"
+    );
+    run.harness.shutdown();
+}
+
+/// A leaf whose layout, while armed, defers its layout without doing any
+/// work: it breaks `defer`'s progress contract (decision 19).
+struct DeferWithoutWork {
+    armed: Arc<AtomicBool>,
+}
+
+struct DeferWithoutWorkElement {
+    id: ElementId,
+    armed: Arc<AtomicBool>,
+    dirty: DirtyFlags,
+}
+
+impl View for DeferWithoutWork {
+    type Element = DeferWithoutWorkElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        DeferWithoutWorkElement {
+            id: ElementId::new(),
+            armed: Arc::clone(&self.armed),
+            dirty: DirtyFlags::default(),
+        }
+    }
+
+    fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+        false
+    }
+}
+
+impl Element for DeferWithoutWorkElement {
+    fn layout(&mut self, constraints: BoxConstraints, ctx: &mut LayoutCtx) -> Size {
+        if self.armed.load(Ordering::SeqCst) {
+            ctx.defer(Lane::Layout);
+        }
+        constraints.constrain(Size::new(40.0, 40.0))
+    }
+
+    fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+/// FW1' decision 19: a leaf that defers without working breaks the
+/// progress contract, so the window produces a frame per slot, as the
+/// contract warns. The step reports the target in the step its run of
+/// re-arms reaches 120 (kui's `STALLED_DEFERRAL_RUN`), and only once.
+/// Disarming the leaf ends the run, and the window idles.
+#[test]
+fn a_leaf_that_defers_without_working_is_reported_after_120_steps() {
+    /// kui's private `STALLED_DEFERRAL_RUN` (frame_step.rs).
+    const STALL_RUN: usize = 120;
+    let armed = Arc::new(AtomicBool::new(false));
+    let view = {
+        let armed = Arc::clone(&armed);
+        move || Box::new(DeferWithoutWork { armed }) as Box<dyn AnyView>
+    };
+    let mut run = Manual::start(Box::new(view));
+    run.steps(40);
+    let before = run.harness.probe();
+    assert_eq!(
+        before.frames.last().map(|frame| frame.stalled_deferrals),
+        Some(0)
+    );
+    armed.store(true, Ordering::SeqCst);
+    // A resize re-lays the tree, the leaf with it.
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(401, 300, 1.0),
+    });
+    // 140 slots at `PERIOD` (8 ms each): past the threshold.
+    run.steps(140 * 8);
+    let state = run.harness.probe();
+    let frames = published(&state)[published(&before).len()..].to_vec();
+    assert_one_per_slot(&frames);
+    assert!(
+        frames.len() > STALL_RUN,
+        "a frame per slot: {}",
+        frames.len()
+    );
+    let reported = frames
+        .iter()
+        .position(|frame| frame.stalled_deferrals == 1)
+        .expect("the run was reported");
+    assert_eq!(
+        reported + 1,
+        STALL_RUN,
+        "reported in the 120th re-arming step"
+    );
+    assert!(
+        frames.iter().all(|frame| frame.stalled_deferrals <= 1),
+        "reported once per run"
+    );
+    armed.store(false, Ordering::SeqCst);
+    run.steps(40);
+    let settled = run.harness.probe();
+    run.steps(40);
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        settled.frames.len(),
+        "then idle"
     );
     run.harness.shutdown();
 }

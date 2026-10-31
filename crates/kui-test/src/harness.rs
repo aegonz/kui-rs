@@ -708,8 +708,8 @@ impl Harness {
         self.last_fired_lanes = fired.lanes;
         scheduler.recycle(fired);
         let rebuild_start = Instant::now();
-        // Every frame, as production `FrameStep::rebuild_layout_and_accessibility`
-        // does: `rebuild` decides itself whether there is anything to reconcile.
+        // Every frame, as production `FrameStep::rebuild_and_layout` does:
+        // `rebuild` decides itself whether there is anything to reconcile.
         feed_observers(&self.dirty_observers, &core.container.dirty_registry());
         let tree_or_overlay_changed = core.container.rebuild();
         let rebuild = rebuild_start.elapsed();
