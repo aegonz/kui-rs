@@ -1837,10 +1837,11 @@ impl ViewContainer {
     }
 
     /// Mark a full-tree reconcile for the next rebuild without asking for a
-    /// frame: the caller is inside a frame whose rebuild takes the mark, or
-    /// the frame has already been asked for elsewhere (for a theme sync
-    /// outside a frame, by the controller's `Rebuild` request to the attached
-    /// signal; see `sync_theme_controller`).
+    /// frame: the caller is inside a frame step whose rebuild takes the mark
+    /// (a geometry change the step applies), asks for the frame itself
+    /// (`update_viewport_geometry`), or the frame has already been asked for
+    /// elsewhere (for a theme sync outside a frame, by the controller's
+    /// `Rebuild` request to the attached signal; see `sync_theme_controller`).
     fn mark_full_tree_reconcile(&mut self, reason: FullTreeReconcileReason) {
         self.full_tree_reconcile_reason = Some(reason);
         self.reconciler.force_full_tree_reconcile();
@@ -2013,9 +2014,27 @@ impl ViewContainer {
     }
 
     /// Apply the complete logical window geometry published by the native
-    /// host. KUI lays out in logical points, but display scale is still part of
-    /// the root environment and accessibility coordinate contract.
+    /// host, outside a frame step. KUI lays out in logical points, but
+    /// display scale is still part of the root environment and accessibility
+    /// coordinate contract. A change that needs a full-tree reconcile asks
+    /// for a frame.
     pub(crate) fn update_viewport_geometry(&mut self, size: Size, scale_factor: f32) {
+        if self.apply_viewport_geometry(size, scale_factor) {
+            self.request_redraw();
+        }
+    }
+
+    /// [`Self::update_viewport_geometry`] inside a frame step that rebuilds
+    /// and lays out next (PPD-7): the full-tree reconcile is marked for that
+    /// rebuild, and no frame is requested. A request here would set its
+    /// lane bit after the step's `fire` drained the lanes, and the loop
+    /// would produce a second frame with nothing new in it.
+    pub(crate) fn update_viewport_geometry_in_frame(&mut self, size: Size, scale_factor: f32) {
+        self.apply_viewport_geometry(size, scale_factor);
+    }
+
+    /// Apply the geometry. Returns whether it marked a full-tree reconcile.
+    fn apply_viewport_geometry(&mut self, size: Size, scale_factor: f32) -> bool {
         let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
         } else {
@@ -2029,7 +2048,7 @@ impl ViewContainer {
         let size_changed = self.size != size;
         let scale_changed = previous_metrics.scale_factor != scale_factor;
         if !size_changed && !scale_changed {
-            return;
+            return false;
         }
 
         self.size = size;
@@ -2043,10 +2062,15 @@ impl ViewContainer {
         // AccessKit root transform, so it invalidates the root even when the
         // logical size and size class are unchanged. For a size-only change,
         // preserve the existing narrow size-class invalidation contract.
-        if scale_changed {
-            self.request_full_tree_reconcile(FullTreeReconcileReason::Environment);
+        let reconcile = if scale_changed {
+            Some(FullTreeReconcileReason::Environment)
         } else if Some(previous_metrics.size_class) != next_size_class {
-            self.request_full_tree_reconcile(FullTreeReconcileReason::SizeClass);
+            Some(FullTreeReconcileReason::SizeClass)
+        } else {
+            None
+        };
+        if let Some(reason) = reconcile {
+            self.mark_full_tree_reconcile(reason);
         }
 
         self.needs_layout = true;
@@ -2059,6 +2083,7 @@ impl ViewContainer {
         if let Some(layer) = Self::overlay_layer_mut_static(&mut self.reconciler) {
             layer.set_window_size(size);
         }
+        reconcile.is_some()
     }
 
     /// Read-only O(depth) check that walking `path`'s child indices from

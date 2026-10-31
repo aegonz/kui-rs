@@ -753,8 +753,10 @@ impl FrameStep {
         let geometry = pending.geometry;
         self.size = geometry.logical_size;
         self.scale_factor = geometry.scale_factor;
+        // PPD-7: this step rebuilds and lays out next, so a size-class or
+        // scale change is reconciled in it and asks for no further frame.
         self.container
-            .update_viewport_geometry(self.size, self.scale_factor as f32);
+            .update_viewport_geometry_in_frame(self.size, self.scale_factor as f32);
         Some(pending)
     }
 
