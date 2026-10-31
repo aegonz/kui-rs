@@ -723,7 +723,7 @@ impl Harness {
         let layout = layout_start.elapsed();
         let _ = core
             .container
-            .accessibility_tree_update_if_changed(tree_or_overlay_changed);
+            .accessibility_update(tree_or_overlay_changed, kui::frame::WorkBudget::unbounded());
         // Render too so paint-only invalidations and retained primitive
         // updates are exercised before the frame is closed, matching the
         // production phase order.

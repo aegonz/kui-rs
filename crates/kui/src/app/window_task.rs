@@ -928,8 +928,10 @@ impl WindowTask {
         }
         // A no-lane wake with marks pending is content demand (demand-api's
         // `pending_marks` rider): an async write or an input handler marked.
-        // The step's clean check reads the marks itself.
-        if reasons.contains(WakeReason::STATE) && self.step.has_pending_marks() {
+        // So is one with accessibility subtrees left to build (FW1'), whose
+        // deferral sent it. The step's clean check reads the marks itself,
+        // and a clean step continues the accessibility build.
+        if reasons.contains(WakeReason::STATE) && self.step.has_deferred_work() {
             let mut rebuild = FrameDemand::EMPTY;
             rebuild.insert(Lane::Rebuild);
             self.demand(rebuild, now);

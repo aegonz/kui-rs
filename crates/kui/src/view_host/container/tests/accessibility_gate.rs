@@ -1,9 +1,9 @@
 //! Change-gate for the per-frame accessibility tree rebuild.
 //!
-//! `accessibility_tree_update_if_changed` must skip the O(tree) walk + the
-//! cross-thread `TreeUpdate` send on a frame that changes nothing the a11y
-//! tree depends on (the mouse-move / paint-only hot path), while never
-//! skipping a frame that does (correctness for screen readers).
+//! `accessibility_update` must skip the O(tree) walk + the cross-thread
+//! `TreeUpdate` send on a frame that changes nothing the a11y tree depends
+//! on (the mouse-move / paint-only hot path), while never skipping a frame
+//! that does (correctness for screen readers).
 
 use super::*;
 
@@ -24,7 +24,8 @@ fn registry_accessibility_lane_bypasses_rebuild_layout_and_spatial_work() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some()
     );
 
@@ -50,7 +51,8 @@ fn registry_accessibility_lane_bypasses_rebuild_layout_and_spatial_work() {
 
     assert!(
         container
-            .accessibility_tree_update_if_changed(false)
+            .accessibility_update(false, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some(),
         "the actual accessibility gate must consume the lane and emit",
     );
@@ -75,7 +77,8 @@ fn inactive_adapter_drains_registry_lane_into_sticky_a11y_latch() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none()
     );
 
@@ -85,7 +88,8 @@ fn inactive_adapter_drains_registry_lane_into_sticky_a11y_latch() {
         .record_accessibility_changed(semantic_owner);
     assert!(
         container
-            .accessibility_tree_update_if_changed(false)
+            .accessibility_update(false, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none()
     );
 
@@ -97,7 +101,8 @@ fn inactive_adapter_drains_registry_lane_into_sticky_a11y_latch() {
     active.store(true, Ordering::Release);
     assert!(
         container
-            .accessibility_tree_update_if_changed(false)
+            .accessibility_update(false, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some()
     );
 }
@@ -114,7 +119,8 @@ fn clean_paint_only_frame_skips_the_accessibility_walk() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some(),
         "the first frame must emit to establish the AccessKit tree",
     );
@@ -125,7 +131,8 @@ fn clean_paint_only_frame_skips_the_accessibility_walk() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none(),
         "a clean repeat frame must not rebuild the a11y tree",
     );
@@ -144,7 +151,8 @@ fn pending_announcement_forces_an_accessibility_emit() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some()
     );
 
@@ -156,7 +164,8 @@ fn pending_announcement_forces_an_accessibility_emit() {
     let rebuilt = container.rebuild();
     container.layout();
     let update = container
-        .accessibility_tree_update_if_changed(rebuilt)
+        .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+        .update
         .expect("a pending announcement must force an emit");
     assert!(
         update.nodes.iter().any(|(_, n)| n.label() == Some("Saved")),
@@ -200,7 +209,8 @@ fn inactive_adapter_skips_every_accessibility_tree_build() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none(),
         "no AT is active: nothing may be built or sent",
     );
@@ -210,7 +220,8 @@ fn inactive_adapter_skips_every_accessibility_tree_build() {
         container.layout();
         assert!(
             container
-                .accessibility_tree_update_if_changed(rebuilt)
+                .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+                .update
                 .is_none(),
             "no AT is active: a data tick must not emit",
         );
@@ -246,7 +257,8 @@ fn activation_emits_one_full_tree_then_change_gates_resume() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none()
     );
 
@@ -255,7 +267,8 @@ fn activation_emits_one_full_tree_then_change_gates_resume() {
     let rebuilt = container.rebuild();
     container.layout();
     let update = container
-        .accessibility_tree_update_if_changed(rebuilt)
+        .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+        .update
         .expect("activation must force one full-tree emit on a clean frame");
     assert!(
         !update.nodes.is_empty(),
@@ -267,7 +280,8 @@ fn activation_emits_one_full_tree_then_change_gates_resume() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none(),
         "after the activation emit, clean frames must skip again",
     );
@@ -290,7 +304,8 @@ fn noop_incremental_layout_does_not_mark_a11y_dirty() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some()
     );
 
@@ -300,7 +315,8 @@ fn noop_incremental_layout_does_not_mark_a11y_dirty() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(false)
+            .accessibility_update(false, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none(),
         "a layout pass that moved no bounds must not force an a11y emit",
     );
@@ -311,7 +327,8 @@ fn noop_incremental_layout_does_not_mark_a11y_dirty() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some(),
         "a full relayout (resize) must still force an a11y emit",
     );
@@ -334,14 +351,16 @@ fn an_accessibility_only_event_forces_a_fresh_emit() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some()
     );
     let rebuilt = container.rebuild();
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_none()
     );
 
@@ -352,7 +371,8 @@ fn an_accessibility_only_event_forces_a_fresh_emit() {
     container.layout();
     assert!(
         container
-            .accessibility_tree_update_if_changed(rebuilt)
+            .accessibility_update(rebuilt, crate::frame::WorkBudget::unbounded())
+            .update
             .is_some(),
         "an accessibility-only event must force a fresh a11y emit",
     );

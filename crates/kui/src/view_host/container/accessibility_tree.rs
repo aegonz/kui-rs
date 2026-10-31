@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 
+use smallvec::SmallVec;
+
 use super::{
     AccessibilityNode, Action, ActionData, ActionRequest, AnyElement, ElementId, EventOutcome,
     EventTimestamp, FocusReason, Hash, Hasher, InputEvent, Key, KeyboardEvent, NamedKey, Node,
     NodeId, Point, Rect, TreeId, TreeUpdate, ViewContainer, accessibility,
 };
 use crate::accessibility::{AccessibilityActionRequest, AccessibilityRole};
+use crate::frame::WorkBudget;
 use crate::input::{Command, CommandScope};
+use crate::overlay::OverlayId;
 use crate::overlay::host::OverlayHostElement;
 
 /// High-bit-tagged NodeId range used for announcement virtual nodes. The
@@ -21,75 +25,396 @@ pub(super) enum AccessibilityTarget {
     VirtualChild { owner: ElementId, index: usize },
 }
 
+/// One root child of the accessibility tree (FW1'): the user view, or one
+/// laid-out overlay entry. The tree is built, sent and deferred by these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum A11ySubtree {
+    /// The user's view, through the overlay host's user slot.
+    UserView,
+    /// One overlay entry.
+    Overlay(OverlayId),
+}
+
+/// A subtree AccessKit holds, and the root it was last sent with (`None`
+/// when it projected no node).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SentSubtree {
+    key: A11ySubtree,
+    root: Option<NodeId>,
+}
+
+/// What [`ViewContainer::accessibility_update`] produced (FW1').
+#[derive(Debug, Default)]
+pub struct AccessibilityEmit {
+    /// The update to send to the platform adapter, if anything was built.
+    pub update: Option<TreeUpdate>,
+    /// Subtrees are left to build. The frame step defers
+    /// [`DeferredWork::Accessibility`](crate::frame::DeferredWork::Accessibility),
+    /// and its next step continues the build.
+    pub deferred: bool,
+}
+
+/// The action-target table as one subtree's collection writes it: every
+/// entry carries the subtree.
+struct SubtreeTargets<'m> {
+    key: A11ySubtree,
+    map: &'m mut HashMap<u64, (A11ySubtree, AccessibilityTarget)>,
+}
+
+impl SubtreeTargets<'_> {
+    fn insert(&mut self, id: u64, target: AccessibilityTarget) {
+        self.map.insert(id, (self.key, target));
+    }
+}
+
 impl ViewContainer {
-    /// Build a full AccessKit tree update from the current layout.
+    /// Build a whole AccessKit tree update from the current layout, for a
+    /// query (devtools, tests). It replaces the action-target table with
+    /// this tree's, so actions on what it returns route. It leaves the
+    /// per-frame emit's record of what AccessKit holds alone, and the
+    /// build counter does not count it.
     pub fn accessibility_tree_update(&self) -> TreeUpdate {
         let mut nodes = Vec::new();
         let mut root_children = Vec::new();
         let mut targets = HashMap::new();
-
-        if let Some(root) = self.reconciler.root() {
-            let host = root
-                .as_any()
-                .downcast_ref::<OverlayHostElement>()
-                .expect("ViewContainer root must be an OverlayHostElement");
-            let local_bounds = host.user_view_bounds();
-            let user_bounds = Rect::new(
-                Point::new(
-                    self.root_bounds.origin.x + local_bounds.origin.x,
-                    self.root_bounds.origin.y + local_bounds.origin.y,
-                ),
-                local_bounds.size,
-            );
-            // Preserve the user's historical path namespace: the former
-            // full-host walk reached this subtree through child[0]. Overlay
-            // entries remain an explicit second pass below because that
-            // route owns their layout gate, absolute bounds, and
-            // OverlayId-derived salt.
-            let mut path = vec![OverlayHostElement::USER_VIEW];
-            if let Some(id) = Self::collect_accessibility_tree(
-                host.user_view(),
-                user_bounds,
-                1,
-                &mut path,
-                &mut nodes,
-                &mut targets,
-            ) {
-                root_children.push(id);
+        for key in self.accessibility_subtrees() {
+            if let Some(root) = self.collect_subtree(key, &mut nodes, &mut targets) {
+                root_children.push(root);
             }
         }
+        // Wholesale replacement is atomic with respect to action routing.
+        *self.a11y_targets.lock() = targets;
+        self.drain_announcements(&mut nodes, &mut root_children);
+        let focus = self.accessibility_focus(|id| nodes.iter().any(|(node_id, _)| *node_id == id));
+        accessibility::full_tree_update(
+            root_children,
+            nodes,
+            focus,
+            self.accessibility_scale_factor(),
+        )
+    }
 
-        if let Some(layer) = Self::overlay_layer_static(&self.reconciler) {
-            for entry in layer.entries() {
-                let Some(element) = layer.element_for(entry.id) else {
-                    continue;
-                };
-                // Pre-layout entries don't appear in the a11y tree —
-                // their geometry is unknown until `layout_overlays`
-                // runs. Skipping defers them to the next frame rather
-                // than emitting bogus zero-rects.
-                let Some(bounds) = entry.bounds else {
-                    continue;
-                };
-                let mut path = vec![entry.id.value() as usize];
-                if let Some(id) = Self::collect_accessibility_tree(
-                    element,
-                    bounds,
-                    2 ^ entry.id.value(),
-                    &mut path,
-                    &mut nodes,
-                    &mut targets,
-                ) {
-                    root_children.push(id);
+    /// This frame's accessibility update, built by subtree under `budget`
+    /// (FW1'; design §1 step 12 and §5). The frame step calls it after
+    /// publish, so the build is off the input-to-present path.
+    ///
+    /// Activation gate (audit G7): while the AT latch is inactive, nothing
+    /// is built — AccessKit's own laziness is the `update_if_active`
+    /// closure, so building the update eagerly and letting the adapter
+    /// discard it defeated the design. Announcements queued while inactive
+    /// are dropped (no AT can hear them, and the queue must not grow
+    /// unbounded), and so is the record of what AccessKit holds. The
+    /// inactive→active transition (AccessKit's `ActivationHandler` fired;
+    /// our handler returned `None`, leaving the platform adapter in
+    /// placeholder state) sends one whole tree on the next emit whatever
+    /// the budget, which is what the placeholder adapter needs to finish
+    /// activating. So does the first emit.
+    ///
+    /// Change gate: `tree_or_overlay_changed` is the [`Self::rebuild`]
+    /// result for this frame. The other inputs are read here: a layout pass
+    /// that moved bounds (`a11y_dirty`, set by [`Self::layout`]), semantic
+    /// marks, a focus move, and pending live-region announcements. A
+    /// paint-only frame (a crosshair following the cursor) changes none of
+    /// these and builds nothing, unless subtrees are left from an earlier
+    /// emit. It never skips with an announcement pending: this is what
+    /// drains the announcer queue.
+    ///
+    /// By subtree: the tree's root children are the user view and each
+    /// laid-out overlay entry. kui keeps no per-node accessibility dirt, so
+    /// a change makes every subtree pending. The subtree that holds focus
+    /// is built first, then the oldest pending one, then the rest while
+    /// `budget` has time left: every emit makes progress, so no subtree
+    /// starves. The update lists each subtree AccessKit holds by the root
+    /// it was last sent with, so AccessKit keeps it, and leaves out a
+    /// subtree AccessKit never received until it is built. `deferred`
+    /// reports subtrees still pending; an emit with nothing new continues
+    /// them.
+    pub fn accessibility_update(
+        &mut self,
+        tree_or_overlay_changed: bool,
+        budget: WorkBudget<'_>,
+    ) -> AccessibilityEmit {
+        // Semantic-only dirt belongs to this gate, not rebuild/layout/paint.
+        // Drain before checking AT activation: an inactive adapter avoids the
+        // tree walk, while `a11y_dirty` remains sticky until a later active
+        // emission consumes the semantic change.
+        self.dirty_registry
+            .drain_accessibility_changed_into(&mut self.accessibility_dirty_scratch);
+        self.accessibility_dirty_scratch_peak
+            .record(self.accessibility_dirty_scratch.len());
+        if !self.accessibility_dirty_scratch.is_empty() {
+            self.a11y_dirty = true;
+        }
+        let active = self
+            .a11y_activation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let just_activated = active && !self.a11y_was_active;
+        self.a11y_was_active = active;
+        if !active {
+            // No assistive tech: skip the build and the send. Drop queued
+            // announcements so the sink cannot grow unbounded; the sticky
+            // change flags (a11y_dirty, focus bookkeeping) stay latched —
+            // the activation emit sends a whole tree anyway.
+            if !self.announcer_sink.is_empty() {
+                drop(self.announcer_sink.drain());
+            }
+            self.a11y_sent.clear();
+            self.a11y_pending.clear();
+            return AccessibilityEmit::default();
+        }
+        let focus = self.interaction_state.focused();
+        let full = just_activated || !self.a11y_emitted_once;
+        let should = full
+            || accessibility_should_emit(
+                self.a11y_emitted_once,
+                tree_or_overlay_changed,
+                self.a11y_dirty,
+                !self.announcer_sink.is_empty(),
+                focus != self.a11y_last_focus,
+            );
+        // Nothing changed and nothing is left (the paint-only hot path):
+        // the overlay entries are not walked.
+        if !should && self.a11y_pending.is_empty() {
+            return AccessibilityEmit::default();
+        }
+        let current = self.accessibility_subtrees();
+        // A subtree that is gone leaves AccessKit's tree when its root is
+        // no longer listed, and takes its action targets with it: only a
+        // subtree that is built drops its own, so without this the table
+        // would grow with every overlay the window shows and closes.
+        let tracked = self.a11y_pending.len() + self.a11y_sent.len();
+        self.a11y_pending.retain(|key| current.contains(key));
+        self.a11y_sent.retain(|sent| current.contains(&sent.key));
+        if self.a11y_pending.len() + self.a11y_sent.len() < tracked {
+            self.a11y_targets
+                .lock()
+                .retain(|_, (key, _)| current.contains(key));
+        }
+        if should {
+            for key in &current {
+                if !self.a11y_pending.contains(key) {
+                    self.a11y_pending.push(*key);
                 }
             }
+        } else if self.a11y_pending.is_empty() {
+            return AccessibilityEmit::default();
         }
+        let mut pending = std::mem::take(&mut self.a11y_pending);
+        let mut nodes = Vec::new();
+        let built = self.build_pending(full, focus, budget, &mut pending, &mut nodes);
+        let mut sent = std::mem::take(&mut self.a11y_sent);
+        if full {
+            sent.clear();
+        }
+        let mut root_children = merge_roots(&current, &built, &mut sent);
+        self.drain_announcements(&mut nodes, &mut root_children);
+        // The focus may name only a node AccessKit holds after this update:
+        // one of a subtree built now or held.
+        let focus_id = {
+            let targets = self.a11y_targets.lock();
+            self.accessibility_focus(|id| {
+                targets
+                    .get(&id.0)
+                    .is_some_and(|(key, _)| sent.iter().any(|held| held.key == *key))
+            })
+        };
+        let update = accessibility::full_tree_update(
+            root_children,
+            nodes,
+            focus_id,
+            self.accessibility_scale_factor(),
+        );
+        #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
+        {
+            self.a11y_tree_builds += 1;
+        }
+        self.a11y_emitted_once = true;
+        self.a11y_last_focus = focus;
+        self.a11y_dirty = false;
+        let deferred = !pending.is_empty();
+        self.a11y_pending = pending;
+        self.a11y_sent = sent;
+        AccessibilityEmit {
+            update: Some(update),
+            deferred,
+        }
+    }
 
-        // Wholesale replacement is atomic with respect to action routing.
-        // Every emit is a full tree, so stale adapter-held ids either retain
-        // their exact backing target or miss conservatively.
-        *self.a11y_targets.lock() = targets;
+    /// Whether accessibility subtrees are left from a budgeted emit while
+    /// assistive technology listens (FW1'). The frame step continues them
+    /// in its next step, clean or not.
+    pub fn accessibility_continuation_pending(&self) -> bool {
+        !self.a11y_pending.is_empty()
+            && self
+                .a11y_activation
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
 
+    /// The tree's root children in emit order: the user view, then each
+    /// laid-out overlay entry. An entry with no bounds yet is left out
+    /// until its first layout (its geometry is unknown, and a zero rect
+    /// would be bogus).
+    fn accessibility_subtrees(&self) -> SmallVec<[A11ySubtree; 4]> {
+        let mut keys = SmallVec::new();
+        if self.reconciler.root().is_some() {
+            keys.push(A11ySubtree::UserView);
+        }
+        if let Some(layer) = Self::overlay_layer_static(&self.reconciler) {
+            keys.extend(
+                layer
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.bounds.is_some() && layer.element_for(entry.id).is_some())
+                    .map(|entry| A11ySubtree::Overlay(entry.id)),
+            );
+        }
+        keys
+    }
+
+    /// Collect subtree `key` into `nodes` and its action targets into
+    /// `targets`, and return its root. The user view keeps the user's
+    /// historical path namespace: the former full-host walk reached it
+    /// through child[0], salt 1. An overlay entry is projected with its
+    /// window-space bounds, path `[id]` and salt `2 ^ id`.
+    fn collect_subtree(
+        &self,
+        key: A11ySubtree,
+        nodes: &mut Vec<(NodeId, Node)>,
+        targets: &mut HashMap<u64, (A11ySubtree, AccessibilityTarget)>,
+    ) -> Option<NodeId> {
+        let mut targets = SubtreeTargets { key, map: targets };
+        match key {
+            A11ySubtree::UserView => {
+                let root = self.reconciler.root()?;
+                let host = root
+                    .as_any()
+                    .downcast_ref::<OverlayHostElement>()
+                    .expect("ViewContainer root must be an OverlayHostElement");
+                let local_bounds = host.user_view_bounds();
+                let user_bounds = Rect::new(
+                    Point::new(
+                        self.root_bounds.origin.x + local_bounds.origin.x,
+                        self.root_bounds.origin.y + local_bounds.origin.y,
+                    ),
+                    local_bounds.size,
+                );
+                let mut path = vec![OverlayHostElement::USER_VIEW];
+                Self::collect_accessibility_tree(
+                    host.user_view(),
+                    user_bounds,
+                    1,
+                    &mut path,
+                    nodes,
+                    &mut targets,
+                )
+            }
+            A11ySubtree::Overlay(id) => {
+                let layer = Self::overlay_layer_static(&self.reconciler)?;
+                let element = layer.element_for(id)?;
+                let bounds = layer
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.id == id)?
+                    .bounds?;
+                let mut path = vec![id.value() as usize];
+                Self::collect_accessibility_tree(
+                    element,
+                    bounds,
+                    2 ^ id.value(),
+                    &mut path,
+                    nodes,
+                    &mut targets,
+                )
+            }
+        }
+    }
+
+    /// Build what this emit builds out of `pending`, into `nodes`: every
+    /// subtree for a whole tree; otherwise the focused subtree if it is
+    /// pending, the oldest pending one, then more, oldest first, while
+    /// `budget` has time left (one clock read per check). Returns each
+    /// built subtree with its root.
+    fn build_pending(
+        &self,
+        full: bool,
+        focus: Option<ElementId>,
+        budget: WorkBudget<'_>,
+        pending: &mut Vec<A11ySubtree>,
+        nodes: &mut Vec<(NodeId, Node)>,
+    ) -> SmallVec<[(A11ySubtree, Option<NodeId>); 4]> {
+        let mut built = SmallVec::new();
+        if full {
+            self.a11y_targets.lock().clear();
+            for key in pending.drain(..) {
+                built.push((key, self.build_subtree(key, nodes)));
+            }
+            return built;
+        }
+        let focused = focus.and_then(|id| self.accessibility_subtree_of(id));
+        if let Some(at) = focused.and_then(|key| pending.iter().position(|held| *held == key)) {
+            let key = pending.remove(at);
+            built.push((key, self.build_subtree(key, nodes)));
+        }
+        if !pending.is_empty() {
+            let key = pending.remove(0);
+            built.push((key, self.build_subtree(key, nodes)));
+        }
+        while !pending.is_empty() && !budget.remaining().is_zero() {
+            let key = pending.remove(0);
+            built.push((key, self.build_subtree(key, nodes)));
+        }
+        built
+    }
+
+    /// Build subtree `key` into `nodes`: its old action targets go, its new
+    /// ones come in, and its root comes back.
+    fn build_subtree(&self, key: A11ySubtree, nodes: &mut Vec<(NodeId, Node)>) -> Option<NodeId> {
+        let mut targets = self.a11y_targets.lock();
+        targets.retain(|_, (owner, _)| *owner != key);
+        self.collect_subtree(key, nodes, &mut targets)
+    }
+
+    /// The subtree that holds element `id`: the one its node was last built
+    /// in, else its place in the reconciled tree (the host's user slot, or
+    /// an overlay entry's content slot).
+    fn accessibility_subtree_of(&self, id: ElementId) -> Option<A11ySubtree> {
+        let held = self
+            .a11y_targets
+            .lock()
+            .get(&accessibility::node_id_for_element(id).0)
+            .map(|&(key, _)| key);
+        if held.is_some() {
+            return held;
+        }
+        let path = self.path_for_id(id)?;
+        if path.first() == Some(&OverlayHostElement::USER_VIEW) {
+            return Some(A11ySubtree::UserView);
+        }
+        let content_idx = *path.get(1)?;
+        let layer = Self::overlay_layer_static(&self.reconciler)?;
+        layer
+            .entries()
+            .iter()
+            .find(|entry| layer.content_idx_for(entry.id) == Some(content_idx))
+            .map(|entry| A11ySubtree::Overlay(entry.id))
+    }
+
+    /// The action target of node `raw_node`, as the build that projected
+    /// the node recorded it.
+    fn accessibility_target(&self, raw_node: u64) -> Option<AccessibilityTarget> {
+        self.a11y_targets
+            .lock()
+            .get(&raw_node)
+            .map(|&(_, target)| target)
+    }
+
+    /// Drain queued live-region announcements into `nodes`, as virtual
+    /// nodes parented under the root.
+    fn drain_announcements(
+        &self,
+        nodes: &mut Vec<(NodeId, Node)>,
+        root_children: &mut Vec<NodeId>,
+    ) {
         // Drain queued live-region announcements and emit them as virtual
         // nodes parented under the root, shaped to each platform adapter's
         // trigger contract (audit C-040):
@@ -117,7 +442,11 @@ impl ViewContainer {
             nodes.push((id, node.to_accesskit_node(std::iter::empty::<NodeId>())));
             root_children.push(id);
         }
+    }
 
+    /// The update's focus: the focused element's node when `emitted` says
+    /// AccessKit holds it after the update, else the window root.
+    fn accessibility_focus(&self, emitted: impl Fn(NodeId) -> bool) -> NodeId {
         // The unified focus chain covers user view + modal subtrees;
         // `interaction_state.focused()` is authoritative — but the focus id
         // may only reference a node that was actually emitted:
@@ -127,12 +456,12 @@ impl ViewContainer {
         // `.element_id`), so a dangling focus clamps to the window root —
         // a degraded announcement instead of an AT-only main-thread crash.
         // The warn keeps the underlying authoring gap visible.
-        let focus = match self
+        match self
             .interaction_state
             .focused()
             .map(accessibility::node_id_for_element)
         {
-            Some(id) if nodes.iter().any(|(node_id, _)| *node_id == id) => id,
+            Some(id) if emitted(id) => id,
             Some(id) => {
                 tracing::warn!(
                     target: "kui::accessibility",
@@ -143,94 +472,15 @@ impl ViewContainer {
                 accessibility::ROOT_NODE_ID
             }
             None => accessibility::ROOT_NODE_ID,
-        };
-
-        let scale_factor = self
-            .environment
-            .get::<crate::responsive::ViewportMetrics>()
-            .map_or(1.0, |metrics| f64::from(metrics.scale_factor));
-        accessibility::full_tree_update(root_children, nodes, focus, scale_factor)
+        }
     }
 
-    /// Build + return the accessibility tree update only when assistive
-    /// technology is active AND something the tree depends on may have
-    /// changed since the last emit; otherwise `None`, so the caller skips
-    /// both the O(tree) walk and the cross-thread send.
-    ///
-    /// Activation gate (audit G7): while the AT latch is inactive,
-    /// nothing is built — AccessKit's own laziness is the
-    /// `update_if_active` CLOSURE, so building the update eagerly on the
-    /// producer side and letting the adapter discard it defeated the
-    /// design. The inactive→active transition (AccessKit's
-    /// `ActivationHandler` fired; our handler returned `None`, leaving
-    /// the platform adapter in placeholder state) forces one emit on the
-    /// next produced frame regardless of the change gates; every kui
-    /// emit is a full `TreeUpdate`, which is exactly what the
-    /// placeholder adapter requires to finish activating. Announcements
-    /// queued while inactive are dropped — no AT can hear them, and the
-    /// queue must not grow unbounded.
-    ///
-    /// `tree_or_overlay_changed` is the [`Self::rebuild`] result for this frame
-    /// (any reconcile / overlay change). The remaining inputs are read here: a
-    /// layout pass that moved bounds (`a11y_dirty`, set by [`Self::layout`]), a
-    /// focus move, and pending live-region announcements. A paint-only frame
-    /// (e.g. a crosshair following the cursor) changes none of these, so it is
-    /// skipped — the dominant per-frame accessibility cost on the mouse-move
-    /// hot path.
-    ///
-    /// Never skips while active with an announcement pending —
-    /// [`Self::accessibility_tree_update`] is what drains the announcer queue.
-    pub fn accessibility_tree_update_if_changed(
-        &mut self,
-        tree_or_overlay_changed: bool,
-    ) -> Option<TreeUpdate> {
-        // Semantic-only dirt belongs to this gate, not rebuild/layout/paint.
-        // Drain before checking AT activation: an inactive adapter avoids the
-        // tree walk, while `a11y_dirty` remains sticky until a later active
-        // emission consumes the semantic change.
-        self.dirty_registry
-            .drain_accessibility_changed_into(&mut self.accessibility_dirty_scratch);
-        self.accessibility_dirty_scratch_peak
-            .record(self.accessibility_dirty_scratch.len());
-        if !self.accessibility_dirty_scratch.is_empty() {
-            self.a11y_dirty = true;
-        }
-        let active = self
-            .a11y_activation
-            .load(std::sync::atomic::Ordering::Acquire);
-        let just_activated = active && !self.a11y_was_active;
-        self.a11y_was_active = active;
-        if !active {
-            // No assistive tech: skip the build and the send. Drop queued
-            // announcements so the sink cannot grow unbounded; the sticky
-            // change flags (a11y_dirty, focus bookkeeping) stay latched —
-            // the activation emit below refreshes everything anyway.
-            if !self.announcer_sink.is_empty() {
-                drop(self.announcer_sink.drain());
-            }
-            return None;
-        }
-        let focus = self.interaction_state.focused();
-        let should = just_activated
-            || accessibility_should_emit(
-                self.a11y_emitted_once,
-                tree_or_overlay_changed,
-                self.a11y_dirty,
-                !self.announcer_sink.is_empty(),
-                focus != self.a11y_last_focus,
-            );
-        if !should {
-            return None;
-        }
-        #[cfg(any(test, feature = "test-introspection", feature = "bench-internals"))]
-        {
-            self.a11y_tree_builds += 1;
-        }
-        let update = self.accessibility_tree_update();
-        self.a11y_emitted_once = true;
-        self.a11y_last_focus = focus;
-        self.a11y_dirty = false;
-        Some(update)
+    /// The window's scale: AccessKit's root converts logical points to
+    /// physical pixels with it.
+    fn accessibility_scale_factor(&self) -> f64 {
+        self.environment
+            .get::<crate::responsive::ViewportMetrics>()
+            .map_or(1.0, |metrics| f64::from(metrics.scale_factor))
     }
 
     /// Route an AccessKit action request back into the framework.
@@ -248,7 +498,7 @@ impl ViewContainer {
         }
 
         let raw_node = request.target_node.0;
-        let mapped = self.a11y_targets.lock().get(&raw_node).copied();
+        let mapped = self.accessibility_target(raw_node);
         if let Some(AccessibilityTarget::VirtualChild { owner, index }) = mapped {
             return match request.action {
                 Action::Click => self.perform_element_accessibility_action(
@@ -469,7 +719,7 @@ impl ViewContainer {
         salt: u64,
         path: &mut Vec<usize>,
         nodes: &mut Vec<(NodeId, Node)>,
-        targets: &mut HashMap<u64, AccessibilityTarget>,
+        targets: &mut SubtreeTargets<'_>,
     ) -> Option<NodeId> {
         let mut child_ids = Vec::new();
         let mut virtual_ids = Vec::new();
@@ -572,7 +822,48 @@ impl ViewContainer {
     }
 }
 
-/// Whether `accessibility_tree_update_if_changed` must rebuild + emit the
+/// The window's children in the tree's order, and the record of what
+/// AccessKit holds after this update (FW1'): a subtree built now by its new
+/// root, one AccessKit holds by the root it holds, and one AccessKit never
+/// received is left out until it is built. A child that AccessKit does not
+/// hold and the update does not carry makes `accesskit_consumer` panic.
+fn merge_roots(
+    current: &[A11ySubtree],
+    built: &[(A11ySubtree, Option<NodeId>)],
+    sent: &mut Vec<SentSubtree>,
+) -> Vec<NodeId> {
+    let mut now_held: SmallVec<[SentSubtree; 4]> = SmallVec::new();
+    let mut roots = Vec::with_capacity(current.len());
+    for &key in current {
+        let root = built
+            .iter()
+            .find(|(built_key, _)| *built_key == key)
+            .map(|&(_, root)| root)
+            .or_else(|| {
+                sent.iter()
+                    .find(|held| held.key == key)
+                    .map(|held| held.root)
+            });
+        // `None`: never sent, and not built now.
+        let Some(root) = root else {
+            continue;
+        };
+        roots.extend(root);
+        now_held.push(SentSubtree { key, root });
+    }
+    debug_assert!(
+        roots
+            .iter()
+            .enumerate()
+            .all(|(at, id)| !roots[..at].contains(id)),
+        "two accessibility subtrees share a root: {roots:?}"
+    );
+    sent.clear();
+    sent.extend(now_held);
+    roots
+}
+
+/// Whether `accessibility_update` must rebuild + emit the
 /// AccessKit tree this frame, versus skipping because it is provably identical
 /// to the last emit.
 ///

@@ -207,7 +207,7 @@ fn idle_checks_keep_1500_id_frames_allocation_free_and_capacity_stable() {
         }
         registry.record_layout_changed(probe_id);
         container.layout();
-        container.accessibility_tree_update_if_changed(false);
+        container.accessibility_update(false, crate::frame::WorkBudget::unbounded());
         container.shrink_idle_capacity(start + period * slot);
     };
     for slot in 0..4 {
