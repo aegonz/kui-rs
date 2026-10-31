@@ -2,8 +2,9 @@
 //!
 //! Application code registers shader sources + a uniform schema at
 //! `App` construction time and receives a [`ShaderId`]. The registry
-//! is sealed when `App::run()` is called and snapshotted into each
-//! window's renderer, which compiles one `RenderPipeline` per id.
+//! is sealed when `App::run()` is called and handed to the device's
+//! `PipelineSet`, which builds one `RenderPipeline` per id and target
+//! format, off the frame path.
 //!
 //! This module is pure Rust — it owns shader sources, schemas, uniform
 //! byte layouts, and per-shader uniform value containers, but never
@@ -498,9 +499,8 @@ fn vs_effect(@builtin(vertex_index) vid: u32) -> VertexOutput {
 /// Constructed empty inside `App::new()`. Shaders are added via
 /// `App::register_shader` (which forwards to [`Self::register`]).
 /// When `App::run()` is called the registry is wrapped in an `Arc`
-/// and snapshotted into each window's renderer; the device's
-/// `PipelineSet` builds one `RenderPipeline` per shader and target
-/// format, off the frame path.
+/// owned by the device's `PipelineSet`, which builds one
+/// `RenderPipeline` per shader and target format, off the frame path.
 #[derive(Debug, Default, Clone)]
 pub struct ShaderRegistry {
     entries: Vec<RegisteredShader>,
