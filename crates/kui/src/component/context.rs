@@ -372,7 +372,8 @@ impl<'a> BuildContext<'a> {
     }
 
     /// What the frame step may still spend (FW1', ADR-047 rule 5).
-    /// Unbounded outside a frame step.
+    /// Unbounded outside a frame step, and in a context an element builds
+    /// for its own children (see [`Self::defer`]).
     #[inline]
     pub const fn budget(&self) -> WorkBudget<'a> {
         self.budget
@@ -389,6 +390,13 @@ impl<'a> BuildContext<'a> {
     /// the rest on `Lane::Rebuild`. A repeat is dropped. With no current
     /// element (a context outside any rebuild) nothing is deferred, and a
     /// warning is logged.
+    ///
+    /// Only the contexts the container builds for those two passes, and
+    /// the scopes derived from them, carry the step's budget and hand on
+    /// what was deferred. A context an element builds for its own
+    /// children, such as the one a virtual grid reconciles its cells with
+    /// during its layout, is unbounded, and what its views defer is
+    /// dropped with no warning.
     ///
     /// Progress contract: a view that defers makes progress in every frame
     /// it runs. Apply one unit, then check [`Self::budget`] before each
