@@ -3,9 +3,14 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use super::replay::RANGE_NS;
+use parking_lot::Mutex;
+
+use super::replay::{Playback, RANGE_NS, ReplayRig, SeekSink};
 use crate::chart::model::{Candle, synthetic_candle};
+use crate::scene::FRAME_DT;
+use crate::workload::{WorkloadCounters, bump};
 
 /// Bars in one chart's deck.
 pub const DECK_BARS: usize = 100_000;
@@ -104,9 +109,171 @@ impl Deck {
     }
 }
 
+/// The acquisition RPCs a commit starts (`WL:245-248`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rpc {
+    /// `EnsureData`.
+    EnsureData,
+    /// `FetchTrades`.
+    FetchTrades,
+    /// `FetchTradeDensity`.
+    FetchTradeDensity,
+    /// `FetchBars`: the bars every chart rewrites from.
+    FetchBars,
+}
+
+impl Rpc {
+    /// Every RPC, in `WL:245-248`'s order.
+    pub const ALL: [Self; 4] = [
+        Self::EnsureData,
+        Self::FetchTrades,
+        Self::FetchTradeDensity,
+        Self::FetchBars,
+    ];
+
+    /// The logged p50, or with `p95` the logged p95 (computed from the logs).
+    pub const fn latency(self, p95: bool) -> Duration {
+        let ms = match (self, p95) {
+            (Self::EnsureData, false) => 39,
+            (Self::EnsureData, true) => 127,
+            (Self::FetchTrades, false) => 54,
+            (Self::FetchTrades, true) => 247,
+            (Self::FetchTradeDensity, false) => 107,
+            (Self::FetchTradeDensity, true) => 493,
+            (Self::FetchBars, false) => 31,
+            (Self::FetchBars, true) => 91,
+        };
+        Duration::from_millis(ms)
+    }
+}
+
+/// The T1 frame whose tick lands a result of `latency` committed in frame
+/// `commit_frame`'s `drive_input`, which runs before that frame's tick and
+/// so sees the time of tick `commit_frame - 1`.
+pub fn landing_frame(commit_frame: u64, latency: Duration) -> u64 {
+    let ticks = latency.as_nanos().div_ceil(FRAME_DT.as_nanos());
+    commit_frame
+        .saturating_sub(1)
+        .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
+}
+
+struct AcquisitionState {
+    now: Duration,
+    pending: Vec<(Duration, Rpc)>,
+    commits: u64,
+    awaiting: bool,
+}
+
+/// B4's acquisition: the RPCs a commit starts, and their landings.
+///
+/// A commit seeks and starts the four RPCs (odd-numbered commits at p50,
+/// even-numbered ones at p95); play resumes at 1x when the last result
+/// lands. A preview abandons results still in flight.
+///
+/// A commit, a preview and a poll each run whole under the acquisition's
+/// lock, so a preview from the UI thread never falls between a poll on the
+/// clock's thread taking its results and landing them: play never resumes
+/// after a preview, and FetchBars never warms the tiles around a preview's
+/// playhead. The lock order is acquisition → rig → group.
+pub struct Acquisition {
+    rig: Arc<ReplayRig>,
+    decks: Vec<Arc<Deck>>,
+    counters: Arc<WorkloadCounters>,
+    state: Mutex<AcquisitionState>,
+}
+
+impl Acquisition {
+    /// An idle acquisition over `rig` and the charts' `decks`.
+    pub fn new(
+        rig: Arc<ReplayRig>,
+        decks: Vec<Arc<Deck>>,
+        counters: Arc<WorkloadCounters>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            rig,
+            decks,
+            counters,
+            state: Mutex::new(AcquisitionState {
+                now: Duration::ZERO,
+                pending: Vec::with_capacity(Rpc::ALL.len()),
+                commits: 0,
+                awaiting: false,
+            }),
+        })
+    }
+
+    /// Set the clock: virtual time in T1, the run's elapsed time in T3.
+    pub fn set_now(&self, now: Duration) {
+        self.state.lock().now = now;
+    }
+
+    /// Results not landed yet.
+    pub fn in_flight(&self) -> usize {
+        self.state.lock().pending.len()
+    }
+
+    /// Land every result due by now; how many landed.
+    pub fn poll(&self) -> usize {
+        let mut state = self.state.lock();
+        let now = state.now;
+        let mut landed = 0;
+        state.pending.retain(|&(due, rpc)| {
+            let lands = due <= now;
+            if lands {
+                self.land(rpc);
+                landed += 1;
+            }
+            !lands
+        });
+        if state.awaiting && state.pending.is_empty() {
+            state.awaiting = false;
+            self.rig.set(Playback::Speed(1));
+        }
+        landed
+    }
+
+    fn land(&self, rpc: Rpc) {
+        let cursor = self.rig.cursor_ns();
+        if rpc == Rpc::FetchBars {
+            let bar = Deck::bar_of(cursor);
+            for deck in &self.decks {
+                deck.warm_around(bar);
+            }
+            self.rig.group().seek_to(cursor);
+        } else {
+            self.rig.group().publish_data();
+        }
+        bump(&self.counters.landings, 1);
+    }
+}
+
+impl SeekSink for Acquisition {
+    fn preview(&self, cursor_ns: u64) {
+        let mut state = self.state.lock();
+        state.pending.clear();
+        state.awaiting = false;
+        self.rig.preview(cursor_ns);
+    }
+
+    fn commit(&self, cursor_ns: u64) {
+        let mut state = self.state.lock();
+        self.rig.jump_to(cursor_ns);
+        let p95 = !state.commits.is_multiple_of(2);
+        state.commits += 1;
+        let now = state.now;
+        state.pending.clear();
+        state
+            .pending
+            .extend(Rpc::ALL.iter().map(|&rpc| (now + rpc.latency(p95), rpc)));
+        state.awaiting = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dense::replay::ReplayGroup;
+    use crate::workload::read;
 
     #[test]
     fn a_window_copies_warm_tiles_and_flattens_cold_ones() {
@@ -164,5 +331,63 @@ mod tests {
         assert_eq!(Deck::bar_of(RANGE_NS / 2), DECK_BARS / 2);
         assert_eq!(Deck::bar_of(RANGE_NS), DECK_BARS - 1);
         assert_eq!(Deck::bar_of(u64::MAX), DECK_BARS - 1);
+    }
+
+    #[test]
+    fn results_land_on_the_frames_the_logged_latencies_give() {
+        let p50 = Rpc::ALL.map(|rpc| landing_frame(60, rpc.latency(false)));
+        assert_eq!(p50, [62, 63, 66, 61]);
+        let p95 = Rpc::ALL.map(|rpc| landing_frame(180, rpc.latency(true)));
+        assert_eq!(p95, [187, 194, 209, 185]);
+        assert_eq!(landing_frame(60, Duration::MAX), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn a_commit_lands_four_results_then_resumes_play() {
+        let group = ReplayGroup::new();
+        let rig = ReplayRig::new(Arc::clone(&group));
+        let decks = vec![Deck::new(0)];
+        let counters = Arc::new(WorkloadCounters::default());
+        let acquisition = Acquisition::new(Arc::clone(&rig), decks.clone(), Arc::clone(&counters));
+        acquisition.preview(RANGE_NS / 2);
+        assert_eq!(rig.playback(), Playback::Paused);
+        acquisition.set_now(Duration::from_secs(1));
+        acquisition.commit(RANGE_NS / 2);
+        assert_eq!(acquisition.in_flight(), 4);
+        acquisition.set_now(Duration::from_millis(1_040));
+        assert_eq!(
+            acquisition.poll(),
+            2,
+            "FetchBars at 31 ms, EnsureData at 39 ms"
+        );
+        assert!(
+            decks[0].is_warm(50),
+            "FetchBars warmed the playhead's cold tile"
+        );
+        assert_eq!(rig.playback(), Playback::Paused);
+        acquisition.set_now(Duration::from_millis(1_107));
+        assert_eq!(acquisition.poll(), 2);
+        assert_eq!(rig.playback(), Playback::Speed(1));
+        assert_eq!(read(&counters.landings), 4);
+        acquisition.set_now(Duration::from_secs(5));
+        acquisition.commit(RANGE_NS / 4);
+        acquisition.set_now(Duration::from_millis(5_400));
+        assert_eq!(acquisition.poll(), 3, "the second commit takes p95");
+        assert_eq!(acquisition.in_flight(), 1, "FetchTradeDensity, at 493 ms");
+    }
+
+    #[test]
+    fn a_preview_abandons_the_results_in_flight() {
+        let rig = ReplayRig::new(ReplayGroup::new());
+        let acquisition = Acquisition::new(
+            Arc::clone(&rig),
+            Vec::new(),
+            Arc::new(WorkloadCounters::default()),
+        );
+        acquisition.commit(RANGE_NS / 2);
+        acquisition.preview(RANGE_NS / 3);
+        acquisition.set_now(Duration::from_secs(1));
+        assert_eq!(acquisition.poll(), 0);
+        assert_eq!(rig.playback(), Playback::Paused, "no resume mid-drag");
     }
 }

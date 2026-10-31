@@ -86,6 +86,9 @@ fn list_prints_every_scene_script_and_transition() {
         "tui_replay_group",
         // "B3 (" picks the replay_group script line: the scene line reads "B3 b3".
         "B3 (",
+        "tui_scrub_seek",
+        // "B4 (" picks a scrub_seek script line: the scene line reads "B4 b4".
+        "B4 (",
     ] {
         assert!(!line(built).contains(NOT_BUILT), "{built} marked unbuilt");
     }
