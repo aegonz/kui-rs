@@ -11,14 +11,39 @@
 use kui::component::VisualModifiers;
 use kui::component::layout::ZStack;
 use kui::component::primitives::{RectView, TextView};
+use kui::frame::Lane;
 use kui::layout::Alignment;
 use kui::style::Color;
 use kui_test::Harness;
 
+/// Run a quiet frame, one a window draws when something outside the tree
+/// asks for it, and check that it replays every repaint boundary from the
+/// boundary's cache. `render_to_image` renders the captured frame, so the
+/// renderer sees a boundary's cache-hit replay and promotion paths only
+/// through new frames that replay it.
+#[track_caller]
+fn quiet_frame_replaying_boundaries(h: &mut Harness, frame: usize) {
+    let published = h.frames_rendered();
+    h.request_frame(Lane::Paint);
+    h.pump();
+    assert_eq!(
+        h.frames_rendered(),
+        published + 1,
+        "frame {frame}: the quiet frame must be a new frame, not the last one read again",
+    );
+    let replayed = h.inspect_frame(|recorded| {
+        let slices = recorded.boundary_slices();
+        !slices.is_empty() && slices.iter().all(|slice| slice.cache_hit)
+    });
+    assert!(
+        replayed,
+        "frame {frame}: the quiet frame must replay the boundary from its cache",
+    );
+}
+
 #[test]
 fn render_to_image_produces_a_nonempty_buffer() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(64.0, 64.0)
         .build(|| Box::new(RectView::filled(Color::RED).size(64.0, 64.0)));
     h.pump_until_idle();
@@ -44,7 +69,6 @@ fn render_to_image_produces_a_nonempty_buffer() {
 #[test]
 fn render_to_image_with_empty_view_returns_transparent_buffer() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(8.0, 8.0)
         .build(|| Box::new(kui::component::Empty));
     h.pump_until_idle();
@@ -61,7 +85,6 @@ fn render_to_image_with_empty_view_returns_transparent_buffer() {
 #[test]
 fn render_to_image_respects_builder_size() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(40.0, 20.0)
         .build(|| Box::new(kui::component::Empty));
     h.pump_until_idle();
@@ -113,33 +136,34 @@ fn boundary_slice_paints_over_pre_slice_opaque_under_v2() {
     const BLUE_W: f32 = 60.0;
     const BLUE_H: f32 = 60.0;
 
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(VIEWPORT_W, VIEWPORT_H)
-        .build(|| {
-            Box::new(
-                ZStack::new((
-                    // Primitive 0: full-viewport white background.
-                    // Depth slot = 0.
-                    RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
-                    // Primitive 1: opaque red square at the centre.
-                    // Depth slot = DEPTH_EPSILON > 0; under the
-                    // opaque variant this writes DEPTH_EPSILON to the
-                    // depth buffer at its pixels.
-                    RectView::filled(Color::RED).size(RED_W, RED_H),
-                    // Primitive 2: repaint-boundary wrapping a blue
-                    // square at the same centre. Tessellated through
-                    // the legacy path with vertex depth = 0; would be
-                    // rejected by `0.0 >= DEPTH_EPSILON` under
-                    // GreaterEqual without the depth-noop variant.
-                    RectView::filled(Color::BLUE)
-                        .size(BLUE_W, BLUE_H)
-                        .repaint_boundary(),
-                ))
-                .alignment(Alignment::CENTER),
-            )
-        });
+    let mut h = Harness::builder().size(VIEWPORT_W, VIEWPORT_H).build(|| {
+        Box::new(
+            ZStack::new((
+                // Primitive 0: full-viewport white background.
+                // Depth slot = 0.
+                RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
+                // Primitive 1: opaque red square at the centre.
+                // Depth slot = DEPTH_EPSILON > 0; under the
+                // opaque variant this writes DEPTH_EPSILON to the
+                // depth buffer at its pixels.
+                RectView::filled(Color::RED).size(RED_W, RED_H),
+                // Primitive 2: repaint-boundary wrapping a blue
+                // square at the same centre. Tessellated through
+                // the legacy path with vertex depth = 0; would be
+                // rejected by `0.0 >= DEPTH_EPSILON` under
+                // GreaterEqual without the depth-noop variant.
+                RectView::filled(Color::BLUE)
+                    .size(BLUE_W, BLUE_H)
+                    .repaint_boundary(),
+            ))
+            .alignment(Alignment::CENTER),
+        )
+    });
     h.pump_until_idle();
+    // The settled frame captured the boundary; the snapshot path this
+    // test pins runs on the frame after it, the first to replay the
+    // capture.
+    quiet_frame_replaying_boundaries(&mut h, 1);
 
     let img = h.render_to_image();
 
@@ -201,37 +225,38 @@ fn promoted_boundary_raster_composite_paints_over_opaque_content() {
     const RED_H: f32 = 60.0;
     const BLUE_W: f32 = 60.0;
     const BLUE_H: f32 = 60.0;
-    // PROMOTION_THRESHOLD (3) cache-hit frames arm the capture, one
-    // more frame composites from the snapshot; render a couple beyond
-    // that so the promoted steady state is exercised, not just the
-    // promotion edge.
-    const FRAMES: usize = 7;
+    // The first frame captures the boundary and each later one is a
+    // quiet frame that replays it. PROMOTION_THRESHOLD (3) cache-hit
+    // frames arm the capture, one more frame composites from the
+    // snapshot; render a couple beyond that so the promoted steady state
+    // is exercised, not just the promotion edge.
+    const FRAMES: usize = 8;
 
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(VIEWPORT_W, VIEWPORT_H)
-        .build(|| {
-            Box::new(
-                ZStack::new((
-                    RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
-                    // Opaque red square writes positive depth under the
-                    // opaque pipeline variant.
-                    RectView::filled(Color::RED).size(RED_W, RED_H),
-                    // Boundary-wrapped blue square on top: replayed from
-                    // cache after frame 1, promoted to a raster snapshot
-                    // after PROMOTION_THRESHOLD cache-hit frames.
-                    RectView::filled(Color::BLUE)
-                        .size(BLUE_W, BLUE_H)
-                        .repaint_boundary(),
-                ))
-                .alignment(Alignment::CENTER),
-            )
-        });
+    let mut h = Harness::builder().size(VIEWPORT_W, VIEWPORT_H).build(|| {
+        Box::new(
+            ZStack::new((
+                RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
+                // Opaque red square writes positive depth under the
+                // opaque pipeline variant.
+                RectView::filled(Color::RED).size(RED_W, RED_H),
+                // Boundary-wrapped blue square on top: replayed from
+                // cache after frame 1, promoted to a raster snapshot
+                // after PROMOTION_THRESHOLD cache-hit frames.
+                RectView::filled(Color::BLUE)
+                    .size(BLUE_W, BLUE_H)
+                    .repaint_boundary(),
+            ))
+            .alignment(Alignment::CENTER),
+        )
+    });
     h.pump_until_idle();
 
     let cx = (VIEWPORT_W / 2.0) as u32;
     let cy = (VIEWPORT_H / 2.0) as u32;
     for frame in 0..FRAMES {
+        if frame > 0 {
+            quiet_frame_replaying_boundaries(&mut h, frame);
+        }
         let img = h.render_to_image();
         let pixel = img.get_pixel(cx, cy);
         let red = i32::from(pixel[0]);
@@ -262,7 +287,8 @@ fn promoted_boundary_raster_composite_paints_over_opaque_content() {
 ///
 /// Scene: a boundary containing a small blue square and a long text
 /// run that extends far past the square on both sides. We render
-/// through the promotion lifecycle (PROMOTION_THRESHOLD = 3 cache-hit
+/// through the promotion lifecycle (the first frame captures the
+/// boundary, quiet frames replay it; PROMOTION_THRESHOLD = 3 cache-hit
 /// frames arm the capture, one more composites) and assert on EVERY
 /// frame that a band well outside the square but inside the text
 /// extents still contains dark glyph pixels.
@@ -271,53 +297,50 @@ fn promoted_boundary_keeps_text_extending_past_geometry() {
     const VIEWPORT_W: f32 = 140.0;
     const VIEWPORT_H: f32 = 60.0;
     const SQUARE: f32 = 16.0;
-    const FRAMES: usize = 7;
+    const FRAMES: usize = 8;
 
     // The boundary content paints through a CanvasView: `draw_text` /
     // `fill_rect` emit BARE primitives (no Group wrapper), which keeps
     // the slice geometry-cacheable — `TextView` wraps its output in a
     // Group, which `slice_is_cacheable` rejects, so it can never reach
     // the promotion path this test pins.
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(VIEWPORT_W, VIEWPORT_H)
-        .build(|| {
-            use kui::LayoutModifiers;
-            use kui::component::primitives::CanvasView;
-            use kui::layout::{Point, Rect};
-            use kui::style::TextStyle;
-            Box::new(
-                ZStack::new((
-                    RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
-                    CanvasView::new(move |ctx, size| {
-                        // Small blue square in the canvas centre.
-                        ctx.fill_rect(
-                            Rect::from_xywh(
-                                (size.width - SQUARE) / 2.0,
-                                (size.height - SQUARE) / 2.0,
-                                SQUARE,
-                                SQUARE,
-                            ),
-                            Color::BLUE,
-                        );
-                        // Long text run centred on the same point —
-                        // glyphs extend far past the square on both
-                        // sides.
-                        let style = TextStyle::default()
-                            .color(Color::BLACK)
-                            .align(kui::layout::Align2::CENTER_CENTER);
-                        ctx.draw_text(
-                            "##########",
-                            Point::new(size.width / 2.0, size.height / 2.0),
-                            &style,
-                        );
-                    })
-                    .frame_size(VIEWPORT_W, VIEWPORT_H)
-                    .repaint_boundary(),
-                ))
-                .alignment(Alignment::CENTER),
-            )
-        });
+    let mut h = Harness::builder().size(VIEWPORT_W, VIEWPORT_H).build(|| {
+        use kui::LayoutModifiers;
+        use kui::component::primitives::CanvasView;
+        use kui::layout::{Point, Rect};
+        use kui::style::TextStyle;
+        Box::new(
+            ZStack::new((
+                RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
+                CanvasView::new(move |ctx, size| {
+                    // Small blue square in the canvas centre.
+                    ctx.fill_rect(
+                        Rect::from_xywh(
+                            (size.width - SQUARE) / 2.0,
+                            (size.height - SQUARE) / 2.0,
+                            SQUARE,
+                            SQUARE,
+                        ),
+                        Color::BLUE,
+                    );
+                    // Long text run centred on the same point —
+                    // glyphs extend far past the square on both
+                    // sides.
+                    let style = TextStyle::default()
+                        .color(Color::BLACK)
+                        .align(kui::layout::Align2::CENTER_CENTER);
+                    ctx.draw_text(
+                        "##########",
+                        Point::new(size.width / 2.0, size.height / 2.0),
+                        &style,
+                    );
+                })
+                .frame_size(VIEWPORT_W, VIEWPORT_H)
+                .repaint_boundary(),
+            ))
+            .alignment(Alignment::CENTER),
+        )
+    });
     h.pump_until_idle();
 
     // Probe a horizontal band through the text baseline, restricted to
@@ -327,6 +350,9 @@ fn promoted_boundary_keeps_text_extending_past_geometry() {
     let band_y = (VIEWPORT_H / 2.0) as u32;
     let square_left = ((VIEWPORT_W - SQUARE) / 2.0) as u32;
     for frame in 0..FRAMES {
+        if frame > 0 {
+            quiet_frame_replaying_boundaries(&mut h, frame);
+        }
         let img = h.render_to_image();
         let mut min_brightness: i32 = 255 * 3;
         for x in 10..square_left.saturating_sub(6) {
@@ -367,42 +393,39 @@ fn blur_group_keeps_text_extending_past_geometry() {
     const VIEWPORT_H: f32 = 60.0;
     const SQUARE: f32 = 16.0;
 
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(VIEWPORT_W, VIEWPORT_H)
-        .build(|| {
-            use kui::LayoutModifiers;
-            use kui::component::primitives::CanvasView;
-            use kui::layout::{Point, Rect};
-            use kui::style::TextStyle;
-            Box::new(
-                ZStack::new((
-                    RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
-                    CanvasView::new(move |ctx, size| {
-                        ctx.fill_rect(
-                            Rect::from_xywh(
-                                (size.width - SQUARE) / 2.0,
-                                (size.height - SQUARE) / 2.0,
-                                SQUARE,
-                                SQUARE,
-                            ),
-                            Color::BLUE,
-                        );
-                        let style = TextStyle::default()
-                            .color(Color::BLACK)
-                            .align(kui::layout::Align2::CENTER_CENTER);
-                        ctx.draw_text(
-                            "##########",
-                            Point::new(size.width / 2.0, size.height / 2.0),
-                            &style,
-                        );
-                    })
-                    .frame_size(VIEWPORT_W, VIEWPORT_H)
-                    .blur(3.0),
-                ))
-                .alignment(Alignment::CENTER),
-            )
-        });
+    let mut h = Harness::builder().size(VIEWPORT_W, VIEWPORT_H).build(|| {
+        use kui::LayoutModifiers;
+        use kui::component::primitives::CanvasView;
+        use kui::layout::{Point, Rect};
+        use kui::style::TextStyle;
+        Box::new(
+            ZStack::new((
+                RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
+                CanvasView::new(move |ctx, size| {
+                    ctx.fill_rect(
+                        Rect::from_xywh(
+                            (size.width - SQUARE) / 2.0,
+                            (size.height - SQUARE) / 2.0,
+                            SQUARE,
+                            SQUARE,
+                        ),
+                        Color::BLUE,
+                    );
+                    let style = TextStyle::default()
+                        .color(Color::BLACK)
+                        .align(kui::layout::Align2::CENTER_CENTER);
+                    ctx.draw_text(
+                        "##########",
+                        Point::new(size.width / 2.0, size.height / 2.0),
+                        &style,
+                    );
+                })
+                .frame_size(VIEWPORT_W, VIEWPORT_H)
+                .blur(3.0),
+            ))
+            .alignment(Alignment::CENTER),
+        )
+    });
     h.pump_until_idle();
 
     // Square spans x = 62..78; geometry-derived scratch + ceil(3) blur
@@ -450,7 +473,7 @@ fn blur_group_keeps_text_extending_past_geometry() {
 fn text_renders_pixels_when_v2_dispatch_is_default() {
     const SIZE: f32 = 96.0;
 
-    let mut h = Harness::builder().legacy_pump().size(SIZE, SIZE).build(|| {
+    let mut h = Harness::builder().size(SIZE, SIZE).build(|| {
         Box::new(
             ZStack::new((
                 RectView::filled(Color::WHITE).size(SIZE, SIZE),
@@ -806,32 +829,33 @@ fn opaque_content_after_a_boundary_stays_on_top() {
     const RED_W: f32 = 30.0;
     const RED_H: f32 = 30.0;
 
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(VIEWPORT_W, VIEWPORT_H)
-        .build(|| {
-            Box::new(
-                ZStack::new((
-                    RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
-                    // Boundary-wrapped blue square: replays through the
-                    // DepthNoop variant at its painter-order position.
-                    RectView::filled(Color::BLUE)
-                        .size(BLUE_W, BLUE_H)
-                        .repaint_boundary(),
-                    // Opaque red square submitted AFTER the boundary —
-                    // must paint over the boundary's blue.
-                    RectView::filled(Color::RED).size(RED_W, RED_H),
-                ))
-                .alignment(Alignment::CENTER),
-            )
-        });
+    let mut h = Harness::builder().size(VIEWPORT_W, VIEWPORT_H).build(|| {
+        Box::new(
+            ZStack::new((
+                RectView::filled(Color::WHITE).size(VIEWPORT_W, VIEWPORT_H),
+                // Boundary-wrapped blue square: replays through the
+                // DepthNoop variant at its painter-order position.
+                RectView::filled(Color::BLUE)
+                    .size(BLUE_W, BLUE_H)
+                    .repaint_boundary(),
+                // Opaque red square submitted AFTER the boundary —
+                // must paint over the boundary's blue.
+                RectView::filled(Color::RED).size(RED_W, RED_H),
+            ))
+            .alignment(Alignment::CENTER),
+        )
+    });
     h.pump_until_idle();
 
     let cx = (VIEWPORT_W / 2.0) as u32;
     let cy = (VIEWPORT_H / 2.0) as u32;
-    // Render a few frames so the boundary's cache-hit replay path (not
-    // just the first-frame snapshot path) is exercised.
-    for frame in 0..3 {
+    // The first frame captures the boundary and quiet frames replay it:
+    // render a few so the boundary's cache-hit replay path (not just the
+    // snapshot path of its first cache hit) is exercised.
+    for frame in 0..4 {
+        if frame > 0 {
+            quiet_frame_replaying_boundaries(&mut h, frame);
+        }
         let img = h.render_to_image();
 
         let centre = img.get_pixel(cx, cy);
@@ -932,7 +956,7 @@ fn shadow_with_corner_radius_renders_under_v2_dispatch() {
 
     const SIZE: f32 = 96.0;
 
-    let mut h = Harness::builder().legacy_pump().size(SIZE, SIZE).build(|| {
+    let mut h = Harness::builder().size(SIZE, SIZE).build(|| {
         Box::new(
             ZStack::new((
                 RectView::filled(Color::WHITE).size(SIZE, SIZE),
@@ -1003,7 +1027,6 @@ fn render_to_image_honors_scale_factor_across_full_physical_extent() {
     const PHYSICAL: u32 = 64; // LOGICAL * SCALE
 
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(LOGICAL, LOGICAL)
         .scale_factor(SCALE)
         .build(|| Box::new(RectView::filled(Color::RED).size(LOGICAL, LOGICAL)));
@@ -1052,7 +1075,6 @@ fn render_to_image_supports_textures_larger_than_2048px() {
     const WIDE: f32 = 2400.0; // > 2048
 
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(WIDE, 64.0)
         .build(|| Box::new(RectView::filled(Color::RED).size(WIDE, 64.0)));
     h.pump_until_idle();

@@ -182,7 +182,6 @@ fn pointer_probe_harness(mode: ProbeMode) -> (Harness, ElementId, Arc<Mutex<Poin
         trace: Arc::clone(&trace),
     };
     let mut harness = Harness::builder()
-        .legacy_pump()
         .size(200.0, 100.0)
         .build(move || Box::new(view.clone()));
     harness.pump_until_idle();
@@ -220,10 +219,7 @@ fn button_app() -> Box<dyn kui::AnyView> {
 
 #[test]
 fn click_by_label_is_handled() {
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(200.0, 100.0)
-        .build(button_app);
+    let mut h = Harness::builder().size(200.0, 100.0).build(button_app);
     h.pump_until_idle();
     let resp = kui::devtools::execute(
         h.container_mut(),
@@ -239,10 +235,7 @@ fn click_by_label_is_handled() {
 
 #[test]
 fn find_by_label_returns_bounds() {
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(200.0, 100.0)
-        .build(button_app);
+    let mut h = Harness::builder().size(200.0, 100.0).build(button_app);
     h.pump_until_idle();
     let resp = kui::devtools::execute(
         h.container_mut(),
@@ -261,10 +254,7 @@ fn find_by_label_returns_bounds() {
 
 #[test]
 fn find_by_key_returns_bounds() {
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(200.0, 100.0)
-        .build(button_app);
+    let mut h = Harness::builder().size(200.0, 100.0).build(button_app);
     h.pump_until_idle();
     let resp = kui::devtools::execute(
         h.container_mut(),
@@ -277,10 +267,7 @@ fn find_by_key_returns_bounds() {
 
 #[test]
 fn tree_lists_the_button() {
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(200.0, 100.0)
-        .build(button_app);
+    let mut h = Harness::builder().size(200.0, 100.0).build(button_app);
     h.pump_until_idle();
     let resp = kui::devtools::execute(h.container_mut(), &DevtoolsCommand::Tree);
     match resp {
@@ -293,10 +280,7 @@ fn tree_lists_the_button() {
 
 #[test]
 fn wait_idle_settles() {
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(200.0, 100.0)
-        .build(button_app);
+    let mut h = Harness::builder().size(200.0, 100.0).build(button_app);
     let resp = kui::devtools::execute(h.container_mut(), &DevtoolsCommand::WaitIdle);
     assert!(
         matches!(resp, DevtoolsResponse::Idle { .. }),

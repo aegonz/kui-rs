@@ -20,7 +20,6 @@ const HEIGHT: f32 = 4_000.0;
 /// Shape requests made by `STEPS` 1 px widenings, after one warm step.
 fn sweep_shapes() -> u64 {
     let mut harness = Harness::builder()
-        .legacy_pump()
         .deterministic_font()
         .size(400.0, HEIGHT)
         .build(|| -> Box<dyn AnyView> {
