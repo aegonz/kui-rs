@@ -1712,16 +1712,37 @@ impl ViewContainer {
     }
 
     /// Read the work budget on `clock`, the window loop's clock (FW1').
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests open the work window until the frame step does"
+        )
+    )]
     pub(crate) fn set_work_clock(&mut self, clock: Arc<dyn kui_frame::Clock>) {
         self.work.set_clock(clock);
     }
 
     /// A frame step began: its work budget ends at `deadline` (FW1').
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests open the work window until the frame step does"
+        )
+    )]
     pub(crate) const fn begin_frame_work(&mut self, deadline: Instant) {
         self.work.open(deadline);
     }
 
     /// The frame step ended: work outside it is unbounded.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests open the work window until the frame step does"
+        )
+    )]
     pub(crate) const fn end_frame_work(&mut self) {
         self.work.close();
     }
