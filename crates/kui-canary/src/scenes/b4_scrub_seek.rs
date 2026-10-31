@@ -345,6 +345,13 @@ mod tests {
         scene.tick(66);
         assert_eq!(scene.acquisition().in_flight(), 0);
         assert_eq!(rig.playback(), Playback::Speed(1));
+        let at = rig.cursor_ns();
+        scene.tick(67);
+        assert_eq!(
+            rig.cursor_ns(),
+            at + u64::try_from(FRAME_DT.as_nanos()).expect("ns"),
+            "the next tick plays a frame's time"
+        );
     }
 
     #[test]

@@ -99,7 +99,7 @@ fn b4_drags_commits_and_lands_four_results() {
     assert_eq!(rig.playback(), Playback::Speed(1), "play resumed");
     assert!(
         rig.cursor_ns() < RANGE_NS,
-        "the left-to-right drag committed short of the range's end, so play moves: {}",
+        "the left-to-right drag committed short of the range's end: {}",
         rig.cursor_ns()
     );
     assert_eq!(report.scene, SceneId::B4ScrubSeek);
