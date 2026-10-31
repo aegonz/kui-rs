@@ -408,11 +408,12 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
 /// (O(rows)), the copied paths after edits. A table drops the snapshot it
 /// laid out on its next layout, after the commit that superseded it, so the
 /// worker keeps each superseded snapshot until the table has let go, and
-/// that free never runs on the UI thread while the worker runs. A kept
-/// snapshot is released on the first wake after its other holders dropped
-/// it; an intent that commits at admission sends no wake. Once the worker
-/// stops, its kept snapshots drop with its task, and a table that still
-/// holds one then frees it.
+/// that free never runs on the UI thread while the worker runs. The worker
+/// calls this on each pass over its queue (each wake, and after each job
+/// within a drain), so a kept snapshot is released on the first pass after
+/// its other holders dropped it; an intent that commits at admission sends
+/// no wake. Once the worker stops, its kept snapshots drop with its task,
+/// and a table that still holds one then frees it.
 fn release_superseded<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     superseded: &mut Vec<Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>>,
     blocking: &Handle,
