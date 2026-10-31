@@ -98,7 +98,7 @@ fn median(of: [f64; 3]) -> f64 {
 #[derive(Debug)]
 pub(super) struct PopulationGate {
     /// The render stage's clock: r(T), the handed-over stage start and the
-    /// frame start (FW2'). The glyph worker's cap reads the same clock.
+    /// frame start. The glyph worker's raster cap will read the same clock.
     stage: RenderStageBudget,
     /// The rates the gate was built with. A learned rate stays within
     /// fixed factors of its own ([`Self::record`]).
@@ -498,8 +498,9 @@ impl PopulationGate {
         self.stage.end_frame();
     }
 
-    /// The render stage's clock, for the one read the renderer offers the
-    /// glyph worker (`UnifiedRenderer::render_stage_remaining`).
+    /// The render stage's clock, which the renderer reads for
+    /// `UnifiedRenderer::render_stage_remaining` and for the never-fits test
+    /// of `UnifiedRenderer::defer_render_work`.
     pub(super) const fn stage(&self) -> &RenderStageBudget {
         &self.stage
     }

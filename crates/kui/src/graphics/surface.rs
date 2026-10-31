@@ -1658,8 +1658,8 @@ impl WindowSurface {
         self.renderer.begin_render_stage(budget, started);
     }
 
-    /// The render work the renderer deferred in the frame just rendered
-    /// (FW2'), once.
+    /// The render work the renderer deferred in the frame just rendered,
+    /// once.
     pub(crate) fn take_render_deferrals(&mut self) -> crate::render::RenderDeferrals {
         self.renderer.take_render_deferrals()
     }

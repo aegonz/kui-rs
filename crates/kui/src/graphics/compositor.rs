@@ -222,7 +222,7 @@ impl Compositor {
     /// Once WGPU's present-scheduling call returns, clear accumulated damage
     /// (KUI has submitted the newest content) and
     /// return `true`. Render work the frame deferred and that fits a later
-    /// frame leaves its region in the damage (FW2'). On a [`Skipped`] frame,
+    /// frame leaves its region in the damage. On a [`Skipped`] frame,
     /// retain the damage so the next returned present submission still
     /// paints the right content, and return `false`.
     ///
@@ -556,8 +556,8 @@ mod tests {
         );
     }
 
-    /// FW2': a submitted frame that deferred fitting work leaves that
-    /// work's region in the damage, so the next frame draws it.
+    /// A submitted frame that deferred fitting work leaves that work's
+    /// region in the damage, so the next frame draws it.
     #[test]
     fn a_submitted_frame_keeps_the_region_of_work_it_deferred() {
         let mut damage = DamageRegion::new();
@@ -572,8 +572,8 @@ mod tests {
         assert_eq!(damage.rect(), Some(Rect::from_xywh(10.0, 10.0, 40.0, 20.0)));
     }
 
-    /// FW2' (decision 16): work that never fits leaves nothing in the
-    /// damage: a re-marked region would draw it again every frame.
+    /// Work that never fits leaves nothing in the damage: a re-marked
+    /// region would draw it again every frame.
     #[test]
     fn a_submitted_frame_drops_the_region_of_work_that_never_fits() {
         let mut damage = DamageRegion::new();

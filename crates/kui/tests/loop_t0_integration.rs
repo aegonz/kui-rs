@@ -4655,9 +4655,9 @@ fn a_resize_across_a_size_class_produces_one_frame() {
     run.harness.shutdown();
 }
 
-/// FW2' (ADR-047 rule 2): render work a renderer deferred that fits a later
-/// frame re-arms one frame through `WakeReason::DEFERRED`, in the next
-/// slot, and then the window idles.
+/// ADR-047 rule 2: render work a renderer deferred that fits a later frame
+/// re-arms one frame through `WakeReason::DEFERRED`, in the next slot, and
+/// then the window idles.
 #[test]
 fn a_fitting_render_deferral_rearms_one_frame() {
     let mut run = Manual::start(Box::new(empty));
@@ -4691,9 +4691,9 @@ fn a_fitting_render_deferral_rearms_one_frame() {
     run.harness.shutdown();
 }
 
-/// FW2' (decision 16): render work that can never fit r(T) is counted on
-/// the wake slot and re-arms nothing, so the window does not produce a
-/// frame per slot that defers it again.
+/// Render work that can never fit r(T) is counted on the wake slot and
+/// re-arms nothing, so the window does not produce a frame per slot that
+/// defers it again.
 #[test]
 fn a_render_deferral_that_never_fits_is_counted_and_not_rearmed() {
     let mut run = Manual::start(Box::new(empty));

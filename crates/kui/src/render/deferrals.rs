@@ -1,15 +1,15 @@
-//! Render work a renderer deferred in one frame (FW2'), on its way to the
-//! render thread.
+//! Render work a renderer deferred in one frame, on its way to the render
+//! thread.
 
 use crate::layout::Rect;
 
-/// What one frame's renderer deferred (FW2').
+/// What one frame's renderer deferred.
 ///
 /// Work that fits a later frame leaves its region in the window's damage
 /// when the frame is submitted, and the render thread wakes the window
 /// with `WakeReason::DEFERRED` for it. Work whose estimate alone exceeds
 /// the render-stage budget r(T) never fits: re-arming it would produce a
-/// frame per slot that defers it again (map FW-6), so it is only counted
+/// frame per slot that defers it again, so it is only counted
 /// (`WakeSlot::deferrals_suppressed`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct RenderDeferrals {
