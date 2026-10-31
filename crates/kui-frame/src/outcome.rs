@@ -11,7 +11,9 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 /// What a frame slot ended as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum SlotOutcome {
-    /// The slot's frame reached a present: `Queue::present` returned.
+    /// The slot's frame reached a present: `Queue::present` returned. A
+    /// headless run's capture sink, which takes the frame in place of a
+    /// present, counts it here too, as it records it `Submitted`.
     Produced,
     /// The slot's produce found the tree clean and published nothing.
     Clean,
