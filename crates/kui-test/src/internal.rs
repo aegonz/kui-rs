@@ -75,11 +75,14 @@ impl TimestampCursor {
         ts
     }
 
-    /// The next timestamp at `instant` (the frame loop's clock). The tick
-    /// still counts events; the legacy cursor does not move.
+    /// The next timestamp at `instant` (the frame loop's clock), received
+    /// at that same instant, as the host stamps input that carries no OS
+    /// event time. The tick still counts events; the legacy cursor does not
+    /// move.
     pub(crate) fn next_at(&mut self, instant: Instant) -> EventTimestamp {
         let ts = EventTimestamp {
             instant,
+            received: instant,
             tick: self.next_tick,
         };
         self.next_tick += 1;
