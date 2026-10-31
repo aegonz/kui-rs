@@ -5,10 +5,10 @@
 //! [`PendingRows`]. Admission wakes the worker through a `watch<u64>`. The
 //! worker is the only writer of rows and of the query, and runs one job at a
 //! time on the blocking pool: the newest desired query first, else every
-//! pending row intent at once under the committed query. A query job commits
-//! only if no newer intent arrived; otherwise it computes again, and is never
-//! rejected as stale. A rows job always commits: nothing else writes what it
-//! read.
+//! pending row intent at once under the committed query (a replace rebuilds
+//! the display; edits alone patch it). A query job commits only if no newer
+//! intent arrived; otherwise it computes again, and is never rejected as
+//! stale. A rows job always commits: nothing else writes what it read.
 
 use std::sync::{Arc, Weak};
 
@@ -26,10 +26,10 @@ use crate::source::{
 use super::WorkerDequeueGate;
 use super::data::{DataInner, InMemoryDataSnapshot};
 use super::query::{
-    PreparedQuery, PreparedRows, QueryConfig, comparators_for, compute_display_for, prepare_query,
-    prepare_query_commit, prepare_replacement,
+    PreparedQuery, PreparedRows, QueryConfig, RowChanges, comparators_for, compute_display_for,
+    patch_display, prepare_query, prepare_query_commit, prepare_replacement,
 };
-use super::storage::RowStore;
+use super::storage::{RowStore, Upserted};
 use super::{InMemoryComparator, InMemoryRowKey, WorkerCountGuard, checked_next};
 
 /// The one query intent a source may have pending.
@@ -51,20 +51,36 @@ pub(super) struct PendingReplace<CellInput, RowKey> {
     pub(super) rows: Replacement<CellInput, RowKey>,
 }
 
+/// One row edit: `Some` upserts the value under the key, `None` removes the
+/// key's row.
+pub(super) type RowEdit<CellInput, RowKey> = (RowKey, Option<CellInput>);
+
+/// One `upsert`, `remove` or transaction: its edits in call order.
+pub(super) struct RowBatch<CellInput, RowKey> {
+    pub(super) settler: IntentSettler,
+    pub(super) edits: Vec<RowEdit<CellInput, RowKey>>,
+}
+
 /// Row intents admitted and not yet captured. Admission only moves the
-/// caller's `Vec` in; the worker validates and applies it. `retired` holds
-/// the rows of superseded replaces: dropping rows is O(rows), so the worker
-/// drops them on the blocking pool, never on the admitting thread.
+/// caller's `Vec` in; the worker validates and applies it: the replace
+/// first, then every batch in admission order. `retired` and
+/// `retired_edits` hold the payloads of superseded intents: dropping rows is
+/// O(rows), so the worker drops them on the blocking pool, never on the
+/// admitting thread.
 pub(super) struct PendingRows<CellInput, RowKey> {
     pub(super) replace: Option<PendingReplace<CellInput, RowKey>>,
+    pub(super) batches: Vec<RowBatch<CellInput, RowKey>>,
     pub(super) retired: Vec<Replacement<CellInput, RowKey>>,
+    pub(super) retired_edits: Vec<Vec<RowEdit<CellInput, RowKey>>>,
 }
 
 impl<CellInput, RowKey> Default for PendingRows<CellInput, RowKey> {
     fn default() -> Self {
         Self {
             replace: None,
+            batches: Vec::new(),
             retired: Vec::new(),
+            retired_edits: Vec::new(),
         }
     }
 }
@@ -72,18 +88,18 @@ impl<CellInput, RowKey> Default for PendingRows<CellInput, RowKey> {
 impl<CellInput, RowKey> PendingRows<CellInput, RowKey> {
     /// No row intent waits (retired payloads wait for the next rows job).
     pub(super) const fn is_empty(&self) -> bool {
-        self.replace.is_none()
+        self.replace.is_none() && self.batches.is_empty()
     }
 
     /// The row intents waiting for capture.
     #[cfg(feature = "test-introspection")]
     pub(super) fn len(&self) -> usize {
-        usize::from(self.replace.is_some())
+        usize::from(self.replace.is_some()) + self.batches.len()
     }
 
     /// Admit `replace`. Every row intent admitted before it is superseded:
     /// its settlers come back to be settled `Superseded` after unlocking,
-    /// and its rows retire to the worker. O(1).
+    /// and its payload retires to the worker. O(intents), never O(rows).
     pub(super) fn admit_replace(
         &mut self,
         replace: PendingReplace<CellInput, RowKey>,
@@ -93,13 +109,29 @@ impl<CellInput, RowKey> PendingRows<CellInput, RowKey> {
             superseded.push(earlier.settler);
             self.retired.push(earlier.rows);
         }
+        for batch in self.batches.drain(..) {
+            superseded.push(batch.settler);
+            self.retired_edits.push(batch.edits);
+        }
         superseded
+    }
+
+    /// Admit one batch of edits. It applies after every row intent admitted
+    /// before it, and every batch commits: none supersedes another. O(1)
+    /// amortized.
+    pub(super) fn admit_batch(&mut self, batch: RowBatch<CellInput, RowKey>) {
+        self.batches.push(batch);
     }
 
     /// Settle every waiting row intent `Rejected`.
     fn reject(self, error: &TableDataError) {
         if let Some(replace) = self.replace {
             replace.settler.settle(IntentState::Rejected {
+                error: error.clone(),
+            });
+        }
+        for batch in self.batches {
+            batch.settler.settle(IntentState::Rejected {
                 error: error.clone(),
             });
         }
@@ -446,7 +478,9 @@ where
     }
 }
 
-/// Build the replaced store and recompute the committed query over it.
+/// Apply the captured row intents to a clone of the committed store (O(1)
+/// to clone), then recompute the committed query after a replace, or patch
+/// it for edits alone.
 fn compute_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     job: RowsJob<CellInput, RowKey, ColumnKey>,
 ) -> ComputedRows<CellInput, RowKey, ColumnKey>
@@ -455,12 +489,19 @@ where
 {
     let RowsJob {
         base,
-        rows: PendingRows { replace, retired },
+        rows:
+            PendingRows {
+                replace,
+                batches,
+                retired,
+                retired_edits,
+            },
         comparators,
         row_key,
     } = job;
     // Superseded payloads drop here, off the admitting thread.
     drop(retired);
+    drop(retired_edits);
     let mut settlers = RowSettlers::default();
     let mut replaced = None;
     if let Some(PendingReplace { settler, rows }) = replace {
@@ -472,14 +513,77 @@ where
             Err(error) => settlers.rejected.push((settler, error)),
         }
     }
-    let prepared = replaced.map_or(Ok(None), |store| {
+    let edits = coalesce_edits(batches.into_iter().flat_map(|batch| {
+        settlers.committed.push(batch.settler);
+        batch.edits
+    }));
+    let rebuilt = replaced.is_some();
+    let mut store = replaced.unwrap_or_else(|| base.rows.clone());
+    let changes = apply_edits(&mut store, edits);
+    let prepared = if rebuilt {
         prepare_replacement(&base, store, &comparators)
-    });
+    } else if changes.is_empty() {
+        Ok(None)
+    } else {
+        patch_display(&base, store, &changes, &comparators)
+    };
     ComputedRows {
         base,
         prepared,
         settlers,
     }
+}
+
+/// One edit per key, the newest winning, in the order each key was first
+/// edited. O(edits).
+fn coalesce_edits<CellInput, RowKey: TableKey>(
+    edits: impl Iterator<Item = RowEdit<CellInput, RowKey>>,
+) -> Vec<RowEdit<CellInput, RowKey>> {
+    let mut coalesced: Vec<RowEdit<CellInput, RowKey>> = Vec::new();
+    let mut index: FxHashMap<RowKey, usize> = FxHashMap::default();
+    for (key, edit) in edits {
+        if let Some(&at) = index.get(&key) {
+            coalesced[at].1 = edit;
+        } else {
+            index.insert(key.clone(), coalesced.len());
+            coalesced.push((key, edit));
+        }
+    }
+    coalesced
+}
+
+/// Apply `edits` to `store`: every upsert, then every remove, so a slot
+/// freed here is never reused in the same job. An upsert of the value the
+/// row already holds changes nothing. O(edits · log n).
+fn apply_edits<CellInput: PartialEq, RowKey: TableKey>(
+    store: &mut RowStore<CellInput, RowKey>,
+    edits: Vec<RowEdit<CellInput, RowKey>>,
+) -> RowChanges {
+    let mut changes = RowChanges::default();
+    let mut removes = Vec::new();
+    for (key, edit) in edits {
+        let Some(value) = edit else {
+            removes.push(key);
+            continue;
+        };
+        if store
+            .storage_of(&key)
+            .and_then(|storage| store.get(storage))
+            .is_some_and(|current| *current == value)
+        {
+            continue;
+        }
+        match store.upsert(key, value) {
+            Upserted::Updated { storage } => changes.updated.push(storage),
+            Upserted::Inserted { storage } => changes.inserted.push(storage),
+        }
+    }
+    for key in removes {
+        if let Some(storage) = store.remove(&key) {
+            changes.removed.push(storage);
+        }
+    }
+    changes
 }
 
 /// A replace's store: its rows in order, keyed by the caller or projected.

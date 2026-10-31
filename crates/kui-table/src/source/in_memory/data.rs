@@ -29,7 +29,8 @@ use crate::source::{TableDemandReceiver, TableViewportDemand};
 use super::query::{QueryConfig, validate_query};
 use super::storage::RowStore;
 use super::worker::{
-    IntentLedger, PendingIntent, PendingReplace, Replacement, WorkerExit, data_worker,
+    IntentLedger, PendingIntent, PendingReplace, Replacement, RowBatch, RowEdit, WorkerExit,
+    data_worker,
 };
 #[cfg(feature = "test-introspection")]
 use super::worker::{capture_job, commit_job, compute_job};
@@ -344,6 +345,72 @@ where
         IntentReceipt::Accepted { token, completion }
     }
 
+    /// Upsert `rows`: a resident key's row takes the new value, a new key is
+    /// inserted. Returns at once; the worker applies the batch after every
+    /// row intent admitted before it and publishes only the display rows
+    /// that changed. A later `replace` supersedes it. The caller's thread
+    /// only collects `rows` into the batch.
+    pub fn upsert(
+        &self,
+        token: IntentToken,
+        rows: impl IntoIterator<Item = (RowKey, CellInput)>,
+    ) -> IntentReceipt {
+        self.admit_edits(
+            token,
+            rows.into_iter()
+                .map(|(key, value)| (key, Some(value)))
+                .collect(),
+        )
+    }
+
+    /// Remove the rows under `keys` (a key with no row is ignored), like
+    /// [`Self::upsert`].
+    pub fn remove(
+        &self,
+        token: IntentToken,
+        keys: impl IntoIterator<Item = RowKey>,
+    ) -> IntentReceipt {
+        self.admit_edits(token, keys.into_iter().map(|key| (key, None)).collect())
+    }
+
+    /// Start a transaction: upserts and removes that commit as one intent
+    /// and one publish.
+    pub fn transaction(
+        &self,
+        token: IntentToken,
+    ) -> TableTransaction<'_, CellInput, RowKey, ColumnKey> {
+        TableTransaction {
+            source: self,
+            token,
+            edits: Vec::new(),
+        }
+    }
+
+    /// O(1) under `intents` alone, like [`Self::admit_replace`]. An empty
+    /// batch changes nothing and commits at admission.
+    fn admit_edits(
+        &self,
+        token: IntentToken,
+        edits: Vec<RowEdit<CellInput, RowKey>>,
+    ) -> IntentReceipt {
+        if edits.is_empty() {
+            return IntentReceipt::committed(token);
+        }
+        let (settler, completion) = IntentCompletion::channel();
+        let mut ledger = self.inner.intents.lock();
+        if ledger.closed {
+            drop(ledger);
+            return rejection(
+                token,
+                TableDataError::invalid("in-memory source worker is closed"),
+            );
+        }
+        ledger.rows.admit_batch(RowBatch { settler, edits });
+        drop(ledger);
+        self.wake_worker();
+        IntentReceipt::Accepted { token, completion }
+    }
+
     /// Any send wakes the worker; it reads the ledger, not the value.
     fn wake_worker(&self) {
         self.inner.wake.send_modify(|_| {});
@@ -634,6 +701,44 @@ where
             );
         }
         IntentReceipt::committed(request.token)
+    }
+}
+
+/// Upserts and removes that commit together: one admission, one publish.
+/// Edits apply in call order, so a later edit of a key wins. Built by
+/// [`InMemoryTableDataSource::transaction`].
+#[must_use = "a transaction changes nothing until it commits"]
+pub struct TableTransaction<
+    'source,
+    CellInput: Send + Sync + 'static,
+    RowKey: TableKey,
+    ColumnKey: TableKey,
+> {
+    source: &'source InMemoryTableDataSource<CellInput, RowKey, ColumnKey>,
+    token: IntentToken,
+    edits: Vec<RowEdit<CellInput, RowKey>>,
+}
+
+impl<CellInput, RowKey: TableKey, ColumnKey: TableKey>
+    TableTransaction<'_, CellInput, RowKey, ColumnKey>
+where
+    CellInput: PartialEq + Send + Sync + 'static,
+{
+    /// Upsert one row when the transaction commits.
+    pub fn upsert(&mut self, key: RowKey, value: CellInput) -> &mut Self {
+        self.edits.push((key, Some(value)));
+        self
+    }
+
+    /// Remove one row when the transaction commits.
+    pub fn remove(&mut self, key: RowKey) -> &mut Self {
+        self.edits.push((key, None));
+        self
+    }
+
+    /// Admit every edit as one intent: one receipt, one publish.
+    pub fn commit(self) -> IntentReceipt {
+        self.source.admit_edits(self.token, self.edits)
     }
 }
 

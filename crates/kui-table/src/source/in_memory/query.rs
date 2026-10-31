@@ -8,6 +8,7 @@ use std::sync::Arc;
 use kui::composites::{AxisRange, TableIndex};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::source::{
     CommittedDataState, CommittedPage, CommittedSort, DataChangeKind, DataRevisions,
@@ -194,19 +195,23 @@ where
     let mut display: Vec<usize> = live.into_iter().map(|(storage, _)| storage).collect();
     let pre_page = display.clone();
     if let Some(page) = config.page {
-        let size = page.size.get();
-        let start = page.index.saturating_mul(size);
-        let start = usize::try_from(start)
-            .unwrap_or(usize::MAX)
-            .min(display.len());
-        let end = usize::try_from(size)
-            .ok()
-            .and_then(|size| start.checked_add(size))
-            .unwrap_or(usize::MAX)
-            .min(display.len());
+        let (start, end) = page_window(page, display.len());
         display = display[start..end].to_vec();
     }
     ComputedDisplay { display, pre_page }
+}
+
+/// The `start..end` window `page` cuts from `len` filtered, sorted rows.
+fn page_window(page: PageRequest, len: usize) -> (usize, usize) {
+    let size = page.size.get();
+    let start = page.index.saturating_mul(size);
+    let start = usize::try_from(start).unwrap_or(usize::MAX).min(len);
+    let end = usize::try_from(size)
+        .ok()
+        .and_then(|size| start.checked_add(size))
+        .unwrap_or(usize::MAX)
+        .min(len);
+    (start, end)
 }
 
 fn committed_page(page: PageRequest, pre_page_count: usize) -> CommittedPage {
@@ -513,4 +518,266 @@ where
         bumps,
         kind,
     }))
+}
+
+/// What a rows job's edits changed, by storage slot. A slot is in at most
+/// one list: a job applies its upserts before its removes.
+#[derive(Debug, Default)]
+pub(super) struct RowChanges {
+    /// Resident rows whose value changed in place.
+    pub(super) updated: Vec<usize>,
+    /// New keys, in a reused or a new slot.
+    pub(super) inserted: Vec<usize>,
+    /// Removed rows (their slots are now tombstones).
+    pub(super) removed: Vec<usize>,
+}
+
+impl RowChanges {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.updated.is_empty() && self.inserted.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// `left` against `right` in display order: the query's sort keys, then
+/// storage slot, which is the order `compute_display_for`'s stable sort over
+/// slot order produces.
+fn display_order<CellInput, ColumnKey: TableKey>(
+    config: &QueryConfig<CellInput, ColumnKey>,
+    comparators: &FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
+    left: (&CellInput, usize),
+    right: (&CellInput, usize),
+) -> CmpOrdering {
+    compare_rows(config, comparators, left.0, right.0).then(left.1.cmp(&right.1))
+}
+
+/// Where a patch moves the changed rows. `leaving`: (old position, slot) of
+/// each changed row that was in the old filtered order, ascending.
+/// `entering`: (rank among the rows that stay, slot) of each changed row in
+/// the new order, in new order.
+struct Placement {
+    leaving: Vec<(usize, usize)>,
+    entering: Vec<(usize, usize)>,
+}
+
+/// Place the changed rows by binary search over the old order: O(c log n)
+/// for c changed rows. `None` when the old order does not hold a changed row
+/// where the comparators place it (a comparator that is not a total order).
+fn place_changes<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    old: &InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>,
+    rows: &RowStore<CellInput, RowKey>,
+    changes: &RowChanges,
+    comparators: &FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
+) -> Option<Placement>
+where
+    CellInput: Send + Sync + 'static,
+{
+    let query = &old.query;
+    let passes = |value: &CellInput| query.filter.as_ref().is_none_or(|filter| filter(value));
+    let old_order: &[usize] = &old.query_display;
+    // Whether the old row at `slot` sorts before `pivot` in the old order.
+    let precedes = |slot: usize, pivot: (&CellInput, usize)| {
+        old.rows
+            .get(slot)
+            .is_some_and(|value| display_order(query, comparators, (value, slot), pivot).is_lt())
+    };
+
+    let mut leaving: Vec<(usize, usize)> = Vec::new();
+    for &slot in changes.updated.iter().chain(&changes.removed) {
+        let Some(value) = old.rows.get(slot).filter(|value| passes(value)) else {
+            continue;
+        };
+        let position = old_order.partition_point(|&other| precedes(other, (value, slot)));
+        if old_order.get(position) != Some(&slot) {
+            return None;
+        }
+        leaving.push((position, slot));
+    }
+    leaving.sort_unstable();
+
+    let mut entering: Vec<(usize, usize)> = Vec::new();
+    for &slot in changes.updated.iter().chain(&changes.inserted) {
+        let Some(value) = rows.get(slot).filter(|value| passes(value)) else {
+            continue;
+        };
+        let before = old_order.partition_point(|&other| precedes(other, (value, slot)));
+        let leaving_before = leaving.partition_point(|&(position, _)| position < before);
+        entering.push((before - leaving_before, slot));
+    }
+    entering.sort_by(|&(left_rank, left_slot), &(right_rank, right_slot)| {
+        left_rank
+            .cmp(&right_rank)
+            .then_with(|| match (rows.get(left_slot), rows.get(right_slot)) {
+                (Some(left), Some(right)) => {
+                    display_order(query, comparators, (left, left_slot), (right, right_slot))
+                }
+                _ => left_slot.cmp(&right_slot),
+            })
+    });
+    Some(Placement { leaving, entering })
+}
+
+/// Patch `old`'s committed query for `changes`, which `rows` (`old`'s
+/// store with the job's edits applied) holds. `None` means nothing would
+/// change. On the blocking pool, before `mutation` is taken: the changed
+/// rows are placed by binary search ([`place_changes`]); when every one
+/// keeps its position the old arrays are shared (no copy), otherwise one
+/// O(n) splice builds the new order. When the placement fails, the job
+/// recomputes the whole display (`prepare_replacement`), so the result
+/// always equals a recompute.
+pub(super) fn patch_display<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    old: &InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>,
+    rows: RowStore<CellInput, RowKey>,
+    changes: &RowChanges,
+    comparators: &FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
+) -> Result<Option<PreparedRows<CellInput, RowKey, ColumnKey>>, TableDataError>
+where
+    CellInput: PartialEq + Send + Sync + 'static,
+{
+    let Some(Placement { leaving, entering }) = place_changes(old, &rows, changes, comparators)
+    else {
+        return prepare_replacement(old, rows, comparators);
+    };
+    let query = &old.query;
+    let old_order: &[usize] = &old.query_display;
+    let same_query_order = leaving.len() == entering.len()
+        && leaving.iter().zip(&entering).enumerate().all(
+            |(offset, (&(position, left_slot), &(rank, right_slot)))| {
+                left_slot == right_slot && rank + offset == position
+            },
+        );
+    let query_display: Arc<[usize]> = if same_query_order {
+        Arc::clone(&old.query_display)
+    } else {
+        splice(old_order, &leaving, &entering).into()
+    };
+    let window = query.page.map_or((0, query_display.len()), |page| {
+        page_window(page, query_display.len())
+    });
+    let display: Arc<[usize]> = match query.page {
+        None if same_query_order => Arc::clone(&old.display),
+        None => Arc::clone(&query_display),
+        Some(_) => {
+            let page = &query_display[window.0..window.1];
+            if *page == *old.display {
+                Arc::clone(&old.display)
+            } else {
+                Arc::from(page)
+            }
+        }
+    };
+
+    let same_membership = changes.inserted.is_empty() && changes.removed.is_empty();
+    let values_changed = !changes.updated.is_empty() || !same_membership;
+    let query_membership_changed = {
+        let mut out: Vec<usize> = leaving.iter().map(|&(_, slot)| slot).collect();
+        let mut back: Vec<usize> = entering.iter().map(|&(_, slot)| slot).collect();
+        out.sort_unstable();
+        back.sort_unstable();
+        out != back
+    };
+    let query_order_changed = !same_query_order;
+    let display_order_changed = !Arc::ptr_eq(&display, &old.display);
+    let display_membership_changed = match query.page {
+        None => query_membership_changed,
+        Some(_) if !display_order_changed => false,
+        Some(_) => {
+            let mut before = old.display.to_vec();
+            let mut after = display.to_vec();
+            before.sort_unstable();
+            after.sort_unstable();
+            before != after
+        }
+    };
+
+    let order_moved = !same_membership || display_order_changed || query_order_changed;
+    let bumps = RowBumps {
+        content: values_changed,
+        ordering: order_moved,
+        universe: !same_membership || query_membership_changed,
+        generation: !same_membership || display_order_changed || query_order_changed,
+    };
+    if bumps == RowBumps::default() {
+        return Ok(None);
+    }
+    let committed = committed_after(
+        &old.committed,
+        query,
+        QueryDelta::default(),
+        query_display.len(),
+    )?;
+    let kind = if !same_membership || display_membership_changed || query_membership_changed {
+        DataChangeKind::Universe
+    } else if order_moved {
+        DataChangeKind::Ordering
+    } else {
+        // No row moved: the changed rows that are displayed, by position.
+        DataChangeKind::Rows(changed_ranges(
+            leaving.iter().map(|&(position, _)| position),
+            window,
+        )?)
+    };
+    Ok(Some(PreparedRows {
+        rows,
+        display,
+        query_display,
+        committed,
+        bumps,
+        kind,
+    }))
+}
+
+/// `old_order` without the `leaving` positions, with each `entering` slot
+/// at its rank among the rows that stay. One O(n) pass.
+fn splice(
+    old_order: &[usize],
+    leaving: &[(usize, usize)],
+    entering: &[(usize, usize)],
+) -> Vec<usize> {
+    let mut next = Vec::with_capacity(old_order.len() - leaving.len() + entering.len());
+    let mut leaving = leaving.iter().map(|&(position, _)| position).peekable();
+    let mut entering = entering.iter().peekable();
+    let mut kept = 0;
+    for (position, &slot) in old_order.iter().enumerate() {
+        if leaving.next_if_eq(&position).is_some() {
+            continue;
+        }
+        while let Some(&(_, entered)) = entering.next_if(|&&(rank, _)| rank == kept) {
+            next.push(entered);
+        }
+        next.push(slot);
+        kept += 1;
+    }
+    next.extend(entering.map(|&(_, slot)| slot));
+    next
+}
+
+/// The query positions in `positions` (ascending) that fall in `window`,
+/// as display rows merged into sorted, disjoint ranges.
+fn changed_ranges(
+    positions: impl Iterator<Item = usize>,
+    window: (usize, usize),
+) -> Result<SmallVec<[AxisRange; 4]>, TableDataError> {
+    let axis_range = |start: usize, end: usize| {
+        AxisRange::new(table_index_len(start)?, table_index_len(end)?)
+            .map_err(|error| TableDataError::invalid(format!("invalid changed range: {error}")))
+    };
+    let mut ranges = SmallVec::new();
+    let mut open: Option<(usize, usize)> = None;
+    for row in positions
+        .filter(|position| (window.0..window.1).contains(position))
+        .map(|position| position - window.0)
+    {
+        match &mut open {
+            Some((_, end)) if *end == row => *end += 1,
+            _ => {
+                if let Some((start, end)) = open.replace((row, row + 1)) {
+                    ranges.push(axis_range(start, end)?);
+                }
+            }
+        }
+    }
+    if let Some((start, end)) = open {
+        ranges.push(axis_range(start, end)?);
+    }
+    Ok(ranges)
 }
