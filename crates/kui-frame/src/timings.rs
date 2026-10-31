@@ -253,9 +253,10 @@ pub struct FrameTimings {
     pub presented_source: PresentedSource,
     /// Terminal outcome.
     pub outcome: FrameOutcome,
-    /// A newer publication displaced the one the render thread woke for
-    /// while it acquired the drawable, so this frame was taken in its place
-    /// (V1-D12, MR-05). Its `Dequeued` stamp is that earlier wake and
+    /// A newer publication displaced the one the render thread woke for,
+    /// while the thread configured the surface before its take or acquired
+    /// the drawable after its check, so this frame was taken in its place
+    /// (V1-D12, MR-05, A9). Its `Dequeued` stamp is that earlier wake and
     /// precedes its `Published` stamp: [`Self::handoff_ns`] reads 0, and
     /// [`Self::render_cpu_ns`] starts before the frame was published.
     pub swapped_after_acquire: bool,

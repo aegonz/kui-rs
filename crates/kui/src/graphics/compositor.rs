@@ -76,10 +76,11 @@ impl Compositor {
         }
     }
 
-    /// Acquire the drawable for the next frame before its snapshot is taken
-    /// (V1-D12). Under Fifo this blocks until the swapchain frees a
-    /// drawable. The drawable, or the outcome of a failed acquire, waits for
-    /// [`Self::render_checked`].
+    /// Acquire the drawable for a checked frame whose composite changes the
+    /// screen (V1-D12, A9); the render loop then takes again, so a newer
+    /// publication replaces the frame. Under Fifo this blocks until the
+    /// swapchain frees a drawable. The drawable, or the outcome of a failed
+    /// acquire, waits for [`Self::render_checked`].
     ///
     /// Crate-internal: the render loop is the only caller, and it alone
     /// knows when a drawable may be held (never across a wait for a
@@ -172,7 +173,9 @@ impl Compositor {
         }
 
         // The frame's render budget r(T) and the instant it runs from: the
-        // take, which the check already follows (PF-15).
+        // end of the selection less the check's own time, so the check
+        // counts against the budget and the acquire wait does not (PF-15,
+        // A9).
         self.surface
             .begin_render_stage(snapshot.render_budget, snapshot.render_started_at);
         #[cfg(feature = "gpu-timing")]
