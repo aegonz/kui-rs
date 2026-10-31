@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::layout::Size;
-use crate::render::{BoundarySlice, Primitive, ShaderRegistry, UnifiedRenderer};
+use crate::render::{BoundarySlice, PipelineSet, Primitive, UnifiedRenderer};
 use crate::text::TextSystem;
 
 /// The shared live GPU handles a [`Screenshotter`] needs to build its
@@ -23,17 +23,15 @@ use crate::text::TextSystem;
 /// app's [`GraphicsContext`][crate::graphics::GraphicsContext] and carried
 /// into the window task's config.
 ///
-/// `device`/`queue`/`text_system` are cloned `Arc`s of the *live* handles, so
-/// the offscreen renderer rasterizes against the same fonts as the on-screen
-/// frame. `shader_registry` is a shallow clone (a `Vec` of entries each
-/// holding an `Arc<ShaderLayout>`) so each window's screenshotter compiles the
-/// same paint-shader pipelines the live frame uses. `gpu_errors` is the
-/// live device's error count, which the windows' renderers share.
+/// `pipelines`/`queue`/`text_system` are cloned `Arc`s of the *live*
+/// handles: the offscreen renderer draws with the device's pipelines, which
+/// the context prewarms for `Rgba8UnormSrgb` under `devtools`, and
+/// rasterizes against the same fonts as the on-screen frame. `gpu_errors` is
+/// the live device's error count, which the windows' renderers share.
 pub(crate) struct ScreenshotGpu {
-    pub(crate) device: Arc<wgpu::Device>,
+    pub(crate) pipelines: Arc<PipelineSet>,
     pub(crate) queue: Arc<wgpu::Queue>,
     pub(crate) text_system: Arc<Mutex<TextSystem>>,
-    pub(crate) shader_registry: ShaderRegistry,
     pub(crate) gpu_errors: crate::graphics::GpuErrorCount,
 }
 
@@ -47,19 +45,23 @@ pub(crate) struct Screenshotter {
 
 impl Screenshotter {
     /// Build the offscreen renderer eagerly from shared live GPU handles.
+    ///
+    /// The pipelines come from the device's set, prewarmed for this format
+    /// under `devtools`, so a screenshot asked for after startup compiles
+    /// nothing on the UI thread. One asked for before the prewarm ends helps
+    /// build on the UI thread, which counts as a frame-path compile.
     pub(crate) fn new(
-        device: Arc<wgpu::Device>,
+        pipelines: &Arc<PipelineSet>,
         queue: Arc<wgpu::Queue>,
         text_system: Arc<Mutex<TextSystem>>,
-        shader_registry: &ShaderRegistry,
         gpu_errors: crate::graphics::GpuErrorCount,
     ) -> Self {
-        let renderer = UnifiedRenderer::new(
-            Arc::clone(&device),
+        let device = Arc::clone(pipelines.device());
+        let renderer = UnifiedRenderer::with_pipelines(
+            pipelines,
             Arc::clone(&queue),
             wgpu::TextureFormat::Rgba8UnormSrgb,
             text_system,
-            shader_registry,
             gpu_errors,
         );
         Self {

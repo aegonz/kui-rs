@@ -517,7 +517,6 @@ impl PresentPolicy {
 ///     &graphics_context,
 ///     window.clone(),
 ///     LatencyProfile::default(),
-///     &shader_registry,
 /// );
 ///
 /// // Handle resize (called from WindowEvent::Resized handler)
@@ -798,8 +797,6 @@ impl WindowSurface {
     /// * `context` - The shared graphics context
     /// * `window` - The window to create a surface for (wrapped in `Arc`)
     /// * `latency_profile` - Picks low-latency present modes and the frame latency
-    /// * `shader_registry` - The app's registered user shaders; the
-    ///   surface's renderer compiles one pipeline per shader
     ///
     /// # Surface Format Selection
     ///
@@ -819,14 +816,12 @@ impl WindowSurface {
     ///     &context,
     ///     window,
     ///     LatencyProfile::default(),
-    ///     &shader_registry,
     /// );
     /// ```
     pub fn new(
         context: &GraphicsContext,
         window: Arc<Window>,
         latency_profile: LatencyProfile,
-        shader_registry: &crate::render::ShaderRegistry,
     ) -> Self {
         let low_latency = latency_profile.low_latency_present_mode();
         let size = window.inner_size();
@@ -861,6 +856,10 @@ impl WindowSurface {
             .find(|f| f.is_srgb())
             .copied()
             .unwrap_or(caps.formats[0]);
+        // The device's pipeline set has built (or is building) the guessed
+        // format since the device was created; a different one is recorded
+        // with a warning and queued now.
+        context.pipelines.note_surface_format(format);
 
         // Determine whether Immediate is available (captured for later adaptive logic).
         let supports_immediate = caps.present_modes.contains(&PresentMode::Immediate);
@@ -928,13 +927,13 @@ impl WindowSurface {
 
         surface.configure(&context.device, &config);
 
-        // Create the GPU renderer with shared text system
-        let renderer = UnifiedRenderer::new(
-            context.device.clone(),
+        // The renderer clones its pipelines out of the device's set: it
+        // compiles nothing once the set has built this format.
+        let renderer = UnifiedRenderer::with_pipelines(
+            &context.pipelines,
             context.queue.clone(),
             format,
             context.text_system.clone(),
-            shader_registry,
             context.gpu_errors.clone(),
         );
 

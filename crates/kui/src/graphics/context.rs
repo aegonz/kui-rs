@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use tracing::warn;
 use wgpu::{Adapter, Device, Features, Instance, Queue};
 
+use crate::metrics::startup::{StartupStage, StartupTimeline};
+use crate::render::{PipelineSet, ShaderRegistry};
 use crate::text::TextSystem;
 
 /// The count of uncaptured wgpu errors on one device, kept by the handler
@@ -328,6 +330,12 @@ pub struct GraphicsContext {
     /// scheduling and ensures commands execute in the correct order.
     pub queue: Arc<Queue>,
 
+    /// The device's pipeline set: every render pipeline, built once per
+    /// target format, off the frame path. [`Self::new`] starts it on
+    /// [`PipelineSet::GUESSED_SURFACE_FORMAT`]; each window's renderer clones
+    /// its pipelines out of it.
+    pub pipelines: Arc<PipelineSet>,
+
     /// Shared text system for font loading and text shaping.
     ///
     /// The text system is shared across all windows to avoid redundant
@@ -417,6 +425,8 @@ impl GraphicsContext {
     ///
     /// * `fonts` - Custom font data to load (TTF/OTF format)
     /// * `default_font_family` - Default font family for all text
+    /// * `shader_registry` - The app's sealed shader registry; the device's
+    ///   pipeline set builds one pipeline per registered shader and format
     ///
     /// # Panics
     ///
@@ -432,10 +442,14 @@ impl GraphicsContext {
     /// # Example
     ///
     /// ```ignore
-    /// let context = GraphicsContext::new(vec![], None).await;
+    /// let context = GraphicsContext::new(vec![], None, Arc::new(ShaderRegistry::new())).await;
     /// println!("Using GPU: {}", context.adapter.get_info().name);
     /// ```
-    pub async fn new(fonts: Vec<Vec<u8>>, default_font_family: Option<String>) -> Self {
+    pub async fn new(
+        fonts: Vec<Vec<u8>>,
+        default_font_family: Option<String>,
+        shader_registry: Arc<ShaderRegistry>,
+    ) -> Self {
         // Create instance with only Vulkan and Metal backends
         // DX12 and GL are excluded for simplicity and performance
         let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -482,6 +496,18 @@ impl GraphicsContext {
 
         let gpu_errors = install_gpu_error_handlers(&device);
 
+        // The pipeline set starts building the guessed surface format now,
+        // on its worker, so the builds overlap the font loads below, the
+        // event loop's build and the first window's creation.
+        let device = Arc::new(device);
+        let pipelines = PipelineSet::new(Arc::clone(&device), shader_registry);
+        pipelines.prewarm_then(PipelineSet::GUESSED_SURFACE_FORMAT, || {
+            StartupTimeline::global().stamp(StartupStage::PipelinesPrewarmed);
+        });
+        // The devtools screenshotter renders `Rgba8UnormSrgb`.
+        #[cfg(feature = "devtools")]
+        pipelines.prewarm(wgpu::TextureFormat::Rgba8UnormSrgb);
+
         // Create shared text system and load custom fonts
         let mut text_system = TextSystem::new();
         for font_data in fonts {
@@ -494,8 +520,9 @@ impl GraphicsContext {
         Self {
             instance,
             adapter,
-            device: Arc::new(device),
+            device,
             queue: Arc::new(queue),
+            pipelines,
             text_system: Arc::new(Mutex::new(text_system)),
             default_font_family,
             gpu_errors,
@@ -573,12 +600,61 @@ mod tests {
         if crate::render::TestGpuFixture::try_new().is_none() {
             return; // no adapter available (CI) — skip
         }
-        let _context = pollster::block_on(GraphicsContext::new(Vec::new(), None));
+        let _context = pollster::block_on(GraphicsContext::new(
+            Vec::new(),
+            None,
+            Arc::new(crate::render::ShaderRegistry::new()),
+        ));
         assert!(
             StartupTimeline::global()
                 .elapsed(StartupStage::GraphicsReady)
                 .is_some()
         );
+    }
+
+    /// The context's set builds the guessed surface format (and the
+    /// screenshotter's format under `devtools`) without being asked, on its
+    /// worker, and stamps `PipelinesPrewarmed`.
+    #[test]
+    fn the_context_prewarms_the_guessed_surface_format() {
+        use std::time::{Duration, Instant};
+
+        use crate::metrics::startup::{StartupStage, StartupTimeline};
+        use crate::render::{PipelineDesc, PipelineReady, PipelineSet, ShaderRegistry};
+
+        if crate::render::TestGpuFixture::try_new().is_none() {
+            return; // no adapter available (CI): skip
+        }
+        let context = pollster::block_on(GraphicsContext::new(
+            Vec::new(),
+            None,
+            Arc::new(ShaderRegistry::new()),
+        ));
+        assert!(Arc::ptr_eq(&context.device, context.pipelines.device()));
+        let mut formats = vec![PipelineSet::GUESSED_SURFACE_FORMAT];
+        if cfg!(feature = "devtools") {
+            formats.push(wgpu::TextureFormat::Rgba8UnormSrgb);
+        }
+        // Estimate: two cold formats on a loaded machine.
+        let deadline = Instant::now() + Duration::from_mins(2);
+        loop {
+            let built = formats.iter().all(|&format| {
+                PipelineDesc::engine(format)
+                    .all(|desc| matches!(context.pipelines.get(desc), PipelineReady::Ready(_)))
+            });
+            if built
+                && StartupTimeline::global()
+                    .elapsed(StartupStage::PipelinesPrewarmed)
+                    .is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the context's prewarm did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

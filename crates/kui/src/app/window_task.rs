@@ -552,10 +552,9 @@ impl WindowTask {
                 };
                 if self.screenshotter.is_none() {
                     self.screenshotter = Some(crate::devtools::Screenshotter::new(
-                        Arc::clone(&gpu.device),
+                        &gpu.pipelines,
                         Arc::clone(&gpu.queue),
                         Arc::clone(&gpu.text_system),
-                        &gpu.shader_registry,
                         gpu.gpu_errors.clone(),
                     ));
                 }

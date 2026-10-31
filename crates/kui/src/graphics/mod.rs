@@ -32,14 +32,13 @@
 //!
 //! ```ignore
 //! // Initialize shared graphics context
-//! let context = GraphicsContext::new().await;
+//! let context = GraphicsContext::new(fonts, None, Arc::new(shader_registry)).await;
 //!
 //! // Create a surface for a window
 //! let surface = WindowSurface::new(
 //!     &context,
 //!     window,
 //!     LatencyProfile::default(),
-//!     &shader_registry,
 //! );
 //!
 //! // Render loop

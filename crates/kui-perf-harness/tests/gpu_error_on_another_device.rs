@@ -43,7 +43,11 @@ fn red_and_blue_row() -> impl View {
 /// which the device rejects when the encoder is finished and submitted.
 /// Returns how many errors that device reported.
 fn report_a_gpu_error() -> u64 {
-    let gpu = pollster::block_on(kui::graphics::GraphicsContext::new(Vec::new(), None));
+    let gpu = pollster::block_on(kui::graphics::GraphicsContext::new(
+        Vec::new(),
+        None,
+        std::sync::Arc::new(kui::render::ShaderRegistry::new()),
+    ));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     drop(encoder.begin_render_pass(&Default::default()));
     gpu.queue.submit(std::iter::once(encoder.finish()));

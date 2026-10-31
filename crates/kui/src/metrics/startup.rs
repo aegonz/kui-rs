@@ -29,16 +29,20 @@ pub enum StartupStage {
     FirstPublish,
     /// The first present returned on a render thread.
     FirstPresent,
+    /// The device's pipeline set finished its first prewarm: every pipeline
+    /// of the guessed surface format.
+    PipelinesPrewarmed,
 }
 
 impl StartupStage {
     /// Every stage, in declaration order (the order reports list them in).
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ProcessStart,
         Self::GraphicsReady,
         Self::WindowCreated,
         Self::FirstPublish,
         Self::FirstPresent,
+        Self::PipelinesPrewarmed,
     ];
 
     /// The stage's name in reports (snake_case).
@@ -50,6 +54,7 @@ impl StartupStage {
             Self::WindowCreated => "window_created",
             Self::FirstPublish => "first_publish",
             Self::FirstPresent => "first_present",
+            Self::PipelinesPrewarmed => "pipelines_prewarmed",
         }
     }
 
@@ -206,6 +211,16 @@ mod tests {
             );
             assert!(names.insert(name), "{name} twice");
         }
+    }
+
+    #[test]
+    fn pipelines_prewarmed_is_the_sixth_stage() {
+        assert_eq!(StartupStage::ALL.len(), 6);
+        assert_eq!(StartupStage::ALL[5], StartupStage::PipelinesPrewarmed);
+        assert_eq!(
+            StartupStage::PipelinesPrewarmed.name(),
+            "pipelines_prewarmed"
+        );
     }
 
     #[test]
