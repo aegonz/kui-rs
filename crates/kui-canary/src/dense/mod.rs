@@ -1,8 +1,10 @@
 //! The dense chart B1-B4 share, and the data sources it samples.
 
 pub mod chart;
+pub mod deck;
 pub mod feed;
 pub mod paint;
+pub mod replay;
 
 use std::sync::Arc;
 use std::time::Instant;
