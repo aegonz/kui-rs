@@ -1270,6 +1270,7 @@ fn momentum_enabled_fling_activates_and_settles() {
     let ts_at = |ms: u64| -> kui::component::EventTimestamp {
         kui::component::EventTimestamp {
             instant: base_ts + std::time::Duration::from_millis(ms),
+            received: base_ts + std::time::Duration::from_millis(ms),
             tick: ms, // monotonic; used for ordering only
         }
     };
@@ -1393,6 +1394,7 @@ fn momentum_cancel_discards_velocity_without_launching_fling() {
     let base_ts = std::time::Instant::now();
     let ts_at = |ms: u64| kui::component::EventTimestamp {
         instant: base_ts + std::time::Duration::from_millis(ms),
+        received: base_ts + std::time::Duration::from_millis(ms),
         tick: ms,
     };
 
@@ -1469,6 +1471,7 @@ fn momentum_fling_stops_when_bounded_edge_clamps() {
     let ts_at = |ms: u64| -> kui::component::EventTimestamp {
         kui::component::EventTimestamp {
             instant: base_ts + std::time::Duration::from_millis(ms),
+            received: base_ts + std::time::Duration::from_millis(ms),
             tick: ms,
         }
     };

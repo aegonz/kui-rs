@@ -717,8 +717,10 @@ impl ScriptedLoop for Windowed {
     fn act(&mut self, action: Action, tick: u64) {
         match action {
             Action::PointerLeft => {
+                let now = self.clock.now();
                 let timestamp = EventTimestamp {
-                    instant: self.clock.now(),
+                    instant: now,
+                    received: now,
                     tick,
                 };
                 self.harness
@@ -759,8 +761,10 @@ impl ScriptedLoop for HeadlessRun {
         let frame_loop = &mut self.run.frame_loop;
         match action {
             Action::PointerLeft => {
+                let now = frame_loop.now();
                 let timestamp = EventTimestamp {
-                    instant: frame_loop.now(),
+                    instant: now,
+                    received: now,
                     tick,
                 };
                 frame_loop.input(InputEvent::MouseLeft { timestamp });

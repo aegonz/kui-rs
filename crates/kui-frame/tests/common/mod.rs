@@ -217,6 +217,7 @@ impl Sim {
         self.at(
             at,
             SchedulerEvent::Input {
+                at,
                 received: at,
                 pointer: true,
             },
@@ -227,6 +228,7 @@ impl Sim {
         self.at(
             at,
             SchedulerEvent::Input {
+                at,
                 received: at,
                 pointer: false,
             },

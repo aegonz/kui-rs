@@ -80,7 +80,11 @@ pub(super) fn scroll_event_at(
         delta,
         x,
         y,
-        timestamp: EventTimestamp { instant, tick: 0 },
+        timestamp: EventTimestamp {
+            instant,
+            received: instant,
+            tick: 0,
+        },
     }
 }
 
@@ -95,6 +99,7 @@ pub(super) fn flick_through(
         y: 10.0,
         timestamp: EventTimestamp {
             instant: start,
+            received: start,
             tick: 0,
         },
     };
@@ -107,6 +112,7 @@ pub(super) fn flick_through(
             y: 10.0,
             timestamp: EventTimestamp {
                 instant: start + Duration::from_millis(i * 16),
+                received: start + Duration::from_millis(i * 16),
                 tick: i,
             },
         };
@@ -117,6 +123,7 @@ pub(super) fn flick_through(
         y: 10.0,
         timestamp: EventTimestamp {
             instant: start + Duration::from_millis(80),
+            received: start + Duration::from_millis(80),
             tick: 80,
         },
     };

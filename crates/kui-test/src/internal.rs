@@ -66,6 +66,7 @@ impl TimestampCursor {
     pub(crate) fn next(&mut self) -> EventTimestamp {
         let ts = EventTimestamp {
             instant: self.next_instant,
+            received: self.next_instant,
             tick: self.next_tick,
         };
         self.next_instant += Duration::from_millis(16);

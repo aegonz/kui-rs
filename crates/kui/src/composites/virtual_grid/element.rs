@@ -4383,6 +4383,7 @@ mod tests {
             y: 30.0,
             timestamp: crate::component::EventTimestamp {
                 instant: now,
+                received: now,
                 tick: 0,
             },
         };
@@ -5013,6 +5014,7 @@ mod tests {
             y: 10.0,
             timestamp: crate::component::EventTimestamp {
                 instant: now,
+                received: now,
                 tick: 1,
             },
         };

@@ -156,7 +156,11 @@ fn wheel_scroll_at(x: f64, y: f64, px: f32, py: f32, instant: Instant) -> Pointe
         delta: ScrollDelta::Pixels { x, y },
         x: px,
         y: py,
-        timestamp: EventTimestamp { instant, tick: 0 },
+        timestamp: EventTimestamp {
+            instant,
+            received: instant,
+            tick: 0,
+        },
     }
 }
 
@@ -167,6 +171,7 @@ fn flick_mounted_scroll_view(container: &mut ViewContainer, x: f32, y: f32) {
         y,
         timestamp: EventTimestamp {
             instant: start,
+            received: start,
             tick: 0,
         },
     });
@@ -178,6 +183,7 @@ fn flick_mounted_scroll_view(container: &mut ViewContainer, x: f32, y: f32) {
             y,
             timestamp: EventTimestamp {
                 instant: start + Duration::from_millis(i * 16),
+                received: start + Duration::from_millis(i * 16),
                 tick: i,
             },
         });
@@ -187,6 +193,7 @@ fn flick_mounted_scroll_view(container: &mut ViewContainer, x: f32, y: f32) {
         y,
         timestamp: EventTimestamp {
             instant: start + Duration::from_millis(80),
+            received: start + Duration::from_millis(80),
             tick: 80,
         },
     });
@@ -781,6 +788,7 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
         y: 50.0,
         timestamp: EventTimestamp {
             instant: start,
+            received: start,
             tick: 100,
         },
     });
@@ -793,6 +801,7 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
                 y: 50.0,
                 timestamp: EventTimestamp {
                     instant: start + Duration::from_millis(16),
+                    received: start + Duration::from_millis(16),
                     tick: 101,
                 },
             })
@@ -810,6 +819,7 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
 
     let press_timestamp = EventTimestamp {
         instant: start + Duration::from_millis(32),
+        received: start + Duration::from_millis(32),
         tick: 102,
     };
     let outcome = container.handle_input_outcome(InputEvent::MouseButton {
@@ -857,6 +867,7 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
     let blur_outcome = container.handle_input_outcome(InputEvent::WindowFocusLost {
         timestamp: EventTimestamp {
             instant: start + Duration::from_millis(48),
+            received: start + Duration::from_millis(48),
             tick: 103,
         },
     });

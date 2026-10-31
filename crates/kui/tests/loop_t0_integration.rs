@@ -18,6 +18,8 @@
 //!   L(k) deadline the loop arms on its link;
 //! - a state write that moves a different button under a still pointer
 //!   renders one frame, which already shows the hover;
+//! - input is scheduled on its receive time, not on the OS event time it
+//!   carries for latency attribution;
 //! - L(k) reserves the GPU cost the render thread last reported on the
 //!   wake slot, not the GPU budget (G-time);
 //! - while the pointer is active (an event in the previous two slots, or
@@ -125,6 +127,7 @@ fn wake_slot_is_empty(wake: &WakeSlot) -> bool {
 fn pointer(at: Instant, n: u64) -> WindowEvent {
     let timestamp = EventTimestamp {
         instant: at,
+        received: at,
         tick: n,
     };
     if n.is_multiple_of(2) {
@@ -773,6 +776,163 @@ fn a_fast_pointer_frame_produces_at_the_armed_latch() {
 }
 
 #[test]
+fn a_pointer_is_scheduled_on_its_receipt_not_its_os_time() {
+    // The OS saw the pointer in slot 10, 7 ms before the main thread
+    // received it 1 ms into slot 11, which is free. Its receipt makes it the
+    // first event after a quiet slot, in its own slot, so it renders at
+    // once. Scheduled on its OS time it would wait for its successor, due a
+    // period after the OS time and before the warm L(11), 3.8 to 5.7 ms
+    // after the tick.
+    let mut run = Manual::start(Box::new(empty));
+    run.warm_stage_costs();
+    run.steps(17); // slot 11's tick + 1 ms
+    let received = run.now();
+    let at = received - Duration::from_millis(7);
+    let before = run.harness.probe().frames.len();
+    run.send(WindowEvent::Input(InputEvent::MouseLeft {
+        timestamp: EventTimestamp {
+            instant: at,
+            received,
+            tick: 1,
+        },
+    }));
+    let state = run.harness.probe();
+    assert_eq!(state.frames.len(), before + 1, "{state:?}");
+    let frame = state.frames[before];
+    assert_eq!(frame.at, received, "the frame renders at the receipt");
+    assert_eq!(frame.kind, FrameKind::Input);
+    assert!(frame.published);
+    run.harness.shutdown();
+}
+
+/// With `metrics`: a frame's input-latency record measures from its input's
+/// OS time, while the frame is scheduled on the receipt.
+#[cfg(feature = "metrics")]
+mod os_time_latency {
+    use kui::component::{
+        BuildContext, Element, EventContext, EventHandler, EventOutcome, LayoutCtx, View,
+    };
+    use kui::interaction::ElementId;
+    use kui::layout::{BoxConstraints, Rect};
+    use kui::render::RenderContext;
+
+    use super::*;
+
+    /// A leaf that asks for a redraw on every input event it receives, so
+    /// each one rides the next frame's input-latency record.
+    #[derive(Clone)]
+    struct RedrawOnInput;
+
+    struct RedrawOnInputElement {
+        id: ElementId,
+    }
+
+    impl View for RedrawOnInput {
+        type Element = RedrawOnInputElement;
+
+        fn build(&self, _: &mut BuildContext) -> Self::Element {
+            RedrawOnInputElement {
+                id: ElementId::new(),
+            }
+        }
+
+        fn rebuild(&self, _: &mut Self::Element, _: &mut BuildContext) -> bool {
+            false
+        }
+    }
+
+    impl Element for RedrawOnInputElement {
+        fn element_id(&self) -> ElementId {
+            self.id
+        }
+
+        fn layout(&mut self, constraints: BoxConstraints, _: &mut LayoutCtx) -> Size {
+            constraints.constrain(Size::new(100.0, 100.0))
+        }
+
+        fn render(&self, _: &mut RenderContext, _: Size) {}
+
+        fn as_event_handler(&self) -> Option<&dyn EventHandler> {
+            Some(self)
+        }
+
+        fn as_event_handler_mut(&mut self) -> Option<&mut dyn EventHandler> {
+            Some(self)
+        }
+
+        fn participates_in_hit_testing(&self) -> bool {
+            true
+        }
+    }
+
+    impl EventHandler for RedrawOnInputElement {
+        fn on_event(&mut self, _: &InputEvent, _: &EventContext, _: Rect) -> EventOutcome {
+            EventOutcome::redraw()
+        }
+    }
+
+    /// The pointer of `a_pointer_is_scheduled_on_its_receipt_not_its_os_time`,
+    /// moving over a leaf that redraws for it: its frame still renders at
+    /// the receipt, and the frame's record carries the OS time as its input
+    /// stamps.
+    #[test]
+    fn a_pointer_frame_s_input_latency_is_measured_from_the_os_time() {
+        let mut run = Manual::start(Box::new(|| Box::new(RedrawOnInput) as Box<dyn AnyView>));
+        run.warm_stage_costs();
+        run.steps(17); // slot 11's tick + 1 ms
+        let received = run.now();
+        let at = received - Duration::from_millis(7);
+        let before = run.harness.probe().frames.len();
+        run.send(WindowEvent::Input(InputEvent::MouseMoved {
+            x: 50.0,
+            y: 50.0,
+            timestamp: EventTimestamp {
+                instant: at,
+                received,
+                tick: 1,
+            },
+        }));
+        let state = run.harness.probe();
+        assert_eq!(state.frames.len(), before + 1, "{state:?}");
+        let frame = state.frames[before];
+        assert_eq!(frame.at, received, "the frame renders at the receipt");
+        assert!(frame.published);
+        // The render thread commits the frame's record after it stores the
+        // presented feedback, so wait for the record itself.
+        let hub = hub(&run);
+        let mut records = Vec::with_capacity(hub.ring().capacity());
+        let end = Instant::now() + SETTLE;
+        let record = loop {
+            records.clear();
+            hub.ring().latest(hub.ring().capacity(), &mut records);
+            if let Some(record) = records.iter().find(|record| record.input_count > 0) {
+                break *record;
+            }
+            assert!(
+                Instant::now() < end,
+                "the pointer frame's record is committed: {:?}",
+                records
+                    .iter()
+                    .map(|record| (record.frame_id, record.input_count, record.outcome))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let os_time = kui_frame::timings::stamp_ns(at);
+        assert_eq!(
+            (
+                record.input_count,
+                record.input_oldest_ns,
+                record.input_newest_ns
+            ),
+            (1, os_time, os_time),
+            "the input-latency record measures from the OS time, not the receipt"
+        );
+        run.harness.shutdown();
+    }
+}
+
+#[test]
 fn a_pointer_at_the_refresh_rate_rides_the_animation_frame() {
     // A live chart under a crosshair: an endless animation that logs the
     // kind of every frame that fires it.
@@ -1180,6 +1340,7 @@ fn a_frame_labelled_into_the_next_slot_fires_a_long_press_due_before_its_slot() 
         modifiers: Modifiers::default(),
         timestamp: EventTimestamp {
             instant: press_at,
+            received: press_at,
             tick: 1,
         },
     }));
@@ -1287,11 +1448,13 @@ fn a_button_moved_under_a_still_pointer_renders_one_frame() {
         })) as Box<dyn AnyView>
     }));
     run.steps(8);
+    let now = run.now();
     run.send(WindowEvent::Input(InputEvent::MouseMoved {
         x: 50.0,
         y: 80.0,
         timestamp: EventTimestamp {
-            instant: run.now(),
+            instant: now,
+            received: now,
             tick: 1,
         },
     }));
@@ -2481,8 +2644,10 @@ fn occlusion_drops_a_retry_still_owed() {
 }
 
 fn focus(gained: bool) -> WindowEvent {
+    let now = Instant::now();
     let timestamp = EventTimestamp {
-        instant: Instant::now(),
+        instant: now,
+        received: now,
         tick: 0,
     };
     WindowEvent::Input(if gained {

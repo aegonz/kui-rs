@@ -18,7 +18,10 @@
 //!   stopped, on slots extrapolated from its last tick. Phase drift is
 //!   harmless at these rates (at most 30 fps); input restarts the link,
 //!   whose next tick re-anchors the slots.
-//! - Input: key input produces at once. A pointer event produces at once
+//! - Input is scheduled on its main-thread receive time, never on the OS
+//!   event time the host also passes, which precedes it by the OS's
+//!   dispatch delay and serves latency attribution only. Key input
+//!   produces at once. A pointer event produces at once
 //!   when its slot is free, and at the next slot's start when another
 //!   frame took it, unless its successor may land before
 //!   L(k) = V(k+1) − (p95(u+r+g) + m + h + a) in the slot its frame would take.
@@ -29,16 +32,10 @@
 //!   event in its own slot may. An event whose slot another frame took may
 //!   wait under either input rule; one in its own free slot only under
 //!   LateLatch, after a non-quiet slot, and only while the cadence is faster than
-//!   the refresh rate (a smoothed gap under 7/8 T). An event stamped in the
-//!   slot before the one it is handled in counts as in its own slot when no
-//!   frame took that one: the OS event time precedes delivery. The successor is
+//!   the refresh rate (a smoothed gap under 7/8 T). The successor is
 //!   predicted from that cadence: one smoothed gap after the event, give or
 //!   take three envelopes of its recent jitter, and the window opens no
-//!   later than T after the event, since the pointer may speed up. A
-//!   successor due before the slot begins is pending by then and holds no
-//!   frame, unless the event was stamped before the previous slot and
-//!   another frame took that one: its successor, stamped before this slot,
-//!   is then delivered in it. Under
+//!   later than T after the event, since the pointer may speed up. Under
 //!   LateLatch, while the pointer is faster than the refresh rate (2 or
 //!   more distinct receipts in the previous slot), the slot's frame waits for
 //!   L(k) and takes the newest event; Bypass never late-latches. Content-only
@@ -199,11 +196,18 @@ pub enum SchedulerEvent {
     Link(LinkTick),
     /// External content demand that fired (a mark, a publish, a notify).
     Demand(FrameDemand),
-    /// Input stamped with the OS event time at `received`.
+    /// Input the OS saw at `at` and the main thread received at `received`.
+    /// The scheduler schedules on `received` alone: the same receipts give
+    /// the same frames whatever `at` is.
     Input {
         /// When the input happened: the OS event time the host stamped, or
-        /// the receive time when the OS gave none the host could trust. It
-        /// can lie in the slot before the one the event is handled in.
+        /// the receive time when it had none it could trust. It precedes
+        /// `received` by the OS's dispatch delay, so it can lie in an
+        /// earlier slot. Latency attribution measures from it; the
+        /// scheduler does not read it.
+        at: Instant,
+        /// Main-thread receipt time, on which every scheduling decision is
+        /// made. Equal to `at` for input with no OS event time.
         received: Instant,
         /// Pointer motion or pointer button (false: key, IME, a11y action).
         pointer: bool,
@@ -352,17 +356,13 @@ impl PointerCadence {
     /// while the pointer is `fast`), give or take `JITTER_MARGIN` jitter
     /// envelopes. The window opens no later than T after the event, whatever
     /// the cadence, since the pointer may speed up to the refresh rate; it
-    /// closes one smoothed gap and the margin after it. A successor due
-    /// before `slot` begins is pending before `slot`'s frame produces, so
-    /// it does not count, unless `delivered_late`: then one stamped before
-    /// `slot` begins can still be delivered in it.
+    /// closes one smoothed gap and the margin after it.
     fn successor_may_land(
         &self,
         received: Instant,
         slot: Slot,
         latch: Instant,
         fast: bool,
-        delivered_late: bool,
     ) -> bool {
         let gap = match self.gap {
             Some(gap) if !fast => gap,
@@ -371,7 +371,7 @@ impl PointerCadence {
         let margin = self.jitter * JITTER_MARGIN;
         let earliest = received + gap.saturating_sub(margin).min(slot.period);
         let latest = received + gap + margin;
-        (delivered_late || latest >= slot.begin) && earliest <= latch
+        latest >= slot.begin && earliest <= latch
     }
 }
 
@@ -476,7 +476,11 @@ impl FrameScheduler {
                     self.activate_link();
                 }
             }
-            SchedulerEvent::Input { received, pointer } => self.on_input(received, pointer),
+            SchedulerEvent::Input {
+                at: _,
+                received,
+                pointer,
+            } => self.on_input(received, pointer),
             SchedulerEvent::Geometry => {
                 self.geometry = true;
                 self.activate_link();
@@ -695,9 +699,9 @@ impl FrameScheduler {
     /// vsync anyway.
     ///
     /// The first event after a quiet slot produces at once in its own free
-    /// slot (`in_own_slot`), even when the cadence estimate survives the
-    /// pause. Other own-slot events wait only under `LateLatch` and while the
-    /// pointer's smoothed gap is under `OWN_SLOT_GAP` (7/8 T), when its
+    /// slot, even when the cadence estimate survives the pause. Other own-slot
+    /// events wait only under `LateLatch` and while the pointer's smoothed
+    /// gap is under `OWN_SLOT_GAP` (7/8 T), when its
     /// events share slots. From 7/8 T on, a successor lands in the event's
     /// slot before L(k) only when jitter pulls it early, and the jitter
     /// envelope, which dropped reports and changes of speed widen, would
@@ -710,7 +714,7 @@ impl FrameScheduler {
         fast: bool,
     ) -> bool {
         let (under, of) = OWN_SLOT_GAP;
-        if self.in_own_slot(received, slot)
+        if received >= slot.begin
             && (self.input_rule == InputRule::Bypass
                 || self.pointer_cadence.follows_quiet_slot(slot)
                 || self
@@ -720,68 +724,20 @@ impl FrameScheduler {
         {
             return false;
         }
-        self.pointer_cadence.successor_may_land(
-            received,
-            slot,
-            latch,
-            fast,
-            self.stamped_before_a_taken_slot(received, slot),
-        )
-    }
-
-    /// Whether the pointer event received at `received` was stamped before
-    /// the slot ahead of `slot` began, while another frame took that slot.
-    ///
-    /// The OS event time precedes delivery by the OS's dispatch delay, so
-    /// such an event can be delivered into the taken slot after the OS saw
-    /// it in an earlier one, and ride `slot`'s frame. Its successor, due
-    /// about a period after it, is then stamped before `slot` begins but
-    /// delivered after, when `slot`'s frame is the only one that can take
-    /// it: produced at `slot`'s start, that frame would leave it to ride
-    /// the next slot in turn, and a pointer at the refresh rate would stay
-    /// one slot behind. A receipt never lies that far back: an event
-    /// received before the taken slot had a frame by the end of it.
-    fn stamped_before_a_taken_slot(&self, received: Instant, slot: Slot) -> bool {
-        received + slot.period < slot.begin
-            && slot
-                .index
-                .checked_sub(1)
-                .is_some_and(|previous| self.is_consumed(previous))
-    }
-
-    /// Whether the pointer event received at `received` is in its own slot
-    /// when its frame takes `slot`: it was received in `slot`, or in the
-    /// slot before while no frame took that one.
-    ///
-    /// The OS event time precedes delivery by the OS's dispatch delay, so an
-    /// event delivered in `slot` can be stamped in the slot before. When no
-    /// frame took that slot, `slot` is the first the event can land in, and
-    /// it gets the exemptions its receipt would have given it. An event
-    /// received in a slot another frame took is still one whose slot was
-    /// taken, whenever it was delivered. This only picks when `slot`'s frame
-    /// produces; `step` still produces at most one frame per slot.
-    fn in_own_slot(&self, received: Instant, slot: Slot) -> bool {
-        received >= slot.begin
-            || (received + slot.period >= slot.begin
-                && slot
-                    .index
-                    .checked_sub(1)
-                    .is_none_or(|previous| !self.is_consumed(previous)))
+        self.pointer_cadence
+            .successor_may_land(received, slot, latch, fast)
     }
 
     /// Whether registrations in `slot` wait for L(k) = `latch` for the
     /// pointer: it had an event in the previous `ACTIVE_POINTER_SLOTS`
     /// slots, or its next event may land in `slot` before L(k). That event
     /// then produces at once and fires them in the same frame, instead of
-    /// riding the next slot's. Its window keeps the lower bound: an idle
-    /// pointer's last event lies ever further before the slot, and every
-    /// slot of an animation is taken, so without it registrations would
-    /// wait for the pointer for good.
+    /// riding the next slot's.
     fn paces_registrations(&self, slot: Slot, latch: Instant, fast: bool) -> bool {
         self.pointer_active_in(slot.index)
             || self.pointer_cadence.last.is_some_and(|last| {
                 self.pointer_cadence
-                    .successor_may_land(last, slot, latch, fast, false)
+                    .successor_may_land(last, slot, latch, fast)
             })
     }
 
@@ -1161,6 +1117,7 @@ mod tests {
         s.observe(tick(t0 + T));
         let mid = t0 + T + Duration::from_millis(3);
         s.observe(SchedulerEvent::Input {
+            at: mid,
             received: mid,
             pointer: false,
         });
@@ -1170,6 +1127,7 @@ mod tests {
         s.observe(tick(t0 + T * 2));
         let edge = t0 + T * 3 - Duration::from_micros(100);
         s.observe(SchedulerEvent::Input {
+            at: edge,
             received: edge,
             pointer: false,
         });
@@ -1344,6 +1302,7 @@ mod tests {
         let gap = Duration::from_millis(50);
         for n in 0..3 {
             s.observe(SchedulerEvent::Input {
+                at: v + gap * n,
                 received: v + gap * n,
                 pointer: true,
             });
@@ -1630,6 +1589,7 @@ mod tests {
         // Tick 2 is late: a key press takes the extrapolated slot 2 first.
         let key = v + T * 2 + T / 4 + Duration::from_micros(100);
         s.observe(SchedulerEvent::Input {
+            at: key,
             received: key,
             pointer: false,
         });
@@ -1747,6 +1707,7 @@ mod tests {
         });
         let key = at + Duration::from_millis(100);
         s.observe(SchedulerEvent::Input {
+            at: key,
             received: key,
             pointer: false,
         });
@@ -1778,6 +1739,7 @@ mod tests {
             s.observe(tick(v + T * n));
         }
         let pointer = |received| SchedulerEvent::Input {
+            at: received,
             received,
             pointer: true,
         };
@@ -1824,6 +1786,7 @@ mod tests {
         s.observe(tick(v + T));
         let received = v + T + Duration::from_micros(100);
         s.observe(SchedulerEvent::Input {
+            at: received,
             received,
             pointer: true,
         });
@@ -1886,6 +1849,7 @@ mod tests {
         // with the next slot (it cannot make the current vsync).
         let key = v + T - Duration::from_micros(100);
         s.observe(SchedulerEvent::Input {
+            at: key,
             received: key,
             pointer: false,
         });
@@ -2102,6 +2066,7 @@ mod tests {
         s.observe(tick(v));
         let early = v + T + T / 20;
         s.observe(SchedulerEvent::Input {
+            at: early,
             received: early,
             pointer: false,
         });
@@ -2110,6 +2075,7 @@ mod tests {
         s.observe(SchedulerEvent::Completed { published: Some(2) });
         let taken = early + T / 10;
         s.observe(SchedulerEvent::Input {
+            at: taken,
             received: taken,
             pointer: false,
         });

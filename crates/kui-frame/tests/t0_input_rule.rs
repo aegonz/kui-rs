@@ -877,6 +877,7 @@ fn an_out_of_order_report_in_the_previous_slot_preserves_the_successor_wait() {
             sim.at(
                 resumed,
                 kui_frame::SchedulerEvent::Input {
+                    at: sim.vsync(k + 1) + previous_phase,
                     received: sim.vsync(k + 1) + previous_phase,
                     pointer: true,
                 },
@@ -1425,6 +1426,7 @@ fn a_stale_report_older_than_the_previous_one_keeps_the_previous_slot_active() {
                 sim.at(
                     resumed,
                     kui_frame::SchedulerEvent::Input {
+                        at: received,
                         received,
                         pointer: true,
                     },
@@ -1520,6 +1522,7 @@ fn a_report_in_the_previous_slot_keeps_the_successor_wait_at_every_native_rate()
                 sim.at(
                     resumed,
                     kui_frame::SchedulerEvent::Input {
+                        at: sim.vsync(k + 1) + previous_phase,
                         received: sim.vsync(k + 1) + previous_phase,
                         pointer: true,
                     },

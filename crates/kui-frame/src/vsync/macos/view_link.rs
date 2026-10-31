@@ -542,6 +542,7 @@ mod tests {
         scheduler.observe(SchedulerEvent::Link(second));
         let now = second.timestamp + Duration::from_micros(100);
         scheduler.observe(SchedulerEvent::Input {
+            at: now,
             received: now,
             pointer: false,
         });

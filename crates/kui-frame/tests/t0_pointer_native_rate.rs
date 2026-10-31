@@ -30,6 +30,7 @@ fn tick(at: Instant, period: Duration) -> SchedulerEvent {
 
 fn pointer(received: Instant) -> SchedulerEvent {
     SchedulerEvent::Input {
+        at: received,
         received,
         pointer: true,
     }
@@ -37,6 +38,7 @@ fn pointer(received: Instant) -> SchedulerEvent {
 
 fn key(received: Instant) -> SchedulerEvent {
     SchedulerEvent::Input {
+        at: received,
         received,
         pointer: false,
     }
