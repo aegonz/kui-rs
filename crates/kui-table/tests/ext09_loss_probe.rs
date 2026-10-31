@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use kui::RuntimeContext;
 use kui_table::{
-    InMemoryTableDataSource, IntentToken, SortDirection, SortRequest, TableDataSnapshot,
-    TableDataSource, TableIndex, TableLoadState,
+    InMemoryTableDataSource, IntentState, IntentToken, SortDirection, SortRequest,
+    TableDataSnapshot, TableDataSource, TableIndex, TableLoadState,
 };
 
 type Source = InMemoryTableDataSource<u64, u64, u8>;
@@ -83,7 +83,8 @@ fn lost_sorts(count: u64) -> u64 {
         thread::spawn(move || {
             let mut generation = 1_u64;
             while !stop.load(Ordering::Acquire) {
-                let _ = source.replace(rows(count, generation));
+                let token = IntentToken::fresh().expect("the token counter is not exhausted");
+                let _ = source.replace(token, rows(count, generation));
                 generation = generation.wrapping_add(1);
                 thread::sleep(REPLACE_PERIOD);
             }
@@ -131,9 +132,21 @@ fn sorts_survive_concurrent_replace_at_1k_and_100k_rows() {
 fn filter_then_sort_composes() {
     let runtime = runtime();
     let source = source(&runtime, 10);
-    source
-        .replace((0..10).map(|key| (key, key)).collect())
-        .expect("ten rows with their key as value");
+    let replace = source.replace(
+        IntentToken::new(99).expect("nonzero"),
+        (0..10).map(|key| (key, key)).collect(),
+    );
+    let replaced = runtime.block_on(
+        replace
+            .completion()
+            .expect("the replace is accepted")
+            .settled(),
+    );
+    assert_eq!(
+        replaced,
+        IntentState::Committed,
+        "ten rows with their key as value"
+    );
     let slow_first_call = Arc::new(AtomicBool::new(true));
     let filter_slow = Arc::clone(&slow_first_call);
     // The filter's first call sleeps, so the sort is always admitted while

@@ -308,11 +308,18 @@ impl UpsertFeed {
     /// `upsert` of the `changed` rows.
     ///
     /// The caller's time includes building the full row set, because
-    /// `replace` makes its caller build it.
+    /// `replace` makes its caller build it. The source sorts it on its
+    /// worker; only a rejection at admission counts as a failure here.
     fn apply(&self, rows: &[TableRow], changed: &[usize]) -> Result<(), TableDataError> {
         debug_assert!(changed.iter().all(|&index| index < rows.len()));
-        self.data
-            .replace(rows.iter().map(|row| (row.id, row.clone())).collect())
+        let token = IntentToken::fresh()?;
+        match self.data.replace(
+            token,
+            rows.iter().map(|row| (row.id, row.clone())).collect(),
+        ) {
+            IntentReceipt::Accepted { .. } => Ok(()),
+            IntentReceipt::Rejected { error, .. } => Err(error),
+        }
     }
 
     fn sort(&self, round: u64) {

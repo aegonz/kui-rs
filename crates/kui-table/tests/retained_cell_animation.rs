@@ -18,8 +18,9 @@ use kui::composites::{ScrollPhysics, ScrollbarVisibility};
 use kui::render::Primitive;
 use kui::style::Color;
 use kui_table::{
-    ColumnCapabilities, ColumnWidth, InMemoryTableColumnSource, InMemoryTableDataSource, Table,
-    TableColumnDescriptor, TableColumnSource, TableDataSource,
+    ColumnCapabilities, ColumnWidth, InMemoryTableColumnSource, InMemoryTableDataSource,
+    IntentReceipt, IntentState, IntentToken, Table, TableColumnDescriptor, TableColumnSource,
+    TableDataSource,
 };
 use kui_test::Harness;
 
@@ -71,7 +72,7 @@ fn a_published_recolour_animates(
         &Arc<AtomicBool>,
         &InMemoryTableDataSource<bool, u64, u64>,
         &InMemoryTableColumnSource<bool, u64>,
-    ),
+    ) -> Option<IntentReceipt>,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -100,7 +101,16 @@ fn a_published_recolour_animates(
     assert_eq!(colour_of(label, &harness.render()), Some(RESTING));
     assert_eq!(harness.scheduler().registration_stats().firing(), 0);
 
-    publish(&header_recoloured, &data, &columns);
+    // A data source commits on its worker: drive this runtime until the
+    // receipt settles, so the change is published (its listener runs on this
+    // thread, inside `block_on`) before the pump.
+    if let Some(receipt) = publish(&header_recoloured, &data, &columns) {
+        let completion = receipt.completion().expect("the replace is accepted");
+        assert_eq!(
+            runtime.block_on(completion.settled()),
+            IntentState::Committed
+        );
+    }
     harness.pump();
     assert_eq!(
         colour_of(label, &harness.render()),
@@ -134,12 +144,13 @@ fn an_animated_header_change_published_by_the_column_source_animates() {
             .controls()
             .replace_descriptors(vec![descriptor(header_recoloured)])
             .unwrap();
+        None
     });
 }
 
 #[test]
 fn an_animated_cell_change_published_by_the_data_source_animates() {
     a_published_recolour_animates(CELL, |_, data, _| {
-        data.replace(vec![(0, true)]).unwrap();
+        Some(data.replace(IntentToken::new(1).unwrap(), vec![(0, true)]))
     });
 }

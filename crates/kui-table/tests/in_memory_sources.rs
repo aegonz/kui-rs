@@ -101,6 +101,55 @@ async fn settled(receipt: &IntentReceipt) -> IntentState {
         .await
 }
 
+/// A token for a row intent. Row intents carry no uniqueness check, so the
+/// process-wide counter serves every test.
+fn row_token() -> IntentToken {
+    IntentToken::fresh().expect("the token counter is not exhausted")
+}
+
+/// Block this thread (never a runtime thread or a listener) until
+/// `receipt` settles, for at most five seconds.
+fn settle_blocking(receipt: &IntentReceipt) -> IntentState {
+    TEST_RUNTIME
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), settled(receipt)).await })
+        .expect("the intent settles within five seconds")
+}
+
+/// Replace the rows of a source on the shared runtime and wait for the
+/// commit.
+fn replace_and_wait(source: &InMemoryTableDataSource<Row, RowKey, Col>, rows: Vec<(RowKey, Row)>) {
+    assert_eq!(
+        settle_blocking(&source.replace(row_token(), rows)),
+        IntentState::Committed
+    );
+}
+
+/// Poll `done` for up to two seconds. A source settles a completion before
+/// its listeners run, so a test that reads what a listener saw waits here.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `eventually` for async tests: it sleeps on the runtime instead of
+/// blocking one of its threads.
+async fn eventually_async(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !done() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 #[test]
 fn row_for_key_lookup_work_is_count_invariant_at_one_million_rows() {
     let rows = (0_u64..1_000_000)
@@ -126,28 +175,33 @@ fn row_for_key_follows_replacement_reorder_and_removal() {
     let first = source.snapshot();
     assert_eq!(first.row_for_key(&RowKey(1)).unwrap().symbol.as_ref(), "A");
 
-    source
-        .replace(vec![(RowKey(2), row("B2")), (RowKey(1), row("A2"))])
-        .unwrap();
+    replace_and_wait(
+        &source,
+        vec![(RowKey(2), row("B2")), (RowKey(1), row("A2"))],
+    );
     let reordered = source.snapshot();
     assert_eq!(
         reordered.row_for_key(&RowKey(1)).unwrap().symbol.as_ref(),
         "A2",
     );
 
-    source.replace(vec![(RowKey(2), row("B3"))]).unwrap();
+    replace_and_wait(&source, vec![(RowKey(2), row("B3"))]);
     assert!(source.snapshot().row_for_key(&RowKey(1)).is_none());
 }
 
 #[test]
-fn duplicate_replacement_preserves_snapshot_and_reverse_index() {
+fn replace_with_duplicate_keys_rejects_its_completion() {
     let source = two_row_source();
     let before = source.snapshot();
-    let error = source
-        .replace(vec![(RowKey(1), row("A")), (RowKey(1), row("duplicate"))])
-        .unwrap_err();
-
-    assert_eq!(error.kind, TableErrorKind::InvalidSource);
+    let receipt = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("A")), (RowKey(1), row("duplicate"))],
+    );
+    assert!(receipt.is_accepted(), "admission does not read the rows");
+    assert!(matches!(
+        settle_blocking(&receipt),
+        IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+    ));
     let after = source.snapshot();
     assert!(Arc::ptr_eq(&before, &after));
     assert_eq!(after.row_for_key(&RowKey(2)).unwrap().symbol.as_ref(), "B");
@@ -197,7 +251,7 @@ fn data_subscribe_and_snapshot_accounts_for_racing_publish() {
             let start = Arc::clone(&start);
             std::thread::spawn(move || {
                 start.wait();
-                source.replace(vec![(RowKey(3), row("C"))]).unwrap();
+                replace_and_wait(&source, vec![(RowKey(3), row("C"))]);
             })
         };
 
@@ -210,13 +264,15 @@ fn data_subscribe_and_snapshot_accounts_for_racing_publish() {
         writer.join().unwrap();
 
         let in_initial = binding.snapshot.revisions().content > 0;
-        let in_change = changes.lock().unwrap().iter().any(|change| {
-            matches!(
-                change,
-                TableChangeSet::Data(change) if change.revisions.content > 0
-            )
+        eventually("the replace in the snapshot or at the listener", || {
+            in_initial
+                || changes.lock().unwrap().iter().any(|change| {
+                    matches!(
+                        change,
+                        TableChangeSet::Data(change) if change.revisions.content > 0
+                    )
+                })
         });
-        assert!(in_initial || in_change);
     }
 }
 
@@ -307,9 +363,7 @@ fn row_and_column_keys_survive_source_owned_reorder() {
 fn same_membership_row_reorder_changes_only_ordering_revision() {
     let source = two_row_source();
     let before = source.snapshot().revisions();
-    source
-        .replace(vec![(RowKey(2), row("B")), (RowKey(1), row("A"))])
-        .unwrap();
+    replace_and_wait(&source, vec![(RowKey(2), row("B")), (RowKey(1), row("A"))]);
     let after = source.snapshot().revisions();
     assert_eq!(after.content, before.content);
     assert_eq!(after.ordering, before.ordering + 1);
@@ -320,17 +374,16 @@ fn same_membership_row_reorder_changes_only_ordering_revision() {
 fn exact_data_revision_transitions_follow_membership_order_and_values() {
     let source = two_row_source();
     let before = source.snapshot().revisions();
-    source
-        .replace(vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))])
-        .unwrap();
+    replace_and_wait(
+        &source,
+        vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))],
+    );
     let values = source.snapshot().revisions();
     assert_eq!(values.content, before.content + 1);
     assert_eq!(values.ordering, before.ordering);
     assert_eq!(values.universe, before.universe);
 
-    source
-        .replace(vec![(RowKey(3), row("C")), (RowKey(4), row("D"))])
-        .unwrap();
+    replace_and_wait(&source, vec![(RowKey(3), row("C")), (RowKey(4), row("D"))]);
     let membership = source.snapshot().revisions();
     assert_eq!(membership.content, values.content + 1);
     assert_eq!(membership.ordering, values.ordering + 1);
@@ -353,7 +406,10 @@ fn from_rows_projects_keys_and_replace_rows_requires_projected_source() {
             .map(|row| row.symbol.as_ref()),
         Some("B")
     );
-    source.replace_rows(vec![row("C")]).unwrap();
+    assert_eq!(
+        settle_blocking(&source.replace_rows(row_token(), vec![row("C")])),
+        IntentState::Committed
+    );
     assert_eq!(
         source.snapshot().row_key(TableIndex::ZERO),
         TableLoadState::Ready(RowKey(67))
@@ -361,10 +417,10 @@ fn from_rows_projects_keys_and_replace_rows_requires_projected_source() {
 
     let explicit = two_row_source();
     let before = explicit.snapshot().revisions();
-    assert_eq!(
-        explicit.replace_rows(vec![row("C")]).unwrap_err().kind,
-        TableErrorKind::InvalidSource
-    );
+    assert!(matches!(
+        explicit.replace_rows(row_token(), vec![row("C")]),
+        IntentReceipt::Rejected { error, .. } if error.kind == TableErrorKind::InvalidSource
+    ));
     assert_eq!(explicit.snapshot().revisions(), before);
 }
 
@@ -494,10 +550,27 @@ fn dropped_change_subscription_receives_no_later_events() {
         }))
         .unwrap()
         .subscription;
-    source.replace(vec![(RowKey(3), row("C"))]).unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // A fence listener stays subscribed. Changes dispatch in sequence
+    // order, so once it sees the third change, every call for the second
+    // one has returned.
+    let fence = Arc::new(AtomicUsize::new(0));
+    let fence_calls = Arc::clone(&fence);
+    let _fence = source
+        .subscribe_and_snapshot(Arc::new(move |_| {
+            fence_calls.fetch_add(1, Ordering::SeqCst);
+        }))
+        .unwrap()
+        .subscription;
+    replace_and_wait(&source, vec![(RowKey(3), row("C"))]);
+    eventually("the first change at the listener", || {
+        calls.load(Ordering::SeqCst) == 1
+    });
     drop(subscription);
-    source.replace(vec![(RowKey(4), row("D"))]).unwrap();
+    replace_and_wait(&source, vec![(RowKey(4), row("D"))]);
+    replace_and_wait(&source, vec![(RowKey(5), row("E"))]);
+    eventually("the third change at the fence", || {
+        fence.load(Ordering::SeqCst) == 3
+    });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -510,28 +583,16 @@ fn change_listener_can_reenter_source_mutation_without_deadlock() {
     let _subscription = source
         .subscribe_and_snapshot(Arc::new(move |_| {
             if !callback_reentered.swap(true, Ordering::AcqRel) {
-                callback_source
-                    .replace(vec![(RowKey(4), row("D"))])
-                    .unwrap();
+                let _ = callback_source.replace(row_token(), vec![(RowKey(4), row("D"))]);
             }
         }))
         .unwrap()
         .subscription;
-    let thread_source = Arc::clone(&source);
-    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        thread_source.replace(vec![(RowKey(3), row("C"))]).unwrap();
-        finished_tx.send(()).unwrap();
+    replace_and_wait(&source, vec![(RowKey(3), row("C"))]);
+    eventually("the listener's replace to commit", || {
+        source.snapshot().row_key(TableIndex::ZERO) == TableLoadState::Ready(RowKey(4))
     });
-    finished_rx
-        .recv_timeout(std::time::Duration::from_millis(250))
-        .expect("source callbacks must run after releasing mutation state");
-    worker.join().unwrap();
     assert!(reentered.load(Ordering::Acquire));
-    assert_eq!(
-        source.snapshot().row_key(TableIndex::ZERO),
-        TableLoadState::Ready(RowKey(4))
-    );
 }
 
 #[test]
@@ -551,9 +612,7 @@ fn reentrant_publication_preserves_sequence_order_for_every_listener() {
                 };
                 seen.lock().unwrap().push(change.sequence);
                 if !callback_started.swap(true, Ordering::AcqRel) {
-                    callback_source
-                        .replace(vec![(RowKey(4), row("D"))])
-                        .unwrap();
+                    let _ = callback_source.replace(row_token(), vec![(RowKey(4), row("D"))]);
                 }
             }))
             .unwrap()
@@ -561,7 +620,10 @@ fn reentrant_publication_preserves_sequence_order_for_every_listener() {
     };
     let _first = subscribe(Arc::clone(&first_seen));
     let _second = subscribe(Arc::clone(&second_seen));
-    source.replace(vec![(RowKey(3), row("C"))]).unwrap();
+    replace_and_wait(&source, vec![(RowKey(3), row("C"))]);
+    eventually("both changes at both listeners", || {
+        first_seen.lock().unwrap().len() == 2 && second_seen.lock().unwrap().len() == 2
+    });
 
     assert_eq!(*first_seen.lock().unwrap(), vec![1, 2]);
     assert_eq!(*second_seen.lock().unwrap(), vec![1, 2]);
@@ -589,17 +651,39 @@ fn concurrent_commits_dispatch_in_committed_sequence_order() {
             let start = Arc::clone(&start);
             std::thread::spawn(move || {
                 start.wait();
-                source
-                    .replace(vec![(RowKey(key), row(&format!("R{key}")))])
-                    .unwrap();
+                settle_blocking(
+                    &source.replace(row_token(), vec![(RowKey(key), row(&format!("R{key}")))]),
+                )
             })
         })
         .collect::<Vec<_>>();
     start.wait();
-    for worker in workers {
-        worker.join().unwrap();
-    }
-    assert_eq!(*observed.lock().unwrap(), vec![1, 2]);
+    let states = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    // The worker commits one replace at a time; the later admission may
+    // supersede the earlier one before the worker captures it.
+    assert!(
+        states.iter().all(|state| matches!(
+            state,
+            IntentState::Committed | IntentState::Superseded { .. }
+        )),
+        "{states:?}"
+    );
+    let committed = u64::try_from(
+        states
+            .iter()
+            .filter(|state| **state == IntentState::Committed)
+            .count(),
+    )
+    .unwrap();
+    assert!(committed >= 1, "{states:?}");
+    let expected = (1..=committed).collect::<Vec<_>>();
+    eventually("every commit at the listener", || {
+        observed.lock().unwrap().len() == expected.len()
+    });
+    assert_eq!(*observed.lock().unwrap(), expected);
 }
 
 #[test]
@@ -1624,9 +1708,11 @@ async fn value_replacement_preserves_committed_filter_and_filtered_display() {
         controls.request_filter(token, Some(Arc::new(|row| row.symbol.starts_with('A'))));
     assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let committed = source.snapshot().committed_state().clone();
-    source
-        .replace(vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))])
-        .unwrap();
+    let replace = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))],
+    );
+    assert_eq!(settled(&replace).await, IntentState::Committed);
     let snapshot = source.snapshot();
     assert_eq!(snapshot.row_count(), TableIndex::new(1));
     assert_eq!(
@@ -1645,9 +1731,11 @@ async fn filtered_value_replacement_that_changes_membership_is_structural() {
         controls.request_filter(token, Some(Arc::new(|row| row.symbol.starts_with('A'))));
     assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     let before = source.snapshot();
-    source
-        .replace(vec![(RowKey(1), row("C")), (RowKey(2), row("B"))])
-        .unwrap();
+    let replace = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("C")), (RowKey(2), row("B"))],
+    );
+    assert_eq!(settled(&replace).await, IntentState::Committed);
     let after = source.snapshot();
     assert_eq!(after.revisions().content, before.revisions().content + 1);
     assert_eq!(after.revisions().ordering, before.revisions().ordering + 1);
@@ -1660,9 +1748,7 @@ async fn filtered_value_replacement_that_changes_membership_is_structural() {
 fn raw_same_membership_reorder_advances_demand_generation() {
     let source = two_row_source();
     let before = source.snapshot().demand_generation();
-    source
-        .replace(vec![(RowKey(2), row("B")), (RowKey(1), row("A"))])
-        .unwrap();
+    replace_and_wait(&source, vec![(RowKey(2), row("B")), (RowKey(1), row("A"))]);
     assert_eq!(source.snapshot().demand_generation(), before + 1);
 }
 
@@ -1680,9 +1766,11 @@ async fn sorted_value_replacement_that_reorders_display_advances_generation() {
         source.request_sort(SortRequest::single(Col::A, SortDirection::Ascending, token));
     assert_eq!(settled(&sort_receipt).await, IntentState::Committed);
     let before = source.snapshot();
-    source
-        .replace(vec![(RowKey(1), row("Z")), (RowKey(2), row("A"))])
-        .unwrap();
+    let replace = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("Z")), (RowKey(2), row("A"))],
+    );
+    assert_eq!(settled(&replace).await, IntentState::Committed);
     let after = source.snapshot();
     assert_eq!(after.demand_generation(), before.demand_generation() + 1);
     assert_eq!(
@@ -1746,13 +1834,19 @@ async fn replace_under_page_recomputes_metadata_and_uses_display_change_range() 
         }))
         .unwrap()
         .subscription;
-    source
-        .replace(vec![
+    let replace = source.replace(
+        row_token(),
+        vec![
             (RowKey(1), row("A2")),
             (RowKey(2), row("B")),
             (RowKey(3), row("C")),
-        ])
-        .unwrap();
+        ],
+    );
+    assert_eq!(settled(&replace).await, IntentState::Committed);
+    eventually_async("the replace at the listener", || {
+        !observed.lock().unwrap().is_empty()
+    })
+    .await;
     let snapshot = source.snapshot();
     assert_eq!(snapshot.row_count(), TableIndex::new(1));
     assert_eq!(
@@ -1926,19 +2020,25 @@ async fn identical_page_requests_and_clears_are_snapshot_noops() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replacement_retries_against_query_committed_while_filter_runs_off_lock() {
+async fn a_sort_admitted_while_a_replace_computes_commits_against_the_new_rows() {
     let source = two_row_source_on(async_runtime());
-    let controls = source.controls();
+    source
+        .register_comparator(
+            Col::A,
+            Arc::new(|left: &Row, right: &Row| left.symbol.cmp(&right.symbol)),
+        )
+        .unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let blocked = Arc::new(AtomicBool::new(false));
     let rendezvous = Arc::new(std::sync::Barrier::new(2));
-    let filter_armed = Arc::clone(&armed);
-    let filter_blocked = Arc::clone(&blocked);
-    let filter_rendezvous = Arc::clone(&rendezvous);
-    let filter = IntentToken::new(43).unwrap();
-    let filter_receipt = controls.request_filter(
-        filter,
-        Some(Arc::new(move |_| {
+    let (filter_armed, filter_blocked, filter_rendezvous) = (
+        Arc::clone(&armed),
+        Arc::clone(&blocked),
+        Arc::clone(&rendezvous),
+    );
+    let filter_receipt = source.controls().request_filter(
+        IntentToken::new(43).unwrap(),
+        Some(Arc::new(move |_: &Row| {
             if filter_armed.load(Ordering::Acquire) && !filter_blocked.swap(true, Ordering::AcqRel)
             {
                 filter_rendezvous.wait();
@@ -1949,31 +2049,33 @@ async fn replacement_retries_against_query_committed_while_filter_runs_off_lock(
     );
     assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     armed.store(true, Ordering::Release);
-
-    let replacement = source.clone();
-    let replace_thread = std::thread::spawn(move || {
-        replacement
-            .replace(vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))])
-            .unwrap();
-    });
+    // The worker computes this replace under the committed filter and
+    // blocks inside it.
+    let replace = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("B2")), (RowKey(2), row("A2"))],
+    );
     rendezvous.wait();
-    let page = IntentToken::new(44).unwrap();
-    let page_receipt = controls.request_page(PageRequest {
-        token: page,
-        index: 1,
-        size: NonZeroU64::new(1).unwrap(),
-    });
-    assert_eq!(settled(&page_receipt).await, IntentState::Committed);
+    let sort = IntentToken::new(44).unwrap();
+    let sort_receipt =
+        source.request_sort(SortRequest::single(Col::A, SortDirection::Ascending, sort));
     rendezvous.wait();
-    replace_thread.join().unwrap();
-
+    assert_eq!(settled(&replace).await, IntentState::Committed);
+    assert_eq!(settled(&sort_receipt).await, IntentState::Committed);
     let snapshot = source.snapshot();
-    assert_eq!(snapshot.row_count(), TableIndex::new(1));
+    assert_eq!(
+        snapshot.committed_state().sort.direction_for(&Col::A),
+        Some(SortDirection::Ascending)
+    );
+    // Sorted over the new rows: "A2" (key 2) before "B2" (key 1).
     assert_eq!(
         snapshot.row_key(TableIndex::ZERO),
         TableLoadState::Ready(RowKey(2))
     );
-    assert_eq!(snapshot.committed_state().page.as_ref().unwrap().index, 1);
+    assert_eq!(
+        snapshot.row_for_key(&RowKey(1)).unwrap().symbol.as_ref(),
+        "B2"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1982,9 +2084,11 @@ async fn replacement_filter_can_reenter_source_mutation_without_deadlock() {
     let controls = source.controls();
     let armed = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(AtomicBool::new(false));
+    let nested = Arc::new(std::sync::Mutex::new(None));
     let callback_source = source.clone();
     let callback_armed = Arc::clone(&armed);
     let callback_entered = Arc::clone(&entered);
+    let callback_nested = Arc::clone(&nested);
     let filter = IntentToken::new(45).unwrap();
     let filter_receipt = controls.request_filter(
         filter,
@@ -1992,9 +2096,8 @@ async fn replacement_filter_can_reenter_source_mutation_without_deadlock() {
             if callback_armed.load(Ordering::Acquire)
                 && !callback_entered.swap(true, Ordering::AcqRel)
             {
-                callback_source
-                    .replace(vec![(RowKey(9), row("nested"))])
-                    .unwrap();
+                *callback_nested.lock().unwrap() =
+                    Some(callback_source.replace(row_token(), vec![(RowKey(9), row("nested"))]));
             }
             true
         })),
@@ -2002,20 +2105,29 @@ async fn replacement_filter_can_reenter_source_mutation_without_deadlock() {
     assert_eq!(settled(&filter_receipt).await, IntentState::Committed);
     armed.store(true, Ordering::Release);
 
-    let replacement = source.clone();
-    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        replacement
-            .replace(vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))])
-            .unwrap();
-        finished_tx.send(()).unwrap();
-    });
-    finished_rx
-        .recv_timeout(std::time::Duration::from_millis(500))
-        .expect("replacement predicates must run without the source mutation lock");
-    thread.join().unwrap();
+    let outer = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("A2")), (RowKey(2), row("B2"))],
+    );
+    let state = tokio::time::timeout(Duration::from_millis(500), settled(&outer))
+        .await
+        .expect("a replace whose filter re-enters the source must not deadlock");
+    assert_eq!(state, IntentState::Committed);
     assert!(entered.load(Ordering::Acquire));
-    assert_eq!(source.snapshot().row_count(), TableIndex::new(2));
+    let nested = nested
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the filter admitted a nested replace");
+    // The nested replace was admitted after the outer one was captured, so
+    // it commits after it.
+    assert_eq!(settled(&nested).await, IntentState::Committed);
+    let snapshot = source.snapshot();
+    assert_eq!(snapshot.row_count(), TableIndex::new(1));
+    assert_eq!(
+        snapshot.row_key(TableIndex::ZERO),
+        TableLoadState::Ready(RowKey(9))
+    );
 
     let clear = IntentToken::new(46).unwrap();
     let clear_receipt = controls.request_filter(clear, None);
@@ -2067,12 +2179,9 @@ async fn equal_committed_page_supersedes_a_pending_clear() {
         index: 0,
         size: NonZeroU64::new(1).unwrap(),
     });
-    // The worker is paused; replace computes against the desired query, so
-    // it commits the page and settles its intent.
-    source
-        .replace(vec![(RowKey(1), row("A")), (RowKey(2), row("B"))])
-        .unwrap();
-    assert_eq!(settled(&page_receipt).await, IntentState::Committed);
+    // The worker is paused: commit the page on this thread.
+    source.drain_worker_inline();
+    assert_eq!(pending_state(&page_receipt), IntentState::Committed);
     let paged = source.snapshot();
     assert_eq!(paged.row_count(), TableIndex::new(1));
 
@@ -2201,13 +2310,15 @@ async fn pending_filter_applies_to_rows_replaced_while_it_computes() {
         })),
     );
     entered.wait();
-    // The worker is inside the filter. replace computes against the desired
-    // query (this filter) and commits it with the new rows.
-    source
-        .replace(vec![(RowKey(3), row("C")), (RowKey(4), row("B"))])
-        .unwrap();
+    // The worker is inside the filter's job. The replace waits for it, then
+    // computes under the filter that job commits.
+    let replace = source.replace(
+        row_token(),
+        vec![(RowKey(3), row("C")), (RowKey(4), row("B"))],
+    );
     release.wait();
     assert_eq!(settled(&receipt).await, IntentState::Committed);
+    assert_eq!(settled(&replace).await, IntentState::Committed);
     let after = source.snapshot();
     assert_eq!(after.row_count(), TableIndex::new(1));
     assert_eq!(
@@ -2517,16 +2628,21 @@ async fn a_worker_stopped_by_shutdown_rejects_its_pending_intent_and_every_later
     assert_eq!(source.pending_intent_count(), 0);
     let later = controls.request_filter(IntentToken::new(73).unwrap(), Some(Arc::new(|_| false)));
     assert!(!later.is_accepted());
-    // The desired query rolled back to the committed one, so a replacement
-    // does not apply the rejected filter.
-    source
-        .replace(vec![
+    // Row intents need the worker too: a closed worker rejects them at
+    // admission, and the rows stay as committed.
+    let replace = source.replace(
+        row_token(),
+        vec![
             (RowKey(1), row("A")),
             (RowKey(2), row("B")),
             (RowKey(3), row("C")),
-        ])
-        .unwrap();
-    assert_eq!(source.snapshot().row_count(), TableIndex::new(3));
+        ],
+    );
+    assert!(matches!(
+        replace,
+        IntentReceipt::Rejected { error, .. } if error.kind == TableErrorKind::InvalidSource
+    ));
+    assert_eq!(source.snapshot().row_count(), TableIndex::new(2));
 }
 
 #[test]
@@ -2546,4 +2662,173 @@ fn a_runtime_that_drops_the_worker_rejects_its_pending_intent() {
         IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
     ));
     assert_eq!(source.pending_intent_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_returns_before_any_comparator_runs() {
+    let source = paused_two_row_source();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    source
+        .register_comparator(
+            Col::A,
+            Arc::new(move |left: &Row, right: &Row| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                left.symbol.cmp(&right.symbol)
+            }),
+        )
+        .unwrap();
+    let sort = IntentToken::new(80).unwrap();
+    let sort_receipt =
+        source.request_sort(SortRequest::single(Col::A, SortDirection::Ascending, sort));
+    source.drain_worker_inline();
+    assert_eq!(pending_state(&sort_receipt), IntentState::Committed);
+    calls.store(0, Ordering::Relaxed);
+    let before = source.snapshot();
+
+    let receipt = source.replace(
+        row_token(),
+        vec![
+            (RowKey(3), row("C")),
+            (RowKey(4), row("A")),
+            (RowKey(5), row("B")),
+        ],
+    );
+    assert_eq!(pending_state(&receipt), IntentState::Pending);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "a comparator ran on the caller's thread"
+    );
+    assert!(Arc::ptr_eq(&before, &source.snapshot()));
+    assert_eq!(source.pending_intent_count(), 1);
+
+    source.resume_worker_dequeue();
+    assert_eq!(settled(&receipt).await, IntentState::Committed);
+    assert!(calls.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        source.snapshot().row_key(TableIndex::ZERO),
+        TableLoadState::Ready(RowKey(4))
+    );
+    assert_eq!(source.pending_intent_count(), 0);
+}
+
+#[test]
+fn replace_computes_on_a_blocking_pool_thread() {
+    let source = two_row_source();
+    let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&threads);
+    source
+        .register_comparator(
+            Col::A,
+            Arc::new(move |left: &Row, right: &Row| {
+                seen.lock().unwrap().push(std::thread::current().id());
+                left.symbol.cmp(&right.symbol)
+            }),
+        )
+        .unwrap();
+    let sort = source.request_sort(SortRequest::single(
+        Col::A,
+        SortDirection::Ascending,
+        IntentToken::new(81).unwrap(),
+    ));
+    assert_eq!(settle_blocking(&sort), IntentState::Committed);
+    threads.lock().unwrap().clear();
+
+    replace_and_wait(&source, vec![(RowKey(1), row("B")), (RowKey(2), row("A"))]);
+    let caller = std::thread::current().id();
+    let threads = threads.lock().unwrap();
+    assert!(!threads.is_empty(), "the replace sorted its rows");
+    assert!(
+        threads.iter().all(|thread| *thread != caller),
+        "a comparator ran on the caller's thread"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replace_supersedes_the_replace_admitted_before_it() {
+    let source = paused_two_row_source();
+    let first = source.replace(row_token(), vec![(RowKey(3), row("C"))]);
+    let second_token = row_token();
+    let second = source.replace(second_token, vec![(RowKey(4), row("D"))]);
+    assert_eq!(
+        pending_state(&first),
+        IntentState::Superseded { by: second_token }
+    );
+    assert_eq!(source.pending_intent_count(), 1);
+    source.resume_worker_dequeue();
+    assert_eq!(settled(&second).await, IntentState::Committed);
+    assert_eq!(
+        source.snapshot().row_key(TableIndex::ZERO),
+        TableLoadState::Ready(RowKey(4))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicking_comparator_rejects_the_replace_and_keeps_the_rows() {
+    let source = two_row_source_on(async_runtime());
+    source
+        .register_comparator(
+            Col::A,
+            Arc::new(|left: &Row, right: &Row| {
+                assert!(
+                    left.symbol.as_ref() != "panic" && right.symbol.as_ref() != "panic",
+                    "comparator panic"
+                );
+                left.symbol.cmp(&right.symbol)
+            }),
+        )
+        .unwrap();
+    let sort = source.request_sort(SortRequest::single(
+        Col::A,
+        SortDirection::Ascending,
+        IntentToken::new(82).unwrap(),
+    ));
+    assert_eq!(settled(&sort).await, IntentState::Committed);
+    let before = source.snapshot();
+
+    let replace = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("panic")), (RowKey(2), row("B"))],
+    );
+    assert!(matches!(
+        settled(&replace).await,
+        IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+    ));
+    assert!(Arc::ptr_eq(&before, &source.snapshot()));
+    // The worker survived the panic.
+    let next = source.replace(
+        row_token(),
+        vec![(RowKey(1), row("Z")), (RowKey(2), row("B"))],
+    );
+    assert_eq!(settled(&next).await, IntentState::Committed);
+    assert_eq!(
+        source.snapshot().row_key(TableIndex::ZERO),
+        TableLoadState::Ready(RowKey(2))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_stopped_by_shutdown_rejects_its_pending_row_intent() {
+    let runtime = async_runtime();
+    let source = InMemoryTableDataSource::<Row, RowKey, Col>::new_with_paused_worker(
+        runtime.clone(),
+        vec![(RowKey(1), row("A")), (RowKey(2), row("B"))],
+    )
+    .unwrap();
+    let before = source.snapshot();
+    let replace = source.replace(row_token(), vec![(RowKey(3), row("C"))]);
+    assert_eq!(pending_state(&replace), IntentState::Pending);
+    assert_eq!(source.pending_intent_count(), 1);
+    runtime.shutdown_token().cancel();
+    // The source is still alive, so only the stopped worker can settle it.
+    let state = tokio::time::timeout(Duration::from_secs(5), settled(&replace))
+        .await
+        .expect("a stopped worker settles the row intent it left pending");
+    assert!(matches!(
+        state,
+        IntentState::Rejected { error } if error.kind == TableErrorKind::InvalidSource
+    ));
+    assert_eq!(source.pending_intent_count(), 0);
+    assert!(Arc::ptr_eq(&before, &source.snapshot()));
 }

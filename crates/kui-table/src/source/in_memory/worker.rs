@@ -1,11 +1,14 @@
-//! The in-memory data source's latest-wins query worker.
+//! The in-memory data source's latest-wins worker.
 //!
-//! Admission (`data.rs`) composes each intent into the desired query, keeps
-//! at most one pending intent and wakes the worker through a `watch<u64>`.
-//! The worker computes the newest desired query on the blocking pool, one job
-//! at a time, and commits it only if no newer intent arrived and the rows it
-//! read are still current. Otherwise it computes again: a job is never
-//! rejected as stale.
+//! Admission (`data.rs`) composes each query intent into the desired query
+//! and keeps at most one pending query intent; row intents wait in
+//! [`PendingRows`]. Admission wakes the worker through a `watch<u64>`. The
+//! worker is the only writer of rows and of the query, and runs one job at a
+//! time on the blocking pool: the newest desired query first, else every
+//! pending row intent at once under the committed query. A query job commits
+//! only if no newer intent arrived; otherwise it computes again, and is never
+//! rejected as stale. A rows job always commits: nothing else writes what it
+//! read.
 
 use std::sync::{Arc, Weak};
 
@@ -23,32 +26,102 @@ use crate::source::{
 use super::WorkerDequeueGate;
 use super::data::{DataInner, InMemoryDataSnapshot};
 use super::query::{
-    PreparedQuery, QueryConfig, comparators_for, compute_display_for, prepare_query,
-    prepare_query_commit,
+    PreparedQuery, PreparedRows, QueryConfig, comparators_for, compute_display_for, prepare_query,
+    prepare_query_commit, prepare_replacement,
 };
-use super::{InMemoryComparator, WorkerCountGuard, checked_next};
+use super::storage::RowStore;
+use super::{InMemoryComparator, InMemoryRowKey, WorkerCountGuard, checked_next};
 
-/// The one intent a source may have pending.
+/// The one query intent a source may have pending.
 pub(super) struct PendingIntent {
     pub(super) token: IntentToken,
     pub(super) serial: u64,
     pub(super) settler: IntentSettler,
 }
 
-/// A source's intent bookkeeping. Serials order admissions. `desired` is the
-/// query every admitted intent composed into; the published snapshot holds
-/// the query admitted at `committed_serial`. `closed` is set once the worker
-/// has stopped: from then on no intent can wait for it.
-pub(super) struct IntentLedger<CellInput, ColumnKey> {
+/// A replace's rows: keyed by the caller, or keyed on the worker by the
+/// source's `row_key` projection (`replace_rows`).
+pub(super) enum Replacement<CellInput, RowKey> {
+    Keyed(Vec<(RowKey, CellInput)>),
+    Projected(Vec<CellInput>),
+}
+
+pub(super) struct PendingReplace<CellInput, RowKey> {
+    pub(super) settler: IntentSettler,
+    pub(super) rows: Replacement<CellInput, RowKey>,
+}
+
+/// Row intents admitted and not yet captured. Admission only moves the
+/// caller's `Vec` in; the worker validates and applies it. `retired` holds
+/// the rows of superseded replaces: dropping rows is O(rows), so the worker
+/// drops them on the blocking pool, never on the admitting thread.
+pub(super) struct PendingRows<CellInput, RowKey> {
+    pub(super) replace: Option<PendingReplace<CellInput, RowKey>>,
+    pub(super) retired: Vec<Replacement<CellInput, RowKey>>,
+}
+
+impl<CellInput, RowKey> Default for PendingRows<CellInput, RowKey> {
+    fn default() -> Self {
+        Self {
+            replace: None,
+            retired: Vec::new(),
+        }
+    }
+}
+
+impl<CellInput, RowKey> PendingRows<CellInput, RowKey> {
+    /// No row intent waits (retired payloads wait for the next rows job).
+    pub(super) const fn is_empty(&self) -> bool {
+        self.replace.is_none()
+    }
+
+    /// The row intents waiting for capture.
+    #[cfg(feature = "test-introspection")]
+    pub(super) fn len(&self) -> usize {
+        usize::from(self.replace.is_some())
+    }
+
+    /// Admit `replace`. Every row intent admitted before it is superseded:
+    /// its settlers come back to be settled `Superseded` after unlocking,
+    /// and its rows retire to the worker. O(1).
+    pub(super) fn admit_replace(
+        &mut self,
+        replace: PendingReplace<CellInput, RowKey>,
+    ) -> Vec<IntentSettler> {
+        let mut superseded = Vec::new();
+        if let Some(earlier) = self.replace.replace(replace) {
+            superseded.push(earlier.settler);
+            self.retired.push(earlier.rows);
+        }
+        superseded
+    }
+
+    /// Settle every waiting row intent `Rejected`.
+    fn reject(self, error: &TableDataError) {
+        if let Some(replace) = self.replace {
+            replace.settler.settle(IntentState::Rejected {
+                error: error.clone(),
+            });
+        }
+    }
+}
+
+/// A source's intent bookkeeping. Serials order query admissions. `desired`
+/// is the query every admitted query intent composed into; the published
+/// snapshot holds the query admitted at `committed_serial`. `rows` holds the
+/// row intents not yet captured. `closed` is set once the worker has
+/// stopped: from then on no intent can wait for it.
+pub(super) struct IntentLedger<CellInput, RowKey, ColumnKey> {
     pub(super) next_serial: u64,
     pub(super) desired: QueryConfig<CellInput, ColumnKey>,
     pub(super) desired_serial: u64,
     pub(super) committed_serial: u64,
     pub(super) pending: Option<PendingIntent>,
+    pub(super) rows: PendingRows<CellInput, RowKey>,
     pub(super) closed: bool,
 }
 
-impl<CellInput, ColumnKey> Default for IntentLedger<CellInput, ColumnKey> {
+impl<CellInput, RowKey, ColumnKey> Default for IntentLedger<CellInput, RowKey, ColumnKey> {
     fn default() -> Self {
         Self {
             next_serial: 1,
@@ -56,12 +129,13 @@ impl<CellInput, ColumnKey> Default for IntentLedger<CellInput, ColumnKey> {
             desired_serial: 0,
             committed_serial: 0,
             pending: None,
+            rows: PendingRows::default(),
             closed: false,
         }
     }
 }
 
-impl<CellInput, ColumnKey> IntentLedger<CellInput, ColumnKey> {
+impl<CellInput, RowKey, ColumnKey> IntentLedger<CellInput, RowKey, ColumnKey> {
     /// The published snapshot now holds the query admitted at `serial`.
     /// Returns the pending intent this commit settles.
     pub(super) fn take_settled(&mut self, serial: u64) -> Option<IntentSettler> {
@@ -92,8 +166,8 @@ impl<CellInput, ColumnKey> IntentLedger<CellInput, ColumnKey> {
 /// Closes the ledger when the worker stops. The worker task owns it, so it
 /// drops however the task ends: cancellation, runtime shutdown, or a runtime
 /// that drops the task before polling it. Admission reads `closed` under the
-/// same locks, so an intent is either rejected at admission or rolled back
-/// and rejected here; none waits for a worker that is gone.
+/// `intents` lock, so an intent is either rejected at admission or rejected
+/// here; none waits for a worker that is gone.
 pub(super) struct WorkerExit<
     CellInput: Send + Sync + 'static,
     RowKey: TableKey,
@@ -106,7 +180,7 @@ impl<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> Dr
     for WorkerExit<CellInput, RowKey, ColumnKey>
 {
     fn drop(&mut self) {
-        // A source that is gone took its ledger with it, and dropping the
+        // A source that is gone took its ledger with it, and dropping each
         // pending settler settled that intent `Rejected`.
         let Some(source) = self.inner.upgrade() else {
             return;
@@ -116,27 +190,111 @@ impl<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> Dr
         let mut ledger = source.intents.lock();
         ledger.closed = true;
         let settler = ledger.roll_back(committed.query.clone());
+        let rows = std::mem::take(&mut ledger.rows);
         drop(ledger);
         drop(mutation_guard);
-        reject(
-            settler,
-            TableDataError::invalid("in-memory source worker is closed"),
-        );
+        let error = TableDataError::invalid("in-memory source worker is closed");
+        rows.reject(&error);
+        reject(settler, error);
     }
 }
 
-struct QueryJob<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> {
+/// The worker's next unit of work.
+pub(super) enum Job<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> {
+    Query(QueryJob<CellInput, RowKey, ColumnKey>),
+    Rows(RowsJob<CellInput, RowKey, ColumnKey>),
+}
+
+impl<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey>
+    Job<CellInput, RowKey, ColumnKey>
+{
+    /// The desired-query serial a query job computes; a rows job has none.
+    const fn query_serial(&self) -> Option<u64> {
+        match self {
+            Self::Query(job) => Some(job.serial),
+            Self::Rows(_) => None,
+        }
+    }
+}
+
+/// A job's result, ready to commit.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per job, moved once out of spawn_blocking; a Box would allocate per row intent"
+)]
+pub(super) enum Computed<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> {
+    Query(ComputedJob<CellInput, RowKey, ColumnKey>),
+    Rows(ComputedRows<CellInput, RowKey, ColumnKey>),
+}
+
+pub(super) struct QueryJob<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey>
+{
     serial: u64,
     config: QueryConfig<CellInput, ColumnKey>,
     base: Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>,
     comparators: FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
 }
 
-struct ComputedJob<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> {
+pub(super) struct ComputedJob<
+    CellInput: Send + Sync + 'static,
+    RowKey: TableKey,
+    ColumnKey: TableKey,
+> {
     serial: u64,
     config: QueryConfig<CellInput, ColumnKey>,
     base: Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>,
     prepared: PreparedQuery,
+}
+
+/// Every row intent pending at capture, applied over `base` under its
+/// committed query.
+pub(super) struct RowsJob<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey> {
+    base: Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>,
+    rows: PendingRows<CellInput, RowKey>,
+    comparators: FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
+    row_key: Option<InMemoryRowKey<CellInput, RowKey>>,
+}
+
+pub(super) struct ComputedRows<
+    CellInput: Send + Sync + 'static,
+    RowKey: TableKey,
+    ColumnKey: TableKey,
+> {
+    base: Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>,
+    /// `None`: the intents change nothing, so nothing publishes.
+    prepared: Result<Option<PreparedRows<CellInput, RowKey, ColumnKey>>, TableDataError>,
+    settlers: RowSettlers,
+}
+
+/// A rows job's settlers: `committed` settle with the job's commit, and
+/// `rejected` (a replace with a repeated key) carry their own error.
+#[derive(Default)]
+struct RowSettlers {
+    committed: Vec<IntentSettler>,
+    rejected: Vec<(IntentSettler, TableDataError)>,
+}
+
+impl RowSettlers {
+    fn settle(self) {
+        for settler in self.committed {
+            settler.settle(IntentState::Committed);
+        }
+        for (settler, error) in self.rejected {
+            settler.settle(IntentState::Rejected { error });
+        }
+    }
+
+    /// The job failed as a whole: every intent it would commit rejects.
+    fn reject_all(self, error: &TableDataError) {
+        for settler in self.committed {
+            settler.settle(IntentState::Rejected {
+                error: error.clone(),
+            });
+        }
+        for (settler, error) in self.rejected {
+            settler.settle(IntentState::Rejected { error });
+        }
+    }
 }
 
 pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
@@ -160,8 +318,8 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
                 }
             }
         }
-        // Drain: compute the newest desired query until the committed one
-        // catches up. A wake that lands during the drain is consumed by it.
+        // Drain: run jobs until no query intent and no row intent waits. A
+        // wake that lands during the drain is consumed by it.
         loop {
             #[cfg(feature = "test-introspection")]
             if !worker_dequeue.wait(&cancellation).await {
@@ -175,7 +333,7 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
                 break;
             };
             drop(source);
-            let serial = job.serial;
+            let serial = job.query_serial();
             let computing = blocking.spawn_blocking(move || compute_job(job));
             let joined = tokio::select! {
                 biased;
@@ -187,11 +345,20 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
             };
             match joined {
                 Ok(computed) => commit_job(&source, computed),
-                Err(error) if error.is_panic() => abandon_desired(
-                    &source,
-                    serial,
-                    TableDataError::invalid("a sort comparator or filter predicate panicked"),
-                ),
+                // A rows job's settlers dropped while it unwound, so each of
+                // its intents settled `Rejected`; its rows never reached the
+                // store. A query job rolls the desired query back.
+                Err(error) if error.is_panic() => {
+                    if let Some(serial) = serial {
+                        abandon_desired(
+                            &source,
+                            serial,
+                            TableDataError::invalid(
+                                "a sort comparator or filter predicate panicked",
+                            ),
+                        );
+                    }
+                }
                 // The runtime is shutting down.
                 Err(_) => return,
             }
@@ -199,49 +366,147 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
     }
 }
 
-fn capture_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+/// The next job: the newest desired query first (its intent's latency is
+/// the user's), else every pending row intent at once.
+pub(super) fn capture_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     source: &DataInner<CellInput, RowKey, ColumnKey>,
-) -> Option<QueryJob<CellInput, RowKey, ColumnKey>>
+) -> Option<Job<CellInput, RowKey, ColumnKey>>
 where
     CellInput: Send + Sync + 'static,
 {
-    let (serial, config) = {
+    let query = {
         let ledger = source.intents.lock();
-        if ledger.is_settled() {
+        (!ledger.is_settled()).then(|| (ledger.desired_serial, ledger.desired.clone()))
+    };
+    if let Some((serial, config)) = query {
+        match comparators_for(&config, &source.comparators) {
+            Ok(comparators) => {
+                return Some(Job::Query(QueryJob {
+                    serial,
+                    config,
+                    base: source.snapshot.load_full(),
+                    comparators,
+                }));
+            }
+            Err(error) => abandon_desired(source, serial, error),
+        }
+    }
+    let rows = {
+        let mut ledger = source.intents.lock();
+        if ledger.rows.is_empty() {
             return None;
         }
-        (ledger.desired_serial, ledger.desired.clone())
+        std::mem::take(&mut ledger.rows)
     };
-    match comparators_for(&config, &source.comparators) {
-        Ok(comparators) => Some(QueryJob {
-            serial,
-            config,
-            base: source.snapshot.load_full(),
+    let base = source.snapshot.load_full();
+    match comparators_for(&base.query, &source.comparators) {
+        Ok(comparators) => Some(Job::Rows(RowsJob {
+            base,
+            rows,
             comparators,
-        }),
+            row_key: source.row_key.clone(),
+        })),
+        // The committed query passed admission and comparators are never
+        // unregistered, so this does not happen; if it did, the row intents
+        // must not wait for ever.
         Err(error) => {
-            abandon_desired(source, serial, error);
+            rows.reject(&error);
             None
         }
     }
 }
 
-fn compute_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+/// Every O(rows) step of a job runs here, on the blocking pool: the commit
+/// holds `mutation`, which the UI thread takes on every query admission.
+pub(super) fn compute_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    job: Job<CellInput, RowKey, ColumnKey>,
+) -> Computed<CellInput, RowKey, ColumnKey>
+where
+    CellInput: PartialEq + Send + Sync + 'static,
+{
+    match job {
+        Job::Query(job) => Computed::Query(compute_query(job)),
+        Job::Rows(job) => Computed::Rows(compute_rows(job)),
+    }
+}
+
+fn compute_query<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     job: QueryJob<CellInput, RowKey, ColumnKey>,
 ) -> ComputedJob<CellInput, RowKey, ColumnKey>
 where
     CellInput: Send + Sync + 'static,
 {
     let computed = compute_display_for(&job.base.rows, &job.config, &job.comparators);
-    // Every O(rows) step of a query commit happens here, on the blocking
-    // pool: `commit_job` holds `mutation`, which the UI thread takes on
-    // every admission, and does only pointer checks and arithmetic under it.
     let prepared = prepare_query(&job.base, &job.config, computed);
     ComputedJob {
         serial: job.serial,
         config: job.config,
         base: job.base,
         prepared,
+    }
+}
+
+/// Build the replaced store and recompute the committed query over it.
+fn compute_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    job: RowsJob<CellInput, RowKey, ColumnKey>,
+) -> ComputedRows<CellInput, RowKey, ColumnKey>
+where
+    CellInput: PartialEq + Send + Sync + 'static,
+{
+    let RowsJob {
+        base,
+        rows: PendingRows { replace, retired },
+        comparators,
+        row_key,
+    } = job;
+    // Superseded payloads drop here, off the admitting thread.
+    drop(retired);
+    let mut settlers = RowSettlers::default();
+    let mut replaced = None;
+    if let Some(PendingReplace { settler, rows }) = replace {
+        match replacement_store(rows, row_key.as_ref()) {
+            Ok(store) => {
+                replaced = Some(store);
+                settlers.committed.push(settler);
+            }
+            Err(error) => settlers.rejected.push((settler, error)),
+        }
+    }
+    let prepared = replaced.map_or(Ok(None), |store| {
+        prepare_replacement(&base, store, &comparators)
+    });
+    ComputedRows {
+        base,
+        prepared,
+        settlers,
+    }
+}
+
+/// A replace's store: its rows in order, keyed by the caller or projected.
+fn replacement_store<CellInput, RowKey: TableKey>(
+    rows: Replacement<CellInput, RowKey>,
+    row_key: Option<&InMemoryRowKey<CellInput, RowKey>>,
+) -> Result<RowStore<CellInput, RowKey>, TableDataError> {
+    match rows {
+        Replacement::Keyed(rows) => RowStore::from_rows(rows),
+        Replacement::Projected(rows) => {
+            let row_key = row_key.ok_or_else(|| {
+                TableDataError::invalid("replace_rows requires a source constructed with from_rows")
+            })?;
+            RowStore::from_rows(rows.into_iter().map(|row| (row_key(&row), row)))
+        }
+    }
+}
+
+pub(super) fn commit_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    source: &DataInner<CellInput, RowKey, ColumnKey>,
+    computed: Computed<CellInput, RowKey, ColumnKey>,
+) where
+    CellInput: PartialEq + Send + Sync + 'static,
+{
+    match computed {
+        Computed::Query(job) => commit_query(source, job),
+        Computed::Rows(job) => commit_rows(source, job),
     }
 }
 
@@ -252,23 +517,23 @@ fn same_rows<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: Tabl
     left.rows.same_version(&right.rows)
 }
 
-fn commit_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+fn commit_query<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     source: &DataInner<CellInput, RowKey, ColumnKey>,
     job: ComputedJob<CellInput, RowKey, ColumnKey>,
 ) where
     CellInput: PartialEq + Send + Sync + 'static,
 {
     // Under `mutation`: pointer checks, revision arithmetic, one store, the
-    // sequence bump and the settle. No pass over rows (`compute_job` did it).
+    // sequence bump and the settle. No pass over rows (`compute_query` did
+    // it).
     let mutation_guard = source.mutation.lock();
     let current = source.snapshot.load_full();
     let mut ledger = source.intents.lock();
-    // Already committed (by `replace` or at admission), a newer intent
-    // arrived, newer rows, or another query array than the one the shift was
-    // measured against: the drain loop captures again. The last check cannot
-    // fail while the first three pass (only a query commit or `replace`
-    // stores a new `query_display`, and either one fails a check above); it
-    // makes the off-lock shift valid by construction.
+    // Already committed (at admission), a newer intent arrived, newer rows,
+    // or another query array than the one the shift was measured against:
+    // the drain loop captures again. The last two cannot fail while jobs run
+    // one at a time (only a job's commit stores new rows or a new
+    // `query_display`); they make the off-lock shift valid by construction.
     if ledger.committed_serial >= job.serial
         || ledger.desired_serial != job.serial
         || !same_rows(&current, &job.base)
@@ -325,6 +590,94 @@ fn commit_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
                 settler.settle(IntentState::Committed);
             }
         });
+}
+
+fn commit_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    source: &DataInner<CellInput, RowKey, ColumnKey>,
+    job: ComputedRows<CellInput, RowKey, ColumnKey>,
+) where
+    CellInput: PartialEq + Send + Sync + 'static,
+{
+    let ComputedRows {
+        base,
+        prepared,
+        settlers,
+    } = job;
+    let prepared = match prepared {
+        Ok(Some(prepared)) => prepared,
+        // The intents change nothing: they commit and nothing publishes.
+        Ok(None) => {
+            settlers.settle();
+            return;
+        }
+        Err(error) => {
+            settlers.reject_all(&error);
+            return;
+        }
+    };
+    // Under `mutation`: revision arithmetic, one store and the sequence
+    // bump; `compute_rows` built the store, the arrays and the kind.
+    // `current` and `base` hold the old snapshot until after unlock, so its
+    // rows never drop under the lock.
+    let mutation_guard = source.mutation.lock();
+    let current = source.snapshot.load_full();
+    // Only the worker writes rows and the query, one job at a time (the
+    // inline drain runs only while the worker is paused), and `refresh`
+    // keeps both: what this job read is still current. The check stays in
+    // release builds (two O(1) compares): if a second writer ever stored a
+    // snapshot, this job's edits were consumed and cannot be captured again,
+    // so it rejects its intents rather than overwrite the newer rows.
+    let unchanged =
+        same_rows(&current, &base) && Arc::ptr_eq(&current.query_display, &base.query_display);
+    debug_assert!(unchanged, "a rows job's base changed under it");
+    if !unchanged {
+        drop(mutation_guard);
+        tracing::warn!(
+            target: "kui_table::in_memory",
+            "a rows job's base changed under it; its intents are rejected"
+        );
+        settlers.reject_all(&TableDataError::invalid("rows changed under a rows job"));
+        return;
+    }
+    let mut sequence = source.sequence.lock();
+    let next = prepared
+        .bumps
+        .apply(current.revisions, current.demand_generation)
+        .and_then(|(revisions, generation)| {
+            Ok((
+                revisions,
+                generation,
+                checked_next(*sequence, "data change sequence")?,
+            ))
+        });
+    let (revisions, demand_generation, next_sequence) = match next {
+        Ok(next) => next,
+        Err(error) => {
+            drop(sequence);
+            drop(mutation_guard);
+            settlers.reject_all(&error);
+            return;
+        }
+    };
+    source.snapshot.store(Arc::new(InMemoryDataSnapshot {
+        rows: prepared.rows,
+        display: prepared.display,
+        query_display: prepared.query_display,
+        revisions,
+        demand_generation,
+        committed: prepared.committed,
+        query: current.query.clone(),
+    }));
+    *sequence = next_sequence;
+    drop(sequence);
+    let change = TableChangeSet::Data(DataChangeSet {
+        sequence: next_sequence,
+        revisions,
+        kind: prepared.kind,
+    });
+    source
+        .changes
+        .publish_after_unlock_with(change, mutation_guard, move || settlers.settle());
 }
 
 /// Reject the desired query admitted at `serial` (a callback panicked, or a

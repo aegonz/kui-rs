@@ -26,9 +26,13 @@ use crate::source::{
 #[cfg(feature = "test-introspection")]
 use crate::source::{TableDemandReceiver, TableViewportDemand};
 
-use super::query::{QueryConfig, comparators_for, prepare_replacement, validate_query};
+use super::query::{QueryConfig, validate_query};
 use super::storage::RowStore;
-use super::worker::{IntentLedger, PendingIntent, WorkerExit, data_worker};
+use super::worker::{
+    IntentLedger, PendingIntent, PendingReplace, Replacement, WorkerExit, data_worker,
+};
+#[cfg(feature = "test-introspection")]
+use super::worker::{capture_job, commit_job, compute_job};
 use super::{
     InMemoryComparator, InMemoryFilter, InMemoryRowKey, PageRequest, begin_worker, checked_next,
     rejection, table_index_len,
@@ -123,10 +127,10 @@ pub(super) struct DataInner<CellInput: Send + Sync + 'static, RowKey: TableKey, 
     pub(super) comparators: RwLock<FxHashMap<ColumnKey, InMemoryComparator<CellInput>>>,
     pub(super) sequence: Mutex<u64>,
     pub(super) changes: ChangeBroadcaster<TableChangeSet<ColumnKey>>,
-    pub(super) intents: Mutex<IntentLedger<CellInput, ColumnKey>>,
+    pub(super) intents: Mutex<IntentLedger<CellInput, RowKey, ColumnKey>>,
     wake: watch::Sender<u64>,
     cancellation: CancellationToken,
-    row_key: Option<InMemoryRowKey<CellInput, RowKey>>,
+    pub(super) row_key: Option<InMemoryRowKey<CellInput, RowKey>>,
     #[cfg(feature = "test-introspection")]
     last_demand: Mutex<Option<TableDemandReceiver<ColumnKey>>>,
     #[cfg(feature = "test-introspection")]
@@ -293,67 +297,56 @@ where
         self.inner.snapshot.load_full()
     }
 
-    pub fn replace(&self, rows: Vec<(RowKey, CellInput)>) -> Result<(), TableDataError> {
-        self.replace_parts(RowStore::from_rows(rows)?)
+    /// Replace every row. Returns at once: the worker builds the store and
+    /// recomputes the committed query on the blocking pool, then commits. A
+    /// repeated key settles the completion `Rejected`. A replace supersedes
+    /// the row intents admitted before it.
+    pub fn replace(&self, token: IntentToken, rows: Vec<(RowKey, CellInput)>) -> IntentReceipt {
+        self.admit_replace(token, Replacement::Keyed(rows))
     }
 
-    pub fn replace_rows(&self, rows: Vec<CellInput>) -> Result<(), TableDataError> {
-        let Some(row_key) = self.inner.row_key.as_ref() else {
-            return Err(TableDataError::invalid(
-                "replace_rows requires a source constructed with from_rows",
-            ));
-        };
-        self.replace_parts(RowStore::from_rows(
-            rows.into_iter().map(|row| (row_key(&row), row)),
-        )?)
-    }
-
-    fn replace_parts(&self, rows: RowStore<CellInput, RowKey>) -> Result<(), TableDataError> {
-        table_index_len(rows.slot_len())?;
-        loop {
-            let old = self.inner.snapshot.load_full();
-            let (query, serial) = {
-                let ledger = self.inner.intents.lock();
-                (ledger.desired.clone(), ledger.desired_serial)
-            };
-            let comparators = comparators_for(&query, &self.inner.comparators)?;
-            let Some(prepared) = prepare_replacement(&old, rows.clone(), query, &comparators)?
-            else {
-                return Ok(());
-            };
-
-            let mutation_guard = self.inner.mutation.lock();
-            let current = self.inner.snapshot.load_full();
-            let mut ledger = self.inner.intents.lock();
-            // A commit or a newer intent landed while this replacement
-            // computed off-lock: compute again against the newest state.
-            if !Arc::ptr_eq(&current, &old) || ledger.desired_serial != serial {
-                drop(ledger);
-                drop(mutation_guard);
-                continue;
-            }
-            let mut sequence = self.inner.sequence.lock();
-            let next_sequence = checked_next(*sequence, "data change sequence")?;
-            self.inner.snapshot.store(prepared.snapshot);
-            *sequence = next_sequence;
-            drop(sequence);
-            let settler = ledger.take_settled(serial);
-            drop(ledger);
-            self.inner.changes.publish_after_unlock_with(
-                TableChangeSet::Data(DataChangeSet {
-                    sequence: next_sequence,
-                    revisions: prepared.revisions,
-                    kind: prepared.kind,
-                }),
-                mutation_guard,
-                move || {
-                    if let Some(settler) = settler {
-                        settler.settle(IntentState::Committed);
-                    }
-                },
+    /// [`Self::replace`] for a source built with [`Self::from_rows`]: the
+    /// worker projects each row's key.
+    pub fn replace_rows(&self, token: IntentToken, rows: Vec<CellInput>) -> IntentReceipt {
+        if self.inner.row_key.is_none() {
+            return rejection(
+                token,
+                TableDataError::invalid(
+                    "replace_rows requires a source constructed with from_rows",
+                ),
             );
-            return Ok(());
         }
+        self.admit_replace(token, Replacement::Projected(rows))
+    }
+
+    /// O(1) under `intents` alone: no `mutation`, so admission never waits
+    /// for a commit, and no pass over the rows.
+    fn admit_replace(
+        &self,
+        token: IntentToken,
+        rows: Replacement<CellInput, RowKey>,
+    ) -> IntentReceipt {
+        let (settler, completion) = IntentCompletion::channel();
+        let mut ledger = self.inner.intents.lock();
+        if ledger.closed {
+            drop(ledger);
+            return rejection(
+                token,
+                TableDataError::invalid("in-memory source worker is closed"),
+            );
+        }
+        let superseded = ledger.rows.admit_replace(PendingReplace { settler, rows });
+        drop(ledger);
+        self.wake_worker();
+        for settler in superseded {
+            settler.settle(IntentState::Superseded { by: token });
+        }
+        IntentReceipt::Accepted { token, completion }
+    }
+
+    /// Any send wakes the worker; it reads the ledger, not the value.
+    fn wake_worker(&self) {
+        self.inner.wake.send_modify(|_| {});
     }
 
     pub fn controls(&self) -> InMemoryTableControls<CellInput, RowKey, ColumnKey> {
@@ -471,10 +464,30 @@ where
         }
     }
 
-    /// 1 while an admitted intent waits for the worker, else 0.
+    /// The admitted intents that wait for the worker: the pending query
+    /// intent (until it commits) and the row intents not yet captured.
     #[cfg(feature = "test-introspection")]
     pub fn pending_intent_count(&self) -> usize {
-        usize::from(self.inner.intents.lock().pending.is_some())
+        let ledger = self.inner.intents.lock();
+        usize::from(ledger.pending.is_some()) + ledger.rows.len()
+    }
+
+    /// Run the worker's drain on the calling thread until nothing waits:
+    /// the same `capture_job`, `compute_job` and `commit_job` the worker
+    /// runs, so listeners run here too. The worker must be paused
+    /// (`new_with_paused_worker`, before `resume_worker_dequeue`), so it
+    /// never runs a job beside these; drain from one thread at a time. A
+    /// panicking callback panics the caller. Benches use it because the
+    /// counting allocator counts per thread.
+    #[cfg(feature = "test-introspection")]
+    pub fn drain_worker_inline(&self) {
+        assert!(
+            self.inner.worker_dequeue.is_paused(),
+            "drain_worker_inline needs a paused worker"
+        );
+        while let Some(job) = capture_job(&self.inner) {
+            commit_job(&self.inner, compute_job(job));
+        }
     }
 
     #[cfg(feature = "test-introspection")]
