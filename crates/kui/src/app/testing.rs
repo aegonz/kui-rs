@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::link_thread::LinkControl;
-use kui_frame::{Clock, FrameKind, LinkSink, LinkTick};
+use kui_frame::{Clock, FrameKind, LinkSink, LinkTick, SlotOutcome};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -32,7 +32,7 @@ use crate::event::{
     ControlChannelsTx, QueueWaker, WindowEvent, WindowEventTx, create_control_channels,
     create_window_channel,
 };
-use crate::graphics::{SkipReason, SurfaceFrameOutcome};
+use crate::graphics::SurfaceFrameOutcome;
 use crate::layout::Size;
 use crate::platform::{OsActivity, OsActivityCell};
 use crate::render::FrameSnapshot;
@@ -770,7 +770,7 @@ impl PresentFrame for CountingPresenter {
             })
             .is_ok();
         if skip {
-            return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+            return SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost);
         }
         self.presented.lock().push(PresentedFrame {
             frame_id: snapshot.frame_id,

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use kui_frame::SlotOutcome;
 use tracing::{error, warn};
 use wgpu::{
     Device, PresentMode, Queue, Surface, SurfaceColorSpace, SurfaceConfiguration, Texture,
@@ -55,9 +56,10 @@ pub enum SurfaceFrameStatus {
     /// This is not compositor acceptance or display completion. WGPU 30 has no
     /// portable callback for either boundary.
     Submitted,
-    /// No present submission was made: the surface was unavailable, or the
-    /// frame had no damage.
-    Skipped(SkipReason),
+    /// No present submission was made. The outcome says why: a surface or
+    /// acquire failure (`SlotOutcome::is_transient`), occlusion, or an
+    /// identical composite.
+    Skipped(SlotOutcome),
 }
 
 /// Render-thread stage instants captured during one surface-frame attempt.
@@ -196,15 +198,15 @@ impl SurfaceFrameOutcome {
     }
 
     #[inline]
-    pub(crate) const fn skipped(reason: SkipReason) -> Self {
-        Self::skipped_with(reason, RenderStageStamps::new())
+    pub(crate) const fn skipped(outcome: SlotOutcome) -> Self {
+        Self::skipped_with(outcome, RenderStageStamps::new())
     }
 
     /// A skip that keeps the stages reached before it.
     #[inline]
-    pub(crate) const fn skipped_with(reason: SkipReason, stamps: RenderStageStamps) -> Self {
+    pub(crate) const fn skipped_with(outcome: SlotOutcome, stamps: RenderStageStamps) -> Self {
         Self {
-            status: SurfaceFrameStatus::Skipped(reason),
+            status: SurfaceFrameStatus::Skipped(outcome),
             stamps,
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
@@ -307,35 +309,6 @@ impl SurfaceFrameOutcome {
             gpu_cost: GpuCostSample::Unmeasured,
         }
     }
-}
-
-/// Why a frame did not reach a present submission.
-///
-/// The render thread keys its recovery policy on this: a [`Transient`]
-/// skip asks for a re-produce (the frame's content would otherwise be lost
-/// until an unrelated event; the window task paces repeats), while an
-/// [`Occluded`] skip does not — the OS will not present an invisible
-/// window, and the un-occlude event already triggers a full-damage
-/// re-render. An [`EmptyDamage`] skip is not a failure at all: nothing
-/// changed, so the screen is current and no re-produce is owed.
-///
-/// [`Transient`]: SkipReason::Transient
-/// [`Occluded`]: SkipReason::Occluded
-/// [`EmptyDamage`]: SkipReason::EmptyDamage
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkipReason {
-    /// The OS reports the window as not visible; presenting is pointless
-    /// until an un-occlude event re-renders with full damage.
-    Occluded,
-    /// Transient surface unavailability: lost/outdated swap chain (the
-    /// surface was reconfigured before returning), acquire timeout, or a
-    /// validation failure. A retry against the recovered surface can
-    /// succeed.
-    Transient,
-    /// The frame's damage was empty: nothing changed on screen, so it was
-    /// neither rendered nor presented (V1-D14). Not a failure: no retry is
-    /// owed.
-    EmptyDamage,
 }
 
 impl SurfaceFrameStatus {
@@ -531,7 +504,7 @@ pub struct WindowSurface {
     /// a reconfigure or an empty-damage skip drops it unpresented, which
     /// discards it back to the swapchain. Declared first so that it drops
     /// before `surface`.
-    acquired: Option<Result<wgpu::SurfaceTexture, SkipReason>>,
+    acquired: Option<Result<wgpu::SurfaceTexture, SlotOutcome>>,
 
     /// The wgpu surface representing the window's drawable area.
     ///
@@ -1132,20 +1105,25 @@ impl WindowSurface {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             // Surface needs reconfiguration (e.g., after resize race)
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+            wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+                return SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost);
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceOutdated);
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
                 error!("Surface timeout");
-                return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+                return SurfaceFrameOutcome::skipped(SlotOutcome::AcquireTimeout);
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
-                return SurfaceFrameOutcome::skipped(SkipReason::Occluded);
+                return SurfaceFrameOutcome::skipped(SlotOutcome::Occluded);
             }
+            // Retried as a lost surface: the next acquire may succeed.
             wgpu::CurrentSurfaceTexture::Validation => {
                 error!("Surface validation error");
-                return SurfaceFrameOutcome::skipped(SkipReason::Transient);
+                return SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost);
             }
         };
 
@@ -1413,12 +1391,11 @@ impl WindowSurface {
         )
     }
 
-    /// Acquire the next swap-chain frame. Lost/Outdated reconfigure
-    /// the surface; Timeout / Validation log; Occluded is silent.
-    /// All four return `Err(SkipReason)` for the
-    /// caller to bubble up, carrying whether the skip is worth a retry
-    /// ([`SkipReason::Transient`]) or not ([`SkipReason::Occluded`]).
-    fn acquire_next_frame(&mut self) -> Result<wgpu::SurfaceTexture, SkipReason> {
+    /// Acquire the next swap-chain frame. Lost and Outdated reconfigure the
+    /// surface; Timeout and Validation log; Occluded is silent. Each failure
+    /// returns the slot's outcome, which says whether a retry can succeed
+    /// ([`SlotOutcome::is_transient`]).
+    fn acquire_next_frame(&mut self) -> Result<wgpu::SurfaceTexture, SlotOutcome> {
         // `get_current_texture` is the swap-chain back-buffer acquire. In a
         // vsync present mode (Fifo / AutoVsync) this is where the GPU paces
         // the producer: it blocks until a buffer is free.
@@ -1426,18 +1403,23 @@ impl WindowSurface {
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+            wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                Err(SkipReason::Transient)
+                Err(SlotOutcome::SurfaceLost)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                Err(SlotOutcome::SurfaceOutdated)
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
                 error!("Surface timeout");
-                Err(SkipReason::Transient)
+                Err(SlotOutcome::AcquireTimeout)
             }
-            wgpu::CurrentSurfaceTexture::Occluded => Err(SkipReason::Occluded),
+            wgpu::CurrentSurfaceTexture::Occluded => Err(SlotOutcome::Occluded),
+            // Retried as a lost surface: the next acquire may succeed.
             wgpu::CurrentSurfaceTexture::Validation => {
                 error!("Surface validation error");
-                Err(SkipReason::Transient)
+                Err(SlotOutcome::SurfaceLost)
             }
         }
     }
@@ -1458,8 +1440,8 @@ impl WindowSurface {
         self.acquired = Some(acquired);
     }
 
-    /// Take the reason a held acquire failed, if it did.
-    pub(crate) fn take_acquire_failure(&mut self) -> Option<SkipReason> {
+    /// Take the outcome of a held acquire that failed, if it did.
+    pub(crate) fn take_acquire_failure(&mut self) -> Option<SlotOutcome> {
         let Some(Err(reason)) = self.acquired.as_ref() else {
             return None;
         };
@@ -2232,10 +2214,10 @@ mod tests {
     fn skipped_outcomes_carry_the_stamps_reached_before_the_skip() {
         let mut stamps = RenderStageStamps::new();
         stamps.mark_damage_diffed();
-        let outcome = SurfaceFrameOutcome::skipped_with(SkipReason::Transient, stamps);
+        let outcome = SurfaceFrameOutcome::skipped_with(SlotOutcome::SurfaceLost, stamps);
         assert_eq!(
             outcome.status(),
-            SurfaceFrameStatus::Skipped(SkipReason::Transient)
+            SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost)
         );
         assert_eq!(outcome.stamps(), stamps);
     }
@@ -2324,7 +2306,7 @@ mod tests {
         #[cfg(not(feature = "metrics"))]
         let _ = at;
         assert_eq!(
-            SurfaceFrameOutcome::skipped(SkipReason::Transient).present_returned_at(),
+            SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost).present_returned_at(),
             None
         );
     }
@@ -2340,7 +2322,7 @@ mod tests {
             assert_eq!(outcome.status(), SurfaceFrameStatus::Submitted);
         }
         assert_eq!(
-            SurfaceFrameOutcome::skipped(SkipReason::Transient).gpu_cost(),
+            SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost).gpu_cost(),
             GpuCostSample::Unmeasured
         );
         assert_eq!(

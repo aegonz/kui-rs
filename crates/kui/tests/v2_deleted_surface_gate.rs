@@ -379,6 +379,8 @@ const DELETED: &[(&str, &str)] = &[
         "seed_os_activity",
         "threads TH2: a new window's first iteration reads the cell",
     ),
+    // threads plan (V2, A9): one outcome enum for every slot.
+    ("SkipReason", "threads A9: kui_frame::SlotOutcome"),
     // oracle plan (V2: OR3, OR4): the GPU-15 known-defect marker, the
     // process-wide GPU error count with its reader and its test seam, and
     // the scratch key's constructor that clamped to a fixed limit.

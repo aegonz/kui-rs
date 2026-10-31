@@ -304,6 +304,6 @@ pub use context::{GpuErrorCount, GraphicsContext, install_gpu_error_handlers};
 pub use gpu_completion::GpuCostSample;
 pub(crate) use surface::select_present_mode;
 pub use surface::{
-    CLEAR_COLOR, RenderStageStamps, RetainedRenderScratch, SkipReason, SurfaceFrameOutcome,
-    SurfaceFrameStatus, WindowSurface,
+    CLEAR_COLOR, RenderStageStamps, RetainedRenderScratch, SurfaceFrameOutcome, SurfaceFrameStatus,
+    WindowSurface,
 };
