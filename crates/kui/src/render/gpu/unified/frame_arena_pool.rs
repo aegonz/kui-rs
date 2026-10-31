@@ -71,6 +71,12 @@ pub(super) struct BufferPool {
     /// reports 256; downlevel webgl2 reports 256; modern desktop GPUs
     /// also report 256.
     uniform_alignment: u64,
+    /// Uniforms [`Self::alloc_uniform_write`] wrote since
+    /// [`Self::take_frame_counts`] last ran.
+    frame_uniform_writes: u64,
+    /// Bind groups [`Self::alloc_uniform_bind_group`] made since
+    /// [`Self::take_frame_counts`] last ran.
+    frame_bind_groups_created: u64,
 }
 
 struct BufferArena {
@@ -119,6 +125,8 @@ impl BufferPool {
             // RING_SIZE - 1 to land on arena 0 on the first frame.
             frame_index: RING_SIZE - 1,
             uniform_alignment,
+            frame_uniform_writes: 0,
+            frame_bind_groups_created: 0,
         }
     }
 
@@ -135,6 +143,7 @@ impl BufferPool {
         let size = data.len() as u64;
         let slice = self.alloc_aligned(size, self.uniform_alignment);
         queue.write_buffer(self.get_buffer(slice), slice.offset, data);
+        self.frame_uniform_writes += 1;
         slice
     }
 
@@ -157,6 +166,7 @@ impl BufferPool {
         let slice = self.alloc_uniform_write(queue, data);
         let size = std::num::NonZeroU64::new(slice.size)
             .expect("uniform bind group requires non-empty payload");
+        self.frame_bind_groups_created += 1;
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label,
             layout,
@@ -276,6 +286,19 @@ impl BufferPool {
     pub(super) fn current_cursor(&self) -> u64 {
         self.arenas[self.frame_index].cursor
     }
+
+    /// (uniform writes, bind groups created) by [`Self::alloc_uniform_write`]
+    /// and [`Self::alloc_uniform_bind_group`] since the last call.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no frame records the arena's counts yet")
+    )]
+    pub(super) fn take_frame_counts(&mut self) -> (u64, u64) {
+        (
+            std::mem::take(&mut self.frame_uniform_writes),
+            std::mem::take(&mut self.frame_bind_groups_created),
+        )
+    }
 }
 
 #[inline]
@@ -286,6 +309,8 @@ fn align_up(offset: u64, alignment: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::types::Uniforms;
+    use super::super::init::layouts::SharedLayouts;
     use super::super::test_gpu_fixture::TestGpuFixture;
     use super::*;
 
@@ -410,6 +435,43 @@ mod tests {
             second.offset >= 8 && second.offset.is_multiple_of(256),
             "uniform-aligned alloc must land on a 256-byte boundary; got {}",
             second.offset
+        );
+    }
+
+    /// Each uniform the pool writes and each bind group it makes counts
+    /// once, a bind group's own write included, until the counts are taken.
+    #[test]
+    fn uniform_writes_and_bind_groups_are_counted_until_taken() {
+        let Some(fx) = TestGpuFixture::try_new() else {
+            return;
+        };
+        let mut pool = BufferPool::new(fx.device.clone());
+        let layouts = SharedLayouts::new(&fx.device);
+        let uniforms = Uniforms {
+            viewport_size: [400.0, 300.0],
+            origin_offset: [0.0, 0.0],
+        };
+        pool.begin_frame();
+
+        pool.alloc_uniform_write(&fx.queue, bytemuck::bytes_of(&uniforms));
+        let _group = pool.alloc_uniform_bind_group(
+            &fx.queue,
+            &layouts.unified_uniform,
+            None,
+            bytemuck::bytes_of(&uniforms),
+        );
+        assert_eq!(
+            pool.take_frame_counts(),
+            (2, 1),
+            "a write, then a bind group over a write of its own"
+        );
+        assert_eq!(pool.take_frame_counts(), (0, 0), "taking starts them over");
+
+        let _ = pool.alloc_aligned(16, 4);
+        assert_eq!(
+            pool.take_frame_counts(),
+            (0, 0),
+            "a plain allocation writes nothing and makes no bind group"
         );
     }
 

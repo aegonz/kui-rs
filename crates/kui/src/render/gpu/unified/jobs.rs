@@ -32,19 +32,20 @@ use super::super::types::{
 
 use super::scratch_textures::ScratchTexture;
 use super::support::{DrawBatch, GeometryPipeline, ScissorRect};
+use super::uniform_ring::{UniformLayout, UniformSlot};
 use super::{
     BlurJob, BlurOutput, BoundPipeline, PipelineVariant, ShaderEffectJob, ShaderEffectOutput,
     StaticGraphicCacheEntry, StaticGraphicJob, StaticGraphicOutput, UnifiedRenderer,
     pixel_x_to_ndc, pixel_y_to_ndc,
 };
 
-/// Pair of per-job uniform bind groups for a scratch-target inner pass
-/// (blur or shader-effect): the unified/rounded-rect/path-AA pipelines
-/// share `scratch_uniform_bg`, while the line-AA pipeline binds
-/// `scratch_line_aa_bg`.
+/// Pair of per-job uniform slots on the uniform ring for a scratch-target
+/// inner pass (blur or shader-effect): the unified/rounded-rect/path-AA
+/// pipelines share `scratch_uniform`, while the line-AA pipeline binds
+/// `scratch_line_aa`.
 struct ScratchPassUniforms {
-    scratch_uniform_bg: wgpu::BindGroup,
-    scratch_line_aa_bg: wgpu::BindGroup,
+    scratch_uniform: UniformSlot,
+    scratch_line_aa: UniformSlot,
 }
 
 /// Build a full-screen blur pass uniform (`uv_min = 0..0`,
@@ -120,8 +121,8 @@ impl UnifiedRenderer {
     /// output to linear — see `render_static_graphic_cache_entry`.
     pub(super) const STATIC_GRAPHIC_RESOLVE_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 
-    /// Resolve static vector graphics into cache textures and build the
-    /// composite bind groups used by the main render pass.
+    /// Resolve static vector graphics into cache textures, and stage each
+    /// composite's uniforms on the uniform ring for the main render pass.
     pub(super) fn render_static_graphic_jobs(
         &mut self,
         encoder: &mut CommandEncoder,
@@ -176,14 +177,15 @@ impl UnifiedRenderer {
                 depth: job.depth,
                 _padding: [0.0; 3],
             };
-            let uniform_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-                &self.queue,
-                &self.static_graphic_uniform_bind_group_layout,
-                Some("kui_static_graphic_composite_uniform_bg"),
-                bytemuck::cast_slice(&[composite_uniforms]),
+            let uniform_slot = self.uniform_ring.push(
+                &self.device,
+                &mut self.frame_arena_pool,
+                self.pipelines.layouts(),
+                UniformLayout::StaticGraphic,
+                &composite_uniforms,
             );
             outputs.push(StaticGraphicOutput {
-                uniform_bind_group,
+                uniform_slot,
                 texture_bind_group,
             });
         }
@@ -300,8 +302,9 @@ impl UnifiedRenderer {
 
     /// Render one [`BlurJob`]: tessellate inner subtree into scratch_a,
     /// apply separable Gaussian (scratch_a → scratch_b → scratch_a),
-    /// release scratch_b, build the composite bind groups that the
-    /// matching `DrawBatch::BlurComposite` boundary will draw with.
+    /// release scratch_b, stage the composite uniforms and fetch the
+    /// texture bind group that the matching `DrawBatch::BlurComposite`
+    /// boundary will draw with.
     fn render_one_blur_job(
         &mut self,
         encoder: &mut CommandEncoder,
@@ -343,17 +346,17 @@ impl UnifiedRenderer {
 
         let composite_uniforms =
             build_blur_composite_uniforms(viewport, &scratch_a, job, texel_size);
-        let (uniform_bind_group, texture_bind_group) =
+        let (uniform_slot, texture_bind_group) =
             self.build_blur_composite_bind_groups(&scratch_a, &composite_uniforms);
 
         BlurOutput {
             final_texture: scratch_a,
-            uniform_bind_group,
+            uniform_slot,
             texture_bind_group,
         }
     }
 
-    /// Build the two per-job inner-pass uniform bind groups: the
+    /// Stage the two per-job inner-pass uniforms on the uniform ring: the
     /// pseudo-viewport uniform for the unified/rounded-rect/path-AA
     /// pipelines, and the line-AA uniform for the line-AA pipeline. Both
     /// use the scratch texture's quantised size as the pseudo-viewport
@@ -366,26 +369,28 @@ impl UnifiedRenderer {
             viewport_size: [scratch_a.key.width as f32, scratch_a.key.height as f32],
             origin_offset: [0.0, 0.0],
         };
-        let scratch_uniform_bg = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.uniform_bind_group_layout,
-            Some("kui_blur_scratch_uniform_bg"),
-            bytemuck::cast_slice(&[pseudo_viewport]),
+        let scratch_uniform = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::Unified,
+            &pseudo_viewport,
         );
         let scratch_line_aa_uniforms = LineAAUniforms::new(
             scratch_a.key.width as f32,
             scratch_a.key.height as f32,
             LINE_AA_INV_LUT_RANGE_HALF,
         );
-        let scratch_line_aa_bg = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.line_aa_uniform_bind_group_layout,
-            Some("kui_blur_scratch_line_aa_uniform_bg"),
-            bytemuck::cast_slice(&[scratch_line_aa_uniforms]),
+        let scratch_line_aa = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::LineAa,
+            &scratch_line_aa_uniforms,
         );
         ScratchPassUniforms {
-            scratch_uniform_bg,
-            scratch_line_aa_bg,
+            scratch_uniform,
+            scratch_line_aa,
         }
     }
 
@@ -501,8 +506,9 @@ impl UnifiedRenderer {
                 } else {
                     &self.pipeline
                 };
+                let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_uniform);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[0]);
+                pass.set_bind_group(0, uniform, &[offset]);
                 pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             }
@@ -512,8 +518,9 @@ impl UnifiedRenderer {
                 } else {
                     &self.rounded_rect_pipeline
                 };
+                let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_uniform);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[0]);
+                pass.set_bind_group(0, uniform, &[offset]);
                 pass.set_vertex_buffer(0, self.rounded_rect_vertex_buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -522,8 +529,9 @@ impl UnifiedRenderer {
                 } else {
                     &self.line_aa_pipeline
                 };
+                let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_line_aa);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_line_aa_bg, &[0]);
+                pass.set_bind_group(0, uniform, &[offset]);
                 pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.line_aa_vertex_buffer.slice(..));
             }
@@ -533,25 +541,28 @@ impl UnifiedRenderer {
                 } else {
                     &self.path_aa_pipeline
                 };
+                let (uniform, offset) = self.uniform_ring.bind(uniforms.scratch_uniform);
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[0]);
+                pass.set_bind_group(0, uniform, &[offset]);
                 pass.set_vertex_buffer(0, self.path_aa_vertex_buffer.slice(..));
             }
         }
     }
 
-    /// Build the composite-quad bind groups (uniforms + scratch texture)
-    /// the matching `DrawBatch::BlurComposite` boundary will draw with.
+    /// Stage the composite-quad uniforms on the uniform ring and fetch the
+    /// scratch texture's bind group: what the matching
+    /// `DrawBatch::BlurComposite` boundary will draw with.
     fn build_blur_composite_bind_groups(
         &mut self,
         scratch_a: &super::scratch_textures::ScratchTexture,
         composite_uniforms: &BlurUniforms,
-    ) -> (wgpu::BindGroup, std::sync::Arc<wgpu::BindGroup>) {
-        let uniform_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.blur_uniform_bind_group_layout,
-            Some("kui_blur_composite_uniform_bg"),
-            bytemuck::cast_slice(&[*composite_uniforms]),
+    ) -> (UniformSlot, std::sync::Arc<wgpu::BindGroup>) {
+        let uniform_slot = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::Blur,
+            composite_uniforms,
         );
         // Memoized per texture lifetime (audit E9).
         let texture_bind_group = scratch_a.blur_texture_bind_group(
@@ -559,12 +570,12 @@ impl UnifiedRenderer {
             &self.blur_texture_bind_group_layout,
             &self.blur_sampler,
         );
-        (uniform_bind_group, texture_bind_group)
+        (uniform_slot, texture_bind_group)
     }
 
     /// For each [`ShaderEffectJob`], render the inner subtree into a
-    /// scratch texture and build the bind groups (engine + user
-    /// uniforms + scratch texture) the matching
+    /// scratch texture, stage the engine and user uniforms on the uniform
+    /// ring and fetch the scratch texture's bind group: what the matching
     /// `DrawBatch::ShaderEffectComposite` boundary will use to composite
     /// the result through the user fragment shader.
     pub(super) fn render_shader_effect_jobs(
@@ -589,13 +600,13 @@ impl UnifiedRenderer {
             let uniforms = self.build_shader_effect_scratch_uniforms(&scratch);
             self.render_shader_effect_inner_subtree(encoder, &scratch, &uniforms, &job.batches);
             self.frame_work.effect_copies += 1;
-            let (engine_bind_group, user_bind_group, texture_bind_group) =
+            let (engine_slot, user_slot, texture_bind_group) =
                 self.build_shader_effect_composite_bind_groups(&scratch, job, viewport);
             outputs.push(ShaderEffectOutput {
                 final_texture: scratch,
                 shader_id: job.shader_id,
-                engine_bind_group,
-                user_bind_group,
+                engine_slot,
+                user_slot,
                 texture_bind_group,
             });
         }
@@ -603,9 +614,8 @@ impl UnifiedRenderer {
         outputs
     }
 
-    /// Build the per-job uniform bind groups consumed by the inner
-    /// shader-effect pass. Mirrors `build_blur_inner_uniform_bind_groups`
-    /// but tags labels with `kui_shader_effect_*` for capture tools.
+    /// Stage the per-job uniforms consumed by the inner shader-effect pass
+    /// on the uniform ring. Mirrors `build_blur_inner_uniform_bind_groups`.
     fn build_shader_effect_scratch_uniforms(
         &mut self,
         scratch: &super::scratch_textures::ScratchTexture,
@@ -614,26 +624,28 @@ impl UnifiedRenderer {
             viewport_size: [scratch.key.width as f32, scratch.key.height as f32],
             origin_offset: [0.0, 0.0],
         };
-        let scratch_uniform_bg = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.uniform_bind_group_layout,
-            Some("kui_shader_effect_scratch_uniform_bg"),
-            bytemuck::cast_slice(&[pseudo_viewport]),
+        let scratch_uniform = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::Unified,
+            &pseudo_viewport,
         );
         let scratch_line_aa_uniforms = LineAAUniforms::new(
             scratch.key.width as f32,
             scratch.key.height as f32,
             LINE_AA_INV_LUT_RANGE_HALF,
         );
-        let scratch_line_aa_bg = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.line_aa_uniform_bind_group_layout,
-            Some("kui_shader_effect_scratch_line_aa_uniform_bg"),
-            bytemuck::cast_slice(&[scratch_line_aa_uniforms]),
+        let scratch_line_aa = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::LineAa,
+            &scratch_line_aa_uniforms,
         );
         ScratchPassUniforms {
-            scratch_uniform_bg,
-            scratch_line_aa_bg,
+            scratch_uniform,
+            scratch_line_aa,
         }
     }
 
@@ -730,23 +742,20 @@ impl UnifiedRenderer {
         }
     }
 
-    /// Build the three composite bind groups for a shader-effect job:
-    /// engine uniforms (dest rect in NDC + uv_rect selecting the in-use
-    /// scratch sub-region), user uniforms (job-supplied bytes), and the
-    /// scratch-texture sampler. A request past the device's limit gets a
-    /// smaller texture (`ScratchTexturePool::key` clamps it), so `uv_rect`
-    /// then reaches past 1 and the dest past the texture's extent samples
-    /// its edge (the sampler clamps to the edge).
+    /// Stage a shader-effect job's two composite uniforms on the uniform
+    /// ring, engine uniforms (dest rect in NDC and the uv_rect selecting
+    /// the in-use scratch sub-region) and user uniforms (job-supplied
+    /// bytes), and fetch the bind group of its scratch texture and sampler.
+    /// A request past the device's limit gets a smaller texture
+    /// (`ScratchTexturePool::key` clamps it), so `uv_rect` then reaches
+    /// past 1 and the dest past the texture's extent samples its edge (the
+    /// sampler clamps to the edge).
     fn build_shader_effect_composite_bind_groups(
         &mut self,
         scratch: &super::scratch_textures::ScratchTexture,
         job: &ShaderEffectJob,
         viewport: Size,
-    ) -> (
-        wgpu::BindGroup,
-        wgpu::BindGroup,
-        std::sync::Arc<wgpu::BindGroup>,
-    ) {
+    ) -> (UniformSlot, UniformSlot, std::sync::Arc<wgpu::BindGroup>) {
         let viewport_w = viewport.width.max(1.0);
         let viewport_h = viewport.height.max(1.0);
         let engine_uniforms = ShaderEngineUniforms {
@@ -774,18 +783,23 @@ impl UnifiedRenderer {
             depth: 0.0,
             _padding: [0.0; 3],
         };
-        let engine_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.shader_engine_bind_group_layout,
-            Some("kui_shader_effect_engine_bind_group"),
-            bytemuck::bytes_of(&engine_uniforms),
+        let engine_slot = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::ShaderEngine,
+            &engine_uniforms,
         );
 
-        let user_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.shader_user_bind_group_layout,
-            Some("kui_shader_effect_user_bind_group"),
-            job.uniforms.bytes(),
+        let user_bytes = job.uniforms.bytes();
+        let user_slot = self.uniform_ring.push_bytes(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::ShaderUser {
+                size: user_bytes.len() as u32,
+            },
+            user_bytes,
         );
 
         // Memoized per texture lifetime (audit E9).
@@ -795,11 +809,11 @@ impl UnifiedRenderer {
             &self.blur_sampler,
         );
 
-        (engine_bind_group, user_bind_group, texture_bind_group)
+        (engine_slot, user_slot, texture_bind_group)
     }
 
     /// Run a single Gaussian blur pass from `src` into `dst` using the
-    /// supplied uniforms.
+    /// supplied uniforms, staged on the uniform ring.
     pub(super) fn run_blur_pass(
         &mut self,
         encoder: &mut CommandEncoder,
@@ -809,11 +823,12 @@ impl UnifiedRenderer {
         uniforms: &BlurUniforms,
     ) {
         self.frame_work.effect_blur_passes += 1;
-        let uniform_bind_group = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.blur_uniform_bind_group_layout,
-            Some(label),
-            bytemuck::cast_slice(&[*uniforms]),
+        let uniform_slot = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::Blur,
+            uniforms,
         );
         // Memoized per texture lifetime (audit E9) — the H and V
         // passes and the composite all reuse the texture's cached
@@ -840,8 +855,9 @@ impl UnifiedRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        let (uniform, offset) = self.uniform_ring.bind(uniform_slot);
         pass.set_pipeline(&self.blur_pipeline);
-        pass.set_bind_group(0, &uniform_bind_group, &[0]);
+        pass.set_bind_group(0, uniform, &[offset]);
         pass.set_bind_group(1, texture_bind_group.as_ref(), &[]);
         pass.draw(0..6, 0..1);
         metrics().inc_render_draw_calls(1);

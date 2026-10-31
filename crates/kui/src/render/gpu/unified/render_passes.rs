@@ -39,6 +39,7 @@ use super::jobs::full_screen_blur_uniforms;
 use super::occlusion;
 use super::scratch_textures::ScratchTexture;
 use super::support::{ClipScissor, DrawBatch, GeometryPipeline, ScissorRect, physical_clip};
+use super::uniform_ring::{UniformLayout, UniformSlot};
 use super::upload_cache;
 use super::{
     BackdropBlurJob, BlurOutput, BoundPipeline, BufferSource, PipelineKind, PipelineVariant,
@@ -1848,8 +1849,9 @@ impl UnifiedRenderer {
         scissor: Option<ScissorRect>,
         composite: &BlurOutput,
     ) {
+        let (uniforms, offset) = self.uniform_ring.bind(composite.uniform_slot);
         render_pass.set_pipeline(self.blur_composite_pipeline_for_variant());
-        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[0]);
+        render_pass.set_bind_group(0, uniforms, &[offset]);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::BlurComposite,
@@ -1918,8 +1920,9 @@ impl UnifiedRenderer {
         scissor: Option<ScissorRect>,
         composite: &StaticGraphicOutput,
     ) {
+        let (uniforms, offset) = self.uniform_ring.bind(composite.uniform_slot);
         render_pass.set_pipeline(&self.static_graphic_pipeline);
-        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[0]);
+        render_pass.set_bind_group(0, uniforms, &[offset]);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::StaticGraphic,
@@ -1975,9 +1978,11 @@ impl UnifiedRenderer {
         let Some(Some(pipeline)) = self.shader_pipelines.get(shader_idx) else {
             return;
         };
+        let (engine, engine_offset) = self.uniform_ring.bind(output.engine_slot);
+        let (user, user_offset) = self.uniform_ring.bind(output.user_slot);
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, &output.engine_bind_group, &[0]);
-        render_pass.set_bind_group(1, &output.user_bind_group, &[0]);
+        render_pass.set_bind_group(0, engine, &[engine_offset]);
+        render_pass.set_bind_group(1, user, &[user_offset]);
         render_pass.set_bind_group(2, output.texture_bind_group.as_ref(), &[]);
         state.pipeline = None;
         let mut draws: u64 = 0;
@@ -2073,13 +2078,13 @@ impl UnifiedRenderer {
             texel_size,
             radius,
         );
-        let (uniform_bg, texture_bg) =
+        let (uniform_slot, texture_bg) =
             self.build_backdrop_composite_bind_groups(&composite_uniforms, &scratch_a);
         self.dispatch_backdrop_composite_pass(
             encoder,
             view,
             depth_view,
-            &uniform_bg,
+            uniform_slot,
             &texture_bg,
             scissor,
         );
@@ -2119,10 +2124,10 @@ impl UnifiedRenderer {
         );
     }
 
-    /// Build the per-frame uniform bind group and fetch the scratch
-    /// texture's memoized texture bind group for the backdrop-blur
-    /// composite pass. Pre-E9 this created a fresh texture `BindGroup`
-    /// per composite per frame — N blurred panels cost N
+    /// Stage the per-frame composite uniforms on the uniform ring and fetch
+    /// the scratch texture's memoized texture bind group for the
+    /// backdrop-blur composite pass. Pre-E9 this created a fresh texture
+    /// `BindGroup` per composite per frame — N blurred panels cost N
     /// `create_bind_group` calls every frame, bypassing the frame
     /// arena; the texture group is immutable per texture lifetime, so
     /// it now lives on the [`ScratchTexture`] itself.
@@ -2130,19 +2135,20 @@ impl UnifiedRenderer {
         &mut self,
         composite_uniforms: &BlurUniforms,
         scratch_a: &ScratchTexture,
-    ) -> (wgpu::BindGroup, std::sync::Arc<wgpu::BindGroup>) {
-        let uniform_bg = self.frame_arena_pool.alloc_uniform_bind_group(
-            &self.queue,
-            &self.blur_uniform_bind_group_layout,
-            Some("kui_backdrop_blur_composite_uniform_bg"),
-            bytemuck::cast_slice(&[*composite_uniforms]),
+    ) -> (UniformSlot, std::sync::Arc<wgpu::BindGroup>) {
+        let uniform_slot = self.uniform_ring.push(
+            &self.device,
+            &mut self.frame_arena_pool,
+            self.pipelines.layouts(),
+            UniformLayout::Blur,
+            composite_uniforms,
         );
         let texture_bg = scratch_a.blur_texture_bind_group(
             &self.device,
             &self.blur_texture_bind_group_layout,
             &self.blur_sampler,
         );
-        (uniform_bg, texture_bg)
+        (uniform_slot, texture_bg)
     }
 
     /// Render the final composite pass that draws the blurred
@@ -2154,7 +2160,7 @@ impl UnifiedRenderer {
         encoder: &mut CommandEncoder,
         view: &TextureView,
         depth_view: Option<&TextureView>,
-        uniform_bg: &wgpu::BindGroup,
+        uniform_slot: UniformSlot,
         texture_bg: &wgpu::BindGroup,
         scissor: ScissorRect,
     ) {
@@ -2189,8 +2195,9 @@ impl UnifiedRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        let (uniforms, offset) = self.uniform_ring.bind(uniform_slot);
         pass.set_pipeline(self.blur_composite_pipeline_for_variant());
-        pass.set_bind_group(0, uniform_bg, &[0]);
+        pass.set_bind_group(0, uniforms, &[offset]);
         pass.set_bind_group(1, texture_bg, &[]);
         pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
         pass.draw(0..6, 0..1);
@@ -2421,6 +2428,7 @@ impl UnifiedRenderer {
             );
             self.discard_pending_offscreen_jobs();
             self.return_scratch_buffers(scratch);
+            self.uniform_ring.flush(&self.queue, &self.frame_arena_pool);
             self.flush_frame_work();
             return;
         }
@@ -2429,6 +2437,7 @@ impl UnifiedRenderer {
         let Some(full_scissor) = ScissorRect::from_viewport(viewport) else {
             self.discard_pending_offscreen_jobs();
             self.return_scratch_buffers(scratch);
+            self.uniform_ring.flush(&self.queue, &self.frame_arena_pool);
             self.flush_frame_work();
             return;
         };
@@ -2449,6 +2458,13 @@ impl UnifiedRenderer {
         );
 
         self.return_scratch_buffers(scratch);
+        // The passes have encoded, so every uniform the frame stages is on
+        // the ring. A queue write lands at the start of the next submission,
+        // before its command buffers run, and `encoder` is submitted no
+        // earlier than that, so the frame's passes read what is written
+        // here. Every return path flushes, so the next frame, which stages
+        // into another arena, starts with nothing staged.
+        self.uniform_ring.flush(&self.queue, &self.frame_arena_pool);
         self.flush_frame_work();
     }
 

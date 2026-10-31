@@ -8154,3 +8154,4 @@ mod boundary_blocks;
 mod effect_work;
 mod population_measure;
 mod snapshot_pixels;
+mod steady_bindings;
