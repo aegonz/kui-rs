@@ -10,6 +10,8 @@
 //! Methods continue to live on `impl ViewContainer` so external
 //! callers see no API surface change.
 
+use std::sync::Arc;
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -25,10 +27,11 @@ use crate::overlay::OverlayRequest;
 /// What a reconcile pass and a declarative overlay sync build against: the
 /// frame's environment snapshot, its animation transaction, and the mount
 /// context for the elements they mount. `rebuild()` builds it on first use
-/// and shares it between both, so a frame with nothing to reconcile never
-/// clones the environment.
+/// and shares it between both, so a frame with nothing to reconcile builds
+/// none of it. The snapshot shares the container's environment, so a frame
+/// that reconciles does not copy it either.
 struct ReconcileInputs {
-    environment: Environment,
+    environment: Arc<Environment>,
     animation_transaction: Transaction,
     mount_ctx: MountContext,
 }
@@ -274,7 +277,7 @@ impl ViewContainer {
             .copied()
             .unwrap_or_default();
         ReconcileInputs {
-            environment: self.environment.clone(),
+            environment: Arc::clone(&self.environment),
             animation_transaction: Transaction::default().with_policy(animation_policy),
             mount_ctx: MountContext::with_runtime_context_and_services(
                 self.runtime_context.clone(),

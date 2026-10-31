@@ -364,8 +364,10 @@ pub struct ViewContainer {
     active_session_request_scope: Option<SessionRequestScope>,
     /// Central keyboard focus state across the main tree and overlays.
     focus_manager: FocusManager,
-    /// The environment with theme and settings.
-    environment: Environment,
+    /// The environment with theme and settings. A frame's reconcile and
+    /// overlay sync hold it as a shared snapshot, one reference-count
+    /// increment; a write copies it only while such a snapshot is alive.
+    environment: Arc<Environment>,
     /// Optional live app theme controller.
     theme_controller: Option<Arc<dyn AnyThemeController>>,
     /// The window's registration on `theme_controller`, detached on drop.
@@ -693,11 +695,11 @@ pub struct ViewContainer {
     /// Reusable scratch for the per-layout environment snapshot. Each
     /// `layout()` needs an owned `Environment` decoupled from `self` (so the
     /// `&mut self` overlay refresh can run while the layout/overlay contexts
-    /// hold it by reference). Rather than `self.environment.clone()` — a fresh
-    /// `FxHashMap` allocation every frame — we `clone_from` into this buffer
-    /// (which reuses its capacity, see `Environment::clone_from`), `mem::take`
-    /// it out for the frame, and put it back before returning so the capacity
-    /// persists across frames.
+    /// hold it by reference). Rather than copy the environment into a fresh
+    /// `Environment` — an `FxHashMap` allocation every frame — we `clone_from`
+    /// into this buffer (which reuses its capacity, see
+    /// `Environment::clone_from`), `mem::take` it out for the frame, and put
+    /// it back before returning so the capacity persists across frames.
     scratch_frame_environment: Environment,
     /// Cfg-gated dispatch-channel observer. `kui-test` installs an
     /// `Arc<Mutex<DispatchRecorder>>`-backed observer here so tests can
@@ -847,7 +849,7 @@ impl ViewContainer {
             session_request_sink: SessionRequestSink::new(),
             active_session_request_scope: None,
             focus_manager: FocusManager::new(),
-            environment: root_environment(Environment::new()),
+            environment: Arc::new(root_environment(Environment::new())),
             theme_controller: None,
             theme_signal: None,
             theme_revision: 0,
@@ -1028,7 +1030,7 @@ impl ViewContainer {
             session_request_sink: SessionRequestSink::new(),
             active_session_request_scope: None,
             focus_manager: FocusManager::new(),
-            environment,
+            environment: Arc::new(environment),
             theme_controller: None,
             theme_signal: None,
             theme_revision: 0,
@@ -1151,7 +1153,7 @@ impl ViewContainer {
     #[inline]
     pub fn environment_mut(&mut self) -> &mut Environment {
         self.request_full_tree_reconcile(FullTreeReconcileReason::Environment);
-        &mut self.environment
+        Arc::make_mut(&mut self.environment)
     }
 
     /// Install a dispatch-channel observer. The observer's
@@ -1578,7 +1580,7 @@ impl ViewContainer {
     /// Install a live theme controller for this container.
     pub fn set_theme_controller(&mut self, controller: Arc<dyn AnyThemeController>) {
         self.theme_signal = Some(controller.attach_redraw_signal(self.redraw_signal.clone()));
-        controller.install(&mut self.environment);
+        controller.install(Arc::make_mut(&mut self.environment));
         self.theme_revision = controller.revision();
         self.theme_controller = Some(controller);
         self.request_full_tree_reconcile(FullTreeReconcileReason::Theme);
@@ -1622,7 +1624,7 @@ impl ViewContainer {
         if revision == self.theme_revision {
             return false;
         }
-        controller.install(&mut self.environment);
+        controller.install(Arc::make_mut(&mut self.environment));
         self.theme_revision = revision;
         self.mark_full_tree_reconcile(FullTreeReconcileReason::Theme);
         self.needs_layout = true;
@@ -2039,7 +2041,7 @@ impl ViewContainer {
         }
 
         self.size = size;
-        install_root_metrics(&mut self.environment, size, scale_factor);
+        install_root_metrics(Arc::make_mut(&mut self.environment), size, scale_factor);
         let next_size_class = self
             .environment
             .get::<ViewportMetrics>()
