@@ -520,6 +520,7 @@ impl View for VirtualGrid {
                 style: ScrollbarStyle::default(),
                 ..ScrollbarShared::default()
             })),
+            scrollbar_drag: None,
             scrollbar_opacity: AnimatedField::new(scrollbar_rest_opacity(
                 self.scrollbar_visibility,
             )),
@@ -739,6 +740,11 @@ pub struct VirtualGridElement {
     scrollbar_visibility: ScrollbarVisibility,
     /// State co-owned with scrollbar children.
     scrollbar_shared: Arc<Mutex<ScrollbarShared>>,
+    /// Axis of the scrollbar thumb drag in progress, from its `BeginDrag`
+    /// to its `EndDrag`. `scrollbar_shared.drag_axis` mirrors it while that
+    /// axis's bar is mounted: removing the bar releases the mirror, and a bar
+    /// restored before the drag ends takes it back.
+    scrollbar_drag: Option<Axis>,
     /// Scrollbar fade opacity animator.
     scrollbar_opacity: AnimatedField<f32>,
     /// Animated painted-strip thickness. The interactive slot stays fixed at
@@ -1100,6 +1106,19 @@ impl VirtualGridElement {
             self.child_bounds.remove(slot);
             Reconciler::unmount_tree_with_cleanup(node.as_mut(), storage.as_ref(), &runtime);
         }
+        // As in a layout-time removal, the removed bars never get their
+        // `MouseLeft`: release their hold and park the visuals at rest, so a
+        // bar a later policy mounts starts unlit and collapsed.
+        {
+            let mut shared = self.scrollbar_shared.lock();
+            if vertical.is_some() {
+                shared.release_hold(Axis::Vertical);
+            }
+            if horizontal.is_some() {
+                shared.release_hold(Axis::Horizontal);
+            }
+        }
+        self.rest_scrollbar_visuals();
         true
     }
 
@@ -1451,6 +1470,7 @@ impl VirtualGridElement {
                 style: scrollbar_style.clone(),
                 ..ScrollbarShared::default()
             })),
+            scrollbar_drag: None,
             scrollbar_opacity: AnimatedField::new(rest_opacity),
             scrollbar_strip_thickness: AnimatedField::new(scrollbar_style.thickness),
             scrollbar_track_alpha: AnimatedField::new(0.0),
@@ -2425,6 +2445,7 @@ impl VirtualGridElement {
         self.momentum.cancel();
         self.refresh_momentum_ticker();
         self.scrollbar_idle_handle = None;
+        self.scrollbar_drag = None;
         let mut scrollbar = self.scrollbar_shared.lock();
         scrollbar.drag_axis = None;
         scrollbar.pending_actions.clear();
@@ -3524,6 +3545,7 @@ impl VirtualGridElement {
                 ScrollbarPendingAction::BeginDrag { axis } => {
                     self.momentum.cancel();
                     self.refresh_momentum_ticker();
+                    self.scrollbar_drag = Some(axis);
                     self.scrollbar_shared.lock().drag_axis = Some(axis);
                     self.note_scroll_change();
                 }
@@ -3531,6 +3553,7 @@ impl VirtualGridElement {
                     if self.scrollbar_shared.lock().drag_axis != Some(axis) {
                         self.momentum.cancel();
                         self.refresh_momentum_ticker();
+                        self.scrollbar_drag = Some(axis);
                         self.scrollbar_shared.lock().drag_axis = Some(axis);
                     }
                     match axis {
@@ -3594,6 +3617,9 @@ impl VirtualGridElement {
                     self.note_scroll_change();
                 }
                 ScrollbarPendingAction::EndDrag { axis } => {
+                    if self.scrollbar_drag == Some(axis) {
+                        self.scrollbar_drag = None;
+                    }
                     let mut shared = self.scrollbar_shared.lock();
                     if shared.drag_axis == Some(axis) {
                         shared.drag_axis = None;
@@ -3605,6 +3631,9 @@ impl VirtualGridElement {
     }
 
     /// Add or remove scrollbar children to match current overflow + visibility policy.
+    /// Releases a removed bar's hover and drag hold; with no bar left it
+    /// parks the scrollbar visuals at rest, and with a bar left it ticks
+    /// the fade again so the survivor collapses as after a `MouseLeft`.
     fn reconcile_scrollbar_children(&mut self, ctx: &mut LayoutCtx) {
         let auto = matches!(self.scrollbar_visibility, ScrollbarVisibility::Auto);
         // An unbounded axis is commonly a parent's natural-size probe, not an
@@ -3621,12 +3650,25 @@ impl VirtualGridElement {
             self.scrollbar_wants_horizontal()
         };
         let lifecycle_ctx = ctx.lifecycle_context();
+        let had_bar = self.v_scrollbar_slot.is_some() || self.h_scrollbar_slot.is_some();
+        let mut released_hold = false;
 
         if !want_v && let Some(slot) = self.v_scrollbar_slot.take() {
-            self.remove_scrollbar_at(slot, &lifecycle_ctx);
+            released_hold |= self.remove_scrollbar_at(slot, Axis::Vertical, &lifecycle_ctx);
         }
         if !want_h && let Some(slot) = self.h_scrollbar_slot.take() {
-            self.remove_scrollbar_at(slot, &lifecycle_ctx);
+            released_hold |= self.remove_scrollbar_at(slot, Axis::Horizontal, &lifecycle_ctx);
+        }
+        if had_bar && self.v_scrollbar_slot.is_none() && self.h_scrollbar_slot.is_none() {
+            // No bar is left to paint the scrollbar visuals. Park them at
+            // rest now instead of running a collapse, idle fade and fade-out
+            // that draw nothing, so a bar mounted later starts unlit and
+            // collapsed, as a fresh build does.
+            self.rest_scrollbar_visuals();
+        } else if released_hold {
+            // The removed bar held the remaining one open. Tick again so it
+            // collapses and arms its idle fade, as a `MouseLeft` would.
+            self.tick_scrollbar_fade();
         }
         if want_v && self.v_scrollbar_slot.is_none() {
             self.v_scrollbar_slot = Some(self.add_scrollbar(ScrollbarOrientation::Vertical));
@@ -3663,17 +3705,31 @@ impl VirtualGridElement {
         if let Some(mount_ctx) = self.mount_ctx.as_mut() {
             Reconciler::mount_tree(node.as_mut(), mount_ctx);
         }
+        // Removal released this axis's drag, but a sizing pass can remove
+        // the bar and a later pass of the same layout restore it before the
+        // host checks the session's holder. While the drag is still live,
+        // the restored bar (same id) takes it back so the session survives.
+        // Hover is not taken back, for the reason ScrollView's
+        // `add_scrollbar` gives.
+        let axis = orientation.axis();
+        if self.scrollbar_drag == Some(axis) {
+            self.scrollbar_shared.lock().drag_axis = Some(axis);
+        }
         let slot = self.children.len();
         self.children.push(node);
         self.child_bounds.push(Rect::ZERO);
         slot
     }
 
+    /// Unmount the scrollbar child in `slot`, the bar for `axis`. Returns
+    /// whether that bar was holding the scrollbars open (hovered or
+    /// dragged).
     fn remove_scrollbar_at(
         &mut self,
         slot: usize,
+        axis: Axis,
         lifecycle_ctx: &crate::lifecycle::LifecycleContext,
-    ) {
+    ) -> bool {
         let mut node = self.children.remove(slot);
         self.child_bounds.remove(slot);
         crate::reconciler::Reconciler::unmount_tree_with_cleanup(
@@ -3691,6 +3747,35 @@ impl VirtualGridElement {
         {
             *other -= 1;
         }
+        // A removed bar never gets its `MouseLeft`, so release its hover
+        // here; otherwise the next bar for this axis mounts held open. The
+        // host ends a drag whose holder is gone, and its `EndDrag` clears
+        // `scrollbar_drag` at the next layout, before that layout can mount
+        // a bar. Clearing `drag_axis` here only keeps the shared state
+        // consistent inside the removal frame, so a surviving bar collapses
+        // in that frame; `add_scrollbar` hands the drag back to a bar
+        // restored in the same layout.
+        self.scrollbar_shared.lock().release_hold(axis)
+    }
+
+    /// Park the scrollbar visuals where a fresh build starts them: rest
+    /// opacity, rest strip thickness, no track, nothing animating and no
+    /// idle fade armed. Only called with no bar mounted, so nothing on screen
+    /// changes and the fields settle without marking this grid for another
+    /// frame.
+    fn rest_scrollbar_visuals(&mut self) {
+        self.scrollbar_opacity
+            .settle_unnotified(scrollbar_rest_opacity(self.scrollbar_visibility));
+        self.scrollbar_strip_thickness
+            .settle_unnotified(self.scrollbar_style.thickness);
+        self.scrollbar_track_alpha.settle_unnotified(0.0);
+        self.scrollbar_idle_handle = None;
+        {
+            let mut shared = self.scrollbar_shared.lock();
+            shared.idle_fade_pending = false;
+            shared.idle_fade_deadline = None;
+        }
+        self.mirror_animated_scrollbar_visuals();
     }
 
     /// Position scrollbar children at their track strip rects.
@@ -5463,6 +5548,312 @@ mod tests {
             "the snap marks nothing for a next frame (paint-only: {:?})",
             registry.drain_paint_only()
         );
+    }
+
+    /// 2,000 px of rows overflow a 200 px grid.
+    const BAR_OVERFLOWS: Size = Size::new(50.0, 200.0);
+    /// The same rows fit a 2,000 px grid.
+    const BAR_FITS: Size = Size::new(50.0, 2_000.0);
+
+    /// A mounted `Auto` grid of 100 rows of 20 px in `columns` columns of
+    /// 50 px, with what a test `LayoutCtx` borrows, so the grid can be laid
+    /// out several times under changing sizes. Its scrollbar fields mark
+    /// the grid in the harness registry when they move.
+    struct ScrollbarReconcileFixture {
+        env: crate::environment::Environment,
+        owner: crate::layout::LayoutOwner,
+        transaction: crate::animation::Transaction,
+        harness: crate::test_redraw::TestRedrawHarness,
+        _runtime: tokio::runtime::Runtime,
+        element: VirtualGridElement,
+    }
+
+    impl ScrollbarReconcileFixture {
+        fn new(columns: u64) -> Self {
+            let env = crate::environment::Environment::new();
+            let harness = crate::test_redraw::test_redraw_harness();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let view = deterministic_grid(
+                AxisExtents::uniform(TableIndex::new(100), 20.0).expect("valid uniform test axis"),
+                AxisExtents::uniform(TableIndex::new(columns), 50.0)
+                    .expect("valid uniform test axis"),
+                |_cell| None,
+            )
+            .scrollbar_visibility(ScrollbarVisibility::Auto);
+            let mut element = View::build(&view, &mut harness.build_context(&env));
+            let id = element.id;
+            for field in [
+                &mut element.scrollbar_opacity,
+                &mut element.scrollbar_strip_thickness,
+                &mut element.scrollbar_track_alpha,
+            ] {
+                field.attach_explicit(
+                    &harness.scheduler,
+                    Some((Arc::clone(&harness.registry), id)),
+                    Lane::Paint,
+                    Activity::Essential,
+                );
+            }
+            let mut mount = MountContext::with_runtime_context(
+                RuntimeContext::new(runtime.handle().clone()),
+                Arc::clone(&harness.scheduler),
+            )
+            .with_dirty_registry(Arc::clone(&harness.registry));
+            Lifecycle::on_mount(&mut element, &mut mount);
+            Self {
+                env,
+                owner: crate::layout::LayoutOwner::new(),
+                transaction: crate::animation::Transaction::default(),
+                harness,
+                _runtime: runtime,
+                element,
+            }
+        }
+
+        fn lay_out(&mut self, size: Size) {
+            let mut ctx = LayoutCtx::for_test(&mut self.owner, &self.env, &self.transaction);
+            Element::layout(&mut self.element, BoxConstraints::tight(size), &mut ctx);
+        }
+
+        fn push_action(&self, action: ScrollbarPendingAction) {
+            self.element.scrollbar_shared.lock().push_action(action);
+        }
+    }
+
+    /// The grid's scrollbar visuals as a fresh build has them: unlit,
+    /// collapsed, no track, nothing animating and no idle fade armed.
+    fn assert_grid_scrollbar_at_rest(element: &VirtualGridElement) {
+        let thickness = element.scrollbar_style.thickness;
+        assert_eq!(element.scrollbar_opacity.value(), 0.0, "opacity");
+        assert_eq!(*element.scrollbar_opacity.target(), 0.0, "opacity target");
+        assert_eq!(
+            element.scrollbar_strip_thickness.value(),
+            thickness,
+            "strip"
+        );
+        assert_eq!(
+            *element.scrollbar_strip_thickness.target(),
+            thickness,
+            "strip target"
+        );
+        assert_eq!(element.scrollbar_track_alpha.value(), 0.0, "track alpha");
+        assert_eq!(
+            *element.scrollbar_track_alpha.target(),
+            0.0,
+            "track alpha target"
+        );
+        assert!(
+            !element.scrollbar_opacity.is_animating()
+                && !element.scrollbar_strip_thickness.is_animating()
+                && !element.scrollbar_track_alpha.is_animating(),
+            "no scrollbar animation may run for a bar at rest"
+        );
+        assert!(
+            element.scrollbar_idle_handle.is_none(),
+            "no idle fade may be armed for a bar at rest"
+        );
+        let shared = element.scrollbar_shared.lock();
+        assert_eq!(shared.idle_fade_deadline, None);
+        assert!(!shared.idle_fade_pending);
+    }
+
+    #[test]
+    fn removing_a_hovered_grid_scrollbar_clears_its_hover_and_rests_the_next_bar() {
+        let mut fixture = ScrollbarReconcileFixture::new(1);
+        fixture.lay_out(BAR_OVERFLOWS);
+        let expanded = fixture.element.scrollbar_style.thickness_expanded;
+
+        // The pointer enters the bar, which holds it lit and expanded.
+        fixture.element.scrollbar_shared.lock().hover_axis = Some(Axis::Vertical);
+        fixture.lay_out(BAR_OVERFLOWS);
+        assert_eq!(fixture.element.scrollbar_opacity.value(), 1.0);
+        assert_eq!(fixture.element.scrollbar_strip_thickness.value(), expanded);
+
+        // The rows stop overflowing under the pointer: the bar unmounts and
+        // never gets its `MouseLeft`.
+        fixture.harness.registry.clear();
+        fixture.lay_out(BAR_FITS);
+        assert_eq!(fixture.element.v_scrollbar_slot, None);
+        assert_eq!(
+            fixture.element.scrollbar_shared.lock().hover_axis,
+            None,
+            "an unmounted bar must not keep the grid hovered"
+        );
+        assert_grid_scrollbar_at_rest(&fixture.element);
+        assert!(
+            !fixture.harness.registry.has_dirty(),
+            "parking the visuals of a bar that is gone must not ask for another frame"
+        );
+
+        // Overflow again: the new bar mounts as a fresh build mounts it.
+        fixture.lay_out(BAR_OVERFLOWS);
+        assert!(fixture.element.v_scrollbar_slot.is_some());
+        assert_eq!(fixture.element.scrollbar_shared.lock().hover_axis, None);
+        assert_grid_scrollbar_at_rest(&fixture.element);
+        let shared = fixture.element.scrollbar_shared.lock();
+        assert_eq!(shared.opacity, 0.0, "the new bar must draw unlit");
+        assert_eq!(
+            shared.strip_thickness,
+            fixture.element.scrollbar_style.thickness
+        );
+        assert_eq!(shared.track_alpha, 0.0);
+    }
+
+    #[test]
+    fn removing_a_dragged_grid_scrollbar_clears_its_drag_and_rests_the_next_bar() {
+        let mut fixture = ScrollbarReconcileFixture::new(1);
+        fixture.lay_out(BAR_OVERFLOWS);
+
+        // A thumb press queues `BeginDrag`; the next layout enters the drag,
+        // which holds the bar lit and expanded.
+        fixture.push_action(ScrollbarPendingAction::BeginDrag {
+            axis: Axis::Vertical,
+        });
+        fixture.lay_out(BAR_OVERFLOWS);
+        assert_eq!(
+            fixture.element.scrollbar_shared.lock().drag_axis,
+            Some(Axis::Vertical)
+        );
+
+        fixture.harness.registry.clear();
+        fixture.lay_out(BAR_FITS);
+        assert_eq!(fixture.element.v_scrollbar_slot, None);
+        assert_eq!(
+            fixture.element.scrollbar_shared.lock().drag_axis,
+            None,
+            "an unmounted bar must not keep the grid dragged"
+        );
+        assert_eq!(
+            fixture.element.scrollbar_drag,
+            Some(Axis::Vertical),
+            "the drag stays live until its session ends"
+        );
+        assert_grid_scrollbar_at_rest(&fixture.element);
+        assert!(
+            !fixture.harness.registry.has_dirty(),
+            "parking the visuals of a bar that is gone must not ask for another frame"
+        );
+
+        // The host then cancels the session whose holder is gone, and its
+        // `EndDrag` ends the drag before the bar comes back.
+        fixture.push_action(ScrollbarPendingAction::EndDrag {
+            axis: Axis::Vertical,
+        });
+        fixture.lay_out(BAR_OVERFLOWS);
+        let slot = fixture
+            .element
+            .v_scrollbar_slot
+            .expect("overflow mounts a new bar");
+        assert_eq!(fixture.element.scrollbar_drag, None);
+        assert_eq!(fixture.element.scrollbar_shared.lock().drag_axis, None);
+        assert!(!fixture.element.children[slot].retains_pointer_session());
+        assert_grid_scrollbar_at_rest(&fixture.element);
+    }
+
+    #[test]
+    fn a_grid_bar_restored_while_its_drag_is_live_takes_the_drag_back() {
+        let mut fixture = ScrollbarReconcileFixture::new(1);
+        fixture.lay_out(BAR_OVERFLOWS);
+        fixture.push_action(ScrollbarPendingAction::BeginDrag {
+            axis: Axis::Vertical,
+        });
+        fixture.lay_out(BAR_OVERFLOWS);
+        let held_id = fixture.element.children[fixture
+            .element
+            .v_scrollbar_slot
+            .expect("the overflowing grid has a bar")]
+        .element_id();
+
+        // A sizing pass removes the bar and a later pass of the same layout
+        // puts it back, before the host checks the session's holder: the
+        // drag is still live, so the restored bar (same id) must keep
+        // holding it.
+        fixture.lay_out(BAR_FITS);
+        assert_eq!(fixture.element.scrollbar_shared.lock().drag_axis, None);
+        fixture.lay_out(BAR_OVERFLOWS);
+        let slot = fixture
+            .element
+            .v_scrollbar_slot
+            .expect("overflow restores the bar");
+        assert_eq!(fixture.element.children[slot].element_id(), held_id);
+        assert_eq!(
+            fixture.element.scrollbar_shared.lock().drag_axis,
+            Some(Axis::Vertical)
+        );
+        assert!(
+            fixture.element.children[slot].retains_pointer_session(),
+            "the restored bar must keep the live drag session"
+        );
+    }
+
+    #[test]
+    fn removing_a_hovered_grid_bar_lets_the_remaining_bar_fade_as_after_a_leave() {
+        // Two 50 px columns overflow the 50 px width, so a horizontal bar
+        // stays whatever the height.
+        let mut fixture = ScrollbarReconcileFixture::new(2);
+        fixture.lay_out(BAR_OVERFLOWS);
+        let thickness = fixture.element.scrollbar_style.thickness;
+        fixture.element.scrollbar_shared.lock().hover_axis = Some(Axis::Vertical);
+        fixture.lay_out(BAR_OVERFLOWS);
+
+        // The rows now fit, the columns still overflow: the hovered vertical
+        // bar goes and the horizontal one stays.
+        fixture.lay_out(BAR_FITS);
+        assert_eq!(fixture.element.v_scrollbar_slot, None);
+        assert!(fixture.element.h_scrollbar_slot.is_some());
+        assert_eq!(fixture.element.scrollbar_shared.lock().hover_axis, None);
+        // The remaining bar collapses and arms its idle fade, as it does when
+        // the pointer leaves a bar.
+        assert_eq!(
+            *fixture.element.scrollbar_strip_thickness.target(),
+            thickness
+        );
+        assert_eq!(*fixture.element.scrollbar_track_alpha.target(), 0.0);
+        assert_eq!(*fixture.element.scrollbar_opacity.target(), 1.0);
+        assert!(fixture.element.scrollbar_idle_handle.is_some());
+        assert!(
+            fixture
+                .element
+                .scrollbar_shared
+                .lock()
+                .idle_fade_deadline
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn hiding_a_hovered_grid_scrollbar_releases_its_hover_and_rests_the_next_bar() {
+        let mut fixture = ScrollbarReconcileFixture::new(1);
+        fixture.lay_out(BAR_OVERFLOWS);
+        fixture.element.scrollbar_shared.lock().hover_axis = Some(Axis::Vertical);
+        fixture.lay_out(BAR_OVERFLOWS);
+
+        // A rebuild hides the scrollbars, which removes the hovered bar at
+        // once, with no `MouseLeft`.
+        let removed = fixture.element.set_scrollbar_visibility(
+            ScrollbarVisibility::Hidden,
+            &mut fixture.harness.build_context(&fixture.env),
+        );
+        assert!(removed, "hiding removes the live bar");
+        assert_eq!(fixture.element.v_scrollbar_slot, None);
+        assert_eq!(fixture.element.scrollbar_shared.lock().hover_axis, None);
+        fixture.lay_out(BAR_OVERFLOWS);
+        assert_grid_scrollbar_at_rest(&fixture.element);
+
+        // A later rebuild shows them again: the new bar mounts as a fresh
+        // build mounts it.
+        let removed = fixture.element.set_scrollbar_visibility(
+            ScrollbarVisibility::Auto,
+            &mut fixture.harness.build_context(&fixture.env),
+        );
+        assert!(!removed);
+        fixture.lay_out(BAR_OVERFLOWS);
+        assert!(fixture.element.v_scrollbar_slot.is_some());
+        assert_eq!(fixture.element.scrollbar_shared.lock().hover_axis, None);
+        assert_grid_scrollbar_at_rest(&fixture.element);
     }
 
     #[test]
