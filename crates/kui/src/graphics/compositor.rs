@@ -57,10 +57,10 @@ pub struct Compositor {
     /// The stages of the frame in progress: its check's `DamageDiffed`, then
     /// the acquire's `Acquired`.
     stamps: RenderStageStamps,
-    /// The render work the last rendered frame deferred (FW2'). Its fitting
+    /// The render work the last rendered frame deferred. Its fitting
     /// region goes back into `damage` when the frame is submitted; the
     /// render thread takes the counts.
-    pending_deferrals: RenderDeferrals,
+    pending_deferrals: PendingDeferrals,
 }
 
 impl Compositor {
@@ -77,7 +77,7 @@ impl Compositor {
             primitive_damage: PrimitiveDamageTracker::with_text_measurer(text_measurer),
             layer_damage: LayerTreeDiffer::new(),
             stamps: RenderStageStamps::new(),
-            pending_deferrals: RenderDeferrals::default(),
+            pending_deferrals: PendingDeferrals::default(),
         }
     }
 
@@ -194,9 +194,10 @@ impl Compositor {
             &snapshot.boundary_slices,
             stamps,
         );
-        // FW2': what the renderer deferred in this frame. A frame that is
-        // not submitted drops it in `on_frame_submitted`.
-        self.pending_deferrals = self.surface.take_render_deferrals();
+        // What the renderer deferred in this frame. A frame that is not
+        // submitted drops it in `on_frame_submitted`.
+        self.pending_deferrals
+            .rendered(self.surface.take_render_deferrals());
         // A frame whose lazy acquire failed never reaches the renderer or
         // `finalize_frame`. Drop its GPU-timing tag, so that a later render
         // is not timed under its id, and the retained geometry of the
@@ -233,20 +234,14 @@ impl Compositor {
     /// [`composite`]: Self::composite
     /// [`Skipped`]: SurfaceFrameStatus::Skipped
     pub fn on_frame_submitted(&mut self, status: SurfaceFrameStatus) -> bool {
-        let submitted = damage_after_submit(&mut self.damage, status, &self.pending_deferrals);
-        if !submitted {
-            // The skipped frame's damage is retained whole, deferred
-            // regions included, and nothing it deferred re-arms a frame.
-            self.pending_deferrals = RenderDeferrals::default();
-        }
-        submitted
+        self.pending_deferrals.presented(&mut self.damage, status)
     }
 
-    /// The render work the frame just submitted deferred (FW2'), once. The
-    /// render thread signals `WakeReason::DEFERRED` for the fitting work and
-    /// counts the rest.
+    /// The render work the frame just submitted deferred, once. The render
+    /// thread signals `WakeReason::DEFERRED` for the fitting work and counts
+    /// the rest.
     pub(crate) fn take_render_deferrals(&mut self) -> RenderDeferrals {
-        std::mem::take(&mut self.pending_deferrals)
+        self.pending_deferrals.take()
     }
 
     /// Resize the GPU surface to a new physical size and force full damage.
@@ -478,6 +473,38 @@ fn damage_after_submit(
     true
 }
 
+/// The render work the last rendered frame deferred, from the render to
+/// the render thread's take after a submitted present.
+#[derive(Debug, Default)]
+struct PendingDeferrals {
+    held: RenderDeferrals,
+}
+
+impl PendingDeferrals {
+    /// Hold what the renderer deferred in the frame it just rendered, in
+    /// place of anything held before.
+    const fn rendered(&mut self, deferred: RenderDeferrals) {
+        self.held = deferred;
+    }
+
+    /// The damage lifecycle after the present call
+    /// ([`damage_after_submit`]), with what this frame deferred. A skipped
+    /// frame also drops what it deferred: its damage is retained whole,
+    /// deferred regions included, so nothing it deferred re-arms a frame.
+    fn presented(&mut self, damage: &mut DamageRegion, status: SurfaceFrameStatus) -> bool {
+        let submitted = damage_after_submit(damage, status, &self.held);
+        if !submitted {
+            self.held = RenderDeferrals::default();
+        }
+        submitted
+    }
+
+    /// What the submitted frame deferred, once.
+    fn take(&mut self) -> RenderDeferrals {
+        std::mem::take(&mut self.held)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -559,6 +586,74 @@ mod tests {
             &deferrals
         ));
         assert!(damage.is_empty());
+    }
+
+    /// The render work a frame deferred, as the compositor holds it from
+    /// the render to the render thread's take.
+    fn deferred(region: Rect, never_fits: bool) -> RenderDeferrals {
+        let mut deferrals = RenderDeferrals::default();
+        deferrals.defer(region, never_fits);
+        deferrals
+    }
+
+    /// A submitted frame leaves the region of the work it deferred in the
+    /// damage, and hands what it deferred to the render thread once.
+    #[test]
+    fn a_submitted_frame_hands_its_deferrals_to_the_render_thread_once() {
+        let region = Rect::from_xywh(10.0, 10.0, 40.0, 20.0);
+        let mut both = deferred(region, false);
+        both.defer(Rect::from_xywh(0.0, 100.0, 8.0, 8.0), true);
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(320.0, 240.0));
+        let mut pending = PendingDeferrals::default();
+        pending.rendered(both);
+        assert!(pending.presented(&mut damage, SurfaceFrameStatus::Submitted));
+        assert_eq!(damage.rect(), Some(region));
+        let taken = pending.take();
+        assert_eq!((taken.fitting(), taken.never_fits()), (1, 1));
+        assert_eq!(taken.rearm_region(), Some(region));
+        assert!(pending.take().is_empty(), "taken once");
+    }
+
+    /// A skipped frame keeps its damage whole and hands nothing over: what
+    /// it deferred re-arms no frame, since its retained damage already
+    /// covers the next one.
+    #[test]
+    fn a_skipped_frame_keeps_its_damage_and_hands_over_nothing() {
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(640.0, 480.0));
+        let mut pending = PendingDeferrals::default();
+        pending.rendered(deferred(Rect::from_xywh(10.0, 10.0, 40.0, 20.0), false));
+        assert!(!pending.presented(
+            &mut damage,
+            SurfaceFrameStatus::Skipped(kui_frame::SlotOutcome::SurfaceLost)
+        ));
+        assert_eq!(damage.rect(), Some(Rect::from_xywh(0.0, 0.0, 640.0, 480.0)));
+        assert!(pending.take().is_empty());
+    }
+
+    /// Each frame hands over what it deferred itself: a frame after one
+    /// whose deferral was skipped, or taken, carries none of it.
+    #[test]
+    fn each_frame_hands_over_only_what_it_deferred() {
+        let first = Rect::from_xywh(10.0, 10.0, 40.0, 20.0);
+        let second = Rect::from_xywh(200.0, 100.0, 10.0, 10.0);
+        let mut damage = DamageRegion::new();
+        damage.mark_full(Size::new(320.0, 240.0));
+        let mut pending = PendingDeferrals::default();
+        pending.rendered(deferred(first, false));
+        assert!(!pending.presented(
+            &mut damage,
+            SurfaceFrameStatus::Skipped(kui_frame::SlotOutcome::SurfaceLost)
+        ));
+        pending.rendered(deferred(second, false));
+        assert!(pending.presented(&mut damage, SurfaceFrameStatus::Submitted));
+        assert_eq!(damage.rect(), Some(second));
+        assert_eq!(pending.take().rearm_region(), Some(second));
+        pending.rendered(RenderDeferrals::default());
+        assert!(pending.presented(&mut damage, SurfaceFrameStatus::Submitted));
+        assert!(damage.is_empty(), "the taken deferral re-marks nothing");
+        assert!(pending.take().is_empty());
     }
 
     #[test]
