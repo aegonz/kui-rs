@@ -81,8 +81,9 @@ pub(crate) struct UiThread {
     /// its event receiver and its render-thread join, has dropped, and the
     /// handle reads the thread as ended. Never called when the body
     /// returns. The host's notice asks the event loop to close the window
-    /// (H07 cut 1), and that turn also prunes it. Release builds abort on
-    /// panic, so it runs in unwind builds only.
+    /// (H07 cut 1), and that turn also prunes it. A build with
+    /// `panic = "abort"`, as KUI's own release profile sets, aborts instead,
+    /// so it runs in unwind builds only.
     pub(crate) on_death: Option<Box<dyn FnOnce() + Send>>,
 }
 
