@@ -5,6 +5,7 @@
 //! the frame-loop scenes it builds.
 
 pub mod b1_dense_live;
+pub mod b2_chart_manipulation;
 pub mod rs01_charts_live;
 pub mod rs02_replay;
 pub mod rs03_idle_spinner;
@@ -15,12 +16,13 @@ use std::sync::Arc;
 use crate::scene::{CanaryScene, SceneConfig, SceneId};
 
 /// Scenes with a frame loop that this build registers (RS-05 is a process tier).
-pub const OFFSCREEN_SCENES: [SceneId; 5] = [
+pub const OFFSCREEN_SCENES: [SceneId; 6] = [
     SceneId::Rs01,
     SceneId::Rs02,
     SceneId::Rs03,
     SceneId::Rs07,
     SceneId::B1DenseLive,
+    SceneId::B2ChartManipulation,
 ];
 
 /// Build scene `id` for `config`; `None` for RS-05, which is not a frame loop.
@@ -38,7 +40,10 @@ pub fn build_scene(id: SceneId, config: SceneConfig) -> Option<Arc<dyn CanarySce
         SceneId::Rs07 => Some(Arc::new(rs07_table_100k::Table100kScene::new(config))),
         SceneId::Rs08 => None,
         SceneId::B1DenseLive => Some(Arc::new(b1_dense_live::DenseLiveScene::new(config))),
-        SceneId::B2ChartManipulation | SceneId::B3ReplayGroup | SceneId::B4ScrubSeek => None,
+        SceneId::B2ChartManipulation => Some(Arc::new(
+            b2_chart_manipulation::ChartManipulationScene::new(config),
+        )),
+        SceneId::B3ReplayGroup | SceneId::B4ScrubSeek => None,
     }
 }
 
