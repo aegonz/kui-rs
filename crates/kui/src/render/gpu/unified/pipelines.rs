@@ -774,7 +774,7 @@ fn fs_paint(in: VertexOutput) -> @location(0) vec4<f32> {
     fn registry_with_one_paint_shader() -> (ShaderRegistry, ShaderId) {
         let mut registry = ShaderRegistry::new();
         let id = registry.register(
-            "pw2_solid_color",
+            "solid_color",
             ShaderSource::Wgsl(PAINT_SHADER),
             ShaderSchema::paint().with(UniformField::new("color", UniformKind::Vec4)),
         );
