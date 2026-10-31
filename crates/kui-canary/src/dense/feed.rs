@@ -64,6 +64,9 @@ struct Phase {
 struct PendingSnapshot {
     seq: u64,
     applied: u64,
+    /// The last print issued before this snapshot: prints up to it apply
+    /// before the snapshot, later ones after it.
+    after_print: u64,
     bars: Vec<Candle>,
 }
 
@@ -93,6 +96,7 @@ impl DenseFeed {
             pending: Mutex::new(PendingSnapshot {
                 seq: 0,
                 applied: 0,
+                after_print: 0,
                 bars: Vec::with_capacity(SNAPSHOT_BARS),
             }),
             phase: Mutex::new(Phase {
@@ -155,6 +159,7 @@ impl DenseFeed {
         {
             let mut pending = self.pending.lock();
             pending.seq = seq;
+            pending.after_print = self.prints_issued.load(Ordering::Acquire);
             pending.bars.clear();
             pending
                 .bars
@@ -184,23 +189,34 @@ impl DenseFeed {
         self.targets.notify();
     }
 
-    /// Apply the queued prints and the newest snapshot; how many updates applied.
+    /// Apply the queued prints and the newest snapshot in publish order;
+    /// how many updates applied.
     fn drain_into(&self, model: &mut ChartModelReplica) -> u64 {
         let mut applied = 0;
+        let mut pending = self.pending.lock();
+        let mut snapshot = pending.seq > pending.applied;
         {
             let inbox = self.inbox.lock();
             while let Ok(seq) = inbox.try_recv() {
+                if snapshot && seq > pending.after_print {
+                    Self::apply_snapshot(&mut pending, model);
+                    snapshot = false;
+                    applied += 1;
+                }
                 model.apply_tick(seq);
                 applied += 1;
             }
         }
-        let mut pending = self.pending.lock();
-        if pending.seq > pending.applied {
-            model.replace_tail(&pending.bars);
-            pending.applied = pending.seq;
+        if snapshot {
+            Self::apply_snapshot(&mut pending, model);
             applied += 1;
         }
         applied
+    }
+
+    fn apply_snapshot(pending: &mut PendingSnapshot, model: &mut ChartModelReplica) {
+        model.replace_tail(&pending.bars);
+        pending.applied = pending.seq;
     }
 }
 
@@ -292,6 +308,45 @@ mod tests {
             after.candles[len - 1].time_s,
             before.candles[len - 1].time_s
         );
+    }
+
+    #[test]
+    fn prints_and_snapshots_apply_in_publish_order() {
+        let (feed, counters) = feed();
+        feed.publish_print();
+        feed.publish_snapshot();
+        feed.publish_print();
+        feed.publish_snapshot();
+        feed.publish_print();
+        let (model, _) = feed.sample();
+        let page = |seq| -> Vec<Candle> {
+            (0..SNAPSHOT_BARS)
+                .map(|index| snapshot_candle(seq, index))
+                .collect()
+        };
+        let mut expected = ChartModelReplica::synthetic(&ReplicaWeights::default());
+        expected.apply_tick(1);
+        expected.apply_tick(2);
+        expected.replace_tail(&page(2));
+        expected.apply_tick(3);
+        let len = model.candles.len();
+        assert_eq!(
+            (model.tick_seq, model.last_price),
+            (expected.tick_seq, expected.last_price),
+            "the last print applied after the snapshot it followed"
+        );
+        assert_eq!(
+            model.candles[len - 1],
+            expected.candles[len - 1],
+            "the forming bar"
+        );
+        assert_eq!(
+            model.candles[len - SNAPSHOT_BARS],
+            expected.candles[len - SNAPSHOT_BARS],
+            "the second snapshot replaced the first before either applied"
+        );
+        assert!(model == expected, "the model the publish order describes");
+        assert_eq!(read(&counters.publications_coalesced), 3);
     }
 
     #[test]
