@@ -560,6 +560,39 @@ mod tests {
     }
 
     #[test]
+    fn only_a_seek_rewrites_from_the_deck() {
+        let counters = Arc::new(WorkloadCounters::default());
+        let group = ReplayGroup::new();
+        let deck = Deck::new(0);
+        let source = ReplaySource::new(
+            Arc::clone(&group),
+            Timeframe::Seconds(1),
+            Some(Arc::clone(&deck)),
+            &ReplicaWeights::default(),
+            Arc::clone(&counters),
+        );
+        group.seek_to(RANGE_NS / 4);
+        let (sought, _) = source.sample();
+        let landed = deck.bar(Deck::bar_of(RANGE_NS / 4));
+        assert_eq!(sought.candles[sought.candles.len() - 1], landed);
+        group.play_to(RANGE_NS / 4 + 3 * S);
+        let (played, _) = source.sample();
+        let len = played.candles.len();
+        assert_eq!(
+            (played.candles[len - 3].open, played.candles[len - 1].time_s),
+            (landed.close, landed.time_s + 3),
+            "playback walks three bars on from the seek's newest bar"
+        );
+        assert_eq!(read(&counters.new_bars), 3);
+        group.publish_data();
+        let (unmoved, _) = source.sample();
+        assert!(
+            unmoved == played,
+            "data without a seek or a move leaves the model"
+        );
+    }
+
+    #[test]
     fn skip_quiet_climbs_eight_rungs_and_stops_at_the_stretch_end() {
         let rig = ReplayRig::new(ReplayGroup::new());
         rig.jump_to(1_700 * S - QUIET_LEAD_NS);
