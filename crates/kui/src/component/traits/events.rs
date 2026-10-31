@@ -18,15 +18,23 @@ use crate::layout::Point;
 /// let elapsed = later.duration_since(ts);
 /// ```
 ///
-/// Input from the OS uses [`Self::from_os`] with the OS event time; `now` is
-/// the receive time.
+/// Input from the OS uses [`Self::from_os`] with the OS event time and the
+/// receive time; `now` is the receive time for both.
 #[derive(Debug, Clone, Copy)]
 pub struct EventTimestamp {
-    /// Monotonic time for latency measurement.
+    /// When the input happened, for latency measurement: the OS event time
+    /// the host stamped, or the receive time for input without one it
+    /// could trust.
     ///
     /// This is NOT serializable and NOT stable across process restarts.
     /// Use for measuring durations and detecting double-clicks.
     pub instant: Instant,
+
+    /// When the host's main thread received the input. The frame scheduler
+    /// schedules input on this time, never on `instant`, which precedes it
+    /// by the OS's dispatch delay. Equal to `instant` for input without an
+    /// OS event time.
+    pub received: Instant,
 
     /// Monotonic tick counter for replay and logging.
     ///
@@ -43,7 +51,8 @@ fn next_tick() -> u64 {
 }
 
 impl EventTimestamp {
-    /// Create a new timestamp at the current time.
+    /// Create a new timestamp at the current time, which is both the event
+    /// time and the receive time.
     ///
     /// Each call increments the global tick counter, ensuring unique ticks.
     ///
@@ -55,26 +64,31 @@ impl EventTimestamp {
     pub fn now() -> Self {
         #[cfg(feature = "metrics")]
         kui_frame::timings::timing_epoch();
+        let now = Instant::now();
         Self {
-            instant: Instant::now(),
+            instant: now,
+            received: now,
             tick: next_tick(),
         }
     }
 
-    /// A timestamp at the instant the OS reported for the event, not the
-    /// instant KUI received it. The host's event clock maps
-    /// `NSEvent.timestamp` onto `Instant` and calls this.
+    /// A timestamp at the instant the OS reported for the event, received by
+    /// the main thread at `received`. The host's event clock maps
+    /// `NSEvent.timestamp` onto `Instant` and calls this with the receive
+    /// time it read beside it.
     ///
     /// Each call takes a new tick, as [`Self::now`] does. With the `metrics`
     /// feature an instant before the FrameTimings epoch
     /// ([`kui_frame::timings::timing_epoch`]) is raised to it, so every event
-    /// instant is still at or after the epoch.
+    /// instant is still at or after the epoch. `received` is kept as given:
+    /// it times scheduling, not latency.
     #[inline]
-    pub fn from_os(instant: Instant) -> Self {
+    pub fn from_os(instant: Instant, received: Instant) -> Self {
         #[cfg(feature = "metrics")]
         let instant = instant.max(kui_frame::timings::timing_epoch());
         Self {
             instant,
+            received,
             tick: next_tick(),
         }
     }
@@ -1496,13 +1510,21 @@ mod from_os_tests {
     use super::EventTimestamp;
 
     #[test]
-    fn from_os_keeps_the_os_instant_and_takes_a_new_tick() {
+    fn now_is_both_the_event_time_and_the_receive_time() {
+        let stamped = EventTimestamp::now();
+        assert_eq!(stamped.instant, stamped.received);
+    }
+
+    #[test]
+    fn from_os_keeps_the_os_instant_and_the_receipt_and_takes_a_new_tick() {
         // `now` pins the FrameTimings epoch (metrics), so `base` and
         // everything after it are at or after the epoch.
         let base = EventTimestamp::now();
         let at = base.instant + Duration::from_millis(1);
-        let stamped = EventTimestamp::from_os(at);
+        let received = at + Duration::from_micros(700);
+        let stamped = EventTimestamp::from_os(at, received);
         assert_eq!(stamped.instant, at);
+        assert_eq!(stamped.received, received);
         assert!(
             stamped.tick > base.tick,
             "ticks stay unique and in call order"
@@ -1514,6 +1536,8 @@ mod from_os_tests {
     fn from_os_never_precedes_the_timing_epoch() {
         let epoch = kui_frame::timings::timing_epoch();
         let early = epoch.checked_sub(Duration::from_millis(5)).unwrap_or(epoch);
-        assert_eq!(EventTimestamp::from_os(early).instant, epoch);
+        let stamped = EventTimestamp::from_os(early, early);
+        assert_eq!(stamped.instant, epoch);
+        assert_eq!(stamped.received, early, "the receipt is kept as given");
     }
 }

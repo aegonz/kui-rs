@@ -61,6 +61,7 @@ fn r1_speed_up_receipt_rides_the_current_animation_slot() {
             let slot = u32::try_from(ms * 1_000_000 / 8_333_333).unwrap();
             s.observe(tick(v + T120 * slot));
             s.observe(SchedulerEvent::Input {
+                at: receipt,
                 received: receipt,
                 pointer: true,
             });
@@ -89,6 +90,7 @@ fn r1_speed_up_receipt_rides_the_current_animation_slot() {
         );
         let receipt = begin4 + WORK;
         s.observe(SchedulerEvent::Input {
+            at: receipt,
             received: receipt,
             pointer: true,
         });
@@ -148,6 +150,7 @@ fn registrations_cannot_pull_a_successor_wait_ahead_of_its_latch() {
         let v = Instant::now();
         publish(&mut s, v, 1);
         s.observe(SchedulerEvent::Input {
+            at: v + WORK,
             received: v + WORK,
             pointer: true,
         });
@@ -161,6 +164,7 @@ fn registrations_cannot_pull_a_successor_wait_ahead_of_its_latch() {
         publish(&mut s, v + T120 * 3, 4);
         let report = v + T120 * 3 + Duration::from_millis(2);
         s.observe(SchedulerEvent::Input {
+            at: report,
             received: report,
             pointer: true,
         });
@@ -188,12 +192,14 @@ fn a_parked_registration_cannot_pull_a_late_latching_pointer_ahead_of_its_latch(
     s.observe(tick(v + T120));
     let first = v + T120 + WORK;
     s.observe(SchedulerEvent::Input {
+        at: first,
         received: first,
         pointer: true,
     });
     assert!(matches!(s.step(first), Decision::Produce(_)));
     s.observe(SchedulerEvent::Completed { published: Some(2) });
     s.observe(SchedulerEvent::Input {
+        at: v + T120 + Duration::from_millis(3),
         received: v + T120 + Duration::from_millis(3),
         pointer: true,
     });

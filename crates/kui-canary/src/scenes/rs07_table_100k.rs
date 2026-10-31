@@ -535,8 +535,10 @@ impl Table100kScene {
                 // Stamped on the run's 60 Hz virtual timeline: a tail sample
                 // more than 50 ms after its direct end is dropped, and a debug
                 // frame can take longer than that in real time.
+                let stamped = epoch + frame_elapsed(frame);
                 let timestamp = EventTimestamp {
-                    instant: epoch + frame_elapsed(frame),
+                    instant: stamped,
+                    received: stamped,
                     ..EventTimestamp::now()
                 };
                 let at = grid.center();

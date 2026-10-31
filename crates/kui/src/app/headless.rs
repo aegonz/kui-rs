@@ -34,7 +34,9 @@ use kui_frame::{
     VsyncSource,
 };
 
-use crate::component::{EventOutcome, InputEvent, PointerGestureEvent, PointerSignalEvent};
+use crate::component::{
+    EventOutcome, EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent,
+};
 use crate::damage::FullDamageReason;
 use crate::environment::Environment;
 use crate::event::{WheelSequenceEvent, WindowGeometry};
@@ -421,9 +423,13 @@ impl HeadlessLoop {
     }
 
     /// Hand an input event to the window, as the window task's `Input`
-    /// arm does. Its receipt time is the event's own timestamp: read it
-    /// from the loop's clock ([`Self::now`]), which never precedes the
-    /// FrameTimings epoch, as a window's comes from the wall clock.
+    /// arm does. Its timestamp carries both of its times, as the host's
+    /// event clock stamps them: the scheduler schedules on the receive time
+    /// ([`EventTimestamp::received`]), and the input-latency record measures
+    /// from the event time ([`EventTimestamp::instant`]: the OS event time,
+    /// or the receive time when there is none). Read the receive time from
+    /// the loop's clock ([`Self::now`]); an event time at or before it, and
+    /// never before the FrameTimings epoch, stands for the OS event time.
     pub fn input(&mut self, event: InputEvent) -> EventOutcome {
         let runtime = self.runtime.clone();
         let _runtime = runtime.enter();
@@ -433,7 +439,7 @@ impl HeadlessLoop {
             InputEvent::WindowFocusLost { .. } => self.set_key(false),
             _ => {}
         }
-        let received = event.timestamp().instant;
+        let timestamp = event.timestamp();
         let pointer = matches!(
             event,
             InputEvent::MouseMoved { .. }
@@ -441,7 +447,7 @@ impl HeadlessLoop {
                 | InputEvent::WindowPointerEntered { .. }
         );
         let outcome = self.step.container.handle_input_outcome(event);
-        self.note_input(received, pointer, &outcome);
+        self.note_input(timestamp, pointer, &outcome);
         outcome
     }
 
@@ -450,9 +456,9 @@ impl HeadlessLoop {
         let runtime = self.runtime.clone();
         let _runtime = runtime.enter();
         self.registry.0.resume_reclaim();
-        let received = event.timestamp().instant;
+        let timestamp = event.timestamp();
         let outcome = self.step.container.handle_pointer_signal_input(event);
-        self.note_input(received, true, &outcome);
+        self.note_input(timestamp, true, &outcome);
         outcome
     }
 
@@ -461,9 +467,9 @@ impl HeadlessLoop {
         let runtime = self.runtime.clone();
         let _runtime = runtime.enter();
         self.registry.0.resume_reclaim();
-        let received = event.timestamp().instant;
+        let timestamp = event.timestamp();
         let outcome = self.step.container.handle_pointer_gesture_input(event);
-        self.note_input(received, true, &outcome);
+        self.note_input(timestamp, true, &outcome);
         outcome
     }
 
@@ -472,9 +478,9 @@ impl HeadlessLoop {
         let runtime = self.runtime.clone();
         let _runtime = runtime.enter();
         self.registry.0.resume_reclaim();
-        let received = event.timestamp().instant;
+        let timestamp = event.timestamp();
         let outcome = self.step.container.handle_wheel_sequence_input(event);
-        self.note_input(received, true, &outcome);
+        self.note_input(timestamp, true, &outcome);
         outcome
     }
 
@@ -802,12 +808,16 @@ impl HeadlessLoop {
     }
 
     /// `WindowTask::input` and the `sync_after_input` that follows it.
-    fn note_input(&mut self, received: Instant, pointer: bool, outcome: &EventOutcome) {
+    fn note_input(&mut self, timestamp: EventTimestamp, pointer: bool, outcome: &EventOutcome) {
         let now = self.clock.now();
-        self.scheduler
-            .observe(SchedulerEvent::Input { received, pointer });
+        self.scheduler.observe(SchedulerEvent::Input {
+            at: timestamp.instant,
+            received: timestamp.received,
+            pointer,
+        });
         if needs_frame(outcome) {
-            self.step.note_input(received, now, self.activity.occluded);
+            self.step
+                .note_input(timestamp.instant, now, self.activity.occluded);
         }
         self.step.sync_after_input();
         self.woken = true;
@@ -823,31 +833,31 @@ impl HeadlessLoop {
 
 #[cfg(all(test, feature = "metrics"))]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use kui_frame::ActivityState;
+    use kui_frame::{ActivityState, SchedulerEvent};
 
     use super::{HeadlessConfig, HeadlessLink, HeadlessLoop};
     use crate::app::wake::WakeSlot;
-    use crate::component::{AnyView, RectView};
+    use crate::component::{AnyView, EventOutcome, EventTimestamp, InputEvent, RectView};
     use crate::layout::Size;
+    use crate::metrics::InputSpan;
     use crate::style::Color;
 
-    /// Covering the window drops the input it consumed before, as the
-    /// window task's `Occluded` arm does: the span must not reach the frame
-    /// that shows the window again, whose latency would then include the
-    /// time the window was covered.
-    #[test]
-    fn occlusion_drops_the_consumed_input_span() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("test runtime");
+            .expect("test runtime")
+    }
+
+    /// A white window whose clock starts after the FrameTimings epoch.
+    fn white_window(runtime: &tokio::runtime::Runtime) -> HeadlessLoop {
         let start = {
             let _ = kui_frame::timings::timing_epoch();
             Instant::now()
         };
-        let mut frame_loop = HeadlessLoop::new(
+        HeadlessLoop::new(
             HeadlessConfig {
                 size: Size::new(400.0, 300.0),
                 link: HeadlessLink::DEFAULT,
@@ -858,7 +868,98 @@ mod tests {
                 text_measurer: None,
             },
             Box::new(|| -> Box<dyn AnyView> { Box::new(RectView::filled(Color::WHITE)) }),
+        )
+    }
+
+    /// A pointer event the OS saw 3 ms before the main thread received it
+    /// reaches the scheduler through `input` as its receipt, as the window
+    /// task's `Input` arm passes it.
+    #[test]
+    fn input_is_scheduled_on_its_receipt() {
+        let runtime = test_runtime();
+        let mut frame_loop = white_window(&runtime);
+        frame_loop.pump(|_| {});
+        frame_loop.advance(Duration::from_millis(50));
+        let received = frame_loop.now();
+        let at = received - Duration::from_millis(3);
+        // A scheduler fed only the receipt, and one fed the OS time as the
+        // receipt, from the window's state before the input.
+        let mut by_receipt = frame_loop.scheduler.clone();
+        by_receipt.observe(SchedulerEvent::Input {
+            at: received,
+            received,
+            pointer: true,
+        });
+        let mut by_os_time = frame_loop.scheduler.clone();
+        by_os_time.observe(SchedulerEvent::Input {
+            at,
+            received: at,
+            pointer: true,
+        });
+        frame_loop.input(InputEvent::MouseLeft {
+            timestamp: EventTimestamp {
+                instant: at,
+                received,
+                tick: 0,
+            },
+        });
+        let scheduled = format!("{:?}", frame_loop.scheduler);
+        assert_eq!(scheduled, format!("{by_receipt:?}"));
+        assert_ne!(
+            scheduled,
+            format!("{by_os_time:?}"),
+            "the OS time would change the scheduler's state"
         );
+    }
+
+    /// Input that asks for a frame, seen by the OS 3 ms before the main
+    /// thread received it: `note_input`, the window task's `input` mirror,
+    /// schedules it on its receipt and adds its OS time to the frame's
+    /// input-latency span.
+    #[test]
+    fn input_is_scheduled_on_its_receipt_and_measured_from_its_os_time() {
+        let runtime = test_runtime();
+        let mut frame_loop = white_window(&runtime);
+        frame_loop.pump(|_| {});
+        frame_loop.advance(Duration::from_millis(50));
+        let received = frame_loop.now();
+        let at = received - Duration::from_millis(3);
+        let mut by_receipt = frame_loop.scheduler.clone();
+        by_receipt.observe(SchedulerEvent::Input {
+            at: received,
+            received,
+            pointer: true,
+        });
+        frame_loop.note_input(
+            EventTimestamp {
+                instant: at,
+                received,
+                tick: 0,
+            },
+            true,
+            &EventOutcome::redraw(),
+        );
+        assert_eq!(
+            format!("{:?}", frame_loop.scheduler),
+            format!("{by_receipt:?}"),
+            "scheduled on the receipt"
+        );
+        let mut measured = InputSpan::default();
+        measured.note(at, received);
+        assert_eq!(
+            frame_loop.step.pending_input, measured,
+            "measured from the OS time"
+        );
+    }
+
+    /// Covering the window drops the input it consumed before, as the
+    /// window task's `Occluded` arm does: the span must not reach the frame
+    /// that shows the window again, whose latency would then include the
+    /// time the window was covered.
+    #[test]
+    fn occlusion_drops_the_consumed_input_span() {
+        let runtime = test_runtime();
+        let mut frame_loop = white_window(&runtime);
         frame_loop.pump(|_| {});
         // An input that asked for a frame, consumed while the window shows.
         let now = frame_loop.now();

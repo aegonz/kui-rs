@@ -427,6 +427,7 @@ impl LatchRig {
 fn timestamp_after(base: EventTimestamp, millis: u64) -> EventTimestamp {
     EventTimestamp {
         instant: base.instant + Duration::from_millis(millis),
+        received: base.instant + Duration::from_millis(millis),
         tick: base.tick + millis,
     }
 }

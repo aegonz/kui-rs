@@ -58,7 +58,7 @@ use winit::window::Window;
 
 use wgpu::PresentMode;
 
-use crate::component::InputEvent;
+use crate::component::{EventTimestamp, InputEvent};
 use crate::damage::FullDamageReason;
 use crate::event::{
     AppCommandTx, CoalescedWindowEventDrain, TryRecvError, WindowEvent, WindowEventRx,
@@ -1174,15 +1174,21 @@ impl WindowTask {
         });
     }
 
-    /// An input event whose event time is `received`: the OS event time the
-    /// host stamped, or the receive time when it had none it could trust.
-    /// Every input informs the scheduler (the input rule needs pointer
-    /// timing); only one that needs a frame forces the next step to render.
-    fn input(&mut self, received: Instant, pointer: bool, needs_frame: bool, now: Instant) {
-        self.scheduler
-            .observe(SchedulerEvent::Input { received, pointer });
+    /// An input event stamped `timestamp`. The scheduler schedules it on its
+    /// receive time; its event time (the OS event time the host stamped, or
+    /// the receive time when it had none it could trust) feeds only the
+    /// input-latency record. Every input informs the scheduler (the input
+    /// rule needs pointer timing); only one that needs a frame forces the
+    /// next step to render.
+    fn input(&mut self, timestamp: EventTimestamp, pointer: bool, needs_frame: bool, now: Instant) {
+        self.scheduler.observe(SchedulerEvent::Input {
+            at: timestamp.instant,
+            received: timestamp.received,
+            pointer,
+        });
         if needs_frame {
-            self.step.note_input(received, now, self.activity.occluded);
+            self.step
+                .note_input(timestamp.instant, now, self.activity.occluded);
             self.note_demand(now);
         }
     }
@@ -1261,7 +1267,7 @@ impl WindowTask {
                     InputEvent::WindowFocusLost { .. } => self.set_key(false),
                     _ => {}
                 }
-                let received = input.timestamp().instant;
+                let timestamp = input.timestamp();
                 let pointer = matches!(
                     input,
                     InputEvent::MouseMoved { .. }
@@ -1269,7 +1275,7 @@ impl WindowTask {
                         | InputEvent::WindowPointerEntered { .. }
                 );
                 let outcome = self.step.container.handle_input_outcome(input.clone());
-                self.input(received, pointer, needs_frame(&outcome), now);
+                self.input(timestamp, pointer, needs_frame(&outcome), now);
                 self.step.sync_after_input();
             }
             WindowEvent::PointerSignal(ref signal) => {
@@ -1277,7 +1283,7 @@ impl WindowTask {
                     .step
                     .container
                     .handle_pointer_signal_input(signal.clone());
-                self.input(signal.timestamp().instant, true, needs_frame(&outcome), now);
+                self.input(signal.timestamp(), true, needs_frame(&outcome), now);
                 self.step.sync_after_input();
             }
             WindowEvent::PointerGesture(ref gesture) => {
@@ -1285,12 +1291,7 @@ impl WindowTask {
                     .step
                     .container
                     .handle_pointer_gesture_input(gesture.clone());
-                self.input(
-                    gesture.timestamp().instant,
-                    true,
-                    needs_frame(&outcome),
-                    now,
-                );
+                self.input(gesture.timestamp(), true, needs_frame(&outcome), now);
                 self.step.sync_after_input();
             }
             WindowEvent::WheelSequence(ref sequence) => {
@@ -1298,12 +1299,7 @@ impl WindowTask {
                     .step
                     .container
                     .handle_wheel_sequence_input(sequence.clone());
-                self.input(
-                    sequence.timestamp().instant,
-                    true,
-                    needs_frame(&outcome),
-                    now,
-                );
+                self.input(sequence.timestamp(), true, needs_frame(&outcome), now);
                 self.step.sync_after_input();
             }
             // Accessibility requests stay a data-plane event, not device input.

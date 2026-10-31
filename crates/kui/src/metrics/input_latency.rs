@@ -5,7 +5,8 @@
 //! Input stamps are the `EventTimestamp::instant` the event carries: the OS
 //! event time the host stamped, or the receive time for input without one
 //! the host could trust (a focus change, a file drop, injected input, any
-//! platform but macOS).
+//! platform but macOS). The receive time of an OS-stamped event
+//! (`EventTimestamp::received`) schedules its frame and is not recorded.
 //! Events coalesced away in the per-window queue
 //! (`QueueCoalesceKey::PointerMove`) never reach the window task, so the
 //! *oldest consumed* input is the oldest event the task processed.
@@ -21,17 +22,17 @@ use super::latency_histogram::{FrameLatencyHistogram, latency_bucket_index};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputSpan {
     count: u32,
-    oldest_received: Option<Instant>,
-    newest_received: Option<Instant>,
+    oldest_at: Option<Instant>,
+    newest_at: Option<Instant>,
     newest_dequeued: Option<Instant>,
 }
 
 impl InputSpan {
-    /// Note one consumed input: its event time `received` (the OS event
-    /// time, or the receive time; see the module doc), and the
-    /// instant the window task `dequeued` it.
+    /// Note one consumed input: its event time `at` (the OS event time, or
+    /// the receive time; see the module doc), and the instant the window
+    /// task `dequeued` it.
     ///
-    /// `received` must not precede [`timing_epoch`]. [`stamp_ns`] clamps an
+    /// `at` must not precede [`timing_epoch`]. [`stamp_ns`] clamps an
     /// earlier instant to stamp 1, so its latency would be measured from the
     /// epoch instead of from the event: too low by the event-to-epoch gap,
     /// and kept in the cumulative histograms for good. An event time equal
@@ -41,21 +42,18 @@ impl InputSpan {
     /// `EventTimestamp::now` pins the epoch before it reads the clock and
     /// `EventTimestamp::from_os` raises an earlier OS event time to it, so
     /// every one qualifies by construction. Debug builds assert it.
-    pub fn note(&mut self, received: Instant, dequeued: Instant) {
+    pub fn note(&mut self, at: Instant, dequeued: Instant) {
         debug_assert!(
-            received >= timing_epoch(),
+            at >= timing_epoch(),
             "input received before the timing epoch would record a latency too low \
              by the event-to-epoch gap: EventTimestamp::now must pin the timing \
              epoch before it reads the clock, and EventTimestamp::from_os must \
              raise an earlier instant to it"
         );
         self.count = self.count.saturating_add(1);
-        self.oldest_received = Some(
-            self.oldest_received
-                .map_or(received, |oldest| oldest.min(received)),
-        );
-        if self.newest_received.is_none_or(|newest| received >= newest) {
-            self.newest_received = Some(received);
+        self.oldest_at = Some(self.oldest_at.map_or(at, |oldest| oldest.min(at)));
+        if self.newest_at.is_none_or(|newest| at >= newest) {
+            self.newest_at = Some(at);
             self.newest_dequeued = Some(dequeued);
         }
     }
@@ -79,8 +77,8 @@ impl InputSpan {
     /// Write the span onto a frame's record.
     pub fn apply_to(self, frame: &mut FrameTimings) {
         frame.input_count = self.count;
-        frame.input_oldest_ns = self.oldest_received.map_or(0, stamp_ns);
-        frame.input_newest_ns = self.newest_received.map_or(0, stamp_ns);
+        frame.input_oldest_ns = self.oldest_at.map_or(0, stamp_ns);
+        frame.input_newest_ns = self.newest_at.map_or(0, stamp_ns);
         frame.input_newest_dequeued_ns = self.newest_dequeued.map_or(0, stamp_ns);
     }
 }

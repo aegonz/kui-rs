@@ -283,6 +283,7 @@ fn wheel_tail(
 fn timestamp_after(base: EventTimestamp, millis: u64) -> EventTimestamp {
     EventTimestamp {
         instant: base.instant + Duration::from_millis(millis),
+        received: base.instant + Duration::from_millis(millis),
         tick: base.tick + millis,
     }
 }
@@ -1479,6 +1480,7 @@ fn mounted_trackpad_cancel_recovers_rubber_band_without_momentum() {
             y: 16.0,
             timestamp: EventTimestamp {
                 instant: start.instant + Duration::from_millis(16),
+                received: start.instant + Duration::from_millis(16),
                 tick: start.tick + 1,
             },
         },
@@ -1492,6 +1494,7 @@ fn mounted_trackpad_cancel_recovers_rubber_band_without_momentum() {
             y: 16.0,
             timestamp: EventTimestamp {
                 instant: start.instant + Duration::from_millis(32),
+                received: start.instant + Duration::from_millis(32),
                 tick: start.tick + 2,
             },
         },
@@ -1520,6 +1523,7 @@ fn momentum_value_ticks_advance_without_recomposing_the_root_factory() {
     let start = std::time::Instant::now();
     let timestamp_at = |elapsed_ms: u64| EventTimestamp {
         instant: start + Duration::from_millis(elapsed_ms),
+        received: start + Duration::from_millis(elapsed_ms),
         tick: elapsed_ms,
     };
     let update_at = |delta_y: f32, elapsed_ms: u64| PointerGestureEvent::PanZoomUpdate {

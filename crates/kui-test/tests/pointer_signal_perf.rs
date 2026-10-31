@@ -213,6 +213,7 @@ fn wheel_sequence_momentum_updates_do_not_allocate_or_clone_the_path() {
     let epoch = Instant::now();
     let timestamp_at = |elapsed_ms: u64| EventTimestamp {
         instant: epoch + Duration::from_millis(elapsed_ms),
+        received: epoch + Duration::from_millis(elapsed_ms),
         tick: elapsed_ms,
     };
     let id = WheelSequenceId(1);

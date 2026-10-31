@@ -8,7 +8,9 @@
 //! and maps `NSEvent.timestamp` (seconds since boot, on
 //! `CACurrentMediaTime`'s clock) onto `Instant` through kui-frame's
 //! `HostClock`. Anything it cannot trust falls back to the receive time, and
-//! both cases are counted (`crate::metrics::input_stamp_counts`).
+//! both cases are counted (`crate::metrics::input_stamp_counts`). Every
+//! stamp also carries the receive time (`EventTimestamp::received`), on
+//! which the frame scheduler schedules the input.
 //!
 //! winit queues a handler for later when the handler is already running (a
 //! re-entrant dispatch); the current event can then be a newer one of the
@@ -160,7 +162,8 @@ impl EventClock {
         // Never before the previous stamp: event order and time order agree.
         let at = self.last.map_or(at, |last| at.max(last));
         self.last = Some(at);
-        EventTimestamp::from_os(at)
+        // The receipt rides along: the frame scheduler schedules on it.
+        EventTimestamp::from_os(at, received)
     }
 
     #[cfg(target_os = "macos")]
@@ -250,6 +253,7 @@ mod tests {
             EventClock::new()
                 .stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| os_at);
         assert_eq!(stamp.instant, os_at);
+        assert_eq!(stamp.received, received, "the receipt rides along");
     }
 
     #[test]
@@ -272,6 +276,7 @@ mod tests {
             unreachable!("no event, no mapping")
         });
         assert_eq!(stamp.instant, received);
+        assert_eq!(stamp.received, received);
     }
 
     #[test]
@@ -339,6 +344,7 @@ mod tests {
             second.instant, first.instant,
             "event order and time order agree"
         );
+        assert_eq!(second.received, received, "the receipt is not raised");
         assert!(second.tick > first.tick);
     }
 

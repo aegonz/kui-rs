@@ -458,6 +458,7 @@ impl Host {
             self.pending_pointer.push((self.pointer_id, at));
             self.pointer_id += 1;
             self.sched.observe(SchedulerEvent::Input {
+                at,
                 received: at,
                 pointer: true,
             });
@@ -1015,6 +1016,7 @@ fn admission_trace(
         if !pointer_delivered && pointer <= now {
             pointer_delivered = true;
             sched.observe(SchedulerEvent::Input {
+                at: pointer,
                 received: pointer,
                 pointer: true,
             });

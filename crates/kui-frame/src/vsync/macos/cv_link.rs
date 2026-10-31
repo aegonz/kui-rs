@@ -1732,6 +1732,7 @@ mod tests {
         scheduler.observe(SchedulerEvent::Link(tick));
         let now = base + Duration::from_nanos(now_ns);
         scheduler.observe(SchedulerEvent::Input {
+            at: now,
             received: now,
             pointer: false,
         });
@@ -2705,6 +2706,7 @@ mod tests {
         let last = moved + period_120 * 3;
         let now = last + Duration::from_micros(100);
         scheduler.observe(SchedulerEvent::Input {
+            at: now,
             received: now,
             pointer: false,
         });
@@ -2769,6 +2771,7 @@ mod tests {
         let last = moved + PERIOD_240_HZ * 3;
         let now = last + Duration::from_micros(100);
         scheduler.observe(SchedulerEvent::Input {
+            at: now,
             received: now,
             pointer: false,
         });

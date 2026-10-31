@@ -20,6 +20,7 @@ fn cancelled_trackpad_gesture_never_launches_momentum() {
         y: 10.0,
         timestamp: EventTimestamp {
             instant: start,
+            received: start,
             tick: 0,
         },
     };
@@ -32,6 +33,7 @@ fn cancelled_trackpad_gesture_never_launches_momentum() {
             y: 10.0,
             timestamp: EventTimestamp {
                 instant: start + Duration::from_millis(i * 16),
+                received: start + Duration::from_millis(i * 16),
                 tick: i,
             },
         };
@@ -43,6 +45,7 @@ fn cancelled_trackpad_gesture_never_launches_momentum() {
         y: 10.0,
         timestamp: EventTimestamp {
             instant: start + Duration::from_millis(96),
+            received: start + Duration::from_millis(96),
             tick: 96,
         },
     };
@@ -125,6 +128,7 @@ fn momentum_grab_to_stop_cancels_decay() {
         y: 10.0,
         timestamp: EventTimestamp {
             instant: start + Duration::from_millis(120),
+            received: start + Duration::from_millis(120),
             tick: 120,
         },
     };
