@@ -22,10 +22,16 @@ pub(crate) struct RenderDeferrals {
 
 impl RenderDeferrals {
     /// Note one piece of deferred work that would draw `region`.
+    ///
+    /// Fitting work whose region the window's damage cannot hold re-arms
+    /// nothing: it is neither counted nor added to the region. The damage
+    /// drops such a region, so re-arming it would cost a frame that draws
+    /// nothing, and a union with it would widen the region of the other
+    /// work, or make it one the damage drops too.
     pub(crate) fn defer(&mut self, region: Rect, never_fits: bool) {
         if never_fits {
             self.never_fits = self.never_fits.saturating_add(1);
-        } else {
+        } else if damage_can_hold(region) {
             self.fitting = self.fitting.saturating_add(1);
             self.region = Some(self.region.map_or(region, |held| held.union(&region)));
         }
@@ -51,6 +57,17 @@ impl RenderDeferrals {
     pub(crate) const fn is_empty(&self) -> bool {
         self.fitting == 0 && self.never_fits == 0
     }
+}
+
+/// Whether the window's damage can hold `region`: a finite extent with
+/// area, the rects `DamageRegion::mark_rect` keeps.
+fn damage_can_hold(region: Rect) -> bool {
+    region.left().is_finite()
+        && region.top().is_finite()
+        && region.width().is_finite()
+        && region.height().is_finite()
+        && region.width() > 0.0
+        && region.height() > 0.0
 }
 
 #[cfg(test)]
@@ -92,5 +109,40 @@ mod tests {
             Some(Rect::from_xywh(50.0, 50.0, 4.0, 4.0)),
             "only the fitting work's region is re-marked"
         );
+    }
+
+    /// Fitting work whose region the window's damage cannot hold (no area,
+    /// or an extent that is not finite) re-arms nothing, and leaves the
+    /// region of the other fitting work as it is.
+    #[test]
+    fn a_region_the_damage_cannot_hold_rearms_nothing() {
+        let held = Rect::from_xywh(10.0, 10.0, 20.0, 20.0);
+        let mut deferrals = RenderDeferrals::default();
+        deferrals.defer(held, false);
+        // Each fails one condition the damage puts on a rect.
+        for region in [
+            Rect::from_xywh(0.0, 0.0, 0.0, 10.0),
+            Rect::from_xywh(0.0, 0.0, 10.0, 0.0),
+            Rect::from_xywh(5.0, 5.0, -3.0, 4.0),
+            Rect::from_xywh(f32::NAN, 0.0, 10.0, 10.0),
+            Rect::from_xywh(0.0, f32::NEG_INFINITY, 10.0, 10.0),
+            Rect::from_xywh(0.0, 0.0, f32::INFINITY, 10.0),
+            Rect::from_xywh(0.0, 0.0, 10.0, f32::INFINITY),
+        ] {
+            deferrals.defer(region, false);
+        }
+        assert_eq!(deferrals.fitting(), 1);
+        assert_eq!(deferrals.rearm_region(), Some(held));
+    }
+
+    /// Alone, such work defers nothing: no region, no count, so the render
+    /// thread signals no frame that would draw nothing.
+    #[test]
+    fn work_that_would_draw_nothing_defers_nothing() {
+        let mut deferrals = RenderDeferrals::default();
+        deferrals.defer(Rect::from_xywh(40.0, 40.0, 0.0, 10.0), false);
+        assert_eq!(deferrals.fitting(), 0);
+        assert_eq!(deferrals.rearm_region(), None);
+        assert!(deferrals.is_empty());
     }
 }
