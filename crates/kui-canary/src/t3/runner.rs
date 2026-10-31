@@ -284,7 +284,11 @@ fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<CheckedRe
         | T3Script::TabCycle
         | T3Script::LiveResize
         | T3Script::TwoWindows
-        | T3Script::DenseLive => return Ok(CheckedRegions(regions)),
+        | T3Script::DenseLive
+        | T3Script::ChartCrosshair { .. }
+        | T3Script::ChartGestures
+        | T3Script::ReplayGroup
+        | T3Script::ScrubSeek { .. } => return Ok(CheckedRegions(regions)),
     };
     ensure!(
         region.is_some(),
@@ -709,7 +713,11 @@ fn run_script(script: T3Script, injector: WindowInjector, regions: Regions, stop
         | T3Script::SparseFeedSoak { .. }
         | T3Script::TabCycle
         | T3Script::TwoWindows
-        | T3Script::DenseLive => {}
+        | T3Script::DenseLive
+        | T3Script::ChartCrosshair { .. }
+        | T3Script::ChartGestures
+        | T3Script::ReplayGroup
+        | T3Script::ScrubSeek { .. } => {}
     }
 }
 

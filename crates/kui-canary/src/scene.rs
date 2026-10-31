@@ -47,11 +47,17 @@ pub enum SceneId {
     Rs08,
     /// B1 `tui_dense_live` (W1): six dense live charts under zoom and feed sweeps.
     B1DenseLive,
+    /// B2 `tui_chart_manipulation` (W2): B1 under crosshair, pan, pinch, axis drag and backfill.
+    B2ChartManipulation,
+    /// B3 `tui_replay_group` (W3): a four-chart replay group from 1x to 1024x.
+    B3ReplayGroup,
+    /// B4 `tui_scrub_seek` (W4): scrub drags over 100k-bar decks, commits and landings.
+    B4ScrubSeek,
 }
 
 impl SceneId {
     /// All scenes in order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Rs01,
         Self::Rs02,
         Self::Rs03,
@@ -61,6 +67,9 @@ impl SceneId {
         Self::Rs07,
         Self::Rs08,
         Self::B1DenseLive,
+        Self::B2ChartManipulation,
+        Self::B3ReplayGroup,
+        Self::B4ScrubSeek,
     ];
 
     /// The spec name (`kui-120hz-frame-budget.md` §5.3).
@@ -75,6 +84,9 @@ impl SceneId {
             Self::Rs07 => "canary_table_100k",
             Self::Rs08 => "canary_two_windows",
             Self::B1DenseLive => "tui_dense_live",
+            Self::B2ChartManipulation => "tui_chart_manipulation",
+            Self::B3ReplayGroup => "tui_replay_group",
+            Self::B4ScrubSeek => "tui_scrub_seek",
         }
     }
 
@@ -90,6 +102,9 @@ impl SceneId {
             Self::Rs07 => "RS-07",
             Self::Rs08 => "RS-08",
             Self::B1DenseLive => "B1",
+            Self::B2ChartManipulation => "B2",
+            Self::B3ReplayGroup => "B3",
+            Self::B4ScrubSeek => "B4",
         }
     }
 
@@ -105,6 +120,9 @@ impl SceneId {
             Self::Rs07 => "rs07",
             Self::Rs08 => "rs08",
             Self::B1DenseLive => "b1",
+            Self::B2ChartManipulation => "b2",
+            Self::B3ReplayGroup => "b3",
+            Self::B4ScrubSeek => "b4",
         }
     }
 
@@ -172,6 +190,36 @@ pub enum FrameClass {
     Zoom2000,
     /// A frame that applied a 500-bar snapshot replacement.
     SnapshotReplace,
+    /// B2 crosshair frames at 1000 Hz (several moves per frame).
+    CrosshairBurst,
+    /// B2 trackpad pan frames.
+    Pan,
+    /// B2 frames of the pan's momentum tail.
+    PanMomentum,
+    /// B2 pinch-zoom frames.
+    Pinch,
+    /// B2 price-axis drag frames.
+    AxisDrag,
+    /// The B2 frame that lands six 500-bar backfill pages.
+    BackfillLanding,
+    /// B3 playback at 1x.
+    #[serde(rename = "replay_1x")]
+    Replay1x,
+    /// B3 playback at 16x.
+    #[serde(rename = "replay_16x")]
+    Replay16x,
+    /// B3 playback at 64x.
+    #[serde(rename = "replay_64x")]
+    Replay64x,
+    /// B3 playback at 1024x.
+    #[serde(rename = "replay_1024x")]
+    Replay1024x,
+    /// B3 skip-quiet playback.
+    SkipQuiet,
+    /// B4 frames of a scrub drag's preview.
+    SeekPreview,
+    /// A B4 frame in which an acquisition result landed.
+    SeekLanding,
 }
 
 impl FrameClass {
@@ -202,6 +250,19 @@ impl FrameClass {
             Self::Zoom500 => "zoom_500",
             Self::Zoom2000 => "zoom_2000",
             Self::SnapshotReplace => "snapshot_replace",
+            Self::CrosshairBurst => "crosshair_burst",
+            Self::Pan => "pan",
+            Self::PanMomentum => "pan_momentum",
+            Self::Pinch => "pinch",
+            Self::AxisDrag => "axis_drag",
+            Self::BackfillLanding => "backfill_landing",
+            Self::Replay1x => "replay_1x",
+            Self::Replay16x => "replay_16x",
+            Self::Replay64x => "replay_64x",
+            Self::Replay1024x => "replay_1024x",
+            Self::SkipQuiet => "skip_quiet",
+            Self::SeekPreview => "seek_preview",
+            Self::SeekLanding => "seek_landing",
         }
     }
 }
@@ -266,11 +327,25 @@ pub enum T3Script {
     TwoWindows,
     /// B1, its nine zoom and load phases at 6 s each; no pointer.
     DenseLive,
+    /// B2, AT-02 across six charts at `hz` pointer rate.
+    ChartCrosshair {
+        /// Pointer injection rate.
+        hz: u32,
+    },
+    /// B2's gesture cycle at 120 Hz: pan, momentum, pinch, axis drag, backfill.
+    ChartGestures,
+    /// B3, AT-03: 30 s each at 1x, 16x, 64x and 1024x, then skip-quiet, under bursts.
+    ReplayGroup,
+    /// B4: 1 s and 5 s scrub drags at `hz`, each committed.
+    ScrubSeek {
+        /// Pointer injection rate.
+        hz: u32,
+    },
 }
 
 impl T3Script {
     /// Every T3 scenario, in catalogue order.
-    pub const CATALOG: [Self; 19] = [
+    pub const CATALOG: [Self; 25] = [
         Self::LiveTicks,
         Self::Crosshair { hz: 120 },
         Self::Crosshair { hz: 1000 },
@@ -290,6 +365,12 @@ impl T3Script {
         Self::TableUpserts,
         Self::TwoWindows,
         Self::DenseLive,
+        Self::ChartCrosshair { hz: 120 },
+        Self::ChartCrosshair { hz: 1000 },
+        Self::ChartGestures,
+        Self::ReplayGroup,
+        Self::ScrubSeek { hz: 120 },
+        Self::ScrubSeek { hz: 1000 },
     ];
 
     /// The CLI label, e.g. `crosshair_1000` or `replay_16x`.
@@ -310,6 +391,10 @@ impl T3Script {
             Self::TableUpserts => "table_upserts".to_owned(),
             Self::TwoWindows => "two_windows".to_owned(),
             Self::DenseLive => "dense_live".to_owned(),
+            Self::ChartCrosshair { hz } => format!("chart_crosshair_{hz}"),
+            Self::ChartGestures => "chart_gestures".to_owned(),
+            Self::ReplayGroup => "replay_group".to_owned(),
+            Self::ScrubSeek { hz } => format!("scrub_seek_{hz}"),
         }
     }
 
@@ -335,6 +420,9 @@ impl T3Script {
             Self::TableWheel | Self::TableThumbDrag | Self::TableUpserts => SceneId::Rs07,
             Self::TwoWindows => SceneId::Rs08,
             Self::DenseLive => SceneId::B1DenseLive,
+            Self::ChartCrosshair { .. } | Self::ChartGestures => SceneId::B2ChartManipulation,
+            Self::ReplayGroup => SceneId::B3ReplayGroup,
+            Self::ScrubSeek { .. } => SceneId::B4ScrubSeek,
         }
     }
 
@@ -353,6 +441,17 @@ impl T3Script {
             Self::TableWheel => FrameClass::Wheel,
             Self::TableThumbDrag => FrameClass::ThumbDrag,
             Self::TableUpserts => FrameClass::Upsert,
+            // A T3 report's class matches the T1 class of the same pointer rate.
+            Self::ChartCrosshair { hz } => {
+                if hz > 120 {
+                    FrameClass::CrosshairBurst
+                } else {
+                    FrameClass::Crosshair
+                }
+            }
+            Self::ChartGestures => FrameClass::Pan,
+            Self::ReplayGroup => FrameClass::Replay,
+            Self::ScrubSeek { .. } => FrameClass::SeekPreview,
         }
     }
 
@@ -364,7 +463,10 @@ impl T3Script {
             | Self::Replay { .. }
             | Self::StaticIdle
             | Self::TwoWindows
-            | Self::DenseLive => Duration::from_mins(1),
+            | Self::DenseLive
+            | Self::ChartCrosshair { .. }
+            | Self::ChartGestures
+            | Self::ScrubSeek { .. } => Duration::from_mins(1),
             Self::Spinner | Self::LiveResize | Self::TableWheel => Duration::from_secs(10),
             Self::InactivePulseCaret => Duration::from_secs(30),
             Self::SparseFeedSoak { .. } => Duration::from_hours(1),
@@ -372,6 +474,7 @@ impl T3Script {
             Self::TabCycle => Duration::from_secs(40),
             Self::TableThumbDrag => Duration::from_secs(5),
             Self::TableUpserts => Duration::from_secs(20),
+            Self::ReplayGroup => Duration::from_secs(150),
         }
     }
 }
@@ -510,6 +613,10 @@ pub trait CanaryScene: Scene {
     fn drag_track(&self) -> Option<Rect> {
         None
     }
+    /// Logical bounds of the chart gesture scripts target, recorded in `after_warmup`.
+    fn gesture_target(&self) -> Option<Rect> {
+        None
+    }
     /// `kui_frame::timings::stamp_ns` of every feed publish (HOST-15 park detection).
     fn feed_publish_stamps(&self) -> Vec<u64> {
         Vec::new()
@@ -594,5 +701,115 @@ mod tests {
         assert_eq!(script.scene(), SceneId::B1DenseLive);
         assert_eq!(script.class(), FrameClass::LiveTick);
         assert_eq!(script.default_duration(), Duration::from_mins(1));
+    }
+
+    #[test]
+    fn b2_to_b4_have_their_workload_names_and_codes() {
+        for (id, code, short, name, tag) in [
+            (
+                SceneId::B2ChartManipulation,
+                "B2",
+                "b2",
+                "tui_chart_manipulation",
+                "b2_chart_manipulation",
+            ),
+            (
+                SceneId::B3ReplayGroup,
+                "B3",
+                "b3",
+                "tui_replay_group",
+                "b3_replay_group",
+            ),
+            (
+                SceneId::B4ScrubSeek,
+                "B4",
+                "b4",
+                "tui_scrub_seek",
+                "b4_scrub_seek",
+            ),
+        ] {
+            assert_eq!(SceneId::parse(code), Some(id));
+            assert_eq!(SceneId::parse(name), Some(id));
+            assert_eq!(id.code(), code);
+            assert_eq!(id.short(), short);
+            assert_eq!(id.name(), name);
+            assert_eq!(serde_json::to_value(id).expect("serialize"), tag);
+        }
+    }
+
+    #[test]
+    fn b2_to_b4_classes_are_named() {
+        for (class, name) in [
+            (FrameClass::CrosshairBurst, "crosshair_burst"),
+            (FrameClass::Pan, "pan"),
+            (FrameClass::PanMomentum, "pan_momentum"),
+            (FrameClass::Pinch, "pinch"),
+            (FrameClass::AxisDrag, "axis_drag"),
+            (FrameClass::BackfillLanding, "backfill_landing"),
+            (FrameClass::Replay1x, "replay_1x"),
+            (FrameClass::Replay16x, "replay_16x"),
+            (FrameClass::Replay64x, "replay_64x"),
+            (FrameClass::Replay1024x, "replay_1024x"),
+            (FrameClass::SkipQuiet, "skip_quiet"),
+            (FrameClass::SeekPreview, "seek_preview"),
+            (FrameClass::SeekLanding, "seek_landing"),
+        ] {
+            assert_eq!(class.name(), name);
+            assert_eq!(serde_json::to_value(class).expect("serialize"), name);
+        }
+    }
+
+    #[test]
+    fn b2_to_b4_scripts_target_their_scenes() {
+        for (script, label, scene, class, seconds) in [
+            (
+                T3Script::ChartCrosshair { hz: 120 },
+                "chart_crosshair_120",
+                SceneId::B2ChartManipulation,
+                FrameClass::Crosshair,
+                60,
+            ),
+            (
+                T3Script::ChartCrosshair { hz: 1000 },
+                "chart_crosshair_1000",
+                SceneId::B2ChartManipulation,
+                FrameClass::CrosshairBurst,
+                60,
+            ),
+            (
+                T3Script::ChartGestures,
+                "chart_gestures",
+                SceneId::B2ChartManipulation,
+                FrameClass::Pan,
+                60,
+            ),
+            (
+                T3Script::ReplayGroup,
+                "replay_group",
+                SceneId::B3ReplayGroup,
+                FrameClass::Replay,
+                150,
+            ),
+            (
+                T3Script::ScrubSeek { hz: 120 },
+                "scrub_seek_120",
+                SceneId::B4ScrubSeek,
+                FrameClass::SeekPreview,
+                60,
+            ),
+            (
+                T3Script::ScrubSeek { hz: 1000 },
+                "scrub_seek_1000",
+                SceneId::B4ScrubSeek,
+                FrameClass::SeekPreview,
+                60,
+            ),
+        ] {
+            assert_eq!(script.label(), label);
+            assert_eq!(T3Script::parse(label), Some(script));
+            assert_eq!(script.scene(), scene);
+            assert_eq!(script.class(), class);
+            assert_eq!(script.default_duration(), Duration::from_secs(seconds));
+        }
     }
 }
