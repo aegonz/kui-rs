@@ -54,8 +54,9 @@ pub struct Compositor {
     /// submitted an [`Arc<Layer>`][crate::render::Layer]; otherwise the
     /// primitive tracker runs against the flat stream as before.
     layer_damage: LayerTreeDiffer,
-    /// The acquire stage of a drawable `acquire` took ahead of its snapshot.
-    acquire_stamps: RenderStageStamps,
+    /// The stages of the frame in progress: its check's `DamageDiffed`, then
+    /// the acquire's `Acquired`.
+    stamps: RenderStageStamps,
 }
 
 impl Compositor {
@@ -71,47 +72,39 @@ impl Compositor {
             damage,
             primitive_damage: PrimitiveDamageTracker::with_text_measurer(text_measurer),
             layer_damage: LayerTreeDiffer::new(),
-            acquire_stamps: RenderStageStamps::new(),
+            stamps: RenderStageStamps::new(),
         }
     }
 
     /// Acquire the drawable for the next frame before its snapshot is taken
     /// (V1-D12). Under Fifo this blocks until the swapchain frees a
-    /// drawable. The drawable, or the reason the acquire failed, waits for
-    /// [`Self::composite`].
+    /// drawable. The drawable, or the outcome of a failed acquire, waits for
+    /// [`Self::render_checked`].
     ///
     /// Crate-internal: the render loop is the only caller, and it alone
     /// knows when a drawable may be held (never across a wait for a
     /// publication).
     pub(crate) fn acquire(&mut self) {
-        self.surface.acquire_frame(&mut self.acquire_stamps);
+        self.surface.acquire_frame(&mut self.stamps);
     }
 
     /// Drop a drawable [`Self::acquire`] took, without presenting it.
     /// Crate-internal, as [`Self::acquire`] is.
     pub(crate) fn discard_acquired(&mut self) {
         self.surface.discard_acquired();
-        self.acquire_stamps = RenderStageStamps::new();
+        self.stamps = RenderStageStamps::new();
     }
 
-    /// Diff damage, then render and submit `snapshot` for present into the
-    /// drawable [`Self::acquire`] took, or acquire one now.
+    /// Diff `snapshot`'s damage against the frames before it, with no
+    /// drawable (A9). `Identical` when the accumulated damage is empty:
+    /// nothing on screen would change.
     ///
-    /// A failed acquire skips the frame with its outcome. Empty damage skips
-    /// it with [`SlotOutcome::IdenticalComposite`] and discards the
-    /// drawable: no render and no present (V1-D14). Either way the renderer
-    /// is told which boundaries the skipped frame re-captured, so it can
-    /// free their retained geometry now. (What keeps old geometry off the
-    /// screen is the capture id on every slice: a skipped frame cannot list
-    /// a boundary that re-captured without recording a slice.) Call
-    /// [`Self::on_frame_submitted`] with the status to drive the
-    /// post-submission damage lifecycle.
-    ///
-    /// Takes the snapshot mutably (audit C-017): the surface's
-    /// sparse-damage-with-slices path splices its damage clears into
-    /// `snapshot.primitives` in place. The damage diff consumed the stream
-    /// before any mutation; afterwards the snapshot is spent.
-    pub fn composite(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+    /// The render loop calls it before its crate-internal `acquire`, after
+    /// it applied the snapshot's riders and forced damage. The region keeps
+    /// the damage until a present clears it, so a frame checked and then
+    /// replaced leaves its damage to the frame that replaces it, whose check
+    /// is therefore `Changed` too.
+    pub fn check(&mut self, snapshot: &FrameSnapshot) -> CompositeCheck {
         let recorded = RecordedPrimitives::with_layer_tree(
             &snapshot.primitives,
             &snapshot.primitive_ids,
@@ -125,21 +118,47 @@ impl Compositor {
             self.surface.take_skipped_primitive(),
             snapshot.viewport,
         );
-        update_damage_for_frame(
+        let check = check_frame_damage(
             &mut self.damage,
             &mut self.layer_damage,
             &mut self.primitive_damage,
             snapshot.viewport,
             recorded,
         );
-        let mut stamps = std::mem::take(&mut self.acquire_stamps);
-        stamps.mark_damage_diffed();
+        self.stamps.mark_damage_diffed();
         record_damage_region_metrics(&self.damage);
-        // V1-D14: no render and no present on empty damage. The old rule
-        // here (always present, so that Fifo backpressure paced the host
-        // loop) is gone: link pacing paces production (ADR-047 rule 1), and
-        // an empty-damage frame cost 75-95% of a full frame's CPU (MR-14).
-        if let FrameDisposition::Skip(reason) =
+        check
+    }
+
+    /// A checked frame that is never rendered: a newer publication replaced
+    /// it after the acquire (A9), or [`Self::render_checked`] skipped it.
+    /// The renderer frees the retained geometry of the boundaries it
+    /// re-captured. Its damage stays in the region.
+    pub(crate) fn retire_checked(&mut self, snapshot: &FrameSnapshot) {
+        self.surface.note_skipped_frame(&snapshot.boundary_slices);
+    }
+
+    /// Render and submit a checked `snapshot` into the drawable
+    /// [`Self::acquire`] took, or acquire one now.
+    ///
+    /// A failed acquire skips the frame with its outcome. Empty damage
+    /// skips it as [`SlotOutcome::IdenticalComposite`] before the lazy
+    /// acquire, and drops a drawable the render loop took ahead (V1-D14,
+    /// A9). Either way the frame is retired ([`Self::retire_checked`]), so
+    /// the renderer can free the retained geometry of the boundaries it
+    /// re-captured now. (What keeps old geometry off the screen is the
+    /// capture id on every slice: a skipped frame cannot list a boundary
+    /// that re-captured without recording a slice.) Call
+    /// [`Self::on_frame_submitted`] with the status to drive the
+    /// post-submission damage lifecycle.
+    ///
+    /// Takes the snapshot mutably (audit C-017): the surface's
+    /// sparse-damage-with-slices path splices its damage clears into
+    /// `snapshot.primitives` in place. The check consumed the stream
+    /// before any mutation; afterwards the snapshot is spent.
+    pub(crate) fn render_checked(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+        let stamps = std::mem::take(&mut self.stamps);
+        if let FrameDisposition::Skip(outcome) =
             frame_disposition(&self.damage, self.surface.take_acquire_failure())
         {
             self.surface.discard_acquired();
@@ -148,12 +167,12 @@ impl Compositor {
             // it, so that the slots are free before the next frame
             // populates. A later cache hit of the new capture would not
             // replay that geometry either way: the capture ids differ.
-            self.surface.note_skipped_frame(&snapshot.boundary_slices);
-            return SurfaceFrameOutcome::skipped_with(reason, stamps);
+            self.retire_checked(snapshot);
+            return SurfaceFrameOutcome::skipped_with(outcome, stamps);
         }
 
         // The frame's render budget r(T) and the instant it runs from: the
-        // take, which the damage diff above already follows (PF-15).
+        // take, which the check already follows (PF-15).
         self.surface
             .begin_render_stage(snapshot.render_budget, snapshot.render_started_at);
         #[cfg(feature = "gpu-timing")]
@@ -176,6 +195,13 @@ impl Compositor {
             self.surface.note_skipped_frame(&snapshot.boundary_slices);
         }
         outcome
+    }
+
+    /// [`Self::check`], then the crate-internal `render_checked`: one frame
+    /// with no acquire ahead of it.
+    pub fn composite(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+        self.check(snapshot);
+        self.render_checked(snapshot)
     }
 
     /// Drive the post-submission damage lifecycle from a [`composite`] status.
@@ -239,7 +265,7 @@ impl Compositor {
     /// change is rendered and never skipped as empty (V1-D14).
     pub fn reconfigure_present_mode(&mut self, new_mode: PresentMode, viewport: Size) {
         if self.surface.reconfigure_present_mode(new_mode) {
-            self.acquire_stamps = RenderStageStamps::new();
+            self.stamps = RenderStageStamps::new();
             self.mark_full_damage(viewport, FullDamageReason::Surface);
         }
     }
@@ -322,6 +348,38 @@ pub(crate) fn update_damage_for_frame(
     damage.normalize_for_viewport(size);
 }
 
+/// Whether a frame's composite changes the screen (A9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompositeCheck {
+    /// The accumulated damage is empty: the screen already shows this
+    /// frame. The render loop acquires nothing for it.
+    Identical,
+    /// Something on screen changes.
+    Changed,
+}
+
+/// Diff the frame into `damage` and say whether the screen changes.
+fn check_frame_damage(
+    damage: &mut DamageRegion,
+    layer_damage: &mut LayerTreeDiffer,
+    primitive_damage: &mut PrimitiveDamageTracker,
+    size: Size,
+    recorded_primitives: RecordedPrimitives<'_>,
+) -> CompositeCheck {
+    update_damage_for_frame(
+        damage,
+        layer_damage,
+        primitive_damage,
+        size,
+        recorded_primitives,
+    );
+    if damage.is_empty() {
+        CompositeCheck::Identical
+    } else {
+        CompositeCheck::Changed
+    }
+}
+
 /// What a composite does with the damage it diffed (V1-D14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameDisposition {
@@ -336,6 +394,11 @@ enum FrameDisposition {
 /// damage skips. Every rider that must reach the screen (the initial frame,
 /// un-occlusion, resize, a present-mode change) marks full damage first, so
 /// its frame is never empty.
+///
+/// V1-D14: no render and no present on empty damage. The old rule (always
+/// present, so that Fifo backpressure paced the host loop) is gone: link
+/// pacing paces production (ADR-047 rule 1), and an empty-damage frame cost
+/// 75-95% of a full frame's CPU (MR-14).
 fn frame_disposition(
     damage: &DamageRegion,
     acquire_failure: Option<SlotOutcome>,
@@ -468,6 +531,79 @@ mod tests {
             Some(Rect::from_xywh(0.0, 0.0, 100.0, 80.0)),
             "full damage must cover the whole viewport after reseed",
         );
+    }
+
+    fn rect_frame(color: Color) -> ([Primitive; 1], [PrimitiveId; 1]) {
+        (
+            [Primitive::filled_rect(
+                Rect::from_xywh(0.0, 0.0, 10.0, 10.0),
+                color,
+            )],
+            [PrimitiveId::root(0)],
+        )
+    }
+
+    #[test]
+    fn an_unchanged_frame_checks_identical_and_a_changed_one_changed() {
+        let size = Size::new(100.0, 80.0);
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+        let mut check = |damage: &mut DamageRegion, color: Color| {
+            let (primitives, ids) = rect_frame(color);
+            check_frame_damage(
+                damage,
+                &mut layer_damage,
+                &mut primitive_damage,
+                size,
+                RecordedPrimitives::new(&primitives, &ids),
+            )
+        };
+        assert_eq!(
+            check(&mut damage, Color::RED),
+            CompositeCheck::Changed,
+            "the first frame"
+        );
+        damage.clear(); // presented
+        assert_eq!(check(&mut damage, Color::RED), CompositeCheck::Identical);
+        assert_eq!(check(&mut damage, Color::BLUE), CompositeCheck::Changed);
+    }
+
+    #[test]
+    fn a_replaced_frames_damage_stays_for_the_frame_that_replaces_it() {
+        // A9: frame 2 is checked and then replaced by frame 3, which looks
+        // like frame 2. Frame 3's own diff is empty, but frame 2's damage
+        // was never presented, so frame 3 must still render it.
+        let size = Size::new(100.0, 80.0);
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+        let mut check = |damage: &mut DamageRegion, color: Color| {
+            let (primitives, ids) = rect_frame(color);
+            check_frame_damage(
+                damage,
+                &mut layer_damage,
+                &mut primitive_damage,
+                size,
+                RecordedPrimitives::new(&primitives, &ids),
+            )
+        };
+        check(&mut damage, Color::RED);
+        damage.clear(); // frame 1 presented
+        assert_eq!(
+            check(&mut damage, Color::BLUE),
+            CompositeCheck::Changed,
+            "frame 2"
+        );
+        // Frame 2 is replaced: nothing presents, nothing clears.
+        assert_eq!(
+            check(&mut damage, Color::BLUE),
+            CompositeCheck::Changed,
+            "frame 3 keeps frame 2's damage"
+        );
+        assert_eq!(damage.rect(), Some(Rect::from_xywh(0.0, 0.0, 10.0, 10.0)));
     }
 
     /// Build one frame's recorded stream for the D1 scenario: a single
@@ -1109,7 +1245,7 @@ mod tests {
         damage_after_skipped_primitive(&mut damage, &mut primitive_damage, false, size);
         assert!(matches!(
             frame_disposition(&damage, None),
-            FrameDisposition::Skip(SkipReason::EmptyDamage)
+            FrameDisposition::Skip(SlotOutcome::IdenticalComposite)
         ));
         damage_after_skipped_primitive(&mut damage, &mut primitive_damage, true, size);
         assert!(damage.is_full_damage());

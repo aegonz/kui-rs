@@ -296,7 +296,7 @@ mod context;
 mod gpu_completion;
 mod surface;
 
-pub use compositor::Compositor;
+pub use compositor::{CompositeCheck, Compositor};
 // The A5 oracle computes a frame's damage the way the compositor does.
 #[cfg(feature = "incremental-oracle")]
 pub(crate) use compositor::update_damage_for_frame;
