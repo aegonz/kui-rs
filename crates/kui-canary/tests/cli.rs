@@ -83,6 +83,9 @@ fn list_prints_every_scene_script_and_transition() {
         "tui_chart_manipulation",
         // "B2 (" picks a chart script line: the scene line reads "B2 b2".
         "B2 (",
+        "tui_replay_group",
+        // "B3 (" picks the replay_group script line: the scene line reads "B3 b3".
+        "B3 (",
     ] {
         assert!(!line(built).contains(NOT_BUILT), "{built} marked unbuilt");
     }
