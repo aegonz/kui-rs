@@ -206,11 +206,10 @@ impl Output {
     /// range spans at least 733.6..740.1. Either way the output stays inside
     /// the pane's price range, where the app's clipped plot shows it.
     fn y(self, panes: &Panes, candle: &Candle, value: f64) -> f32 {
-        let band = value.abs().mul_add(0.04, 0.2);
         match self {
             Self::Sma => panes.price.y_of(value.mul_add(0.08, candle.close)),
-            Self::BollingerUpper => panes.price.y_of(candle.close + band),
-            Self::BollingerLower => panes.price.y_of(candle.close - band),
+            Self::BollingerUpper => panes.price.y_of(candle.close + band(value)),
+            Self::BollingerLower => panes.price.y_of(candle.close - band(value)),
             Self::Ema => panes.price.y_of(value.mul_add(0.06, candle.close)),
             Self::Vwap => panes.price.y_of(value.mul_add(-0.04, candle.close)),
             Self::Rsi => panes.rsi.y(value.mul_add(8.0, 50.0)),
@@ -219,6 +218,12 @@ impl Output {
             Self::MacdHistogram => panes.macd.y(value * 0.2),
         }
     }
+}
+
+/// Distance of the Bollinger bands from the close at deviation `value`:
+/// 0.2 to 0.4 for a deviation within ±5.
+fn band(value: f64) -> f64 {
+    value.abs().mul_add(0.04, 0.2)
 }
 
 /// Deviation of indicator `series` at absolute bar `bar`; the model's
