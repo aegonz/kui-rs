@@ -21,7 +21,7 @@ use kui_test::Harness;
 fn popup_items_are_queryable_after_pump_until_idle() {
     let open = Observable::new(false);
     let open_for_factory = open.clone();
-    let mut h = Harness::legacy(move || {
+    let mut h = Harness::new(move || {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let open_button = open_for_factory.clone();
             let is_open = ctx.read(&open_for_factory);
@@ -60,7 +60,7 @@ fn popup_items_are_queryable_after_pump_until_idle() {
     // we can confirm the resolved bounds let kui-test's click_handle reach
     // the real on_click.
     let open2 = Observable::new(true);
-    let mut h2 = Harness::legacy(move || {
+    let mut h2 = Harness::new(move || {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let clicked = clicked_for_factory.clone();
             let is_open = ctx.read(&open2);
@@ -103,25 +103,22 @@ fn popup_tracks_trigger_absolute_position_at_nonzero_offset() {
     // origin is unambiguously non-zero on the Y axis. `Placement::BottomStart`
     // then places the popup content directly below the trigger's left edge.
     const SPACER_H: f32 = 120.0;
-    let mut h = Harness::builder()
-        .legacy_pump()
-        .size(600.0, 500.0)
-        .build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                let open_button = open_for_factory.clone();
-                let is_open = ctx.read(&open_for_factory);
-                VStack::new((
-                    Empty.frame_height(SPACER_H),
-                    Button::text("Open")
-                        .accessibility_label("trigger")
-                        .on_click(move || open_button.set(!open_button.peek()))
-                        .with_popup(is_open, || {
-                            HStack::new((Button::text("Item").accessibility_label("popup-item"),))
-                        })
-                        .placement(Placement::BottomStart),
-                ))
-            }))
-        });
+    let mut h = Harness::builder().size(600.0, 500.0).build(move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            let open_button = open_for_factory.clone();
+            let is_open = ctx.read(&open_for_factory);
+            VStack::new((
+                Empty.frame_height(SPACER_H),
+                Button::text("Open")
+                    .accessibility_label("trigger")
+                    .on_click(move || open_button.set(!open_button.peek()))
+                    .with_popup(is_open, || {
+                        HStack::new((Button::text("Item").accessibility_label("popup-item"),))
+                    })
+                    .placement(Placement::BottomStart),
+            ))
+        }))
+    });
     h.pump_until_idle();
 
     // The trigger must be below the spacer (non-zero Y).

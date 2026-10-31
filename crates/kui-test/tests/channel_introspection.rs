@@ -23,7 +23,7 @@ use kui_test::{DispatchChannel, Harness};
 /// never `on_event`.
 #[test]
 fn scroll_reaches_scroll_target_via_pointer_signal_channel() {
-    let mut h = Harness::legacy(|| -> Box<dyn AnyView> {
+    let mut h = Harness::new(|| -> Box<dyn AnyView> {
         Box::new(
             ScrollView::vertical(RectView::filled(Color::RED).size(120.0, 1200.0))
                 .frame_size(120.0, 80.0),
@@ -80,7 +80,7 @@ fn scroll_reaches_scroll_target_via_pointer_signal_channel() {
 /// — that channel is reserved for wheel / pinch input.
 #[test]
 fn click_reaches_target_via_event_channel() {
-    let mut h = Harness::legacy(|| -> Box<dyn AnyView> {
+    let mut h = Harness::new(|| -> Box<dyn AnyView> {
         Box::new(
             RectView::filled(Color::BLUE)
                 .size(60.0, 40.0)
@@ -131,7 +131,7 @@ fn tap_generates_gesture_channel_record() {
 
     let taps = Arc::new(AtomicUsize::new(0));
     let taps_c = taps.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         let taps = taps_c.clone();
         Box::new(
             RectView::filled(Color::RED)
@@ -174,7 +174,7 @@ fn tap_generates_gesture_channel_record() {
 #[test]
 #[should_panic(expected = "expected element")]
 fn assert_received_panics_when_channel_not_reached() {
-    let mut h = Harness::legacy(|| -> Box<dyn AnyView> {
+    let mut h = Harness::new(|| -> Box<dyn AnyView> {
         Box::new(
             RectView::filled(Color::BLUE)
                 .size(60.0, 40.0)
@@ -198,7 +198,7 @@ fn assert_received_panics_when_channel_not_reached() {
 /// follow-on dispatch's assertions are not polluted by warm-up input.
 #[test]
 fn clear_dispatch_log_drops_accumulated_records() {
-    let mut h = Harness::legacy(|| -> Box<dyn AnyView> {
+    let mut h = Harness::new(|| -> Box<dyn AnyView> {
         Box::new(
             RectView::filled(Color::BLUE)
                 .size(60.0, 40.0)
@@ -229,7 +229,6 @@ fn clear_dispatch_log_drops_accumulated_records() {
 #[test]
 fn disabled_dispatch_recording_keeps_log_empty() {
     let mut h = Harness::builder()
-        .legacy_pump()
         .record_dispatch(false)
         .build(|| -> Box<dyn AnyView> {
             Box::new(
@@ -256,7 +255,7 @@ fn disabled_dispatch_recording_keeps_log_empty() {
 /// walk between the root and the leaf.
 #[test]
 fn three_phase_dispatch_records_capture_and_bubble_channels() {
-    let mut h = Harness::legacy(|| -> Box<dyn AnyView> {
+    let mut h = Harness::new(|| -> Box<dyn AnyView> {
         let inner: Box<dyn AnyView> = Box::new(
             RectView::filled(Color::RED)
                 .size(60.0, 40.0)
