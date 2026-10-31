@@ -707,8 +707,11 @@ where
 }
 
 /// Upserts and removes that commit together: one admission, one publish.
-/// Edits apply in call order, so a later edit of a key wins. Built by
-/// [`InMemoryTableDataSource::transaction`].
+/// Built by [`InMemoryTableDataSource::transaction`].
+///
+/// A key's last edit wins. Across keys the upserts apply before the
+/// removes, so a key the transaction inserts never takes the storage place
+/// of a row it removes (with no sort, display order is storage order).
 #[must_use = "a transaction changes nothing until it commits"]
 pub struct TableTransaction<
     'source,

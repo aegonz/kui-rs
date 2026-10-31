@@ -621,9 +621,11 @@ where
 /// change. On the blocking pool, before `mutation` is taken: the changed
 /// rows are placed by binary search ([`place_changes`]); when every one
 /// keeps its position the old arrays are shared (no copy), otherwise one
-/// O(n) splice builds the new order. When the placement fails, the job
-/// recomputes the whole display (`prepare_replacement`), so the result
-/// always equals a recompute.
+/// O(n) splice builds the new order. When the old order does not hold a
+/// changed row where the comparators place it, the job recomputes the
+/// whole display (`prepare_replacement`). For comparators that are a strict
+/// weak order (the contract `sort_by` relies on) the result equals a
+/// recompute; for others neither order is defined.
 pub(super) fn patch_display<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     old: &InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>,
     rows: RowStore<CellInput, RowKey>,
