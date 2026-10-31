@@ -553,7 +553,9 @@ where
             "drain_worker_inline needs a paused worker"
         );
         while let Some(job) = capture_job(&self.inner) {
-            commit_job(&self.inner, compute_job(job));
+            // The calling thread stands in for the worker, so the snapshot
+            // a commit superseded drops here at once, like the job's work.
+            drop(commit_job(&self.inner, compute_job(job)));
         }
     }
 

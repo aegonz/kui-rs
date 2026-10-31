@@ -8,7 +8,9 @@
 //! pending row intent at once under the committed query (a replace rebuilds
 //! the display; edits alone patch it). A query job commits only if no newer
 //! intent arrived; otherwise it computes again, and is never rejected as
-//! stale. A rows job always commits: nothing else writes what it read.
+//! stale. A rows job always commits: nothing else writes what it read. The
+//! snapshot a commit supersedes stays with the worker until no table holds
+//! it, then drops on the blocking pool.
 
 use std::sync::{Arc, Weak};
 
@@ -340,6 +342,7 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
 ) where
     CellInput: PartialEq + Send + Sync + 'static,
 {
+    let mut superseded = Vec::new();
     loop {
         tokio::select! {
             biased;
@@ -358,6 +361,7 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
                 return;
             }
             wake.mark_unchanged();
+            release_superseded(&mut superseded, &blocking);
             let Some(source) = inner.upgrade() else {
                 return;
             };
@@ -376,7 +380,7 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
                 return;
             };
             match joined {
-                Ok(computed) => commit_job(&source, computed),
+                Ok(computed) => superseded.extend(commit_job(&source, computed)),
                 // A rows job's settlers dropped while it unwound, so each of
                 // its intents settled `Rejected`; its rows never reached the
                 // store. A query job rolls the desired query back.
@@ -396,6 +400,32 @@ pub(super) async fn data_worker<CellInput, RowKey: TableKey, ColumnKey: TableKey
             }
         }
     }
+}
+
+/// Drop, on the blocking pool, the superseded snapshots that only the
+/// worker still holds, and keep the others. Whoever drops a snapshot last
+/// frees the rows no newer store shares: every row after a replace
+/// (O(rows)), the copied paths after edits. A table drops the snapshot it
+/// laid out on its next layout, after the commit that superseded it, so the
+/// worker keeps each superseded snapshot until the table has let go, and
+/// that free never runs on the UI thread. A kept snapshot is released on
+/// the first wake after its other holders dropped it.
+fn release_superseded<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
+    superseded: &mut Vec<Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>>,
+    blocking: &Handle,
+) where
+    CellInput: Send + Sync + 'static,
+{
+    if superseded
+        .iter()
+        .all(|snapshot| Arc::strong_count(snapshot) > 1)
+    {
+        return;
+    }
+    let released: Vec<_> = superseded
+        .extract_if(.., |snapshot| Arc::strong_count(snapshot) == 1)
+        .collect();
+    drop(blocking.spawn_blocking(move || drop(released)));
 }
 
 /// The next job: the newest desired query first (its intent's latency is
@@ -602,10 +632,14 @@ fn replacement_store<CellInput, RowKey: TableKey>(
     }
 }
 
+/// Commit a computed job. Returns the snapshot the commit superseded, so the
+/// caller decides where it drops (the worker: [`release_superseded`]);
+/// `None` when nothing was stored.
 pub(super) fn commit_job<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     source: &DataInner<CellInput, RowKey, ColumnKey>,
     computed: Computed<CellInput, RowKey, ColumnKey>,
-) where
+) -> Option<Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>>
+where
     CellInput: PartialEq + Send + Sync + 'static,
 {
     match computed {
@@ -624,7 +658,8 @@ fn same_rows<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: Tabl
 fn commit_query<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     source: &DataInner<CellInput, RowKey, ColumnKey>,
     job: ComputedJob<CellInput, RowKey, ColumnKey>,
-) where
+) -> Option<Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>>
+where
     CellInput: PartialEq + Send + Sync + 'static,
 {
     // Under `mutation`: pointer checks, revision arithmetic, one store, the
@@ -643,7 +678,7 @@ fn commit_query<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
         || !same_rows(&current, &job.base)
         || !Arc::ptr_eq(&current.query_display, &job.base.query_display)
     {
-        return;
+        return None;
     }
     let commit = match prepare_query_commit(&current, &job.config, job.prepared) {
         Ok(commit) => commit,
@@ -652,7 +687,7 @@ fn commit_query<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
             drop(ledger);
             drop(mutation_guard);
             reject(settler, error);
-            return;
+            return None;
         }
     };
     let mut sequence = source.sequence.lock();
@@ -664,7 +699,7 @@ fn commit_query<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
             drop(ledger);
             drop(mutation_guard);
             reject(settler, error);
-            return;
+            return None;
         }
     };
     source.snapshot.store(Arc::new(InMemoryDataSnapshot {
@@ -694,12 +729,14 @@ fn commit_query<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
                 settler.settle(IntentState::Committed);
             }
         });
+    Some(current)
 }
 
 fn commit_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     source: &DataInner<CellInput, RowKey, ColumnKey>,
     job: ComputedRows<CellInput, RowKey, ColumnKey>,
-) where
+) -> Option<Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>>
+where
     CellInput: PartialEq + Send + Sync + 'static,
 {
     let ComputedRows {
@@ -712,17 +749,17 @@ fn commit_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
         // The intents change nothing: they commit and nothing publishes.
         Ok(None) => {
             settlers.settle();
-            return;
+            return None;
         }
         Err(error) => {
             settlers.reject_all(&error);
-            return;
+            return None;
         }
     };
     // Under `mutation`: revision arithmetic, one store and the sequence
     // bump; `compute_rows` built the store, the arrays and the kind.
     // `current` and `base` hold the old snapshot until after unlock, so its
-    // rows never drop under the lock.
+    // rows never drop under the lock; the caller gets `current`.
     let mutation_guard = source.mutation.lock();
     let current = source.snapshot.load_full();
     // Only the worker writes rows and the query, one job at a time (the
@@ -741,7 +778,7 @@ fn commit_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
             "a rows job's base changed under it; its intents are rejected"
         );
         settlers.reject_all(&TableDataError::invalid("rows changed under a rows job"));
-        return;
+        return None;
     }
     let mut sequence = source.sequence.lock();
     let next = prepared
@@ -760,7 +797,7 @@ fn commit_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
             drop(sequence);
             drop(mutation_guard);
             settlers.reject_all(&error);
-            return;
+            return None;
         }
     };
     source.snapshot.store(Arc::new(InMemoryDataSnapshot {
@@ -782,6 +819,7 @@ fn commit_rows<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     source
         .changes
         .publish_after_unlock_with(change, mutation_guard, move || settlers.settle());
+    Some(current)
 }
 
 /// Reject the desired query admitted at `serial` (a callback panicked, or a

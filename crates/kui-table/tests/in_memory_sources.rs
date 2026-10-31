@@ -2745,6 +2745,80 @@ fn replace_computes_on_a_blocking_pool_thread() {
     );
 }
 
+/// A row value that records which thread dropped it.
+#[derive(Debug)]
+struct DropProbe {
+    id: u64,
+    drops: Arc<std::sync::Mutex<Vec<(u64, std::thread::ThreadId)>>>,
+}
+
+impl PartialEq for DropProbe {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        self.drops
+            .lock()
+            .unwrap()
+            .push((self.id, std::thread::current().id()));
+    }
+}
+
+#[test]
+fn a_replaced_store_never_drops_on_the_thread_that_held_its_snapshot() {
+    const ROWS: u64 = 64;
+    let drops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = |id| DropProbe {
+        id,
+        drops: Arc::clone(&drops),
+    };
+    let source = InMemoryTableDataSource::<DropProbe, RowKey, Col>::new(
+        sync_runtime(),
+        (0..ROWS).map(|key| (RowKey(key), probe(key))).collect(),
+    )
+    .unwrap();
+    // This thread plays the table: it holds the snapshot it laid out until
+    // its next layout, after the replace has committed.
+    let held = source.snapshot();
+    let replace = source.replace(
+        row_token(),
+        (0..ROWS)
+            .map(|key| (RowKey(key), probe(ROWS + key)))
+            .collect(),
+    );
+    assert_eq!(settle_blocking(&replace), IntentState::Committed);
+    // The worker runs one job at a time, so once a later intent commits it
+    // has returned from the replace's commit.
+    let first = source.upsert(row_token(), [(RowKey(0), probe(2 * ROWS))]);
+    assert_eq!(settle_blocking(&first), IntentState::Committed);
+    drop(held);
+
+    let caller = std::thread::current().id();
+    let replaced_drops = |on_caller: bool| {
+        drops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(id, thread)| id < ROWS && (!on_caller || thread == caller))
+            .count()
+    };
+    assert_eq!(
+        replaced_drops(true),
+        0,
+        "the replaced rows dropped with the snapshot this thread held"
+    );
+    // The next wake finds the replaced snapshot held by no one else.
+    let second = source.upsert(row_token(), [(RowKey(1), probe(2 * ROWS + 1))]);
+    assert_eq!(settle_blocking(&second), IntentState::Committed);
+    eventually("the replaced rows to drop", || {
+        replaced_drops(false) == usize::try_from(ROWS).unwrap()
+    });
+    assert_eq!(replaced_drops(true), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replace_supersedes_the_replace_admitted_before_it() {
     let source = paused_two_row_source();
