@@ -15,10 +15,9 @@
 //! It asserts what a write must never cost (a frame with nothing to apply
 //! rebuilds and lays out nothing, a write rebuilds only the path down to its
 //! scope and leaves nothing for the next frame, no pass visits a node more
-//! than a few times) and prints the rest. The harness renders on every pump,
-//! where a window produces no frame without demand, so render visits are the
-//! floor of any frame that does render, not the cost of an idle window. The
-//! numbers are recorded in
+//! than a few times) and prints the rest. The harness runs the production
+//! frame loop, so a slot with nothing to apply produces no frame and visits
+//! nothing. The numbers are recorded in
 //! `docs/superpowers/plans/2026-10-17-kui-v2-a5-oracle.md`; a v2 change that
 //! moves them should update that baseline, not this test.
 
@@ -165,8 +164,8 @@ fn assert_no_pass_walks_the_tree_repeatedly(label: &str, nodes: u64, cost: &Fram
     }
 }
 
-/// Assert a frame rebuilt, laid out and walked nothing. Its render visits
-/// are not checked: the harness renders every pump.
+/// Assert a frame rebuilt, laid out and walked nothing. A clean slot runs
+/// no frame, so it renders nothing either.
 fn assert_rebuilt_and_laid_out_nothing(label: &str, cost: &FrameCost) {
     let v = cost.visits;
     assert_eq!(
@@ -175,12 +174,13 @@ fn assert_rebuilt_and_laid_out_nothing(label: &str, cost: &FrameCost) {
             v.rebuild_runs,
             v.layout_visits,
             v.layout_runs,
+            v.render_visits,
             v.routing_walk_visits,
             v.spatial_walk_visits,
             v.dirty_path_walk_visits,
         ),
-        (0, 0, 0, 0, 0, 0, 0),
-        "{label}: a frame with nothing to apply should rebuild, lay out and walk nothing",
+        (0, 0, 0, 0, 0, 0, 0, 0),
+        "{label}: a frame with nothing to apply should run no pass",
     );
 }
 
@@ -215,7 +215,6 @@ fn one_write_in_a_ten_thousand_node_tree() {
     let view_offscreen = offscreen.clone();
     incremental_oracle::reset_visits();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(800.0, 600.0)
         .deterministic_font()
         .record_dispatch(false)

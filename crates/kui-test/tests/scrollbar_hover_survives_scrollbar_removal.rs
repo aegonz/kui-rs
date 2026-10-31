@@ -25,13 +25,15 @@
 mod incremental_oracle_support;
 
 use incremental_oracle_support::{FreshFrames, Incremental, Model, Op, Rng};
-use kui::component::{EventTimestamp, InputEvent};
+use kui::component::InputEvent;
 use kui::input::{Modifiers, MouseButton};
 
-/// Press or release the left button at `(x, y)` on the only side, then
-/// settle with every frame through the oracle's pump.
+/// Press or release the left button at `(x, y)` on the only side, stamped
+/// with the loop clock's reading as a window stamps input, then settle with
+/// every frame through the oracle's pump.
 fn left_button(incremental: &mut Incremental, pressed: bool, x: f32, y: f32) {
     let side = &mut incremental.sides[0];
+    let timestamp = side.driven.harness.next_timestamp();
     let _ = side
         .driven
         .harness
@@ -41,7 +43,7 @@ fn left_button(incremental: &mut Incremental, pressed: bool, x: f32, y: f32) {
             x,
             y,
             modifiers: Modifiers::default(),
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
     side.driven.settle();
 }

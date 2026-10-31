@@ -146,9 +146,12 @@ fn failure_context(run: Run, seed: u64, step: usize, ops: &[Op]) -> String {
 struct Totals {
     operations: u64,
     first_frames: u64,
-    /// Frames the harnesses rendered (`Harness::frames_rendered`), each one
+    /// Frames the harnesses published (`Harness::frames_rendered`), each one
     /// through `Driven::pump` and so damage-checked.
     frames: u64,
+    /// Of `frames`, those a slot published before its newest frame, whose
+    /// changes were damage-checked together with that frame's.
+    merged_frames: u64,
     damage_checked: u64,
     full_damage_frames: u64,
     damage_checked_partial: u64,
@@ -222,6 +225,7 @@ fn run_seed(seed: u64, run: Run, totals: &mut Totals) {
         );
         side.driven.assert_every_frame_driven();
         totals.frames += side.driven.harness.frames_rendered();
+        totals.merged_frames += side.driven.merged_frames;
         totals.damage_checked += side.driven.damage_checked;
         totals.full_damage_frames += side.driven.full_damage_frames;
         totals.damage_checked_partial += side.driven.damage_checked_partial;
@@ -276,11 +280,13 @@ fn incremental_frames_match_a_fresh_build_after_every_operation() {
         started.elapsed(),
     );
     eprintln!(
-        "[a5] damage: {} frames rendered, every one through the oracle's damage check, {} of them \
-         with damage covering the whole window; {} changed primitives each covered by its \
-         frame's damage, {} of them under a damage smaller than the window; {} boundary slices \
-         replayed with a translate-only delta",
+        "[a5] damage: {} frames published, every one through the oracle's damage check ({} of \
+         them a slot's earlier frame, checked together with the slot's newest), {} with damage \
+         covering the whole window; {} changed primitives each covered by its frame's damage, {} \
+         of them under a damage smaller than the window; {} boundary slices replayed with a \
+         translate-only delta",
         totals.frames,
+        totals.merged_frames,
         totals.full_damage_frames,
         totals.damage_checked,
         totals.damage_checked_partial,
