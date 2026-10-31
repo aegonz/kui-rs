@@ -66,6 +66,7 @@ use crate::composites::{
 };
 use crate::environment::{AnyThemeController, Environment, SystemColorScheme};
 use crate::event::{MOMENTUM_PHASE_HANDOFF_WINDOW, WheelSequenceId};
+use crate::frame::{DeferredWork, FrameWorkBudget};
 use crate::gesture::{DragPhase, Gesture, GestureArena, PressPhase};
 use crate::input::{CursorStyle, Key, KeyboardEvent, NamedKey};
 use crate::interaction::{
@@ -342,6 +343,12 @@ pub struct ViewContainer {
     /// Per-node layout cache, relayout-boundary topology, and incremental dirty
     /// queue for the current layout engine.
     layout_owner: LayoutOwner,
+    /// The frame step's work budget (FW1'): the loop's clock, and the
+    /// step's deadline while a step runs. Layout and rebuild read it.
+    work: FrameWorkBudget,
+    /// What this frame's rebuild deferred (FW1'); layout's deferrals wait
+    /// in the layout owner. [`Self::take_deferred_work_into`] drains both.
+    deferred_work: Vec<DeferredWork>,
     /// Retained buffer the owner's relayout-boundary queue is swapped into by
     /// [`Self::drain_dirty_boundaries`]. Always empty between drains; its
     /// capacity ping-pongs with the owner's queue so an incremental frame's
@@ -832,6 +839,8 @@ impl ViewContainer {
             root_blueprint,
             reconciler,
             layout_owner: LayoutOwner::new(),
+            work: FrameWorkBudget::default(),
+            deferred_work: Vec::new(),
             dirty_boundary_scratch: Vec::new(),
             declarative_overlays: HashMap::new(),
             interaction_state: InteractionState::new(),
@@ -1011,6 +1020,8 @@ impl ViewContainer {
             root_blueprint,
             reconciler,
             layout_owner: LayoutOwner::new(),
+            work: FrameWorkBudget::default(),
+            deferred_work: Vec::new(),
             dirty_boundary_scratch: Vec::new(),
             declarative_overlays: HashMap::new(),
             interaction_state: InteractionState::new(),
@@ -1700,6 +1711,28 @@ impl ViewContainer {
         self.dirty_registry.clone()
     }
 
+    /// Read the work budget on `clock`, the window loop's clock (FW1').
+    pub(crate) fn set_work_clock(&mut self, clock: Arc<dyn kui_frame::Clock>) {
+        self.work.set_clock(clock);
+    }
+
+    /// A frame step began: its work budget ends at `deadline` (FW1').
+    pub(crate) const fn begin_frame_work(&mut self, deadline: Instant) {
+        self.work.open(deadline);
+    }
+
+    /// The frame step ended: work outside it is unbounded.
+    pub(crate) const fn end_frame_work(&mut self) {
+        self.work.close();
+    }
+
+    /// Move what this frame's rebuild and layout deferred into `out`,
+    /// rebuild's first (FW1'). The frame step applies them after publish.
+    pub fn take_deferred_work_into(&mut self, out: &mut Vec<DeferredWork>) {
+        out.append(&mut self.deferred_work);
+        self.layout_owner.take_deferred_into(out);
+    }
+
     /// Release oversized dirty buffers when parking with the link stopped.
     ///
     /// The window task calls this after Idle or a stopped-link WaitUntil,
@@ -2147,7 +2180,8 @@ impl ViewContainer {
             Some(&self.runtime_context),
             Some(&self.state_storage),
             self.root_safe_area_insets,
-        );
+        )
+        .with_budget(self.work.budget());
         let root = self
             .reconciler
             .root_mut()
@@ -2305,7 +2339,8 @@ impl ViewContainer {
                         Some(&self.state_storage),
                         self.root_safe_area_insets,
                     )
-                    .at_node(parent, depth.saturating_sub(1));
+                    .at_node(parent, depth.saturating_sub(1))
+                    .with_budget(self.work.budget());
                     ctx.layout_child_dyn(node, constraints, true)
                 };
                 relaid_any = true;
@@ -2339,7 +2374,8 @@ impl ViewContainer {
             Some(&self.runtime_context),
             Some(&self.state_storage),
             self.root_safe_area_insets,
-        );
+        )
+        .with_budget(self.work.budget());
         let Some(layer) = Self::overlay_layer_mut_static(&mut self.reconciler) else {
             return false;
         };
@@ -2492,7 +2528,8 @@ impl ViewContainer {
                     Some(&self.runtime_context),
                     Some(&self.state_storage),
                     self.root_safe_area_insets,
-                );
+                )
+                .with_budget(self.work.budget());
                 let root = self.reconciler.root_mut().expect("root present");
                 // Single-pass: layout_child measures + positions the whole tree.
                 (ctx.layout_child_dyn(root, root_constraints, true), true)

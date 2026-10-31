@@ -294,6 +294,8 @@ impl ViewContainer {
         pending_transactions: FxHashMap<ElementId, Transaction>,
         mount_ctx: &mut MountContext,
     ) -> (bool, SmallVec<[ElementId; 2]>) {
+        // A handle on the step's budget that borrows nothing of `self`.
+        let work = self.work.clone();
         let mut build_ctx = BuildContext::with_state_support(
             environment,
             self.dirty_registry.clone(),
@@ -305,6 +307,7 @@ impl ViewContainer {
         build_ctx.set_pending_transactions(pending_transactions);
         build_ctx.set_services(self.services.clone());
         build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
+        build_ctx.set_work_budget(work.budget());
 
         // Overlays now live inside the unified reconciler tree (host →
         // layer → overlay subtrees) so the dirty walk reaches them
@@ -316,6 +319,7 @@ impl ViewContainer {
             &mut [],
         );
         self.root_mount_pending = false;
+        self.deferred_work.extend(build_ctx.take_deferred());
         let cancellations = build_ctx.take_pointer_session_cancellations();
         (changed, cancellations)
     }
@@ -339,6 +343,9 @@ impl ViewContainer {
         mount_ctx: &mut MountContext,
         gate_content_refresh: bool,
     ) -> (crate::overlay::OverlayChange, SmallVec<[ElementId; 2]>) {
+        // A handle on the step's budget that borrows nothing of `self`:
+        // `sync_declarative_overlays` borrows all of it.
+        let work = self.work.clone();
         let mut overlay_build_ctx = BuildContext::with_state_support(
             environment,
             self.dirty_registry.clone(),
@@ -350,12 +357,14 @@ impl ViewContainer {
         overlay_build_ctx.set_pending_transactions(pending_transactions);
         overlay_build_ctx.set_services(self.services.clone());
         overlay_build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
+        overlay_build_ctx.set_work_budget(work.budget());
         let change = self.sync_declarative_overlays(
             requests,
             &mut overlay_build_ctx,
             mount_ctx,
             gate_content_refresh,
         );
+        self.deferred_work.extend(overlay_build_ctx.take_deferred());
         let cancellations = overlay_build_ctx.take_pointer_session_cancellations();
         (change, cancellations)
     }

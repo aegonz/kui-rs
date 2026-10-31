@@ -469,6 +469,9 @@ impl ViewContainer {
         {
             self.overlay_collect_walks += 1;
         }
+        // A handle on the step's budget that borrows nothing of `self`: the
+        // loop below borrows all of it.
+        let work = self.work.clone();
         let mut build_ctx = BuildContext::with_state_support(
             environment,
             self.dirty_registry.clone(),
@@ -478,6 +481,7 @@ impl ViewContainer {
         build_ctx.set_animation_time(self.animation_time);
         build_ctx.set_services(self.services.clone());
         build_ctx.set_runtime_context(Some(self.runtime_context.clone()));
+        build_ctx.set_work_budget(work.budget());
         let mut mount_ctx = MountContext::with_runtime_context_and_services(
             self.runtime_context.clone(),
             self.services.clone(),
@@ -571,6 +575,7 @@ impl ViewContainer {
             state.local_anchor = local_anchor;
         }
 
+        self.deferred_work.extend(build_ctx.take_deferred());
         refresh
     }
 

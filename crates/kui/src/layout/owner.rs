@@ -8,6 +8,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::frame::{DeferredWork, Lane};
 use crate::interaction::ElementId;
 use crate::layout::{BoxConstraints, Size};
 
@@ -105,11 +106,29 @@ pub struct LayoutOwner {
     /// per-boundary subtree clear on every incremental relayout does not
     /// allocate.
     subtree_stack: Vec<ElementId>,
+    /// Work deferred during layout (FW1'), in the order deferred, until the
+    /// container hands it to the frame step. [`Self::clear`] keeps it: it is
+    /// a frame's output, not layout cache.
+    deferred: Vec<DeferredWork>,
 }
 
 impl LayoutOwner {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Defer `target`'s `lane` work to a later frame (FW1'). A repeat in
+    /// the same frame is dropped.
+    pub(crate) fn defer(&mut self, target: ElementId, lane: Lane) {
+        let work = DeferredWork::Lane { target, lane };
+        if !self.deferred.contains(&work) {
+            self.deferred.push(work);
+        }
+    }
+
+    /// Move what layout deferred into `out`.
+    pub(crate) fn take_deferred_into(&mut self, out: &mut Vec<DeferredWork>) {
+        out.append(&mut self.deferred);
     }
 
     /// Drop all cached layout state. The v1 container driver calls this each

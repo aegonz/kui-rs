@@ -17,6 +17,7 @@ use crate::component::services::ComponentServices;
 use crate::component::traits::AnyElement;
 use crate::environment::Environment;
 use crate::environment::KuiControlTheme;
+use crate::frame::{DeferredWork, Lane, WorkBudget};
 use crate::interaction::ElementId;
 use crate::layout::owner::{LayoutOwner, is_relayout_boundary};
 use crate::layout::{BoxConstraints, Rect, Size};
@@ -104,6 +105,12 @@ pub struct BuildContext<'a> {
     /// access KUI's runtime via [`Self::runtime_context`]. `None` only in
     /// low-level unit tests that construct a `BuildContext` directly.
     runtime: Option<RuntimeContext>,
+    /// The frame step's work budget (FW1'). Unbounded unless the container
+    /// set the step's.
+    budget: WorkBudget<'a>,
+    /// Work this pass deferred to a later frame (FW1'). Inline storage
+    /// keeps a pass that defers nothing allocation-free.
+    deferred: SmallVec<[DeferredWork; 2]>,
 }
 
 /// Stable summary of why a retained element participates in the current
@@ -157,6 +164,8 @@ impl<'a> BuildContext<'a> {
             used_slots: FxHashMap::default(),
             services: None,
             runtime: None,
+            budget: WorkBudget::unbounded(),
+            deferred: SmallVec::new(),
         }
     }
 
@@ -180,6 +189,8 @@ impl<'a> BuildContext<'a> {
             used_slots: FxHashMap::default(),
             services: None,
             runtime: None,
+            budget: WorkBudget::unbounded(),
+            deferred: SmallVec::new(),
         }
     }
 
@@ -208,6 +219,8 @@ impl<'a> BuildContext<'a> {
             used_slots: FxHashMap::default(),
             services: None,
             runtime: None,
+            budget: WorkBudget::unbounded(),
+            deferred: SmallVec::new(),
         }
     }
 
@@ -298,6 +311,8 @@ impl<'a> BuildContext<'a> {
             used_slots: std::mem::take(&mut self.used_slots),
             services: self.services.clone(),
             runtime: self.runtime.clone(),
+            budget: self.budget,
+            deferred: std::mem::take(&mut self.deferred),
         };
         let result = f(&mut scoped);
         self.current_element_id = scoped.current_element_id;
@@ -310,6 +325,7 @@ impl<'a> BuildContext<'a> {
         self.pointer_session_cancellations = scoped.pointer_session_cancellations;
         self.slot_counters = scoped.slot_counters;
         self.used_slots = scoped.used_slots;
+        self.deferred = scoped.deferred;
         result
     }
 
@@ -347,6 +363,52 @@ impl<'a> BuildContext<'a> {
 
     pub(crate) fn take_pointer_session_cancellations(&mut self) -> SmallVec<[ElementId; 2]> {
         std::mem::take(&mut self.pointer_session_cancellations)
+    }
+
+    /// Bound this pass's optional work by `budget` (FW1'): the container
+    /// sets the frame step's.
+    pub(crate) const fn set_work_budget(&mut self, budget: WorkBudget<'a>) {
+        self.budget = budget;
+    }
+
+    /// What the frame step may still spend (FW1', ADR-047 rule 5).
+    /// Unbounded outside a frame step.
+    #[inline]
+    pub const fn budget(&self) -> WorkBudget<'a> {
+        self.budget
+    }
+
+    /// Defer the rest of this element's `lane` work to a later frame
+    /// (FW1'): the frame step marks the element being rebuilt (the
+    /// context's current element, which the reconciler sets before every
+    /// `View::rebuild` it drives) on `lane` after publish, which re-arms
+    /// demand. A rebuild that applies queued results (task results) applies
+    /// what fits and defers the rest on `Lane::Rebuild`. A repeat is
+    /// dropped. With no current element (a context outside any rebuild)
+    /// nothing is deferred, and a warning is logged.
+    ///
+    /// Progress contract: a view that defers makes progress in every frame
+    /// it runs. Apply one unit, then check [`Self::budget`] before each
+    /// further unit, and defer only what is left; the frame step reports a
+    /// target re-armed 120 steps in a row (`FrameStep::stalled_deferrals`).
+    pub fn defer(&mut self, lane: Lane) {
+        let Some(target) = self.current_element_id else {
+            tracing::warn!(
+                target: "kui::frame",
+                ?lane,
+                "BuildContext::defer outside an element's rebuild: nothing deferred"
+            );
+            return;
+        };
+        let work = DeferredWork::Lane { target, lane };
+        if !self.deferred.contains(&work) {
+            self.deferred.push(work);
+        }
+    }
+
+    /// What this pass deferred.
+    pub(crate) fn take_deferred(&mut self) -> SmallVec<[DeferredWork; 2]> {
+        std::mem::take(&mut self.deferred)
     }
 
     /// Current animation transaction.
@@ -1510,6 +1572,9 @@ pub struct LayoutCtx<'a> {
     /// Depth of `node_id` from the container root. The container's top-level
     /// context is depth 0, so the root element is recorded at depth 1.
     node_depth: u32,
+    /// The frame step's work budget (FW1'). Unbounded unless the container
+    /// passed the step's; copied into every child context.
+    budget: WorkBudget<'a>,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -1536,6 +1601,7 @@ impl<'a> LayoutCtx<'a> {
             safe_area_insets,
             node_id: None,
             node_depth: 0,
+            budget: WorkBudget::unbounded(),
         }
     }
 
@@ -1571,6 +1637,7 @@ impl<'a> LayoutCtx<'a> {
             safe_area_insets: crate::layout::EdgeInsets::ZERO,
             node_id: None,
             node_depth: 0,
+            budget: WorkBudget::unbounded(),
         }
     }
 
@@ -1790,6 +1857,7 @@ impl<'a> LayoutCtx<'a> {
                 safe_area_insets: self.safe_area_insets,
                 node_id: Some(id),
                 node_depth: child_depth,
+                budget: self.budget,
             };
             child.layout(constraints, &mut child_ctx)
         };
@@ -1845,6 +1913,7 @@ impl<'a> LayoutCtx<'a> {
                 safe_area_insets: self.safe_area_insets,
                 node_id: Some(id),
                 node_depth: self.node_depth + 1,
+                budget: self.budget,
             };
             constraints.constrain(child.layout(constraints, &mut child_ctx))
         };
@@ -1862,6 +1931,40 @@ impl<'a> LayoutCtx<'a> {
     /// the nearest relayout boundary.
     pub fn mark_needs_layout(&mut self, id: ElementId) {
         self.owner.mark_needs_layout(id);
+    }
+
+    /// What the frame step may still spend on optional layout work (FW1',
+    /// ADR-047 rule 5): overscan realization and other work that may wait
+    /// a frame. Unbounded outside a frame step.
+    #[inline]
+    pub const fn budget(&self) -> WorkBudget<'a> {
+        self.budget
+    }
+
+    /// Run this layout under `budget`. The container passes the frame
+    /// step's; a context nobody gives one is unbounded.
+    #[must_use]
+    pub fn with_budget(mut self, budget: WorkBudget<'a>) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Defer the rest of this element's `lane` work to a later frame (FW1'):
+    /// the frame step marks the element on `lane` after publish, which
+    /// re-arms demand. A layout that defers still returns a size within its
+    /// constraints. At the container root (no element) it defers nothing.
+    ///
+    /// Progress contract: an element that defers makes progress in every
+    /// frame it runs. Do one unit of work, then check [`Self::budget`]
+    /// before each further unit, and defer only what is left. An element
+    /// that checks first and defers without working, in a frame whose
+    /// other work spent the budget, is re-armed every frame for nothing;
+    /// the frame step reports a target re-armed 120 steps in a row
+    /// (`FrameStep::stalled_deferrals`).
+    pub fn defer(&mut self, lane: Lane) {
+        if let Some(target) = self.node_id {
+            self.owner.defer(target, lane);
+        }
     }
 
     /// The environment for this subtree.
