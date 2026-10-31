@@ -13,13 +13,13 @@
 //! Matching is textual. Each needle is a method-call pattern with no
 //! argument, because several calls break the line right after the
 //! opening parenthesis. Comment lines are skipped. In kui's own sources
-//! an inline module under `#[cfg(test)]` is unit test code and is skipped
-//! too, up to its closing brace; the production code after it is read. An
-//! out-of-line `#[cfg(test)] mod name;` skips nothing: its file is a unit
-//! test file by name (`tests.rs`, `tests/`) or is read as any other. The
-//! needles and the self-tests' samples are built with `concat!` or
-//! `format!`, so this file holds no needle and needs no exclusion of its
-//! own.
+//! an inline module under `#[cfg(test)]` or `#[cfg(all(test, ..))]` is
+//! unit test code and is skipped too, up to its closing brace; the
+//! production code after it is read. An out-of-line `#[cfg(test)] mod
+//! name;` skips nothing: its file is a unit test file by name (`tests.rs`,
+//! `tests/`) or is read as any other. The needles and the self-tests'
+//! samples are built with `concat!` or `format!`, so this file holds no
+//! needle and needs no exclusion of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -240,6 +240,32 @@ fn production_code_after_a_test_module_is_scanned() {
 }
 
 #[test]
+fn a_test_module_that_also_needs_a_feature_is_skipped() {
+    let numbers = |body: &str| -> Vec<usize> {
+        scanned_lines("crates/kui/src/a.rs", body)
+            .iter()
+            .map(|(number, _)| *number)
+            .collect()
+    };
+    let gated = format!(
+        "#[cfg(all(test, feature = \"metrics\"))]\nmod tests {{\n    fn b() {{ y{FIRE}1); }}\n}}\nfn c() {{ z{FIRE}1); }}\n"
+    );
+    assert_eq!(
+        numbers(&gated),
+        vec![5],
+        "`all(test, ..)` builds the module only in a test"
+    );
+    let either = format!(
+        "#[cfg(any(test, feature = \"testing\"))]\nmod seams {{\n    fn b() {{ y{FIRE}1); }}\n}}\n"
+    );
+    assert_eq!(
+        numbers(&either),
+        vec![1, 2, 3, 4],
+        "`any(test, ..)` builds the module outside a test too"
+    );
+}
+
+#[test]
 fn pending_entries_are_unique_live_and_owned() {
     let mut seen = BTreeSet::new();
     for (path, needle, count, by) in PENDING {
@@ -278,8 +304,9 @@ fn is_kui_unit_test_file(relative: &str) -> bool {
 }
 
 /// The lines the gate reads, numbered from 1. Comment lines are skipped,
-/// and in kui's sources so is each inline module under `#[cfg(test)]`
-/// (kui's unit tests), from the attribute to the module's closing brace.
+/// and in kui's sources so is each inline module that only a test builds
+/// (kui's unit tests, see [`builds_only_in_a_test`]), from the attribute to
+/// the module's closing brace.
 fn scanned_lines<'a>(relative: &str, body: &'a str) -> Vec<(usize, &'a str)> {
     let kui_source = relative.starts_with("crates/kui/src/");
     let lines: Vec<&str> = body.lines().collect();
@@ -289,7 +316,7 @@ fn scanned_lines<'a>(relative: &str, body: &'a str) -> Vec<(usize, &'a str)> {
         let line = lines[index];
         let code = line.trim_start();
         if kui_source
-            && code.starts_with("#[cfg(test)]")
+            && builds_only_in_a_test(code)
             && let Some(end) = test_module_end(&lines, index)
         {
             index = end + 1;
@@ -303,8 +330,16 @@ fn scanned_lines<'a>(relative: &str, body: &'a str) -> Vec<(usize, &'a str)> {
     scanned
 }
 
+/// Whether `code` is a `cfg` attribute under which only a test build has
+/// the item: `#[cfg(test)]` or `#[cfg(all(test, ..))]`. Under
+/// `any(test, ..)` or any other predicate the item can be in a production
+/// build, so it is read.
+fn builds_only_in_a_test(code: &str) -> bool {
+    code.starts_with("#[cfg(test)]") || code.starts_with("#[cfg(all(test, ")
+}
+
 /// The index of the line that closes the inline module gated by the
-/// `#[cfg(test)]` at `attribute`: the first line after the `mod` line that
+/// test-only `cfg` at `attribute`: the first line after the `mod` line that
 /// is a lone `}` at the `mod` line's indentation (rustfmt's layout), or the
 /// last line when there is none. `None` when the attribute gates anything
 /// else, an out-of-line `mod name;` included, since that module's lines
