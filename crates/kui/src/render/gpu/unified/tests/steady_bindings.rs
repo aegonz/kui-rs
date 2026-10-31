@@ -21,14 +21,16 @@
 
 use std::time::Duration;
 
+use super::super::render_passes::uniform_binds;
 use super::boundary_blocks::gpu;
 use super::*;
 use crate::graphics::GpuErrorCount;
-use crate::layout::{CornerRadii, Rect, Transform2D};
+use crate::layout::{CornerRadii, Point, Rect, Transform2D};
+use crate::render::primitives::{PathCommand, PathPrimitive, RectPrimitive};
 use crate::render::{
     BackdropBlurPrimitive, ShaderRegistry, ShaderSchema, ShaderSource, ShaderUniforms,
 };
-use crate::style::Color;
+use crate::style::{Color, Stroke};
 
 /// The frames each test renders: the four that warm the arena ring, the
 /// first repeat, and the frame the test reads.
@@ -436,10 +438,11 @@ const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 /// A shader-paint job binds two uniform groups, its engine uniforms and the
 /// shader's own, and makes no group it does not bind: the depth patch
 /// rewrites the staged engine uniform instead of making a third. So a cold
-/// frame of two jobs makes one group per layout, which both jobs bind at
-/// their own offsets: the red square lands left of the middle and the blue
-/// one right of it. Only uniforms take the frame arena, and each job stages
-/// two, so the frame's uniforms fit four aligned slots.
+/// frame of two jobs, the frame's only draws, encodes four uniform binds
+/// and makes one group per layout, which both jobs bind at their own
+/// offsets: the red square lands left of the middle and the blue one right
+/// of it. Only uniforms take the frame arena, and each job stages two, so
+/// the frame's uniforms fit four aligned slots.
 #[test]
 fn shader_paint_binds_two_uniform_groups() {
     let Some(fixture) = gpu() else { return };
@@ -447,10 +450,11 @@ fn shader_paint_binds_two_uniform_groups() {
     let primitives = [square(RED, 20.0), square(BLUE, 140.0)];
 
     let before = renderer.render_work();
+    let binds_before = uniform_binds();
     let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
 
     assert_eq!(
-        renderer.shader_paint_uniform_binds.get(),
+        uniform_binds() - binds_before,
         4,
         "uniform groups bound by two shader-paint jobs"
     );
@@ -468,6 +472,95 @@ fn shader_paint_binds_two_uniform_groups() {
     assert_eq!(paint_at(&pixels, width, 40, 50), Paint::Red);
     assert_eq!(paint_at(&pixels, width, MIDDLE.0, MIDDLE.1), Paint::Neither);
     assert_eq!(paint_at(&pixels, width, 160, 50), Paint::Blue);
+    assert_eq!(errors.get(), 0);
+}
+
+/// A sharp rect, a rounded rect and a stroked path, red bands centred on
+/// rows 20, 50 and 80, each `alpha` opaque. They draw through three geometry
+/// pipelines that share one `Uniforms` group. The path slopes a little,
+/// because a level two-point path draws nothing in the main pass.
+fn three_geometry_pipelines(alpha: u8) -> Vec<Primitive> {
+    let red = Color::RED.with_alpha(alpha);
+    vec![
+        Primitive::filled_rect(Rect::from_xywh(20.0, 10.0, 60.0, 20.0), red),
+        Primitive::Rect(
+            RectPrimitive::new(Rect::from_xywh(20.0, 40.0, 60.0, 20.0))
+                .fill(red)
+                .corner_radii(CornerRadii::all(6.0)),
+        ),
+        Primitive::Path(
+            PathPrimitive::new(vec![
+                PathCommand::MoveTo(Point::new(20.0, 76.0)),
+                PathCommand::LineTo(Point::new(80.0, 84.0)),
+            ])
+            .stroke(Stroke::new(red, 10.0)),
+        ),
+    ]
+}
+
+/// Asserts that `pixels` show the three red bands of
+/// [`three_geometry_pipelines`].
+fn assert_three_bands(pixels: &[u8], frame: &str) {
+    for (shape, y) in [("sharp rect", 20), ("rounded rect", 50), ("path", 80)] {
+        assert_eq!(
+            paint_at(pixels, DRIFT_VIEWPORT.0, 50, y),
+            Paint::Red,
+            "{frame}: the {shape}"
+        );
+    }
+}
+
+/// Geometry pipelines that share a uniform group bind it once per pass, not
+/// once per pipeline switch, and a pass binds it again after anything else
+/// took slot 0. Three frames, each of its own uniform binds:
+/// - the main pass of three geometry pipelines binds the renderer's
+///   `Uniforms` once;
+/// - in a blur group the three draw in the group's inner pass, which binds
+///   the group's `Uniforms` slot once; the two blur passes and the
+///   composite bind one each;
+/// - a translucent rect, a blur group of the three and a translucent path,
+///   in that order: the main pass binds the rect's `Uniforms`, the
+///   composite's, and the `Uniforms` again for the path, and the inner pass
+///   and the blur passes bind as before.
+#[test]
+fn pipelines_sharing_a_uniform_group_bind_it_once_per_pass() {
+    let Some(fixture) = gpu() else { return };
+    let (mut renderer, errors) = renderer_with_error_counter(&fixture);
+    let mut frame_binds = |primitives: &[Primitive]| {
+        let before = uniform_binds();
+        let pixels = render_drift_frame(&fixture, &mut renderer, primitives, &[]);
+        (uniform_binds() - before, pixels)
+    };
+
+    let (binds, pixels) = frame_binds(&three_geometry_pipelines(255));
+    assert_eq!(
+        binds, 1,
+        "uniform binds of a frame of three geometry pipelines"
+    );
+    assert_three_bands(&pixels, "the plain frame");
+
+    let blurred = Primitive::blur_group(three_geometry_pipelines(255), 1.0);
+    let (binds, pixels) = frame_binds(std::slice::from_ref(&blurred));
+    assert_eq!(binds, 4, "uniform binds of a frame of one blur group");
+    assert_three_bands(&pixels, "the blurred frame");
+
+    let translucent = Color::RED.with_alpha(230);
+    let around = [
+        Primitive::filled_rect(Rect::from_xywh(110.0, 10.0, 60.0, 20.0), translucent),
+        Primitive::blur_group(three_geometry_pipelines(255), 1.0),
+        Primitive::Path(
+            PathPrimitive::new(vec![
+                PathCommand::MoveTo(Point::new(110.0, 76.0)),
+                PathCommand::LineTo(Point::new(170.0, 84.0)),
+            ])
+            .stroke(Stroke::new(translucent, 10.0)),
+        ),
+    ];
+    let (binds, pixels) = frame_binds(&around);
+    assert_eq!(binds, 6, "uniform binds of geometry around a blur group");
+    assert_three_bands(&pixels, "the blur group between geometry");
+    assert_eq!(paint_at(&pixels, DRIFT_VIEWPORT.0, 140, 20), Paint::Red);
+    assert_eq!(paint_at(&pixels, DRIFT_VIEWPORT.0, 140, 80), Paint::Red);
     assert_eq!(errors.get(), 0);
 }
 

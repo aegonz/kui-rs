@@ -64,8 +64,9 @@ struct FrameScratch {
 /// Pipeline + buffer-source binding state carried across one
 /// `fill_main_pass` invocation. The dispatch helpers compare against
 /// `state.pipeline` / `state.source` to skip redundant `set_pipeline` /
-/// `set_vertex_buffer` calls.
-struct PassDrawState {
+/// `set_vertex_buffer` calls, and bind every slot-0 uniform through
+/// `state.uniforms`, which skips a repeated one.
+struct PassDrawState<'a> {
     pipeline: Option<BoundPipeline>,
     /// Currently-bound buffer source. Also keys the index-buffer
     /// binding (audit E9): the index buffer depends only on the
@@ -91,9 +92,11 @@ struct PassDrawState {
     /// `fill_main_pass` is `&self`, so it returns this count and its
     /// caller adds it to the frame's work.
     effect_composites: u64,
+    /// The uniform group the pass has bound at slot 0.
+    uniforms: SlotZeroUniforms<'a>,
 }
 
-impl PassDrawState {
+impl PassDrawState<'_> {
     /// True when switching to `source` requires (re)binding that
     /// source's index buffer — i.e. the bound source is different (or
     /// nothing is bound yet). Pipeline transitions within one source
@@ -136,6 +139,68 @@ impl BoundaryOverrideState {
             Some(idx) => Self::Override(idx),
         }
     }
+}
+
+/// The uniform group, and its dynamic offset, that a pass has bound at
+/// slot 0, where every pass binds a uniform.
+///
+/// wgpu records every bind that passes a dynamic offset, even one that
+/// repeats what is bound, then validates it and binds it again on the
+/// backend when the pass ends. A pass that switches between geometry
+/// pipelines sharing one uniform group would pay that on every switch.
+/// [`Self::bind`] skips the repeat. wgpu keeps a bound group and its
+/// offset across a pipeline switch, and binds them again itself where the
+/// new pipeline's layout needs it, so a skipped repeat changes nothing the
+/// pass draws. That holds while every slot-0 bind of a pass goes through
+/// one value, made empty when the pass begins.
+#[derive(Default)]
+pub(super) struct SlotZeroUniforms<'a>(Option<(&'a wgpu::BindGroup, u32)>);
+
+impl<'a> SlotZeroUniforms<'a> {
+    /// Binds the uniform `group` at slot 0, at dynamic offset `offset`,
+    /// unless the pass has that group bound there at that offset already.
+    pub(super) fn bind(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        group: &'a wgpu::BindGroup,
+        offset: u32,
+    ) {
+        if self
+            .0
+            .is_some_and(|(bound, at)| std::ptr::eq(bound, group) && at == offset)
+        {
+            return;
+        }
+        self.0 = Some((group, offset));
+        bind_uniforms(pass, 0, group, offset);
+    }
+}
+
+/// Binds the uniform `group` at `index`, at its one dynamic offset. Every
+/// uniform bind the renderer encodes goes through here.
+pub(super) fn bind_uniforms(
+    pass: &mut wgpu::RenderPass<'_>,
+    index: u32,
+    group: &wgpu::BindGroup,
+    offset: u32,
+) {
+    pass.set_bind_group(index, group, &[offset]);
+    #[cfg(test)]
+    UNIFORM_BINDS.with(|binds| binds.set(binds.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The uniform binds this thread has encoded, through [`bind_uniforms`].
+    static UNIFORM_BINDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The uniform binds the calling thread has encoded so far. A test reads it
+/// before and after a frame it renders on its own thread, so tests drawing
+/// in parallel do not see each other's binds.
+#[cfg(test)]
+pub(super) fn uniform_binds() -> u64 {
+    UNIFORM_BINDS.with(std::cell::Cell::get)
 }
 
 /// Scissor context shared by every dispatch site of one main-pass
@@ -1400,6 +1465,7 @@ impl UnifiedRenderer {
             boundary_uniform_override: BoundaryOverrideState::Unknown,
             draw_calls: 0,
             effect_composites: 0,
+            uniforms: SlotZeroUniforms::default(),
         };
         // Track pipeline rebinds across the batch loop so the per-pass
         // summary can report how many GPU `set_pipeline` calls the
@@ -1594,9 +1660,10 @@ impl UnifiedRenderer {
     ///
     /// `uniform_override` selects the slot-0 uniform bind group — see
     /// [`Self::geometry_uniform_bind_groups`].
-    fn bind_geometry_pipeline_dynamic(
-        &self,
+    fn bind_geometry_pipeline_dynamic<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
+        uniforms: &mut SlotZeroUniforms<'a>,
         pipeline: GeometryPipeline,
         variant: PipelineVariant,
         uniform_override: Option<u32>,
@@ -1612,7 +1679,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[0]);
+                uniforms.bind(render_pass, unified_bg, 0);
                 render_pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             }
@@ -1623,7 +1690,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[0]);
+                uniforms.bind(render_pass, unified_bg, 0);
                 render_pass.set_vertex_buffer(0, self.rounded_rect_vertex_buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -1633,7 +1700,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, line_aa_bg, &[0]);
+                uniforms.bind(render_pass, line_aa_bg, 0);
                 render_pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, self.line_aa_vertex_buffer.slice(..));
             }
@@ -1644,7 +1711,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[0]);
+                uniforms.bind(render_pass, unified_bg, 0);
                 render_pass.set_vertex_buffer(0, self.path_aa_vertex_buffer.slice(..));
             }
         }
@@ -1662,9 +1729,10 @@ impl UnifiedRenderer {
     /// vertices carry `depth = 0.0` placeholders from the legacy
     /// depth-unaware tessellator and would fail `GreaterEqual` against
     /// any positive pre-slice depth.
-    fn bind_geometry_pipeline_boundary(
-        &self,
+    fn bind_geometry_pipeline_boundary<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
+        uniforms: &mut SlotZeroUniforms<'a>,
         pipeline: GeometryPipeline,
         variant: PipelineVariant,
         uniform_override: Option<u32>,
@@ -1680,7 +1748,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[0]);
+                uniforms.bind(render_pass, unified_bg, 0);
                 render_pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 render_pass.set_vertex_buffer(0, self.boundary_buffers.unified.buffer.slice(..));
             }
@@ -1691,7 +1759,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[0]);
+                uniforms.bind(render_pass, unified_bg, 0);
                 render_pass
                     .set_vertex_buffer(0, self.boundary_buffers.rounded_rect.buffer.slice(..));
             }
@@ -1702,7 +1770,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, line_aa_bg, &[0]);
+                uniforms.bind(render_pass, line_aa_bg, 0);
                 render_pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, self.boundary_buffers.line_aa.buffer.slice(..));
             }
@@ -1713,7 +1781,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[0]);
+                uniforms.bind(render_pass, unified_bg, 0);
                 render_pass.set_vertex_buffer(0, self.boundary_buffers.path_aa.buffer.slice(..));
             }
         }
@@ -1737,11 +1805,11 @@ impl UnifiedRenderer {
     /// [`DrawBatch::Geometry`]); it binds that slice's `origin_offset`
     /// uniform in place of the frame-global one.
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_geometry(
-        &self,
+    fn dispatch_geometry<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
         scissors: PassScissors<'_>,
-        state: &mut PassDrawState,
+        state: &mut PassDrawState<'a>,
         pipeline: GeometryPipeline,
         scissor: Option<ScissorRect>,
         is_opaque: bool,
@@ -1764,7 +1832,13 @@ impl UnifiedRenderer {
                 render_pass
                     .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             }
-            self.bind_geometry_pipeline_dynamic(render_pass, pipeline, variant, uniform_override);
+            self.bind_geometry_pipeline_dynamic(
+                render_pass,
+                &mut state.uniforms,
+                pipeline,
+                variant,
+                uniform_override,
+            );
             state.pipeline = Some(desired);
             state.source = Some(BufferSource::Dynamic);
             state.boundary_uniform_override =
@@ -1784,11 +1858,11 @@ impl UnifiedRenderer {
     /// `draw_indexed` against the retained boundary buffer with
     /// `base_vertex` offset.
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_boundary_geometry(
-        &self,
+    fn dispatch_boundary_geometry<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
         scissors: PassScissors<'_>,
-        state: &mut PassDrawState,
+        state: &mut PassDrawState<'a>,
         pipeline: GeometryPipeline,
         scissor: Option<ScissorRect>,
         draw: BoundaryDraw,
@@ -1796,7 +1870,7 @@ impl UnifiedRenderer {
         let variant = variant_for_batch(draw.is_opaque, draw.no_depth);
         let desired = BoundPipeline::geometry(pipeline, variant);
         // A pipeline rebind always implies fresh uniform bind groups
-        // (the rebind path calls `set_bind_group` on slot 0). So a
+        // (the rebind path binds slot 0's uniforms). So a
         // change in `uniform_override` only forces a rebind on its own
         // when the pipeline+source state is otherwise stable — see
         // `bind_geometry_pipeline_boundary` for the slot assignments.
@@ -1816,6 +1890,7 @@ impl UnifiedRenderer {
             }
             self.bind_geometry_pipeline_boundary(
                 render_pass,
+                &mut state.uniforms,
                 pipeline,
                 variant,
                 draw.uniform_override,
@@ -1843,17 +1918,17 @@ impl UnifiedRenderer {
     /// `position.z` is a hard-coded 0.0 placeholder, so the
     /// GreaterEqual variant would reject it against any opaque content
     /// drawn this frame.
-    fn dispatch_blur_composite(
-        &self,
+    fn dispatch_blur_composite<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
         scissors: PassScissors<'_>,
-        state: &mut PassDrawState,
+        state: &mut PassDrawState<'a>,
         scissor: Option<ScissorRect>,
         composite: &BlurOutput,
     ) {
         let (uniforms, offset) = self.uniform_ring.bind(composite.uniform_slot);
         render_pass.set_pipeline(self.blur_composite_pipeline_for_variant());
-        render_pass.set_bind_group(0, uniforms, &[offset]);
+        state.uniforms.bind(render_pass, uniforms, offset);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::BlurComposite,
@@ -1885,13 +1960,13 @@ impl UnifiedRenderer {
     /// (built upfront in `emit_raster_cache_composite`); this path
     /// just binds and draws. The group binds its own arena slice, so
     /// it binds at dynamic offset 0.
-    fn dispatch_raster_cache_composite(
-        &self,
+    fn dispatch_raster_cache_composite<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
         scissors: PassScissors<'_>,
-        state: &mut PassDrawState,
+        state: &mut PassDrawState<'a>,
         scissor: Option<ScissorRect>,
-        job: &super::boundary_raster_cache::RasterComposeJob,
+        job: &'a super::boundary_raster_cache::RasterComposeJob,
     ) {
         let pipeline = match raster_cache_composite_variant() {
             PipelineVariant::DepthNoop => &self.static_graphic_pipeline_no_depth,
@@ -1899,7 +1974,7 @@ impl UnifiedRenderer {
             PipelineVariant::Opaque => &self.static_graphic_pipeline_opaque,
         };
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, &job.uniform_bind_group, &[0]);
+        state.uniforms.bind(render_pass, &job.uniform_bind_group, 0);
         render_pass.set_bind_group(1, job.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::StaticGraphic,
@@ -1914,17 +1989,17 @@ impl UnifiedRenderer {
         state.draw_calls += draws;
     }
 
-    fn dispatch_static_graphic_composite(
-        &self,
+    fn dispatch_static_graphic_composite<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
         scissors: PassScissors<'_>,
-        state: &mut PassDrawState,
+        state: &mut PassDrawState<'a>,
         scissor: Option<ScissorRect>,
         composite: &StaticGraphicOutput,
     ) {
         let (uniforms, offset) = self.uniform_ring.bind(composite.uniform_slot);
         render_pass.set_pipeline(&self.static_graphic_pipeline);
-        render_pass.set_bind_group(0, uniforms, &[offset]);
+        state.uniforms.bind(render_pass, uniforms, offset);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::StaticGraphic,
@@ -1939,11 +2014,11 @@ impl UnifiedRenderer {
         state.draw_calls += draws;
     }
 
-    fn dispatch_shader_paint(
-        &self,
+    fn dispatch_shader_paint<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
         scissors: PassScissors<'_>,
-        state: &mut PassDrawState,
+        state: &mut PassDrawState<'a>,
         scissor: Option<ScissorRect>,
         job_index: usize,
     ) {
@@ -1957,11 +2032,8 @@ impl UnifiedRenderer {
         let (engine, engine_offset) = self.uniform_ring.bind(job.engine_slot);
         let (user, user_offset) = self.uniform_ring.bind(job.user_slot);
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, engine, &[engine_offset]);
-        render_pass.set_bind_group(1, user, &[user_offset]);
-        #[cfg(test)]
-        self.shader_paint_uniform_binds
-            .set(self.shader_paint_uniform_binds.get() + 2);
+        state.uniforms.bind(render_pass, engine, engine_offset);
+        bind_uniforms(render_pass, 1, user, user_offset);
         // Reset the cached pipeline tag so a following geometry batch rebinds.
         state.pipeline = None;
         let mut draws: u64 = 0;
@@ -1973,11 +2045,11 @@ impl UnifiedRenderer {
         state.draw_calls += draws;
     }
 
-    fn dispatch_shader_effect_composite(
-        &self,
+    fn dispatch_shader_effect_composite<'a>(
+        &'a self,
         render_pass: &mut wgpu::RenderPass<'_>,
         scissors: PassScissors<'_>,
-        state: &mut PassDrawState,
+        state: &mut PassDrawState<'a>,
         scissor: Option<ScissorRect>,
         output: &ShaderEffectOutput,
     ) {
@@ -1988,8 +2060,8 @@ impl UnifiedRenderer {
         let (engine, engine_offset) = self.uniform_ring.bind(output.engine_slot);
         let (user, user_offset) = self.uniform_ring.bind(output.user_slot);
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, engine, &[engine_offset]);
-        render_pass.set_bind_group(1, user, &[user_offset]);
+        state.uniforms.bind(render_pass, engine, engine_offset);
+        bind_uniforms(render_pass, 1, user, user_offset);
         render_pass.set_bind_group(2, output.texture_bind_group.as_ref(), &[]);
         state.pipeline = None;
         let mut draws: u64 = 0;
@@ -2205,7 +2277,7 @@ impl UnifiedRenderer {
         });
         let (uniforms, offset) = self.uniform_ring.bind(uniform_slot);
         pass.set_pipeline(self.blur_composite_pipeline_for_variant());
-        pass.set_bind_group(0, uniforms, &[offset]);
+        bind_uniforms(&mut pass, 0, uniforms, offset);
         pass.set_bind_group(1, texture_bg, &[]);
         pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
         pass.draw(0..6, 0..1);
@@ -3029,6 +3101,7 @@ mod tests {
             boundary_uniform_override: BoundaryOverrideState::Unknown,
             draw_calls: 0,
             effect_composites: 0,
+            uniforms: SlotZeroUniforms::default(),
         };
         // Fresh pass: nothing bound — both sources need a bind.
         assert!(state.needs_index_rebind(BufferSource::Dynamic));

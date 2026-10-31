@@ -786,11 +786,6 @@ pub struct UnifiedRenderer {
     /// tests that say "measured once" count them.
     #[cfg(test)]
     boundary_snapshot_measures: u64,
-    /// How many uniform groups shader-paint draws have bound. The test that
-    /// says a shader-paint job binds two uniform groups counts them;
-    /// binding is `&self`, so this is a `Cell`.
-    #[cfg(test)]
-    shader_paint_uniform_binds: std::cell::Cell<u64>,
     /// How many `RasterCacheComposite` batches have reached the main passes
     /// ([`Self::raster_composites`]).
     #[cfg(any(test, feature = "test-introspection"))]
