@@ -1466,7 +1466,7 @@ pub struct Side {
 /// to judge it.
 ///
 /// Such a frame must already equal a fresh build of the state and leave no
-/// work for a next frame, with two exceptions. First, when the operation
+/// work for a next frame, with one exception: when the operation
 /// moved a different element under a stationary pointer, the post-layout
 /// hover refresh hovers it inside the frame, and the same `layout()` call
 /// runs the rebuild and the layout its hover reaction asks for; a reaction
@@ -1478,10 +1478,10 @@ pub struct Side {
 /// ([`easing_lost_hover_rects`]: a gained hover, a button's lost hover and
 /// a hover change onto an element with no reaction, such as a row
 /// background, all show in the frame, so their rects tolerate nothing); the
-/// layout and everything else must already be final. Second, a theme
-/// switch may leave a scheduler wake (it asks for one more frame from
-/// inside the frame that applies it; see
-/// `theme_switch_leaves_no_frame_behind.rs`).
+/// layout and everything else must already be final. A theme switch gets no
+/// exception: the frame it asks for installs the theme and reconciles the
+/// whole tree, and asks for no frame after it
+/// (`theme_switch_leaves_no_frame_behind.rs`).
 ///
 /// The frame that applies a wheel scroll gets a weaker check
 /// ([`Op::scroll_first_frame`]): its scroll offset and layout must be
@@ -1503,8 +1503,6 @@ pub struct FirstFrame {
     pub hover_gained: Vec<String>,
     /// The frame applied a wheel scroll (the weaker check).
     pub scrolled: bool,
-    /// The frame applied a theme switch.
-    pub theme: bool,
     /// Work the frame left for a next frame (`Driven::pending_work`).
     pub left_work: Option<PendingWork>,
     /// When a one-frame operation's frame left work: whether the next frame
@@ -1517,17 +1515,13 @@ pub struct FirstFrame {
 }
 
 impl FirstFrame {
-    /// The work a one-frame operation's frame left that neither the hover
-    /// reactions of the elements whose hover it changed nor a theme
-    /// switch's request for one more frame explains, described; `None`
-    /// when it left none, or when it applied a wheel scroll (which may
-    /// leave work).
+    /// The work a one-frame operation's frame left that the hover reactions
+    /// of the elements whose hover it changed do not explain, described;
+    /// `None` when it left none, or when it applied a wheel scroll (which
+    /// may leave work).
     fn unexplained_work(&self) -> Option<String> {
         let work = self.left_work.filter(|_| !self.scrolled)?;
-        let mut allowed = PendingWork {
-            wake: self.theme,
-            ..PendingWork::default()
-        };
+        let mut allowed = PendingWork::default();
         let mut unknown = Vec::new();
         let lost = self.hover_lost.iter().map(|name| (name, true));
         let gained = self.hover_gained.iter().map(|name| (name, false));
@@ -1547,11 +1541,10 @@ impl FirstFrame {
         Some(format!(
             "the frame that applied the operation left work for a next frame ({work}); beyond \
              what {} explains: {rest}{}",
-            match (self.hover_moved, self.theme) {
-                (true, true) => "the theme switch and the hover change",
-                (true, false) => "the hover change",
-                (false, true) => "the theme switch",
-                (false, false) => "nothing",
+            if self.hover_moved {
+                "the hover change"
+            } else {
+                "nothing"
             },
             if self.hover_moved {
                 format!(
@@ -1950,7 +1943,6 @@ impl Incremental {
                     hover_lost,
                     hover_gained,
                     scrolled: !one_frame,
-                    theme,
                     left_work,
                     next_frame_same,
                     next_frame,
