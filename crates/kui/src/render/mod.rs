@@ -103,8 +103,14 @@ pub use context::{BoundarySliceToken, BoxStyle, RenderContext, ShapeBuilder};
 pub(crate) use display_list::{DisplayList, DisplayListReplay, DisplayListReplayScratch};
 pub use frame_snapshot::{FrameSnapshot, PendingWindowGeometry};
 pub use golden::{assert_primitives_snapshot, primitive_signature};
+#[expect(
+    unused_imports,
+    reason = "nothing outside `render::gpu` names it until the window's Paint re-arm is wired to the set"
+)]
+pub(crate) use gpu::Repaint;
 pub use gpu::{
-    PipelineDesc, PipelineKind, PipelineSet, PipelineVariant, RenderWorkCounts, UnifiedRenderer,
+    PipelineDesc, PipelineKind, PipelineReady, PipelineSet, PipelineVariant, RenderWorkCounts,
+    UnifiedRenderer,
 };
 #[cfg(any(test, feature = "test-introspection"))]
 pub use gpu::{PlacedGlyphImage, placed_text_glyphs};

@@ -7792,15 +7792,15 @@ fn a_blur_group_wider_than_the_device_allows_renders_without_a_gpu_error() {
 
 // ---------- Compile counts (ADR-047 rule 5) ----------
 
-/// A renderer built the way this file's tests build one, with no user
-/// shader and no error handler installed on the fixture's device.
+/// A renderer with no user shader and no error handler installed on the
+/// fixture's device, on a fresh set with no worker, so every compile of its
+/// construction runs on the calling thread.
 fn renderer_for_compile_count(fixture: &test_gpu_fixture::TestGpuFixture) -> UnifiedRenderer {
-    UnifiedRenderer::new(
-        Arc::clone(&fixture.device),
+    UnifiedRenderer::with_pipelines(
+        &set_without_worker(fixture, crate::render::ShaderRegistry::new()),
         Arc::clone(&fixture.queue),
         TextureFormat::Rgba8UnormSrgb,
         Arc::new(Mutex::new(TextSystem::new())),
-        &crate::render::ShaderRegistry::new(),
         crate::graphics::GpuErrorCount::default(),
     )
 }
@@ -7834,7 +7834,11 @@ fn set_without_worker(
     fixture: &test_gpu_fixture::TestGpuFixture,
     registry: crate::render::ShaderRegistry,
 ) -> Arc<crate::render::PipelineSet> {
-    crate::render::PipelineSet::new(Arc::clone(&fixture.device), Arc::new(registry))
+    crate::render::PipelineSet::with_build_threads(
+        Arc::clone(&fixture.device),
+        Arc::new(registry),
+        0,
+    )
 }
 
 /// Renderers on one set share its pipelines; the second one compiles
