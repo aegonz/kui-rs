@@ -19,6 +19,14 @@ use super::{ColumnMetricDamage, IntentReceipt, IntentToken, TableDataError, Tabl
 mod columns;
 mod data;
 mod query;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "tables TB2 Task 16 reads snapshots through the store"
+    )
+)]
+mod storage;
 mod worker;
 
 pub use columns::{InMemoryColumnSnapshot, InMemoryTableColumnControls, InMemoryTableColumnSource};
