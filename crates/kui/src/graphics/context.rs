@@ -614,13 +614,15 @@ mod tests {
 
     /// The context's set builds the guessed surface format (and the
     /// screenshotter's format under `devtools`) without being asked, on its
-    /// worker, and stamps `PipelinesPrewarmed`.
+    /// worker, and stamps `PipelinesPrewarmed`. The test polls with
+    /// `is_built`, which queues nothing, so every build it sees was queued
+    /// by the context.
     #[test]
     fn the_context_prewarms_the_guessed_surface_format() {
         use std::time::{Duration, Instant};
 
         use crate::metrics::startup::{StartupStage, StartupTimeline};
-        use crate::render::{PipelineDesc, PipelineReady, PipelineSet, ShaderRegistry};
+        use crate::render::{PipelineDesc, PipelineSet, ShaderRegistry};
 
         if crate::render::TestGpuFixture::try_new().is_none() {
             return; // no adapter available (CI): skip
@@ -639,8 +641,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_mins(2);
         loop {
             let built = formats.iter().all(|&format| {
-                PipelineDesc::engine(format)
-                    .all(|desc| matches!(context.pipelines.get(desc), PipelineReady::Ready(_)))
+                PipelineDesc::engine(format).all(|desc| context.pipelines.is_built(desc))
             });
             if built
                 && StartupTimeline::global()

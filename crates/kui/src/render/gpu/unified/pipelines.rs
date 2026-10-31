@@ -469,6 +469,18 @@ impl PipelineSet {
         }
     }
 
+    /// Whether `desc` is built. Unlike [`Self::get`] it queues nothing, so a
+    /// test that polls with it asks for no build (tests).
+    #[cfg(test)]
+    pub(crate) fn is_built(&self, desc: PipelineDesc) -> bool {
+        self.shared
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&desc)
+            .is_some_and(|slot| slot.pipeline.get().is_some())
+    }
+
     fn prewarm_inner(&self, format: TextureFormat, then: Option<Then>) {
         self.note_format(format);
         let registry = &self.shared.registry;
