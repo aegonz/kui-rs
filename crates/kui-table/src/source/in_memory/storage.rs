@@ -118,13 +118,6 @@ impl<CellInput, RowKey: TableKey> RowStore<CellInput, RowKey> {
 
     /// Overwrite a resident row in place, or insert a new key into a free
     /// slot (else a new slot at the end). O(log n).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "single-row writes have no caller outside the store's tests yet"
-        )
-    )]
     pub(super) fn upsert(&mut self, key: RowKey, value: CellInput) -> Upserted {
         self.version = next_version();
         if let Some(storage) = self.storage_of(&key) {
@@ -150,13 +143,6 @@ impl<CellInput, RowKey: TableKey> RowStore<CellInput, RowKey> {
 
     /// Remove a resident row: its slot becomes a tombstone on the free
     /// stack. Returns the slot, or `None` for a key that is not resident.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "single-row writes have no caller outside the store's tests yet"
-        )
-    )]
     pub(super) fn remove(&mut self, key: &RowKey) -> Option<usize> {
         let storage = self.storage_of(key)?;
         self.version = next_version();

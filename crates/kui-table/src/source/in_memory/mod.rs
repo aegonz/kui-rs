@@ -22,7 +22,9 @@ mod storage;
 mod worker;
 
 pub use columns::{InMemoryColumnSnapshot, InMemoryTableColumnControls, InMemoryTableColumnSource};
-pub use data::{InMemoryDataSnapshot, InMemoryTableControls, InMemoryTableDataSource};
+pub use data::{
+    InMemoryDataSnapshot, InMemoryTableControls, InMemoryTableDataSource, TableTransaction,
+};
 
 pub type InMemoryComparator<CellInput> =
     Arc<dyn Fn(&CellInput, &CellInput) -> CmpOrdering + Send + Sync>;
