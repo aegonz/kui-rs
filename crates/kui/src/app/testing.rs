@@ -33,9 +33,9 @@ use crate::event::{
     create_window_channel,
 };
 use crate::graphics::SurfaceFrameOutcome;
-use crate::layout::Size;
+use crate::layout::{Rect, Size};
 use crate::platform::{OsActivity, OsActivityCell};
-use crate::render::FrameSnapshot;
+use crate::render::{FrameSnapshot, RenderDeferrals};
 use crate::scheduler::SchedulerBinding;
 use crate::view_host::{ViewContainer, ViewFactory};
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
@@ -100,6 +100,8 @@ pub struct ProbeState {
     pub deadlines: u64,
     /// Wakes that carried a render-thread retry request.
     pub retries: u64,
+    /// Wakes that carried a render deferral (`WakeReason::DEFERRED`, FW2').
+    pub deferred_wakes: u64,
     /// Presented feedback the loop fed to its scheduler. The render thread
     /// stores the feedback without a wake, so this never adds to `wakes`.
     pub presented_feedback: u64,
@@ -138,6 +140,11 @@ impl LoopProbe {
         state.link_ticks += u64::from(link);
         state.deadlines += u64::from(deadline);
         state.retries += u64::from(retry);
+    }
+
+    pub(crate) fn deferred_wake(&self) {
+        self.state.lock().deferred_wakes += 1;
+        self.changed.notify_all();
     }
 
     pub(crate) fn presented(&self, frame_id: u64) {
@@ -241,6 +248,7 @@ pub struct LoopHarness {
     probe: Arc<LoopProbe>,
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
     transient_skips: Arc<AtomicU32>,
+    defer_next: Arc<Mutex<Option<(Rect, bool)>>>,
     present_gate: Arc<PresentGate>,
     /// The loop's UI thread; `None` once joined.
     thread: Option<UiThreadHandle>,
@@ -297,6 +305,7 @@ impl LoopHarness {
             create_control_channels(Arc::new(crate::event::wake_queue::NoHost));
         let presented = Arc::new(Mutex::new(Vec::new()));
         let transient_skips = Arc::new(AtomicU32::new(0));
+        let defer_next = Arc::new(Mutex::new(None));
         let present_gate = Arc::new(PresentGate::default());
         let id = WindowId::next();
         let session_id = WindowSessionId::next();
@@ -314,6 +323,8 @@ impl LoopHarness {
             CountingPresenter {
                 presented: Arc::clone(&presented),
                 transient_skips: Arc::clone(&transient_skips),
+                defer_next: Arc::clone(&defer_next),
+                deferred: RenderDeferrals::default(),
                 gate: Arc::clone(&present_gate),
             },
             id,
@@ -367,6 +378,7 @@ impl LoopHarness {
             probe,
             presented,
             transient_skips,
+            defer_next,
             present_gate,
             thread: Some(thread),
             deaths,
@@ -473,6 +485,15 @@ impl LoopHarness {
     /// re-produce (`WakeReason::RETRY`).
     pub fn skip_presents(&self, count: u32) {
         self.transient_skips.store(count, Ordering::SeqCst);
+    }
+
+    /// Make the next submitted present defer render work that would draw
+    /// `region`, as a renderer's `defer_render_work` does (FW2'). Work that
+    /// fits a later frame (`never_fits` false) makes the render thread
+    /// signal `WakeReason::DEFERRED`; work that never fits is counted on the
+    /// wake slot (`WakeSlot::deferrals_suppressed`).
+    pub fn defer_next_render(&self, region: Rect, never_fits: bool) {
+        *self.defer_next.lock() = Some((region, never_fits));
     }
 
     /// Stop the render thread inside its next present, until the returned
@@ -758,6 +779,12 @@ struct CountingPresenter {
     transient_skips: Arc<AtomicU32>,
     /// Where a present waits while a test holds the presenter.
     gate: Arc<PresentGate>,
+    /// Render work the next submitted present defers, and whether it never
+    /// fits ([`LoopHarness::defer_next_render`]).
+    defer_next: Arc<Mutex<Option<(Rect, bool)>>>,
+    /// What the last submitted present deferred, until the render thread
+    /// takes it.
+    deferred: RenderDeferrals,
 }
 
 impl PresentFrame for CountingPresenter {
@@ -777,10 +804,18 @@ impl PresentFrame for CountingPresenter {
             viewport: snapshot.viewport,
             render_budget: snapshot.render_budget,
         });
+        let defer = self.defer_next.lock().take();
+        if let Some((region, never_fits)) = defer {
+            self.deferred.defer(region, never_fits);
+        }
         // A present-return instant, as `Queue::present` gives the
         // compositor: without one the render thread reports no presented
         // feedback, and the loop tests could not see what that feedback
         // costs the window task.
         SurfaceFrameOutcome::submitted_at(Instant::now())
+    }
+
+    fn take_render_deferrals(&mut self) -> RenderDeferrals {
+        std::mem::take(&mut self.deferred)
     }
 }

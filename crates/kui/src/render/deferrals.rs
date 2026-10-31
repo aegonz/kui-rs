@@ -37,25 +37,11 @@ impl RenderDeferrals {
     }
 
     /// Pieces of deferred work that fit a later frame.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests read the counts until the render thread takes them"
-        )
-    )]
     pub(crate) const fn fitting(&self) -> u32 {
         self.fitting
     }
 
     /// Pieces of deferred work whose estimate alone exceeds r(T).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests read the counts until the render thread takes them"
-        )
-    )]
     pub(crate) const fn never_fits(&self) -> u32 {
         self.never_fits
     }
