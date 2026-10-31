@@ -59,6 +59,14 @@ mod tess_groups;
 mod tess_primitives;
 #[cfg(any(test, feature = "test-introspection"))]
 mod text_introspection;
+// Only the ring's own tests use it until the renderer's per-frame uniforms
+// move onto it. The workspace denies warnings, so the expectation fails the
+// build as soon as a frame path calls it, and cannot outlive that call.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only its tests stage uniforms on the ring yet")
+)]
+mod uniform_ring;
 mod upload_cache;
 mod work_counts;
 
@@ -848,6 +856,12 @@ pub struct UnifiedRenderer {
     /// `begin_frame` is called at the top of every `render_source`.
     /// See [`frame_arena_pool::BufferPool`].
     frame_arena_pool: frame_arena_pool::BufferPool,
+    /// Per-frame uniforms staged in [`Self::frame_arena_pool`]'s blocks,
+    /// written once per frame and bound with dynamic offsets through bind
+    /// groups made once per (arena, block, layout). See
+    /// [`uniform_ring::UniformRing`].
+    #[expect(dead_code, reason = "no frame path stages a uniform on the ring yet")]
+    uniform_ring: uniform_ring::UniformRing,
     /// Cached `Depth32Float` depth attachment for the main render pass.
     /// Recreated when the target texture's size changes. `None` until
     /// the first `render_source` call sizes it.

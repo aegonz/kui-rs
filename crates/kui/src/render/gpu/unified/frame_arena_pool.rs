@@ -124,7 +124,6 @@ impl BufferPool {
 
     /// Cached uniform alignment from device limits. Use when sizing
     /// uniform allocations.
-    #[cfg(test)]
     pub(super) fn uniform_alignment(&self) -> u64 {
         self.uniform_alignment
     }
@@ -270,9 +269,10 @@ impl BufferPool {
         self.frame_index
     }
 
-    /// Read the current bump cursor for the active arena. Tests
-    /// only.
-    #[cfg(test)]
+    /// The active arena's bump cursor: the byte of its current block
+    /// where the next allocation starts, before alignment. The uniform
+    /// ring reads it before reserving a slot, to tell whether anything
+    /// was allocated after its last slot.
     pub(super) fn current_cursor(&self) -> u64 {
         self.arenas[self.frame_index].cursor
     }
