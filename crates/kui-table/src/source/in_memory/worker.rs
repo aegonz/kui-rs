@@ -596,16 +596,10 @@ fn apply_edits<CellInput: PartialEq, RowKey: TableKey>(
             removes.push(key);
             continue;
         };
-        if store
-            .storage_of(&key)
-            .and_then(|storage| store.get(storage))
-            .is_some_and(|current| *current == value)
-        {
-            continue;
-        }
         match store.upsert(key, value) {
-            Upserted::Updated { storage } => changes.updated.push(storage),
-            Upserted::Inserted { storage } => changes.inserted.push(storage),
+            Some(Upserted::Updated { storage }) => changes.updated.push(storage),
+            Some(Upserted::Inserted { storage }) => changes.inserted.push(storage),
+            None => {}
         }
     }
     for key in removes {

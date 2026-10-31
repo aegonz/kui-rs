@@ -117,14 +117,23 @@ impl<CellInput, RowKey: TableKey> RowStore<CellInput, RowKey> {
     }
 
     /// Overwrite a resident row in place, or insert a new key into a free
-    /// slot (else a new slot at the end). O(log n).
-    pub(super) fn upsert(&mut self, key: RowKey, value: CellInput) -> Upserted {
-        self.version = next_version();
+    /// slot (else a new slot at the end). A row that already holds `value`
+    /// is left as it is: nothing is written, the version stays, and it
+    /// returns `None`. One key lookup; O(log n).
+    pub(super) fn upsert(&mut self, key: RowKey, value: CellInput) -> Option<Upserted>
+    where
+        CellInput: PartialEq,
+    {
         if let Some(storage) = self.storage_of(&key) {
+            if self.get(storage) == Some(&value) {
+                return None;
+            }
+            self.version = next_version();
             let written = self.values.set_mut(storage, Some(value));
             debug_assert!(written, "an indexed slot is in bounds");
-            return Upserted::Updated { storage };
+            return Some(Upserted::Updated { storage });
         }
+        self.version = next_version();
         self.live += 1;
         if let Some(&storage) = self.free.peek() {
             self.free.pop_mut();
@@ -132,13 +141,13 @@ impl<CellInput, RowKey: TableKey> RowStore<CellInput, RowKey> {
                 && self.keys.set_mut(storage, Some(key.clone()));
             debug_assert!(written, "a free slot is in bounds");
             self.key_to_storage.insert_mut(key, storage);
-            return Upserted::Inserted { storage };
+            return Some(Upserted::Inserted { storage });
         }
         let storage = self.values.len();
         self.values.push_back_mut(Some(value));
         self.keys.push_back_mut(Some(key.clone()));
         self.key_to_storage.insert_mut(key, storage);
-        Upserted::Inserted { storage }
+        Some(Upserted::Inserted { storage })
     }
 
     /// Remove a resident row: its slot becomes a tombstone on the free
@@ -191,11 +200,21 @@ mod tests {
     fn upsert_overwrites_in_place_and_keeps_storage() {
         let mut rows = store(&[(1, "a"), (2, "b")]);
         let before = rows.clone();
-        assert_eq!(rows.upsert(2, "b2"), Upserted::Updated { storage: 1 });
+        assert_eq!(rows.upsert(2, "b2"), Some(Upserted::Updated { storage: 1 }));
         assert_eq!(rows.storage_of(&2), Some(1));
         assert_eq!(rows.get(1), Some(&"b2"));
         assert_eq!(before.get(1), Some(&"b"), "the older clone keeps its value");
         assert_eq!((rows.live_len(), rows.slot_len()), (2, 2));
+        assert!(!rows.same_version(&before));
+    }
+
+    #[test]
+    fn an_upsert_of_the_resident_value_writes_nothing() {
+        let mut rows = store(&[(1, "a"), (2, "b")]);
+        let before = rows.clone();
+        assert_eq!(rows.upsert(1, "a"), None);
+        assert!(rows.same_version(&before), "nothing was written");
+        assert_eq!(rows.upsert(1, "a2"), Some(Upserted::Updated { storage: 0 }));
         assert!(!rows.same_version(&before));
     }
 
@@ -209,10 +228,10 @@ mod tests {
             (None, None, None)
         );
         assert_eq!((rows.live_len(), rows.slot_len()), (2, 3));
-        assert_eq!(rows.upsert(4, "d"), Upserted::Inserted { storage: 1 });
+        assert_eq!(rows.upsert(4, "d"), Some(Upserted::Inserted { storage: 1 }));
         assert_eq!(
             rows.upsert(5, "e"),
-            Upserted::Inserted { storage: 3 },
+            Some(Upserted::Inserted { storage: 3 }),
             "no free slot is left, so the insert appends"
         );
         assert_eq!((rows.live_len(), rows.slot_len()), (4, 4));
@@ -237,8 +256,14 @@ mod tests {
         let rows = store(&[(1, "a")]);
         let mut later = rows.clone();
         assert!(later.same_version(&rows));
-        assert_eq!(later.upsert(1, "a2"), Upserted::Updated { storage: 0 });
-        assert_eq!(later.upsert(2, "b"), Upserted::Inserted { storage: 1 });
+        assert_eq!(
+            later.upsert(1, "a2"),
+            Some(Upserted::Updated { storage: 0 })
+        );
+        assert_eq!(
+            later.upsert(2, "b"),
+            Some(Upserted::Inserted { storage: 1 })
+        );
         assert_eq!(later.remove(&1), Some(0));
         assert_eq!(
             (rows.get(0), rows.storage_of(&1), rows.storage_of(&2)),
