@@ -288,8 +288,9 @@ pub struct RenderContext {
     #[cfg(test)]
     pub(super) display_list_cache: OnceCell<DisplayList>,
     /// Pool of empty `Vec<Primitive>` buffers reusable as scratch storage
-    /// for `pop_clip` (and any future drain helper that follows the
-    /// same wrap-drained-range-in-Group pattern).
+    /// for `pop_clip` and for the blur group a blurred outset shadow
+    /// wraps its inner rect in (and any future emitter that builds a
+    /// `GroupPrimitive` every frame).
     ///
     /// `pop_clip` pops a Vec off the pool (or allocates one when empty)
     /// to receive the drained range, then hands it to `GroupPrimitive`.
