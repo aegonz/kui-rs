@@ -129,7 +129,7 @@ fn modal_barrier_occludes_backdrop_scroll() {
     let gesture_for_factory = gesture_count.clone();
     // 800x600 (harness default). The chart recorder fills the window; the
     // modal content (a trivial Empty view) centers near (400, 300).
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(
             ChartRecorderView {
                 id: recorder_id,
@@ -204,7 +204,7 @@ fn custom_barrier_over_chart_harness(
     let chart_signal_f = Arc::clone(&chart_signal);
     let chart_gesture_f = Arc::clone(&chart_gesture);
 
-    let harness = Harness::legacy(move || -> Box<dyn AnyView> {
+    let harness = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(
             ChartRecorderView {
                 id: chart_id,
@@ -466,7 +466,7 @@ fn popup_over_chart_harness() -> (
     };
     const POPUP_KEY: u64 = 1;
 
-    let h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let h = Harness::new(move || -> Box<dyn AnyView> {
         let inner_signal = inner_signal_f.clone();
         let inner_gesture = inner_gesture_f.clone();
         // Factory for the popup content: a `[ScrollView, gap]` VStack. The

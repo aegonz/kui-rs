@@ -36,7 +36,6 @@ fn harness_with_cell_width(cell_width: f32) -> Harness {
 
 fn harness_with_cell_width_and_delay(cell_width: f32, tooltip_delay: Duration) -> Harness {
     Harness::builder()
-        .legacy_pump()
         .size(400.0, 200.0)
         .deterministic_font()
         .build(move || -> Box<dyn AnyView> {
@@ -122,29 +121,42 @@ fn tooltip_shows_only_while_hovering_the_truncated_cell() {
     );
 }
 
+/// The timer fires at its deadline, and the frame that shows the tooltip is
+/// the first one after it.
 #[test]
-fn delayed_tooltip_uses_the_exact_harness_virtual_time_boundary() {
+fn delayed_tooltip_shows_in_the_first_frames_after_its_deadline() {
+    const PERIOD: Duration = Duration::from_nanos(8_333_333);
     let delay = Duration::from_millis(500);
     let mut h = harness_with_cell_width_and_delay(90.0, delay);
     h.pump_until_idle();
 
+    let hovered_at = h.now();
     h.move_mouse(20.0, 12.0);
     assert_eq!(full_name_copies(&mut h), 1);
 
-    h.advance_time(delay - Duration::from_millis(1));
-    h.pump();
-    assert_eq!(
-        full_name_copies(&mut h),
-        1,
-        "the delayed tooltip must remain hidden one millisecond before its deadline",
-    );
-
-    h.advance_time(Duration::from_millis(1));
-    h.pump();
+    // The hover's input frame starts the timer at `hovered_at` (a pointer
+    // event in a free slot produces at once). One slot of slack on each
+    // side covers a timer that reads the frame's time instead.
+    let deadline = hovered_at + delay;
+    while h.now() + PERIOD * 2 <= deadline {
+        h.pump();
+        assert_eq!(
+            full_name_copies(&mut h),
+            1,
+            "the delayed tooltip must stay hidden {:?} after the hover",
+            h.now() - hovered_at,
+        );
+    }
+    for _ in 0..3 {
+        if full_name_copies(&mut h) == 2 {
+            break;
+        }
+        h.pump();
+    }
     assert_eq!(
         full_name_copies(&mut h),
         2,
-        "the tooltip timer must start when hover spawns it and fire at exactly 500 ms",
+        "the tooltip must show within two slots of its 500 ms deadline",
     );
 }
 
@@ -157,7 +169,6 @@ fn relayout_from_clipped_to_fits_disarms_tooltip() {
     let cell_width = Observable::new(90.0_f32);
     let cell_for_factory = cell_width.clone();
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(400.0, 200.0)
         .deterministic_font()
         .build(move || -> Box<dyn AnyView> {

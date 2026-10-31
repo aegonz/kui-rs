@@ -303,7 +303,7 @@ fn t1_harness() -> (
     };
     const POPUP_KEY: u64 = 1;
 
-    let h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let h = Harness::new(move || -> Box<dyn AnyView> {
         let inner_signal = inner_signal_f.clone();
         let inner_gesture = inner_gesture_f.clone();
         let popup_factory: OverlayViewFactory = {
@@ -548,50 +548,48 @@ fn t2_harness() -> (
     let inner_signal_f = inner_signal.clone();
     let outer_signal_f = outer_signal.clone();
 
-    let h =
-        Harness::builder()
-            .legacy_pump()
-            .size(400.0, 400.0)
-            .build(move || -> Box<dyn AnyView> {
-                let inner_signal = inner_signal_f.clone();
-                let outer_signal = outer_signal_f.clone();
+    let h = Harness::builder()
+        .size(400.0, 400.0)
+        .build(move || -> Box<dyn AnyView> {
+            let inner_signal = inner_signal_f.clone();
+            let outer_signal = outer_signal_f.clone();
 
-                // Inner ScrollView: recorder + spacer, overflowing, crisp clamp.
-                let inner_content = VStack::new((
-                    ContentRecorderView {
-                        id: inner_rec_id,
-                        width: T2_WIDTH,
-                        height: T2_INNER_RECORDER_H,
-                        signal_count: inner_signal,
-                        gesture_count: Arc::new(AtomicUsize::new(0)),
-                    }
-                    .frame_size(T2_WIDTH, T2_INNER_RECORDER_H),
-                    Empty.frame_size(T2_WIDTH, T2_INNER_SPACER_H),
-                ))
-                .spacing(0.0);
-                let inner_scroll = ScrollView::vertical(inner_content)
-                    .physics(ScrollPhysics::disabled())
-                    .frame_size(T2_WIDTH, T2_INNER_VIEWPORT_H);
+            // Inner ScrollView: recorder + spacer, overflowing, crisp clamp.
+            let inner_content = VStack::new((
+                ContentRecorderView {
+                    id: inner_rec_id,
+                    width: T2_WIDTH,
+                    height: T2_INNER_RECORDER_H,
+                    signal_count: inner_signal,
+                    gesture_count: Arc::new(AtomicUsize::new(0)),
+                }
+                .frame_size(T2_WIDTH, T2_INNER_RECORDER_H),
+                Empty.frame_size(T2_WIDTH, T2_INNER_SPACER_H),
+            ))
+            .spacing(0.0);
+            let inner_scroll = ScrollView::vertical(inner_content)
+                .physics(ScrollPhysics::disabled())
+                .frame_size(T2_WIDTH, T2_INNER_VIEWPORT_H);
 
-                // Outer ScrollView content: inner view above a tall marker.
-                let outer_content = VStack::new((
-                    inner_scroll,
-                    ContentRecorderView {
-                        id: outer_marker_id,
-                        width: T2_WIDTH,
-                        height: T2_OUTER_MARKER_H,
-                        signal_count: outer_signal,
-                        gesture_count: Arc::new(AtomicUsize::new(0)),
-                    }
-                    .frame_size(T2_WIDTH, T2_OUTER_MARKER_H),
-                ))
-                .spacing(0.0);
-                let outer_scroll = ScrollView::vertical(outer_content)
-                    .physics(ScrollPhysics::disabled())
-                    .frame_size(T2_WIDTH, T2_OUTER_VIEWPORT_H);
+            // Outer ScrollView content: inner view above a tall marker.
+            let outer_content = VStack::new((
+                inner_scroll,
+                ContentRecorderView {
+                    id: outer_marker_id,
+                    width: T2_WIDTH,
+                    height: T2_OUTER_MARKER_H,
+                    signal_count: outer_signal,
+                    gesture_count: Arc::new(AtomicUsize::new(0)),
+                }
+                .frame_size(T2_WIDTH, T2_OUTER_MARKER_H),
+            ))
+            .spacing(0.0);
+            let outer_scroll = ScrollView::vertical(outer_content)
+                .physics(ScrollPhysics::disabled())
+                .frame_size(T2_WIDTH, T2_OUTER_VIEWPORT_H);
 
-                Box::new(outer_scroll) as Box<dyn AnyView>
-            });
+            Box::new(outer_scroll) as Box<dyn AnyView>
+        });
 
     (h, inner_rec_id, outer_marker_id, inner_signal, outer_signal)
 }
@@ -743,7 +741,7 @@ fn t3_harness(
     const POPUP_KEY: u64 = 1;
 
     let visible_factory = visible.clone();
-    let h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             // Subscribe this scope to `visible` so `.set(false)` dirties only
             // the overlay-producing subtree and re-runs its collection pass.

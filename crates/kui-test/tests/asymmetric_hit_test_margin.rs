@@ -181,7 +181,7 @@ fn asymmetric_right_margin_extends_only_right_edge() {
         left: 0.0,
     };
 
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         // VStack with a 200 px leading spacer parks the asymmetric
         // element at window y=200; in the default 800x600 viewport its
         // origin lands at (0, 200). To park it at (200, 200) we'd need a

@@ -186,7 +186,6 @@ fn stationary_scroll_harness(row_count: usize, deliveries: &Arc<AtomicUsize>) ->
         )
     };
     Harness::builder()
-        .legacy_pump()
         .size(200.0, 100.0)
         .record_dispatch(false)
         .build(view_factory)
@@ -206,13 +205,12 @@ fn wheel_sequence_momentum_updates_do_not_allocate_or_clone_the_path() {
         nest_vstack(DEPTH, scroll)
     };
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(120.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);
     h.pump_until_idle();
 
-    let epoch = Instant::now();
+    let epoch = h.now();
     let timestamp_at = |elapsed_ms: u64| EventTimestamp {
         instant: epoch + Duration::from_millis(elapsed_ms),
         received: epoch + Duration::from_millis(elapsed_ms),
@@ -339,7 +337,6 @@ fn pointer_signal_current_hit_test_scales_sub_linear_in_sibling_count() {
         Box::new(VStack::new(children))
     };
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(200.0, (SIBLINGS as f32) * ROW_HEIGHT + 10.0)
         .record_dispatch(false)
         .build(view_factory);
@@ -348,12 +345,13 @@ fn pointer_signal_current_hit_test_scales_sub_linear_in_sibling_count() {
     // Warm up to amortize first-touch allocations (FxHashMap rehash,
     // tracing init, etc.) — we measure the steady state.
     for _ in 0..32 {
+        let timestamp = h.next_timestamp();
         let _ = h.dispatch_pointer_signal(PointerSignalEvent::Scroll {
             delta: ScrollDelta::Pixels { x: 0.0, y: -1.0 },
             x: 100.0,
             // Top-most row → worst case for reverse-z linear scan.
             y: 0.5,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
     }
 
@@ -361,11 +359,12 @@ fn pointer_signal_current_hit_test_scales_sub_linear_in_sibling_count() {
     for _ in 0..ITERATIONS {
         // Every stateless sample performs a current-position hit test —
         // exactly the workload the spatial index exists to optimize.
+        let timestamp = h.next_timestamp();
         let _ = h.dispatch_pointer_signal(PointerSignalEvent::Scroll {
             delta: ScrollDelta::Pixels { x: 0.0, y: -1.0 },
             x: 100.0,
             y: 0.5,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
     }
     let elapsed = started.elapsed();
@@ -433,13 +432,14 @@ fn handled_scroll_with_stationary_cursor_avoids_wide_live_tree_walks() {
     // Warm only enough to initialize dispatch machinery while retaining a
     // large remaining scroll range.
     for _ in 0..8 {
+        let timestamp = h.next_timestamp();
         let outcome = h
             .container_mut()
             .handle_pointer_signal_input(PointerSignalEvent::Scroll {
                 delta: ScrollDelta::Pixels { x: 0.0, y: -1.0 },
                 x: 100.0,
                 y: 0.5,
-                timestamp: EventTimestamp::now(),
+                timestamp,
             });
         assert!(
             outcome.is_handled(),
@@ -455,12 +455,13 @@ fn handled_scroll_with_stationary_cursor_avoids_wide_live_tree_walks() {
     let allocations_before = kui::alloc_counter::AllocSnapshot::current_thread();
     let started = Instant::now();
     for _ in 0..ITERATIONS {
+        let timestamp = h.next_timestamp();
         let container = h.container_mut();
         let outcome = container.handle_pointer_signal_input(PointerSignalEvent::Scroll {
             delta: ScrollDelta::Pixels { x: 0.0, y: -1.0 },
             x: 100.0,
             y: 0.5,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
         assert!(
             outcome.is_handled(),
@@ -549,17 +550,17 @@ fn pointer_signal_hits_current_target_at_depth() {
         nest_vstack(DEPTH, leaf)
     };
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(200.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);
     h.pump_until_idle();
 
+    let timestamp = h.next_timestamp();
     let outcome = h.dispatch_pointer_signal(PointerSignalEvent::Scroll {
         delta: ScrollDelta::Pixels { x: 0.0, y: -64.0 },
         x: 60.0,
         y: 40.0,
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
 
     assert!(
@@ -580,17 +581,17 @@ fn pointer_signal_misses_when_no_target_participates() {
         Box::new(VStack::new(vec![Box::new(Empty) as Box<dyn AnyView>]))
     };
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(200.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);
     h.pump_until_idle();
 
+    let timestamp = h.next_timestamp();
     let outcome = h.dispatch_pointer_signal(PointerSignalEvent::Scroll {
         delta: ScrollDelta::Pixels { x: 0.0, y: -64.0 },
         x: 100.0,
         y: 100.0,
-        timestamp: EventTimestamp::now(),
+        timestamp,
     });
 
     assert!(
@@ -639,7 +640,6 @@ fn pointer_signal_deep_tree_lookup_and_bubble_scale_linearly() {
         nest_vstack(DEPTH, leaf)
     };
     let mut h = Harness::builder()
-        .legacy_pump()
         .size(200.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);
@@ -647,21 +647,23 @@ fn pointer_signal_deep_tree_lookup_and_bubble_scale_linearly() {
 
     // Warm up to amortize first-touch allocations.
     for _ in 0..32 {
+        let timestamp = h.next_timestamp();
         let _ = h.dispatch_pointer_signal(PointerSignalEvent::Scroll {
             delta: ScrollDelta::Pixels { x: 0.0, y: -1.0 },
             x: 60.0,
             y: 40.0,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
     }
 
     let started = Instant::now();
     for _ in 0..ITERATIONS {
+        let timestamp = h.next_timestamp();
         let _ = h.dispatch_pointer_signal(PointerSignalEvent::Scroll {
             delta: ScrollDelta::Pixels { x: 0.0, y: -1.0 },
             x: 60.0,
             y: 40.0,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
     }
     let elapsed = started.elapsed();

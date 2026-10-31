@@ -128,7 +128,7 @@ fn pan_zoom_latches_to_initial_target_even_after_cursor_leaves() {
 
     let left_for_factory = left_log.clone();
     let right_for_factory = right_log.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(HStack::new((
             GestureRecorderView {
                 id: left_id,
@@ -218,7 +218,7 @@ fn pan_zoom_start_without_target_clears_cleanly_on_end() {
     let log: Arc<Mutex<GestureLog>> = Arc::new(Mutex::new(GestureLog::default()));
 
     let for_factory = log.clone();
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         // Single small recorder at the origin. The gesture is sent far
         // outside its bounds, so the start finds no target.
         Box::new(GestureRecorderView {
@@ -283,7 +283,7 @@ fn pan_zoom_cancel_is_terminal_and_clears_the_latch() {
     let recorder_id = ElementId::new();
     let log: Arc<Mutex<GestureLog>> = Arc::new(Mutex::new(GestureLog::default()));
     let for_factory = Arc::clone(&log);
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(GestureRecorderView {
             id: recorder_id,
             width: 100.0,
@@ -327,7 +327,7 @@ fn a_new_pan_zoom_start_cancels_the_previous_latched_target() {
     let right_log: Arc<Mutex<GestureLog>> = Arc::new(Mutex::new(GestureLog::default()));
     let left_for_factory = Arc::clone(&left_log);
     let right_for_factory = Arc::clone(&right_log);
-    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
+    let mut h = Harness::new(move || -> Box<dyn AnyView> {
         Box::new(HStack::new((
             GestureRecorderView {
                 id: left_id,
