@@ -77,6 +77,9 @@ fn list_prints_every_scene_script_and_transition() {
         "crosshair_1000",
         "canary_table_100k",
         "table_wheel",
+        "tui_dense_live",
+        // "B1 (" picks the dense_live script line: the scene line reads "B1 b1".
+        "B1 (",
     ] {
         assert!(!line(built).contains(NOT_BUILT), "{built} marked unbuilt");
     }

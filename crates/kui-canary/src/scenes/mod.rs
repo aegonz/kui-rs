@@ -1,9 +1,10 @@
-//! The scene registry: RS-01 to RS-08 (RS-05 is the fresh-process tier in `t1_cold`).
+//! The scene registry: RS-01 to RS-08 and B1-B5 (RS-05 is the fresh-process tier in `t1_cold`).
 //!
 //! The slim canary builds only some of the scenes `SceneId` declares; the
 //! registry returns `None` for the rest, and `OFFSCREEN_SCENES` lists exactly
 //! the frame-loop scenes it builds.
 
+pub mod b1_dense_live;
 pub mod rs01_charts_live;
 pub mod rs02_replay;
 pub mod rs03_idle_spinner;
@@ -14,8 +15,13 @@ use std::sync::Arc;
 use crate::scene::{CanaryScene, SceneConfig, SceneId};
 
 /// Scenes with a frame loop that this build registers (RS-05 is a process tier).
-pub const OFFSCREEN_SCENES: [SceneId; 4] =
-    [SceneId::Rs01, SceneId::Rs02, SceneId::Rs03, SceneId::Rs07];
+pub const OFFSCREEN_SCENES: [SceneId; 5] = [
+    SceneId::Rs01,
+    SceneId::Rs02,
+    SceneId::Rs03,
+    SceneId::Rs07,
+    SceneId::B1DenseLive,
+];
 
 /// Build scene `id` for `config`; `None` for RS-05, which is not a frame loop.
 ///
@@ -31,7 +37,7 @@ pub fn build_scene(id: SceneId, config: SceneConfig) -> Option<Arc<dyn CanarySce
         SceneId::Rs06 => None,
         SceneId::Rs07 => Some(Arc::new(rs07_table_100k::Table100kScene::new(config))),
         SceneId::Rs08 => None,
-        SceneId::B1DenseLive => None,
+        SceneId::B1DenseLive => Some(Arc::new(b1_dense_live::DenseLiveScene::new(config))),
     }
 }
 
