@@ -1027,7 +1027,9 @@ impl UnifiedRenderer {
     /// later frame re-arms one: the region stays in the window's damage and
     /// the render thread signals `WakeReason::DEFERRED`. Work whose estimate
     /// alone exceeds this frame's render-stage budget r(T) never fits, and
-    /// is only counted on the window's wake slot.
+    /// is only counted on the window's wake slot. Fitting work whose region
+    /// has no area, or an extent that is not finite, re-arms nothing: the
+    /// window's damage cannot hold such a region.
     ///
     /// Nothing in kui calls it yet: the population gate's deferrals need no
     /// re-arm, since a populated cache only speeds later frames. It is
