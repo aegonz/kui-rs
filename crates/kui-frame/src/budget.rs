@@ -135,6 +135,16 @@ mod tests {
         assert!(budget.has(Duration::MAX));
         assert_eq!(budget.remaining(), Duration::MAX);
         assert_eq!(budget.deadline(), None);
+        // `unbounded()` holds a clock no test can count: the same budget
+        // over a counting clock shows that no deadline means no read.
+        let clock = CountingClock::new();
+        let counted = WorkBudget {
+            deadline: budget.deadline,
+            clock: &clock,
+        };
+        assert!(counted.has(Duration::MAX));
+        assert_eq!(counted.remaining(), Duration::MAX);
+        assert_eq!(clock.reads(), 0, "an unbounded budget reads no clock");
     }
 
     #[test]
