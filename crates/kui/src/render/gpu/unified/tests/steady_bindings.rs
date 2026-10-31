@@ -422,39 +422,49 @@ fn a_warm_shader_paint_frame_creates_no_bind_group() {
 /// A shader-paint quad is drawn at the depth `batch_sort` gave its
 /// primitive, which reaches the GPU only through the depth patch: the
 /// engine uniform is staged at depth 0 when the primitive is tessellated.
-/// The paint pipeline tests `GreaterEqual` and writes no depth. So the red
-/// square painted after the opaque blue rect on the left shows only at its
-/// patched depth; at depth 0 the depth the rect wrote rejects it. The red
-/// square under the opaque blue rect on the right stays hidden.
+/// The paint pipeline tests `GreaterEqual` and writes no depth. Three
+/// opaque blue columns are drawn left to right, each with a red square in
+/// it. The left and middle squares are painted after their own column, so
+/// each shows only at its own patched depth: at depth 0, or at the depth of
+/// a square painted before its column, the depth the column wrote rejects
+/// it. The right square is painted before its column, which hides it.
 ///
 /// A frame's first primitive is drawn at depth 0, where a quad at depth 0
-/// passes too, so a strip along the bottom comes first and the left rect
-/// is drawn above depth 0.
+/// passes too, so a strip along the bottom comes first and the columns are
+/// drawn above depth 0.
 #[test]
 fn the_patched_depth_reaches_the_gpu() {
     let Some(fixture) = gpu() else { return };
     let (mut renderer, errors, square) = paint_shader_renderer(&fixture);
+    let column = |x: f32| Primitive::filled_rect(Rect::from_xywh(x, 0.0, 67.0, 80.0), Color::BLUE);
     let primitives = [
         Primitive::filled_rect(Rect::from_xywh(0.0, 90.0, 200.0, 10.0), Color::BLUE),
-        Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 100.0, 80.0), Color::BLUE),
-        square(RED, 30.0),
-        square(RED, 130.0),
-        Primitive::filled_rect(Rect::from_xywh(100.0, 0.0, 100.0, 80.0), Color::BLUE),
+        column(0.0),
+        square(RED, 13.0),
+        column(67.0),
+        square(RED, 80.0),
+        square(RED, 147.0),
+        column(133.0),
     ];
 
     let pixels = render_drift_frame(&fixture, &mut renderer, &primitives, &[]);
 
     let width = DRIFT_VIEWPORT.0;
+    assert_eq!(paint_at(&pixels, width, 5, 50), Paint::Blue);
     assert_eq!(
-        paint_at(&pixels, width, 50, 50),
+        paint_at(&pixels, width, 33, 50),
         Paint::Red,
-        "the shader painted over the opaque rect"
+        "the shader painted over the left column"
     );
-    assert_eq!(paint_at(&pixels, width, 10, 50), Paint::Blue);
     assert_eq!(
-        paint_at(&pixels, width, 150, 50),
+        paint_at(&pixels, width, MIDDLE.0, MIDDLE.1),
+        Paint::Red,
+        "the shader painted over the middle column"
+    );
+    assert_eq!(
+        paint_at(&pixels, width, 167, 50),
         Paint::Blue,
-        "the shader under the opaque rect"
+        "the shader under the right column"
     );
     assert_eq!(errors.get(), 0);
 }
