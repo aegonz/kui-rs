@@ -335,6 +335,71 @@ fn a_warm_shader_effect_creates_no_bind_group() {
     assert_eq!(errors.get(), 0);
 }
 
+/// An effect-flavour shader that scales its scratch texture by its `tint`
+/// uniform.
+const TINT_EFFECT: &str = "\
+@group(1) @binding(0) var<uniform> user: UserUniforms;
+
+@fragment
+fn fs_effect(in: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(src_texture, src_sampler, in.uv) * user.tint;
+}
+";
+
+/// Each shader effect reads its own uniforms through the shader's uniform
+/// group, at its own slot's offset, on a cold frame and on a warm one. Two
+/// white squares in a tint effect each, one tinted red left of the middle
+/// and one tinted blue right of it: an effect bound at another slot's
+/// offset would draw its square in the colour of whatever that slot holds.
+#[test]
+fn each_shader_effect_reads_its_own_uniforms() {
+    let Some(fixture) = gpu() else { return };
+    let mut registry = ShaderRegistry::new();
+    let tint = registry.register(
+        "tint_effect",
+        ShaderSource::Wgsl(TINT_EFFECT),
+        ShaderSchema::effect().with(crate::render::UniformField::new(
+            "tint",
+            crate::render::UniformKind::Vec4,
+        )),
+    );
+    let layout = Arc::clone(&registry.lookup(tint).layout);
+    let errors = crate::graphics::install_gpu_error_handlers(&fixture.device);
+    let mut renderer = UnifiedRenderer::new(
+        Arc::clone(&fixture.device),
+        Arc::clone(&fixture.queue),
+        TextureFormat::Rgba8UnormSrgb,
+        Arc::new(Mutex::new(TextSystem::new())),
+        &registry,
+        errors.clone(),
+    );
+    let tinted_square = |color: [f32; 4], x: f32| {
+        let mut uniforms = ShaderUniforms::new(Arc::clone(&layout));
+        uniforms.set_vec4("tint", color);
+        let white = Primitive::filled_rect(Rect::from_xywh(x, 30.0, 40.0, 40.0), Color::WHITE);
+        Primitive::shader_effect_group(vec![white], tint, uniforms)
+    };
+    let primitives = [tinted_square(RED, 20.0), tinted_square(BLUE, 140.0)];
+
+    let steady = render_steady_frames(&fixture, &mut renderer, &primitives);
+
+    let width = DRIFT_VIEWPORT.0;
+    for (frame, pixels) in [(1, &steady.first_pixels), (FRAMES, &steady.last_pixels)] {
+        assert_eq!(paint_at(pixels, width, 40, 50), Paint::Red, "frame {frame}");
+        assert_eq!(
+            paint_at(pixels, width, MIDDLE.0, MIDDLE.1),
+            Paint::Neither,
+            "frame {frame}"
+        );
+        assert_eq!(
+            paint_at(pixels, width, 160, 50),
+            Paint::Blue,
+            "frame {frame}"
+        );
+    }
+    assert_eq!(errors.get(), 0);
+}
+
 /// A renderer with the `solid_color` paint shader registered, which paints
 /// its `color` uniform (16 bytes of user uniforms), and a maker of its
 /// primitives: a 40 px square of `color` with its top-left corner at
