@@ -24,7 +24,8 @@ pub fn frame_elapsed(frame: u64) -> Duration {
 /// open with it.
 pub const REPLICA_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
 
-/// The eight V0 scenes.
+/// The replica and canary scenes (RS-01 to RS-08) and the certifying
+/// workload scenes (B1-B5, `workloads.md` §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneId {
@@ -44,11 +45,13 @@ pub enum SceneId {
     Rs07,
     /// RS-08 `canary_two_windows`: forward-looking two-window interference.
     Rs08,
+    /// B1 `tui_dense_live` (W1): six dense live charts under zoom and feed sweeps.
+    B1DenseLive,
 }
 
 impl SceneId {
     /// All scenes in order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Rs01,
         Self::Rs02,
         Self::Rs03,
@@ -57,6 +60,7 @@ impl SceneId {
         Self::Rs06,
         Self::Rs07,
         Self::Rs08,
+        Self::B1DenseLive,
     ];
 
     /// The spec name (`kui-120hz-frame-budget.md` §5.3).
@@ -70,10 +74,11 @@ impl SceneId {
             Self::Rs06 => "replica_live_resize",
             Self::Rs07 => "canary_table_100k",
             Self::Rs08 => "canary_two_windows",
+            Self::B1DenseLive => "tui_dense_live",
         }
     }
 
-    /// The spec code, `RS-0n`.
+    /// The spec code, `RS-0n` or `Bn`.
     pub const fn code(self) -> &'static str {
         match self {
             Self::Rs01 => "RS-01",
@@ -84,10 +89,11 @@ impl SceneId {
             Self::Rs06 => "RS-06",
             Self::Rs07 => "RS-07",
             Self::Rs08 => "RS-08",
+            Self::B1DenseLive => "B1",
         }
     }
 
-    /// The CLI and file-name form, `rs0n`.
+    /// The CLI and file-name form, `rs0n` or `bn`.
     pub const fn short(self) -> &'static str {
         match self {
             Self::Rs01 => "rs01",
@@ -98,6 +104,7 @@ impl SceneId {
             Self::Rs06 => "rs06",
             Self::Rs07 => "rs07",
             Self::Rs08 => "rs08",
+            Self::B1DenseLive => "b1",
         }
     }
 
@@ -154,6 +161,17 @@ pub enum FrameClass {
     Idle,
     /// A synthetic transition.
     Transition,
+    /// B1 frames at 80 visible bars.
+    #[serde(rename = "zoom_80")]
+    Zoom80,
+    /// B1 frames at 500 visible bars.
+    #[serde(rename = "zoom_500")]
+    Zoom500,
+    /// B1 frames at 2,000 visible bars.
+    #[serde(rename = "zoom_2000")]
+    Zoom2000,
+    /// A frame that applied a 500-bar snapshot replacement.
+    SnapshotReplace,
 }
 
 impl FrameClass {
@@ -180,6 +198,10 @@ impl FrameClass {
             Self::TableFull => "table_full",
             Self::Idle => "idle",
             Self::Transition => "transition",
+            Self::Zoom80 => "zoom_80",
+            Self::Zoom500 => "zoom_500",
+            Self::Zoom2000 => "zoom_2000",
+            Self::SnapshotReplace => "snapshot_replace",
         }
     }
 }
@@ -242,11 +264,13 @@ pub enum T3Script {
     TableUpserts,
     /// RS-08, AT-16.
     TwoWindows,
+    /// B1, its nine zoom and load phases at 6 s each; no pointer.
+    DenseLive,
 }
 
 impl T3Script {
     /// Every scenario the V0 plan runs.
-    pub const CATALOG: [Self; 18] = [
+    pub const CATALOG: [Self; 19] = [
         Self::LiveTicks,
         Self::Crosshair { hz: 120 },
         Self::Crosshair { hz: 1000 },
@@ -265,6 +289,7 @@ impl T3Script {
         Self::TableThumbDrag,
         Self::TableUpserts,
         Self::TwoWindows,
+        Self::DenseLive,
     ];
 
     /// The CLI label, e.g. `crosshair_1000` or `replay_16x`.
@@ -284,6 +309,7 @@ impl T3Script {
             Self::TableThumbDrag => "table_thumb_drag".to_owned(),
             Self::TableUpserts => "table_upserts".to_owned(),
             Self::TwoWindows => "two_windows".to_owned(),
+            Self::DenseLive => "dense_live".to_owned(),
         }
     }
 
@@ -308,13 +334,14 @@ impl T3Script {
             Self::LiveResize => SceneId::Rs06,
             Self::TableWheel | Self::TableThumbDrag | Self::TableUpserts => SceneId::Rs07,
             Self::TwoWindows => SceneId::Rs08,
+            Self::DenseLive => SceneId::B1DenseLive,
         }
     }
 
     /// The frame class of the script's frames.
     pub const fn class(self) -> FrameClass {
         match self {
-            Self::LiveTicks | Self::TwoWindows => FrameClass::LiveTick,
+            Self::LiveTicks | Self::TwoWindows | Self::DenseLive => FrameClass::LiveTick,
             Self::Crosshair { .. } | Self::IdleToActive { .. } => FrameClass::Crosshair,
             Self::Replay { .. } => FrameClass::Replay,
             Self::Spinner
@@ -336,7 +363,8 @@ impl T3Script {
             | Self::Crosshair { .. }
             | Self::Replay { .. }
             | Self::StaticIdle
-            | Self::TwoWindows => Duration::from_mins(1),
+            | Self::TwoWindows
+            | Self::DenseLive => Duration::from_mins(1),
             Self::Spinner | Self::LiveResize | Self::TableWheel => Duration::from_secs(10),
             Self::InactivePulseCaret => Duration::from_secs(30),
             Self::SparseFeedSoak { .. } => Duration::from_hours(1),
@@ -537,5 +565,34 @@ mod tests {
         let json = serde_json::to_value(T3Script::Crosshair { hz: 1000 }).expect("serialize");
         assert_eq!(json["script"], "crosshair");
         assert_eq!(json["hz"], 1000);
+    }
+
+    #[test]
+    fn b1_has_its_workload_name_and_code() {
+        assert_eq!(SceneId::parse("B1"), Some(SceneId::B1DenseLive));
+        assert_eq!(SceneId::parse("tui_dense_live"), Some(SceneId::B1DenseLive));
+        assert_eq!(SceneId::B1DenseLive.short(), "b1");
+        assert_eq!(
+            serde_json::to_value(SceneId::B1DenseLive).expect("serialize"),
+            "b1_dense_live"
+        );
+    }
+
+    #[test]
+    fn b1_classes_and_script_are_named() {
+        for (class, name) in [
+            (FrameClass::Zoom80, "zoom_80"),
+            (FrameClass::Zoom500, "zoom_500"),
+            (FrameClass::Zoom2000, "zoom_2000"),
+            (FrameClass::SnapshotReplace, "snapshot_replace"),
+        ] {
+            assert_eq!(class.name(), name);
+            assert_eq!(serde_json::to_value(class).expect("serialize"), name);
+        }
+        let script = T3Script::DenseLive;
+        assert_eq!(T3Script::parse("dense_live"), Some(script));
+        assert_eq!(script.scene(), SceneId::B1DenseLive);
+        assert_eq!(script.class(), FrameClass::LiveTick);
+        assert_eq!(script.default_duration(), Duration::from_mins(1));
     }
 }

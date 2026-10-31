@@ -283,7 +283,8 @@ fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<CheckedRe
         | T3Script::IdleToActive { .. }
         | T3Script::TabCycle
         | T3Script::LiveResize
-        | T3Script::TwoWindows => return Ok(CheckedRegions(regions)),
+        | T3Script::TwoWindows
+        | T3Script::DenseLive => return Ok(CheckedRegions(regions)),
     };
     ensure!(
         region.is_some(),
@@ -707,7 +708,8 @@ fn run_script(script: T3Script, injector: WindowInjector, regions: Regions, stop
         | T3Script::StaticIdle
         | T3Script::SparseFeedSoak { .. }
         | T3Script::TabCycle
-        | T3Script::TwoWindows => {}
+        | T3Script::TwoWindows
+        | T3Script::DenseLive => {}
     }
 }
 
