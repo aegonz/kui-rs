@@ -46,7 +46,9 @@
 //!   of every iteration, with no window event: a flag stored with no wake
 //!   applies at the next iteration, whatever wakes it (DLH-i);
 //! - with `metrics`, every link tick the loop takes and every occlusion
-//!   change reaches the window's hub (V1-D21);
+//!   change reaches the window's hub (V1-D21), and a frame that waited for
+//!   L(k) counts one `WaitedForLatch` slot outcome, a frame rendered at once
+//!   none;
 //! - an overrunning loop (every step longer than its slot) still sees
 //!   `SHUTDOWN` and a closed event channel;
 //! - a closed window's UI thread fires its exit notice once as it ends,
@@ -678,6 +680,10 @@ fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce
     assert_eq!(run.link.lock().armed, None, "no demand before the raise");
     let before = run.harness.probe();
     let raised = run.now();
+    #[cfg(feature = "metrics")]
+    let waited = hub(run)
+        .slot_outcomes(raised)
+        .get(kui_frame::SlotOutcome::WaitedForLatch);
     raise();
     let state = run.parked_after(before.parks);
     assert_eq!(
@@ -702,6 +708,15 @@ fn assert_content_waits_for_the_armed_latch(run: &mut Manual, raise: impl FnOnce
     assert_eq!(frame.at, fired, "the frame starts at the armed deadline");
     assert_eq!(frame.kind, FrameKind::Content);
     assert!(frame.published);
+    // The frame begins at V(k) and waited for L(k), inside its slot.
+    #[cfg(feature = "metrics")]
+    assert_eq!(
+        hub(run)
+            .slot_outcomes(fired)
+            .get(kui_frame::SlotOutcome::WaitedForLatch),
+        waited + 1,
+        "the frame that waited for L(k) counts once"
+    );
 }
 
 #[test]
@@ -734,6 +749,15 @@ fn a_pointer_at_the_refresh_rate_renders_at_once() {
     assert_eq!(frame.at, received);
     assert_eq!(frame.kind, FrameKind::Input);
     assert!(frame.published);
+    // Neither pointer frame waited inside its slot.
+    #[cfg(feature = "metrics")]
+    assert_eq!(
+        hub(&run)
+            .slot_outcomes(received)
+            .get(kui_frame::SlotOutcome::WaitedForLatch),
+        0,
+        "a frame rendered at once waited for no latch"
+    );
     run.harness.shutdown();
 }
 
