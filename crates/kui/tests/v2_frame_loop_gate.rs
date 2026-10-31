@@ -330,10 +330,11 @@ fn scanned_lines<'a>(relative: &str, body: &'a str) -> Vec<(usize, &'a str)> {
     scanned
 }
 
-/// Whether `code` is a `cfg` attribute under which only a test build has
-/// the item: `#[cfg(test)]` or `#[cfg(all(test, ..))]`. Under
-/// `any(test, ..)` or any other predicate the item can be in a production
-/// build, so it is read.
+/// Whether `code` is a `cfg` attribute the gate reads as test-only:
+/// `#[cfg(test)]` or `#[cfg(all(test, ..))]`, the two forms kui's unit
+/// tests are gated by. An item under any other predicate is read, so one
+/// under `any(test, ..)`, which a production build can have, is never
+/// skipped.
 fn builds_only_in_a_test(code: &str) -> bool {
     code.starts_with("#[cfg(test)]") || code.starts_with("#[cfg(all(test, ")
 }
