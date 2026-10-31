@@ -217,8 +217,9 @@ impl DenseFeed {
     }
 
     /// Answer the waiting request with a 500-bar page; false if none waits.
-    /// The first page to apply widens the resident range by its bars, and
-    /// each later one rewrites those bars in place.
+    /// The first page to apply widens the resident range by its bars. Every
+    /// page carries the same bars, so a later one applies as an update but
+    /// leaves the model as it is, one page over its ChartModel weight.
     pub fn land_backfill(&self) -> bool {
         {
             let mut backfill = self.backfill.lock();
@@ -282,20 +283,15 @@ impl DenseFeed {
             backfill.page.take()
         };
         if let Some(page) = page {
+            // Every page carries the same bars, so only the first to apply
+            // changes the model: it goes in front of the oldest resident bar
+            // and widens the range. A later one, landed each time a looped
+            // pan reaches the oldest bar again, still applies as an update
+            // but leaves the model as it is, so the model keeps one page
+            // over its ChartModel weight.
             let resident = self.resident.load(Ordering::Acquire);
-            let oldest = model.candles.len().saturating_sub(resident);
-            if resident > RESIDENT_BARS {
-                // A page already sits in front of the resident bars: a later
-                // one takes its prices and keeps its times, so a looped pan
-                // to the oldest bar lands a page every cycle while the model
-                // keeps one page over its ChartModel weight.
-                for (slot, bar) in model.candles[oldest..].iter_mut().zip(&page) {
-                    *slot = Candle {
-                        time_s: slot.time_s,
-                        ..*bar
-                    };
-                }
-            } else {
+            if resident <= RESIDENT_BARS {
+                let oldest = model.candles.len().saturating_sub(resident);
                 model.prepend(oldest, &page);
                 self.resident.fetch_add(page.len(), Ordering::AcqRel);
             }
@@ -499,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn later_backfills_refresh_the_landed_page_without_growing_the_model() {
+    fn later_backfills_apply_as_updates_and_leave_the_model_as_it_is() {
         let (feed, counters) = feed();
         let (before, _) = feed.sample();
         let mut first = None;
@@ -516,7 +512,7 @@ mod tests {
         assert_eq!(read(&counters.landings), 10);
         assert!(
             Some(&after) == first.as_ref(),
-            "a refresh keeps the landed page's bars and times"
+            "a later landing leaves the model as it is"
         );
     }
 
