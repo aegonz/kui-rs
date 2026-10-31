@@ -9,11 +9,9 @@
 //!
 //! A measured frame is `rebuild()`, `layout()` and `render()`. The window's
 //! frame step also runs the accessibility update, cursor and focus
-//! bookkeeping and the snapshot hand-off; those are not measured. The
-//! hovered-tooltip frame reports a positional overlay change, so while
-//! assistive technology is active the frame step also rebuilds and sends the
-//! accessibility tree on each such frame, and its production cost is then
-//! higher than this row records.
+//! bookkeeping and the snapshot hand-off; those are not measured. Both rows
+//! check that `rebuild()` reports no change, so neither frame lays out or
+//! rebuilds the accessibility tree.
 //!
 //! Run with: `cargo bench --package kui --bench bench_overlay`
 
@@ -193,11 +191,10 @@ fn overlay_frames(c: &mut Criterion) {
             matches!(kind, Some(OverlayKind::Tooltip { .. })),
             "hovered_tooltip: precondition: the first overlay is the tooltip"
         );
-        // The rebuild result is not asserted: the sync compares the
-        // provider's request, which carries the anchor's local rect, with the
-        // layer entry, whose anchor the post-layout refresh moved to window
-        // coordinates, so a tooltip away from the origin reports a positional
-        // change. The row records that frame's cost as it is today.
+        // The tooltip sits away from the window origin, so its request's
+        // local anchor differs from the window anchor the layer entry holds;
+        // the sync must still see an unchanged anchor and report no change.
+        let mut changed = false;
         iter_custom_with_fixed_alloc_sample(
             b,
             "frame_steady_state/overlay/hovered_tooltip",
@@ -207,9 +204,13 @@ fn overlay_frames(c: &mut Criterion) {
                     assert_no_dirt(&container, "hovered_tooltip");
                 }
                 BenchIterationPhase::Measure => {
-                    produce_frame(&mut container);
+                    changed = produce_frame(&mut container);
                 }
                 BenchIterationPhase::After => {
+                    assert!(
+                        !changed,
+                        "hovered_tooltip: an unchanged tooltip reports no change"
+                    );
                     assert_eq!(shown_overlays(&container).0, 1, "hovered_tooltip");
                 }
             },

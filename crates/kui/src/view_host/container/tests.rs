@@ -26,6 +26,7 @@ use std::time::Duration;
 mod accessibility;
 mod accessibility_actions;
 mod accessibility_gate;
+mod anchored_overlay_frames;
 mod auto_focus;
 mod capture_revocation;
 mod children_built_during_a_rebuild;
