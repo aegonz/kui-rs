@@ -15,8 +15,9 @@ use crate::style::{Color, DashPattern, Paint, Shadow, Stroke, TextOverflow, Text
 use crate::text::TextMeasurer;
 
 use super::super::primitives::{
-    CirclePrimitive, FillRule, LinePrimitive, PathCommand, PathPrimitive, Primitive, RectPrimitive,
-    ShadowPrimitive, StaticGraphicPrimitive, TextPrimitive,
+    CirclePrimitive, FillRule, GroupEffect, GroupPrimitive, LinePrimitive, PathCommand,
+    PathPrimitive, Primitive, RectPrimitive, ShadowPrimitive, StaticGraphicPrimitive,
+    TextPrimitive,
 };
 use super::{BoxStyle, RenderContext};
 
@@ -57,7 +58,7 @@ impl RenderContext {
         {
             self.display_list_cache = std::cell::OnceCell::new();
         }
-        if self.is_outside_clip(&primitive) {
+        if self.is_outside_clip(|| primitive.bounds()) {
             return; // Culled
         }
         let id = self.next_primitive_id();
@@ -67,16 +68,14 @@ impl RenderContext {
         self.record_primitive_property_refs(index);
     }
 
-    /// Whether [`add`](Self::add) culls `primitive`: a clip is active and
-    /// the primitive's bounds lie completely outside it. A primitive with
-    /// no known bounds (text) is never culled.
+    /// Whether [`add`](Self::add) culls a primitive with these bounds: a
+    /// clip is active and the bounds lie completely outside it. Unknown
+    /// bounds (text) are never culled. `bounds` runs only while a clip is
+    /// active, so an unclipped `add` computes no bounds.
     #[inline]
-    fn is_outside_clip(&self, primitive: &Primitive) -> bool {
-        self.current_clip.is_some_and(|clip| {
-            primitive
-                .bounds()
-                .is_some_and(|bounds| !clip.intersects(&bounds))
-        })
+    fn is_outside_clip(&self, bounds: impl FnOnce() -> Option<Rect>) -> bool {
+        self.current_clip
+            .is_some_and(|clip| bounds().is_some_and(|bounds| !clip.intersects(&bounds)))
     }
 
     /// Draw a static vector graphic through the renderer-owned artwork path.
@@ -227,8 +226,9 @@ impl RenderContext {
 
     /// Internal helper: emit an outset shadow at the given local bounds with
     /// `transform` carrying the local→world mapping. Routes blurred shadows
-    /// through `Primitive::blur_group` (separable Gaussian) and sharp shadows
-    /// through `Primitive::Shadow`.
+    /// through a [`GroupEffect::Blur`] group, the shape `Primitive::blur_group`
+    /// builds (separable Gaussian), and sharp shadows through
+    /// `Primitive::Shadow`.
     ///
     /// Sharp shadows store their bounds in local space + `transform` so the
     /// `Arc<RecordedPrimitives>` cache can reuse them across transform-only
@@ -287,23 +287,22 @@ impl RenderContext {
             );
             let mut children = self.clip_scratch_pool.pop().unwrap_or_default();
             children.push(inner);
-            let group = Primitive::blur_group(children, shadow.blur_radius);
-            if self.is_outside_clip(&group) {
+            let group = GroupPrimitive::with_primitives(children)
+                .effect(GroupEffect::Blur(shadow.blur_radius));
+            if self.is_outside_clip(|| group.cached_aabb()) {
                 // `add` would drop the culled group with its buffer, and
                 // `clear` reclaims only the groups that were kept, so a
                 // shadow culled on every frame (a panel scrolled out of
                 // its clip) would drain the pool by one buffer per frame.
                 // Empty the buffer and return it instead.
-                if let Primitive::Group(mut group) = group {
-                    let mut children = std::mem::take(&mut group.primitives);
-                    children.clear();
-                    if self.clip_scratch_pool.len() < Self::CLIP_SCRATCH_POOL_CAP {
-                        self.clip_scratch_pool.push(children);
-                    }
+                let mut children = group.primitives;
+                children.clear();
+                if self.clip_scratch_pool.len() < Self::CLIP_SCRATCH_POOL_CAP {
+                    self.clip_scratch_pool.push(children);
                 }
                 return;
             }
-            self.add(group);
+            self.add(Primitive::Group(group));
         } else {
             self.add(Primitive::Shadow(
                 ShadowPrimitive::new(local_bounds, corner_radii, shadow).transform(transform),
