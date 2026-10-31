@@ -8,7 +8,10 @@
 //! `queue.write_buffer` per run of contiguous ring slots. Queue writes land
 //! at the start of the next `queue.submit`, before its command buffers run,
 //! and a renderer's encoder is submitted before it renders again, so a flush
-//! after encoding is in time for the frame's own passes.
+//! after encoding is in time for the frame's own passes. A frame that
+//! encodes no pass reads none of its slots, so [`UniformRing::discard`]
+//! drops them unwritten. Either way the next frame starts with nothing
+//! staged.
 //!
 //! A bind group is created once per (arena, block, layout), by the push that
 //! makes the key's first slot, over the block at offset 0. A draw binds it
@@ -87,7 +90,8 @@ impl UniformLayout {
 }
 
 /// A uniform staged on the ring this frame: where it sits in the frame
-/// arena, and the layout it binds through. Valid until the frame's flush.
+/// arena, and the layout it binds through. Valid until the frame's flush
+/// or discard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct UniformSlot {
     arena: u8,
@@ -226,8 +230,8 @@ impl UniformRing {
         slot
     }
 
-    /// Rewrites a staged slot with `value`. Valid until the frame's flush;
-    /// creates nothing.
+    /// Rewrites a staged slot with `value`. Valid until the frame's flush or
+    /// discard; creates nothing.
     pub(super) fn patch<T: bytemuck::Pod>(&mut self, slot: UniformSlot, value: &T) {
         let bytes = bytemuck::bytes_of(value);
         assert_eq!(
@@ -238,7 +242,7 @@ impl UniformRing {
         );
         let range = self
             .staged_range(slot)
-            .expect("uniform slot patched after its frame's flush");
+            .expect("uniform slot patched after its frame's flush or discard");
         self.staged[range].copy_from_slice(bytes);
     }
 
@@ -258,6 +262,15 @@ impl UniformRing {
             queue.write_buffer(block, u64::from(run.start), &self.staged[staged]);
         }
         self.frame_writes += self.runs.len() as u64;
+        self.runs.clear();
+        self.staged.clear();
+    }
+
+    /// Drops every run staged this frame without writing it, for a frame
+    /// that encodes no pass to read them, and starts the next frame's
+    /// staging empty. The bind groups stay: they bind the arena's blocks,
+    /// not the dropped bytes.
+    pub(super) fn discard(&mut self) {
         self.runs.clear();
         self.staged.clear();
     }
@@ -603,6 +616,32 @@ mod tests {
         // Nothing staged: nothing written.
         rig.flush();
         assert_eq!(rig.ring.take_frame_counts().0, 0);
+    }
+
+    #[test]
+    fn discard_drops_the_staged_runs_without_writing_them() {
+        let Some(mut rig) = rig() else {
+            return;
+        };
+        rig.pool.begin_frame();
+        let dropped = rig.push(UniformLayout::Blur, &filled::<BlurUniforms>(1.0));
+        rig.ring.discard();
+        // No write; the push's group stays made, and counted.
+        assert_eq!(rig.ring.take_frame_counts(), (0, 1));
+
+        // A slot staged after the discard starts a run of its own, so the
+        // flush writes it alone and the dropped bytes never reach the GPU.
+        let kept = rig.push(UniformLayout::Blur, &filled::<BlurUniforms>(100.0));
+        rig.flush();
+        assert_eq!(rig.ring.take_frame_counts(), (1, 0));
+        assert_eq!(
+            rig.read_slot(dropped),
+            vec![0; std::mem::size_of::<BlurUniforms>()]
+        );
+        assert_eq!(
+            rig.read_slot(kept),
+            bytemuck::bytes_of(&filled::<BlurUniforms>(100.0))
+        );
     }
 
     #[test]

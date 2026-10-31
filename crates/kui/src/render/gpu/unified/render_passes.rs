@@ -2508,7 +2508,7 @@ impl UnifiedRenderer {
             );
             self.discard_pending_offscreen_jobs();
             self.return_scratch_buffers(scratch);
-            self.uniform_ring.flush(&self.queue, &self.frame_arena_pool);
+            self.uniform_ring.discard();
             self.flush_frame_work();
             return;
         }
@@ -2517,7 +2517,7 @@ impl UnifiedRenderer {
         let Some(full_scissor) = ScissorRect::from_viewport(viewport) else {
             self.discard_pending_offscreen_jobs();
             self.return_scratch_buffers(scratch);
-            self.uniform_ring.flush(&self.queue, &self.frame_arena_pool);
+            self.uniform_ring.discard();
             self.flush_frame_work();
             return;
         };
@@ -2542,8 +2542,9 @@ impl UnifiedRenderer {
         // the ring. A queue write lands at the start of the next submission,
         // before its command buffers run, and `encoder` is submitted no
         // earlier than that, so the frame's passes read what is written
-        // here. Every return path flushes, so the next frame, which stages
-        // into another arena, starts with nothing staged.
+        // here. The returns before the passes, with no pass to read what
+        // the frame staged, discard it instead. So the next frame, which
+        // stages into another arena, starts with nothing staged.
         self.uniform_ring.flush(&self.queue, &self.frame_arena_pool);
         self.flush_frame_work();
     }
