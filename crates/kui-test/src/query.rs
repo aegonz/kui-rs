@@ -15,8 +15,7 @@
 //!    role. Use for "the only Dialog on screen" assertions.
 //! 4. [`Query`] fluent builder — combine multiple predicates.
 //!
-//! All queries operate on the
-//! [`accesskit::TreeUpdate`](accesskit::TreeUpdate) produced by
+//! All queries operate on the [`accesskit::TreeUpdate`] produced by
 //! [`Harness::accessibility_tree`](crate::Harness::accessibility_tree).
 
 use accesskit::{Node, NodeId, Role};

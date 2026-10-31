@@ -47,7 +47,7 @@ pub const FONT_BYTES: &[u8] = include_bytes!("../fonts/Tuffy.ttf");
 
 /// Family name of [`FONT_BYTES`], matching the font's `name` table.
 ///
-/// Every generic family ([`Family::SansSerif`](cosmic_text) etc.) is
+/// Every generic family (cosmic-text's `Family::SansSerif` etc.) is
 /// aliased to this name when the bundled font is installed, so default
 /// text and an explicit `TextStyle::font_family(FAMILY)` resolve to the
 /// same face.

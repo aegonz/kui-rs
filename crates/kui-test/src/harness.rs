@@ -337,7 +337,7 @@ impl HarnessBuilder {
     ///
     /// The id is captured here so the test's view factory can refer to
     /// it; the pixel renderer compiles a pipeline per registered shader
-    /// on the first [`Harness::render_to_image`] call.
+    /// on the first `Harness::render_to_image` call (feature `pixels`).
     pub fn register_shader(
         &mut self,
         name: &'static str,
@@ -980,9 +980,9 @@ impl Harness {
     /// Register a user WGSL shader against the harness's pixel renderer.
     /// Returns the [`kui::render::ShaderId`] usable in `Primitive::Shader`.
     ///
-    /// Must be called before the first [`Self::render_to_image`] — the
-    /// pixel renderer compiles a pipeline per registered shader on
-    /// first use; later registrations are silently ignored.
+    /// Must be called before the first `Self::render_to_image` (feature
+    /// `pixels`) — the pixel renderer compiles a pipeline per registered
+    /// shader on first use; later registrations are silently ignored.
     pub fn register_shader(
         &mut self,
         name: &'static str,
@@ -1656,7 +1656,8 @@ impl Harness {
     }
 
     /// Find the single element in the current tree wrapped with
-    /// [`ViewExt::key`](kui::component::ViewExt::key) matching `key`.
+    /// [`InteractionModifiers::key`](kui::component::InteractionModifiers::key)
+    /// matching `key`.
     ///
     /// Walks the framework element tree directly — does not go through
     /// the accessibility tree — so this works for any keyed view,
