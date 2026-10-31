@@ -321,7 +321,7 @@ impl UnifiedRenderer {
         let scratch_a = self.scratch_textures.acquire(key);
         let scratch_b = self.scratch_textures.acquire(key);
 
-        let inner_uniforms = self.build_blur_inner_uniform_bind_groups(&scratch_a);
+        let inner_uniforms = self.stage_blur_inner_uniforms(&scratch_a);
         self.render_blur_inner_subtree(encoder, &scratch_a, &inner_uniforms, job);
         self.frame_work.effect_copies += 1;
 
@@ -365,7 +365,7 @@ impl UnifiedRenderer {
     /// pipelines, and the line-AA uniform for the line-AA pipeline. Both
     /// use the scratch texture's quantised size as the pseudo-viewport
     /// so the inner primitives map correctly to the scratch's NDC.
-    fn build_blur_inner_uniform_bind_groups(
+    fn stage_blur_inner_uniforms(
         &mut self,
         scratch_a: &super::scratch_textures::ScratchTexture,
     ) -> ScratchPassUniforms {
@@ -624,7 +624,7 @@ impl UnifiedRenderer {
     }
 
     /// Stage the per-job uniforms consumed by the inner shader-effect pass
-    /// on the uniform ring. Mirrors `build_blur_inner_uniform_bind_groups`.
+    /// on the uniform ring. Mirrors `stage_blur_inner_uniforms`.
     fn build_shader_effect_scratch_uniforms(
         &mut self,
         scratch: &super::scratch_textures::ScratchTexture,

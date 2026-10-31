@@ -707,7 +707,8 @@ impl super::UnifiedRenderer {
     }
 
     /// Build the per-job uniform bind groups consumed by the capture
-    /// pass. Mirrors `build_blur_inner_uniform_bind_groups` but the
+    /// pass. Mirrors `stage_blur_inner_uniforms`, but its uniforms stay off
+    /// the uniform ring, each with a bind group of its own, and the
     /// `origin_offset` field is set to translate world-space vertex
     /// coords into scratch-local coords.
     fn build_capture_pass_uniform_bind_groups(
