@@ -74,9 +74,13 @@ impl RenderWorkCounts {
 }
 
 impl UnifiedRenderer {
-    /// Starts the frame's counts at zero. Called right after the frame
-    /// arena's `begin_frame`, so work done outside a frame (a test that
-    /// tessellates directly) never lands in a frame's counts.
+    /// Starts the counts held in `frame_work` at zero. Called right after
+    /// the frame arena's `begin_frame`, so what those counts record outside
+    /// a frame (a test that tessellates directly) never lands in a frame's
+    /// counts. The uniform ring and the frame arena keep their own uniform
+    /// write and bind-group counts, which only [`Self::flush_frame_work`]
+    /// takes: a uniform either of them stages, writes or binds outside a
+    /// frame is counted in the next frame.
     pub(super) fn reset_frame_work(&mut self) {
         self.frame_work = RenderWorkCounts::default();
     }
