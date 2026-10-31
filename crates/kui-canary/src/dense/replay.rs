@@ -497,6 +497,7 @@ impl LiveStimulus for PublicationBursts {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::RecvTimeoutError;
     use std::time::Instant;
 
     use super::*;
@@ -504,6 +505,11 @@ mod tests {
     use crate::workload::read;
 
     const S: u64 = NS_PER_S;
+    /// How long a spawned call may take to reach the lock a race test watches.
+    const REACHED: Duration = Duration::from_secs(10);
+    /// How long a call blocked on the group's cell must keep holding the lock
+    /// it publishes under: far longer than a call that frees it at once holds it.
+    const HELD: Duration = Duration::from_millis(500);
 
     #[test]
     fn the_tape_has_its_segments_and_its_period_count() {
@@ -716,6 +722,11 @@ mod tests {
     /// Runs `rig_call` on another thread while the group's cell is held, so it
     /// cannot publish yet; true if the rig's lock was free meanwhile with its
     /// playhead already moved.
+    ///
+    /// It waits on the rig's lock rather than on a time, so a host that starts
+    /// the call late cannot pass it untested: once the call has the lock, it
+    /// either keeps it while blocked on the cell or frees it with the playhead
+    /// moved.
     fn frees_the_rig_before_publishing(rig_call: fn(&ReplayRig)) -> bool {
         let group = ReplayGroup::new();
         let rig = ReplayRig::new(Arc::clone(&group));
@@ -725,15 +736,24 @@ mod tests {
             let rig = Arc::clone(&rig);
             std::thread::spawn(move || rig_call(&rig))
         };
-        let deadline = Instant::now() + Duration::from_millis(100);
-        let mut freed = false;
-        while !freed && Instant::now() < deadline {
-            freed = rig
-                .state
-                .try_lock()
-                .is_some_and(|state| state.cursor_ns != 0);
+        let moved = |state: &RigState| state.cursor_ns != 0;
+        let deadline = Instant::now() + REACHED;
+        let freed = loop {
+            if rig.state.is_locked() {
+                break rig
+                    .state
+                    .try_lock_for(HELD)
+                    .is_some_and(|state| moved(&state));
+            }
+            if rig.state.try_lock().is_some_and(|state| moved(&state)) {
+                break true;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the call never took the rig's lock"
+            );
             std::thread::yield_now();
-        }
+        };
         drop(cell);
         caller.join().expect("the rig call");
         assert_eq!(group.latest().cursor_ns, rig.cursor_ns());
@@ -758,10 +778,10 @@ mod tests {
     #[test]
     fn a_preview_during_a_landing_is_not_undone_by_its_resume() {
         // The group's cell is held, so a poll on the clock's thread blocks in
-        // its first landing while a preview arrives from the UI thread. A poll
-        // that lands and resumes outside the acquisition's lock resumes play
-        // after that preview, mid-drag, and FetchBars then warms the tiles
-        // around the preview's playhead instead of the commit's.
+        // its first landing. A poll that lands and resumes outside the
+        // acquisition's lock lets a preview from the UI thread in meanwhile:
+        // play then resumes after that preview, mid-drag, and FetchBars warms
+        // the tiles around the preview's playhead instead of the commit's.
         let group = ReplayGroup::new();
         let rig = ReplayRig::new(Arc::clone(&group));
         let deck = Deck::new(0);
@@ -777,14 +797,41 @@ mod tests {
             let acquisition = Arc::clone(&acquisition);
             std::thread::spawn(move || acquisition.poll())
         };
-        std::thread::sleep(Duration::from_millis(100));
+        // Wait on the acquisition rather than on a time, so a host that starts
+        // the poll late cannot pass this untested. `in_flight` takes the
+        // acquisition's lock: asked from another thread, it answers 4 until
+        // the poll takes its results, and then it waits while the poll holds
+        // the lock through its blocked landing, or answers 0 at once if the
+        // poll freed the lock to land outside it.
+        let deadline = Instant::now() + REACHED;
+        let (probe, held) = loop {
+            let (sender, answer) = std::sync::mpsc::channel();
+            let probe = {
+                let acquisition = Arc::clone(&acquisition);
+                std::thread::spawn(move || {
+                    let _ = sender.send(acquisition.in_flight());
+                })
+            };
+            match answer.recv_timeout(HELD) {
+                Ok(4) => probe.join().expect("the probe"),
+                Ok(_) => break (probe, false),
+                Err(RecvTimeoutError::Timeout) => break (probe, true),
+                Err(RecvTimeoutError::Disconnected) => panic!("the probe failed"),
+            }
+            assert!(Instant::now() < deadline, "the poll never took its results");
+            std::thread::yield_now();
+        };
+        assert!(
+            held,
+            "a poll blocked in its first landing holds the acquisition's lock"
+        );
         let preview = {
             let acquisition = Arc::clone(&acquisition);
             std::thread::spawn(move || acquisition.preview(RANGE_NS / 5))
         };
-        std::thread::sleep(Duration::from_millis(100));
         drop(cell);
         poll.join().expect("the poll");
+        probe.join().expect("the probe");
         preview.join().expect("the preview");
         assert_eq!(rig.playback(), Playback::Paused, "no resume mid-drag");
         assert!(!deck.is_warm(20), "the preview's cold tile stays cold");
