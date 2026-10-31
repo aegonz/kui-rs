@@ -204,7 +204,10 @@ impl Output {
     /// or low, but keeps it within 737 ± 1.2, and every window that holds
     /// the forming bar is the newest 80 or more bars, whose unscaled price
     /// range spans at least 733.6..740.1. Either way the output stays inside
-    /// the pane's price range, where the app's clipped plot shows it.
+    /// the pane's price range at scale 1. A smaller price scale narrows the
+    /// range about its middle, so the output can leave the pane: the app's
+    /// clipped plot hides it there, but this element pushes no clip and
+    /// draws it.
     fn y(self, panes: &Panes, candle: &Candle, value: f64) -> f32 {
         match self {
             Self::Sma => panes.price.y_of(value.mul_add(0.08, candle.close)),
