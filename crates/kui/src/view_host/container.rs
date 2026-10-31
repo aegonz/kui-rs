@@ -347,10 +347,12 @@ pub struct ViewContainer {
     /// The frame step's work budget (FW1'): the loop's clock, and the
     /// step's deadline while a step runs. Layout and rebuild read it.
     work: FrameWorkBudget,
-    /// What this frame's rebuild deferred (FW1'); layout's deferrals wait
-    /// in the layout owner. [`Self::take_deferred_work_into`] drains both
-    /// in a frame step; outside one, the rebuild or layout that deferred
-    /// re-arms them as it returns ([`Self::rearm_deferred_outside_step`]).
+    /// What this frame's view rebuilds deferred (FW1'): the rebuild's, and
+    /// those of the anchored overlays the layout refreshes. An element's
+    /// layout deferrals wait in the layout owner. Drained with them by
+    /// [`Self::take_deferred_work_into`] in a frame step; outside one, the
+    /// rebuild or layout that deferred re-arms them as it returns
+    /// ([`Self::rearm_deferred_outside_step`]).
     deferred_work: Vec<DeferredWork>,
     /// Retained buffer the owner's relayout-boundary queue is swapped into by
     /// [`Self::drain_dirty_boundaries`]. Always empty between drains; its
