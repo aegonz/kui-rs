@@ -27,10 +27,11 @@ use crate::source::{
 use crate::source::{TableDemandReceiver, TableViewportDemand};
 
 use super::query::{QueryConfig, comparators_for, prepare_replacement, validate_query};
+use super::storage::RowStore;
 use super::worker::{IntentLedger, PendingIntent, WorkerExit, data_worker};
 use super::{
     InMemoryComparator, InMemoryFilter, InMemoryRowKey, PageRequest, begin_worker, checked_next,
-    index_unique_row_keys, rejection, table_index_len,
+    rejection, table_index_len,
 };
 #[cfg(feature = "test-introspection")]
 use super::{InMemoryWorkerProbe, WorkerDequeueGate};
@@ -40,9 +41,7 @@ pub struct InMemoryDataSnapshot<
     RowKey: TableKey,
     ColumnKey: TableKey,
 > {
-    pub(super) values: Arc<[CellInput]>,
-    pub(super) keys: Arc<[RowKey]>,
-    pub(super) key_to_storage: Arc<FxHashMap<RowKey, usize>>,
+    pub(super) rows: RowStore<CellInput, RowKey>,
     pub(super) display: Arc<[usize]>,
     pub(super) query_display: Arc<[usize]>,
     pub(super) revisions: DataRevisions,
@@ -58,9 +57,9 @@ where
 {
     /// Resolves a resident row by stable key without scanning display order.
     pub fn row_for_key(&self, key: &RowKey) -> Option<&CellInput> {
-        self.key_to_storage
-            .get(key)
-            .and_then(|&storage| self.values.get(storage))
+        self.rows
+            .storage_of(key)
+            .and_then(|storage| self.rows.get(storage))
     }
 }
 
@@ -89,8 +88,8 @@ where
         let Some(&storage) = self.display.get(display) else {
             return TableLoadState::Empty;
         };
-        self.keys
-            .get(storage)
+        self.rows
+            .key(storage)
             .cloned()
             .map_or(TableLoadState::Empty, TableLoadState::Ready)
     }
@@ -107,22 +106,13 @@ where
         let Some(&storage) = self.display.get(display) else {
             return TableLoadState::Empty;
         };
-        self.values
+        self.rows
             .get(storage)
             .map_or(TableLoadState::Empty, TableLoadState::Ready)
     }
 
     fn committed_state(&self) -> &CommittedDataState<ColumnKey> {
         &self.committed
-    }
-}
-
-#[cfg(feature = "test-introspection")]
-impl<CellInput: Send + Sync + 'static, RowKey: TableKey, ColumnKey: TableKey>
-    InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>
-{
-    pub fn retains_rows(&self, rows: &Arc<[CellInput]>) -> bool {
-        Arc::ptr_eq(&self.values, rows)
     }
 }
 
@@ -200,8 +190,7 @@ where
         runtime: RuntimeContext,
         rows: Vec<(RowKey, CellInput)>,
     ) -> Result<Self, TableDataError> {
-        let (keys, values): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        Self::construct(runtime, values.into(), keys.into(), None, false)
+        Self::construct(runtime, initial_rows(rows)?, None, false)
     }
 
     #[cfg(feature = "test-introspection")]
@@ -209,45 +198,30 @@ where
         runtime: RuntimeContext,
         rows: Vec<(RowKey, CellInput)>,
     ) -> Result<Self, TableDataError> {
-        let (keys, values): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        Self::construct(runtime, values.into(), keys.into(), None, true)
+        Self::construct(runtime, initial_rows(rows)?, None, true)
     }
 
+    /// Rows whose keys `row_key` projects. The rows move into the source's
+    /// persistent store, so they arrive by value.
     pub fn from_rows(
         runtime: RuntimeContext,
-        rows: Arc<[CellInput]>,
+        rows: Vec<CellInput>,
         row_key: InMemoryRowKey<CellInput, RowKey>,
     ) -> Result<Self, TableDataError> {
-        let keys: Arc<[RowKey]> = rows
-            .iter()
-            .map(|row| row_key(row))
-            .collect::<Vec<_>>()
-            .into();
-        Self::construct(runtime, rows, keys, Some(row_key), false)
+        let store = initial_rows(rows.into_iter().map(|row| (row_key(&row), row)))?;
+        Self::construct(runtime, store, Some(row_key), false)
     }
 
     fn construct(
         runtime: RuntimeContext,
-        values: Arc<[CellInput]>,
-        keys: Arc<[RowKey]>,
+        rows: RowStore<CellInput, RowKey>,
         row_key: Option<InMemoryRowKey<CellInput, RowKey>>,
         worker_starts_paused: bool,
     ) -> Result<Self, TableDataError> {
-        if values.len() != keys.len() {
-            return Err(TableDataError::invalid(
-                "in-memory rows require one unique stable key per value",
-            ));
-        }
-        let key_to_storage = index_unique_row_keys(
-            &keys,
-            "in-memory rows require one unique stable key per value",
-        )?;
-        table_index_len(values.len())?;
-        let display: Arc<[usize]> = (0..values.len()).collect::<Vec<_>>().into();
+        table_index_len(rows.slot_len())?;
+        let display: Arc<[usize]> = rows.live_slots().collect::<Vec<_>>().into();
         let snapshot = Arc::new(InMemoryDataSnapshot {
-            values,
-            keys,
-            key_to_storage,
+            rows,
             query_display: Arc::clone(&display),
             display,
             revisions: DataRevisions::default(),
@@ -320,39 +294,22 @@ where
     }
 
     pub fn replace(&self, rows: Vec<(RowKey, CellInput)>) -> Result<(), TableDataError> {
-        let (keys, values): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        self.replace_parts(values.into(), keys.into())
+        self.replace_parts(RowStore::from_rows(rows)?)
     }
 
-    pub fn replace_rows(&self, rows: Arc<[CellInput]>) -> Result<(), TableDataError> {
+    pub fn replace_rows(&self, rows: Vec<CellInput>) -> Result<(), TableDataError> {
         let Some(row_key) = self.inner.row_key.as_ref() else {
             return Err(TableDataError::invalid(
                 "replace_rows requires a source constructed with from_rows",
             ));
         };
-        let keys = rows
-            .iter()
-            .map(|row| row_key(row))
-            .collect::<Vec<_>>()
-            .into();
-        self.replace_parts(rows, keys)
+        self.replace_parts(RowStore::from_rows(
+            rows.into_iter().map(|row| (row_key(&row), row)),
+        )?)
     }
 
-    fn replace_parts(
-        &self,
-        values: Arc<[CellInput]>,
-        keys: Arc<[RowKey]>,
-    ) -> Result<(), TableDataError> {
-        if values.len() != keys.len() {
-            return Err(TableDataError::invalid(
-                "replacement rows require one unique stable key per value",
-            ));
-        }
-        let key_to_storage = index_unique_row_keys(
-            &keys,
-            "replacement rows require one unique stable key per value",
-        )?;
-        table_index_len(values.len())?;
+    fn replace_parts(&self, rows: RowStore<CellInput, RowKey>) -> Result<(), TableDataError> {
+        table_index_len(rows.slot_len())?;
         loop {
             let old = self.inner.snapshot.load_full();
             let (query, serial) = {
@@ -360,14 +317,7 @@ where
                 (ledger.desired.clone(), ledger.desired_serial)
             };
             let comparators = comparators_for(&query, &self.inner.comparators)?;
-            let Some(prepared) = prepare_replacement(
-                &old,
-                Arc::clone(&values),
-                Arc::clone(&keys),
-                Arc::clone(&key_to_storage),
-                query,
-                &comparators,
-            )?
+            let Some(prepared) = prepare_replacement(&old, rows.clone(), query, &comparators)?
             else {
                 return Ok(());
             };
@@ -638,9 +588,7 @@ where
             );
         };
         let snapshot = Arc::new(InMemoryDataSnapshot {
-            values: Arc::clone(&old.values),
-            keys: Arc::clone(&old.keys),
-            key_to_storage: Arc::clone(&old.key_to_storage),
+            rows: old.rows.clone(),
             display: Arc::clone(&old.display),
             query_display: Arc::clone(&old.query_display),
             revisions: old.revisions,
@@ -674,4 +622,14 @@ where
         }
         IntentReceipt::committed(request.token)
     }
+}
+
+/// A constructor's row store: a replace's key rule, under the constructors'
+/// own message.
+fn initial_rows<CellInput, RowKey: TableKey>(
+    rows: impl IntoIterator<Item = (RowKey, CellInput)>,
+) -> Result<RowStore<CellInput, RowKey>, TableDataError> {
+    RowStore::from_rows(rows).map_err(|_| {
+        TableDataError::invalid("in-memory rows require one unique stable key per value")
+    })
 }

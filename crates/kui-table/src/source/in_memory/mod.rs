@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kui::composites::TableIndex;
-use rustc_hash::FxHashMap;
 #[cfg(feature = "test-introspection")]
 use tokio::sync::Notify;
 #[cfg(feature = "test-introspection")]
@@ -19,13 +18,6 @@ use super::{ColumnMetricDamage, IntentReceipt, IntentToken, TableDataError, Tabl
 mod columns;
 mod data;
 mod query;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "tables TB2 Task 16 reads snapshots through the store"
-    )
-)]
 mod storage;
 mod worker;
 
@@ -72,20 +64,6 @@ fn table_index_len(len: usize) -> Result<TableIndex, TableDataError> {
     u64::try_from(len)
         .map(TableIndex::new)
         .map_err(|_| TableDataError::invalid("materialized source exceeds the u64 index domain"))
-}
-
-fn index_unique_row_keys<RowKey: TableKey>(
-    keys: &[RowKey],
-    error_message: &'static str,
-) -> Result<Arc<FxHashMap<RowKey, usize>>, TableDataError> {
-    let mut index = FxHashMap::default();
-    index.reserve(keys.len());
-    for (storage, key) in keys.iter().cloned().enumerate() {
-        if index.insert(key, storage).is_some() {
-            return Err(TableDataError::invalid(error_message));
-        }
-    }
-    Ok(Arc::new(index))
 }
 
 fn rejection(token: IntentToken, error: TableDataError) -> IntentReceipt {
