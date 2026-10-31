@@ -10,24 +10,43 @@
 
 use wgpu::{
     BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType,
-    BufferBindingType, Device, PipelineLayout, PipelineLayoutDescriptor, SamplerBindingType,
-    ShaderStages, TextureSampleType, TextureViewDimension,
+    BufferBindingType, BufferSize, Device, PipelineLayout, PipelineLayoutDescriptor,
+    SamplerBindingType, ShaderStages, TextureSampleType, TextureViewDimension,
 };
 
+use crate::render::gpu::types::{
+    BlurUniforms, LineAAUniforms, ShaderEngineUniforms, StaticGraphicUniforms, Uniforms,
+};
 use crate::render::gpu::unified_atlas::UnifiedAtlas;
 
-/// One uniform buffer at binding 0, read by the vertex and fragment stages.
-const fn uniform_entries() -> [BindGroupLayoutEntry; 1] {
+/// One uniform buffer at binding 0, read by the vertex and fragment stages
+/// and bound with one dynamic offset.
+///
+/// The offset is dynamic so that one bind group per arena block serves
+/// every uniform slot in it: the uniform ring binds that group at each
+/// slot's offset. A group that binds its own slice (the init-time viewport
+/// groups, `BufferPool::alloc_uniform_bind_group`'s) passes 0.
+///
+/// `min_binding_size` is the uniform's size where it is fixed. wgpu then
+/// checks the shader against it when a pipeline is built, and each group's
+/// binding against it when the group is made, and keeps no per-draw size
+/// check for it.
+const fn uniform_entries(min_binding_size: Option<BufferSize>) -> [BindGroupLayoutEntry; 1] {
     [BindGroupLayoutEntry {
         binding: 0,
         visibility: ShaderStages::VERTEX_FRAGMENT,
         ty: BindingType::Buffer {
             ty: BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
+            has_dynamic_offset: true,
+            min_binding_size,
         },
         count: None,
     }]
+}
+
+/// `T`'s size as a minimum binding size.
+const fn size_of_uniform<T>() -> BufferSize {
+    BufferSize::new(size_of::<T>() as u64).expect("a uniform holds at least one byte")
 }
 
 /// A filterable float texture at binding 0 and a filtering sampler at
@@ -56,17 +75,23 @@ const fn texture_sampler_entries(
 }
 
 /// `Uniforms`, group 0 of the unified, rounded-rect and path-AA pipelines.
-pub(crate) const UNIFIED_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] = uniform_entries();
+pub(crate) const UNIFIED_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] =
+    uniform_entries(Some(size_of_uniform::<Uniforms>()));
 /// `LineAAUniforms`, group 0 of the line-AA pipeline.
-pub(crate) const LINE_AA_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] = uniform_entries();
+pub(crate) const LINE_AA_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] =
+    uniform_entries(Some(size_of_uniform::<LineAAUniforms>()));
 /// `BlurUniforms`, group 0 of the blur pass and the blur composite.
-pub(crate) const BLUR_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] = uniform_entries();
+pub(crate) const BLUR_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] =
+    uniform_entries(Some(size_of_uniform::<BlurUniforms>()));
 /// `StaticGraphicUniforms`, group 0 of the static-graphic pipeline.
-pub(crate) const STATIC_GRAPHIC_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] = uniform_entries();
+pub(crate) const STATIC_GRAPHIC_UNIFORM_ENTRIES: [BindGroupLayoutEntry; 1] =
+    uniform_entries(Some(size_of_uniform::<StaticGraphicUniforms>()));
 /// `ShaderEngineUniforms`, group 0 of every user shader.
-pub(crate) const SHADER_ENGINE_ENTRIES: [BindGroupLayoutEntry; 1] = uniform_entries();
-/// A user shader's own uniforms, group 1; their size varies per shader.
-pub(crate) const SHADER_USER_ENTRIES: [BindGroupLayoutEntry; 1] = uniform_entries();
+pub(crate) const SHADER_ENGINE_ENTRIES: [BindGroupLayoutEntry; 1] =
+    uniform_entries(Some(size_of_uniform::<ShaderEngineUniforms>()));
+/// A user shader's own uniforms, group 1; their size varies per shader, so
+/// wgpu checks it against the shader at each draw.
+pub(crate) const SHADER_USER_ENTRIES: [BindGroupLayoutEntry; 1] = uniform_entries(None);
 /// A 2D texture and its sampler: the blur and static-graphic sources
 /// (group 1) and an effect shader's subtree (group 2).
 pub(crate) const TEXTURE_SAMPLER_ENTRIES: [BindGroupLayoutEntry; 2] =
@@ -246,6 +271,40 @@ mod tests {
                         ..
                     }
                 ),
+                "{label}"
+            );
+        }
+    }
+
+    /// Every uniform layout takes one dynamic offset, so the uniform ring
+    /// binds one group per arena block at each slot's offset. Each states
+    /// its struct's size as its minimum binding size, except a user
+    /// shader's, whose size comes from its schema.
+    #[test]
+    fn every_uniform_layout_declares_a_dynamic_offset() {
+        let expected_size = |label: &str| match label {
+            "kui_unified_uniform_layout" => Some(size_of::<Uniforms>()),
+            "kui_line_aa_uniform_layout" => Some(size_of::<LineAAUniforms>()),
+            "kui_blur_uniform_layout" => Some(size_of::<BlurUniforms>()),
+            "kui_static_graphic_uniform_layout" => Some(size_of::<StaticGraphicUniforms>()),
+            "kui_shader_engine_uniform_layout" => Some(size_of::<ShaderEngineUniforms>()),
+            "kui_shader_user_uniform_layout" => None,
+            other => panic!("unexpected uniform layout {other}"),
+        };
+        for (label, entries) in SharedLayouts::UNIFORM_LAYOUTS {
+            assert_eq!(entries.len(), 1, "{label}");
+            let BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset,
+                min_binding_size,
+            } = entries[0].ty
+            else {
+                panic!("{label} is not a uniform buffer");
+            };
+            assert!(has_dynamic_offset, "{label} takes no dynamic offset");
+            assert_eq!(
+                min_binding_size.map(|size| size.get()),
+                expected_size(label).map(|size| size as u64),
                 "{label}"
             );
         }

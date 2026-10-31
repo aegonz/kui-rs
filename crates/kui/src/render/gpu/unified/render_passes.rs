@@ -1555,6 +1555,10 @@ impl UnifiedRenderer {
     /// those vertices land at the current world position. The bytes
     /// are either retained geometry being replayed, or the same
     /// geometry tessellated this frame for an uncached draw.
+    ///
+    /// Both pairs bind their uniform at the start of their own binding
+    /// (a one-struct buffer, or the override's arena slice), so the
+    /// geometry binds pass dynamic offset 0.
     fn geometry_uniform_bind_groups(
         &self,
         uniform_override: Option<u32>,
@@ -1605,7 +1609,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[0]);
                 render_pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             }
@@ -1616,7 +1620,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[0]);
                 render_pass.set_vertex_buffer(0, self.rounded_rect_vertex_buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -1626,7 +1630,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, line_aa_bg, &[]);
+                render_pass.set_bind_group(0, line_aa_bg, &[0]);
                 render_pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, self.line_aa_vertex_buffer.slice(..));
             }
@@ -1637,7 +1641,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[0]);
                 render_pass.set_vertex_buffer(0, self.path_aa_vertex_buffer.slice(..));
             }
         }
@@ -1673,7 +1677,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[0]);
                 render_pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 render_pass.set_vertex_buffer(0, self.boundary_buffers.unified.buffer.slice(..));
             }
@@ -1684,7 +1688,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.rounded_rect_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[0]);
                 render_pass
                     .set_vertex_buffer(0, self.boundary_buffers.rounded_rect.buffer.slice(..));
             }
@@ -1695,7 +1699,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.line_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, line_aa_bg, &[]);
+                render_pass.set_bind_group(0, line_aa_bg, &[0]);
                 render_pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, self.boundary_buffers.line_aa.buffer.slice(..));
             }
@@ -1706,7 +1710,7 @@ impl UnifiedRenderer {
                     PipelineVariant::DepthNoop => &self.path_aa_pipeline_no_depth,
                 };
                 render_pass.set_pipeline(pipeline);
-                render_pass.set_bind_group(0, unified_bg, &[]);
+                render_pass.set_bind_group(0, unified_bg, &[0]);
                 render_pass.set_vertex_buffer(0, self.boundary_buffers.path_aa.buffer.slice(..));
             }
         }
@@ -1845,7 +1849,7 @@ impl UnifiedRenderer {
         composite: &BlurOutput,
     ) {
         render_pass.set_pipeline(self.blur_composite_pipeline_for_variant());
-        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[]);
+        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[0]);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::BlurComposite,
@@ -1875,7 +1879,8 @@ impl UnifiedRenderer {
     ///
     /// The composite uniform bind group lives on `job`
     /// (built upfront in `emit_raster_cache_composite`); this path
-    /// just binds and draws.
+    /// just binds and draws. The group binds its own arena slice, so
+    /// it binds at dynamic offset 0.
     fn dispatch_raster_cache_composite(
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
@@ -1890,7 +1895,7 @@ impl UnifiedRenderer {
             PipelineVariant::Opaque => &self.static_graphic_pipeline_opaque,
         };
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, &job.uniform_bind_group, &[]);
+        render_pass.set_bind_group(0, &job.uniform_bind_group, &[0]);
         render_pass.set_bind_group(1, job.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::StaticGraphic,
@@ -1914,7 +1919,7 @@ impl UnifiedRenderer {
         composite: &StaticGraphicOutput,
     ) {
         render_pass.set_pipeline(&self.static_graphic_pipeline);
-        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[]);
+        render_pass.set_bind_group(0, &composite.uniform_bind_group, &[0]);
         render_pass.set_bind_group(1, composite.texture_bind_group.as_ref(), &[]);
         state.pipeline = Some(BoundPipeline {
             kind: PipelineKind::StaticGraphic,
@@ -1945,8 +1950,8 @@ impl UnifiedRenderer {
             return;
         };
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, &job.engine_bind_group, &[]);
-        render_pass.set_bind_group(1, &job.user_bind_group, &[]);
+        render_pass.set_bind_group(0, &job.engine_bind_group, &[0]);
+        render_pass.set_bind_group(1, &job.user_bind_group, &[0]);
         // Reset the cached pipeline tag so a following geometry batch rebinds.
         state.pipeline = None;
         let mut draws: u64 = 0;
@@ -1971,8 +1976,8 @@ impl UnifiedRenderer {
             return;
         };
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, &output.engine_bind_group, &[]);
-        render_pass.set_bind_group(1, &output.user_bind_group, &[]);
+        render_pass.set_bind_group(0, &output.engine_bind_group, &[0]);
+        render_pass.set_bind_group(1, &output.user_bind_group, &[0]);
         render_pass.set_bind_group(2, output.texture_bind_group.as_ref(), &[]);
         state.pipeline = None;
         let mut draws: u64 = 0;
@@ -2185,7 +2190,7 @@ impl UnifiedRenderer {
             multiview_mask: None,
         });
         pass.set_pipeline(self.blur_composite_pipeline_for_variant());
-        pass.set_bind_group(0, uniform_bg, &[]);
+        pass.set_bind_group(0, uniform_bg, &[0]);
         pass.set_bind_group(1, texture_bg, &[]);
         pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
         pass.draw(0..6, 0..1);

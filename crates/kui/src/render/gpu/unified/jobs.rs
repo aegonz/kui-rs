@@ -502,7 +502,7 @@ impl UnifiedRenderer {
                     &self.pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[]);
+                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[0]);
                 pass.set_bind_group(1, self.atlas.bind_group(), &[]);
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             }
@@ -513,7 +513,7 @@ impl UnifiedRenderer {
                     &self.rounded_rect_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[]);
+                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[0]);
                 pass.set_vertex_buffer(0, self.rounded_rect_vertex_buffer.slice(..));
             }
             GeometryPipeline::LineAA => {
@@ -523,7 +523,7 @@ impl UnifiedRenderer {
                     &self.line_aa_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_line_aa_bg, &[]);
+                pass.set_bind_group(0, &uniforms.scratch_line_aa_bg, &[0]);
                 pass.set_bind_group(1, &self.line_aa_lut_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.line_aa_vertex_buffer.slice(..));
             }
@@ -534,7 +534,7 @@ impl UnifiedRenderer {
                     &self.path_aa_pipeline
                 };
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[]);
+                pass.set_bind_group(0, &uniforms.scratch_uniform_bg, &[0]);
                 pass.set_vertex_buffer(0, self.path_aa_vertex_buffer.slice(..));
             }
         }
@@ -841,7 +841,7 @@ impl UnifiedRenderer {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.blur_pipeline);
-        pass.set_bind_group(0, &uniform_bind_group, &[]);
+        pass.set_bind_group(0, &uniform_bind_group, &[0]);
         pass.set_bind_group(1, texture_bind_group.as_ref(), &[]);
         pass.draw(0..6, 0..1);
         metrics().inc_render_draw_calls(1);
