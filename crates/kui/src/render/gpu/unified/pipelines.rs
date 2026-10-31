@@ -440,7 +440,8 @@ impl PipelineSet {
     }
 
     /// [`Self::prewarm`], then run `then` on the worker once every one of
-    /// those pipelines is built. Without a worker, `then` runs now.
+    /// those pipelines is built. A set without a worker builds nothing ahead,
+    /// so `then` is dropped unrun, as it is when the set is dropped first.
     pub(crate) fn prewarm_then(&self, format: TextureFormat, then: impl FnOnce() + Send + 'static) {
         self.prewarm_inner(format, Some(Box::new(then)));
     }
@@ -604,7 +605,8 @@ impl Shared {
     }
 
     /// Queue the descriptors not built or queued yet, then `then`. Without a
-    /// worker, run `then` now.
+    /// worker nothing is queued, and `then` is dropped unrun: nothing was
+    /// built ahead for it to report.
     ///
     /// A descriptor is marked queued and pushed in one hold of the queue
     /// lock, so a descriptor another thread skips as queued is already in
@@ -612,9 +614,6 @@ impl Shared {
     /// then slots; nothing takes them the other way round.
     fn enqueue(&self, descs: impl IntoIterator<Item = PipelineDesc>, then: Option<Then>) {
         if !self.has_worker.load(Ordering::Relaxed) {
-            if let Some(then) = then {
-                then();
-            }
             return;
         }
         {
@@ -974,6 +973,27 @@ fn fs_paint(in: VertexOutput) -> @location(0) vec4<f32> {
         let before = PipelineCompiles::this_thread();
         set.wait(rounded_rect(format));
         assert_eq!(PipelineCompiles::this_thread().since(before).total(), 0);
+    }
+
+    /// A set without a worker builds nothing ahead, so `then`, which reports
+    /// a finished prewarm, is dropped unrun.
+    #[test]
+    fn a_set_without_a_worker_drops_then_unrun() {
+        let Some(fixture) = TestGpuFixture::try_new() else {
+            eprintln!("skipping: no wgpu adapter (fallback or otherwise) available");
+            return;
+        };
+        let set = PipelineSet::with_build_threads(
+            Arc::clone(&fixture.device),
+            Arc::new(ShaderRegistry::new()),
+            0,
+        );
+        let (tx, rx) = mpsc::channel();
+        set.prewarm_then(TextureFormat::Rgba8UnormSrgb, move || {
+            let _ = tx.send(());
+        });
+        // The closure, and the sender in it, is gone with nothing sent.
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     /// A descriptor one thread has marked queued is in the queue before any

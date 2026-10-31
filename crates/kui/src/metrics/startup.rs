@@ -30,7 +30,8 @@ pub enum StartupStage {
     /// The first present returned on a render thread.
     FirstPresent,
     /// The device's pipeline set finished its first prewarm: every pipeline
-    /// of the guessed surface format.
+    /// of the guessed surface format. Never stamped if the set has no worker
+    /// thread to build them ahead.
     PipelinesPrewarmed,
 }
 
