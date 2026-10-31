@@ -199,15 +199,15 @@ impl Output {
     /// y at a bar of `candle` whose indicator deviation is `value`.
     ///
     /// The deviation is within ±5, so a price-pane output stays within 0.4
-    /// of the close. A synthetic or snapshot bar's high and low are at least
-    /// 0.4 from its close. A print can make the forming bar's close its high
-    /// or low, but keeps it within 737 ± 1.2, and every window that holds
-    /// the forming bar is the newest 80 or more bars, whose unscaled price
-    /// range spans at least 733.6..740.1. Either way the output stays inside
-    /// the pane's price range at scale 1. A smaller price scale narrows the
-    /// range about its middle, so the output can leave the pane: the app's
-    /// clipped plot hides it there, but this element pushes no clip and
-    /// draws it.
+    /// of the close. A synthetic, snapshot or played-back bar's high and low
+    /// are at least 0.4 from its close. A print can make the forming bar's
+    /// close its high or low, but keeps it within 737 ± 1.2, and every
+    /// window that holds the forming bar is the newest 80 or more bars, whose
+    /// unscaled price range spans at least 733.6..740.1. Either way the
+    /// output stays inside the pane's price range at scale 1. A smaller price
+    /// scale narrows the range about its middle, so the output can leave the
+    /// pane: the app's clipped plot hides it there, but this element pushes
+    /// no clip and draws it.
     fn y(self, panes: &Panes, candle: &Candle, value: f64) -> f32 {
         match self {
             Self::Sma => panes.price.y_of(value.mul_add(0.08, candle.close)),
@@ -299,6 +299,29 @@ pub fn drawing_segment(plot: Rect, index: usize) -> (Point, Point) {
         at(0.7f32.mul_add(step, 0.05), 0.6f32.mul_add(step, 0.15)),
         at(0.7f32.mul_add(step, 0.25), 0.5f32.mul_add(step, 0.25)),
     )
+}
+
+/// How close the pointer must be to a drawing to grab it.
+pub const NEAR_DRAWING: f32 = 4.0;
+
+/// Whether `at` is within [`NEAR_DRAWING`] of a drawing in the price pane `plot`.
+pub fn near_drawing(plot: Rect, at: Point) -> bool {
+    (0..DRAWINGS).any(|index| {
+        let (from, to) = drawing_segment(plot, index);
+        distance_to_segment(at, from, to) <= NEAR_DRAWING
+    })
+}
+
+fn distance_to_segment(at: Point, from: Point, to: Point) -> f32 {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let length_squared = dx.mul_add(dx, dy * dy);
+    let along = if length_squared <= f32::EPSILON {
+        0.0
+    } else {
+        ((at.x - from.x).mul_add(dx, (at.y - from.y) * dy) / length_squared).clamp(0.0, 1.0)
+    };
+    let nearest = Point::new(along.mul_add(dx, from.x), along.mul_add(dy, from.y));
+    (at.x - nearest.x).hypot(at.y - nearest.y)
 }
 
 /// Cached: the drawings, one line each.
@@ -530,6 +553,10 @@ mod tests {
         let forming = printed.candles.last().expect("candles");
         assert_eq!(forming.low, forming.close, "the print sets the low");
         assert_inside_panes(&printed, "the lowest print");
+        // Every window of this model is bars that playback walked on.
+        let mut played = synthetic.clone();
+        played.append_bars(2_000, 1);
+        assert_inside_panes(&played, "playback");
         let mut snapshot = synthetic;
         let page: Vec<Candle> = (0..SNAPSHOT_BARS)
             .map(|index| snapshot_candle(1, index))
@@ -574,6 +601,26 @@ mod tests {
                 "drawing {index}"
             );
         }
+    }
+
+    #[test]
+    fn a_point_on_a_drawing_is_near_it_and_a_corner_is_not() {
+        let plot = price_pane(SIZE);
+        let (from, to) = drawing_segment(plot, 3);
+        let middle = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5 + 3.0);
+        assert!(near_drawing(plot, middle));
+        assert!(!near_drawing(
+            plot,
+            Point::new(plot.right() - 1.0, plot.origin.y + 1.0)
+        ));
+        let past_the_end = Point::new(
+            (to.x - from.x).mul_add(0.5, to.x),
+            (to.y - from.y).mul_add(0.5, to.y),
+        );
+        assert!(
+            !near_drawing(plot, past_the_end),
+            "a drawing ends at its end points, not on its line beyond them"
+        );
     }
 
     #[test]

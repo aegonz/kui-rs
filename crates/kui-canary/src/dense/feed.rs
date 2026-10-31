@@ -2,15 +2,15 @@
 //! snapshot replacements, at three swept loads (`workloads.md` §5 B1).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kui::DirtyRegistry;
 use kui::interaction::ElementId;
 use parking_lot::Mutex;
 
-use super::{ChartData, Stamps, Targets};
+use super::{ChartData, RESIDENT_BARS, Stamps, Targets};
 use crate::chart::model::{Candle, ChartModelReplica, synthetic_candle};
 use crate::feed::due;
 use crate::weights::ReplicaWeights;
@@ -70,7 +70,18 @@ struct PendingSnapshot {
     bars: Vec<Candle>,
 }
 
+/// The one backfill request a feed holds, and the page that answered it.
+#[derive(Default)]
+struct Backfill {
+    requested_at: Option<Instant>,
+    page: Option<Vec<Candle>>,
+}
+
 /// One chart's live model and its publishers.
+///
+/// The lock order is model → pending → inbox, and model → backfill once
+/// `pending` is released. Publishers take only `pending`, `backfill` or the
+/// channel, so no publish waits on a paint's clone.
 pub struct DenseFeed {
     model: Mutex<ChartModelReplica>,
     sender: SyncSender<u64>,
@@ -80,6 +91,8 @@ pub struct DenseFeed {
     prints_issued: AtomicU64,
     snapshots_issued: AtomicU64,
     publication: AtomicU64,
+    backfill: Mutex<Backfill>,
+    resident: AtomicUsize,
     targets: Targets,
     stamps: Stamps,
     counters: Arc<WorkloadCounters>,
@@ -107,6 +120,8 @@ impl DenseFeed {
             prints_issued: AtomicU64::new(0),
             snapshots_issued: AtomicU64::new(0),
             publication: AtomicU64::new(0),
+            backfill: Mutex::new(Backfill::default()),
+            resident: AtomicUsize::new(RESIDENT_BARS),
             targets: Targets::default(),
             stamps: Stamps::default(),
             counters,
@@ -184,6 +199,34 @@ impl DenseFeed {
         self.stamps.to_vec()
     }
 
+    /// A backfill request is waiting for its page.
+    pub fn backfill_pending(&self) -> bool {
+        self.backfill.lock().requested_at.is_some()
+    }
+
+    /// When the waiting request was made.
+    pub fn backfill_requested_at(&self) -> Option<Instant> {
+        self.backfill.lock().requested_at
+    }
+
+    /// Answer the waiting request with a 500-bar page; false if none waits.
+    pub fn land_backfill(&self) -> bool {
+        {
+            let mut backfill = self.backfill.lock();
+            if backfill.requested_at.take().is_none() {
+                return false;
+            }
+            backfill.page = Some(
+                (0..SNAPSHOT_BARS)
+                    .map(|index| snapshot_candle(0, index))
+                    .collect(),
+            );
+        }
+        bump(&self.counters.landings, 1);
+        self.publish();
+        true
+    }
+
     fn publish(&self) {
         self.stamps.push_now();
         self.targets.notify();
@@ -209,6 +252,18 @@ impl DenseFeed {
         }
         if snapshot {
             Self::apply_snapshot(&mut pending, model);
+            applied += 1;
+        }
+        drop(pending);
+        // Taken into a local so `backfill` is free again before the prepend.
+        let page = self.backfill.lock().page.take();
+        if let Some(page) = page {
+            let oldest = model
+                .candles
+                .len()
+                .saturating_sub(self.resident.load(Ordering::Acquire));
+            model.prepend(oldest, &page);
+            self.resident.fetch_add(page.len(), Ordering::AcqRel);
             applied += 1;
         }
         applied
@@ -252,11 +307,24 @@ impl ChartData for DenseFeed {
     fn detach(&self, id: ElementId) {
         self.targets.detach(id);
     }
+
+    fn resident(&self) -> usize {
+        self.resident.load(Ordering::Acquire)
+    }
+
+    fn request_backfill(&self) {
+        let mut backfill = self.backfill.lock();
+        if backfill.requested_at.is_none() && backfill.page.is_none() {
+            backfill.requested_at = Some(Instant::now());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chart::model::BAR_SECONDS;
+    use crate::dense::RESIDENT_BARS;
     use crate::workload::read;
 
     fn feed() -> (Arc<DenseFeed>, Arc<WorkloadCounters>) {
@@ -361,5 +429,36 @@ mod tests {
         feed.advance(Duration::from_millis(500));
         assert_eq!(feed.prints_issued(), 20 + 100);
         assert_eq!(feed.snapshots_issued(), 1 + 2);
+    }
+
+    #[test]
+    fn a_backfill_lands_once_per_request_and_widens_the_resident_range() {
+        let (feed, counters) = feed();
+        assert!(!feed.land_backfill(), "nothing was requested");
+        feed.request_backfill();
+        feed.request_backfill();
+        assert!(feed.backfill_pending());
+        assert!(feed.backfill_requested_at().is_some());
+        let (before, _) = feed.sample();
+        assert!(feed.land_backfill());
+        // A request while the landed page has not applied yet is the same
+        // request.
+        feed.request_backfill();
+        assert!(!feed.land_backfill(), "one page per request");
+        assert!(!feed.backfill_pending());
+        let (after, publication) = feed.sample();
+        assert_eq!(publication, 1);
+        assert_eq!(after.candles.len(), before.candles.len() + SNAPSHOT_BARS);
+        assert_eq!(feed.resident(), RESIDENT_BARS + SNAPSHOT_BARS);
+        assert_eq!(read(&counters.landings), 1);
+        let oldest = before.candles.len() - RESIDENT_BARS;
+        assert_eq!(
+            after.candles[oldest + SNAPSHOT_BARS],
+            before.candles[oldest]
+        );
+        assert_eq!(
+            after.candles[oldest + SNAPSHOT_BARS - 1].time_s,
+            before.candles[oldest].time_s - BAR_SECONDS
+        );
     }
 }
