@@ -3636,8 +3636,9 @@ impl VirtualGridElement {
 
     /// Add or remove scrollbar children to match current overflow + visibility policy.
     /// Releases a removed bar's hover and drag hold; with no bar left it
-    /// parks the scrollbar visuals at rest, and with a bar left it ticks
-    /// the fade again so the survivor collapses as after a `MouseLeft`.
+    /// parks the scrollbar visuals at rest, and when the removed bar held
+    /// the bars open and another bar is left, it ticks the fade again so
+    /// the survivor collapses as after a `MouseLeft`.
     fn reconcile_scrollbar_children(&mut self, ctx: &mut LayoutCtx) {
         let auto = matches!(self.scrollbar_visibility, ScrollbarVisibility::Auto);
         // An unbounded axis is commonly a parent's natural-size probe, not an
