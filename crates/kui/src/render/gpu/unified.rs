@@ -59,13 +59,6 @@ mod tess_groups;
 mod tess_primitives;
 #[cfg(any(test, feature = "test-introspection"))]
 mod text_introspection;
-// Only the ring's own tests use it until the renderer's per-frame uniforms
-// move onto it. The workspace denies warnings, so the expectation fails the
-// build as soon as a frame path calls it, and cannot outlive that call.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only its tests stage uniforms on the ring yet")
-)]
 mod uniform_ring;
 mod upload_cache;
 mod work_counts;
@@ -348,17 +341,19 @@ fn pixel_y_to_ndc(y: f32, viewport_height: f32) -> f32 {
 }
 
 // `DeviceExt::create_buffer_init_uniform` (the old per-frame
-// uniform-buffer helper) was removed in Phase B.2.2. All per-frame
-// uniform allocations now route through
-// `BufferPool::alloc_uniform_bind_group`
-// (see `frame_arena_pool.rs`).
+// uniform-buffer helper) was removed in Phase B.2.2. Per-frame uniforms
+// live in the frame arena (`frame_arena_pool.rs`). Those of blur jobs,
+// backdrop blurs, static graphics and shader effects are staged on the
+// uniform ring (`uniform_ring.rs`); the others (shader paint, boundary
+// overrides, raster composites and captures) each get a bind group of
+// their own from `BufferPool::alloc_uniform_bind_group`.
 
 /// Output resources for one blur job: the final blurred scratch texture
-/// plus the bind groups that the composite pass uses to draw it back
-/// onto the main viewport.
+/// plus the uniform slot and texture bind group that the composite pass
+/// uses to draw it back onto the main viewport.
 struct BlurOutput {
     final_texture: ScratchTexture,
-    uniform_bind_group: BindGroup,
+    uniform_slot: uniform_ring::UniformSlot,
     /// Memoized on the scratch texture (audit E9) — shared, not owned.
     texture_bind_group: std::sync::Arc<BindGroup>,
 }
@@ -427,7 +422,7 @@ struct StaticGraphicJob {
 }
 
 struct StaticGraphicOutput {
-    uniform_bind_group: BindGroup,
+    uniform_slot: uniform_ring::UniformSlot,
     texture_bind_group: Arc<BindGroup>,
 }
 
@@ -660,9 +655,6 @@ pub struct UnifiedRenderer {
     /// this frame — stable boundaries vanished exactly when the
     /// promotion optimization kicked in.
     static_graphic_pipeline_no_depth: RenderPipeline,
-    /// Bind group layout shared by blur + composite shaders for the
-    /// uniform buffer (texel_size, radius, direction, dest_*_ndc).
-    blur_uniform_bind_group_layout: BindGroupLayout,
     /// Bind group layout for the source texture + sampler used by both
     /// blur and composite shaders.
     blur_texture_bind_group_layout: BindGroupLayout,
@@ -860,7 +852,6 @@ pub struct UnifiedRenderer {
     /// written once per frame and bound with dynamic offsets through bind
     /// groups made once per (arena, block, layout). See
     /// [`uniform_ring::UniformRing`].
-    #[expect(dead_code, reason = "no frame path stages a uniform on the ring yet")]
     uniform_ring: uniform_ring::UniformRing,
     /// Cached `Depth32Float` depth attachment for the main render pass.
     /// Recreated when the target texture's size changes. `None` until
@@ -983,13 +974,14 @@ pub(super) struct ShaderEffectJob {
 }
 
 /// Output resources for one shader-effect job: the scratch texture
-/// holding the rendered subtree plus the bind groups the composite
-/// pass uses to draw it through the user fragment shader.
+/// holding the rendered subtree plus the uniform slots and texture bind
+/// group the composite pass uses to draw it through the user fragment
+/// shader.
 struct ShaderEffectOutput {
     final_texture: ScratchTexture,
     shader_id: ShaderId,
-    engine_bind_group: BindGroup,
-    user_bind_group: BindGroup,
+    engine_slot: uniform_ring::UniformSlot,
+    user_slot: uniform_ring::UniformSlot,
     /// Memoized on the scratch texture (audit E9) — shared, not owned.
     texture_bind_group: std::sync::Arc<BindGroup>,
 }

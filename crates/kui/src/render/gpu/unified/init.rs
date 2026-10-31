@@ -283,7 +283,6 @@ impl UnifiedRenderer {
                 PipelineKind::StaticGraphic,
                 PipelineVariant::DepthNoop,
             ),
-            blur_uniform_bind_group_layout: layouts.blur_uniform.clone(),
             blur_texture_bind_group_layout: layouts.blur_texture.clone(),
             blur_sampler,
             static_graphic_uniform_bind_group_layout: layouts.static_graphic_uniform.clone(),

@@ -228,6 +228,10 @@ impl UniformRing {
 
     /// Rewrites a staged slot with `value`. Valid until the frame's flush;
     /// creates nothing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no frame path patches a staged uniform yet")
+    )]
     pub(super) fn patch<T: bytemuck::Pod>(&mut self, slot: UniformSlot, value: &T) {
         let bytes = bytemuck::bytes_of(value);
         assert_eq!(
@@ -274,6 +278,10 @@ impl UniformRing {
     }
 
     /// (uniform writes, bind groups created) since the last call.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no frame records the ring's counts yet")
+    )]
     pub(super) fn take_frame_counts(&mut self) -> (u64, u64) {
         (
             std::mem::take(&mut self.frame_writes),
