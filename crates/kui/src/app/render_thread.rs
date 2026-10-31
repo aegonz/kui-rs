@@ -523,21 +523,22 @@ fn render_loop_with_clock(
         };
         let Checked {
             mut snapshot,
+            check,
             check_cost,
             rider_left,
-            ..
         } = check_and_acquire(&mut presenter, mailbox, clock, metrics, timings, snapshot);
         // The render stage. `r` is the check's own time plus the time from
         // here to the present call's return, in every build so that pacing
         // never depends on `metrics`; the acquire wait between them is
-        // swapchain backpressure, not render work (decision 28). The
-        // renderer's budget r(T) runs from the same start (PF-15).
-        let render_started_at = clock.now();
-        snapshot.render_started_at = Some(
-            render_started_at
-                .checked_sub(check_cost)
-                .unwrap_or(render_started_at),
-        );
+        // swapchain backpressure, not render work. The renderer's budget
+        // r(T) runs from the same start (PF-15). An identical composite is
+        // never rendered: it has no render stage, and reads no clock for
+        // one.
+        let render_started_at = (check == CompositeCheck::Changed).then(|| {
+            let at = clock.now();
+            snapshot.render_started_at = Some(at.checked_sub(check_cost).unwrap_or(at));
+            at
+        });
         // `Dequeued` stays this thread's wake for the slot (PF-4). On a
         // frame taken in place of the one it woke for
         // (`swapped_after_acquire`) the wake precedes the frame's own
@@ -559,8 +560,9 @@ fn render_loop_with_clock(
                 // surface and dropped the held drawable, and the composite
                 // acquired again. That is a configure and swapchain
                 // backpressure, so this frame's time is not a render cost
-                // (PF-3).
-                if !rider_left {
+                // (PF-3). A frame with no render stage cannot submit: its
+                // present skips it.
+                if !rider_left && let Some(render_started_at) = render_started_at {
                     // `r` ends when the present call returned, the instant
                     // the outcome already carries: `present_frame` returns
                     // later, after the renderer's finalisation and the
@@ -737,7 +739,7 @@ struct Checked {
     snapshot: FrameSnapshot,
     check: CompositeCheck,
     /// Time spent checking the snapshot presented: part of its render cost
-    /// `r`.
+    /// `r`. Zero after an `Identical` check, which is not timed.
     check_cost: Duration,
     /// A reconfiguring rider rode the snapshot into a check (PF-3).
     rider_left: bool,
@@ -754,10 +756,16 @@ impl Checked {
         let rider_left = rider_left || SurfaceRiders::ride(&snapshot);
         let started = clock.now();
         let check = presenter.check(&mut snapshot);
+        // An identical composite is never rendered, so its check is no
+        // frame's render cost and needs no second clock read.
+        let check_cost = match check {
+            CompositeCheck::Changed => clock.now().saturating_duration_since(started),
+            CompositeCheck::Identical => Duration::ZERO,
+        };
         Self {
             snapshot,
             check,
-            check_cost: clock.now().saturating_duration_since(started),
+            check_cost,
             rider_left,
         }
     }
@@ -2781,6 +2789,23 @@ mod tests {
         metrics: &Arc<crate::metrics::MetricsCollector>,
         timings: &RenderTimings,
     ) -> (Vec<PresenterCall>, usize) {
+        run_check_on(
+            identical,
+            on_acquire,
+            metrics,
+            timings,
+            &Arc::new(SystemFrameClock),
+        )
+    }
+
+    /// [`run_check`] on `clock`.
+    fn run_check_on<C: FrameClock + Send + Sync + 'static>(
+        identical: Vec<u64>,
+        on_acquire: Vec<Option<FrameSnapshot>>,
+        metrics: &Arc<crate::metrics::MetricsCollector>,
+        timings: &RenderTimings,
+        clock: &Arc<C>,
+    ) -> (Vec<PresenterCall>, usize) {
         let mailbox = Arc::new(FrameMailbox::new());
         mailbox
             .publish(snapshot(1), metrics)
@@ -2797,12 +2822,13 @@ mod tests {
         let wake = WakeSlot::new();
         let (loop_mailbox, loop_wake) = (Arc::clone(&mailbox), Arc::clone(&wake));
         let (loop_metrics, loop_timings) = (Arc::clone(metrics), timings.clone());
+        let loop_clock = Arc::clone(clock);
         let handle = std::thread::spawn(move || {
             render_loop_with_clock(
                 presenter,
                 &loop_mailbox,
                 &loop_wake,
-                &SystemFrameClock,
+                &*loop_clock,
                 &loop_metrics,
                 &loop_timings,
             );
@@ -2823,6 +2849,20 @@ mod tests {
         (calls, wake.retry_signals())
     }
 
+    /// The system clock, counting its reads.
+    #[derive(Default)]
+    struct CountingClock {
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FrameClock for CountingClock {
+        fn now(&self) -> Instant {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Instant::now()
+        }
+    }
+
     const fn checked(frame_id: u64, identical: bool) -> PresenterCall {
         PresenterCall::Check {
             frame_id,
@@ -2836,6 +2876,29 @@ mod tests {
         let (calls, retries) = run_check(vec![1], Vec::new(), &metrics, &RenderTimings::default());
         assert_eq!(calls, [checked(1, true), present_settled(1)]);
         assert_eq!(retries, 0, "an identical composite owes no re-produce");
+    }
+
+    #[test]
+    fn an_identical_composite_reads_the_clock_only_to_start_its_check() {
+        // The check's start is read before its answer is known. Nothing
+        // after an identical answer is timed: the frame has no render
+        // stage and no render cost. With `metrics` the loop also stamps the
+        // wake for the slot (`Dequeued`) and the take (`TakeLatest`).
+        let metrics = Arc::new(crate::metrics::MetricsCollector::new());
+        let clock = Arc::new(CountingClock::default());
+        let (calls, _) = run_check_on(
+            vec![1],
+            Vec::new(),
+            &metrics,
+            &RenderTimings::default(),
+            &clock,
+        );
+        assert_eq!(calls, [checked(1, true), present_settled(1)]);
+        let expected = if cfg!(feature = "metrics") { 3 } else { 1 };
+        assert_eq!(
+            clock.reads.load(std::sync::atomic::Ordering::Relaxed),
+            expected
+        );
     }
 
     #[test]
