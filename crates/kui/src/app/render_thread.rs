@@ -3627,8 +3627,9 @@ mod tests {
 
     #[test]
     fn the_render_cost_excludes_the_rider_configure() {
-        // The frame's resize is applied before the acquire, so the take, and
-        // with it `r`, follows the configure.
+        // The frame's resize is applied before its check, so `r`, which
+        // starts at the end of the selection less the check, follows the
+        // configure.
         assert_eq!(
             render_cost_of(
                 resizing(1),
@@ -3639,7 +3640,7 @@ mod tests {
                 }
             ),
             Some(RENDER),
-            "r starts at the take, after the rider's configure"
+            "r starts after the rider's configure"
         );
     }
 
