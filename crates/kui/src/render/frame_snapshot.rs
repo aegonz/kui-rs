@@ -101,13 +101,13 @@ pub struct FrameSnapshot {
     pub render_budget: Duration,
     /// When this frame's render stage began, as the render thread reckons
     /// it: the end of its selection moved back by its check's own time, so
-    /// the stage holds the check but neither the rider configure before it
-    /// nor the acquire wait between the check and the end of the selection
-    /// (A9). `render_budget` runs from it (PF-15), as the frame's render
-    /// cost does. The render thread sets it after the acquire, on a frame
-    /// whose composite changes the screen; it is `None` on a snapshot no
-    /// render thread is about to render, and a renderer that is handed
-    /// `None` runs the budget from its own frame start.
+    /// the stage holds the check but neither the rider configure nor the
+    /// acquire wait, which fall outside the timed check and before the end
+    /// of the selection (A9). `render_budget` runs from it (PF-15), as the
+    /// frame's render cost does. The render thread sets it after the
+    /// acquire, on a frame whose composite changes the screen; it is `None`
+    /// on a snapshot no render thread is about to render, and a renderer
+    /// that is handed `None` runs the budget from its own frame start.
     ///
     /// A frame taken with a rider still on it (after the late-rider rounds)
     /// configures inside its check, so the configure counts against the

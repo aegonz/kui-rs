@@ -100,8 +100,9 @@ impl Compositor {
     /// drawable (A9). `Identical` when the accumulated damage is empty:
     /// nothing on screen would change.
     ///
-    /// The render loop calls it before its crate-internal `acquire`, after
-    /// it applied the snapshot's riders and forced damage. The region keeps
+    /// The render loop calls it before its crate-internal `acquire`, or
+    /// after it for a publication that replaces the checked frame, once the
+    /// snapshot's riders and forced damage are applied. The region keeps
     /// the damage until a present clears it, so a frame checked and then
     /// replaced leaves its damage to the frame that replaces it, whose check
     /// is therefore `Changed` too.

@@ -578,10 +578,10 @@ impl WakeSlot {
     /// The render thread's render cost for its last submitted frame: the
     /// stage cost `r` of the window's late latch, the check's own time plus
     /// the time from the end of the selection to the present call's
-    /// return. The rider configure, which precedes the check, and the
-    /// acquire wait, which falls between the check and the end of the
-    /// selection, are not in it, nor is the work after the present call
-    /// returns. It does not wake the window.
+    /// return. The rider configure and the acquire wait, which both fall
+    /// outside the timed check and before the end of the selection, are not
+    /// in it, nor is the work after the present call returns. It does not
+    /// wake the window.
     pub fn note_render_cost(&self, cost: Duration) {
         let nanos = u64::try_from(cost.as_nanos()).unwrap_or(u64::MAX).max(1);
         self.render_cost_ns.store(nanos, Ordering::Relaxed);
