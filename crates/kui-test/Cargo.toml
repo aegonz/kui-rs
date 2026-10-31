@@ -29,7 +29,11 @@ metrics = ["kui/metrics"]
 # `test-introspection` surface (DispatchObserver, DispatchChannel,
 # set_dispatch_observer). Without this override the harness would not
 # see the channel-introspection hook.
-kui = { path = "../kui", features = ["test-introspection", "devtools"] }
+# `testing` brings `kui::app::testing::HeadlessLoop`, the production frame
+# loop the harness runs (test-harness plan, decision 19).
+kui = { path = "../kui", features = ["test-introspection", "devtools", "testing"] }
+# KUI v2 V2 HA2: `HeadlessLink::Script` takes kui-frame's `LinkScript`.
+kui-frame = { workspace = true, features = ["testing"] }
 accesskit.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
@@ -51,4 +55,4 @@ resvg = { workspace = true, optional = true }
 # unifies the feature into every kui consumer of that invocation, with the
 # oracle switches off. tests/zero_production_cost.rs keeps the feature out of
 # every non-dev section.
-kui = { path = "../kui", features = ["test-introspection", "devtools", "incremental-oracle"] }
+kui = { path = "../kui", features = ["test-introspection", "devtools", "incremental-oracle", "testing"] }

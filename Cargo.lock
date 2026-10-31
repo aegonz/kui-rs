@@ -1948,6 +1948,7 @@ dependencies = [
  "accesskit",
  "image",
  "kui",
+ "kui-frame",
  "parking_lot",
  "pollster",
  "resvg",
