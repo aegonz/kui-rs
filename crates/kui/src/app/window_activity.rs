@@ -1,8 +1,8 @@
 //! The OS half of a window's `ActivityState` (V1-D17).
 //!
 //! The window task keeps `key` (focus) and `occluded`; Low Power
-//! and Reduce Motion arrive as `WindowEvent::OsActivityChanged` from the
-//! process-wide OS read.
+//! and Reduce Motion arrive through the host's shared `OsActivityCell`,
+//! read at the top of every loop iteration (DLH-i).
 
 use kui_frame::ActivityState;
 

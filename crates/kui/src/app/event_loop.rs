@@ -50,7 +50,7 @@ use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
 use super::event_clock::{EventClock, OsInputKind};
 use super::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreads};
-use super::wake::WakeSlot;
+use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{WindowTask, WindowTaskConfig};
 use crate::accessibility::AccessKitWinitAdapter;
 use crate::component::{
@@ -86,7 +86,7 @@ pub(crate) enum HostWake {
     /// Host commands are queued; drain them.
     Commands,
     /// An OS notification may have changed the activity flags; read them
-    /// and fan out a change.
+    /// and, on a change, wake every window's loop.
     OsActivity,
     /// The window's UI thread unwound (its death notice, H07 cut 1): close
     /// the window.
@@ -181,8 +181,8 @@ pub struct AppHandler {
     /// new window's renderer compiles a pipeline per registered shader.
     shader_registry: crate::render::ShaderRegistry,
 
-    /// The OS activity flags this host last read (V1-D17); a new window is
-    /// seeded from them.
+    /// The OS activity flags this host last read (V1-D17). Every window's
+    /// loop reads them at the top of each iteration (DLH-i).
     os_activity: Arc<OsActivityCell>,
 
     /// `App::run`'s one event-loop proxy. Each winit proxy, clones
@@ -442,10 +442,6 @@ impl AppHandler {
         );
         container.set_accessibility_activation(a11y_active);
 
-        // Seed the window's OS activity flags; later changes arrive through
-        // HostWake::OsActivity.
-        self.seed_os_activity(id);
-
         let mut task = WindowTask::new(WindowTaskConfig {
             id,
             session_id,
@@ -461,6 +457,7 @@ impl AppHandler {
             size,
             default_font_family: self.graphics.default_font_family.clone(),
             latency_profile: options.latency_profile,
+            os_activity: Arc::clone(&self.os_activity),
             // Share the live device/queue/text-system (cloned `Arc`s) and a
             // shallow shader-registry clone so the window task can build a
             // UI-thread offscreen renderer for devtools screenshots without
@@ -1241,27 +1238,18 @@ impl AppHandler {
         }
     }
 
-    /// Read the OS activity flags and send a change to every window.
+    /// Read the OS activity flags; on a change, wake every window's loop,
+    /// which reads them from the shared cell at its next iteration (DLH-i).
+    /// No event goes through a window queue, so a full queue cannot lose it.
+    /// A window opened later reads the cell on its loop's first iteration.
     ///
     /// Runs once per `HostWake::OsActivity`, on the host thread. Each wake
     /// follows its notification, and the wakes are handled in order, so the
     /// last read is the newest state.
     fn broadcast_os_activity(&self) {
         let read = crate::platform::read_os_activity();
-        let Some(event) = os_activity_change(&self.os_activity, read) else {
-            return;
-        };
-        for entry in self.windows.entries() {
-            let _ = entry.event_tx.send(event.clone());
-        }
-    }
-
-    /// Send the latest OS activity flags to one window.
-    fn seed_os_activity(&self, id: WindowId) {
-        if let Some(entry) = self.windows.get(id) {
-            let _ = entry
-                .event_tx
-                .send(os_activity_event(self.os_activity.load()));
+        if os_activity_changed(&self.os_activity, read) {
+            self.ui_threads.signal_all(WakeReason::EVENT);
         }
     }
 
@@ -1965,23 +1953,13 @@ fn window_exit_notice(commands: AppCommandTx) -> Box<dyn FnOnce() + Send> {
     })
 }
 
-fn os_activity_event(activity: crate::platform::OsActivity) -> WindowEvent {
-    WindowEvent::OsActivityChanged {
-        low_power: activity.low_power,
-        reduce_motion: activity.reduce_motion,
-    }
-}
-
-/// Publish the host's `read` of the OS flags; the event to fan out, if any.
+/// Publish the host's `read` of the OS flags; whether either flag changed.
 ///
-/// `None` when the read changed neither flag, so that no window task wakes
-/// for nothing: the display-options notification also fires for settings
-/// that are not Reduce Motion.
-fn os_activity_change(
-    cell: &OsActivityCell,
-    read: crate::platform::OsActivity,
-) -> Option<WindowEvent> {
-    (cell.replace(read) != read).then(|| os_activity_event(read))
+/// `false` when the read changed neither flag, so that no window's loop
+/// wakes for nothing: the display-options notification also fires for
+/// settings that are not Reduce Motion.
+fn os_activity_changed(cell: &OsActivityCell, read: crate::platform::OsActivity) -> bool {
+    cell.replace(read) != read
 }
 
 fn respond_open(response: Option<OpenWindowResponse>, result: Result<WindowHandle, WindowError>) {
@@ -2335,27 +2313,9 @@ fn logical_scroll_delta(delta: winit::event::MouseScrollDelta, scale_factor: f64
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_os_activity_event_carries_both_flags() {
-        for low_power in [false, true] {
-            for reduce_motion in [false, true] {
-                let event = os_activity_event(crate::platform::OsActivity {
-                    low_power,
-                    reduce_motion,
-                });
-                assert!(matches!(
-                    event,
-                    WindowEvent::OsActivityChanged {
-                        low_power: sent_low_power,
-                        reduce_motion: sent_reduce_motion,
-                    } if sent_low_power == low_power && sent_reduce_motion == reduce_motion
-                ));
-            }
-        }
-    }
-
     /// The display-options notification also fires for settings that are
-    /// neither flag (increase contrast, reduce transparency).
+    /// neither flag (increase contrast, reduce transparency): such a read
+    /// wakes no window.
     #[test]
     fn an_os_notification_that_changes_no_flag_reaches_no_window() {
         for low_power in [false, true] {
@@ -2366,14 +2326,15 @@ mod tests {
                 };
                 let cell = OsActivityCell::default();
                 cell.store(held);
-                assert!(os_activity_change(&cell, held).is_none(), "{held:?}");
+                assert!(!os_activity_changed(&cell, held), "{held:?}");
                 assert_eq!(cell.load(), held);
             }
         }
     }
 
-    /// The flags that reach the windows are the host's own read, taken after
-    /// the notification, whatever was published before it.
+    /// The flags the windows read are the host's own read, taken after the
+    /// notification, whatever was published before it: a changed read is
+    /// published, and the host then wakes every window (DLH-i).
     #[test]
     fn an_os_notification_fans_out_the_hosts_read_and_publishes_it() {
         let cell = OsActivityCell::default();
@@ -2385,14 +2346,8 @@ mod tests {
             low_power: true,
             reduce_motion: true,
         };
-        assert!(matches!(
-            os_activity_change(&cell, read),
-            Some(WindowEvent::OsActivityChanged {
-                low_power: true,
-                reduce_motion: true,
-            })
-        ));
-        assert_eq!(cell.load(), read, "a later window is seeded with the read");
+        assert!(os_activity_changed(&cell, read));
+        assert_eq!(cell.load(), read, "every window's loop reads the read");
     }
 
     /// Counts host wakes; a `closed` one fails each as winit's proxy does

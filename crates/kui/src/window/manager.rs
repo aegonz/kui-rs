@@ -183,11 +183,6 @@ impl WindowManager {
     pub fn is_empty(&self) -> bool {
         self.windows.is_empty()
     }
-
-    /// Every registered window entry.
-    pub fn entries(&self) -> impl Iterator<Item = &WindowEntry> {
-        self.windows.values()
-    }
 }
 
 impl Default for WindowManager {
