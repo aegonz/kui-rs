@@ -595,7 +595,9 @@ fn validate_app_baseline_identity(
 /// empty-damage skip (KUI v2 V1-D14) counts in
 /// `present_submission_failure_count` with the surface failures, so it
 /// breaks this contract too: a windowed scene must change on every frame it
-/// publishes.
+/// publishes. A frame a newer publication replaced after its acquire (A9)
+/// counts there too, so a windowed scene must also never publish while the
+/// render thread acquires.
 fn validate_windowed_delivery(delivery: &DeliverySection, frames: u64, label: &str) -> Result<()> {
     if delivery.sampler_missed_submission_count != 0 {
         bail!(

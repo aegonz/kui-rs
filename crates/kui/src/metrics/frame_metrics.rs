@@ -172,7 +172,8 @@ pub struct FrameMetrics {
     /// mean the frame reached the compositor, scan-out, or photons.
     pub present_submission_count: u64,
     /// Cumulative dequeued snapshots that did not reach `Queue::present`:
-    /// surface failures and (V1-D14) empty-damage skips.
+    /// surface failures, (V1-D14) empty-damage skips and (A9) checked
+    /// frames a newer publication replaced after the acquire.
     pub present_submission_failure_count: u64,
     /// Present submissions carrying valid monotonic latency samples.
     pub publish_to_present_submission_sample_count: u64,
