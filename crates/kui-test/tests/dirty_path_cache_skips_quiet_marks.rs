@@ -84,7 +84,7 @@ fn dirty_path_cache_skips_quiet_marks() {
     let view = StableTreeView {
         id: ElementId::new(),
     };
-    let mut h = Harness::new(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> { Box::new(view.clone()) });
     h.pump_until_idle();
 
     let after_mount = h.dirty_path_rebuild_invocations();

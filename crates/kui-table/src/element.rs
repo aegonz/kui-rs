@@ -8794,20 +8794,26 @@ mod tests {
         let retained_data = Arc::clone(&data);
         let retained_columns = Arc::clone(&columns);
         let retained_selection = Arc::clone(&selection);
-        let mut harness = Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                DynView::new({
-                    if ctx.read(&observed_show) {
-                        Box::new(
-                            Table::new(Arc::clone(&retained_data), Arc::clone(&retained_columns))
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    DynView::new({
+                        if ctx.read(&observed_show) {
+                            Box::new(
+                                Table::new(
+                                    Arc::clone(&retained_data),
+                                    Arc::clone(&retained_columns),
+                                )
                                 .selection_controller(Arc::clone(&retained_selection)),
-                        ) as Box<dyn AnyView>
-                    } else {
-                        Box::new(Empty) as Box<dyn AnyView>
-                    }
-                })
-            }))
-        });
+                            ) as Box<dyn AnyView>
+                        } else {
+                            Box::new(Empty) as Box<dyn AnyView>
+                        }
+                    })
+                }))
+            });
 
         harness.pump();
         {
@@ -8865,13 +8871,16 @@ mod tests {
         let retained_selection = Arc::clone(&selection);
         let factory_runs = Arc::new(AtomicUsize::new(0));
         let observed_factory_runs = Arc::clone(&factory_runs);
-        let mut harness = Harness::builder().size(400.0, 240.0).build(move || {
-            observed_factory_runs.fetch_add(1, Ordering::Relaxed);
-            Box::new(
-                Table::new(Arc::clone(&data), Arc::clone(&columns))
-                    .selection_controller(Arc::clone(&retained_selection)),
-            ) as Box<dyn AnyView>
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                observed_factory_runs.fetch_add(1, Ordering::Relaxed);
+                Box::new(
+                    Table::new(Arc::clone(&data), Arc::clone(&columns))
+                        .selection_controller(Arc::clone(&retained_selection)),
+                ) as Box<dyn AnyView>
+            });
 
         harness.pump();
         writer
@@ -8895,9 +8904,12 @@ mod tests {
         let (table, ..) = probe_table(None);
         let data = Arc::clone(&table.data);
         let columns = Arc::clone(&table.columns);
-        let mut harness = Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Table::new(Arc::clone(&data), Arc::clone(&columns))) as Box<dyn AnyView>
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Table::new(Arc::clone(&data), Arc::clone(&columns))) as Box<dyn AnyView>
+            });
         harness.pump_until_idle();
 
         let (first, owner_id) = {
@@ -9046,14 +9058,17 @@ mod tests {
             probe_table(None);
         let data = Arc::clone(&table.data);
         let columns = Arc::clone(&table.columns);
-        let mut harness = Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(
-                Table::new(Arc::clone(&data), Arc::clone(&columns))
-                    .frozen_columns(TableIndex::new(2))
-                    .physics(ScrollPhysics::disabled())
-                    .scrollbar_visibility(ScrollbarVisibility::Always),
-            ) as Box<dyn AnyView>
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(
+                    Table::new(Arc::clone(&data), Arc::clone(&columns))
+                        .frozen_columns(TableIndex::new(2))
+                        .physics(ScrollPhysics::disabled())
+                        .scrollbar_visibility(ScrollbarVisibility::Always),
+                ) as Box<dyn AnyView>
+            });
         harness.pump_until_idle();
         let owner_id = {
             let model = typed_probe_model(&mut harness);
@@ -9148,13 +9163,16 @@ mod tests {
             probe_table(None);
         let data = Arc::clone(&table.data);
         let columns = Arc::clone(&table.columns);
-        let mut harness = Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(
-                Table::new(Arc::clone(&data), Arc::clone(&columns))
-                    .frozen_columns(TableIndex::new(2))
-                    .row_height(crate::RowHeight::estimated(30.0).unwrap()),
-            ) as Box<dyn AnyView>
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(
+                    Table::new(Arc::clone(&data), Arc::clone(&columns))
+                        .frozen_columns(TableIndex::new(2))
+                        .row_height(crate::RowHeight::estimated(30.0).unwrap()),
+                ) as Box<dyn AnyView>
+            });
         harness.pump_until_idle();
         let (before_publications, before_version, owner_id) = {
             let model = typed_probe_model(&mut harness);
@@ -9515,14 +9533,18 @@ mod tests {
                 probe_table(None);
             let data = Arc::clone(&table.data);
             let columns = Arc::clone(&table.columns);
-            let mut harness = Harness::builder().size(400.0, 240.0).build(move || {
-                Box::new(
-                    Table::new(Arc::clone(&data), Arc::clone(&columns))
-                        .frozen_columns(TableIndex::new(2))
-                        .physics(ScrollPhysics::disabled())
-                        .scrollbar_visibility(ScrollbarVisibility::Hidden),
-                ) as Box<dyn AnyView>
-            });
+            let mut harness =
+                Harness::builder()
+                    .legacy_pump()
+                    .size(400.0, 240.0)
+                    .build(move || {
+                        Box::new(
+                            Table::new(Arc::clone(&data), Arc::clone(&columns))
+                                .frozen_columns(TableIndex::new(2))
+                                .physics(ScrollPhysics::disabled())
+                                .scrollbar_visibility(ScrollbarVisibility::Hidden),
+                        ) as Box<dyn AnyView>
+                    });
             harness.pump_until_idle();
 
             let (
@@ -9687,12 +9709,15 @@ mod tests {
             probe_table(None);
         let data = Arc::clone(&table.data);
         let columns = Arc::clone(&table.columns);
-        let mut harness = Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(
-                Table::new(Arc::clone(&data), Arc::clone(&columns))
-                    .frozen_columns(TableIndex::new(2)),
-            ) as Box<dyn AnyView>
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(
+                    Table::new(Arc::clone(&data), Arc::clone(&columns))
+                        .frozen_columns(TableIndex::new(2)),
+                ) as Box<dyn AnyView>
+            });
         harness.pump_until_idle();
         let (before, owner_id) = {
             let model = typed_probe_model(&mut harness);

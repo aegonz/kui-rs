@@ -47,7 +47,7 @@ fn scroll_with_boundary_row() -> Box<dyn AnyView> {
 }
 
 fn settled_harness() -> Harness {
-    let mut h = Harness::new(|| scroll_with_boundary_row());
+    let mut h = Harness::legacy(|| scroll_with_boundary_row());
     h.pump_until_idle();
     h.resize(VIEWPORT_W, VIEWPORT_H);
     h.pump_until_idle();
@@ -189,18 +189,20 @@ mod pixel_pins {
 
     #[test]
     fn overflowing_boundary_content_stays_clipped_across_cache_states() {
-        let mut h = Harness::builder()
-            .size(WINDOW, WINDOW)
-            .build(|| -> Box<dyn AnyView> {
-                Box::new(
-                    ScrollView::vertical(
-                        RectView::filled(Color::RED)
-                            .size(WINDOW, CONTENT_H)
-                            .repaint_boundary(),
+        let mut h =
+            Harness::builder()
+                .legacy_pump()
+                .size(WINDOW, WINDOW)
+                .build(|| -> Box<dyn AnyView> {
+                    Box::new(
+                        ScrollView::vertical(
+                            RectView::filled(Color::RED)
+                                .size(WINDOW, CONTENT_H)
+                                .repaint_boundary(),
+                        )
+                        .frame_size(WINDOW, SCROLL_VIEWPORT_H),
                     )
-                    .frame_size(WINDOW, SCROLL_VIEWPORT_H),
-                )
-            });
+                });
         h.pump_until_idle();
 
         // Frame 1: cache-miss capture. Frame 2: framework cache hit,

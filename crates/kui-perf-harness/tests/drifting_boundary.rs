@@ -67,6 +67,7 @@ fn left_edge_before_and_after_the_drift(scene: Arc<dyn Scene>) -> (Option<u32>, 
     let (width, height) = scene.size();
     let factory = Arc::clone(&scene);
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(width, height)
         .scale_factor(scene.scale_factor())
         .build(move || factory.root_blueprint());
@@ -198,6 +199,7 @@ fn a_boundary_of_thousands_of_segments_shows_its_chart_as_drawn_with_no_boundary
         let (width, height) = scene.size();
         let factory = Arc::clone(&scene);
         let mut harness = kui_test::Harness::builder()
+            .legacy_pump()
             .size(width, height)
             .scale_factor(scene.scale_factor())
             .build(move || factory.root_blueprint());
@@ -370,6 +372,7 @@ fn a_boundary_that_is_one_clip_group_follows_its_translate() {
         let (width, height) = scene.size();
         let factory = Arc::clone(&scene);
         let mut harness = kui_test::Harness::builder()
+            .legacy_pump()
             .size(width, height)
             .scale_factor(scene.scale_factor())
             .build(move || factory.root_blueprint());
@@ -558,6 +561,7 @@ fn a_boundary_that_slides_into_the_window_brings_its_children_with_it() {
     let bare_x = Arc::new(AtomicI32::new(0));
     let factory_x = Arc::clone(&bare_x);
     let mut bare = kui_test::Harness::builder()
+        .legacy_pump()
         .size(WINDOW.0, WINDOW.1)
         .build(move || {
             Box::new(SlidBy {
@@ -581,6 +585,7 @@ fn a_boundary_that_slides_into_the_window_brings_its_children_with_it() {
     let x = Arc::new(AtomicI32::new(out));
     let factory_x = Arc::clone(&x);
     let mut bounded = kui_test::Harness::builder()
+        .legacy_pump()
         .size(WINDOW.0, WINDOW.1)
         .build(move || {
             Box::new(SlidBy {
@@ -702,6 +707,7 @@ fn a_slide_to_a_new_source_repaints_and_replays_the_boundary_below() {
     let offset = Observable::new(0_i32);
     let source = offset.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(300.0, 100.0)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {

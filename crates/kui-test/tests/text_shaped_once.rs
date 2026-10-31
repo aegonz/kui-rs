@@ -45,6 +45,7 @@ impl Labels {
 fn harness(scale: f32, labels: Labels, tick: &Observable<u64>) -> Harness {
     let tick = tick.clone();
     Harness::builder()
+        .legacy_pump()
         .deterministic_font()
         .size(labels.column_width(), HEIGHT)
         .scale_factor(scale)

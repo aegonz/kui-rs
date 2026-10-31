@@ -60,7 +60,7 @@ fn tint_schema() -> ShaderSchema {
 #[test]
 #[cfg(feature = "pixels")]
 fn shader_fill_view_paints_the_registered_shader() {
-    let mut builder = Harness::builder().size(48.0, 48.0);
+    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
     let id = builder.register_shader(
         "solid_color",
         ShaderSource::Wgsl(COLOR_PAINT_SHADER),
@@ -89,7 +89,7 @@ fn shader_fill_view_paints_the_registered_shader() {
 #[test]
 #[cfg(feature = "pixels")]
 fn shader_effect_modifier_runs_shader_over_subtree() {
-    let mut builder = Harness::builder().size(48.0, 48.0);
+    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
     let id = builder.register_shader(
         "tint",
         ShaderSource::Wgsl(TINT_EFFECT_SHADER),
@@ -115,7 +115,7 @@ fn shader_effect_modifier_runs_shader_over_subtree() {
 #[test]
 #[cfg(feature = "pixels")]
 fn shader_effect_dynamic_runs_closure_each_render_with_layout_size() {
-    let mut builder = Harness::builder().size(48.0, 48.0);
+    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
     let id = builder.register_shader(
         "tint",
         ShaderSource::Wgsl(TINT_EFFECT_SHADER),
@@ -199,7 +199,7 @@ fn shader_effect_dynamic_animation_tick_repaints_without_rebuild() {
     let controller = AnimationController::new(&binding, Lane::Paint, Activity::Essential);
     let animation = controller.animation();
 
-    let mut builder = Harness::builder().size(48.0, 48.0);
+    let mut builder = Harness::builder().legacy_pump().size(48.0, 48.0);
     let id = builder.register_shader(
         "tint",
         ShaderSource::Wgsl(TINT_EFFECT_SHADER),

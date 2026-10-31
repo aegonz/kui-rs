@@ -33,7 +33,7 @@ fn alternation_work_with_unrelated_sources(unrelated_count: usize) -> (u64, u64,
         .map(|value| Observable::new(value as u32))
         .collect::<Vec<_>>();
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         root_runs_for_factory.fetch_add(1, Ordering::SeqCst);
         Box::new(
             Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -75,7 +75,7 @@ fn root_blueprint_factory_runs_once_across_reactive_writes() {
     let root_runs = Arc::new(AtomicUsize::new(0));
     let root_runs_for_factory = Arc::clone(&root_runs);
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         root_runs_for_factory.fetch_add(1, Ordering::SeqCst);
         Box::new(Reactive::scope({
             let value = value_for_root.clone();
@@ -118,7 +118,7 @@ fn writing_one_scope_never_rebuilds_its_sibling() {
     let root_runs_a = Arc::clone(&runs_a);
     let root_runs_b = Arc::clone(&runs_b);
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         let scope_a = Reactive::scope({
             let source = root_a.clone();
             let counter = Arc::clone(&root_runs_a);
@@ -161,7 +161,7 @@ fn dirty_descendant_reuses_outer_scope_description() {
     let root_outer_runs = Arc::clone(&outer_runs);
     let root_inner_runs = Arc::clone(&inner_runs);
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope({
             let outer_source = root_outer.clone();
             let inner_source = root_inner.clone();
@@ -215,7 +215,7 @@ fn conditional_read_unsubscribes_old_source_after_successful_pass() {
     let scope_runs = Arc::new(AtomicUsize::new(0));
     let root_runs = Arc::clone(&scope_runs);
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             root_runs.fetch_add(1, Ordering::SeqCst);
             if ctx.read(&root_selector) {
@@ -260,7 +260,7 @@ fn panic_during_scope_pass_rolls_back_dependency_graph() {
     let root_a = source_a.clone();
     let root_b = source_b.clone();
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(
             move |ctx: &mut ReactiveContext<'_>| match ctx.read(&root_selector) {
                 0 => TextView::new(format!("A {}", ctx.read(&root_a))),
@@ -292,7 +292,7 @@ fn unread_binding_does_not_rebuild_scope() {
     let scope_runs = Arc::new(AtomicUsize::new(0));
     let root_runs = Arc::clone(&scope_runs);
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             root_runs.fetch_add(1, Ordering::SeqCst);
             let binding = ctx.state(0, || 0_u32);
@@ -332,7 +332,7 @@ fn unmount_cost_tracks_scope_dependencies_not_live_sources() {
     let root_b = source_b.clone();
     let root_c = source_c.clone();
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(
             Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
                 let _ = ctx.read(&root_a);
@@ -372,13 +372,13 @@ fn shared_observable_invalidates_each_window_registry() {
     let root_runs_a = Arc::clone(&runs_a);
     let root_runs_b = Arc::clone(&runs_b);
 
-    let mut window_a = Harness::new(move || -> Box<dyn AnyView> {
+    let mut window_a = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             root_runs_a.fetch_add(1, Ordering::SeqCst);
             TextView::new(format!("A {}", ctx.read(&root_a)))
         }))
     });
-    let mut window_b = Harness::new(move || -> Box<dyn AnyView> {
+    let mut window_b = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             root_runs_b.fetch_add(1, Ordering::SeqCst);
             TextView::new(format!("B {}", ctx.read(&root_b)))

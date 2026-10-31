@@ -51,6 +51,7 @@ impl SourceFixture {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || -> Box<dyn AnyView> {
                 Box::new(source_table(
@@ -75,6 +76,7 @@ impl SourceFixture {
         let columns = Arc::clone(&self.columns);
         let configure = Arc::new(configure);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || -> Box<dyn AnyView> {
                 Box::new(configure(source_table(
@@ -94,6 +96,7 @@ impl SourceFixture {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || {
                 Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -125,6 +128,7 @@ impl SourceFixture {
         let columns = Arc::clone(&self.columns);
         let configure = Arc::new(configure);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || -> Box<dyn AnyView> {
                 Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -151,6 +155,7 @@ impl SourceFixture {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || {
                 Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -173,38 +178,44 @@ impl SourceFixture {
     pub fn conditional_harness(&self, show: Observable<bool>) -> Harness {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
-        Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                DynView::new({
-                    if ctx.read(&show) {
-                        Box::new(source_table(
-                            Arc::clone(&data),
-                            Arc::clone(&columns),
-                            TableIndex::ZERO,
-                        ))
-                    } else {
-                        Box::new(Empty)
-                    }
-                })
-            }))
-        })
+        Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    DynView::new({
+                        if ctx.read(&show) {
+                            Box::new(source_table(
+                                Arc::clone(&data),
+                                Arc::clone(&columns),
+                                TableIndex::ZERO,
+                            ))
+                        } else {
+                            Box::new(Empty)
+                        }
+                    })
+                }))
+            })
     }
 
     pub fn rebuilding_harness(&self, tick: Observable<u64>) -> Harness {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
-        Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                DynView::new({
-                    let _ = ctx.read(&tick);
-                    Box::new(source_table(
-                        Arc::clone(&data),
-                        Arc::clone(&columns),
-                        TableIndex::ZERO,
-                    ))
-                })
-            }))
-        })
+        Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    DynView::new({
+                        let _ = ctx.read(&tick);
+                        Box::new(source_table(
+                            Arc::clone(&data),
+                            Arc::clone(&columns),
+                            TableIndex::ZERO,
+                        ))
+                    })
+                }))
+            })
     }
 
     pub fn action_rebuilding_harness(
@@ -214,38 +225,41 @@ impl SourceFixture {
     ) -> Harness {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
-        Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                DynView::new({
-                    let current_generation = ctx.read(&generation);
-                    let activations = Arc::clone(&activations);
-                    let physics = if current_generation == 1 {
-                        ScrollPhysics {
-                            friction: 9.0,
-                            ..ScrollPhysics::default()
-                        }
-                    } else {
-                        ScrollPhysics::disabled()
-                    };
-                    let visibility = if current_generation == 1 {
-                        ScrollbarVisibility::Always
-                    } else {
-                        ScrollbarVisibility::Hidden
-                    };
-                    Box::new(
-                        source_table(Arc::clone(&data), Arc::clone(&columns), TableIndex::ZERO)
-                            .physics(physics)
-                            .scrollbar_visibility(visibility)
-                            .on_cell_activate(move |_| {
-                                activations
-                                    .lock()
-                                    .expect("activation log poisoned")
-                                    .push(current_generation);
-                            }),
-                    )
-                })
-            }))
-        })
+        Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    DynView::new({
+                        let current_generation = ctx.read(&generation);
+                        let activations = Arc::clone(&activations);
+                        let physics = if current_generation == 1 {
+                            ScrollPhysics {
+                                friction: 9.0,
+                                ..ScrollPhysics::default()
+                            }
+                        } else {
+                            ScrollPhysics::disabled()
+                        };
+                        let visibility = if current_generation == 1 {
+                            ScrollbarVisibility::Always
+                        } else {
+                            ScrollbarVisibility::Hidden
+                        };
+                        Box::new(
+                            source_table(Arc::clone(&data), Arc::clone(&columns), TableIndex::ZERO)
+                                .physics(physics)
+                                .scrollbar_visibility(visibility)
+                                .on_cell_activate(move |_| {
+                                    activations
+                                        .lock()
+                                        .expect("activation log poisoned")
+                                        .push(current_generation);
+                                }),
+                        )
+                    })
+                }))
+            })
     }
 
     pub fn action_only_rebuilding_harness(
@@ -255,29 +269,33 @@ impl SourceFixture {
     ) -> Harness {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
-        Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                DynView::new({
-                    let current_generation = ctx.read(&generation);
-                    let activations = Arc::clone(&activations);
-                    Box::new(
-                        source_table(Arc::clone(&data), Arc::clone(&columns), TableIndex::ZERO)
-                            .on_cell_activate(move |_| {
-                                activations
-                                    .lock()
-                                    .expect("activation log poisoned")
-                                    .push(current_generation);
-                            }),
-                    )
-                })
-            }))
-        })
+        Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    DynView::new({
+                        let current_generation = ctx.read(&generation);
+                        let activations = Arc::clone(&activations);
+                        Box::new(
+                            source_table(Arc::clone(&data), Arc::clone(&columns), TableIndex::ZERO)
+                                .on_cell_activate(move |_| {
+                                    activations
+                                        .lock()
+                                        .expect("activation log poisoned")
+                                        .push(current_generation);
+                                }),
+                        )
+                    })
+                }))
+            })
     }
 
     pub fn optional_action_harness(&self, enabled: Observable<bool>) -> Harness {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
         Harness::builder()
+            .legacy_pump()
             .size(400.0, 240.0)
             .build(move || -> Box<dyn AnyView> {
                 Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -299,24 +317,27 @@ impl SourceFixture {
     ) -> Harness {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
-        Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                DynView::new({
-                    let current_generation = ctx.read(&generation);
-                    let observations = Arc::clone(&observations);
-                    Box::new(
-                        source_table(Arc::clone(&data), Arc::clone(&columns), TableIndex::ZERO)
-                            .placeholder_builder(move |_| {
-                                observations
-                                    .lock()
-                                    .expect("placeholder observation log poisoned")
-                                    .push(current_generation);
-                                Box::new(Empty)
-                            }),
-                    )
-                })
-            }))
-        })
+        Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    DynView::new({
+                        let current_generation = ctx.read(&generation);
+                        let observations = Arc::clone(&observations);
+                        Box::new(
+                            source_table(Arc::clone(&data), Arc::clone(&columns), TableIndex::ZERO)
+                                .placeholder_builder(move |_| {
+                                    observations
+                                        .lock()
+                                        .expect("placeholder observation log poisoned")
+                                        .push(current_generation);
+                                    Box::new(Empty)
+                                }),
+                        )
+                    })
+                }))
+            })
     }
 
     pub fn replacement_harness(
@@ -328,27 +349,31 @@ impl SourceFixture {
         let first_columns = Arc::clone(&self.columns);
         let replacement_data = Arc::clone(&replacement.data);
         let replacement_columns = Arc::clone(&replacement.columns);
-        Harness::builder().size(400.0, 240.0).build(move || {
-            Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
-                DynView::new({
-                    let (data, columns) = if ctx.read(&use_replacement) {
-                        (
-                            Arc::clone(&replacement_data),
-                            Arc::clone(&replacement_columns),
-                        )
-                    } else {
-                        (Arc::clone(&first_data), Arc::clone(&first_columns))
-                    };
-                    Box::new(source_table(data, columns, TableIndex::ZERO))
-                })
-            }))
-        })
+        Harness::builder()
+            .legacy_pump()
+            .size(400.0, 240.0)
+            .build(move || {
+                Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+                    DynView::new({
+                        let (data, columns) = if ctx.read(&use_replacement) {
+                            (
+                                Arc::clone(&replacement_data),
+                                Arc::clone(&replacement_columns),
+                            )
+                        } else {
+                            (Arc::clone(&first_data), Arc::clone(&first_columns))
+                        };
+                        Box::new(source_table(data, columns, TableIndex::ZERO))
+                    })
+                }))
+            })
     }
 
     pub fn error_recording_harness(&self, errors: Arc<Mutex<Vec<TableDataError>>>) -> Harness {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
         Harness::builder()
+            .legacy_pump()
             .size(400.0, 240.0)
             .build(move || -> Box<dyn AnyView> {
                 let errors = Arc::clone(&errors);
@@ -376,6 +401,7 @@ impl SourceFixture {
         let data = Arc::clone(&self.data);
         let columns = Arc::clone(&self.columns);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || -> Box<dyn AnyView> {
                 Box::new(source_table(
@@ -636,6 +662,7 @@ impl LargeCountTableFixture {
         let table_columns: Arc<dyn TableColumnSource<TestCell, TestColumnKey>> = columns.clone();
         let row_height = self.row_height;
         let mut harness = Harness::builder()
+            .legacy_pump()
             .size(self.viewport.width, self.viewport.height)
             .build(move || -> Box<dyn AnyView> {
                 Box::new(
@@ -859,6 +886,7 @@ impl InMemorySourceFixture {
         let columns = Arc::clone(&self.columns);
         let selection = Arc::clone(&self.selection);
         Harness::builder()
+            .legacy_pump()
             .size(size.width, size.height)
             .build(move || -> Box<dyn AnyView> {
                 Box::new(

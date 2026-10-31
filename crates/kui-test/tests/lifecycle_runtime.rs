@@ -156,7 +156,7 @@ fn unmount_can_spawn_via_typed_runtime_path() {
     };
 
     {
-        let mut h = Harness::new(move || {
+        let mut h = Harness::legacy(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
                 switch.build_view(ctx)
             }))
@@ -195,7 +195,7 @@ fn harness_drop_drains_unmount_spawns() {
         let fired_bare = fired_bare.clone();
         let fired_typed = fired_typed.clone();
         let saw_runtime = saw_runtime.clone();
-        let mut h = Harness::new(move || {
+        let mut h = Harness::legacy(move || {
             Box::new(UnmountSpawnView {
                 fired_bare_spawn: fired_bare.clone(),
                 fired_typed_spawn: fired_typed.clone(),

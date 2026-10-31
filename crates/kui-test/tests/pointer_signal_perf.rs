@@ -186,6 +186,7 @@ fn stationary_scroll_harness(row_count: usize, deliveries: &Arc<AtomicUsize>) ->
         )
     };
     Harness::builder()
+        .legacy_pump()
         .size(200.0, 100.0)
         .record_dispatch(false)
         .build(view_factory)
@@ -205,6 +206,7 @@ fn wheel_sequence_momentum_updates_do_not_allocate_or_clone_the_path() {
         nest_vstack(DEPTH, scroll)
     };
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(120.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);
@@ -337,6 +339,7 @@ fn pointer_signal_current_hit_test_scales_sub_linear_in_sibling_count() {
         Box::new(VStack::new(children))
     };
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(200.0, (SIBLINGS as f32) * ROW_HEIGHT + 10.0)
         .record_dispatch(false)
         .build(view_factory);
@@ -546,6 +549,7 @@ fn pointer_signal_hits_current_target_at_depth() {
         nest_vstack(DEPTH, leaf)
     };
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(200.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);
@@ -576,6 +580,7 @@ fn pointer_signal_misses_when_no_target_participates() {
         Box::new(VStack::new(vec![Box::new(Empty) as Box<dyn AnyView>]))
     };
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(200.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);
@@ -634,6 +639,7 @@ fn pointer_signal_deep_tree_lookup_and_bubble_scale_linearly() {
         nest_vstack(DEPTH, leaf)
     };
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(200.0, 200.0)
         .record_dispatch(false)
         .build(view_factory);

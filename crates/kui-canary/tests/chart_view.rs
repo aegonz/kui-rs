@@ -13,6 +13,7 @@ fn chart_harness(config: FeedConfig) -> (Harness, Arc<ChartFeed>) {
     let feed = ChartFeed::new(&weights, config);
     let view_feed = Arc::clone(&feed);
     let mut harness = Harness::builder()
+        .legacy_pump()
         .size(900.0, 600.0)
         .build(move || Box::new(ReplicaChart::new(view_feed, &weights)));
     harness.pump_until_idle();

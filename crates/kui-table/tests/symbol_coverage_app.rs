@@ -38,6 +38,7 @@ fn source_first_symbol_coverage_capstone_stays_bounded_and_key_correct() {
     let columns: Arc<dyn TableColumnSource<String, u64>> = fixture.columns.clone();
     let tokens = DeterministicIntentTokens::starting_at(NonZeroU64::new(1).unwrap());
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(520.0, 300.0)
         .build(move || {
             let recorded = Arc::clone(&recorded);

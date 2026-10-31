@@ -428,6 +428,7 @@ fn stored_column_snapshot_without_queued_publication_resets_before_stamping_meas
     let data = fixture.data_source();
     let erased: Arc<dyn TableColumnSource<TestCell, TestColumnKey>> = columns.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(320.0, 180.0)
         .build(move || {
             Box::new(
@@ -723,6 +724,7 @@ fn mixed_fixed_intrinsic_and_flex_columns_keep_header_and_body_aligned() {
     let data = fixture.data_source();
     let erased_columns: Arc<dyn TableColumnSource<TestCell, TestColumnKey>> = columns.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(600.0, 220.0)
         .build(move || {
             Box::new(
@@ -823,6 +825,7 @@ fn persistent_would_block_reaches_idle_and_retries_on_attributed_layout() {
     let data = fixture.data_source();
     let erased: Arc<dyn TableColumnSource<TestCell, TestColumnKey>> = columns.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(320.0, 180.0)
         .build(move || {
             Box::new(
@@ -922,6 +925,7 @@ fn saturated_intrinsic_retry_does_not_launder_stale_measurements_across_lineage(
     let data = fixture.data_source();
     let erased: Arc<dyn TableColumnSource<TestCell, TestColumnKey>> = columns.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(320.0, 180.0)
         .build(move || {
             Box::new(
@@ -985,6 +989,7 @@ fn deep_frozen_and_reordered_cells_route_current_stable_keys() {
     let data: Arc<dyn TableDataSource<String, u64, u64>> = fixture.data.clone();
     let columns: Arc<dyn TableColumnSource<String, u64>> = fixture.columns.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(400.0, 180.0)
         .build(move || {
             let recorded = Arc::clone(&recorded);
@@ -1028,6 +1033,7 @@ fn enter_action_uses_the_stable_column_key_after_source_reorder() {
     let data: Arc<dyn TableDataSource<String, u64, u64>> = fixture.data.clone();
     let columns: Arc<dyn TableColumnSource<String, u64>> = fixture.columns.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(320.0, 180.0)
         .build(move || {
             let recorded = Arc::clone(&recorded);
@@ -1183,6 +1189,7 @@ fn shared_realization_preflight_counts_prospective_active_body_and_header_pins()
     );
     let retained = Arc::clone(&selection);
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(80.0, 56.0)
         .build(move || {
             Box::new(
@@ -1280,6 +1287,7 @@ fn offscreen_active_stale_cell_adopts_rebuilt_policy_without_source_damage() {
     let retained_generation = generation.clone();
     let retained_observations = Arc::clone(&observations);
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(320.0, 180.0)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -1430,6 +1438,7 @@ fn table_hard_extent_chains_to_nested_ancestor_and_rubber_band_remains_local() {
     let nested_data = nested.data_source();
     let nested_columns = nested.column_source();
     let mut nested_harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(320.0, 180.0)
         .build(move || {
             Box::new(
@@ -1608,6 +1617,7 @@ fn deepest_interactive_cell_descendant_consumes_before_table_selection_and_actio
     let recorded_rows = Arc::clone(&row_actions);
     let recorded_cells = Arc::clone(&cell_actions);
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(240.0, 140.0)
         .build(move || {
             let recorded_rows = Arc::clone(&recorded_rows);
@@ -1720,6 +1730,7 @@ fn descendant_claimed_pointer_up_synchronously_cleans_the_pending_table_session(
     let selection = Arc::new(TableSelectionController::<u64>::new());
     let retained_selection = Arc::clone(&selection);
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(240.0, 140.0)
         .build(move || {
             Box::new(
@@ -2080,6 +2091,7 @@ fn budget_blocked_table_cannot_activate_a_stale_active_cell_from_enter() {
     >::new()));
     let recorded_actions = Arc::clone(&actions);
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(400.0, 240.0)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -2325,6 +2337,7 @@ fn source_replacement_externally_cancels_drag_and_invalidates_source_local_selec
     let selection = Arc::new(TableSelectionController::new());
     let retained_selection = Arc::clone(&selection);
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(480.0, 300.0)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -2519,6 +2532,7 @@ fn realization_budget_failure_cancels_native_scrollbar_drag_without_delayed_frac
     let max_frame_items = Observable::new(16_384_usize);
     let watched_budget = max_frame_items.clone();
     let mut harness = kui_test::Harness::builder()
+        .legacy_pump()
         .size(400.0, 240.0)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {

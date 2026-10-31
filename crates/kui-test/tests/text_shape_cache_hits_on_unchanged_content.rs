@@ -47,6 +47,7 @@ fn shaped_text_cache_hits_on_unchanged_text() {
     env.insert(measurer.clone());
 
     let mut harness = Harness::builder()
+        .legacy_pump()
         .environment(env)
         .build(|| -> Box<dyn AnyView> { Box::new(TextView::new("Hello, world!".to_string())) });
     harness.pump_until_idle();

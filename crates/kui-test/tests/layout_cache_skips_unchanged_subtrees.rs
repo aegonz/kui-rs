@@ -65,7 +65,7 @@ fn layout_cache_hits_on_unchanged_view() {
     let counter = Arc::new(Observable::new(0_i32));
     let counter_view = Arc::clone(&counter);
 
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         let counter = Arc::clone(&counter_view);
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let value = ctx.read(counter.as_ref());
@@ -162,7 +162,7 @@ fn focused_leaf_update_skips_static_siblings() {
     let counter = Arc::new(Observable::new(0_i32));
     let counter_view = Arc::clone(&counter);
 
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         let counter = Arc::clone(&counter_view);
         Box::new(VStack::new((
             // 40 static sibling rows — never change.

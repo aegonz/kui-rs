@@ -164,7 +164,7 @@ fn pointer_signal_redraw_marks_source_element_paint_dirty() {
     let counter_for_factory = render_count.clone();
     let flag_for_factory = observed_needs_paint.clone();
 
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(RawFieldView {
             id: id_for_factory,
             render_count: counter_for_factory.clone(),

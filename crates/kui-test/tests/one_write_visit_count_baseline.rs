@@ -215,6 +215,7 @@ fn one_write_in_a_ten_thousand_node_tree() {
     let view_offscreen = offscreen.clone();
     incremental_oracle::reset_visits();
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(800.0, 600.0)
         .deterministic_font()
         .record_dispatch(false)

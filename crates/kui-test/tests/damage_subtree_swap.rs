@@ -52,6 +52,7 @@ fn dynview_swap_damage_covers_new_wider_bounds() {
     let wide_for_view = wide_flag.clone();
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(viewport.width, viewport.height)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -125,6 +126,7 @@ fn dynview_swap_damage_covers_old_wider_bounds_on_shrink() {
     let wide_for_view = wide_flag.clone();
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(viewport.width, viewport.height)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
@@ -200,6 +202,7 @@ fn diff_segmented_swap_with_sibling_boundary_damages_full_new_bounds() {
     let wide_for_view = wide_flag.clone();
 
     let mut h = Harness::builder()
+        .legacy_pump()
         .size(viewport.width, viewport.height)
         .build(move || {
             Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {

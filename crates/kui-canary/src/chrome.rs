@@ -257,13 +257,16 @@ mod tests {
 
     fn harness(handles: &ChromeHandles) -> Harness {
         let handles = handles.clone();
-        let mut harness = Harness::builder().size(1512.0, 982.0).build(move || {
-            workspace(
-                Box::new(CanvasView::new(|_, _| {})),
-                &handles,
-                &ReplicaWeights::default(),
-            )
-        });
+        let mut harness = Harness::builder()
+            .legacy_pump()
+            .size(1512.0, 982.0)
+            .build(move || {
+                workspace(
+                    Box::new(CanvasView::new(|_, _| {})),
+                    &handles,
+                    &ReplicaWeights::default(),
+                )
+            });
         harness.pump_until_idle();
         harness
     }

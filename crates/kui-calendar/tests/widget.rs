@@ -45,7 +45,7 @@ fn weekday_header_renders_seven_labels_monday_first() {
     let style = CalendarStyle::default();
     let order = WeekdayOrder::MondayFirst;
     let mut harness =
-        Harness::new(move || Box::new(WeekdayHeader::new(order).style(style.clone())));
+        Harness::legacy(move || Box::new(WeekdayHeader::new(order).style(style.clone())));
     harness.pump_until_idle();
     let snapshot = harness.snapshot();
     for label in ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"] {
@@ -61,7 +61,7 @@ fn weekday_header_sunday_first_order() {
     let style = CalendarStyle::default();
     let order = WeekdayOrder::SundayFirst;
     let mut harness =
-        Harness::new(move || Box::new(WeekdayHeader::new(order).style(style.clone())));
+        Harness::legacy(move || Box::new(WeekdayHeader::new(order).style(style.clone())));
     harness.pump_until_idle();
     let snapshot = harness.snapshot();
     for label in ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"] {
@@ -92,7 +92,7 @@ fn default_cell_renderer_fires_on_select_callback() {
 
     // The root factory is consumed once, so the renderer can move directly
     // into the retained blueprint.
-    let mut harness = Harness::new(move || renderer(cell));
+    let mut harness = Harness::legacy(move || renderer(cell));
     harness.pump_until_idle();
     // Find the button by accessibility label and click it.
     let handle = harness.find_by_label("Cell 2024-06-14");
@@ -110,7 +110,7 @@ fn calendar_accepts_explicit_today() {
     let rendered_today: Arc<Mutex<Vec<Date>>> = Arc::new(Mutex::new(Vec::new()));
     let rendered_today_clone = rendered_today.clone();
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let binding = ctx.state(0, || month(2024, 6));
             let captured = rendered_today_clone.clone();
@@ -144,7 +144,7 @@ fn calendar_renders_42_day_cells_for_given_month() {
     let rendered_dates: Arc<Mutex<Vec<Date>>> = Arc::new(Mutex::new(Vec::new()));
     let rendered_dates_clone = rendered_dates.clone();
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let binding = ctx.state(0, || month(2024, 6));
             let captured = rendered_dates_clone.clone();
@@ -199,7 +199,7 @@ fn calendar_rebuilds_when_viewed_month_changes() {
     let first_cell_dates: Arc<Mutex<Vec<Date>>> = Arc::new(Mutex::new(Vec::new()));
     let first_cell_dates_clone = first_cell_dates.clone();
 
-    let mut harness = Harness::new(move || -> Box<dyn AnyView> {
+    let mut harness = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
             let binding = ctx.state(0, || month(2024, 6));
             *binding_slot_for_factory.lock().unwrap() = Some(binding.clone());

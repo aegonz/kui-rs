@@ -171,7 +171,7 @@ fn pure_paint_tick_marks_and_clears_in_o_changed_visits() {
     let total_leaves = (FAN * FAN) as u64;
 
     let ids_f = leaf_ids.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         let mids: Vec<Box<dyn AnyView>> = ids_f
             .iter()
             .map(|ids| {
@@ -245,7 +245,7 @@ fn paint_pass_clears_needs_paint_so_next_quiet_frame_is_clean() {
     let id_f = id;
     let observed_f = observed.clone();
     let count_f = render_count.clone();
-    let mut h = Harness::new(move || -> Box<dyn AnyView> {
+    let mut h = Harness::legacy(move || -> Box<dyn AnyView> {
         Box::new(PaintProbeView {
             id: id_f,
             observed_needs_paint: observed_f.clone(),
