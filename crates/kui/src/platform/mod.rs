@@ -39,10 +39,13 @@ impl OsActivity {
     }
 }
 
-/// The flags the host last read, from which it seeds new windows.
+/// The OS flags the host last read. Every window's loop reads them at the
+/// top of each iteration (DLH-i), and the host signals `EVENT` on every
+/// open window's wake slot after it publishes a change.
 ///
-/// Only the host thread publishes: a first read before the event loop
-/// starts, then one read per OS notification.
+/// Each cell has one publisher. The host thread publishes a first read
+/// before the event loop starts, then one read per OS notification; under
+/// `testing`, a loop harness publishes into a cell of its own.
 #[derive(Debug, Default)]
 pub(crate) struct OsActivityCell(AtomicU8);
 
