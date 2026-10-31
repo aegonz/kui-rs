@@ -364,28 +364,67 @@ where
     })
 }
 
-pub(super) struct PreparedReplacement<
-    CellInput: Send + Sync + 'static,
-    RowKey: TableKey,
-    ColumnKey: TableKey,
-> {
-    pub(super) snapshot: Arc<InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>>,
-    pub(super) revisions: DataRevisions,
+/// Rows a job computed on the blocking pool, ready to commit over the
+/// snapshot it computed against. The arrays are shared and the committed
+/// metadata recomputed; revisions and the demand generation are bumps,
+/// applied under `mutation` to the published snapshot (a `refresh` may have
+/// moved its generation meanwhile). O(1) to commit.
+pub(super) struct PreparedRows<CellInput, RowKey: TableKey, ColumnKey: TableKey> {
+    pub(super) rows: RowStore<CellInput, RowKey>,
+    pub(super) display: Arc<[usize]>,
+    pub(super) query_display: Arc<[usize]>,
+    pub(super) committed: CommittedDataState<ColumnKey>,
+    pub(super) bumps: RowBumps,
     pub(super) kind: DataChangeKind<ColumnKey>,
 }
 
-/// Replace the rows and apply `query` (the source's desired query) in one
-/// snapshot. `None` means nothing would change.
+/// Which revisions, and whether the demand generation, a rows commit moves.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct RowBumps {
+    pub(super) content: bool,
+    pub(super) ordering: bool,
+    pub(super) universe: bool,
+    pub(super) generation: bool,
+}
+
+impl RowBumps {
+    /// `revisions` and `generation` after these bumps.
+    pub(super) fn apply(
+        self,
+        revisions: DataRevisions,
+        generation: u64,
+    ) -> Result<(DataRevisions, u64), TableDataError> {
+        let mut revisions = revisions;
+        if self.content {
+            revisions.content = checked_next(revisions.content, "data content revision")?;
+        }
+        if self.ordering {
+            revisions.ordering = checked_next(revisions.ordering, "data ordering revision")?;
+        }
+        if self.universe {
+            revisions.universe = checked_next(revisions.universe, "data universe revision")?;
+        }
+        let generation = if self.generation {
+            checked_next(generation, "data demand generation")?
+        } else {
+            generation
+        };
+        Ok((revisions, generation))
+    }
+}
+
+/// Recompute `old`'s committed query over `rows`, which replace all of its
+/// rows. `None` means nothing would change. O(n log n), on the blocking
+/// pool: a replace never applies a pending query (the query job does).
 pub(super) fn prepare_replacement<CellInput, RowKey: TableKey, ColumnKey: TableKey>(
     old: &InMemoryDataSnapshot<CellInput, RowKey, ColumnKey>,
     rows: RowStore<CellInput, RowKey>,
-    query: QueryConfig<CellInput, ColumnKey>,
     comparators: &FxHashMap<ColumnKey, InMemoryComparator<CellInput>>,
-) -> Result<Option<PreparedReplacement<CellInput, RowKey, ColumnKey>>, TableDataError>
+) -> Result<Option<PreparedRows<CellInput, RowKey, ColumnKey>>, TableDataError>
 where
     CellInput: PartialEq + Send + Sync + 'static,
 {
-    let delta = old.query.delta(&query);
+    let query = &old.query;
     let same_membership = old.rows.live_len() == rows.live_len()
         && rows
             .live_rows()
@@ -404,7 +443,7 @@ where
                 != Some(value)
         });
 
-    let computed = compute_display_for(&rows, &query, comparators);
+    let computed = compute_display_for(&rows, query, comparators);
     let old_display_keys: Vec<_> = old
         .display
         .iter()
@@ -438,54 +477,40 @@ where
         old_set != new_set
     };
 
-    let mut revisions = old.revisions;
-    if values_changed {
-        revisions.content = checked_next(revisions.content, "data content revision")?;
-    }
-    if delta.sort || delta.page || !same_order || display_order_changed || query_order_changed {
-        revisions.ordering = checked_next(revisions.ordering, "data ordering revision")?;
-    }
-    if delta.page || !same_membership || query_membership_changed {
-        revisions.universe = checked_next(revisions.universe, "data universe revision")?;
-    }
-    if revisions == old.revisions && !delta.any() {
+    let order_moved = !same_order || display_order_changed || query_order_changed;
+    let bumps = RowBumps {
+        content: values_changed,
+        ordering: order_moved,
+        universe: !same_membership || query_membership_changed,
+        generation: !same_membership || display_order_changed || query_order_changed,
+    };
+    if bumps == RowBumps::default() {
         return Ok(None);
     }
-    let demand_generation =
-        if !delta.any() && same_membership && !display_order_changed && !query_order_changed {
-            old.demand_generation
-        } else {
-            checked_next(old.demand_generation, "data demand generation")?
-        };
-    let committed = committed_after(&old.committed, &query, delta, computed.pre_page_count())?;
-    let kind =
-        if delta.page || !same_membership || display_membership_changed || query_membership_changed
-        {
-            DataChangeKind::Universe
-        } else if delta.sort || !same_order || display_order_changed || query_order_changed {
-            DataChangeKind::Ordering
-        } else if values_changed {
-            // A value-only replacement marks the whole display range changed.
-            DataChangeKind::Rows(smallvec::smallvec![
-                AxisRange::new(TableIndex::ZERO, table_index_len(old.display.len())?).map_err(
-                    |error| TableDataError::invalid(format!("invalid changed range: {error}"))
-                )?
-            ])
-        } else {
-            // A new filter predicate that keeps the same rows in the same order.
-            DataChangeKind::Reset
-        };
-    Ok(Some(PreparedReplacement {
-        snapshot: Arc::new(InMemoryDataSnapshot {
-            rows,
-            display: computed.display.into(),
-            query_display: computed.pre_page.into(),
-            revisions,
-            demand_generation,
-            committed,
-            query,
-        }),
-        revisions,
+    let committed = committed_after(
+        &old.committed,
+        query,
+        QueryDelta::default(),
+        computed.pre_page_count(),
+    )?;
+    let kind = if !same_membership || display_membership_changed || query_membership_changed {
+        DataChangeKind::Universe
+    } else if order_moved {
+        DataChangeKind::Ordering
+    } else {
+        // Only values changed: the whole display range.
+        DataChangeKind::Rows(smallvec::smallvec![
+            AxisRange::new(TableIndex::ZERO, table_index_len(old.display.len())?).map_err(
+                |error| TableDataError::invalid(format!("invalid changed range: {error}"))
+            )?
+        ])
+    };
+    Ok(Some(PreparedRows {
+        rows,
+        display: computed.display.into(),
+        query_display: computed.pre_page.into(),
+        committed,
+        bumps,
         kind,
     }))
 }

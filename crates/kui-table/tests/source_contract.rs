@@ -338,7 +338,15 @@ fn snapshots_are_immutable_after_new_revision_publishes() {
     )
     .unwrap();
     let old = source.snapshot();
-    source.replace(vec![(RowKey(3), "C".to_owned())]).unwrap();
+    let receipt = source.replace(
+        IntentToken::new(1).unwrap(),
+        vec![(RowKey(3), "C".to_owned())],
+    );
+    let completion = receipt.completion().expect("the replace is accepted");
+    assert_eq!(
+        TEST_RUNTIME.block_on(completion.settled()),
+        IntentState::Committed
+    );
     let new = source.snapshot();
     assert_eq!(old.row_count(), TableIndex::new(2));
     assert_eq!(

@@ -116,6 +116,10 @@ impl WorkerDequeueGate {
         self.changed.notify_waiters();
     }
 
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
     async fn wait(&self, cancellation: &CancellationToken) -> bool {
         loop {
             let changed = self.changed.notified();
