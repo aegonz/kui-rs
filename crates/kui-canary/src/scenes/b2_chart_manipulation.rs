@@ -315,8 +315,13 @@ impl LiveStimulus for ManipulationFeeds {
         Duration::from_millis(1)
     }
 
+    /// A step with no request waiting reads one flag per feed instead of
+    /// the clock and every feed's backfill lock.
     fn step(&self, elapsed: Duration) {
         self.advance(elapsed);
+        if !self.feeds.iter().any(|feed| feed.backfill_pending()) {
+            return;
+        }
         let now = Instant::now();
         let due = self.feeds.iter().any(|feed| {
             feed.backfill_requested_at()
@@ -652,5 +657,28 @@ mod tests {
         feeds.step(Duration::from_millis(100));
         assert!(feeds.feeds().iter().all(|feed| !feed.backfill_pending()));
         assert_eq!(crate::workload::read(&counters.landings), CHARTS as u64);
+    }
+
+    #[test]
+    fn a_t3_step_with_no_request_waiting_takes_no_backfill_lock() {
+        let counters = Arc::new(WorkloadCounters::default());
+        let feeds = ManipulationFeeds::new(&ReplicaWeights::default(), &counters);
+        let held: Vec<_> = feeds
+            .feeds()
+            .iter()
+            .map(|feed| feed.hold_backfill())
+            .collect();
+        let (sender, done) = std::sync::mpsc::channel();
+        let stepper = {
+            let feeds = Arc::clone(&feeds);
+            std::thread::spawn(move || {
+                feeds.step(Duration::from_millis(1));
+                let _ = sender.send(());
+            })
+        };
+        let answered = done.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        stepper.join().expect("the stepper");
+        assert_eq!(answered, Ok(()), "the step waited on a backfill lock");
     }
 }

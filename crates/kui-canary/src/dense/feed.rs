@@ -2,7 +2,7 @@
 //! snapshot replacements, at three swept loads (`workloads.md` §5 B1).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -81,7 +81,10 @@ struct Backfill {
 ///
 /// The lock order is model → pending → inbox, and model → backfill once
 /// `pending` is released. Publishers take only `pending`, `backfill` or the
-/// channel, so no publish waits on a paint's clone.
+/// channel, so no publish waits on a paint's clone. `requested` and
+/// `page_ready` mirror `backfill`'s two fields and change only under its
+/// lock, so a sample or a check with nothing waiting reads them instead of
+/// taking it.
 pub struct DenseFeed {
     model: Mutex<ChartModelReplica>,
     sender: SyncSender<u64>,
@@ -92,6 +95,8 @@ pub struct DenseFeed {
     snapshots_issued: AtomicU64,
     publication: AtomicU64,
     backfill: Mutex<Backfill>,
+    requested: AtomicBool,
+    page_ready: AtomicBool,
     resident: AtomicUsize,
     targets: Targets,
     stamps: Stamps,
@@ -121,6 +126,8 @@ impl DenseFeed {
             snapshots_issued: AtomicU64::new(0),
             publication: AtomicU64::new(0),
             backfill: Mutex::new(Backfill::default()),
+            requested: AtomicBool::new(false),
+            page_ready: AtomicBool::new(false),
             resident: AtomicUsize::new(RESIDENT_BARS),
             targets: Targets::default(),
             stamps: Stamps::default(),
@@ -201,7 +208,7 @@ impl DenseFeed {
 
     /// A backfill request is waiting for its page.
     pub fn backfill_pending(&self) -> bool {
-        self.backfill.lock().requested_at.is_some()
+        self.requested.load(Ordering::Acquire)
     }
 
     /// When the waiting request was made.
@@ -221,10 +228,18 @@ impl DenseFeed {
                     .map(|index| snapshot_candle(0, index))
                     .collect(),
             );
+            self.requested.store(false, Ordering::Release);
+            self.page_ready.store(true, Ordering::Release);
         }
         bump(&self.counters.landings, 1);
         self.publish();
         true
+    }
+
+    /// Hold this feed's backfill lock until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_backfill(&self) -> impl Sized + '_ {
+        self.backfill.lock()
     }
 
     fn publish(&self) {
@@ -255,8 +270,15 @@ impl DenseFeed {
             applied += 1;
         }
         drop(pending);
+        if !self.page_ready.load(Ordering::Acquire) {
+            return applied;
+        }
         // Taken into a local so `backfill` is free again before the prepend.
-        let page = self.backfill.lock().page.take();
+        let page = {
+            let mut backfill = self.backfill.lock();
+            self.page_ready.store(false, Ordering::Release);
+            backfill.page.take()
+        };
         if let Some(page) = page {
             let oldest = model
                 .candles
@@ -316,6 +338,7 @@ impl ChartData for DenseFeed {
         let mut backfill = self.backfill.lock();
         if backfill.requested_at.is_none() && backfill.page.is_none() {
             backfill.requested_at = Some(Instant::now());
+            self.requested.store(true, Ordering::Release);
         }
     }
 }
@@ -459,6 +482,29 @@ mod tests {
         assert_eq!(
             after.candles[oldest + SNAPSHOT_BARS - 1].time_s,
             before.candles[oldest].time_s - BAR_SECONDS
+        );
+    }
+
+    #[test]
+    fn without_a_page_waiting_no_sample_or_check_takes_the_backfill_lock() {
+        let (feed, _) = feed();
+        let backfill = feed.backfill.lock();
+        let (sender, answer) = std::sync::mpsc::channel();
+        let reader = {
+            let feed = Arc::clone(&feed);
+            std::thread::spawn(move || {
+                let pending = feed.backfill_pending();
+                feed.sample();
+                let _ = sender.send(pending);
+            })
+        };
+        let answered = answer.recv_timeout(Duration::from_secs(5));
+        drop(backfill);
+        reader.join().expect("the reader");
+        assert_eq!(
+            answered,
+            Ok(false),
+            "the check and the sample ran while the backfill lock was held"
         );
     }
 }
