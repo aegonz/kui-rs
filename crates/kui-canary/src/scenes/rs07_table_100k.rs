@@ -23,8 +23,9 @@ use kui_perf_harness::Scene;
 use kui_perf_schema::Metric;
 use kui_table::{
     ColumnCapabilities, ColumnWidth, InMemoryTableColumnSource, InMemoryTableDataSource,
-    IntentReceipt, IntentToken, RowHeight, SortDescriptor, SortDirection, SortRequest, Table,
-    TableColumnDescriptor, TableColumnSource, TableDataError, TableDataSource,
+    IntentCompletion, IntentReceipt, IntentState, IntentToken, RowHeight, SortDescriptor,
+    SortDirection, SortRequest, Table, TableColumnDescriptor, TableColumnSource, TableDataError,
+    TableDataSource,
 };
 use kui_test::Harness;
 use parking_lot::Mutex;
@@ -246,6 +247,13 @@ fn descriptor(
     ))
 }
 
+/// Which counter an intent that does not commit moves.
+#[derive(Clone, Copy, Debug)]
+enum Issued {
+    Upsert,
+    Sort,
+}
+
 /// RS-07's upserts (20/s) and sort intents (every 40th upsert).
 pub struct UpsertFeed {
     data: Arc<InMemoryTableDataSource<TableRow, u64, TableColumn>>,
@@ -255,6 +263,9 @@ pub struct UpsertFeed {
     sorts: AtomicU64,
     sorts_rejected: AtomicU64,
     caller_ns: Mutex<Vec<u64>>,
+    /// Accepted intents not yet settled. The feed reads them with `state()`
+    /// on later ticks and never awaits on its own thread.
+    unsettled: Mutex<Vec<(Issued, IntentCompletion)>>,
 }
 
 impl UpsertFeed {
@@ -270,6 +281,7 @@ impl UpsertFeed {
             sorts: AtomicU64::new(0),
             sorts_rejected: AtomicU64::new(0),
             caller_ns: Mutex::new(Vec::new()),
+            unsettled: Mutex::new(Vec::new()),
         }
     }
 
@@ -285,6 +297,7 @@ impl UpsertFeed {
     }
 
     fn upsert_once(&self) {
+        self.read_settled();
         let mut rows = self.rows.lock();
         let revision = self.issued.fetch_add(1, Ordering::AcqRel) + 1;
         let changed = touch(&mut rows, revision);
@@ -304,22 +317,52 @@ impl UpsertFeed {
         }
     }
 
-    /// The one upsert call site: TB2 replaces the `replace` below with a keyed
-    /// `upsert` of the `changed` rows.
+    /// The one upsert call site: a keyed upsert of the `changed` rows.
     ///
-    /// The caller's time includes building the full row set, because
-    /// `replace` makes its caller build it. The source sorts it on its
-    /// worker; only a rejection at admission counts as a failure here.
+    /// The caller's time covers cloning the changed rows into the batch,
+    /// O(changed); the source applies the batch on its worker and publishes
+    /// only the display rows it changed.
     fn apply(&self, rows: &[TableRow], changed: &[usize]) -> Result<(), TableDataError> {
-        debug_assert!(changed.iter().all(|&index| index < rows.len()));
         let token = IntentToken::fresh()?;
-        match self.data.replace(
+        let receipt = self.data.upsert(
             token,
-            rows.iter().map(|row| (row.id, row.clone())).collect(),
-        ) {
-            IntentReceipt::Accepted { .. } => Ok(()),
+            changed
+                .iter()
+                .map(|&index| (rows[index].id, rows[index].clone())),
+        );
+        self.track(Issued::Upsert, receipt)
+    }
+
+    /// Keep an accepted intent's completion for [`Self::read_settled`];
+    /// a rejection at admission is the caller's error.
+    fn track(&self, issued: Issued, receipt: IntentReceipt) -> Result<(), TableDataError> {
+        match receipt {
+            IntentReceipt::Accepted { completion, .. } => {
+                self.unsettled.lock().push((issued, completion));
+                Ok(())
+            }
             IntentReceipt::Rejected { error, .. } => Err(error),
         }
+    }
+
+    /// Drop every completion that has settled. One that settled
+    /// `Superseded` or `Rejected` is a dropped intent: it counts in
+    /// `failed` (upserts) or `sorts_rejected` (sorts).
+    fn read_settled(&self) {
+        self.unsettled
+            .lock()
+            .retain(|(issued, completion)| match completion.state() {
+                IntentState::Pending => true,
+                IntentState::Committed => false,
+                IntentState::Superseded { .. } | IntentState::Rejected { .. } => {
+                    let dropped = match issued {
+                        Issued::Upsert => &self.failed,
+                        Issued::Sort => &self.sorts_rejected,
+                    };
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            });
     }
 
     fn sort(&self, round: u64) {
@@ -338,7 +381,10 @@ impl UpsertFeed {
                 }]),
             })
         });
-        if matches!(receipt, Err(_) | Ok(IntentReceipt::Rejected { .. })) {
+        if receipt
+            .and_then(|receipt| self.track(Issued::Sort, receipt))
+            .is_err()
+        {
             self.sorts_rejected.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -472,6 +518,7 @@ impl Table100kScene {
     }
 
     fn table_readings(&self) -> TableReadings {
+        self.feed.read_settled();
         let drive = self.drive.lock();
         TableReadings {
             upsert_caller_ns: distribution(&self.feed.caller_ns.lock()),
@@ -691,6 +738,8 @@ impl CanaryScene for Table100kScene {
 
 #[cfg(test)]
 mod tests {
+    use kui_table::{DataChangeKind, TableChangeSet};
+
     use super::*;
     use crate::weights::ReplicaWeights;
 
@@ -750,11 +799,27 @@ mod tests {
         assert_eq!(script.samples(), FLING_FRAMES);
     }
 
+    /// Wait (on the test thread) until every intent the feed issued has
+    /// settled, so a sort is never admitted while the previous one is
+    /// pending.
+    fn settle(feed: &UpsertFeed) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            feed.read_settled();
+            if feed.unsettled.lock().is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the feed's intents settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn the_feed_upserts_twenty_times_a_second_and_sorts_every_fortieth() {
         let t1 = scene(Tier::T1);
         for frame in UPSERT_START..T1_FRAMES {
             t1.tick(frame);
+            settle(&t1.feed);
         }
         let readings = t1.readings();
         let table = readings.table.measured().expect("RS-07 measures its table");
@@ -768,6 +833,83 @@ mod tests {
             Some(80)
         );
         assert!(!table.drag_cells_built.is_measured(), "no drag ran");
+    }
+
+    /// A settled intent leaves the feed's list; one that did not commit
+    /// counts as dropped on its own kind's counter. A pending one stays.
+    #[test]
+    fn a_settled_intent_that_did_not_commit_counts_as_dropped() {
+        let t1 = scene(Tier::T1);
+        let feed = &t1.feed;
+        let by = IntentToken::fresh().expect("a fresh token");
+        let rejected = IntentState::Rejected {
+            error: TableDataError::invalid("refused"),
+        };
+        let (_settler, pending) = IntentCompletion::channel();
+        feed.unsettled.lock().extend([
+            (
+                Issued::Upsert,
+                IntentCompletion::resolved(IntentState::Committed),
+            ),
+            (
+                Issued::Upsert,
+                IntentCompletion::resolved(IntentState::Superseded { by }),
+            ),
+            (Issued::Upsert, IntentCompletion::resolved(rejected.clone())),
+            (Issued::Sort, IntentCompletion::resolved(rejected)),
+            (
+                Issued::Sort,
+                IntentCompletion::resolved(IntentState::Committed),
+            ),
+            (Issued::Sort, pending),
+        ]);
+        feed.read_settled();
+        assert_eq!(
+            (
+                feed.failed.load(Ordering::Acquire),
+                feed.sorts_rejected.load(Ordering::Acquire)
+            ),
+            (2, 1)
+        );
+        assert_eq!(feed.unsettled.lock().len(), 1, "the pending intent stays");
+    }
+
+    /// The feed hands the source only the rows `touch` changed, so the
+    /// source publishes those display rows and never the whole display.
+    #[test]
+    fn an_upsert_publishes_only_the_rows_it_touched() {
+        let t1 = scene(Tier::T1);
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&published);
+        let _subscription = t1
+            .data
+            .subscribe_and_snapshot(Arc::new(move |change| {
+                if let TableChangeSet::Data(change) = change {
+                    recorded.lock().push(change.kind);
+                }
+            }))
+            .expect("RS-07's source takes a listener")
+            .subscription;
+        t1.feed.upsert_once();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while published.lock().is_empty() {
+            assert!(Instant::now() < deadline, "the upsert publishes");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let kinds = published.lock().clone();
+        let [DataChangeKind::Rows(ranges)] = kinds.as_slice() else {
+            panic!("one value-only upsert publishes one Rows change: {kinds:?}");
+        };
+        // Upsert 1 touches rows 1, 21, 41, ...; unsorted, display row i is
+        // row i.
+        let rows: Vec<u64> = ranges
+            .iter()
+            .flat_map(|range| range.start().get()..range.end_exclusive().get())
+            .collect();
+        assert!(
+            !rows.is_empty() && rows.iter().all(|row| row % UPSERT_STRIDE as u64 == 1),
+            "only touched rows publish: {rows:?}"
+        );
     }
 
     #[test]
