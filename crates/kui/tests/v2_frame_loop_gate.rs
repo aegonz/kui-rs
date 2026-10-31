@@ -74,12 +74,6 @@ const PENDING: &[(&str, &str, usize, &str)] = &[
         "HA6: the legacy pump",
     ),
     (
-        "crates/kui-test/tests/shader_modifiers.rs",
-        FIRE,
-        2,
-        "HA3: the animation's own binding",
-    ),
-    (
         "crates/kui-canary/src/scenes/rs02_replay.rs",
         FIRE,
         1,
