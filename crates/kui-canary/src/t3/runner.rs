@@ -1,8 +1,9 @@
 //! T3: real kui-canary windows. Every entry point opens windows (owner-run).
 //!
-//! The canary builds RS-01 to RS-03 and RS-07. A script on another scene
-//! (RS-04 tabs, RS-06 resize, RS-08 two windows) fails in `windows_for`
-//! before a window opens, and `KUI_CANARY_NO_WINDOWS` stops every run there.
+//! The canary builds RS-01 to RS-03, RS-07 and B1 to B4. A script on
+//! another scene (RS-04 tabs, RS-06 resize, RS-08 two windows) fails in
+//! `windows_for` before a window opens, and `KUI_CANARY_NO_WINDOWS` stops
+//! every run there.
 
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +29,9 @@ use kui_test::Harness;
 
 use super::gaps::{PresentLog, count_parks};
 use super::load::{LoadedHost, default_threads};
-use super::pointer::{PointerSweep, pace_until};
+use super::pointer::{GridSweep, PointerSweep, pace_until};
 use super::resize::{RESIZE_INTERVAL, resize_size_at};
+use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
@@ -38,6 +40,11 @@ use crate::report::{
 use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
 };
+use crate::scenes::b2_chart_manipulation::{
+    GESTURE_HZ, GRID_ROWS, GestureInput, axis_point, gesture_event, gesture_input,
+};
+use crate::scenes::b3_replay_group::{CROSSHAIR_HZ, GROUP_ROWS};
+use crate::scenes::b4_scrub_seek::{DRAG_LENGTHS, SEEK_SETTLE};
 use crate::scenes::build_scene;
 use crate::scenes::rs07_table_100k::{DRAG_STEPS, THUMB_DRAG_HZ, thumb_drag_point};
 use crate::weights::ReplicaWeights;
@@ -112,6 +119,8 @@ struct Regions {
     pointer: Option<Rect>,
     /// RS-07's vertical scrollbar track.
     drag_track: Option<Rect>,
+    /// B2's gesture target: the first chart.
+    gesture: Option<Rect>,
 }
 
 /// `Regions` in which `ensure_script_regions` found the script's target.
@@ -261,6 +270,7 @@ fn probe_regions(config: &T3Config) -> Result<Regions> {
     Ok(Regions {
         pointer: probe.pointer_region(),
         drag_track: probe.drag_track(),
+        gesture: probe.gesture_target(),
     })
 }
 
@@ -273,6 +283,11 @@ fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<CheckedRe
     let (region, what) = match script {
         T3Script::TableWheel | T3Script::TableUpserts => (regions.pointer, "table region"),
         T3Script::TableThumbDrag => (regions.drag_track, "scrollbar track"),
+        T3Script::ChartCrosshair { .. } | T3Script::ReplayGroup => {
+            (regions.pointer, "chart region")
+        }
+        T3Script::ChartGestures => (regions.gesture, "gesture target"),
+        T3Script::ScrubSeek { .. } => (regions.drag_track, "scrub track"),
         T3Script::LiveTicks
         | T3Script::Crosshair { .. }
         | T3Script::Replay { .. }
@@ -284,11 +299,7 @@ fn ensure_script_regions(script: T3Script, regions: Regions) -> Result<CheckedRe
         | T3Script::TabCycle
         | T3Script::LiveResize
         | T3Script::TwoWindows
-        | T3Script::DenseLive
-        | T3Script::ChartCrosshair { .. }
-        | T3Script::ChartGestures
-        | T3Script::ReplayGroup
-        | T3Script::ScrubSeek { .. } => return Ok(CheckedRegions(regions)),
+        | T3Script::DenseLive => return Ok(CheckedRegions(regions)),
     };
     ensure!(
         region.is_some(),
@@ -707,17 +718,21 @@ fn run_script(script: T3Script, injector: WindowInjector, regions: Regions, stop
             table_flings(injector, regions.pointer, stop);
         }
         T3Script::TableThumbDrag => thumb_drags(injector, regions.drag_track, stop),
+        T3Script::ChartCrosshair { hz } => {
+            grid_sweep(injector, regions.pointer, GRID_ROWS, hz, stop);
+        }
+        T3Script::ChartGestures => chart_gestures(injector, regions.gesture, stop),
+        T3Script::ReplayGroup => {
+            grid_sweep(injector, regions.pointer, GROUP_ROWS, CROSSHAIR_HZ, stop);
+        }
+        T3Script::ScrubSeek { hz } => scrub_drags(injector, regions.drag_track, hz, stop),
         T3Script::LiveTicks
         | T3Script::Spinner
         | T3Script::StaticIdle
         | T3Script::SparseFeedSoak { .. }
         | T3Script::TabCycle
         | T3Script::TwoWindows
-        | T3Script::DenseLive
-        | T3Script::ChartCrosshair { .. }
-        | T3Script::ChartGestures
-        | T3Script::ReplayGroup
-        | T3Script::ScrubSeek { .. } => {}
+        | T3Script::DenseLive => {}
     }
 }
 
@@ -777,8 +792,8 @@ fn live_resize(injector: WindowInjector, stop: &AtomicBool) {
     }
 }
 
-/// Where a table script's input goes: the window's injector in a run, a log
-/// in the tests.
+/// Where a script's input goes: the window's injector in a run, a log in the
+/// tests.
 trait ScriptInput: Copy {
     fn send(self, event: WindowEvent) -> Result<(), InjectError>;
     fn mouse_moved(self, x: f32, y: f32) -> Result<(), InjectError>;
@@ -846,6 +861,112 @@ fn thumb_drags(injector: impl ScriptInput, track: Option<Rect>, stop: &AtomicBoo
         let (x, y) = point(moved);
         let _ = injector.mouse_button(false, x, y);
         downward = !downward;
+    }
+}
+
+/// B2 and B3's crosshair: a grid sweep at `hz`, one row per back-and-forth.
+fn grid_sweep(
+    injector: impl ScriptInput,
+    region: Option<Rect>,
+    rows: u32,
+    hz: u32,
+    stop: &AtomicBool,
+) {
+    let Some(region) = region else {
+        tracing::warn!("no chart region; the crosshair is skipped");
+        return;
+    };
+    let sweep = GridSweep { region, rows, hz };
+    let started = Instant::now();
+    let mut index = 0_u64;
+    while !stop.load(Ordering::Acquire) {
+        let (x, y) = sweep.position(index);
+        let _ = injector.mouse_moved(x, y);
+        index += 1;
+        pace_until(started + steps(sweep.interval(), index));
+    }
+}
+
+/// B2's gesture cycle at 120 Hz on the gesture target, looped. A stop ends
+/// an open gesture and releases a held axis drag.
+fn chart_gestures(injector: impl ScriptInput, chart: Option<Rect>, stop: &AtomicBool) {
+    let Some(chart) = chart else {
+        tracing::warn!("no gesture target; the gestures are skipped");
+        return;
+    };
+    let interval = Duration::from_secs(1) / GESTURE_HZ;
+    let (axis_x, axis_y) = axis_point(chart);
+    let started = Instant::now();
+    let mut index = 0_u64;
+    let mut gesture_open = false;
+    let mut pressed = false;
+    while !stop.load(Ordering::Acquire) {
+        let input = gesture_input(index);
+        if let Some(event) = gesture_event(input, chart, EventTimestamp::now()) {
+            let _ = injector.send(WindowEvent::PointerGesture(event));
+        }
+        match input {
+            GestureInput::Start => gesture_open = true,
+            GestureInput::End => gesture_open = false,
+            GestureInput::AxisPress => {
+                let _ = injector.mouse_button(true, axis_x, axis_y);
+                pressed = true;
+            }
+            GestureInput::AxisMove(offset) => {
+                let _ = injector.mouse_moved(axis_x, axis_y + offset);
+            }
+            GestureInput::AxisRelease => {
+                let _ = injector.mouse_button(false, axis_x, axis_y);
+                pressed = false;
+            }
+            GestureInput::Rest | GestureInput::Pan(_) | GestureInput::Pinch(_) => {}
+        }
+        index += 1;
+        pace_until(started + steps(interval, index));
+    }
+    let end = gesture_open
+        .then(|| gesture_event(GestureInput::End, chart, EventTimestamp::now()))
+        .flatten();
+    if let Some(end) = end {
+        let _ = injector.send(WindowEvent::PointerGesture(end));
+    }
+    if pressed {
+        let _ = injector.mouse_button(false, axis_x, axis_y);
+    }
+}
+
+/// B4's scrub drags at `hz`: the whole track in 1 s, then in 5 s, left to
+/// right, then both right to left, and again. Each release commits and
+/// `SEEK_SETTLE` follows it. A stop in mid-drag still releases.
+fn scrub_drags(injector: impl ScriptInput, track: Option<Rect>, hz: u32, stop: &AtomicBool) {
+    let Some(track) = track else {
+        tracing::warn!("no scrub track; the drags are skipped");
+        return;
+    };
+    let interval = Duration::from_secs(1) / hz.max(1);
+    let mut drag = 0_usize;
+    while !stop.load(Ordering::Acquire) {
+        let length = DRAG_LENGTHS[drag % DRAG_LENGTHS.len()];
+        let total = u64::from(hz.max(1)) * length.as_secs();
+        let reverse = !(drag / DRAG_LENGTHS.len()).is_multiple_of(2);
+        let point =
+            |step: u64| track_point(track, if reverse { total - 1 - step } else { step }, total);
+        let started = Instant::now();
+        let (x, y) = point(0);
+        let _ = injector.mouse_button(true, x, y);
+        let mut moved = 0;
+        while moved + 1 < total && !stop.load(Ordering::Acquire) {
+            moved += 1;
+            pace_until(started + steps(interval, moved));
+            let (x, y) = point(moved);
+            let _ = injector.mouse_moved(x, y);
+        }
+        let (x, y) = point(moved);
+        let _ = injector.mouse_button(false, x, y);
+        drag += 1;
+        if !sleep_unless_stopped(SEEK_SETTLE, stop) {
+            return;
+        }
     }
 }
 
@@ -1020,6 +1141,7 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::AtomicU64;
 
+    use kui::component::PointerGestureEvent;
     use kui::event::WheelSequenceEvent;
     use parking_lot::Mutex;
 
@@ -1309,6 +1431,7 @@ mod tests {
         let only = |pointer: bool, track: bool| Regions {
             pointer: pointer.then_some(rect),
             drag_track: track.then_some(rect),
+            gesture: None,
         };
         for script in [T3Script::TableWheel, T3Script::TableUpserts] {
             let error = ensure_script_regions(script, only(false, true))
@@ -1328,6 +1451,7 @@ mod tests {
         let regions = Regions {
             pointer: Some(Rect::from_xywh(244.0, 119.0, 1_044.0, 836.0)),
             drag_track: Some(Rect::from_xywh(1_276.0, 119.0, 12.0, 836.0)),
+            gesture: None,
         };
         for script in [
             T3Script::Crosshair { hz: 120 },
@@ -1364,6 +1488,7 @@ mod tests {
     struct InputLog {
         pointer: Mutex<Vec<PointerCall>>,
         wheel: Mutex<Vec<WheelSequenceEvent>>,
+        gestures: Mutex<Vec<&'static str>>,
         other: AtomicU64,
         calls: AtomicU64,
         limit: u64,
@@ -1375,6 +1500,7 @@ mod tests {
             Self {
                 pointer: Mutex::new(Vec::new()),
                 wheel: Mutex::new(Vec::new()),
+                gestures: Mutex::new(Vec::new()),
                 other: AtomicU64::new(0),
                 calls: AtomicU64::new(0),
                 limit,
@@ -1393,6 +1519,9 @@ mod tests {
         fn send(self, event: WindowEvent) -> Result<(), InjectError> {
             match event {
                 WindowEvent::WheelSequence(event) => self.wheel.lock().push(event),
+                WindowEvent::PointerGesture(event) => {
+                    self.gestures.lock().push(gesture_kind(&event));
+                }
                 _ => {
                     self.other.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1478,6 +1607,104 @@ mod tests {
         assert_eq!(*log.pointer.lock(), expected);
         assert!(log.wheel.lock().is_empty());
         assert_eq!(log.other.load(Ordering::Acquire), 0);
+    }
+
+    fn gesture_kind(event: &PointerGestureEvent) -> &'static str {
+        match event {
+            PointerGestureEvent::PanZoomStart { .. } => "start",
+            PointerGestureEvent::PanZoomUpdate { .. } => "update",
+            PointerGestureEvent::PanZoomEnd { .. } => "end",
+            PointerGestureEvent::PanZoomCancel { .. } => "cancel",
+        }
+    }
+
+    #[test]
+    fn the_headless_probe_finds_the_b2_to_b4_targets() {
+        let b2 = probe_regions(&config(T3Script::ChartGestures)).expect("b2 probe");
+        let grid = b2.pointer.expect("the six charts");
+        let chart = b2.gesture.expect("the gesture target");
+        assert!(grid.contains_rect(&chart), "{chart:?} outside {grid:?}");
+        let b3 = probe_regions(&config(T3Script::ReplayGroup)).expect("b3 probe");
+        assert!(b3.pointer.is_some(), "the four charts");
+        let b4 = probe_regions(&config(T3Script::ScrubSeek { hz: 120 })).expect("b4 probe");
+        let track = b4.drag_track.expect("the scrub track");
+        assert!(
+            track.size.width > 1_000.0 && track.size.height < 100.0,
+            "{track:?}"
+        );
+    }
+
+    #[test]
+    fn b2_to_b4_scripts_without_their_targets_are_refused() {
+        let rect = Rect::from_xywh(8.0, 900.0, 1_496.0, 48.0);
+        let all = Regions {
+            pointer: Some(rect),
+            drag_track: Some(rect),
+            gesture: Some(rect),
+        };
+        for script in [
+            T3Script::ChartCrosshair { hz: 120 },
+            T3Script::ChartCrosshair { hz: 1000 },
+            T3Script::ChartGestures,
+            T3Script::ReplayGroup,
+            T3Script::ScrubSeek { hz: 120 },
+            T3Script::ScrubSeek { hz: 1000 },
+        ] {
+            let error = ensure_script_regions(script, Regions::default())
+                .expect_err("every B2-B4 script needs its target");
+            assert!(error.to_string().contains(&script.label()), "{error}");
+            assert_eq!(ensure_script_regions(script, all).expect("found").0, all);
+        }
+    }
+
+    /// Two seconds of real time at 1000 Hz.
+    #[test]
+    fn the_grid_sweep_driver_reaches_the_second_row() {
+        let region = Rect::from_xywh(0.0, 100.0, 1_000.0, 800.0);
+        let log = InputLog::stopping_after(2_001);
+        grid_sweep(&log, Some(region), 2, 1_000, &log.stop);
+        let sweep = GridSweep {
+            region,
+            rows: 2,
+            hz: 1_000,
+        };
+        let expected: Vec<PointerCall> = (0..2_001)
+            .map(|step| {
+                let (x, y) = sweep.position(step);
+                PointerCall::Moved(x, y)
+            })
+            .collect();
+        assert_eq!(*log.pointer.lock(), expected);
+        assert_eq!(sweep.position(2_000).1, 700.0, "the second row's middle");
+    }
+
+    #[test]
+    fn the_gesture_driver_ends_the_gesture_it_was_stopped_in() {
+        let chart = Rect::from_xywh(0.0, 40.0, 500.0, 300.0);
+        let log = InputLog::stopping_after(3);
+        chart_gestures(&log, Some(chart), &log.stop);
+        assert_eq!(*log.gestures.lock(), ["start", "update", "update", "end"]);
+        assert!(log.pointer.lock().is_empty());
+    }
+
+    /// One 1 s drag, the settle, and the press of the next: about 2.5 s.
+    #[test]
+    fn scrub_drags_commit_each_drag_and_release_on_stop() {
+        let track = Rect::from_xywh(0.0, 900.0, 1_512.0, 48.0);
+        let log = InputLog::stopping_after(122);
+        scrub_drags(&log, Some(track), 120, &log.stop);
+        let at = |step: u64, total: u64| track_point(track, step, total);
+        let button = |pressed: bool, (x, y): (f32, f32)| PointerCall::Button { pressed, x, y };
+        let mut expected = vec![button(true, at(0, 120))];
+        expected.extend((1..120).map(|step| {
+            let (x, y) = at(step, 120);
+            PointerCall::Moved(x, y)
+        }));
+        expected.push(button(false, at(119, 120)));
+        // The 5 s drag presses after `SEEK_SETTLE`; the stop releases it there.
+        expected.extend([button(true, at(0, 600)), button(false, at(0, 600))]);
+        assert_eq!(*log.pointer.lock(), expected);
+        assert!(log.gestures.lock().is_empty());
     }
 
     #[test]
