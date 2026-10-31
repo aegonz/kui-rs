@@ -6,10 +6,11 @@
 //!
 //! The framework is built on top of `kui::view_host::ViewContainer`, which is
 //! already wgpu-free: it produces a `Vec<kui::render::Primitive>` per frame
-//! that we inspect directly. Tests drive `build → layout → render` cycles
-//! deterministically through [`Harness`], dispatch synthetic input via
-//! `harness.click(...)` / `harness.type_text(...)`, and assert on the
-//! accessibility tree, dirty flags, layout bounds, or primitive list.
+//! that we inspect directly. Tests drive the production frame loop
+//! deterministically through [`Harness`] (one native slot per `pump`),
+//! dispatch synthetic input via `harness.click(...)` /
+//! `harness.type_text(...)`, and assert on the accessibility tree, dirty
+//! flags, layout bounds, or primitive list.
 //!
 //! ## Quick start
 //!

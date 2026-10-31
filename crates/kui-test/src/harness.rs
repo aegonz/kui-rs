@@ -1,11 +1,13 @@
 //! Top-level test driver.
 //!
-//! [`Harness`] wraps a `kui::view_host::ViewContainer` plus a current-thread
-//! tokio runtime, a `FakeAnimationClock`, and a monotonically-incrementing
-//! synthetic timestamp generator. It exposes deterministic `pump` driving so
-//! tests can build a view, dispatch synthetic input, and assert on the
-//! resulting tree, dirty flags, or primitive list — all without instantiating
-//! wgpu or winit.
+//! [`Harness`] runs a window's production frame loop
+//! (`kui::app::testing::HeadlessLoop`: the window's `FrameStep` under its
+//! `FrameScheduler`, on a manual clock and a 120 Hz link by default) on a
+//! current-thread tokio runtime with paused time, plus a synthetic timestamp
+//! generator. It exposes deterministic `pump` driving, one native slot per
+//! pump, so tests can build a view, dispatch synthetic input, and assert on
+//! the resulting tree, dirty flags, or primitive list — all without
+//! instantiating wgpu or winit.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
@@ -61,10 +63,12 @@ pub struct RealizedGridCell {
 
 /// The top-level test driver.
 ///
-/// Construct via [`Harness::new`] or [`Harness::builder`]. Each method that
-/// dispatches input or advances time returns the harness to a quiescent
-/// state, so tests can chain assertions without explicit `pump` calls in
-/// between.
+/// Construct via [`Harness::new`] or [`Harness::builder`]. Each dispatching
+/// helper except the `*_settle_once` and `*_unpumped` ones and
+/// `scroll_momentum` pumps until idle afterwards, so tests can chain
+/// assertions without explicit `pump` calls. `advance_time` moves the clock
+/// and runs no frame. Read frames after a pump: `render()`, `snapshot()` and
+/// `render_to_image()` read the newest captured frame.
 pub struct Harness {
     /// What runs the harness's frames. Declared first, so the container
     /// drops before the runtime it spawns on.

@@ -10,9 +10,9 @@
 //! Headless, the step publishes into a [`CaptureSink`] instead of a render
 //! thread (`FrameStep::headless`, feature `testing`), and
 //! `kui::app::testing::HeadlessLoop` runs it under the window's scheduler
-//! on a manual clock. kui-test moves onto that loop in the test-harness
-//! plan's PRs 2 to 4; until then it hand-mirrors this order
-//! (`Harness::pump_timed`).
+//! on a manual clock. kui-test's `Harness` runs on that loop; suites still
+//! marked `legacy_pump()` hand-mirror this order (`Harness::pump_timed`)
+//! until the test-harness plan's HA6 deletes it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
