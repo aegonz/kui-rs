@@ -31,16 +31,15 @@
 //! let ring = Shadow::ring(2.0, Color::rgba(0, 120, 255, 96));
 //! ```
 
-mod color;
 mod focus_ring;
 pub(crate) mod paint;
 mod shadow;
 mod stroke;
 mod text_style;
 
-pub use color::Color;
-pub(crate) use color::srgb_to_linear;
 pub use focus_ring::FocusRingStyle;
+pub use kui_types::Color;
+pub(crate) use kui_types::internal::srgb_to_linear;
 pub use paint::{GradientStop, Paint, RadialSize, ResolvedRadii, UnitPoint};
 pub use shadow::Shadow;
 pub use stroke::{DashPattern, LineCap, LineJoin, LineStyle, Stroke};

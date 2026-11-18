@@ -6,9 +6,11 @@
 //! wgpu; the one exception is `Color::to_wgpu`, behind the `wgpu` feature
 //! that only `kui` turns on.
 
+mod color;
 mod geometry;
 pub mod overflow_sink;
 
+pub use color::Color;
 pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
 pub use overflow_sink::{
     LayoutOverflowEvent, OverflowSinkGuard, drain_layout_overflows, install_overflow_sink,
@@ -19,5 +21,6 @@ pub use overflow_sink::{
 /// they may change or go without notice.
 #[doc(hidden)]
 pub mod internal {
+    pub use crate::color::srgb_to_linear;
     pub use crate::overflow_sink::record_overflow;
 }
