@@ -119,7 +119,10 @@ impl InputLatencyHistograms {
         if let Some(latency) = frame.input_to_presented() {
             match frame.presented_source {
                 PresentedSource::DrawablePresentedTime => self.presented_exact_samples += 1,
-                PresentedSource::PresentCallLowerBound => self.presented_lower_bound_samples += 1,
+                // A missing reading keeps the lower bound.
+                PresentedSource::PresentCallLowerBound | PresentedSource::DrawableMissing => {
+                    self.presented_lower_bound_samples += 1;
+                }
                 PresentedSource::None => {}
             }
             bump(&mut self.to_presented_newest, latency.newest_ns);

@@ -205,6 +205,10 @@ pub struct PresentedSourceCounts {
     pub present_call_lower_bound: u64,
     /// Exact `MTLDrawable.presentedTime`.
     pub drawable_presented_time: u64,
+    /// The drawable reported no presented time; the frame keeps the lower
+    /// bound. Absent from documents written before the reading existed.
+    #[serde(default)]
+    pub drawable_missing: u64,
 }
 
 impl PresentedSourceCounts {
@@ -214,6 +218,9 @@ impl PresentedSourceCounts {
             .present_call_lower_bound
             .checked_add(self.drawable_presented_time)
         else {
+            return None;
+        };
+        let Some(presented) = presented.checked_add(self.drawable_missing) else {
             return None;
         };
         presented.checked_add(self.none)
@@ -594,6 +601,7 @@ mod tests {
                     none: 0,
                     present_call_lower_bound: 8,
                     drawable_presented_time: 0,
+                    drawable_missing: 0,
                 },
                 to_presented_newest_ns: measured(3),
                 to_presented_oldest_ns: measured(3),
@@ -806,6 +814,7 @@ mod tests {
             none: 0,
             present_call_lower_bound: u64::MAX,
             drawable_presented_time: 0,
+            drawable_missing: 0,
         };
         let error = outcomes.validate("test").unwrap_err();
         assert!(
@@ -822,10 +831,39 @@ mod tests {
             none: 0,
             present_call_lower_bound: u64::MAX,
             drawable_presented_time: 7,
+            drawable_missing: 0,
         };
         let error = sources.validate("test").unwrap_err();
         assert!(error.to_string().contains("presented_source"), "{error}");
         assert!(error.to_string().contains("overflow"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_drawable_reading_is_one_of_the_sources() {
+        let mut section = section();
+        let submitted = section.outcomes.submitted;
+        section.input.presented_source = PresentedSourceCounts {
+            none: 0,
+            present_call_lower_bound: 1,
+            drawable_presented_time: submitted - 2,
+            drawable_missing: 1,
+        };
+        section
+            .validate("test")
+            .expect("every submitted frame has a source");
+        section.input.presented_source.drawable_missing = 2;
+        let error = section.validate("test").unwrap_err();
+        assert!(error.to_string().contains("presented_source"), "{error}");
+    }
+
+    #[test]
+    fn a_document_from_before_missing_readings_parses() {
+        let counts: PresentedSourceCounts = serde_json::from_str(
+            r#"{"none": 0, "present_call_lower_bound": 3, "drawable_presented_time": 2}"#,
+        )
+        .expect("an older document");
+        assert_eq!(counts.drawable_missing, 0);
+        assert_eq!(counts.total(), Some(5));
     }
 
     #[test]
