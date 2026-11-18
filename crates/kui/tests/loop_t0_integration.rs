@@ -3134,6 +3134,33 @@ fn occlusion_reaches_the_metrics_hub() {
     run.harness.shutdown();
 }
 
+/// A new window that awaits its visibility report is recorded occluded
+/// from its creation, so a canary window that is never reported visible
+/// fails fast instead of running its whole duration with no frame.
+#[cfg(feature = "metrics")]
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window awaits its visibility report"
+)]
+fn a_new_window_is_occluded_in_the_metrics_hub_until_reported_visible() {
+    let mut run = Manual::start_new_window(Box::new(empty));
+    let created = run.now();
+    let hub = hub(&run);
+    let limit = Duration::from_secs(5);
+    run.steps(40);
+    assert!(
+        hub.occluded_for(created + limit, limit),
+        "occluded from creation, on the loop's clock"
+    );
+    run.send(WindowEvent::Occluded { occluded: false });
+    assert!(
+        !hub.occluded_for(created + Duration::from_mins(1), limit),
+        "the visibility report clears it"
+    );
+    run.harness.shutdown();
+}
+
 /// Every sample reads 12 ms after the previous one, so every frame step
 /// overruns its 8 ms slot and the loop never waits.
 struct OverrunClock {
