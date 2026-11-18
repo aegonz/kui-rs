@@ -11,7 +11,7 @@ use crate::style::TextStyle;
 use kui_types::Size;
 
 use super::counters::lock_text_system;
-use super::{ShapedTextCache, TextSystem, shape_cached};
+use super::{ShapedText, ShapedTextCache, TextSystem, shape_cached};
 
 /// Text measurement results including baseline information.
 ///
@@ -149,15 +149,28 @@ impl TextMeasurer {
             // reaches the cache.
             return TextMetrics::empty(style.font_size * style.line_height);
         }
+        self.shape(text, style, max_width, 1.0).metrics()
+    }
+
+    /// The shaped text for `content` in `style` at `max_width`, shaped at
+    /// `scale`, through this measurer's system and that system's own
+    /// shaped-text cache. Reached from kui through `internal::shape_cached`.
+    #[inline]
+    pub(crate) fn shape(
+        &self,
+        content: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> Arc<ShapedText> {
         shape_cached(
             &self.inner,
             &self.shaped_text_cache,
-            text,
+            content,
             style,
             max_width,
-            1.0,
+            scale,
         )
-        .metrics()
     }
 
     /// Load a font from bytes.

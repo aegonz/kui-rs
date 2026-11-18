@@ -48,9 +48,8 @@ pub fn placed_text_glyphs(
     // cache of its own: the shape tessellation draws, shaped afresh on
     // every call.
     let effective_scale = text.transform.scale_factor() * scale_factor;
-    let shaped = crate::text::shape_cached(
+    let shaped = crate::text::shape_once(
         text_system,
-        &crate::text::ShapedTextCache::with_capacity(1),
         &text.content,
         &text.style,
         text.max_width,

@@ -405,8 +405,7 @@ impl UnifiedRenderer {
     ) -> Arc<ShapedText> {
         let effective_scale = text.transform.scale_factor() * scale_factor;
         crate::text::shape_cached(
-            &self.text_system,
-            &self.shaped_text_cache,
+            &self.shaper,
             &text.content,
             &text.style,
             text.max_width,

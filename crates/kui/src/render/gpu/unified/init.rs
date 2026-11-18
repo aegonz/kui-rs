@@ -202,7 +202,7 @@ impl UnifiedRenderer {
         let frame_arena_pool = frame_arena_pool::BufferPool::new(device.clone());
         #[cfg(feature = "gpu-timing")]
         let gpu_pass_timer = super::super::gpu_pass_timer::GpuPassTimer::new(&device);
-        let shaped_text_cache = crate::text::lock_text_system(&text_system).shaped_text_cache();
+        let shaper = crate::text::TextMeasurer::from_shared(Arc::clone(&text_system));
 
         Self {
             device,
@@ -247,7 +247,7 @@ impl UnifiedRenderer {
             raster_cache: GlyphRasterCache::new(),
             // The TextSystem's shaped-text cache: strings layout shaped are
             // render hits at scale 1, and every window's renderer shares it.
-            shaped_text_cache,
+            shaper,
             text_system,
             scratch_vertices: Vec::with_capacity(Self::INITIAL_VERTEX_CAPACITY),
             scratch_rounded_rect_vertices: Vec::with_capacity(Self::INITIAL_VERTEX_CAPACITY),
