@@ -16,6 +16,8 @@
 //!   `vsync::select_source`. `vsync::macos`, `link_thread::cf_loop` and
 //!   [`qos`] are the only modules that may relax `unsafe_code` (denied
 //!   here, not forbidden).
+//! - [`FramePath`]: the frame-path class of a thread (a window's UI or
+//!   render thread), which the cold-path counters read.
 //! - [`timings`]: the FrameTimings record types and their stamp clock.
 //! - [`WakeBits`] and [`SeqWords`]: the lock-free hand-offs into a window's
 //!   UI thread, its wake word and the sequence-locked link tick and fired
@@ -52,6 +54,7 @@ mod activity;
 mod budget;
 mod clock;
 mod demand;
+mod frame_path;
 mod handoff;
 mod info;
 mod latch;
@@ -72,6 +75,7 @@ pub use budget::WorkBudget;
 pub use clock::ManualClock;
 pub use clock::{Clock, SystemClock};
 pub use demand::{Activity, ControlFlow, FrameDemand, Lane};
+pub use frame_path::{FramePath, FramePathScope};
 pub use handoff::{SeqWords, WakeBits};
 pub use info::{FrameInfo, FrameKind, SlotIndex};
 pub use latch::{
