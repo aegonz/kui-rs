@@ -785,17 +785,12 @@ impl PresentedTimes {
         if outcome.status() != SurfaceFrameStatus::Submitted {
             return;
         }
-        let period_ns = if record.link_timestamp == 0 {
-            0
-        } else {
-            record.link_target.saturating_sub(record.link_timestamp)
-        };
         self.newest_noted = record.frame_id;
         let given_up = self.join.note(kui_frame::PendingPresent {
             frame_id: record.frame_id,
             drawable_id,
             target_ns: record.link_target,
-            period_ns,
+            period_ns: record.native_period_ns,
         });
         if given_up.is_some() {
             sink.note_presented_given_up();
@@ -4538,9 +4533,11 @@ mod tests {
         let mut frame = snapshot(frame_id);
         frame.timings = kui_frame::timings::FrameTimings::new(frame_id);
         let target = base + Duration::from_nanos(frame_id * PERIOD_NS);
-        frame
-            .timings
-            .set_link(target - Duration::from_nanos(PERIOD_NS), target);
+        frame.timings.set_link(
+            target - Duration::from_nanos(PERIOD_NS),
+            target,
+            Duration::from_nanos(PERIOD_NS),
+        );
         frame
     }
 
@@ -4730,6 +4727,59 @@ mod tests {
         let frames = kui_frame::MIN_DEPTH_SAMPLES as u64;
         present_frames(presenter, frames, |_| {});
         assert_eq!(timings.display_depth(), Some(3));
+    }
+
+    /// A pipelined frame's slot spans two refreshes; the depth still counts
+    /// the display's own refreshes.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_display_depth_counts_native_refreshes_not_link_slots() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 3 * PERIOD_NS,
+            },
+            &timings,
+        );
+        let mailbox = Arc::new(FrameMailbox::new());
+        let (consumed_tx, consumed_rx) = std_mpsc::channel();
+        let mut presenter = presenter;
+        presenter.consumed_tx = Some(consumed_tx);
+        let render_timings = RenderTimings::observing(Arc::clone(&timings));
+        let consumer = Arc::clone(&mailbox);
+        let handle = std::thread::spawn(move || {
+            render_loop_with_clock(
+                presenter,
+                &consumer,
+                &WakeSlot::new(),
+                &SteppedClock::new(),
+                crate::metrics::metrics(),
+                &render_timings,
+            );
+        });
+        for frame_id in 1..=kui_frame::MIN_DEPTH_SAMPLES as u64 {
+            let mut frame = aimed(frame_id);
+            let target = kui_frame::timings::instant_from_stamp_ns(frame.timings.link_target)
+                .expect("target");
+            // The slot began two refreshes before its target.
+            frame.timings.set_link(
+                target - Duration::from_nanos(2 * PERIOD_NS),
+                target,
+                Duration::from_nanos(PERIOD_NS),
+            );
+            publish(&mailbox, frame);
+            consumed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("render loop must consume the published frame");
+        }
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        assert_eq!(
+            timings.display_depth(),
+            Some(3),
+            "three refreshes, not 1.5 slots"
+        );
     }
 
     #[test]

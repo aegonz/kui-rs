@@ -427,7 +427,8 @@ impl SignedDistribution {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshCount {
-    /// `round((presented - target) / period)`, halves away from zero.
+    /// `round((presented - target) / T)`, T the display's native period,
+    /// halves away from zero.
     pub refreshes: i64,
     /// Frames, at least 1.
     pub frames: u64,

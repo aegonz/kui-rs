@@ -135,22 +135,22 @@ pub fn summarize_frame_timings(input: &FrameTimingsInput<'_>) -> FrameTimingsSec
 }
 
 /// Submitted frames' drawable times against the refresh each aimed at:
-/// presented - V(k+1), and the same in refreshes of the frame's period.
+/// presented - V(k+1), and the same in the display's native refreshes.
 /// Not captured when no frame has both a reading and a target.
 fn presented_times(submitted: &[&FrameTimings]) -> Metric<PresentedTimeSection> {
     let mut after_target = Vec::new();
     let mut refreshes: Vec<i64> = Vec::new();
     for record in submitted {
-        if record.presented_source != PresentedSource::DrawablePresentedTime
-            || record.link_target == 0
-            || record.link_timestamp == 0
-        {
+        if record.presented_source != PresentedSource::DrawablePresentedTime {
             continue;
         }
-        let period = record.link_target.saturating_sub(record.link_timestamp);
-        let Some(after) =
-            kui_frame::refreshes_after_target(record.presented_ns, record.link_target, period)
-        else {
+        // In the display's refreshes, not the link's slots, which can be
+        // longer.
+        let Some(after) = kui_frame::refreshes_after_target(
+            record.presented_ns,
+            record.link_target,
+            record.native_period_ns,
+        ) else {
             continue;
         };
         let Ok(offset) =
@@ -1064,8 +1064,10 @@ mod tests {
         let offsets: [i64; 4] = [-1_000_000, 2_000_000, 2_000_000, 3 * PERIOD as i64];
         for (record, offset) in records.iter_mut().zip(offsets) {
             let target = record.presented_ns + 4_000_000;
-            record.link_timestamp = target - PERIOD;
+            // A pipelined slot: two refreshes long, the display's one.
+            record.link_timestamp = target - 2 * PERIOD;
             record.link_target = target;
+            record.native_period_ns = PERIOD;
             record.apply_drawable_reading(DrawableReading::Presented(
                 target.saturating_add_signed(offset),
             ));

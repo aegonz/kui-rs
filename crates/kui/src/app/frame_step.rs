@@ -1140,7 +1140,7 @@ fn ui_frame_timings(
 
     let mut record = FrameTimings::new(frame_id);
     record.slot_index = info.slot.0;
-    record.set_link(info.begin, info.target);
+    record.set_link(info.begin, info.target, info.native_period);
     record.set_stamp(FrameStage::ProduceStart, ui.produce_start);
     record.set_stamp(FrameStage::Rebuilt, ui.rebuilt);
     record.set_stamp(FrameStage::LaidOut, ui.laid_out);
@@ -1981,6 +1981,7 @@ mod tests {
         assert_eq!(record.slot_index, 42);
         assert_eq!(record.link_timestamp, stamp_ns(at(0)));
         assert_eq!(record.link_target, stamp_ns(at(8_333)));
+        assert_eq!(record.native_period_ns, 8_333_000);
         assert_eq!(
             record.stamp(FrameStage::ProduceStart),
             Some(stamp_ns(at(200)))

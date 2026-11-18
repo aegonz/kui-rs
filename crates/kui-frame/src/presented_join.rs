@@ -25,7 +25,8 @@ pub struct PendingPresent {
     pub drawable_id: u64,
     /// The refresh the frame aimed at, V(k+1), as a stamp (0 = none).
     pub target_ns: u64,
-    /// The refresh period the frame was produced for, in ns (0 = none).
+    /// The display's native refresh period T, in ns (0 = none): the depth
+    /// counts the display's refreshes, not the link's slots.
     pub period_ns: u64,
 }
 
