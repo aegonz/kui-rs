@@ -66,6 +66,14 @@
 //!   again, so it can return half of each of two stores.
 //! - `relaxed_word_stores`: a store writes its words `Relaxed`, so a take
 //!   can read a later store's word without seeing its odd `seq`.
+//!
+//! The presented-time ring ([`PresentedRing`], `src/presented.rs`) has its
+//! own models below, and two mutants in its source:
+//! - `presented_skips_seq_recheck`: a drain keeps an entry without loading
+//!   the slot's sequence word again, so it can hand on the id of one push
+//!   and the time of the push that lapped it.
+//! - `presented_relaxed_values`: a push stores its id and time `Relaxed`,
+//!   so a drain can load a later push's value without seeing its claim.
 
 #![cfg(loom)]
 
@@ -79,6 +87,10 @@ mod sync;
 #[path = "../src/handoff.rs"]
 mod handoff;
 
+#[allow(dead_code)]
+#[path = "../src/presented.rs"]
+mod presented;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -86,6 +98,7 @@ use handoff::{SeqWords, WakeBits};
 use loom::sync::Arc;
 use loom::sync::atomic::AtomicU64;
 use loom::thread;
+use presented::{PresentedEntry, PresentedReader, PresentedRing};
 
 // kui's `WakeReason` bits the wake models signal, and its take policy
 // (`WakeSlot::take` and `WakeSlot::take_channels` in
@@ -541,5 +554,115 @@ fn seq_words_two_writers_never_interleave() {
         } else {
             assert_eq!(quiet, Some(last), "the store that claimed last");
         }
+    });
+}
+
+/// Push `k` of a presented-ring model: its time is derived from its id, so
+/// an entry made of two pushes' words is caught.
+fn reading(k: u64) -> PresentedEntry {
+    PresentedEntry {
+        drawable_id: k,
+        presented_host_s: k as f64 + 0.5,
+    }
+}
+
+/// Drain `ring` once, checking every entry is whole, and return the ids.
+fn drain_whole(ring: &PresentedRing, reader: &mut PresentedReader) -> Vec<u64> {
+    let mut ids = Vec::new();
+    ring.drain(reader, |entry| {
+        assert_eq!(
+            entry.presented_host_s,
+            entry.drawable_id as f64 + 0.5,
+            "a drain returned the id of one push and the time of another"
+        );
+        ids.push(entry.drawable_id);
+    });
+    ids
+}
+
+/// The presented handler pushes twice into a one-entry ring while the
+/// render thread drains, then the render thread drains once more with the
+/// handler quiet. Covered: a drain between any two of a push's atomic
+/// steps, and a push that laps the entry a drain is reading.
+///
+/// No entry is torn, entries come out in push order, and once the handler
+/// is quiet every push was read or counted as dropped.
+#[test]
+fn presented_ring_never_tears_while_draining() {
+    loom::model(|| {
+        let ring = Arc::new(PresentedRing::new(1));
+        let render = {
+            let ring = Arc::clone(&ring);
+            thread::spawn(move || {
+                let mut reader = PresentedReader::new();
+                let ids = drain_whole(&ring, &mut reader);
+                (reader, ids)
+            })
+        };
+        // This thread is the handler, and pushes first (see `First`).
+        ring.push(reading(1));
+        ring.push(reading(2));
+        let (mut reader, mut ids) = render.join().expect("render thread");
+        ids.extend(drain_whole(&ring, &mut reader));
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+        assert_eq!(ids.len() as u64 + reader.dropped(), 2, "{ids:?}");
+        assert_eq!(ids.last(), Some(&2), "the newest push survives the lap");
+    });
+}
+
+/// Two handlers push into the same slot of a one-entry ring at once while
+/// the render thread drains. The claim keeps their words apart, the
+/// earlier ticket gives its entry up when the later one claimed first, and
+/// once both are quiet every push was read or counted as dropped.
+#[test]
+fn presented_ring_two_handlers_never_interleave() {
+    loom::model(|| {
+        let ring = Arc::new(PresentedRing::new(1));
+        let second = {
+            let ring = Arc::clone(&ring);
+            thread::spawn(move || ring.push(reading(2)))
+        };
+        let render = {
+            let ring = Arc::clone(&ring);
+            thread::spawn(move || {
+                let mut reader = PresentedReader::new();
+                let ids = drain_whole(&ring, &mut reader);
+                (reader, ids)
+            })
+        };
+        ring.push(reading(1));
+        second.join().expect("second handler");
+        let (mut reader, mut ids) = render.join().expect("render thread");
+        ids.extend(drain_whole(&ring, &mut reader));
+        assert_eq!(ids.len() as u64 + reader.dropped(), 2, "{ids:?}");
+        assert!(drain_whole(&ring, &mut reader).is_empty(), "read once");
+    });
+}
+
+/// Two handlers push into a ring with room for both while the render
+/// thread drains: nothing is dropped, and each entry is read exactly once.
+#[test]
+fn presented_ring_with_room_keeps_every_entry() {
+    loom::model(|| {
+        let ring = Arc::new(PresentedRing::new(2));
+        let second = {
+            let ring = Arc::clone(&ring);
+            thread::spawn(move || ring.push(reading(2)))
+        };
+        let render = {
+            let ring = Arc::clone(&ring);
+            thread::spawn(move || {
+                let mut reader = PresentedReader::new();
+                let ids = drain_whole(&ring, &mut reader);
+                (reader, ids)
+            })
+        };
+        ring.push(reading(1));
+        second.join().expect("second handler");
+        let (mut reader, mut ids) = render.join().expect("render thread");
+        ids.extend(drain_whole(&ring, &mut reader));
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(reader.dropped(), 0);
     });
 }
