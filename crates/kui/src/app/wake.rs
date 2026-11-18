@@ -537,8 +537,9 @@ impl WakeSlot {
         (WakeReason(before & CHANNEL_BITS), WakeReason(before))
     }
 
-    /// The pending reasons, without taking them (`testing`).
-    #[cfg(any(test, feature = "testing"))]
+    /// The pending reasons, without taking them (`testing`, and the
+    /// window task's park with `metrics`).
+    #[cfg(any(test, feature = "testing", feature = "metrics"))]
     pub fn pending(&self) -> WakeReason {
         WakeReason(self.reasons.pending())
     }

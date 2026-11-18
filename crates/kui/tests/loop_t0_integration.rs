@@ -3326,6 +3326,52 @@ fn a_parked_loop_woken_late_lands_in_its_summarys_bucket() {
     run.harness.shutdown();
 }
 
+/// A wait that returns at once did not park. A tick that lands during an
+/// iteration's work, beside an event's bit the batch left set, makes the
+/// next wait return without blocking: the next iteration takes it as busy
+/// time, never as a parked tick.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_tick_that_lands_before_the_wait_gives_no_parked_sample() {
+    let mut run = Manual::start(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let _animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    run.steps(16);
+    let timings = hub(&run);
+    let before = timings.link_lateness();
+    let vsync = run.base + run.period * run.next_tick;
+    run.next_tick += 1;
+    run.clock.set(vsync + Duration::from_micros(300));
+    let tick = LinkTick {
+        timestamp: vsync,
+        target: vsync + run.period,
+        period: run.period,
+        native_period: run.period,
+    };
+    let wake = Arc::clone(&run.wake);
+    run.harness.on_next_park(move || {
+        wake.signal(WakeReason::EVENT);
+        wake.tick(tick);
+    });
+    // One iteration to reach that park: a wake that carries no demand.
+    let parks = run.harness.probe().parks;
+    run.wake.signal(WakeReason::RECLAIM);
+    run.harness.wait_until(SETTLE, |state| {
+        state.parks > parks + 1 && state.parked && wake_slot_is_empty(&run.wake)
+    });
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(late.tick().samples(), 0, "{late:?}");
+    assert_eq!(late.timed().samples(), 0, "{late:?}");
+    assert_eq!(late.busy().samples(), 1, "{late:?}");
+    run.harness.shutdown();
+}
+
 /// The window task reports OS occlusion to its hub on the loop's clock,
 /// because an occluded window produces no frame that could (the canary's
 /// T3 fail-fast reads it).

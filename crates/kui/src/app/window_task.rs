@@ -839,8 +839,17 @@ impl WindowTask {
             }
             self.sync_link();
             self.before_park(now);
+            // Parked means the wait blocked: it returns at once on a bit
+            // set during this iteration's work (a tick, a deadline, an
+            // event's bit left set by the batch), whose wake is then busy
+            // time, not a parked wake. A bit set between this load and the
+            // park is a sub-microsecond window. Only the metrics read it.
+            #[cfg(feature = "metrics")]
+            let blocks = self.wake.pending().is_empty();
+            #[cfg(not(feature = "metrics"))]
+            let blocks = true;
             self.wake.wait();
-            woke = true;
+            woke = blocks;
         }
         self.link.stop();
         self.step.shutdown();

@@ -122,11 +122,15 @@ pub struct ProbeState {
     pub frames: Vec<ProducedFrame>,
 }
 
+/// Work a test runs on the loop's thread at its next park.
+type ParkHook = Box<dyn FnOnce() + Send>;
+
 /// The loop's report channel to a test.
 #[derive(Default)]
 pub struct LoopProbe {
     state: Mutex<ProbeState>,
     changed: Condvar,
+    on_next_park: Mutex<Option<ParkHook>>,
 }
 
 impl LoopProbe {
@@ -179,12 +183,24 @@ impl LoopProbe {
     }
 
     pub(crate) fn park(&self, pending_unarmed: bool) {
+        // Taken before the call: the hook may signal the loop's wake slot.
+        let hook = self.on_next_park.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut state = self.state.lock();
         state.parks += 1;
         state.parks_with_pending_unarmed += u64::from(pending_unarmed);
         state.parked = true;
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// Run `hook` on the loop's thread at its next park, after its
+    /// iteration's work and before its wait: what a signal that lands
+    /// there does to the next iteration.
+    pub fn on_next_park(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_next_park.lock() = Some(Box::new(hook));
     }
 
     /// A copy of the report.
@@ -615,6 +631,12 @@ impl LoopHarness {
     /// A copy of the loop's report.
     pub fn probe(&self) -> ProbeState {
         self.probe.snapshot()
+    }
+
+    /// Run `hook` on the loop's thread at its next park
+    /// ([`LoopProbe::on_next_park`]).
+    pub fn on_next_park(&self, hook: impl FnOnce() + Send + 'static) {
+        self.probe.on_next_park(hook);
     }
 
     /// Frames the presenter received once `done` holds, polled up to
