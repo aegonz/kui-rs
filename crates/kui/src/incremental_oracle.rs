@@ -48,8 +48,6 @@ use crate::render::{LayerTreeDiffer, Primitive, RecordedPrimitives};
 use crate::text::TextMeasurer;
 
 thread_local! {
-    static RECOMPUTE_ON_HIT: Cell<bool> = const { Cell::new(false) };
-    static BYPASS_CACHES: Cell<bool> = const { Cell::new(false) };
     static VISITS: VisitCells = const { VisitCells::new() };
     static RECORD_VISIT_IDS: Cell<bool> = const { Cell::new(false) };
     static VISIT_IDS: RefCell<VisitedIds> = RefCell::new(VisitedIds::default());
@@ -60,14 +58,14 @@ thread_local! {
 
 /// Turn the recompute-on-hit checks on or off for the calling thread.
 pub fn set_recompute_on_hit(on: bool) {
-    RECOMPUTE_ON_HIT.set(on);
+    kui_text::internal::oracle::set_recompute_on_hit(on);
 }
 
 /// Whether the recompute-on-hit checks are on for the calling thread.
 #[inline]
 #[must_use]
 pub fn recompute_on_hit() -> bool {
-    RECOMPUTE_ON_HIT.get()
+    kui_text::internal::oracle::recompute_on_hit()
 }
 
 /// Make every hooked cache miss on the calling thread: no entry is read.
@@ -77,14 +75,14 @@ pub fn recompute_on_hit() -> bool {
 /// the shared shaped-text cache (`text::shape_cached`), which is neither
 /// read nor written.
 pub fn set_bypass_caches(on: bool) {
-    BYPASS_CACHES.set(on);
+    kui_text::internal::oracle::set_bypass_caches(on);
 }
 
 /// Whether the hooked caches are bypassed on the calling thread.
 #[inline]
 #[must_use]
 pub fn bypass_caches() -> bool {
-    BYPASS_CACHES.get()
+    kui_text::internal::oracle::bypass_caches()
 }
 
 /// Bypasses the caches until dropped, then restores the previous setting. A
@@ -96,14 +94,14 @@ pub(crate) struct BypassScope {
 
 impl BypassScope {
     pub(crate) fn enter() -> Self {
-        let previous = BYPASS_CACHES.replace(true);
+        let previous = kui_text::internal::oracle::replace_bypass_caches(true);
         Self { previous }
     }
 }
 
 impl Drop for BypassScope {
     fn drop(&mut self) {
-        BYPASS_CACHES.set(self.previous);
+        kui_text::internal::oracle::set_bypass_caches(self.previous);
     }
 }
 
@@ -355,7 +353,6 @@ pub struct CheckedHits {
 
 struct CheckedCells {
     layout: Cell<u64>,
-    shape: Cell<u64>,
     memo: Cell<u64>,
     memo_dirty_inner: Cell<u64>,
     boundary_replay: Cell<u64>,
@@ -367,7 +364,6 @@ impl CheckedCells {
     const fn new() -> Self {
         Self {
             layout: Cell::new(0),
-            shape: Cell::new(0),
             memo: Cell::new(0),
             memo_dirty_inner: Cell::new(0),
             boundary_replay: Cell::new(0),
@@ -382,7 +378,7 @@ impl CheckedCells {
 pub fn checked_hits() -> CheckedHits {
     CHECKED.with(|cells| CheckedHits {
         layout: cells.layout.get(),
-        shape: cells.shape.get(),
+        shape: kui_text::internal::oracle::checked_shape(),
         memo: cells.memo.get(),
         memo_dirty_inner: cells.memo_dirty_inner.get(),
         boundary_replay: cells.boundary_replay.get(),
@@ -396,13 +392,13 @@ pub fn checked_hits() -> CheckedHits {
 pub fn reset_checked_hits() {
     CHECKED.with(|cells| {
         cells.layout.set(0);
-        cells.shape.set(0);
         cells.memo.set(0);
         cells.memo_dirty_inner.set(0);
         cells.boundary_replay.set(0);
         cells.boundary_replay_moved.set(0);
         cells.boundary_replay_clipped.set(0);
     });
+    kui_text::internal::oracle::reset_checked_shape();
     MEMO_DIRTY_INNER_IDS.with_borrow_mut(Vec::clear);
 }
 
@@ -420,7 +416,7 @@ pub(crate) fn count_checked_layout() {
 }
 
 pub(crate) fn count_checked_shape() {
-    CHECKED.with(|cells| bump(&cells.shape));
+    kui_text::internal::oracle::count_checked_shape();
 }
 
 /// Count one checked `Memo` skip on the `MemoElement` `id`. `dirty_inner`:

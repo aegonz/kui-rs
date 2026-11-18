@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use kui_frame::{FramePath, FramePathScope};
 pub use kui_text::FontMatchScans;
-pub(crate) use kui_text::internal::note_font_match_scan;
+#[cfg(test)]
+use kui_text::internal::note_font_match_scan;
 
 thread_local! {
     static THREAD_COMPILES: Cell<PipelineCompiles> = const { Cell::new(PipelineCompiles::ZERO) };

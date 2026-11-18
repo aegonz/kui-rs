@@ -20,7 +20,7 @@ use std::borrow::Cow;
 /// Whether `c` is a bidi class-B paragraph separator that cosmic-text
 /// keeps inside a line. `\n` and `\r` are class B as well, but cosmic-text
 /// splits lines at them itself.
-pub(crate) const fn is_unsplit_paragraph_separator(c: char) -> bool {
+pub const fn is_unsplit_paragraph_separator(c: char) -> bool {
     matches!(c, '\u{001C}'..='\u{001E}' | '\u{0085}' | '\u{2029}')
 }
 

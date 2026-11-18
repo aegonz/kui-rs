@@ -5,9 +5,11 @@
 //! its own work while other tests shape on other runner threads (a
 //! process-wide counter made `reactive_text.rs` flaky until `4ec01eca`).
 //! With `metrics`, the same events also sum per frame into
-//! `FrameMetrics::text`.
+//! `FRAME_TEXT_COUNTERS`, which kui reports as `FrameMetrics::text`.
 
 use std::cell::Cell;
+#[cfg(feature = "metrics")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::TextSystem;
@@ -54,11 +56,98 @@ impl TextCounters {
     }
 }
 
+/// The text counts kui's global `MetricsCollector` sums per frame
+/// (`FrameMetrics::text` and the shaped-text cache's hits and misses), under
+/// the `metrics` feature. The text engine bumps [`FRAME_TEXT_COUNTERS`]; the
+/// global collector resets and reads that same instance, and every other
+/// collector keeps one of its own.
+#[cfg(feature = "metrics")]
+#[derive(Debug, Default)]
+pub struct FrameTextCounters {
+    text_cache_hits: AtomicU64,
+    text_cache_misses: AtomicU64,
+    shape_invocations: AtomicU64,
+    text_lock_acquisitions: AtomicU64,
+}
+
+#[cfg(feature = "metrics")]
+impl FrameTextCounters {
+    /// All four counts at zero.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            text_cache_hits: AtomicU64::new(0),
+            text_cache_misses: AtomicU64::new(0),
+            shape_invocations: AtomicU64::new(0),
+            text_lock_acquisitions: AtomicU64::new(0),
+        }
+    }
+
+    /// Count one shaped-text cache hit.
+    #[inline]
+    pub fn inc_text_cache_hit(&self) {
+        self.text_cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one shaped-text cache miss.
+    #[inline]
+    pub fn inc_text_cache_miss(&self) {
+        self.text_cache_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one shape request (`TextBuffer::new`).
+    #[inline]
+    pub fn inc_shape_invocation(&self) {
+        self.shape_invocations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one acquisition of the shared `Mutex<TextSystem>`.
+    #[inline]
+    pub fn inc_text_lock_acquisition(&self) {
+        self.text_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Zero all four counts.
+    pub fn reset(&self) {
+        self.text_cache_hits.store(0, Ordering::Relaxed);
+        self.text_cache_misses.store(0, Ordering::Relaxed);
+        self.shape_invocations.store(0, Ordering::Relaxed);
+        self.text_lock_acquisitions.store(0, Ordering::Relaxed);
+    }
+
+    /// Shaped-text cache hits counted.
+    #[must_use]
+    pub fn text_cache_hits(&self) -> u64 {
+        self.text_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Shaped-text cache misses counted.
+    #[must_use]
+    pub fn text_cache_misses(&self) -> u64 {
+        self.text_cache_misses.load(Ordering::Relaxed)
+    }
+
+    /// Shape requests and text-lock acquisitions counted.
+    #[must_use]
+    pub fn text(&self) -> TextCounters {
+        TextCounters {
+            shape_invocations: self.shape_invocations.load(Ordering::Relaxed),
+            text_lock_acquisitions: self.text_lock_acquisitions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The counts the text engine bumps, which kui's global `MetricsCollector`
+/// reports.
+#[cfg(feature = "metrics")]
+pub static FRAME_TEXT_COUNTERS: FrameTextCounters = FrameTextCounters::new();
+
 /// Count one shape request on the calling thread. `TextBuffer::new` calls
 /// it; nothing else shapes.
 pub(crate) fn note_shape() {
     SHAPE_INVOCATIONS.with(|count| count.set(count.get() + 1));
-    crate::metrics::metrics().inc_shape_invocation();
+    #[cfg(feature = "metrics")]
+    FRAME_TEXT_COUNTERS.inc_shape_invocation();
 }
 
 /// Lock the shared text system, counting the acquisition. Every
@@ -71,9 +160,10 @@ pub(crate) fn note_shape() {
 /// other window rendering instead of cascading `PoisonError` panics (the
 /// audit's dev and test hygiene for GPU-17). Release builds abort on any
 /// panic, so this changes debug and test builds only.
-pub(crate) fn lock_text_system(system: &Mutex<TextSystem>) -> MutexGuard<'_, TextSystem> {
+pub fn lock_text_system(system: &Mutex<TextSystem>) -> MutexGuard<'_, TextSystem> {
     TEXT_LOCK_ACQUISITIONS.with(|count| count.set(count.get() + 1));
-    crate::metrics::metrics().inc_text_lock_acquisition();
+    #[cfg(feature = "metrics")]
+    FRAME_TEXT_COUNTERS.inc_text_lock_acquisition();
     system.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -82,8 +172,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::TextMeasurer;
     use crate::style::TextStyle;
-    use crate::text::TextMeasurer;
 
     fn counted(work: impl FnOnce()) -> TextCounters {
         let before = TextCounters::this_thread();
@@ -158,26 +248,6 @@ mod tests {
             .expect("the other thread measures");
         });
         assert_eq!(here, TextCounters::default());
-    }
-
-    #[test]
-    #[cfg(feature = "metrics")]
-    fn a_measure_miss_also_counts_into_the_frame_collector() {
-        // The frame collector is process-wide and other tests reset it, so a
-        // reading proves the bump only when no reset lands between its two
-        // reads. A few attempts find such a window; without the bump no
-        // attempt can see either count move.
-        let measurer = TextMeasurer::new();
-        let style = TextStyle::default();
-        let bumped = (0..64).any(|attempt| {
-            let before = crate::metrics::collect_metrics().text;
-            let content = format!("counters: frame collector {attempt}");
-            let _ = measurer.measure(&content, &style, None);
-            let after = crate::metrics::collect_metrics().text;
-            after.shape_invocations > before.shape_invocations
-                && after.text_lock_acquisitions > before.text_lock_acquisitions
-        });
-        assert!(bumped, "a measure miss feeds FrameMetrics::text");
     }
 
     #[test]

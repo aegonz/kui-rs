@@ -10,9 +10,9 @@ use cosmic_text::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::match_ledger::FontMatchLedger;
-use crate::layout::{Align, Align2, Rect, Size};
+use crate::ShapedTextCache;
 use crate::style::{FontStyle, FontWeight, TextOverflow, TextShaping, TextStyle};
-use crate::text::ShapedTextCache;
+use kui_types::{Align, Align2, Rect, Size};
 
 const ELLIPSIS: &str = "...";
 
@@ -207,7 +207,7 @@ impl TextBuffer {
         style: &TextStyle,
         max_width: Option<f32>,
     ) -> Self {
-        crate::text::note_shape();
+        crate::note_shape();
         let display_text = match max_width.filter(|width| width.is_finite()) {
             Some(width) if style.overflow == TextOverflow::Ellipsis && style.max_lines == 1 => {
                 ellipsize_single_line(font_system, text, style, width)
@@ -238,7 +238,7 @@ impl TextBuffer {
         let width = if style.max_lines == 1 {
             None
         } else {
-            crate::text::shaped_text_cache::shaping_max_width(style, max_width)
+            crate::shaped_text_cache::shaping_max_width(style, max_width)
         };
         let buffer = shape_buffer(font_system, &display_text, style, width);
 
@@ -391,7 +391,7 @@ fn shape_buffer(
     };
     // GPU-17: cosmic-text panics on a line holding bidi paragraphs of
     // different directions, and it splits lines at `\r` and `\n` only.
-    let text = crate::text::separators::guard_paragraph_separators(text, style.max_lines == 1);
+    let text = crate::separators::guard_paragraph_separators(text, style.max_lines == 1);
     buffer.set_text(&text, &attrs, shaping, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
@@ -546,7 +546,7 @@ fn measure_buffer(buffer: &Buffer, max_lines: u32, letter_spacing: f32) -> Size 
         // for why this must not read only the last glyph).
         if !run.glyphs.is_empty() {
             let tracking = letter_spacing
-                * crate::text::buffer_cache::cluster_count(run.glyphs).saturating_sub(1) as f32;
+                * crate::buffer_cache::cluster_count(run.glyphs).saturating_sub(1) as f32;
             let right_edge = run
                 .glyphs
                 .iter()
@@ -564,7 +564,7 @@ fn measure_buffer(buffer: &Buffer, max_lines: u32, letter_spacing: f32) -> Size 
 }
 
 fn caret_offsets_from_layout(text: &str, buffer: &Buffer) -> Vec<f32> {
-    use crate::text::separators::guarded_byte_index;
+    use crate::separators::guarded_byte_index;
 
     let grapheme_count = UnicodeSegmentation::graphemes(text, true).count();
     let mut offsets = Vec::with_capacity(grapheme_count + 1);
@@ -1290,14 +1290,14 @@ mod tests {
 
     /// The deterministic face kui-test bundles, so this test scans one face
     /// rather than the host's system fonts.
-    const TUFFY: &[u8] = include_bytes!("../../../kui-test/fonts/Tuffy.ttf");
+    const TUFFY: &[u8] = include_bytes!("../../kui-test/fonts/Tuffy.ttf");
 
     /// Shaping in a style the text system has not matched counts one
     /// scan; a font load clears cosmic's match cache, so the next shape in
     /// any style scans again.
     #[test]
     fn a_new_style_counts_one_scan_and_a_font_load_resets_it() {
-        use crate::metrics::counters::FontMatchScans;
+        use crate::FontMatchScans;
         let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
         let mut scans = |text: &str, style: &TextStyle| {
             let before = FontMatchScans::this_thread();
@@ -1320,7 +1320,7 @@ mod tests {
     /// cosmic matched the style again.
     #[test]
     fn a_font_load_that_finds_no_face_still_resets_the_match_cache() {
-        use crate::metrics::counters::FontMatchScans;
+        use crate::FontMatchScans;
         let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
         let style = TextStyle::default();
         let _ = system.create_buffer("first", &style, None);
@@ -1346,7 +1346,7 @@ mod tests {
     /// first buffer in another style matches two styles.
     #[test]
     fn every_buffer_matches_the_default_style_first() {
-        use crate::metrics::counters::FontMatchScans;
+        use crate::FontMatchScans;
         let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
         let mut scans = |text: &str, style: &TextStyle| {
             let before = FontMatchScans::this_thread();
@@ -1374,8 +1374,8 @@ mod tests {
     /// test alone.
     #[test]
     fn the_buffer_that_fills_cosmics_match_cache_scans_its_style_twice() {
-        use crate::metrics::counters::FontMatchScans;
-        use crate::text::match_ledger::COSMIC_MATCH_CACHE_LIMIT;
+        use crate::FontMatchScans;
+        use crate::match_ledger::COSMIC_MATCH_CACHE_LIMIT;
         let family = |index: usize| TextStyle {
             font_family: Some(format!("Family {index}")),
             ..TextStyle::default()
@@ -1410,9 +1410,7 @@ mod tests {
 #[cfg(test)]
 mod gpu17 {
     use super::*;
-    use crate::layout::Point;
-    use crate::render::TextPrimitive;
-    use crate::text::{ShapedText, TextMeasurer};
+    use crate::{ShapedText, TextMeasurer};
 
     const HEBREW: &str = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
     const ARABIC: &str = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}";
@@ -1493,19 +1491,6 @@ mod gpu17 {
                 assert!(last > first, "{input:?} at {max_width:?}: two lines");
                 assert!(metrics.size.width > 0.0, "{input:?} at {max_width:?}");
             }
-        }
-    }
-
-    #[test]
-    fn each_input_has_damage_bounds() {
-        let measurer = TextMeasurer::new();
-        for input in inputs() {
-            let text = TextPrimitive::new(input.as_str(), Point::new(4.0, 4.0));
-            let bounds = crate::damage::text_damage_bounds(&text, Some(&measurer));
-            assert!(
-                bounds.is_some_and(|bounds| bounds.height() > 0.0),
-                "{input:?}: {bounds:?}"
-            );
         }
     }
 

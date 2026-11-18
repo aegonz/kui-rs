@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use crate::layout::{Rect, Size};
+use crate::text::PhysicalGlyph as _;
 use crate::text::ShapedText;
 
 use super::super::tessellation::color_to_linear;
