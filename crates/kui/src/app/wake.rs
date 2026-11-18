@@ -164,6 +164,9 @@ impl WakeReason {
     }
 }
 
+/// [`WakeSlot::display_depth`]'s "no depth".
+const NO_DEPTH: i64 = i64::MIN;
+
 /// The bits [`WakeSlot::take`] leaves for [`WakeSlot::take_channels`].
 const CHANNEL_BITS: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0 | WakeReason::SHUTDOWN.0;
 
@@ -371,6 +374,12 @@ pub struct WakeSlot {
     /// The last deadline to come due, as one offset from `origin`.
     deadline: SeqWords<1>,
     presented: PresentedCell,
+    /// The newest exact presented time, from a drawable's reading.
+    presented_exact: PresentedCell,
+    /// The window's display depth in refreshes ([`NO_DEPTH`]: none yet).
+    display_depth: AtomicI64,
+    /// Bumped each time the window moves to another display.
+    display_generation: AtomicU64,
     render_cost_ns: AtomicU64,
     /// The render thread's last [`GpuCostSample`], encoded: 0 is
     /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
@@ -403,6 +412,9 @@ impl WakeSlot {
             link: SeqWords::new(),
             deadline: SeqWords::new(),
             presented: PresentedCell::new(),
+            presented_exact: PresentedCell::new(),
+            display_depth: AtomicI64::new(NO_DEPTH),
+            display_generation: AtomicU64::new(0),
             render_cost_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
             deferrals_suppressed: AtomicU64::new(0),
@@ -569,6 +581,48 @@ impl WakeSlot {
     /// returns `None`, and a later call returns that present.
     pub fn take_presented(&self) -> Option<Presented> {
         self.presented.take()
+    }
+
+    /// Store a frame's exact presented time, from its drawable's reading:
+    /// `presented.exact` is true and `presented.at` is when the frame
+    /// reached the glass. It comes one to three refreshes after the
+    /// commit-time feedback of [`Self::presented`], and does not replace
+    /// it. Like that store it raises no wake, takes no lock and keeps the
+    /// newest only; only the render thread may call it. Nothing consumes it
+    /// yet: the scheduler's decisions still read the commit-time feedback.
+    pub fn presented_exact(&self, presented: Presented) {
+        self.presented_exact.store(presented);
+    }
+
+    /// The newest exact presented time since the last call, if any. Only
+    /// the window task reads it; it never waits for the render thread.
+    pub fn take_presented_exact(&self) -> Option<Presented> {
+        self.presented_exact.take()
+    }
+
+    /// Store the window's display depth: the usual number of refreshes
+    /// between the one a frame aims at and the one that shows it, or `None`
+    /// before enough frames reported. Render thread only.
+    pub(crate) fn note_display_depth(&self, depth: Option<i64>) {
+        self.display_depth
+            .store(depth.unwrap_or(NO_DEPTH), Ordering::Relaxed);
+    }
+
+    /// The window's display depth, as the render thread last stored it.
+    pub fn display_depth(&self) -> Option<i64> {
+        let depth = self.display_depth.load(Ordering::Relaxed);
+        (depth != NO_DEPTH).then_some(depth)
+    }
+
+    /// The window moved to another display: the display depth the render
+    /// thread reads belongs to one display. Main thread.
+    pub(crate) fn note_display_changed(&self) {
+        self.display_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many times the window moved to another display.
+    pub(crate) fn display_generation(&self) -> u64 {
+        self.display_generation.load(Ordering::Relaxed)
     }
 
     /// How many times the render thread has stored presented feedback. A
@@ -794,6 +848,43 @@ mod tests {
         assert!(wake.pending().is_empty(), "it sets no reason");
         assert_eq!(wake.take_presented(), Some(presented));
         assert!(wake.take_presented().is_none(), "take_presented drains");
+    }
+
+    /// The exact presented time is its own store: it neither replaces nor
+    /// wakes for the commit-time feedback.
+    #[test]
+    fn an_exact_presented_time_is_stored_beside_the_commit_time_feedback() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        let commit = Presented {
+            frame_id: 4,
+            at,
+            exact: false,
+        };
+        let exact = Presented {
+            frame_id: 4,
+            at: at + Duration::from_millis(9),
+            exact: true,
+        };
+        wake.presented(commit);
+        wake.presented_exact(exact);
+        assert_eq!(wake.notifies.load(Ordering::Relaxed), 0, "no wake");
+        assert_eq!(wake.take_presented(), Some(commit));
+        assert_eq!(wake.take_presented_exact(), Some(exact));
+        assert_eq!(wake.take_presented_exact(), None, "delivered once");
+    }
+
+    #[test]
+    fn the_display_depth_and_generation_start_empty() {
+        let wake = WakeSlot::new();
+        assert_eq!(wake.display_depth(), None);
+        wake.note_display_depth(Some(2));
+        assert_eq!(wake.display_depth(), Some(2));
+        wake.note_display_depth(None);
+        assert_eq!(wake.display_depth(), None);
+        assert_eq!(wake.display_generation(), 0);
+        wake.note_display_changed();
+        assert_eq!(wake.display_generation(), 1);
     }
 
     #[test]

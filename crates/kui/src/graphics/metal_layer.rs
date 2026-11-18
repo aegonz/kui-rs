@@ -58,8 +58,6 @@ pub(crate) struct DrawableTap {
     last_acquired: AtomicU64,
 }
 
-// Only `metrics` builds give a window's layer a tap.
-#[cfg_attr(not(feature = "metrics"), allow(dead_code))]
 impl DrawableTap {
     /// A tap with an empty ring. Its only allocation.
     pub(crate) fn new() -> Arc<Self> {
@@ -110,8 +108,6 @@ pub(crate) struct DrawableBook {
     next: usize,
 }
 
-// Only `metrics` builds keep a book.
-#[cfg_attr(not(feature = "metrics"), allow(dead_code))]
 impl DrawableBook {
     pub(crate) const fn new() -> Self {
         Self {

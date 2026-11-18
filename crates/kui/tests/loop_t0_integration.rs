@@ -2532,6 +2532,10 @@ fn an_underclocked_link_keeps_the_native_render_budget() {
         presented[before].render_budget, budget,
         "the budget follows the native period: {presented:?}"
     );
+    // The display depth counts the display's refreshes, so the frame
+    // carries the native period too, and the refresh it aims at.
+    assert_eq!(presented[before].native_period, PERIOD);
+    assert!(presented[before].target.is_some_and(|target| target > at));
     run.harness.shutdown();
 }
 

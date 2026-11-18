@@ -442,6 +442,9 @@ impl FrameStep {
         snapshot.render_budget =
             kui_frame::StageBudgets::for_period(info.native_period, kui_frame::LATCH_RESERVE)
                 .render;
+        // What the frame's presented time is measured against.
+        snapshot.target = Some(info.target);
+        snapshot.native_period = info.native_period;
         // Render-thread surface and damage mutations ride the frame they
         // apply to, ordered against it with no separate channel.
         snapshot.pending_geometry = pending_geometry;

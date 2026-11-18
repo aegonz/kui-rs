@@ -171,14 +171,12 @@ pub struct SurfaceFrameOutcome {
     /// What this present's sentinel ring knew of the GPU's time (G-time).
     gpu_cost: GpuCostSample,
     /// The id of the drawable this frame was presented in, when the window's
-    /// layer reports presented times (`metrics`, macOS).
-    #[cfg(feature = "metrics")]
+    /// layer reports presented times (macOS).
     drawable_id: Option<u64>,
 }
 
 /// A drawable's presented reading, as the render thread drains it: the
 /// instant it reached the glass, or `None` when it reported no time.
-#[cfg(feature = "metrics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DrawablePresented {
     /// The drawable's id, as [`SurfaceFrameOutcome::drawable_id`] gives it.
@@ -208,7 +206,6 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
-            #[cfg(feature = "metrics")]
             drawable_id: None,
         }
     }
@@ -226,7 +223,6 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
-            #[cfg(feature = "metrics")]
             drawable_id: None,
         }
     }
@@ -272,7 +268,6 @@ impl SurfaceFrameOutcome {
     }
 
     /// This outcome with the drawable its frame was presented in.
-    #[cfg(feature = "metrics")]
     #[inline]
     pub(crate) const fn with_drawable(mut self, drawable_id: Option<u64>) -> Self {
         self.drawable_id = drawable_id;
@@ -281,8 +276,7 @@ impl SurfaceFrameOutcome {
 
     /// The id of the drawable a submitted frame was presented in, when the
     /// window's layer reports presented times: the key its reading comes
-    /// back under (`metrics`, macOS; `None` elsewhere and for a skip).
-    #[cfg(feature = "metrics")]
+    /// back under (macOS; `None` elsewhere and for a skip).
     #[inline]
     pub(crate) const fn drawable_id(self) -> Option<u64> {
         self.drawable_id
@@ -305,7 +299,6 @@ impl SurfaceFrameOutcome {
             stamps: RenderStageStamps::new(),
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
-            #[cfg(feature = "metrics")]
             drawable_id: None,
         }
     }
@@ -325,7 +318,6 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at,
             gpu_cost: GpuCostSample::Unmeasured,
-            #[cfg(feature = "metrics")]
             drawable_id: None,
         }
     }
@@ -347,7 +339,6 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
-            #[cfg(feature = "metrics")]
             drawable_id: None,
         }
     }
@@ -572,20 +563,20 @@ pub struct WindowSurface {
 
     /// What the window's layer shares with this thread: its drawables'
     /// presented times, and the id of the drawable each acquire returned.
-    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    #[cfg(target_os = "macos")]
     drawable_tap: Arc<super::metal_layer::DrawableTap>,
 
     /// Where this thread's reads of the tap's ring stand.
-    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    #[cfg(target_os = "macos")]
     presented_reader: kui_frame::PresentedReader,
 
     /// The drawable this thread holds, and the ones it dropped unpresented.
-    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    #[cfg(target_os = "macos")]
     drawable_book: super::metal_layer::DrawableBook,
 
     /// Converts the presented readings' host time to instants; resampled
     /// once a second, when a reading finds it stale.
-    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    #[cfg(target_os = "macos")]
     host_clock: kui_frame::vsync::macos::host_time::HostClock,
 
     /// Current configuration for the swap chain.
@@ -901,13 +892,11 @@ impl WindowSurface {
             .unwrap_or(cfg!(target_os = "macos") && low_latency);
 
         // On macOS the surface goes on the window's own Metal layer, which
-        // reports its drawables' presented times (metrics builds).
-        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        // reports its drawables' presented times, in every build.
+        #[cfg(target_os = "macos")]
         let drawable_tap = super::metal_layer::DrawableTap::new();
-        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        #[cfg(target_os = "macos")]
         let tap = Some(Arc::clone(&drawable_tap));
-        #[cfg(all(target_os = "macos", not(feature = "metrics")))]
-        let tap = None;
         #[cfg(target_os = "macos")]
         let surface = super::metal_layer::create_window_surface(&context.instance, &window, tap)
             .expect("Failed to create surface");
@@ -1026,13 +1015,13 @@ impl WindowSurface {
             surface,
             #[cfg(target_os = "macos")]
             _window: window,
-            #[cfg(all(target_os = "macos", feature = "metrics"))]
+            #[cfg(target_os = "macos")]
             drawable_tap,
-            #[cfg(all(target_os = "macos", feature = "metrics"))]
+            #[cfg(target_os = "macos")]
             presented_reader: kui_frame::PresentedReader::new(),
-            #[cfg(all(target_os = "macos", feature = "metrics"))]
+            #[cfg(target_os = "macos")]
             drawable_book: super::metal_layer::DrawableBook::new(),
-            #[cfg(all(target_os = "macos", feature = "metrics"))]
+            #[cfg(target_os = "macos")]
             host_clock: kui_frame::vsync::macos::host_time::HostClock::sample(),
             config,
             device: context.device.clone(),
@@ -1289,10 +1278,8 @@ impl WindowSurface {
         // Submit commands and present
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame);
-        let outcome = SurfaceFrameOutcome::submitted(RenderStageStamps::new());
-        #[cfg(feature = "metrics")]
-        let outcome = outcome.with_drawable(self.presented_drawable());
-        outcome
+        SurfaceFrameOutcome::submitted(RenderStageStamps::new())
+            .with_drawable(self.presented_drawable())
     }
 
     /// Renders primitives to the surface.
@@ -1590,18 +1577,18 @@ impl WindowSurface {
 
     /// Drop the held drawable, or the held acquire failure, without a
     /// present. The book remembers a dropped drawable: Metal reports it
-    /// too, with no time (`metrics`, macOS).
+    /// too, with no time (macOS).
     fn drop_acquired(&mut self) {
         self.acquired = None;
-        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        #[cfg(target_os = "macos")]
         self.drawable_book.discard();
     }
 
     /// Book the drawable an acquire just returned: the layer's last
-    /// acquire (`metrics`, macOS).
+    /// acquire (macOS).
     #[inline]
     fn note_acquired(&mut self) {
-        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        #[cfg(target_os = "macos")]
         self.drawable_book
             .acquired(self.drawable_tap.last_acquired());
     }
@@ -1641,7 +1628,6 @@ impl WindowSurface {
         let outcome = SurfaceFrameOutcome::submitted(stamps);
         let gpu_cost = self.gpu_completion.after_present(submitted_ns);
         self.renderer.finalize_frame();
-        #[cfg(feature = "metrics")]
         let outcome = outcome.with_drawable(self.presented_drawable());
         outcome.with_gpu_cost(gpu_cost)
     }
@@ -1830,7 +1816,6 @@ impl WindowSurface {
 
     /// The drawable the frame just presented was acquired in: the one the
     /// book holds. `None` off macOS.
-    #[cfg(feature = "metrics")]
     #[inline]
     fn presented_drawable(&mut self) -> Option<u64> {
         #[cfg(target_os = "macos")]
@@ -1843,7 +1828,6 @@ impl WindowSurface {
     /// `each`, in arrival order, and return how many the ring dropped
     /// unread meanwhile. Reads no clock, except to resample the host clock
     /// once a second; never allocates. Nothing arrives off macOS.
-    #[cfg(feature = "metrics")]
     pub(crate) fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) -> u64 {
         #[cfg(target_os = "macos")]
         {
@@ -2488,9 +2472,14 @@ mod tests {
         // a plain sum of their sizes leaves out.
         assert!(
             std::mem::size_of::<SurfaceFrameOutcome>()
-                <= std::mem::size_of::<(SurfaceFrameStatus, Option<Instant>, GpuCostSample)>(),
-            "without metrics an outcome carries only its status, the present-return instant \
-             and the GPU cost sample"
+                <= std::mem::size_of::<(
+                    SurfaceFrameStatus,
+                    Option<Instant>,
+                    GpuCostSample,
+                    Option<u64>,
+                )>(),
+            "without metrics an outcome carries only its status, the present-return instant, \
+             the GPU cost sample and the drawable it was presented in"
         );
     }
 
