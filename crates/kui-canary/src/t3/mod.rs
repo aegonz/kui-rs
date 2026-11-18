@@ -1,5 +1,6 @@
 //! T3: real kui-canary windows on the owner's Mac (owner-run: opens windows).
 
+pub mod display;
 pub mod frames;
 pub mod gaps;
 pub mod load;
