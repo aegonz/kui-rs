@@ -319,7 +319,6 @@ impl UnifiedRenderer {
             self.scratch_textures
                 .key(job.scratch_width, job.scratch_height, self.scratch_format);
         let scratch_a = self.scratch_textures.acquire(key);
-        let scratch_b = self.scratch_textures.acquire(key);
 
         let inner_uniforms = self.stage_blur_inner_uniforms(&scratch_a);
         self.render_blur_inner_subtree(encoder, &scratch_a, &inner_uniforms, job);
@@ -327,26 +326,32 @@ impl UnifiedRenderer {
 
         // Separable Gaussian: H pass (scratch_a → scratch_b), V pass
         // (scratch_b → scratch_a). scratch_b can then return to the pool
-        // since scratch_a holds the final blurred result.
+        // since scratch_a holds the final blurred result. Below half a
+        // pixel `fs_blur` returns its sample unchanged, so both passes
+        // would only copy scratch_a back onto itself: a compositing group
+        // (radius 0) composites scratch_a as filled.
         let texel_size = [
             1.0 / scratch_a.key.width as f32,
             1.0 / scratch_a.key.height as f32,
         ];
-        self.run_blur_pass(
-            encoder,
-            "kui_blur_h_pass",
-            &scratch_a,
-            &scratch_b,
-            &full_screen_blur_uniforms(texel_size, job.radius, 0.0),
-        );
-        self.run_blur_pass(
-            encoder,
-            "kui_blur_v_pass",
-            &scratch_b,
-            &scratch_a,
-            &full_screen_blur_uniforms(texel_size, job.radius, 1.0),
-        );
-        self.scratch_textures.release(scratch_b);
+        if job.radius >= 0.5 {
+            let scratch_b = self.scratch_textures.acquire(key);
+            self.run_blur_pass(
+                encoder,
+                "kui_blur_h_pass",
+                &scratch_a,
+                &scratch_b,
+                &full_screen_blur_uniforms(texel_size, job.radius, 0.0),
+            );
+            self.run_blur_pass(
+                encoder,
+                "kui_blur_v_pass",
+                &scratch_b,
+                &scratch_a,
+                &full_screen_blur_uniforms(texel_size, job.radius, 1.0),
+            );
+            self.scratch_textures.release(scratch_b);
+        }
 
         let composite_uniforms =
             build_blur_composite_uniforms(viewport, &scratch_a, job, texel_size);

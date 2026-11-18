@@ -436,7 +436,8 @@ fn a_full_frame_evaluates_each_effect_once() {
 
 /// A shader-effect group fills its source once and draws one composite
 /// through its shader, with no blur pass. A compositing group is a blur
-/// job of radius 0, so it runs both blur passes as a blur group does.
+/// job of radius 0, whose blur passes would only copy the source, so it
+/// runs none and composites the source itself.
 #[test]
 fn a_shader_effect_and_a_compositing_group_each_evaluate_once() {
     let Some(fixture) = gpu() else { return };
@@ -470,7 +471,7 @@ fn a_shader_effect_and_a_compositing_group_each_evaluate_once() {
         (
             "a compositing group",
             Primitive::compositing_group(vec![square(0, 0, Color::RED)]),
-            (1, 2, 1),
+            (1, 0, 1),
         ),
     ];
 
