@@ -1925,6 +1925,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-records"
+version = "0.32.1"
+dependencies = [
+ "bytemuck",
+ "kui-types",
+ "naga",
+]
+
+[[package]]
 name = "kui-table"
 version = "0.32.1"
 dependencies = [

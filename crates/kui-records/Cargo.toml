@@ -1,0 +1,22 @@
+[package]
+name = "kui-records"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's draw records in the GPU's layout, colour words, handles, property rows and the frame delta the app thread hands to the drawing thread"
+license.workspace = true
+repository.workspace = true
+keywords = ["gpu", "records", "rendering", "kui"]
+categories = ["gui", "rendering::data-formats"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+kui-types.workspace = true
+
+[dev-dependencies]
+# The layout test parses the crate's WGSL. Only the WGSL front end is needed.
+naga = { workspace = true, features = ["wgsl-in"] }

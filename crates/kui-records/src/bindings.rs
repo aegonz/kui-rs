@@ -1,0 +1,52 @@
+//! The window's one bind group: every binding number.
+//!
+//! The numbers are fixed now so that a later kind adds a binding rather
+//! than moving one. Shaders and the renderer both read them from here.
+//! Every storage binding is declared with `min_binding_size` equal to its
+//! element's size.
+
+/// The bind group every kind's pipeline uses.
+pub const GROUP: u32 = 0;
+/// Frame globals (a uniform of at most 256 bytes).
+pub const GLOBALS: u32 = 0;
+/// Resolved rows ([`crate::RowResolved`]).
+pub const ROWS: u32 = 1;
+/// The palette ([`crate::PaletteEntry`]).
+pub const PALETTE: u32 = 2;
+/// The quad slab ([`crate::QuadRec`]).
+pub const QUADS: u32 = 3;
+/// The line slab ([`crate::LineRec`]).
+pub const LINES: u32 = 4;
+/// The dash table.
+pub const DASHES: u32 = 5;
+/// The glyph slab ([`crate::GlyphRec`]).
+pub const GLYPHS: u32 = 6;
+/// The sprite and image slab ([`crate::SpriteRec`], [`crate::ImageRec`]).
+pub const SPRITES_IMAGES: u32 = 7;
+/// The slot table (atlas, sprite and image slots).
+pub const SLOTS: u32 = 8;
+/// Series-draw descriptors ([`crate::SeriesDrawRec`]).
+pub const SERIES_DRAWS: u32 = 9;
+/// Series bars.
+pub const SERIES_BARS: u32 = 10;
+/// Series points.
+pub const SERIES_POINTS: u32 = 11;
+/// Series level-of-detail data.
+pub const SERIES_LOD: u32 = 12;
+/// Effect parameters ([`crate::EffectRec::params`] indexes it).
+pub const EFFECT_PARAMS: u32 = 13;
+/// The clip table (rect and rounded-rect clips), indexed by the resolved
+/// row's `clip`.
+pub const CLIPS: u32 = 14;
+/// The order ring: `u32` record indices written each frame by the drawing
+/// thread, read by every kind's `vs_ordered` entry point.
+pub const ORDER: u32 = 15;
+/// The first texture or sampler binding (mask atlas array, RGBA array,
+/// images, a sampler).
+pub const FIRST_TEXTURE: u32 = 16;
+
+/// The vertex entry point that reads `slab[order[instance_index]]`.
+pub const VS_ORDERED: &str = "vs_ordered";
+/// The vertex entry point that reads `slab[instance_index]`, for big
+/// contiguous runs.
+pub const VS_DIRECT: &str = "vs_direct";

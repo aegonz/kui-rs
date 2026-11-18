@@ -18,6 +18,7 @@ kui-coordination = { path = "crates/kui-coordination" }
 kui-dashboard = { path = "crates/kui-dashboard" }
 kui-frame = { path = "crates/kui-frame" }
 kui-macros = { path = "crates/kui-macros" }
+kui-records = { path = "crates/kui-records" }
 kui-test = { path = "crates/kui-test" }
 kui-text = { path = "crates/kui-text" }
 kui-types = { path = "crates/kui-types" }
@@ -29,6 +30,8 @@ accesskit_consumer = "0.39"
 image = { version = "0.25", default-features = false, features = ["png"] }
 arboard = { version = "3", features = ["image-data"] }
 wgpu = "30"
+# kui-records' layout test parses its WGSL with the naga that wgpu 30 uses.
+naga = "=30.0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util"] }
 tokio-util = "0.7"
 pollster = "0.4"
