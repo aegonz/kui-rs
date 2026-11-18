@@ -488,26 +488,7 @@ impl AppHandler {
 
         self.record_window_open(session_id, id, window.as_ref());
         self.maybe_start_devtools(&mut task);
-        if let Some(entry) = self.windows.get_mut(id) {
-            entry.first_present = task.first_present_release();
-            #[cfg(feature = "metrics")]
-            {
-                entry.timings = Some(task.timings());
-            }
-        }
-        #[cfg(feature = "metrics")]
-        let timings = task.timings();
-        // The UI thread builds the first frame at once (the scheduler starts
-        // with geometry pending, so no redraw request is needed); the window
-        // is shown while it does. Its render thread takes the drawable only
-        // when the system reports the window visible (`handle_occluded`).
-        self.spawn_window_task(task, id);
-        Self::show_window(
-            window.as_ref(),
-            options.focus_on_open,
-            #[cfg(feature = "metrics")]
-            &timings,
-        );
+        self.start_and_show(task, id, window.as_ref(), options.focus_on_open);
 
         let _ = self
             .channels
@@ -686,6 +667,32 @@ impl AppHandler {
             store.update_presentation(session_id, Self::presentation_for_window(window));
         }
         self.notify_session_observer();
+    }
+
+    /// Hand the window's first-present release (and, with metrics, its
+    /// timings) to its entry, start its task and show it.
+    ///
+    /// The UI thread builds the first frame at once (the scheduler starts
+    /// with geometry pending, so no redraw request is needed); the window is
+    /// shown while it does. Its render thread takes the drawable only when
+    /// the system reports the window visible (`handle_occluded`).
+    fn start_and_show(&mut self, task: WindowTask, id: WindowId, window: &Window, focus: bool) {
+        if let Some(entry) = self.windows.get_mut(id) {
+            entry.first_present = task.first_present_release();
+            #[cfg(feature = "metrics")]
+            {
+                entry.timings = Some(task.timings());
+            }
+        }
+        #[cfg(feature = "metrics")]
+        let timings = task.timings();
+        self.spawn_window_task(task, id);
+        Self::show_window(
+            window,
+            focus,
+            #[cfg(feature = "metrics")]
+            &timings,
+        );
     }
 
     /// Run the window's frame loop on a UI thread of its own (MOD-01):
