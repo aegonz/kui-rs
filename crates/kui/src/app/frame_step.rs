@@ -1569,7 +1569,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn a_record_carries_the_frame_kind_input_full_damage_and_reconcile_bits() {
-        use kui_frame::timings::{FrameClass, FrameTimings};
+        use kui_frame::timings::{FrameClass, FrameGroup, FrameTimings};
         use kui_frame::{Decision, FrameKind, LATCH_RESERVE, ManualClock, SlotIndex, TickArrival};
 
         use super::super::wake::WakeSlot;
@@ -1636,9 +1636,10 @@ mod tests {
                 .with(FrameClass::INPUT)
                 .with(FrameClass::FULL_DAMAGE)
         );
+        assert_eq!(input.class.group(), FrameGroup::FullDamage);
         assert!(
-            input.class.is_paint_only(),
-            "a full redraw is still paint-only"
+            !input.class.is_paint_only(),
+            "a full redraw is not paint-only"
         );
 
         // An environment change reconciles the whole tree.
@@ -1656,7 +1657,7 @@ mod tests {
             reconciled.class
         );
         assert!(!reconciled.class.contains(FrameClass::INPUT));
-        assert!(!reconciled.class.is_paint_only());
+        assert_eq!(reconciled.class.group(), FrameGroup::Reconciled);
     }
 
     /// A record keeps the u the step hands the estimator: the step's clock

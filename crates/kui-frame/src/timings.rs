@@ -309,12 +309,37 @@ impl FrameClass {
         self.0
     }
 
-    /// A frame that only repainted: its rebuild ran no reconcile and
-    /// changed nothing, and its layout pass did not run. It may still have
-    /// redrawn the whole frame ([`Self::FULL_DAMAGE`]).
-    pub const fn is_paint_only(self) -> bool {
-        self.0 & (Self::REBUILT.0 | Self::RECONCILED.0 | Self::LAID_OUT.0) == 0
+    /// The group of frames whose costs this one's predicts, the one split
+    /// every reader uses: a frame that reconciled, changed the tree or
+    /// laid out is [`FrameGroup::Reconciled`]; of the rest, one that
+    /// forced a full redraw is [`FrameGroup::FullDamage`], and the others
+    /// are [`FrameGroup::PaintOnly`].
+    pub const fn group(self) -> FrameGroup {
+        if self.0 & (Self::REBUILT.0 | Self::RECONCILED.0 | Self::LAID_OUT.0) != 0 {
+            FrameGroup::Reconciled
+        } else if self.0 & Self::FULL_DAMAGE.0 != 0 {
+            FrameGroup::FullDamage
+        } else {
+            FrameGroup::PaintOnly
+        }
     }
+
+    /// A frame that only repainted its damage: [`FrameGroup::PaintOnly`].
+    pub const fn is_paint_only(self) -> bool {
+        matches!(self.group(), FrameGroup::PaintOnly)
+    }
+}
+
+/// The three groups [`FrameClass::group`] splits frames into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum FrameGroup {
+    /// It repainted its damage only: no reconcile, no tree change, no
+    /// layout, no full redraw.
+    PaintOnly,
+    /// It reconciled, changed the tree or an overlay, or laid out.
+    Reconciled,
+    /// It did none of that but redrew the whole frame.
+    FullDamage,
 }
 
 /// One frame's stage stamps, consumed input and outcome.
@@ -565,6 +590,20 @@ mod tests {
         assert!(!rebuild.is_paint_only());
         assert!(!FrameClass::LAID_OUT.is_paint_only());
         assert_eq!(rebuild.bits(), 1 | 1 << 2 | 1 << 3 | 1 << 4);
+    }
+
+    #[test]
+    fn one_function_splits_frames_into_three_groups() {
+        let full = FrameClass::PAINT.with(FrameClass::FULL_DAMAGE);
+        assert_eq!(FrameClass::PAINT.group(), FrameGroup::PaintOnly);
+        assert_eq!(full.group(), FrameGroup::FullDamage);
+        assert!(!full.is_paint_only(), "a full redraw is not paint-only");
+        assert_eq!(
+            full.with(FrameClass::LAID_OUT).group(),
+            FrameGroup::Reconciled
+        );
+        assert_eq!(FrameClass::RECONCILED.group(), FrameGroup::Reconciled);
+        assert_eq!(FrameClass::REBUILT.group(), FrameGroup::Reconciled);
     }
 
     #[test]
