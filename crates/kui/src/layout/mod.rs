@@ -40,6 +40,7 @@ mod box_constraints;
 mod breakpoint;
 mod constraints;
 mod flex;
+mod overflow_sink;
 pub(crate) mod owner;
 mod size_class;
 mod transform;
@@ -57,11 +58,11 @@ pub use constraints::{Axis, Flexibility, SizeConstraint};
 pub use flex::{
     AlignContent, AlignItems, FlexDirection, FlexItemStyle, FlexWrap, JustifyContent, Length,
 };
-pub(crate) use kui_types::internal::record_overflow;
 pub use kui_types::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
-pub use kui_types::{
-    LayoutOverflowEvent, OverflowSinkGuard, drain_layout_overflows, install_overflow_sink,
-    peek_layout_overflow_count,
+pub(crate) use overflow_sink::record_overflow;
+pub use overflow_sink::{
+    CheckLocalBounds, LayoutOverflowEvent, OverflowSinkGuard, drain_layout_overflows,
+    install_overflow_sink, peek_layout_overflow_count,
 };
 pub use owner::LayoutOwner;
 pub use size_class::{SizeClass, SizeClassAware};

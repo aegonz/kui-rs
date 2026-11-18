@@ -35,7 +35,7 @@ use crate::component::traits::{
 use crate::environment::KuiControlTheme;
 use crate::input::{Key, KeyboardEvent, MouseButton, NamedKey};
 use crate::interaction::{ElementId, FocusBehavior};
-use crate::layout::{Align2, BoxConstraints, Rect, Size};
+use crate::layout::{Align2, BoxConstraints, CheckLocalBounds as _, Rect, Size};
 use crate::render::{BoxStyle, RenderContext};
 use crate::style::{Color, TextStyle};
 

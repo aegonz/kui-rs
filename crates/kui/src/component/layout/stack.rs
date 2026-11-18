@@ -9,8 +9,8 @@ use crate::component::traits::{
 };
 use crate::interaction::ElementId;
 use crate::layout::{
-    Axis, BoxConstraints, FlexDirection, FlexItemStyle, HorizontalAlignment, Point, Rect, Size,
-    SizeConstraint, Transform2D, VerticalAlignment, ViewDimensions,
+    Axis, BoxConstraints, CheckLocalBounds as _, FlexDirection, FlexItemStyle, HorizontalAlignment,
+    Point, Rect, Size, SizeConstraint, Transform2D, VerticalAlignment, ViewDimensions,
 };
 use crate::lifecycle::LifecycleContext;
 #[cfg(test)]
@@ -40,8 +40,7 @@ pub enum StackOverflowBehavior {
     ///
     /// This is the historical kui behavior and remains the default.
     /// Overflow is reported via the
-    /// [`kui_types::overflow_sink`] sink and surfaces in
-    /// `tracing::warn!` logs.
+    /// [`overflow sink`](crate::layout::install_overflow_sink).
     #[default]
     Visible,
     /// Proportionally shrink non-flexible children when their natural sum

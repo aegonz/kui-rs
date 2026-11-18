@@ -32,7 +32,9 @@ use crate::component::traits::{
     Element, EventContext, EventHandler, EventOutcome, InputEvent, Lifecycle, View,
 };
 use crate::interaction::ElementId;
-use crate::layout::{BoxConstraints, EdgeInsets, Point, Rect, Size, Transform2D};
+use crate::layout::{
+    BoxConstraints, CheckLocalBounds as _, EdgeInsets, Point, Rect, Size, Transform2D,
+};
 use crate::lifecycle::LifecycleContext;
 use crate::reconciler::Reconciler;
 use crate::render::RenderContext;
