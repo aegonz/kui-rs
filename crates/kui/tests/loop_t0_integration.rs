@@ -3294,7 +3294,11 @@ fn a_parked_loop_woken_late_lands_in_its_summarys_bucket() {
     assert_eq!(late.timed().samples(), 0, "{late:?}");
     assert_eq!(late.busy().samples(), 0, "{late:?}");
     assert_eq!(
-        (late.coalesced(), late.undelivered(), late.after_sample()),
+        (
+            late.coalesced(),
+            late.undelivered(),
+            late.landed_while_busy()
+        ),
         (0, 0, 0)
     );
     run.harness.shutdown();
@@ -3369,6 +3373,41 @@ fn a_tick_that_lands_before_the_wait_gives_no_parked_sample() {
     assert_eq!(late.tick().samples(), 0, "{late:?}");
     assert_eq!(late.timed().samples(), 0, "{late:?}");
     assert_eq!(late.busy().samples(), 1, "{late:?}");
+    run.harness.shutdown();
+}
+
+/// A deadline that fires between an iteration's clock sample and its take
+/// landed while the loop was working: it counts as landed while busy, not
+/// as a timed wake of zero.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_deadline_that_fires_after_the_clock_sample_is_no_timed_wake() {
+    let mut run = Manual::start(Box::new(empty));
+    run.warm_stage_costs();
+    run.steps(8);
+    let timings = hub(&run);
+    let parks = run.harness.probe().parks;
+    run.harness.scheduler().request_frame(Lane::Paint);
+    run.parked_after(parks);
+    let at = run
+        .link
+        .lock()
+        .armed
+        .expect("the loop armed L(k) on its link");
+    let before = timings.link_lateness();
+    // The next iteration samples the clock 100 µs before L(k), and L(k)
+    // fires just after that sample.
+    run.clock.set(at - Duration::from_micros(100));
+    let wake = Arc::clone(&run.wake);
+    run.harness.on_next_iteration(move || wake.deadline(at));
+    let parks = run.harness.probe().parks;
+    run.wake.signal(WakeReason::RECLAIM);
+    run.harness.wait_until(SETTLE, |state| {
+        state.parks > parks && state.parked && wake_slot_is_empty(&run.wake)
+    });
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(late.timed().samples(), 0, "{late:?}");
+    assert_eq!(late.landed_while_busy(), 1, "{late:?}");
     run.harness.shutdown();
 }
 

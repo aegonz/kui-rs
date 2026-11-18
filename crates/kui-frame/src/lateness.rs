@@ -18,9 +18,10 @@
 //!   untaken tick's V(k). It is a diagnostic: it measures the loop's work,
 //!   not its wake.
 //!
-//! A tick that landed after the iteration's clock sample gives no sample,
-//! since the sample precedes it: it counts in
-//! [`LinkLateness::after_sample`]. Between two taken ticks the link's
+//! A tick or deadline that landed after the iteration's clock sample, while
+//! the loop was working (an event batch, mostly), gives no sample, since
+//! the sample precedes it: it counts in [`LinkLateness::landed_while_busy`],
+//! the stalls `busy` cannot time. Read the two together. Between two taken ticks the link's
 //! delivery count tells ticks the link delivered that a newer one
 //! overwrote before the loop took it ([`LinkLateness::coalesced`]) from
 //! refreshes the link never delivered ([`LinkLateness::undelivered`]):
@@ -238,7 +239,8 @@ pub enum TickTaken {
     Parked,
     /// The loop was running, and the tick had landed at its clock sample.
     Busy,
-    /// The tick landed after the clock sample: no sample.
+    /// The tick landed after the clock sample, while the loop was working:
+    /// no sample, counted in [`LinkLateness::landed_while_busy`].
     AfterSample,
 }
 
@@ -251,7 +253,7 @@ pub struct LinkLateness {
     busy: LatenessHistogram,
     coalesced: u64,
     undelivered: u64,
-    after_sample: u64,
+    landed_while_busy: u64,
     tick_arrival: TickArrival,
 }
 
@@ -266,7 +268,7 @@ impl LinkLateness {
         busy: LatenessHistogram,
         coalesced: u64,
         undelivered: u64,
-        after_sample: u64,
+        landed_while_busy: u64,
         tick_arrival: TickArrival,
     ) -> Self {
         Self {
@@ -275,7 +277,7 @@ impl LinkLateness {
             busy,
             coalesced,
             undelivered,
-            after_sample,
+            landed_while_busy,
             tick_arrival,
         }
     }
@@ -324,10 +326,13 @@ impl LinkLateness {
         self.undelivered
     }
 
-    /// Ticks that landed after the iteration's clock sample: no sample.
+    /// Ticks and deadlines that landed after an iteration's clock sample,
+    /// while the loop was working: no sample. These are stalls the `busy`
+    /// histogram cannot time (an event batch's, mostly); read them beside
+    /// it.
     #[must_use]
-    pub const fn after_sample(&self) -> u64 {
-        self.after_sample
+    pub const fn landed_while_busy(&self) -> u64 {
+        self.landed_while_busy
     }
 
     /// When the window's link calls back after V(k): what the `tick`
@@ -347,7 +352,9 @@ impl LinkLateness {
             busy: self.busy.since(&earlier.busy),
             coalesced: self.coalesced.saturating_sub(earlier.coalesced),
             undelivered: self.undelivered.saturating_sub(earlier.undelivered),
-            after_sample: self.after_sample.saturating_sub(earlier.after_sample),
+            landed_while_busy: self
+                .landed_while_busy
+                .saturating_sub(earlier.landed_while_busy),
             tick_arrival: self.tick_arrival,
         }
     }
@@ -426,7 +433,7 @@ impl LinkLatenessTracker {
             TickTaken::Parked => LatenessSummary::Tick,
             TickTaken::Busy => LatenessSummary::Busy,
             TickTaken::AfterSample => {
-                self.summary.after_sample = self.summary.after_sample.saturating_add(1);
+                self.summary.landed_while_busy = self.summary.landed_while_busy.saturating_add(1);
                 return None;
             }
         };
@@ -439,9 +446,21 @@ impl LinkLatenessTracker {
     }
 
     /// The parked loop woke for its deadline `at`, at its clock sample
-    /// `now`.
-    pub fn on_deadline(&mut self, at: Instant, now: Instant) -> LatenessChange {
-        self.record(LatenessSummary::Timed, now.saturating_duration_since(at))
+    /// `now`. A deadline later than the sample landed while the loop was
+    /// working: it is counted in [`LinkLateness::landed_while_busy`], not
+    /// recorded as a timed wake of zero.
+    pub fn on_deadline(&mut self, at: Instant, now: Instant) -> Option<LatenessChange> {
+        if at > now {
+            self.on_landed_while_busy();
+            return None;
+        }
+        Some(self.record(LatenessSummary::Timed, now - at))
+    }
+
+    /// A deadline landed after the iteration's clock sample, while the
+    /// loop was working.
+    pub const fn on_landed_while_busy(&mut self) {
+        self.summary.landed_while_busy = self.summary.landed_while_busy.saturating_add(1);
     }
 
     fn record(&mut self, summary: LatenessSummary, late: Duration) -> LatenessChange {
@@ -572,7 +591,7 @@ mod tests {
         // A tick that landed after the sample gives no sample.
         let none = tracker.on_tick(&tick_at(v0 + T * 41), 6, TickTaken::AfterSample, v0);
         assert_eq!(none, None);
-        assert_eq!(tracker.summary().after_sample(), 1);
+        assert_eq!(tracker.summary().landed_while_busy(), 1);
         assert_eq!(tracker.summary().tick().samples(), 3);
     }
 
@@ -580,10 +599,14 @@ mod tests {
     fn a_deadline_lands_in_the_timed_histogram() {
         let at = Instant::now();
         let mut tracker = LinkLatenessTracker::default();
-        let change = tracker.on_deadline(at, at + us(300));
+        let change = tracker.on_deadline(at, at + us(300)).expect("a sample");
         assert_eq!(change.summary, LatenessSummary::Timed);
         assert_eq!(change.bucket, 11);
         assert_eq!(tracker.summary().timed().buckets()[11], 1);
         assert_eq!(tracker.summary().tick().samples(), 0);
+        // A deadline later than the sample landed while the loop worked.
+        assert_eq!(tracker.on_deadline(at + us(10), at), None);
+        assert_eq!(tracker.summary().timed().samples(), 1);
+        assert_eq!(tracker.summary().landed_while_busy(), 1);
     }
 }

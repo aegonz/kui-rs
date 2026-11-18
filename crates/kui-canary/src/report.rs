@@ -188,9 +188,11 @@ pub struct LinkLatenessSection {
     pub coalesced: u64,
     /// Refreshes the link never delivered: its own skips.
     pub undelivered: u64,
-    /// Ticks that landed after the iteration's clock sample, which gave no
-    /// sample.
-    pub after_sample: u64,
+    /// Ticks and deadlines that landed after an iteration's clock sample,
+    /// while the loop was working (an event batch, mostly): stalls the
+    /// `busy` summary cannot time, since no sample follows them. Read it
+    /// beside `busy`.
+    pub landed_while_busy: u64,
 }
 
 /// A link's tick arrival kind (`kui_frame::TickArrival`).
