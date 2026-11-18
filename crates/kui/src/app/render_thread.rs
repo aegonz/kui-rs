@@ -820,8 +820,13 @@ impl PresentedTimes {
             ..
         } = self;
         let dropped = presenter.drain_presented(|reading| {
+            if reading.discarded {
+                // Dropped by the surface without a present: never noted.
+                sink.note_presented_discarded();
+                return;
+            }
             let Some(pending) = join.take(reading.drawable_id) else {
-                // A drawable discarded unpresented, or a frame given up.
+                // A presented drawable with no frame: given up, or a bug.
                 sink.note_presented_unmatched();
                 return;
             };
@@ -833,7 +838,8 @@ impl PresentedTimes {
                 .ring()
                 .amend_presented(pending.frame_id, drawable_reading)
             {
-                sink.note_presented_unmatched();
+                // The record left the amend search before its reading came.
+                sink.note_presented_amend_missed();
             }
             if let DrawableReading::Presented(presented_ns) = drawable_reading
                 && pending.frame_id > *reset_at_frame
@@ -4417,6 +4423,8 @@ mod tests {
         At { after: usize, offset_ns: u64 },
         /// `after` drains after the present, with no time (presentedTime 0).
         NoTime { after: usize },
+        /// On the first drain after frame `frame` was presented.
+        AfterFrame { frame: u64, offset_ns: u64 },
         /// Never.
         Never,
     }
@@ -4432,6 +4440,12 @@ mod tests {
         in_flight: Vec<(usize, u64, Option<Instant>)>,
         /// Readings for drawables no frame was presented in, sent once.
         strays: Vec<u64>,
+        /// Readings for drawables the surface dropped unpresented, sent once.
+        discards: Vec<u64>,
+        /// Readings waiting for a frame: the frame, drawable, instant.
+        after_frame: Vec<(u64, u64, Instant)>,
+        /// From this frame on, frames are skipped (nothing presented).
+        skip_from: Option<u64>,
         /// Readings the ring dropped, reported once.
         dropped: u64,
         /// From this frame on, the surface runs Immediate.
@@ -4450,6 +4464,9 @@ mod tests {
                 arrival,
                 in_flight: Vec::new(),
                 strays: Vec::new(),
+                discards: Vec::new(),
+                after_frame: Vec::new(),
+                skip_from: None,
                 dropped: 0,
                 immediate_from: None,
                 last_frame: 0,
@@ -4466,6 +4483,13 @@ mod tests {
             let frame_id = snapshot.frame_id;
             let target = kui_frame::timings::instant_from_stamp_ns(snapshot.timings.link_target)
                 .expect("the frame has a target");
+            self.last_frame = frame_id;
+            if self.skip_from.is_some_and(|from| frame_id >= from) {
+                if let Some(tx) = &self.consumed_tx {
+                    tx.send(frame_id).expect("test receiver alive");
+                }
+                return SurfaceFrameOutcome::skipped(SlotOutcome::IdenticalComposite);
+            }
             match (self.arrival)(frame_id) {
                 Arrival::At { after, offset_ns } => self.in_flight.push((
                     after,
@@ -4473,9 +4497,13 @@ mod tests {
                     Some(target + Duration::from_nanos(offset_ns)),
                 )),
                 Arrival::NoTime { after } => self.in_flight.push((after, 100 + frame_id, None)),
+                Arrival::AfterFrame { frame, offset_ns } => self.after_frame.push((
+                    frame,
+                    100 + frame_id,
+                    target + Duration::from_nanos(offset_ns),
+                )),
                 Arrival::Never => {}
             }
-            self.last_frame = frame_id;
             if let Some(tx) = &self.consumed_tx {
                 tx.send(frame_id).expect("test receiver alive");
             }
@@ -4499,6 +4527,30 @@ mod tests {
                 each(crate::graphics::DrawablePresented {
                     drawable_id,
                     at: Some(Instant::now()),
+                    discarded: false,
+                });
+            }
+            for drawable_id in self.discards.drain(..) {
+                each(crate::graphics::DrawablePresented {
+                    drawable_id,
+                    at: None,
+                    discarded: true,
+                });
+            }
+            let last_frame = self.last_frame;
+            let mut ready = Vec::new();
+            self.after_frame.retain(|(frame, drawable_id, at)| {
+                let due = last_frame >= *frame;
+                if due {
+                    ready.push((*drawable_id, *at));
+                }
+                !due
+            });
+            for (drawable_id, at) in ready {
+                each(crate::graphics::DrawablePresented {
+                    drawable_id,
+                    at: Some(at),
+                    discarded: false,
                 });
             }
             // Readings due now arrive newest first: the join must not
@@ -4512,7 +4564,11 @@ mod tests {
                 *after > 0
             });
             for (drawable_id, at) in due.into_iter().rev() {
-                each(crate::graphics::DrawablePresented { drawable_id, at });
+                each(crate::graphics::DrawablePresented {
+                    drawable_id,
+                    at,
+                    discarded: false,
+                });
             }
             std::mem::take(&mut self.dropped)
         }
@@ -4700,6 +4756,61 @@ mod tests {
             PresentedSource::PresentCallLowerBound,
             "a frame whose reading never came keeps its bound"
         );
+    }
+
+    /// A drawable the surface dropped without a present still reports, with
+    /// no time; it is counted as a discard, not as a failed join.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_reading_from_a_dropped_drawable_counts_as_a_discard() {
+        let timings = observed_timings();
+        let mut presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 1_000_000,
+            },
+            &timings,
+        );
+        presenter.discards = vec![41, 42];
+        present_frames(presenter, 1, |_| {});
+        let counters = timings.presented_counters();
+        assert_eq!(counters.discarded, 2);
+        assert_eq!(counters.unmatched, 0, "a discard is not a failed join");
+        assert_eq!(
+            records(&timings)[0].presented_source,
+            kui_frame::timings::PresentedSource::DrawablePresentedTime,
+            "the presented frame still gets its own reading"
+        );
+    }
+
+    /// A reading for a frame whose record is past the amend search is
+    /// counted on its own.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_reading_past_the_record_search_counts_as_amend_missed() {
+        let timings = observed_timings();
+        const FRAMES: u64 = crate::metrics::GPU_AMEND_SCAN as u64 + 3;
+        let frames = FRAMES;
+        let mut presenter = ReadingPresenter::new(
+            |frame_id| {
+                if frame_id == 1 {
+                    Arrival::AfterFrame {
+                        frame: FRAMES,
+                        offset_ns: 0,
+                    }
+                } else {
+                    Arrival::Never
+                }
+            },
+            &timings,
+        );
+        // Every later frame commits a skipped record, so frame 1's record
+        // leaves the search while its drawable is still remembered.
+        presenter.skip_from = Some(2);
+        present_frames(presenter, frames, |_| {});
+        let counters = timings.presented_counters();
+        assert_eq!(counters.amend_missed, 1);
+        assert_eq!(counters.unmatched, 0);
     }
 
     #[test]

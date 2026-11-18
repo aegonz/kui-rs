@@ -167,8 +167,13 @@ pub struct WindowedExtras {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresentedReadingCounts {
-    /// Readings for a drawable no remembered frame was presented in.
+    /// Readings for drawables the surface dropped without a present.
+    pub discarded: u64,
+    /// Readings for a presented drawable no remembered frame holds: a
+    /// real join failure.
     pub unmatched: u64,
+    /// Readings whose frame record had left the search window.
+    pub amend_missed: u64,
     /// Readings the layer's ring overwrote before the render thread read
     /// them.
     pub dropped: u64,
@@ -761,7 +766,9 @@ mod tests {
     #[test]
     fn presented_reading_counts_are_strict_json() {
         let counts = PresentedReadingCounts {
+            discarded: 3,
             unmatched: 1,
+            amend_missed: 4,
             dropped: 0,
             given_up: 2,
         };

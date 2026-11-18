@@ -186,6 +186,8 @@ pub(crate) struct DrawablePresented {
     /// When it was presented; `None` for a drawable that was skipped or
     /// never shown.
     pub(crate) at: Option<Instant>,
+    /// The surface dropped this drawable without presenting it.
+    pub(crate) discarded: bool,
 }
 
 impl SurfaceFrameOutcome {
@@ -576,6 +578,10 @@ pub struct WindowSurface {
     /// Where this thread's reads of the tap's ring stand.
     #[cfg(all(target_os = "macos", feature = "metrics"))]
     presented_reader: kui_frame::PresentedReader,
+
+    /// The drawable this thread holds, and the ones it dropped unpresented.
+    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    drawable_book: super::metal_layer::DrawableBook,
 
     /// Converts the presented readings' host time to instants; resampled
     /// once a second, when a reading finds it stale.
@@ -1025,6 +1031,8 @@ impl WindowSurface {
             #[cfg(all(target_os = "macos", feature = "metrics"))]
             presented_reader: kui_frame::PresentedReader::new(),
             #[cfg(all(target_os = "macos", feature = "metrics"))]
+            drawable_book: super::metal_layer::DrawableBook::new(),
+            #[cfg(all(target_os = "macos", feature = "metrics"))]
             host_clock: kui_frame::vsync::macos::host_time::HostClock::sample(),
             config,
             device: context.device.clone(),
@@ -1089,7 +1097,7 @@ impl WindowSurface {
     pub fn resize(&mut self, width: u32, height: u32) {
         // Ignore zero-sized resize (happens when window is minimized)
         if width > 0 && height > 0 {
-            self.acquired = None;
+            self.drop_acquired();
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
@@ -1139,7 +1147,7 @@ impl WindowSurface {
         {
             return false;
         }
-        self.acquired = None;
+        self.drop_acquired();
         self.config.present_mode = present_mode;
         self.config.desired_maximum_frame_latency = frame_latency;
         self.surface.configure(&self.device, &self.config);
@@ -1213,12 +1221,15 @@ impl WindowSurface {
     /// ```
     pub fn render(&mut self) -> SurfaceFrameOutcome {
         self.retained_frame = None;
-        self.acquired = None;
+        self.drop_acquired();
 
         // Acquire the next frame from the swap chain
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.note_acquired();
+                frame
+            }
             // Surface needs reconfiguration (e.g., after resize race)
             wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
@@ -1520,7 +1531,10 @@ impl WindowSurface {
 
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.note_acquired();
+                Ok(frame)
+            }
             wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 Err(SlotOutcome::SurfaceLost)
@@ -1571,7 +1585,25 @@ impl WindowSurface {
     /// Drop a held drawable without presenting it. wgpu discards it back to
     /// the swapchain.
     pub(crate) fn discard_acquired(&mut self) {
+        self.drop_acquired();
+    }
+
+    /// Drop the held drawable, or the held acquire failure, without a
+    /// present. The book remembers a dropped drawable: Metal reports it
+    /// too, with no time (`metrics`, macOS).
+    fn drop_acquired(&mut self) {
         self.acquired = None;
+        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        self.drawable_book.discard();
+    }
+
+    /// Book the drawable an acquire just returned: the layer's last
+    /// acquire (`metrics`, macOS).
+    #[inline]
+    fn note_acquired(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        self.drawable_book
+            .acquired(self.drawable_tap.last_acquired());
     }
 
     /// Tell the renderer about a frame that was consumed but not rendered (a
@@ -1796,14 +1828,13 @@ impl WindowSurface {
         self.renderer.cancel_gpu_timing_frame();
     }
 
-    /// The drawable the frame just presented was acquired in: the layer's
-    /// last acquire, since a frame presents the one drawable it holds. One
-    /// relaxed load; `None` off macOS.
+    /// The drawable the frame just presented was acquired in: the one the
+    /// book holds. `None` off macOS.
     #[cfg(feature = "metrics")]
     #[inline]
-    fn presented_drawable(&self) -> Option<u64> {
+    fn presented_drawable(&mut self) -> Option<u64> {
         #[cfg(target_os = "macos")]
-        return self.drawable_tap.last_acquired();
+        return self.drawable_book.presented();
         #[cfg(not(target_os = "macos"))]
         None
     }
@@ -1820,6 +1851,7 @@ impl WindowSurface {
 
             let dropped_before = self.presented_reader.dropped();
             let clock = &mut self.host_clock;
+            let book = &mut self.drawable_book;
             self.drawable_tap
                 .ring()
                 .drain(&mut self.presented_reader, |entry| {
@@ -1833,6 +1865,7 @@ impl WindowSurface {
                     each(DrawablePresented {
                         drawable_id: entry.drawable_id,
                         at,
+                        discarded: book.take_discarded(entry.drawable_id),
                     });
                 });
             self.presented_reader.dropped() - dropped_before

@@ -50,8 +50,14 @@ pub struct WindowTimings {
     /// Moves when the window changes display, so the render thread starts
     /// its depth reading over.
     display_generation: AtomicU64,
-    /// Presented readings that joined no frame.
+    /// Readings from drawables the surface dropped without a present.
+    presented_discarded: AtomicU64,
+    /// Readings for a drawable neither presented nor dropped as far as the
+    /// render thread knows.
     presented_unmatched: AtomicU64,
+    /// Readings that joined their frame after its record left the amend
+    /// search.
+    presented_amend_missed: AtomicU64,
     /// Presented readings the ring overwrote before the render thread
     /// drained them.
     presented_dropped: AtomicU64,
@@ -63,12 +69,20 @@ pub struct WindowTimings {
 const NO_DEPTH: i64 = i64::MIN;
 
 /// Presented readings that reached no frame record, since the window
-/// opened. Each is rare; a frame whose reading is lost keeps its
-/// present-call lower bound.
+/// opened, by cause. A frame whose reading is lost keeps its present-call
+/// lower bound.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentedCounters {
-    /// Readings for a drawable no remembered frame was presented in.
+    /// Readings from drawables the surface dropped without presenting them
+    /// (a skipped frame, a configure, a lost surface). Metal reports these
+    /// too, with no time; they are expected.
+    pub discarded: u64,
+    /// Readings for a drawable the render thread neither presented nor
+    /// dropped as far as it remembers: a failed join. Should stay 0.
     pub unmatched: u64,
+    /// Readings that found their frame after its record had left the
+    /// amend search (`GPU_AMEND_SCAN` records back).
+    pub amend_missed: u64,
     /// Readings the ring overwrote before the render thread drained them.
     pub dropped: u64,
     /// Presented frames the render thread stopped waiting for: its table
@@ -98,7 +112,9 @@ impl WindowTimings {
             qos: AtomicU8::new(0),
             display_depth: AtomicI64::new(NO_DEPTH),
             display_generation: AtomicU64::new(0),
+            presented_discarded: AtomicU64::new(0),
             presented_unmatched: AtomicU64::new(0),
+            presented_amend_missed: AtomicU64::new(0),
             presented_dropped: AtomicU64::new(0),
             presented_given_up: AtomicU64::new(0),
         }
@@ -322,16 +338,31 @@ impl WindowTimings {
     /// opened.
     pub fn presented_counters(&self) -> PresentedCounters {
         PresentedCounters {
+            discarded: self.presented_discarded.load(Ordering::Relaxed),
             unmatched: self.presented_unmatched.load(Ordering::Relaxed),
+            amend_missed: self.presented_amend_missed.load(Ordering::Relaxed),
             dropped: self.presented_dropped.load(Ordering::Relaxed),
             given_up: self.presented_given_up.load(Ordering::Relaxed),
         }
+    }
+
+    /// Recorder: a dropped drawable's reading arrived (render thread).
+    #[doc(hidden)]
+    pub fn note_presented_discarded(&self) {
+        self.presented_discarded.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Recorder: a reading joined no frame (render thread).
     #[doc(hidden)]
     pub fn note_presented_unmatched(&self) {
         self.presented_unmatched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Recorder: a reading's record had left the amend search (render
+    /// thread).
+    #[doc(hidden)]
+    pub fn note_presented_amend_missed(&self) {
+        self.presented_amend_missed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Recorder: the ring overwrote `count` readings (render thread).
@@ -505,17 +536,23 @@ mod tests {
     fn presented_counters_count_what_never_joined() {
         let timings = window_timings_for_test();
         assert_eq!(timings.presented_counters(), PresentedCounters::default());
+        timings.note_presented_discarded();
+        timings.note_presented_discarded();
         timings.note_presented_unmatched();
+        timings.note_presented_amend_missed();
         timings.note_presented_dropped(3);
         timings.note_presented_given_up();
         timings.note_presented_given_up();
         assert_eq!(
             timings.presented_counters(),
             PresentedCounters {
+                discarded: 2,
                 unmatched: 1,
+                amend_missed: 1,
                 dropped: 3,
                 given_up: 2,
-            }
+            },
+            "each cause has its own counter"
         );
     }
 
