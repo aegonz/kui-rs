@@ -232,7 +232,7 @@ impl Element for SafeAreaInsetElement {
         // offset away from `edge` by `length`, sized within the container.
         self.child_bounds = self.local_child_bounds(own);
         self.child_bounds.check_local_bounds(own, "SafeAreaInset");
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         own
     }
 
@@ -539,12 +539,12 @@ mod tests {
             BoxConstraints::loose(Size::new(100.0, 100.0)),
             &mut layout_ctx,
         );
-        assert!(!element.dirty.needs_layout);
+        assert!(!element.dirty.needs_layout());
 
         let updated = SafeAreaInset::new(Empty, SafeAreaEdge::Bottom, 24.0);
         let _ = updated.rebuild(&mut element, &mut build_ctx);
         assert!(
-            element.dirty.needs_layout,
+            element.dirty.needs_layout(),
             "edge change must invalidate layout"
         );
     }

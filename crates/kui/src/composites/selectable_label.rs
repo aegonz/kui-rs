@@ -216,7 +216,7 @@ impl Element for SelectableLabelElement {
         self.child_size = ctx.layout_child(&mut self.children[0], constraints, true);
         let own = constraints.constrain(self.child_size);
         self.child_bounds[0] = Rect::new(Point::ZERO, own);
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         own
     }
 

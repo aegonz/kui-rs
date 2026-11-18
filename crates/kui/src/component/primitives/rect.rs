@@ -967,11 +967,11 @@ mod tests {
         let mut element = test_element(None, None, CornerRadii::ZERO, None);
 
         // Initially dirty
-        assert!(element.dirty_flags().needs_rebuild);
+        assert!(element.dirty_flags().rebuild_needed());
 
         // Can clear
         element.dirty_flags_mut().unwrap().clear_rebuild();
-        assert!(!element.dirty_flags().needs_rebuild);
+        assert!(!element.dirty_flags().rebuild_needed());
     }
 
     #[test]

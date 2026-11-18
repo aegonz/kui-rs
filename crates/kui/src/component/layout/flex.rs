@@ -682,7 +682,7 @@ impl Element for FlexElement {
         // algorithm; it recovers the per-axis `SizeConstraint` reasoning it
         // needs internally via `axis_constraint`.
         let size = self.compute_layout(constraints, ctx);
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         // Single pass: arrange children into local rects against the resolved
         // size. `ctx.layout_child` already laid each child's subtree out, so
         // arrangement only records the local positions (read by render/hit-test).

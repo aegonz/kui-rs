@@ -128,14 +128,18 @@ impl DirtyKind {
 /// Used by the reconciler to skip clean subtrees during traversal, and by
 /// the retained primitive cache (Phase 4) to skip emitting primitives for
 /// elements whose visual state hasn't changed.
+///
+/// The flags are private: they are read through the getters below and set
+/// only through the `mark_*` / `set_*` / `clear_*` methods, so the framework
+/// sees every write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirtyFlags {
     /// Element's view data changed, needs rebuild.
-    pub needs_rebuild: bool,
+    needs_rebuild: bool,
     /// At least one descendant needs rebuild.
-    pub descendant_dirty: bool,
+    descendant_dirty: bool,
     /// Element's size/position may have changed, needs layout.
-    pub needs_layout: bool,
+    needs_layout: bool,
     /// Element's primitives may have changed, needs paint.
     ///
     /// Independent of `needs_layout`: a pointer-move that only repositions
@@ -143,11 +147,11 @@ pub struct DirtyFlags {
     /// primitive cache (Phase 4) drains this flag during the paint pass and
     /// reuses cached primitives for any element where `needs_paint` was
     /// false.
-    pub needs_paint: bool,
+    needs_paint: bool,
     /// At least one descendant needs paint. Lets the paint walk skip
     /// subtrees whose own flag is clean but where a descendant needs to
     /// re-emit primitives.
-    pub descendant_needs_paint: bool,
+    descendant_needs_paint: bool,
     /// At least one descendant needs layout. The layout-axis twin of
     /// [`descendant_needs_paint`](Self::descendant_needs_paint): lets the
     /// layout walk (and container child-size caches) descend into a subtree
@@ -163,10 +167,49 @@ pub struct DirtyFlags {
     /// change), which must NOT force children to re-measure — so the two are
     /// separate flags. Maintained by `refresh_descendant_dirty` and cleared as
     /// the layout walk unwinds.
-    pub descendant_needs_layout: bool,
+    descendant_needs_layout: bool,
 }
 
 impl DirtyFlags {
+    /// Whether this element's view data changed and it needs a rebuild.
+    ///
+    /// Named apart from the [`needs_rebuild`](Self::needs_rebuild)
+    /// constructor, which creates flags with this bit set.
+    #[inline]
+    pub const fn rebuild_needed(&self) -> bool {
+        self.needs_rebuild
+    }
+
+    /// Whether at least one descendant needs a rebuild.
+    #[inline]
+    pub const fn descendant_dirty(&self) -> bool {
+        self.descendant_dirty
+    }
+
+    /// Whether this element's size or position may have changed.
+    #[inline]
+    pub const fn needs_layout(&self) -> bool {
+        self.needs_layout
+    }
+
+    /// Whether this element's primitives may have changed.
+    #[inline]
+    pub const fn needs_paint(&self) -> bool {
+        self.needs_paint
+    }
+
+    /// Whether at least one descendant needs paint.
+    #[inline]
+    pub const fn descendant_needs_paint(&self) -> bool {
+        self.descendant_needs_paint
+    }
+
+    /// Whether at least one descendant needs layout.
+    #[inline]
+    pub const fn descendant_needs_layout(&self) -> bool {
+        self.descendant_needs_layout
+    }
+
     /// Create new clean flags.
     #[inline]
     pub const fn new() -> Self {

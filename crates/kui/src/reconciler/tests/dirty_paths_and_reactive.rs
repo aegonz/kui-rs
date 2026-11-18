@@ -462,7 +462,7 @@ fn a_rebuild_mark_on_an_element_without_dirty_flags_reaches_it() {
         reconciler.mark_dirty_from_set(&marked);
         let root = reconciler.root().unwrap();
         assert!(
-            root.dirty_flags().descendant_dirty,
+            root.dirty_flags().descendant_dirty(),
             "stale path: {stale_path}"
         );
         let target = &root.children()[usize::from(!stale_path)];
@@ -573,7 +573,7 @@ fn binding_change_in_modal_marks_modal_dirty_without_workaround() {
         .downcast_ref::<ReactiveElement>()
         .unwrap();
     assert!(
-        elem.dirty.needs_rebuild,
+        elem.dirty.rebuild_needed(),
         "overlay element should be marked needs_rebuild after binding mutation"
     );
 }
@@ -641,9 +641,9 @@ fn reactive_root_visit_does_not_touch_unrelated_elements() {
         .downcast_ref::<ReactiveElement>()
         .unwrap();
 
-    assert!(dirty_elem.dirty.needs_rebuild);
+    assert!(dirty_elem.dirty.rebuild_needed());
     assert!(
-        !clean_elem.dirty.needs_rebuild,
+        !clean_elem.dirty.rebuild_needed(),
         "unrelated overlay must remain clean so the dirty-skip optimisation \
          keeps amortising the next reconcile pass"
     );

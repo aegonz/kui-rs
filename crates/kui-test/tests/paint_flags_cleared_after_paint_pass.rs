@@ -88,7 +88,7 @@ impl Element for PaintProbeElement {
 
     fn render(&self, _ctx: &mut RenderContext, _size: Size) {
         self.observed_needs_paint
-            .store(self.dirty.needs_paint, Ordering::Relaxed);
+            .store(self.dirty.needs_paint(), Ordering::Relaxed);
         self.render_count.fetch_add(1, Ordering::Relaxed);
     }
 

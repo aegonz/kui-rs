@@ -192,7 +192,7 @@ impl Element for ToolbarLayoutElement {
         };
 
         self.layout_slots(Size::new(width, resolved_height), ctx);
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
 
         constraints.constrain(Size::new(width, resolved_height))
     }

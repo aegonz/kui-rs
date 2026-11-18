@@ -335,13 +335,13 @@ fn paint_only_mark_sets_needs_paint_without_rebuild_or_layout() {
     // needs_layout — the conservative chain was skipped.
     let root = reconciler.root().unwrap();
     let flags = root.dirty_flags();
-    assert!(flags.needs_paint, "needs_paint should be set");
+    assert!(flags.needs_paint(), "needs_paint should be set");
     assert!(
-        !flags.needs_rebuild,
+        !flags.rebuild_needed(),
         "paint-only mark must NOT set needs_rebuild"
     );
     assert!(
-        !flags.needs_layout,
+        !flags.needs_layout(),
         "paint-only mark must NOT set needs_layout"
     );
 

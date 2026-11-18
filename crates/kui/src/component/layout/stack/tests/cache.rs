@@ -30,7 +30,7 @@ fn test_stack_layout_cache_hit() {
     // Cache should be populated
     assert!(stack.last_proposal.is_some());
     assert!(stack.cached_size.is_some());
-    assert!(!stack.dirty.needs_layout);
+    assert!(!stack.dirty.needs_layout());
 
     // Second layout with same proposal - cache hit
     let size2 = Element::layout(&mut stack, constraints, &mut ctx);
@@ -78,7 +78,7 @@ fn stack_layout_cache_miss_reasons_identify_dirty_and_proposal_change() {
     );
     let constraints1 = BoxConstraints::loose(Size::new(100.0, 100.0));
     let _ = Element::layout(&mut stack, constraints1, &mut ctx);
-    stack.dirty.needs_layout = true;
+    stack.dirty.mark_layout();
 
     let reasons =
         stack_layout_cache_miss_reasons(&stack, BoxConstraints::loose(Size::new(120.0, 100.0)));
@@ -104,13 +104,13 @@ fn test_stack_layout_cache_invalidation() {
     let constraints = BoxConstraints::loose(Size::new(100.0, 100.0));
     let _size = Element::layout(&mut stack, constraints, &mut ctx);
 
-    assert!(!stack.dirty.needs_layout);
+    assert!(!stack.dirty.needs_layout());
     assert!(stack.last_proposal.is_some());
 
     // Invalidate cache
     stack.invalidate_layout();
 
-    assert!(stack.dirty.needs_layout);
+    assert!(stack.dirty.needs_layout());
     assert!(stack.last_proposal.is_none());
     assert!(stack.cached_size.is_none());
 }
@@ -132,12 +132,12 @@ fn test_stack_update_layout_invalidates_cache() {
     let constraints = BoxConstraints::loose(Size::new(100.0, 100.0));
     let _size = Element::layout(&mut stack, constraints, &mut ctx);
 
-    assert!(!stack.dirty.needs_layout);
+    assert!(!stack.dirty.needs_layout());
 
     // Update layout with different spacing - should invalidate cache
     let changed = stack.update_layout(StackLayout::vertical(10.0, HorizontalAlignment::Leading));
     assert!(changed);
-    assert!(stack.dirty.needs_layout);
+    assert!(stack.dirty.needs_layout());
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn update_layout_with_spacing_only_change_preserves_cached_child_sizes() {
     // The total `cached_size` was invalidated (it depends on spacing).
     assert!(stack.cached_size.is_none());
     // The spacing version bumped so the cache check picks up the change.
-    assert!(stack.dirty.needs_layout);
+    assert!(stack.dirty.needs_layout());
 
     // Re-layout — fast path re-derives total via existing child_sizes.
     let size_after = Element::layout(&mut stack, constraints, &mut ctx);

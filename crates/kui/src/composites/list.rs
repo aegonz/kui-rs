@@ -231,7 +231,7 @@ impl Element for ListRowElement {
         // its size, and record its LOCAL bounds at the origin.
         self.child_size = ctx.layout_child(&mut self.children[0], constraints, true);
         self.child_bounds[0] = Rect::new(Point::ZERO, self.child_size);
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         constraints.constrain(self.child_size)
     }
 
@@ -552,7 +552,7 @@ impl Element for ListElement {
                 total_height += self.spacing;
             }
         }
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
 
         let own = constraints.constrain(Size::new(max_width, total_height));
 

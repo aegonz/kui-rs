@@ -360,7 +360,7 @@ impl<T: Clone + Send + Sync + 'static> Element for ReactiveTextElement<T> {
     }
 
     fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         constraints.constrain(Size::new(self.slot_width, self.line_height))
     }
 

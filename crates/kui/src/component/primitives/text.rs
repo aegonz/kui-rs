@@ -1130,11 +1130,11 @@ mod tests {
         let mut element = make_test_element("Hello");
 
         // Initially dirty
-        assert!(element.dirty_flags().needs_rebuild);
+        assert!(element.dirty_flags().rebuild_needed());
 
         // Can clear
         element.dirty_flags_mut().unwrap().clear_rebuild();
-        assert!(!element.dirty_flags().needs_rebuild);
+        assert!(!element.dirty_flags().rebuild_needed());
     }
 
     #[test]

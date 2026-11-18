@@ -105,12 +105,12 @@ fn set_of(id: ElementId) -> FxHashSet<ElementId> {
 fn assert_paint_clean(element: &dyn AnyElement, label: &str) {
     let flags = element.dirty_flags();
     assert!(
-        !flags.needs_paint && !flags.descendant_needs_paint,
+        !flags.needs_paint() && !flags.descendant_needs_paint(),
         "{label}: element {:?} still paint-dirty after clear \
          (needs_paint={}, descendant_needs_paint={})",
         element.element_id(),
-        flags.needs_paint,
-        flags.descendant_needs_paint,
+        flags.needs_paint(),
+        flags.descendant_needs_paint(),
     );
     for child in element.children() {
         assert_paint_clean(child.as_ref(), label);
@@ -144,11 +144,11 @@ fn paint_only_mark_visits_path_not_tree() {
     let root = reconciler.root().unwrap();
     let root_flags = root.dirty_flags();
     assert!(
-        root_flags.descendant_needs_paint,
+        root_flags.descendant_needs_paint(),
         "root must aggregate the descendant paint mark"
     );
     assert!(
-        !root_flags.needs_rebuild && !root_flags.descendant_dirty,
+        !root_flags.rebuild_needed() && !root_flags.descendant_dirty(),
         "paint-only mark must not touch the rebuild axis"
     );
 }
@@ -186,11 +186,11 @@ fn a_paint_mark_on_an_element_without_dirty_flags_aggregates_along_its_path() {
 
         let root = reconciler.root().unwrap();
         assert!(
-            root.dirty_flags().descendant_needs_paint,
+            root.dirty_flags().descendant_needs_paint(),
             "stale path: {stale_path}"
         );
         let mid = if stale_path { FAN - 1 } else { at.0 };
-        assert!(root.children()[mid].dirty_flags().descendant_needs_paint);
+        assert!(root.children()[mid].dirty_flags().descendant_needs_paint());
         if stale_path {
             assert_eq!(
                 reconciler.dirty_path_rebuild_invocations() - index_rebuilds,
@@ -260,7 +260,7 @@ fn scoped_clear_handles_multiple_marked_subtrees() {
     reconciler.apply_paint_only(&set_of(leaf_ids[1][1]));
     let root_flags = reconciler.root().unwrap().dirty_flags();
     assert!(
-        root_flags.descendant_needs_paint,
+        root_flags.descendant_needs_paint(),
         "fresh mark after a scoped clear must re-aggregate"
     );
     reconciler.clear_paint_flags_scoped();
@@ -332,7 +332,7 @@ fn stale_paint_path_with_live_id_recollects_index_once() {
             .root()
             .unwrap()
             .dirty_flags()
-            .descendant_needs_paint,
+            .descendant_needs_paint(),
         "stale-path fallback must still aggregate the mark"
     );
 

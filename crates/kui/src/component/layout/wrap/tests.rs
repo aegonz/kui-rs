@@ -366,7 +366,7 @@ fn wrap_rebuild_detects_spacing_change() {
     let new_view = Wrap::horizontal((RectView::filled(Color::RED).size(10.0, 10.0),)).spacing(8.0);
     let changed = new_view.rebuild(&mut element, &mut build_ctx);
     assert!(changed);
-    assert!(element.dirty.needs_layout);
+    assert!(element.dirty.needs_layout());
 }
 
 #[test]
@@ -382,7 +382,7 @@ fn wrap_rebuild_no_op_when_unchanged() {
     let same = Wrap::horizontal((RectView::filled(Color::RED).size(10.0, 10.0),)).spacing(8.0);
     let changed = same.rebuild(&mut element, &mut build_ctx);
     assert!(!changed);
-    assert!(!element.dirty.needs_layout);
+    assert!(!element.dirty.needs_layout());
 }
 
 #[test]
