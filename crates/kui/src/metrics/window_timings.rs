@@ -432,6 +432,15 @@ impl WindowTimings {
         self.gpu_costs_lost.load(Ordering::Relaxed)
     }
 
+    /// Recorder: the late latch's UI cost u of frame `frame_id`, which the
+    /// window task feeds the estimator once its publish returned
+    /// ([`FrameTimingsRing::note_latch_ui`]).
+    #[doc(hidden)]
+    pub fn note_latch_ui(&self, frame_id: u64, ui: Duration) {
+        self.ring
+            .note_latch_ui(frame_id, u64::try_from(ui.as_nanos()).unwrap_or(u64::MAX));
+    }
+
     /// Recorder: `count` more frames whose GPU cost never reached their
     /// record (render thread).
     #[doc(hidden)]

@@ -377,6 +377,14 @@ pub struct FrameTimings {
     /// `PresentCalled` stamp, so u + r + g counts that span twice. The
     /// late latch takes g the same way.
     pub gpu_cost_ns: Option<u64>,
+    /// The frame's UI cost u, in ns, exactly as the late latch's estimator
+    /// takes it: the loop's clock sample that started the step to its first
+    /// reading after the publish call returned. It is written by the path
+    /// that feeds the estimator, once the publish has returned, so it
+    /// includes the publish call (the mailbox hand-off and the drawing
+    /// thread's wake), which [`Self::ui_ns`] leaves out. `None` for a frame
+    /// that was not published.
+    pub latch_ui_ns: Option<u64>,
     /// Main-pass GPU timing, amended frames later (`gpu-timing`). Frames are
     /// sampled, with at most one timed frame in flight: 1 frame in 2 is
     /// timed when frames are paced, roughly 1 in 3 when a swapchain bounds
@@ -419,7 +427,10 @@ impl FrameTimings {
         Some(self.stamp(to)?.saturating_sub(self.stamp(from)?))
     }
 
-    /// UI produce cost: `ProduceStart` → `Published`.
+    /// UI produce cost: `ProduceStart` → `Published`. The `Published`
+    /// stamp is taken inside the publish call, before the mailbox
+    /// hand-off, so this is shorter than the late latch's u by the rest of
+    /// that call: [`Self::latch_ui_ns`] is the latch's own figure.
     pub fn ui_ns(&self) -> Option<u64> {
         self.span_ns(FrameStage::ProduceStart, FrameStage::Published)
     }
