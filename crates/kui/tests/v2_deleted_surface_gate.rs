@@ -477,6 +477,24 @@ const DELETED: &[(&str, &str)] = &[
         "per-event work: focus snapshot",
     ),
     ("WINDOW_FOCUS_STATE", "per-event work: focus snapshot"),
+    // latency track (V2, host calls): the UI thread writes cursor, grab and
+    // IME calls into the window's host-call cell; the main thread makes them.
+    (
+        "WindowHost",
+        "host calls: the frame step writes HostCallCell; the host makes the calls",
+    ),
+    (
+        "kui::host_dispatch",
+        "host calls: no host call waits on the main thread; the scope is kui::host_calls",
+    ),
+    (
+        "apply_cursor_if_changed",
+        "host calls: FrameStep::apply_host_calls",
+    ),
+    (
+        "NullHost",
+        "host calls: a headless step's calls wait for FrameStep::take_host_calls",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.
