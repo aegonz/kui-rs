@@ -5367,6 +5367,37 @@ mod tests {
         );
     }
 
+    /// Readings of frames presented before a reset arrive after it and
+    /// are left out: here they would carry the depth past the samples it
+    /// needs, and they belong to the old mode. In every build.
+    #[test]
+    fn readings_from_before_a_depth_reset_are_left_out() {
+        const OLD: u64 = kui_frame::PRESENTED_JOIN_CAPACITY as u64;
+        // Under Fifo, frames 1..=OLD read nothing until the mode change.
+        let mut presenter = ReadingPresenter::bare(|frame_id| {
+            if frame_id <= OLD {
+                Arrival::AfterFrame {
+                    frame: OLD + 1,
+                    offset_ns: 0,
+                }
+            } else {
+                Arrival::At {
+                    after: 1,
+                    offset_ns: 0,
+                }
+            }
+        });
+        presenter.immediate_from = Some(OLD + 1);
+        // One sample short of a depth after the reset.
+        let after = kui_frame::MIN_DEPTH_SAMPLES as u64 - 1;
+        let wake = present_frames(presenter, OLD + after);
+        assert_eq!(
+            wake.display_depth(),
+            None,
+            "{OLD} readings from before the reset joined the new depth"
+        );
+    }
+
     #[test]
     #[cfg(feature = "metrics")]
     fn the_display_depth_resets_on_a_display_change() {

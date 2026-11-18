@@ -639,6 +639,38 @@ fn presented_ring_two_handlers_never_interleave() {
     });
 }
 
+/// The handler pushes three times into a two-entry ring while the render
+/// thread drains, then the render thread drains once more with the handler
+/// quiet. The third push laps the first, so a drain can meet a lapped slot
+/// with a capacity above one: the lap skip `(seq - 1) / 2 + 1 - capacity`
+/// is modelled with `capacity` 2.
+///
+/// No entry is torn, entries come out in push order, the newest survives,
+/// and every push was read or counted as dropped.
+#[test]
+fn presented_ring_laps_a_two_entry_ring() {
+    loom::model(|| {
+        let ring = Arc::new(PresentedRing::new(2));
+        let render = {
+            let ring = Arc::clone(&ring);
+            thread::spawn(move || {
+                let mut reader = PresentedReader::new();
+                let ids = drain_whole(&ring, &mut reader);
+                (reader, ids)
+            })
+        };
+        ring.push(reading(1));
+        ring.push(reading(2));
+        ring.push(reading(3));
+        let (mut reader, mut ids) = render.join().expect("render thread");
+        ids.extend(drain_whole(&ring, &mut reader));
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+        assert_eq!(ids.len() as u64 + reader.dropped(), 3, "{ids:?}");
+        assert_eq!(ids.last(), Some(&3), "the newest push survives the lap");
+        assert!(ids.contains(&2), "the push the lap left in place is read");
+    });
+}
+
 /// Two handlers push into a ring with room for both while the render
 /// thread drains: nothing is dropped, and each entry is read exactly once.
 #[test]
