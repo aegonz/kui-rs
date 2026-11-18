@@ -127,6 +127,11 @@ pub struct WindowTaskConfig {
     pub screenshot_gpu: Option<crate::devtools::ScreenshotGpu>,
 }
 
+/// Whether a new window's task waits for the system's visibility report
+/// before it attempts its first frame (`WindowTaskParts::awaits_visible`).
+/// The host's windows and the `testing` harness's new windows both read it.
+pub(crate) const NEW_WINDOW_AWAITS_VISIBLE: bool = true;
+
 /// What `WindowTask::from_parts` assembles: everything `new` builds from the
 /// winit window and the GPU surface, so the `testing` harness can supply its
 /// own host, presenter, clock and link.
@@ -439,7 +444,7 @@ impl WindowTask {
             size,
             latency_profile,
             os_activity,
-            awaits_visible: true,
+            awaits_visible: NEW_WINDOW_AWAITS_VISIBLE,
             #[cfg(feature = "metrics")]
             timings,
         });
