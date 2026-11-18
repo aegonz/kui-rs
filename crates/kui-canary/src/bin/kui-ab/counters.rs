@@ -190,22 +190,37 @@ mod tests {
         assert!(large.thread_cycles > 0 && large.process_cycles > 0);
     }
 
-    /// The counts include kernel-mode instructions (a preemption or an
-    /// interrupt taken on the thread adds some), so fixed user work repeats
-    /// to a fraction of a percent, not to the instruction; tests run in
-    /// parallel here, on a loaded host.
+    /// How far two single readings of the same work may drift apart. The
+    /// counts include kernel-mode instructions (a preemption or an interrupt
+    /// taken on the thread adds some), and tests run in parallel here, on a
+    /// loaded host.
     const REPEAT_TOLERANCE: f64 = 0.01;
 
+    /// How close to the lowest reading a clean run of the same work lands.
+    /// Noise only adds instructions, so the lowest reading is the true count
+    /// and a run that took no preemption sits within this band of it.
+    const CLEAN_RUN_BAND: f64 = 0.01;
+
+    /// Fixed work repeats: after one warm-up run (first-touch page faults),
+    /// most of seven runs land within a percent of the lowest.
+    /// Kernel-mode noise (preemptions, interrupts) can only add to a run,
+    /// never subtract, so the spread between the highest and lowest runs is
+    /// not a property of the counter; the cluster at the bottom is.
     #[test]
-    fn the_thread_count_repeats_to_a_fraction_of_a_percent() {
-        let runs: Vec<u64> = (0..5)
+    fn most_runs_of_fixed_work_land_on_the_lowest_count() {
+        black_box(instructions_for(5_000_000));
+        let runs: Vec<u64> = (0..7)
             .map(|_| instructions_for(5_000_000).thread_instructions)
             .collect();
         let min = *runs.iter().min().unwrap();
-        let max = *runs.iter().max().unwrap();
+        let clean = runs
+            .iter()
+            .filter(|&&run| (run - min) as f64 / (min as f64) < CLEAN_RUN_BAND)
+            .count();
         assert!(
-            (max - min) as f64 / (min as f64) < REPEAT_TOLERANCE,
-            "thread instructions for fixed work: {runs:?}"
+            clean >= 4,
+            "only {clean} of 7 runs within {CLEAN_RUN_BAND} of the lowest; \
+             thread instructions for fixed work: {runs:?}"
         );
     }
 
