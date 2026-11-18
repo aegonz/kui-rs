@@ -37,6 +37,25 @@ const CELL_H: f32 = 32.0;
 /// Grid workloads' frames: warm-up, then measured.
 const GRID_WARMUP: u64 = 60;
 const GRID_FRAMES: u64 = 240;
+/// Frames of one pass of the pointer along the grid's diagonal (the length
+/// of the original single pass: warm-up plus measured).
+const POINTER_PASS: u64 = GRID_WARMUP + GRID_FRAMES;
+
+/// Where the pointer is on `frame`: along the grid's diagonal, one pass
+/// every `POINTER_PASS` frames, alternately forward and back, so it never
+/// jumps.
+fn pointer_position(frame: u64) -> (f32, f32) {
+    let pass = frame / POINTER_PASS;
+    let within = (frame % POINTER_PASS) as f32 / POINTER_PASS as f32;
+    let t = if pass.is_multiple_of(2) {
+        within
+    } else {
+        1.0 - within
+    };
+    let x = t.mul_add(CELL_W * COLS as f32 - 10.0, 5.0);
+    let y = t.mul_add(CELL_H * ROWS as f32 - 10.0, 5.0);
+    (x, y)
+}
 
 /// One canary scene run: which scene, in which form, from which frame of
 /// its T1 script to its end. Its workloads are `<scene>/<class><suffix>`.
@@ -255,6 +274,17 @@ impl GridKind {
             Self::Pointer => "grid/pointer",
         }
     }
+
+    /// Measured frames. The pointer workload is the cheapest per frame
+    /// (about 371,000 instructions), so the same per-process noise is a
+    /// larger share of it; four times the frames (the diagonal walked
+    /// forward and back) average it down.
+    const fn frames(self) -> u64 {
+        match self {
+            Self::Steady | Self::Leaf => GRID_FRAMES,
+            Self::Pointer => 4 * GRID_FRAMES,
+        }
+    }
 }
 
 fn grid(leaf: Observable<u64>) -> Box<dyn AnyView> {
@@ -298,10 +328,7 @@ fn run_grid(kind: GridKind) -> WorkloadRun {
         GridKind::Pointer => {
             // A diagonal that crosses a new button every few frames, back
             // and forth over the grid.
-            let span = (GRID_WARMUP + GRID_FRAMES) as f32;
-            let t = frame as f32 / span;
-            let x = 5.0 + t * (CELL_W * COLS as f32 - 10.0);
-            let y = 5.0 + t * (CELL_H * ROWS as f32 - 10.0);
+            let (x, y) = pointer_position(frame);
             let timestamp = harness.next_timestamp();
             let _ = harness.dispatch_unpumped(kui::component::InputEvent::MouseMoved {
                 x,
@@ -317,14 +344,14 @@ fn run_grid(kind: GridKind) -> WorkloadRun {
     let mut totals = Totals::default();
     let published_before = harness.frames_rendered();
     let before = Mark::start();
-    for frame in GRID_WARMUP..GRID_WARMUP + GRID_FRAMES {
+    for frame in GRID_WARMUP..GRID_WARMUP + kind.frames() {
         step(&mut harness, frame);
     }
     let after = Mark::end();
     totals.add(
         before,
         after,
-        GRID_FRAMES,
+        kind.frames(),
         harness.frames_rendered() - published_before,
     );
     totals.into_run(kind.name().to_owned())
@@ -415,8 +442,27 @@ mod tests {
             .collect();
         assert_eq!(measured, listed);
         for run in &runs {
-            assert_eq!(run.frames, GRID_FRAMES);
+            let expected = if run.workload == "grid/pointer" {
+                4 * GRID_FRAMES
+            } else {
+                GRID_FRAMES
+            };
+            assert_eq!(run.frames, expected, "{}", run.workload);
             assert!(run.published > 0 && run.thread_instructions > 0, "{run:?}");
         }
+    }
+
+    #[test]
+    fn the_pointer_path_goes_back_and_forth_without_jumping() {
+        let points: Vec<(f32, f32)> = (0..GRID_WARMUP + 4 * GRID_FRAMES)
+            .map(pointer_position)
+            .collect();
+        let step = (CELL_W * COLS as f32) / POINTER_PASS as f32;
+        for pair in points.windows(2) {
+            assert!((pair[1].0 - pair[0].0).abs() <= step, "{pair:?}");
+        }
+        // It reaches both ends of the diagonal more than once.
+        let ends = points.iter().filter(|p| p.0 <= 5.0 + f32::EPSILON).count();
+        assert!(ends >= 2, "{ends}");
     }
 }
