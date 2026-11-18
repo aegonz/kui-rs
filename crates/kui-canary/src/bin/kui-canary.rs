@@ -91,7 +91,7 @@ enum Command {
         /// A catalogued script (`kui-canary list`).
         #[arg(long)]
         script: String,
-        /// `low-latency` (Immediate on ProMotion) or `balanced` (Fifo).
+        /// `low-latency` (Immediate) or `balanced` (Fifo).
         #[arg(long, default_value = "low-latency")]
         profile: String,
         /// The refresh rate of the display the window opens on (120 internal, 75 external on the owner's rig).

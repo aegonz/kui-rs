@@ -77,8 +77,8 @@ impl ClassSection {
 /// A window latency profile as recorded in reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProfileName {
-    /// `LatencyProfile::LowLatency` (Immediate where the window presents at
-    /// a variable rate, else Fifo).
+    /// `LatencyProfile::LowLatency` (Immediate on every display that offers
+    /// it).
     #[serde(rename = "low_latency")]
     LowLatency,
     /// `LatencyProfile::Balanced` (Fifo).
