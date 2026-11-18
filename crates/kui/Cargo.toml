@@ -87,7 +87,7 @@ arc-swap.workspace = true
 kui-macros.workspace = true
 kui-frame.workspace = true
 kui-text.workspace = true
-kui-types = { workspace = true, features = ["wgpu"] }
+kui-types.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 tokio.workspace = true
