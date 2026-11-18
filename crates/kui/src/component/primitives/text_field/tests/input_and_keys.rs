@@ -1084,12 +1084,12 @@ fn typed_line_and_paragraph_separators_are_rejected() {
     }
 }
 
-/// Every separator the shaping guard maps (`text::separators`) is rejected
+/// Every separator the shaping guard maps (`kui_text`'s `separators`) is rejected
 /// on insert, so typing never puts one into a single-line value.
 #[test]
 fn every_separator_the_shaping_guard_maps_is_rejected_when_typed() {
     let separators: Vec<char> = ('\0'..=char::MAX)
-        .filter(|&c| crate::text::separators::is_unsplit_paragraph_separator(c))
+        .filter(|&c| kui_text::internal::is_unsplit_paragraph_separator(c))
         .collect();
     assert!(!separators.is_empty());
 

@@ -1,10 +1,13 @@
 //! KUI's plain value types, shared by `kui`, `kui-text` and the crates
 //! built beside them.
 //!
-//! The crate holds values with no behaviour beyond their own arithmetic.
-//! It must never depend on another KUI crate, the view tree, winit or
-//! wgpu; the one exception is `Color::to_wgpu`, behind the `wgpu` feature
-//! that only `kui` turns on.
+//! The crate holds geometry (`Point`, `Size`, `Rect`, insets, radii and
+//! alignment) and `Color` with its colour-space arithmetic, all values
+//! with no behaviour beyond their own arithmetic, plus `FramePath`, the
+//! thread mark that says which half of a frame the calling thread runs and
+//! that the cold-path counters read. Layout policy and diagnostics stay in
+//! `kui`. It never depends on another KUI crate, the view tree, winit or
+//! wgpu; `kui-test`'s `leaf_crate_dependencies` test checks that.
 
 mod color;
 mod frame_path;
