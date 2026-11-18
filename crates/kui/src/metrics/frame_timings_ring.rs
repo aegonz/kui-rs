@@ -3,7 +3,7 @@
 //! One record per published frame, committed by whichever thread owns the
 //! frame's terminal outcome: the render loop, or `RenderThread::publish` for
 //! latest-wins overwrites. Storage is allocated once in [`FrameTimingsRing::new`];
-//! `commit`, `commit_amending_gpu_costs`, `amend_gpu`, `amend_gpu_costs` and
+//! `commit`, `commit_amending`, `amend_gpu`, `amend_gpu_costs` and
 //! `amend_presented` never
 //! allocate, and readers reserve their output before taking the lock.
 //!
@@ -41,33 +41,27 @@ pub struct RingRead {
     pub dropped: u64,
 }
 
-/// Latch UI costs held for frames not yet committed.
-const PENDING_LATCH_UI: usize = 4;
-
 struct RingState {
     records: Box<[FrameTimings]>,
     committed: u64,
-    /// `(frame id, latch u in ns)` noted before the frame's record was
-    /// committed; the commit takes its own. The oldest is replaced when
-    /// full.
-    pending_latch_ui: [Option<(u64, u64)>; PENDING_LATCH_UI],
-    next_pending: usize,
 }
 
 impl RingState {
-    /// Append `record`, with the latch UI cost noted for it, if any.
-    fn append(&mut self, capacity: u64, mut record: FrameTimings) {
-        for pending in &mut self.pending_latch_ui {
-            if let Some((frame_id, ui_ns)) = *pending
-                && frame_id == record.frame_id
-            {
-                record.latch_ui_ns = Some(ui_ns);
-                *pending = None;
-            }
-        }
+    /// Append `record`.
+    fn append(&mut self, capacity: u64, record: FrameTimings) {
         let index = (self.committed % capacity) as usize;
         self.records[index] = record;
         self.committed += 1;
+    }
+
+    /// The newest record with `frame_id`, at most [`GPU_AMEND_SCAN`]
+    /// records back.
+    fn newest_with(&mut self, capacity: u64, frame_id: u64) -> Option<&mut FrameTimings> {
+        let scan = self.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
+        (1..=scan)
+            .map(|back| ((self.committed - back) % capacity) as usize)
+            .find(|&index| self.records[index].frame_id == frame_id)
+            .map(|index| &mut self.records[index])
     }
 }
 
@@ -113,8 +107,6 @@ impl FrameTimingsRing {
             state: Mutex::new(RingState {
                 records: vec![FrameTimings::default(); capacity].into_boxed_slice(),
                 committed: 0,
-                pending_latch_ui: [None; PENDING_LATCH_UI],
-                next_pending: 0,
             }),
             #[cfg(test)]
             locks: std::sync::atomic::AtomicU64::new(0),
@@ -151,27 +143,6 @@ impl FrameTimingsRing {
         self.lock().append(capacity, record);
     }
 
-    /// Set the late latch's UI cost u (ns) on frame `frame_id`'s record:
-    /// on the newest record with that id within [`GPU_AMEND_SCAN`] if it
-    /// is committed already, else on the record when it is committed. The
-    /// window task notes it once the publish has returned, before or after
-    /// the drawing thread commits the record.
-    pub fn note_latch_ui(&self, frame_id: u64, ui_ns: u64) {
-        let capacity = self.capacity as u64;
-        let mut state = self.lock();
-        let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
-        for back in 1..=scan {
-            let index = ((state.committed - back) % capacity) as usize;
-            if state.records[index].frame_id == frame_id {
-                state.records[index].latch_ui_ns = Some(ui_ns);
-                return;
-            }
-        }
-        let slot = state.next_pending;
-        state.pending_latch_ui[slot] = Some((frame_id, ui_ns));
-        state.next_pending = (slot + 1) % PENDING_LATCH_UI;
-    }
-
     /// Attach `gpu` to the newest record with `frame_id`, searching at most
     /// [`GPU_AMEND_SCAN`] records back. Returns whether a record matched.
     pub fn amend_gpu(&self, frame_id: u64, gpu: GpuFrameTiming) -> bool {
@@ -188,14 +159,30 @@ impl FrameTimingsRing {
         false
     }
 
-    /// Append `record`, and under the same lock set each `(frame id, GPU
-    /// cost in ns)` of `gpu_costs` on its own earlier record, as
-    /// [`Self::amend_gpu_costs`] does. Returns how many costs found no
-    /// record.
-    pub fn commit_amending_gpu_costs(&self, record: FrameTimings, gpu_costs: &[(u64, u64)]) -> u32 {
+    /// Append `record`, and under the same lock set what it carries for
+    /// earlier frames on their own records: each `(frame id, GPU cost in
+    /// ns)` of `gpu_costs`, as [`Self::amend_gpu_costs`] does, and the
+    /// previous frame's `(frame id, latch u in ns)` as its
+    /// `latch_ui_ns`. Returns how many GPU costs found no record.
+    ///
+    /// The window task measures a frame's latch u once its publish has
+    /// returned, so the next frame carries it here, where the drawing
+    /// thread's commit holds the lock already; a burst's last frame gets
+    /// its u with the next burst's first.
+    pub fn commit_amending(
+        &self,
+        record: FrameTimings,
+        gpu_costs: &[(u64, u64)],
+        latch_ui: Option<(u64, u64)>,
+    ) -> u32 {
         let capacity = self.capacity as u64;
         let mut state = self.lock();
         state.append(capacity, record);
+        if let Some((frame_id, ui_ns)) = latch_ui
+            && let Some(earlier) = state.newest_with(capacity, frame_id)
+        {
+            earlier.latch_ui_ns = Some(ui_ns);
+        }
         amend_gpu_costs(&mut state, capacity, gpu_costs)
     }
 
@@ -620,7 +607,7 @@ mod tests {
             ring.commit(record(frame_id));
         }
         assert_eq!(
-            ring.commit_amending_gpu_costs(record(39), &[(37, 900_000), (3, 900_000)]),
+            ring.commit_amending(record(39), &[(37, 900_000), (3, 900_000)], None),
             1,
             "frame 3 is older than the scan"
         );
@@ -644,22 +631,19 @@ mod tests {
     }
 
     #[test]
-    fn a_latch_ui_cost_lands_on_its_record_before_or_after_the_commit() {
+    fn a_commit_sets_the_previous_frames_latch_ui_cost_on_its_record() {
         let ring = FrameTimingsRing::new(64);
         ring.commit(record(1));
-        // After the commit: amended in place.
-        ring.note_latch_ui(1, 700_000);
-        // Before the commit: held, then taken by the record.
-        ring.note_latch_ui(2, 800_000);
-        ring.commit(record(3));
-        ring.commit_amending_gpu_costs(record(2), &[]);
+        ring.commit_amending(record(2), &[], Some((1, 700_000)));
+        // A frame whose record is gone takes nothing.
+        ring.commit_amending(record(3), &[], Some((77, 800_000)));
         let mut records = Vec::new();
         ring.latest(3, &mut records);
         let costs: Vec<(u64, Option<u64>)> = records
             .iter()
             .map(|record| (record.frame_id, record.latch_ui_ns))
             .collect();
-        assert_eq!(costs, [(1, Some(700_000)), (3, None), (2, Some(800_000))]);
+        assert_eq!(costs, [(1, Some(700_000)), (2, None), (3, None)]);
     }
 
     #[test]
@@ -671,11 +655,9 @@ mod tests {
         }
         let _ = ring.amend_gpu(9_999, GpuFrameTiming::default());
         let _ = ring.amend_presented(9_998, kui_frame::timings::DrawableReading::Missing);
-        let _ = ring.commit_amending_gpu_costs(record(10_000), &[(9_997, 1_200_000)]);
+        let _ = ring.commit_amending(record(10_000), &[(9_997, 1_200_000)], None);
         let _ = ring.amend_gpu_costs(&[(9_996, 1_100_000)]);
-        ring.note_latch_ui(10_000, 600_000);
-        ring.note_latch_ui(10_001, 600_000);
-        ring.commit(record(10_001));
+        let _ = ring.commit_amending(record(10_001), &[], Some((10_000, 600_000)));
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             delta.is_zero(),

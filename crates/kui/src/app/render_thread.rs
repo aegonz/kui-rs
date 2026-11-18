@@ -744,7 +744,13 @@ fn render_loop_with_clock(
         // records are committed already: each lands on its own frame's,
         // under the lock that commits this one.
         #[cfg(feature = "metrics")]
-        commit_render_timings(timings, snapshot.frame_id, &mut snapshot.timings, outcome);
+        commit_render_timings(
+            timings,
+            snapshot.frame_id,
+            &mut snapshot.timings,
+            snapshot.prev_latch_ui,
+            outcome,
+        );
         readings.note(timings, wake, &snapshot, outcome, presenter.present_mode());
         readings.settle(timings, wake, &mut presenter);
         #[cfg(feature = "gpu-timing")]
@@ -1031,6 +1037,7 @@ fn commit_render_timings(
     timings: &RenderTimings,
     frame_id: u64,
     record: &mut kui_frame::timings::FrameTimings,
+    prev_latch_ui: Option<(u64, u64)>,
     outcome: SurfaceFrameOutcome,
 ) {
     use kui_frame::SlotOutcome;
@@ -1069,7 +1076,7 @@ fn commit_render_timings(
     });
     let completed = outcome.gpu_completions();
     let (gpu_costs, len) = gpu_cost_pairs(completed);
-    let missed = sink.commit_frame_amending_gpu_costs(*record, &gpu_costs[..len]);
+    let missed = sink.commit_frame_amending(*record, &gpu_costs[..len], prev_latch_ui);
     sink.note_gpu_costs_lost(u64::from(completed.lost()), u64::from(missed));
 }
 
@@ -1098,9 +1105,10 @@ fn retire_displaced(timings: &RenderTimings, mut displaced: FrameSnapshot) -> Fr
         let mut record = displaced.timings;
         record.frame_id = displaced.frame_id;
         record.outcome = kui_frame::timings::FrameOutcome::Overwritten;
-        sink.commit_frame(record);
+        let _ = sink.commit_frame_amending(record, &[], displaced.prev_latch_ui);
     }
     displaced.timings = kui_frame::timings::FrameTimings::default();
+    displaced.prev_latch_ui = None;
     displaced
 }
 

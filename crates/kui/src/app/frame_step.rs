@@ -157,9 +157,10 @@ impl CaptureSink {
             record.frame_id = snapshot.frame_id;
             record.outcome = kui_frame::timings::FrameOutcome::Submitted;
             timings.note_slot_outcome(kui_frame::SlotOutcome::Produced);
-            timings.commit_frame(record);
+            let _ = timings.commit_frame_amending(record, &[], snapshot.prev_latch_ui);
         }
         snapshot.timings = kui_frame::timings::FrameTimings::default();
+        snapshot.prev_latch_ui = None;
     }
 
     /// Clean a spent frame as the render loop cleans a consumed shell, and
@@ -288,6 +289,10 @@ pub struct FrameStep {
     /// `timings` after each sample.
     #[cfg(feature = "metrics")]
     link_lateness: kui_frame::LinkLatenessTracker,
+    /// The last published frame's `(frame id, latch u in ns)`, which the
+    /// next frame carries to its commit (`FrameSnapshot::prev_latch_ui`).
+    #[cfg(feature = "metrics")]
+    prev_latch_ui: Option<(u64, u64)>,
     /// Redraw-requesting input consumed since the last produced frame.
     #[cfg(feature = "metrics")]
     pub(super) pending_input: crate::metrics::InputSpan,
@@ -349,6 +354,8 @@ impl FrameStep {
             timings: parts.timings,
             #[cfg(feature = "metrics")]
             link_lateness: kui_frame::LinkLatenessTracker::default(),
+            #[cfg(feature = "metrics")]
+            prev_latch_ui: None,
             #[cfg(feature = "metrics")]
             pending_input: crate::metrics::InputSpan::default(),
             #[cfg(feature = "devtools")]
@@ -509,6 +516,7 @@ impl FrameStep {
                 snapshot.force_full_damage.is_some(),
             );
             snapshot.timings.kind = Some(info.kind);
+            snapshot.prev_latch_ui = self.prev_latch_ui.take();
         }
 
         {
@@ -543,9 +551,15 @@ impl FrameStep {
         // Frame marker for the optional Puffin CPU profiler.
         profiling::finish_frame!();
         let ui = after_publish.saturating_duration_since(now);
-        // The record keeps the u the estimator takes from this outcome.
+        // The record keeps the u the estimator takes from this outcome:
+        // the next frame carries it to the commit, which holds the lock.
         #[cfg(feature = "metrics")]
-        self.timings.note_latch_ui(self.frame_id, ui);
+        {
+            self.prev_latch_ui = Some((
+                self.frame_id,
+                u64::try_from(ui.as_nanos()).unwrap_or(u64::MAX),
+            ));
+        }
         StepOutcome::Published {
             frame_id: self.frame_id,
             ui,
@@ -1646,11 +1660,12 @@ mod tests {
     }
 
     /// A record keeps the u the step hands the estimator: the step's clock
-    /// sample to the loop clock's reading after the publish returned.
+    /// sample to the loop clock's reading after the publish returned. The
+    /// next frame carries it to its commit.
     #[cfg(feature = "metrics")]
     #[test]
     fn a_record_keeps_the_latch_ui_cost_the_step_returns() {
-        use kui_frame::{Decision, ManualClock, TickArrival};
+        use kui_frame::{Decision, LATCH_RESERVE, ManualClock, SlotIndex, TickArrival};
 
         use super::super::wake::WakeSlot;
         use super::super::window_task::window_scheduler;
@@ -1683,12 +1698,26 @@ mod tests {
             panic!("the first frame publishes");
         };
         assert_eq!(ui, Duration::from_micros(700));
+        let begin = first.info.begin + PERIOD;
+        clock.set(begin);
+        let mut second = first;
+        second.info.slot = SlotIndex(first.info.slot.0 + 1);
+        second.info.begin = begin;
+        second.info.now = begin;
+        second.info.target = begin + PERIOD;
+        second.info.deadline = begin + PERIOD - LATCH_RESERVE;
+        step.request(Lane::Paint);
+        step.run(&second, begin);
         let mut records = Vec::new();
-        step.timings.ring().latest(1, &mut records);
-        let record = records.last().expect("a committed record");
+        step.timings.ring().latest(2, &mut records);
+        let costs: Vec<(u64, Option<u64>)> = records
+            .iter()
+            .map(|record| (record.frame_id, record.latch_ui_ns))
+            .collect();
         assert_eq!(
-            (record.frame_id, record.latch_ui_ns),
-            (frame_id, Some(700_000))
+            costs,
+            [(frame_id, Some(700_000)), (frame_id + 1, None)],
+            "the second frame's commit set the first's u"
         );
     }
 
