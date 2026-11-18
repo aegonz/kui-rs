@@ -277,6 +277,15 @@ pub(crate) trait PresentFrame {
         None
     }
 
+    /// The frames whose GPU sentinels finished since the last present, and
+    /// the costs lost meanwhile (`metrics`). The loop reads them on its
+    /// timed wake after a burst. Test presenters have none unless scripted
+    /// to.
+    #[cfg(feature = "metrics")]
+    fn collect_gpu_completions(&mut self) -> crate::graphics::GpuCompletions {
+        crate::graphics::GpuCompletions::EMPTY
+    }
+
     /// Move finished GPU frame timings into `out` (`gpu-timing`).
     #[cfg(feature = "gpu-timing")]
     fn drain_gpu_frame_timings(&mut self, _out: &mut Vec<kui_frame::timings::GpuFrameTiming>) {}
@@ -417,6 +426,11 @@ impl PresentFrame for Compositor {
 
     fn present_mode(&self) -> Option<PresentMode> {
         Some(Compositor::present_mode(self))
+    }
+
+    #[cfg(feature = "metrics")]
+    fn collect_gpu_completions(&mut self) -> crate::graphics::GpuCompletions {
+        Compositor::collect_gpu_completions(self)
     }
 
     #[cfg(feature = "gpu-timing")]
@@ -864,6 +878,12 @@ impl PresentedTimes {
         #[cfg(feature = "metrics")]
         if let Some(sink) = timings.sink() {
             sink.note_presented_timed_wake();
+            // A burst's last frames' GPU costs, read on the wake the
+            // readings already take.
+            let completed = presenter.collect_gpu_completions();
+            let (gpu_costs, len) = gpu_cost_pairs(completed);
+            let missed = sink.ring().amend_gpu_costs(&gpu_costs[..len]);
+            sink.note_gpu_costs_lost(u64::from(completed.lost()) + u64::from(missed));
         }
         self.settle(timings, wake, presenter);
     }
@@ -1042,8 +1062,10 @@ fn commit_render_timings(
         SurfaceFrameStatus::Submitted => SlotOutcome::Produced,
         SurfaceFrameStatus::Skipped(skipped) => skipped,
     });
-    let (gpu_costs, len) = gpu_cost_pairs(outcome.gpu_completions());
-    sink.commit_frame_amending_gpu_costs(*record, &gpu_costs[..len]);
+    let completed = outcome.gpu_completions();
+    let (gpu_costs, len) = gpu_cost_pairs(completed);
+    let missed = sink.commit_frame_amending_gpu_costs(*record, &gpu_costs[..len]);
+    sink.note_gpu_costs_lost(u64::from(completed.lost()) + u64::from(missed));
 }
 
 /// Each completed frame's (id, GPU cost in ns), at most one per sentinel
@@ -4783,6 +4805,9 @@ mod tests {
         drains: usize,
         drains_at_present: Arc<Mutex<Vec<usize>>>,
         consumed_tx: Option<std_mpsc::Sender<u64>>,
+        /// What the next collect between presents returns, once.
+        #[cfg(feature = "metrics")]
+        harvest: Option<crate::graphics::GpuCompletions>,
     }
 
     impl ReadingPresenter {
@@ -4805,6 +4830,8 @@ mod tests {
                 drains: 0,
                 drains_at_present: Arc::default(),
                 consumed_tx: None,
+                #[cfg(feature = "metrics")]
+                harvest: None,
             }
         }
 
@@ -4934,6 +4961,11 @@ mod tests {
                 Some(from) if self.last_frame >= from => PresentMode::Immediate,
                 _ => PresentMode::Fifo,
             })
+        }
+
+        #[cfg(feature = "metrics")]
+        fn collect_gpu_completions(&mut self) -> crate::graphics::GpuCompletions {
+            self.harvest.take().unwrap_or_default()
         }
     }
 
@@ -5397,6 +5429,47 @@ mod tests {
         mailbox.shutdown();
         handle.join().expect("render loop thread");
         assert_eq!(wakes, 1, "at most one timed wake per burst");
+    }
+
+    /// A burst's last frame gets its GPU cost on the drawing thread's timed
+    /// wake after the burst, which the readings take anyway, not at the
+    /// next burst's first present; a cost lost meanwhile is counted.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_bursts_last_gpu_cost_lands_on_the_timed_wake_and_a_lost_one_counts() {
+        use crate::graphics::{FrameGpuCost, GpuCompletions};
+
+        let timings = observed_timings();
+        let mut presenter = ReadingPresenter::new(|_| Arrival::Never, &timings);
+        let mut harvest = GpuCompletions::EMPTY;
+        harvest.push(FrameGpuCost {
+            frame_id: 1,
+            cost: Duration::from_micros(2_500),
+        });
+        harvest.note_lost();
+        presenter.harvest = Some(harvest);
+        let (mailbox, consumed_rx, handle) = start_reading_loop(presenter, &WakeSlot::new());
+        publish(&mailbox, aimed(1));
+        consumed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("render loop must consume the published frame");
+        std::thread::sleep(Duration::from_millis(300));
+        let wakes = timings.presented_timed_wakes();
+        let mut records = Vec::new();
+        timings.ring().latest(1, &mut records);
+        let lost = timings.gpu_costs_lost();
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        assert_eq!(wakes, 1, "the one timed wake of the burst");
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.frame_id, r.gpu_cost_ns))
+                .collect::<Vec<_>>(),
+            [(1, Some(2_500_000))],
+            "frame 1's cost, read on the timed wake"
+        );
+        assert_eq!(lost, 1, "the lost cost is counted");
     }
 
     /// A capture read while the window is idle, before any shutdown, finds

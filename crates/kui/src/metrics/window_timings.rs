@@ -65,6 +65,8 @@ pub struct WindowTimings {
     presented_given_up: AtomicU64,
     /// Times the render thread woke with no frame to read readings.
     presented_timed_wakes: AtomicU64,
+    /// Frames whose GPU cost never reached their record.
+    gpu_costs_lost: AtomicU64,
     /// The window task's link lateness ([`LinkLateness`]): its timed, tick
     /// and busy histograms, in that order, then its counts.
     link_lateness: [LatenessCells; 3],
@@ -162,6 +164,7 @@ impl WindowTimings {
             presented_dropped: AtomicU64::new(0),
             presented_given_up: AtomicU64::new(0),
             presented_timed_wakes: AtomicU64::new(0),
+            gpu_costs_lost: AtomicU64::new(0),
             link_lateness: std::array::from_fn(|_| LatenessCells::new()),
             link_coalesced: AtomicU64::new(0),
             link_undelivered: AtomicU64::new(0),
@@ -418,6 +421,24 @@ impl WindowTimings {
     /// frames, never while every reading is in.
     pub fn presented_timed_wakes(&self) -> u64 {
         self.presented_timed_wakes.load(Ordering::Relaxed)
+    }
+
+    /// Frames whose GPU cost never reached their record: the sentinel ring
+    /// was full or Metal gave no sentinel, the sentinel errored or read no
+    /// end time, or the cost arrived after its record left the amend
+    /// search. Their records read `gpu_cost_ns: None` for good. A frame
+    /// whose cost is still on its way is not counted.
+    pub fn gpu_costs_lost(&self) -> u64 {
+        self.gpu_costs_lost.load(Ordering::Relaxed)
+    }
+
+    /// Recorder: `count` more frames whose GPU cost never reached their
+    /// record (render thread).
+    #[doc(hidden)]
+    pub fn note_gpu_costs_lost(&self, count: u64) {
+        if count > 0 {
+            self.gpu_costs_lost.fetch_add(count, Ordering::Relaxed);
+        }
     }
 
     /// How late the window's loop woke for its deadlines and took its

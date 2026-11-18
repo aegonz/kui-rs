@@ -1917,6 +1917,14 @@ impl WindowSurface {
         None
     }
 
+    /// The frames whose GPU sentinels finished since the last present, and
+    /// the costs lost meanwhile ([`GpuCompletion::collect`]): the drawing
+    /// thread reads them on its timed wake after a burst (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub(crate) fn collect_gpu_completions(&mut self) -> GpuCompletions {
+        self.gpu_completion.collect()
+    }
+
     /// Hand each presented reading that arrived since the last call to
     /// `each`, in arrival order, and return how many the ring dropped
     /// unread meanwhile. Reads no clock, except to resample the host clock

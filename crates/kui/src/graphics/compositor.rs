@@ -301,6 +301,13 @@ impl Compositor {
         self.surface.drain_presented(each)
     }
 
+    /// The frames whose GPU sentinels finished since the last present
+    /// (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub(crate) fn collect_gpu_completions(&mut self) -> crate::graphics::GpuCompletions {
+        self.surface.collect_gpu_completions()
+    }
+
     /// The surface's configured present mode.
     pub(crate) const fn present_mode(&self) -> PresentMode {
         self.surface.present_mode()
