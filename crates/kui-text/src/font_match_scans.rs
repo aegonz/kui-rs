@@ -80,7 +80,7 @@ impl FontMatchScans {
 
 /// Count one font-match scan on the calling thread. The text system's
 /// `FontMatchLedger` calls it.
-pub fn note_font_match_scan() {
+pub(crate) fn note_font_match_scan() {
     let path = FramePath::current();
     THREAD_SCANS.with(|cell| {
         let mut counts = cell.get();

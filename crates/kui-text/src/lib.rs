@@ -68,7 +68,6 @@ pub mod internal {
     pub use crate::counters::lock_text_system;
     #[cfg(feature = "metrics")]
     pub use crate::counters::{FRAME_TEXT_COUNTERS, FrameTextCounters};
-    pub use crate::font_match_scans::note_font_match_scan;
     pub use crate::separators::is_unsplit_paragraph_separator;
 
     /// The incremental oracle's switches for the shaped-text cache.
