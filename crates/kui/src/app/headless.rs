@@ -690,7 +690,10 @@ impl HeadlessLoop {
             self.link.deliver_due(now, &self.wake);
             self.observe_wake();
             self.observe_registrations();
-            match self.scheduler.step(now) {
+            let decision = self.scheduler.step(now);
+            #[cfg(feature = "metrics")]
+            self.step.note_link_lateness(self.scheduler.link_lateness());
+            match decision {
                 Decision::Produce(produce) => self.produce(&produce, now),
                 decision => {
                     self.after_decision(decision, now);

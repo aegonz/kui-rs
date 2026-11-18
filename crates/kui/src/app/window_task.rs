@@ -771,7 +771,10 @@ impl WindowTask {
             self.observe_wake(now);
             self.observe_retry(now);
             self.observe_registrations(now);
-            match self.scheduler.step(now) {
+            let decision = self.scheduler.step(now);
+            #[cfg(feature = "metrics")]
+            self.step.note_link_lateness(self.scheduler.link_lateness());
+            match decision {
                 Decision::Produce(produce) => {
                     #[cfg(feature = "metrics")]
                     if waited_inside_slot(&produce.info, self.waited_until.take()) {
