@@ -1,13 +1,16 @@
 //! Leaf-crate dependency gate.
 //!
-//! `kui-text` and `kui-types` sit below `kui` and are shared by the crates
-//! built beside it, so neither may pull in the framework, the renderer or
-//! a window. This test reads `cargo metadata`'s resolved graph (all
-//! features, every target platform) and fails when the normal-dependency
-//! closure of either crate reaches `kui`, `kui-frame`, `wgpu` (or any
-//! `wgpu-*` crate), `winit` or any `objc2*` crate. `kui-types` may also
-//! depend on no other KUI crate. Dev- and build-dependencies are not
-//! followed: they never reach a consumer's binary.
+//! `kui-text`, `kui-types` and `kui-records` sit below `kui` and are shared
+//! by the crates built beside it, so none may pull in the framework, the
+//! renderer or a window. This test reads `cargo metadata`'s resolved graph
+//! (all features, every target platform) and fails when the
+//! normal-dependency closure of any of them reaches `kui`, `kui-frame`,
+//! `wgpu` (or any `wgpu-*` crate), `winit` or any `objc2*` crate.
+//! `kui-types` may also depend on no other KUI crate, and `kui-records` on
+//! none but `kui-types` (so neither `kui-text` nor any renderer crate), and
+//! not on `naga`, which its layout test uses as a dev-dependency only.
+//! Dev- and build-dependencies are not followed: they never reach a
+//! consumer's binary.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -16,7 +19,7 @@ use std::process::Command;
 use serde_json::Value;
 
 /// The leaf crates this gate guards.
-const LEAVES: &[&str] = &["kui-text", "kui-types"];
+const LEAVES: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
 #[test]
 fn leaf_crates_reach_no_framework_renderer_or_window_crate() {
@@ -58,7 +61,11 @@ fn forbidden(leaf: &str, name: &str) -> bool {
         || name.starts_with("wgpu-")
         || name.starts_with("objc2");
     // kui-types is the bottom of the KUI stack.
-    banned || (leaf == "kui-types" && name.starts_with("kui"))
+    let types_rule = leaf == "kui-types" && name.starts_with("kui");
+    // kui-records holds plain data for paint code and the renderer alike.
+    let records_rule = leaf == "kui-records"
+        && ((name.starts_with("kui") && name != "kui-types") || name == "naga");
+    banned || types_rule || records_rule
 }
 
 fn cargo_metadata() -> Value {
