@@ -25,29 +25,9 @@ use crate::render::{
 use crate::style::Color;
 use crate::window::LatencyProfile;
 
-/// Default clear color using Catppuccin Mocha "Base" (#1e1e2e).
-///
-/// This dark purple-gray color provides a comfortable background for
-/// data-dense interfaces, reducing eye strain during extended use.
-///
-/// # Color Values
-///
-/// - Hex: `#1e1e2e`
-/// - sRGB: (30, 30, 46)
-/// - Linear: (0.012, 0.012, 0.027)
-///
-/// Note: `wgpu::Color` expects linear RGB values. The GPU applies sRGB
-/// gamma correction when rendering to an sRGB surface, so we must provide
-/// linear values to get the correct color on screen.
-pub const CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.012, // sRGB 30/255 → linear
-    g: 0.012, // sRGB 30/255 → linear
-    b: 0.027, // sRGB 46/255 → linear
-    a: 1.0,
-};
-
 /// A window's background when its options name none
-/// (`WindowOptions::background`): the sRGB colour of [`CLEAR_COLOR`].
+/// (`WindowOptions::background`): Catppuccin Mocha "Base", `#1e1e2e`, a dark
+/// purple-gray for data-dense interfaces.
 pub(crate) const CLEAR_STYLE_COLOR: Color = Color::rgb(30, 30, 46);
 
 /// The clear colour of a window whose background is `background`, in the
