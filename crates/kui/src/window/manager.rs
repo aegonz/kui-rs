@@ -69,8 +69,8 @@ pub(crate) struct WindowEntry {
     /// that was delivered. An unchanged interval is not sent again.
     pub last_frame_interval: Cell<Option<Duration>>,
 
-    /// The present-mode predicate last sent, and the full-screen exit watch
-    /// (ADR-046 decision 30).
+    /// The variable-rate predicate last sent, and the full-screen exit
+    /// watch.
     pub present_caps: Cell<PresentCaps>,
 
     /// Keeps a CV-driven window's shared CVDisplayLink registration on the

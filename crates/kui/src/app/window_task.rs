@@ -206,8 +206,8 @@ pub struct WindowTask {
 
     /// Present modes the surface advertised at creation (captured before the
     /// compositor moved to the render thread). The UI thread reads these to
-    /// re-derive the present mode on `DisplayCapsChanged`; the change then
-    /// rides the next snapshot to the render thread.
+    /// re-derive the present mode on `DisplayCapsChanged`, which rides the
+    /// next snapshot to the render thread.
     available_present_modes: Vec<PresentMode>,
 
     /// Receiver for events from the main thread.
@@ -1509,7 +1509,7 @@ impl WindowTask {
                 // No demand (audit J11c): the staged mode rides the next frame
                 // produced for any other reason. The predicate no longer
                 // decides the mode: the low-latency profile takes Immediate
-                // on every display (S2-1).
+                // on every display (ADR-046 decision 30, amended 2026-11-18).
                 self.step.pending_present_mode = Some(select_present_mode(
                     &self.available_present_modes,
                     self.low_latency,
@@ -1955,7 +1955,7 @@ mod tests {
         assert_eq!(backoff.fail_first_frame(now, period), now + period);
     }
 
-    /// S2-1 (sitting 2, 2026-11-18): the low-latency profile presents with
+    /// ADR-046 decision 30, amended 2026-11-18: the low-latency profile presents with
     /// Immediate on every display whose surface offers it, whether the
     /// window presents at a variable or a fixed rate; Balanced stays on
     /// vsync. Rows: the advertised modes, then the mode staged for

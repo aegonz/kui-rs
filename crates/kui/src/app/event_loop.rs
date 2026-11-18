@@ -1053,8 +1053,8 @@ fn note_display_changed(entry: &WindowEntry) {
     }
 }
 
-/// Send `DisplayCapsChanged` when the window's present-mode predicate
-/// changed (ADR-046 decision 30), from the cached `DisplayInfo` and a fresh
+/// Send `DisplayCapsChanged` when the window's variable-rate predicate
+/// changed, from the cached `DisplayInfo` and a fresh
 /// `fullscreen()` read. Returns whether the window has just started to
 /// wait on a full-screen exit, for the caller to pass to
 /// [`watch_full_screen_exit`].

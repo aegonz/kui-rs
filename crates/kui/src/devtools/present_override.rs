@@ -1,5 +1,5 @@
 //! Devtools present-mode override for the owner's present-mode A/B
-//! (V1-D15), decided in sitting 2, 2026-11-18 (ruling S2-1).
+//! (V1-D15), decided in sitting 2, 2026-11-18.
 
 use wgpu::PresentMode;
 

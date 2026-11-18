@@ -762,17 +762,15 @@ pub enum WindowEvent {
         interval: std::time::Duration,
     },
 
-    /// The display backing this window changed capabilities (typically
-    /// because the window crossed onto a different monitor with a different
-    /// max refresh rate).
+    /// Whether the window presents at a variable rate changed (a move to
+    /// another display, a full-screen change, a mode change).
     ///
-    /// Carries the boolean gate signal — `true` when the new monitor is
-    /// high-refresh-capable. The window task uses this to decide whether
-    /// to call `WindowSurface::reconfigure_present_mode`.
+    /// Since ADR-046 decision 30 was amended on 2026-11-18 the predicate no
+    /// longer chooses the present mode: the window task re-derives the same
+    /// mode from the surface's modes and the latency profile.
     DisplayCapsChanged {
-        /// `true` when the new monitor's hardware claims a refresh rate
-        /// above 60 Hz (ProMotion / VRR). `false` for conventional 60 Hz
-        /// displays where Immediate could tear.
+        /// `DisplayInfo::presents_at_variable_rate` for the window's
+        /// display and full-screen state.
         safe_for_immediate: bool,
     },
 }

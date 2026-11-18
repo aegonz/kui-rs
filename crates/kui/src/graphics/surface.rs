@@ -438,7 +438,7 @@ impl SurfaceFrameStatus {
 ///   scanout. On macOS this just toggles `CAMetalLayer.displaySyncEnabled
 ///   = NO`; the Core Animation compositor still paces presentation against
 ///   the display. Whether it tears on a fixed-refresh display is not yet
-///   checked by eye (S2-1).
+///   checked by eye.
 /// - **AutoVsync**: Driver's preferred vsync-on mode. Tear-free, blocks on
 ///   the next display refresh.
 /// - **Fifo**: Plain double-buffered vsync. Guaranteed available on all
@@ -456,14 +456,14 @@ impl SurfaceFrameStatus {
 ///    full screen.
 /// 3. Fall through to the default vsync ladder.
 ///
-/// Immediate on every display is ruling S2-1 (sitting 2, 2026-11-18),
-/// which amends ADR-046 decision 30. Until then Immediate was taken only
+/// Immediate on every display is ADR-046 decision 30 as amended on
+/// 2026-11-18 (sitting 2). Until then Immediate was taken only
 /// where the window presents at a variable rate, and fixed-refresh
 /// displays got Fifo. Measured with Immediate forced on two fixed-rate
 /// externals (crosshair_120, input to glass p50 / p99): a 165 Hz display
 /// 9.45 / 15.51 ms against Fifo's 15.29 / 23.14, with Fifo missing 28 to
 /// 2,633 refreshes a minute; a 75 Hz display 12.74 / 20.81 ms against
-/// 24.51 / 40.73. Immediate presented once per refresh on both.
+/// 24.51 / 40.73. Immediate never presented more than once per refresh on either.
 ///
 /// # Arguments
 ///
@@ -480,7 +480,7 @@ pub(crate) fn select_present_mode(available: &[PresentMode], low_latency: bool) 
         if available.contains(&PresentMode::Mailbox) {
             return PresentMode::Mailbox;
         }
-        // Immediate: no vsync wait, on every display (S2-1).
+        // Immediate: no vsync wait, on every display (ADR-046 decision 30, amended 2026-11-18).
         if available.contains(&PresentMode::Immediate) {
             return PresentMode::Immediate;
         }
@@ -974,7 +974,7 @@ impl WindowSurface {
         let available_present_modes = caps.present_modes.clone();
 
         // Select the present mode from the low-latency preference and the
-        // display caps, then take its frame latency from the latency
+        // surface's modes, then take its frame latency from the latency
         // profile (V1-D13). A devtools present-mode override wins over both
         // (V1-D15).
         let present_policy = PresentPolicy {
@@ -2144,7 +2144,7 @@ mod tests {
     #[test]
     fn select_present_mode_low_latency_picks_immediate_on_metal() {
         // wgpu-hal/metal advertises exactly Fifo + Immediate. The
-        // low-latency pick is Immediate on every display (S2-1).
+        // low-latency pick is Immediate on every display.
         let modes = [PresentMode::Fifo, PresentMode::Immediate];
         assert_eq!(select_present_mode(&modes, true), PresentMode::Immediate);
     }

@@ -151,8 +151,8 @@ pub enum LatencyProfile {
     #[default]
     Balanced,
     /// Low-latency desktop profile at the display's native rate: Immediate
-    /// where the window presents at a variable rate (ADR-046 decision 30),
-    /// and a tighter event drain budget so input floods cannot starve
+    /// on every display that offers it (ADR-046 decision 30, amended
+    /// 2026-11-18), and a tighter event drain budget so input floods cannot starve
     /// rendering.
     LowLatency,
 }

@@ -4,8 +4,8 @@
 //! (Monterey 12+) and `NSScreen.localizedName` directly via objc2-app-kit.
 //! On macOS it also reads `NSScreen.minimumRefreshInterval` and
 //! `maximumRefreshInterval` (macOS 12+) and `CGDisplayIsBuiltin`, which
-//! decide whether the window presents at a variable rate (ADR-046
-//! decision 30). On other platforms it reports whatever winit knows.
+//! decide whether the window presents at a variable rate. On other
+//! platforms it reports whatever winit knows.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -73,7 +73,7 @@ impl DisplayInfo {
 
     /// Whether a window presents at a variable rate here: a
     /// variable-refresh built-in panel, or full screen on any
-    /// variable-refresh display. Since S2-1 (sitting 2, 2026-11-18) it no
+    /// variable-refresh display. Since 2026-11-18 (sitting 2) it no
     /// longer chooses the present mode: the low-latency profile takes
     /// Immediate on every display. Adaptive-Sync scheduling applies only to
     /// full-screen apps, so a windowed window on an Adaptive-Sync external
