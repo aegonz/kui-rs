@@ -1764,6 +1764,8 @@ dependencies = [
  "kui-frame",
  "kui-macros",
  "kui-perf-schema",
+ "kui-text",
+ "kui-types",
  "lru",
  "lyon_tessellation",
  "objc2 0.5.3",
@@ -1956,6 +1958,27 @@ dependencies = [
  "rustc-hash 2.1.2",
  "tokio",
  "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "kui-text"
+version = "0.32.1"
+dependencies = [
+ "cosmic-text",
+ "kui-frame",
+ "kui-types",
+ "lru",
+ "parking_lot",
+ "rustc-hash 2.1.2",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "kui-types"
+version = "0.32.1"
+dependencies = [
+ "smallvec",
  "wgpu",
 ]
 

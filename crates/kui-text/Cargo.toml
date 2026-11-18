@@ -1,0 +1,34 @@
+[package]
+name = "kui-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's text engine: font system, shaping and layout through cosmic-text, the shaped-text cache and text measurement"
+license.workspace = true
+repository.workspace = true
+keywords = ["text", "shaping", "fonts", "kui"]
+categories = ["gui", "text-processing"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Sum shape requests, text-lock acquisitions and shaped-text cache hits and
+# misses into the per-frame counters kui's global `MetricsCollector`
+# reports. `kui/metrics` turns it on.
+metrics = []
+# The incremental-against-fresh oracle's switches for the shaped-text cache
+# (bypass, recompute on hit) and its checked-shape counter. kui's
+# `incremental_oracle` module reads and writes them; `kui/incremental-oracle`
+# turns it on.
+incremental-oracle = []
+
+[dependencies]
+kui-frame.workspace = true
+kui-types.workspace = true
+cosmic-text.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+unicode-segmentation.workspace = true
