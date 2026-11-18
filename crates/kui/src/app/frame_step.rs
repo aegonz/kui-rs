@@ -464,6 +464,7 @@ impl FrameStep {
             use kui_frame::timings::FrameClass;
             FrameClass::from_demand(lanes.union(self.requested))
                 .with_if(FrameClass::REBUILT, tree_or_overlay_changed)
+                .with_if(FrameClass::RECONCILED, self.container.reconciled())
                 .with_if(FrameClass::LAID_OUT, self.container.laid_out())
                 .with_if(FrameClass::INPUT, self.input_consumed)
                 .with_if(FrameClass::GEOMETRY, pending_geometry.is_some())
@@ -484,11 +485,6 @@ impl FrameStep {
             !lanes.is_empty(),
             u32::try_from(self.deferred.len()).unwrap_or(u32::MAX),
         );
-        #[cfg(feature = "metrics")]
-        {
-            snapshot.timings.class = class;
-        }
-
         // Append the visible devtools cursor marker over the recorded frame.
         // Kept 1:1 with `primitive_ids`; it forces a full redraw so the damage
         // differ needs no stable diff ids for the overlay primitives.
@@ -503,6 +499,16 @@ impl FrameStep {
                 snapshot.force_full_damage =
                     snapshot.force_full_damage.or(Some(FullDamageReason::Input));
             }
+        }
+        // Full damage is final once the devtools overlay has had its say.
+        #[cfg(feature = "metrics")]
+        {
+            use kui_frame::timings::FrameClass;
+            snapshot.timings.class = class.with_if(
+                FrameClass::FULL_DAMAGE,
+                snapshot.force_full_damage.is_some(),
+            );
+            snapshot.timings.kind = Some(info.kind);
         }
 
         {
@@ -1518,6 +1524,102 @@ mod tests {
         assert_eq!(painted, FrameClass::PAINT, "a Paint request repaints only");
         assert!(painted.is_paint_only());
         assert_ne!(mounted, painted);
+    }
+
+    /// A record names the scheduler's frame kind and, beside what was
+    /// asked, what happened: input consumed, a full redraw forced and the
+    /// tree's reconcile run.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_record_carries_the_frame_kind_input_full_damage_and_reconcile_bits() {
+        use kui_frame::timings::{FrameClass, FrameTimings};
+        use kui_frame::{Decision, FrameKind, LATCH_RESERVE, ManualClock, SlotIndex, TickArrival};
+
+        use super::super::wake::WakeSlot;
+        use super::super::window_task::window_scheduler;
+
+        const PERIOD: Duration = Duration::from_nanos(8_333_333);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let container = ViewContainer::new(
+            Box::new(|| Box::new(crate::component::Empty) as Box<dyn crate::component::AnyView>),
+            runtime.handle().clone(),
+            WakeSlot::new(),
+        );
+        let start = Instant::now();
+        let clock = Arc::new(ManualClock::new(start));
+        let mut step = FrameStep::headless(
+            container,
+            Size::new(200.0, 100.0),
+            PERIOD,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+        let Decision::Produce(first) = scheduler.step(start) else {
+            panic!("the window's scheduler asks for the first frame");
+        };
+        let newest = |step: &FrameStep| -> FrameTimings {
+            let mut records = Vec::new();
+            step.timings.ring().latest(1, &mut records);
+            *records.last().expect("a committed record")
+        };
+        let next = |produce: &mut Produce, kind: FrameKind| {
+            let begin = produce.info.begin + PERIOD;
+            clock.set(begin);
+            produce.info.slot = SlotIndex(produce.info.slot.0 + 1);
+            produce.info.begin = begin;
+            produce.info.now = begin;
+            produce.info.target = begin + PERIOD;
+            produce.info.deadline = begin + PERIOD - LATCH_RESERVE;
+            produce.info.kind = kind;
+            begin
+        };
+        step.run(&first, start);
+        let mounted = newest(&step);
+        assert_eq!(mounted.kind, Some(first.info.kind));
+        assert!(
+            mounted.class.contains(FrameClass::RECONCILED),
+            "mounting runs the reconcile: {:?}",
+            mounted.class
+        );
+
+        // Input with a forced full redraw, and nothing to reconcile.
+        let mut produce = first;
+        let begin = next(&mut produce, FrameKind::Input);
+        step.note_input(begin, begin, false);
+        step.stage_full_damage(FullDamageReason::Input);
+        step.request(Lane::Paint);
+        step.run(&produce, begin);
+        let input = newest(&step);
+        assert_eq!(input.kind, Some(FrameKind::Input));
+        assert_eq!(
+            input.class,
+            FrameClass::PAINT
+                .with(FrameClass::INPUT)
+                .with(FrameClass::FULL_DAMAGE)
+        );
+        assert!(
+            input.class.is_paint_only(),
+            "a full redraw is still paint-only"
+        );
+
+        // An environment change reconciles the whole tree.
+        let begin = next(&mut produce, FrameKind::Content);
+        let _ = step.container.environment_mut();
+        step.request(Lane::Rebuild);
+        step.run(&produce, begin);
+        let reconciled = newest(&step);
+        assert_eq!(reconciled.kind, Some(FrameKind::Content));
+        assert!(
+            reconciled
+                .class
+                .contains(FrameClass::REBUILD.with(FrameClass::RECONCILED)),
+            "{:?}",
+            reconciled.class
+        );
+        assert!(!reconciled.class.contains(FrameClass::INPUT));
+        assert!(!reconciled.class.is_paint_only());
     }
 
     /// A record keeps the u the step hands the estimator: the step's clock

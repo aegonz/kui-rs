@@ -395,6 +395,9 @@ pub struct ViewContainer {
     /// Whether the last layout pass ran past its clean early-out; the
     /// frame step copies it into the frame's class.
     laid_out: bool,
+    /// Whether the last rebuild ran the tree's reconcile; the frame step
+    /// copies it into the frame's class.
+    reconciled: bool,
     /// Whether the next layout pass must be a FULL relayout (drop the owner
     /// cache, re-measure the whole tree) rather than an incremental one
     /// (layout-engine-v2 Phase 6). Defaults true (first frame) and is set by
@@ -891,6 +894,7 @@ impl ViewContainer {
             root_mount_pending: true,
             needs_layout: true,
             laid_out: false,
+            reconciled: false,
             needs_full_relayout: true,
             last_layout_structural_version: 0,
             hover: crate::interaction::HoverTracker::new(),
@@ -1077,6 +1081,7 @@ impl ViewContainer {
             root_mount_pending: true,
             needs_layout: true,
             laid_out: false,
+            reconciled: false,
             needs_full_relayout: true,
             last_layout_structural_version: 0,
             hover: crate::interaction::HoverTracker::new(),
@@ -2578,6 +2583,13 @@ impl ViewContainer {
         let size = self.layout_pass();
         self.rearm_deferred_outside_step();
         size
+    }
+
+    /// Whether the last rebuild ran the tree's reconcile, whether or not
+    /// it changed anything.
+    #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+    pub(crate) const fn reconciled(&self) -> bool {
+        self.reconciled
     }
 
     /// Whether the last layout pass ran past its clean early-out, as a

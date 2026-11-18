@@ -62,6 +62,7 @@ impl ViewContainer {
         // so continuous paint work cannot starve declarative overlay sync.
         self.overlay_sync_pending |= self.overlay_providers.take_sync_requested();
         let should_rebuild_tree = self.evaluate_dirty_triggers();
+        self.reconciled = should_rebuild_tree;
 
         // Pending explicit transactions are drained on every frame, whether
         // or not anything reconciles; taking an empty set allocates nothing.

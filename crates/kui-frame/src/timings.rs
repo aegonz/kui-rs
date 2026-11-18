@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::demand::{FrameDemand, Lane};
+use crate::info::FrameKind;
 
 /// One frame's main-pass GPU timing, from pass-level timestamp writes.
 ///
@@ -238,13 +239,15 @@ pub struct InputLatency {
 
 /// What a produced frame was for and what its step did.
 ///
-/// The lanes its demand named, and whether its rebuild reconciled the
-/// tree, its layout pass ran, it consumed input or it applied new
-/// geometry: a copy of bits the frame step already holds, so a reader can
-/// split costs by kind of frame. It serializes as its bits.
+/// What was asked, the lanes its demand named, and what happened: whether
+/// its rebuild ran the tree's reconcile and whether that changed the tree,
+/// whether its layout pass ran, it consumed input, it applied new geometry
+/// or it forced a full redraw. A copy of bits the frame step already
+/// holds, so a reader can split costs by kind of frame. It serializes as
+/// its bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
-pub struct FrameClass(u8);
+pub struct FrameClass(u16);
 
 impl FrameClass {
     /// The frame's demand (fired registrations and requests) named Paint.
@@ -253,7 +256,7 @@ impl FrameClass {
     pub const LAYOUT: Self = Self(1 << 1);
     /// Its demand named Rebuild.
     pub const REBUILD: Self = Self(1 << 2);
-    /// Its rebuild reconciled the tree or an overlay.
+    /// Its rebuild changed the tree or an overlay.
     pub const REBUILT: Self = Self(1 << 3);
     /// Its layout pass ran past the clean early-out.
     pub const LAID_OUT: Self = Self(1 << 4);
@@ -261,6 +264,13 @@ impl FrameClass {
     pub const INPUT: Self = Self(1 << 5);
     /// It applied a new size or scale factor.
     pub const GEOMETRY: Self = Self(1 << 6);
+    /// It asked the render thread to redraw the whole frame (a resize, an
+    /// exposure, the devtools cursor), whatever its damage.
+    pub const FULL_DAMAGE: Self = Self(1 << 7);
+    /// Its rebuild ran the tree's reconcile, whether or not that changed
+    /// anything; [`Self::REBUILT`] says whether it did. An overlay sync
+    /// alone does not set it.
+    pub const RECONCILED: Self = Self(1 << 8);
 
     /// The lanes of `demand`.
     pub const fn from_demand(demand: FrameDemand) -> Self {
@@ -295,14 +305,15 @@ impl FrameClass {
     }
 
     /// The raw bits.
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
-    /// A frame that only repainted: its rebuild reconciled nothing and its
-    /// layout pass did not run.
+    /// A frame that only repainted: its rebuild ran no reconcile and
+    /// changed nothing, and its layout pass did not run. It may still have
+    /// redrawn the whole frame ([`Self::FULL_DAMAGE`]).
     pub const fn is_paint_only(self) -> bool {
-        self.0 & (Self::REBUILT.0 | Self::LAID_OUT.0) == 0
+        self.0 & (Self::REBUILT.0 | Self::RECONCILED.0 | Self::LAID_OUT.0) == 0
     }
 }
 
@@ -360,6 +371,9 @@ pub struct FrameTimings {
     pub deferred_items: u32,
     /// What the frame was for and what its step did.
     pub class: FrameClass,
+    /// Why the scheduler asked for the frame (`FrameInfo::kind`). `None`
+    /// for a record no step wrote.
+    pub kind: Option<FrameKind>,
     /// The frame's render cost r, in ns, as the window's late latch takes
     /// it: the render thread's check plus the end of its selection to the
     /// present call's return, acquire wait left out. `None` for a frame

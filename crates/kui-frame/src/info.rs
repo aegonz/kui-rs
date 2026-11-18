@@ -2,13 +2,15 @@
 
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
+
 /// A display-refresh slot, numbered from the scheduler's first slot.
 /// Slot k spans `[V(k), V(k+1))`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SlotIndex(pub u64);
 
 /// Why a frame is produced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum FrameKind {
     /// The window's first frame.
     Initial,
