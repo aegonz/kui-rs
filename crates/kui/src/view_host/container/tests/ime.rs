@@ -277,3 +277,83 @@ fn modal_text_field_reports_its_caret_in_window_coordinates() {
         "the caret {caret:?} lies in the field {field:?}, in window coordinates"
     );
 }
+
+/// A focused text field inside a scrolled view reports its caret where it
+/// is drawn: the scroll view's cached content bounds carry the offset, so
+/// the caret moves up with the content.
+#[test]
+fn a_text_field_in_a_scrolled_view_reports_its_scrolled_caret() {
+    let (handle, tx) = test_runtime_and_channel();
+    let view_factory: ViewFactory = Box::new(move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            DynView::new({
+                let value = ctx.state(0, String::new);
+                Box::new(
+                    crate::composites::ScrollView::vertical(
+                        VStack::new((
+                            RectView::new().size(300.0, 80.0),
+                            TextField::new(value).placeholder("Name"),
+                            RectView::new().size(300.0, 2000.0),
+                        ))
+                        .spacing(0.0)
+                        .alignment(crate::layout::HorizontalAlignment::Leading),
+                    )
+                    .scrollbar_visibility(crate::composites::ScrollbarVisibility::Hidden)
+                    .frame_size(300.0, 200.0),
+                )
+            })
+        }))
+    });
+    let mut container = ViewContainer::new(view_factory, handle, tx);
+    container.resize(Size::new(300.0, 200.0));
+    container.rebuild();
+    container.layout();
+    container.handle_input(InputEvent::WindowFocusGained {
+        timestamp: EventTimestamp::now(),
+    });
+    container.handle_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 10.0,
+        y: 95.0,
+        modifiers: crate::input::Modifiers::default(),
+        timestamp: EventTimestamp::now(),
+    });
+    container.rebuild();
+    container.layout();
+    assert!(
+        container.focused_element_accepts_text_input(),
+        "clicking the text field focuses it"
+    );
+    let before = container
+        .focused_ime_cursor_area()
+        .expect("a focused text field has a caret");
+
+    container.handle_pointer_signal_input(PointerSignalEvent::Scroll {
+        delta: crate::input::ScrollDelta::Pixels { x: 0.0, y: -30.0 },
+        x: 50.0,
+        y: 150.0,
+        timestamp: EventTimestamp::now(),
+    });
+    container.rebuild();
+    container.layout();
+    let focused = container
+        .interaction_state()
+        .focused()
+        .expect("still focused");
+    let field = container
+        .element_bounds(focused)
+        .expect("the field is laid out");
+    let after = container
+        .focused_ime_cursor_area()
+        .expect("the scrolled field still has a caret");
+    assert!(
+        after.top() < before.top(),
+        "the caret moves up with the content: {before:?}, then {after:?}"
+    );
+    assert_eq!(after.left(), before.left(), "and not sideways");
+    assert!(
+        field.contains_rect(&after),
+        "the caret {after:?} lies in the scrolled field {field:?}"
+    );
+}

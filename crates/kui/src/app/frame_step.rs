@@ -2228,6 +2228,17 @@ mod host_call_tests {
         }
     }
 
+    fn release(x: f32, y: f32) -> InputEvent {
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+            x,
+            y,
+            modifiers: crate::input::Modifiers::default(),
+            timestamp: EventTimestamp::now(),
+        }
+    }
+
     fn pointer_rect() -> Box<dyn AnyView> {
         Box::new(
             RectView::new()
@@ -2544,6 +2555,58 @@ mod host_call_tests {
         assert!(
             after.x > before.x && after.y == before.y,
             "the area follows the caret: {before:?}, then {after:?}"
+        );
+    }
+
+    /// A text field that a press outside it blurs, alone in the window.
+    fn blurrable_field() -> Box<dyn AnyView> {
+        Box::new(Reactive::scope(|ctx: &mut ReactiveContext<'_>| {
+            DynView::new({
+                let value = ctx.state(0, String::new);
+                let focused = ctx.focus(1);
+                focused.blur_on_outside_press();
+                Box::new(
+                    TextField::new(value)
+                        .placeholder("Name")
+                        .focus_state(focused),
+                )
+            })
+        }))
+    }
+
+    /// A field focused again after a blur hands the host its caret again,
+    /// though the caret did not move: the host forgot it when IME went off.
+    #[test]
+    fn the_caret_area_is_sent_again_when_a_field_is_focused_again() {
+        let (cell, _sink) = HostCallCell::counting(WindowId::next());
+        let mut rig = Rig::new(blurrable_field, Arc::clone(&cell));
+        let _ = cell.take();
+        rig.input(InputEvent::WindowFocusGained {
+            timestamp: EventTimestamp::now(),
+        });
+        rig.input(click(10.0, 15.0));
+        rig.input(release(10.0, 15.0));
+        rig.frame();
+        let focused = cell.take();
+        assert_eq!(focused.ime_allowed, Some(true), "{focused:?}");
+        let area = focused.ime_area.expect("the first focus sends the caret");
+
+        rig.input(click(50.0, 300.0));
+        rig.input(release(50.0, 300.0));
+        rig.frame();
+        let blurred = cell.take();
+        assert_eq!(blurred.ime_allowed, Some(false), "{blurred:?}");
+        assert_eq!(blurred.ime_area, None, "{blurred:?}");
+
+        rig.input(click(10.0, 15.0));
+        rig.input(release(10.0, 15.0));
+        rig.frame();
+        let refocused = cell.take();
+        assert_eq!(refocused.ime_allowed, Some(true), "{refocused:?}");
+        assert_eq!(
+            refocused.ime_area,
+            Some(area),
+            "the same caret is sent again: {refocused:?}"
         );
     }
 
