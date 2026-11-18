@@ -80,11 +80,7 @@ pub(super) fn scroll_event_at(
         delta,
         x,
         y,
-        timestamp: EventTimestamp {
-            instant,
-            received: instant,
-            tick: 0,
-        },
+        timestamp: EventTimestamp::new(instant, instant, 0),
     }
 }
 
@@ -97,11 +93,7 @@ pub(super) fn flick_through(
     let started = PointerGestureEvent::PanZoomStart {
         x: 10.0,
         y: 10.0,
-        timestamp: EventTimestamp {
-            instant: start,
-            received: start,
-            tick: 0,
-        },
+        timestamp: EventTimestamp::new(start, start, 0),
     };
     crate::component::AnyElement::on_pointer_gesture(element, &started, bounds);
     for i in 0..5_u64 {
@@ -110,22 +102,22 @@ pub(super) fn flick_through(
             scale_delta: 0.0,
             x: 10.0,
             y: 10.0,
-            timestamp: EventTimestamp {
-                instant: start + Duration::from_millis(i * 16),
-                received: start + Duration::from_millis(i * 16),
-                tick: i,
-            },
+            timestamp: EventTimestamp::new(
+                start + Duration::from_millis(i * 16),
+                start + Duration::from_millis(i * 16),
+                i,
+            ),
         };
         crate::component::AnyElement::on_pointer_gesture(element, &event, bounds);
     }
     let ended = PointerGestureEvent::PanZoomEnd {
         x: 10.0,
         y: 10.0,
-        timestamp: EventTimestamp {
-            instant: start + Duration::from_millis(80),
-            received: start + Duration::from_millis(80),
-            tick: 80,
-        },
+        timestamp: EventTimestamp::new(
+            start + Duration::from_millis(80),
+            start + Duration::from_millis(80),
+            80,
+        ),
     };
     crate::component::AnyElement::on_pointer_gesture(element, &ended, bounds);
 }

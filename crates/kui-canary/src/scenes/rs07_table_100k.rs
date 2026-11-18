@@ -609,11 +609,8 @@ impl Table100kScene {
                 // more than 50 ms after its direct end is dropped, and a debug
                 // frame can take longer than that in real time.
                 let stamped = epoch + frame_elapsed(frame);
-                let timestamp = EventTimestamp {
-                    instant: stamped,
-                    received: stamped,
-                    ..harness.next_timestamp()
-                };
+                let timestamp =
+                    EventTimestamp::new(stamped, stamped, harness.next_timestamp().tick);
                 let at = grid.center();
                 wheel_sequence(harness, phase.event(id, at.x, at.y, timestamp));
             }

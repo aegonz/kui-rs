@@ -62,6 +62,8 @@ pub use any_view::{AnyView, RebuildOutcome};
 pub use command_provider::CommandProvider;
 pub use element::Element;
 pub use event_handler::{EventHandler, ScrollReveal};
+#[cfg(feature = "metrics")]
+pub(crate) use events::OsStamp;
 pub(crate) use events::TranslatedSubtree;
 pub use events::{
     CommandContext, EventCapture, EventContext, EventDisposition, EventFocus, EventInvalidation,

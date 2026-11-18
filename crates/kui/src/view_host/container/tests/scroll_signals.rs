@@ -281,11 +281,11 @@ fn wheel_tail(
 }
 
 fn timestamp_after(base: EventTimestamp, millis: u64) -> EventTimestamp {
-    EventTimestamp {
-        instant: base.instant + Duration::from_millis(millis),
-        received: base.instant + Duration::from_millis(millis),
-        tick: base.tick + millis,
-    }
+    EventTimestamp::new(
+        base.instant + Duration::from_millis(millis),
+        base.instant + Duration::from_millis(millis),
+        base.tick + millis,
+    )
 }
 
 fn collect_scroll_offsets(container: &ViewContainer) -> Vec<ScrollOffset> {
@@ -1478,11 +1478,11 @@ fn mounted_trackpad_cancel_recovers_rubber_band_without_momentum() {
             scale_delta: 0.0,
             x: 20.0,
             y: 16.0,
-            timestamp: EventTimestamp {
-                instant: start.instant + Duration::from_millis(16),
-                received: start.instant + Duration::from_millis(16),
-                tick: start.tick + 1,
-            },
+            timestamp: EventTimestamp::new(
+                start.instant + Duration::from_millis(16),
+                start.instant + Duration::from_millis(16),
+                start.tick + 1
+            ),
         },
     ));
     assert!(collect_scroll_offsets(&container)[0].y < 0.0);
@@ -1492,11 +1492,11 @@ fn mounted_trackpad_cancel_recovers_rubber_band_without_momentum() {
         PointerGestureEvent::PanZoomCancel {
             x: 20.0,
             y: 16.0,
-            timestamp: EventTimestamp {
-                instant: start.instant + Duration::from_millis(32),
-                received: start.instant + Duration::from_millis(32),
-                tick: start.tick + 2,
-            },
+            timestamp: EventTimestamp::new(
+                start.instant + Duration::from_millis(32),
+                start.instant + Duration::from_millis(32),
+                start.tick + 2
+            ),
         },
     ));
 
@@ -1521,10 +1521,12 @@ fn momentum_value_ticks_advance_without_recomposing_the_root_factory() {
     assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
 
     let start = std::time::Instant::now();
-    let timestamp_at = |elapsed_ms: u64| EventTimestamp {
-        instant: start + Duration::from_millis(elapsed_ms),
-        received: start + Duration::from_millis(elapsed_ms),
-        tick: elapsed_ms,
+    let timestamp_at = |elapsed_ms: u64| {
+        EventTimestamp::new(
+            start + Duration::from_millis(elapsed_ms),
+            start + Duration::from_millis(elapsed_ms),
+            elapsed_ms,
+        )
     };
     let update_at = |delta_y: f32, elapsed_ms: u64| PointerGestureEvent::PanZoomUpdate {
         pan_delta: (0.0, delta_y),

@@ -82,6 +82,8 @@ pub use modifiers::{
 pub use retained::RetainedRemovals;
 pub use services::ComponentServices;
 pub use theme_provider::{ThemeProvider, ThemeProviderElement};
+#[cfg(feature = "metrics")]
+pub(crate) use traits::OsStamp;
 pub(crate) use traits::TranslatedSubtree;
 pub use traits::{
     Accessible, AnyElement, AnyView, CommandContext, CommandProvider, Element, EventCapture,

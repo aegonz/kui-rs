@@ -8,14 +8,19 @@
 //! platform but macOS). The receive time of an OS-stamped event
 //! (`EventTimestamp::received`) schedules its frame; the record carries the
 //! newest input's receive time beside its event time, so the span from the
-//! OS event to the host's receipt can be read per frame.
+//! OS event to the host's receipt can be read per frame, and the oldest
+//! input's receive time beside its own. It also carries what the host knew
+//! of the newest input's OS time (`FrameTimings::input_newest_os`): why the
+//! event time is not the OS time, and the OS time it did not use.
 //! Events coalesced away in the per-window queue
 //! (`QueueCoalesceKey::PointerMove`) never reach the window task, so the
 //! *oldest consumed* input is the oldest event the task processed.
 
 use std::time::Instant;
 
-use kui_frame::timings::{FrameTimings, PresentedSource, stamp_ns, timing_epoch};
+use kui_frame::timings::{FrameTimings, OsEventTime, PresentedSource, stamp_ns, timing_epoch};
+
+use crate::component::EventTimestamp;
 
 use super::latency_histogram::{FrameLatencyHistogram, latency_bucket_index};
 
@@ -25,9 +30,12 @@ use super::latency_histogram::{FrameLatencyHistogram, latency_bucket_index};
 pub struct InputSpan {
     count: u32,
     oldest_at: Option<Instant>,
+    oldest_received: Option<Instant>,
     newest_at: Option<Instant>,
     newest_received: Option<Instant>,
     newest_dequeued: Option<Instant>,
+    newest_os: OsEventTime,
+    newest_os_unused: Option<Instant>,
 }
 
 impl InputSpan {
@@ -53,6 +61,30 @@ impl InputSpan {
     /// event time `at` (an OS-stamped event; `received == at` otherwise).
     /// The newest input's receipt rides the record with its event time.
     pub fn note_received(&mut self, at: Instant, received: Instant, dequeued: Instant) {
+        self.note_with_os(at, received, dequeued, OsEventTime::Injected, None);
+    }
+
+    /// [`Self::note_received`] for an input as the host stamped it: its
+    /// event time, its receipt and what the host knew of its OS time.
+    pub fn note_timestamp(&mut self, timestamp: EventTimestamp, dequeued: Instant) {
+        let os = timestamp.os_stamp();
+        self.note_with_os(
+            timestamp.instant,
+            timestamp.received,
+            dequeued,
+            os.cause,
+            os.unused,
+        );
+    }
+
+    fn note_with_os(
+        &mut self,
+        at: Instant,
+        received: Instant,
+        dequeued: Instant,
+        os: OsEventTime,
+        os_unused: Option<Instant>,
+    ) {
         debug_assert!(
             at >= timing_epoch(),
             "an event time before the timing epoch would record a latency too low \
@@ -61,11 +93,16 @@ impl InputSpan {
              raise an earlier instant to it"
         );
         self.count = self.count.saturating_add(1);
-        self.oldest_at = Some(self.oldest_at.map_or(at, |oldest| oldest.min(at)));
+        if self.oldest_at.is_none_or(|oldest| at < oldest) {
+            self.oldest_at = Some(at);
+            self.oldest_received = Some(received);
+        }
         if self.newest_at.is_none_or(|newest| at >= newest) {
             self.newest_at = Some(at);
             self.newest_received = Some(received);
             self.newest_dequeued = Some(dequeued);
+            self.newest_os = os;
+            self.newest_os_unused = os_unused;
         }
     }
 
@@ -92,6 +129,9 @@ impl InputSpan {
         frame.input_newest_ns = self.newest_at.map_or(0, stamp_ns);
         frame.input_newest_received_ns = self.newest_received.map_or(0, stamp_ns);
         frame.input_newest_dequeued_ns = self.newest_dequeued.map_or(0, stamp_ns);
+        frame.input_oldest_received_ns = self.oldest_received.map_or(0, stamp_ns);
+        frame.input_newest_os = self.newest_os;
+        frame.input_newest_os_ns = self.newest_os_unused.map_or(0, stamp_ns);
     }
 }
 
@@ -225,6 +265,33 @@ mod tests {
         assert_eq!(record.input_newest_received_ns, record.input_newest_ns);
         InputSpan::default().apply_to(&mut record);
         assert_eq!(record.input_newest_received_ns, 0, "no input, no receipt");
+    }
+
+    /// The oldest input's receipt rides beside the oldest event time, and
+    /// the newest input's OS-time cause beside the newest.
+    #[test]
+    fn input_span_carries_the_oldest_receipt_and_the_newest_os_cause() {
+        let mut span = InputSpan::default();
+        span.note_received(at_us(2_000), at_us(2_300), at_us(2_400));
+        span.note_received(at_us(1_000), at_us(1_700), at_us(2_400));
+        let stale = EventTimestamp::new(at_us(3_000), at_us(3_000), 7).with_os_stamp(
+            crate::component::OsStamp {
+                cause: OsEventTime::Stale,
+                unused: Some(at_us(100)),
+            },
+        );
+        span.note_timestamp(stale, at_us(3_100));
+        let mut record = FrameTimings::new(1);
+        span.apply_to(&mut record);
+        assert_eq!(record.input_oldest_ns, stamp_ns(at_us(1_000)));
+        assert_eq!(record.input_oldest_received_ns, stamp_ns(at_us(1_700)));
+        assert_eq!(record.input_newest_os, OsEventTime::Stale);
+        assert_eq!(record.input_newest_os_ns, stamp_ns(at_us(100)));
+        let mut plain = InputSpan::default();
+        plain.note(at_us(4_000), at_us(4_100));
+        plain.apply_to(&mut record);
+        assert_eq!(record.input_newest_os, OsEventTime::Injected);
+        assert_eq!(record.input_newest_os_ns, 0);
     }
 
     /// The receipt is a copy of a time the host already took: noting it and

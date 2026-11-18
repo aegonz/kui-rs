@@ -211,10 +211,12 @@ fn wheel_sequence_momentum_updates_do_not_allocate_or_clone_the_path() {
     h.pump_until_idle();
 
     let epoch = h.now();
-    let timestamp_at = |elapsed_ms: u64| EventTimestamp {
-        instant: epoch + Duration::from_millis(elapsed_ms),
-        received: epoch + Duration::from_millis(elapsed_ms),
-        tick: elapsed_ms,
+    let timestamp_at = |elapsed_ms: u64| {
+        EventTimestamp::new(
+            epoch + Duration::from_millis(elapsed_ms),
+            epoch + Duration::from_millis(elapsed_ms),
+            elapsed_ms,
+        )
     };
     let id = WheelSequenceId(1);
     let container = h.container_mut();

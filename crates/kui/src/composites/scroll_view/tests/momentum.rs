@@ -18,11 +18,7 @@ fn cancelled_trackpad_gesture_never_launches_momentum() {
     let started = PointerGestureEvent::PanZoomStart {
         x: 10.0,
         y: 10.0,
-        timestamp: EventTimestamp {
-            instant: start,
-            received: start,
-            tick: 0,
-        },
+        timestamp: EventTimestamp::new(start, start, 0),
     };
     crate::component::AnyElement::on_pointer_gesture(&mut element, &started, bounds);
     for i in 1..=5_u64 {
@@ -31,11 +27,11 @@ fn cancelled_trackpad_gesture_never_launches_momentum() {
             scale_delta: 0.0,
             x: 10.0,
             y: 10.0,
-            timestamp: EventTimestamp {
-                instant: start + Duration::from_millis(i * 16),
-                received: start + Duration::from_millis(i * 16),
-                tick: i,
-            },
+            timestamp: EventTimestamp::new(
+                start + Duration::from_millis(i * 16),
+                start + Duration::from_millis(i * 16),
+                i,
+            ),
         };
         crate::component::AnyElement::on_pointer_gesture(&mut element, &update, bounds);
     }
@@ -43,11 +39,11 @@ fn cancelled_trackpad_gesture_never_launches_momentum() {
     let cancelled = PointerGestureEvent::PanZoomCancel {
         x: 10.0,
         y: 10.0,
-        timestamp: EventTimestamp {
-            instant: start + Duration::from_millis(96),
-            received: start + Duration::from_millis(96),
-            tick: 96,
-        },
+        timestamp: EventTimestamp::new(
+            start + Duration::from_millis(96),
+            start + Duration::from_millis(96),
+            96,
+        ),
     };
     crate::component::AnyElement::on_pointer_gesture(&mut element, &cancelled, bounds);
 
@@ -126,11 +122,11 @@ fn momentum_grab_to_stop_cancels_decay() {
     let grab = PointerGestureEvent::PanZoomStart {
         x: 10.0,
         y: 10.0,
-        timestamp: EventTimestamp {
-            instant: start + Duration::from_millis(120),
-            received: start + Duration::from_millis(120),
-            tick: 120,
-        },
+        timestamp: EventTimestamp::new(
+            start + Duration::from_millis(120),
+            start + Duration::from_millis(120),
+            120,
+        ),
     };
     crate::component::AnyElement::on_pointer_gesture(&mut element, &grab, bounds);
     assert!(!element.is_momentum_active());

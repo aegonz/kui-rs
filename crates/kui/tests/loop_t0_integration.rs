@@ -136,11 +136,7 @@ fn wake_slot_is_empty(wake: &WakeSlot) -> bool {
 /// always requests a redraw (hover teardown), so the stream carries
 /// redraw-requesting pointer input at every other event.
 fn pointer(at: Instant, n: u64) -> WindowEvent {
-    let timestamp = EventTimestamp {
-        instant: at,
-        received: at,
-        tick: n,
-    };
+    let timestamp = EventTimestamp::new(at, at, n);
     if n.is_multiple_of(2) {
         WindowEvent::Input(InputEvent::MouseMoved {
             x: 20.0,
@@ -623,11 +619,7 @@ fn a_cursor_change_wakes_the_host_once_until_it_takes_the_calls() {
         WindowEvent::Input(InputEvent::MouseMoved {
             x,
             y: 20.0,
-            timestamp: EventTimestamp {
-                instant: at,
-                received: at,
-                tick,
-            },
+            timestamp: EventTimestamp::new(at, at, tick),
         })
     };
     let into_rect = moved(&run, 20.0, 1);
@@ -691,11 +683,7 @@ fn a_focused_text_field_hands_the_host_ime_and_its_caret_area() {
 
     let stamp = |run: &Manual, tick: u64| {
         let at = run.now();
-        EventTimestamp {
-            instant: at,
-            received: at,
-            tick,
-        }
+        EventTimestamp::new(at, at, tick)
     };
     let focus = WindowEvent::Input(InputEvent::WindowFocusGained {
         timestamp: stamp(&run, 1),
@@ -1039,11 +1027,7 @@ fn a_pointer_is_scheduled_on_its_receipt_not_its_os_time() {
     let at = received - Duration::from_millis(7);
     let before = run.harness.probe().frames.len();
     run.send(WindowEvent::Input(InputEvent::MouseLeft {
-        timestamp: EventTimestamp {
-            instant: at,
-            received,
-            tick: 1,
-        },
+        timestamp: EventTimestamp::new(at, received, 1),
     }));
     let state = run.harness.probe();
     assert_eq!(state.frames.len(), before + 1, "{state:?}");
@@ -1135,11 +1119,7 @@ mod os_time_latency {
         run.send(WindowEvent::Input(InputEvent::MouseMoved {
             x: 50.0,
             y: 50.0,
-            timestamp: EventTimestamp {
-                instant: at,
-                received,
-                tick: 1,
-            },
+            timestamp: EventTimestamp::new(at, received, 1),
         }));
         let state = run.harness.probe();
         assert_eq!(state.frames.len(), before + 1, "{state:?}");
@@ -1594,11 +1574,7 @@ fn a_frame_labelled_into_the_next_slot_fires_a_long_press_due_before_its_slot() 
         x: 50.0,
         y: 50.0,
         modifiers: Modifiers::default(),
-        timestamp: EventTimestamp {
-            instant: press_at,
-            received: press_at,
-            tick: 1,
-        },
+        timestamp: EventTimestamp::new(press_at, press_at, 1),
     }));
     run.steps(92); // V(19)
     assert_eq!(run.now(), begin - PERIOD);
@@ -1708,11 +1684,7 @@ fn a_button_moved_under_a_still_pointer_renders_one_frame() {
     run.send(WindowEvent::Input(InputEvent::MouseMoved {
         x: 50.0,
         y: 80.0,
-        timestamp: EventTimestamp {
-            instant: now,
-            received: now,
-            tick: 1,
-        },
+        timestamp: EventTimestamp::new(now, now, 1),
     }));
     // Until the link stops: the pointer's frames are done.
     let mut periods = 0;
@@ -3420,11 +3392,7 @@ fn occlusion_drops_a_retry_still_owed() {
 
 fn focus(gained: bool) -> WindowEvent {
     let now = Instant::now();
-    let timestamp = EventTimestamp {
-        instant: now,
-        received: now,
-        tick: 0,
-    };
+    let timestamp = EventTimestamp::new(now, now, 0);
     WindowEvent::Input(if gained {
         InputEvent::WindowFocusGained { timestamp }
     } else {
@@ -3846,11 +3814,7 @@ fn a_frame_start_is_filed_under_the_wake_that_started_it() {
     let now = run.now();
     run.harness
         .send(WindowEvent::Input(InputEvent::WindowFocusGained {
-            timestamp: EventTimestamp {
-                instant: now,
-                received: now,
-                tick: 1,
-            },
+            timestamp: EventTimestamp::new(now, now, 1),
         }));
     // The hook's deadline is the link's, not one the harness sent.
     run.harness.wait_until(SETTLE, |state| {
