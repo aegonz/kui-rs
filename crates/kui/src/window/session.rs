@@ -240,6 +240,10 @@ pub struct WindowOptions {
     /// live resize reveals the window beyond its last frame, and what each
     /// frame clears to. The app passes its theme's background. Defaults to
     /// sRGB (30, 30, 46).
+    ///
+    /// Its alpha is ignored: the window's layer and surface are opaque. It
+    /// is read once, when the window is created; a later theme change does
+    /// not reach the layer or the clears.
     pub background: Color,
     /// Optional app-owned live theme controller for this window.
     pub theme_controller: Option<Arc<dyn AnyThemeController>>,
@@ -358,6 +362,7 @@ impl WindowOptions {
 
     /// Set the window's background: the app's theme background, shown
     /// before the first frame and where a live resize reveals the window.
+    /// Opaque, and fixed when the window is created (see the field).
     pub const fn background(mut self, background: Color) -> Self {
         self.background = background;
         self
