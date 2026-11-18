@@ -1251,21 +1251,27 @@ mod tests {
 
     #[test]
     fn each_surface_failure_requests_a_reproduce_and_no_other_skip_does() {
-        for (outcome, pings) in [
-            (SlotOutcome::SurfaceLost, 1),
-            (SlotOutcome::SurfaceOutdated, 1),
-            (SlotOutcome::AcquireTimeout, 1),
-            (SlotOutcome::Occluded, 0),
-            (SlotOutcome::IdenticalComposite, 0),
+        // Before the first present an occluded skip asks too; no other
+        // non-transient skip does, before it or after it.
+        for (outcome, before_present, after_present) in [
+            (SlotOutcome::SurfaceLost, 1, 1),
+            (SlotOutcome::SurfaceOutdated, 1, 1),
+            (SlotOutcome::AcquireTimeout, 1, 1),
+            (SlotOutcome::Occluded, 1, 0),
+            (SlotOutcome::IdenticalComposite, 0, 0),
         ] {
-            // After a present: before one, an occluded skip asks too.
+            assert_eq!(
+                retries_for_script(vec![SurfaceFrameStatus::Skipped(outcome)]),
+                before_present,
+                "{outcome:?} before the first present"
+            );
             assert_eq!(
                 retries_for_script(vec![
                     SurfaceFrameStatus::Submitted,
                     SurfaceFrameStatus::Skipped(outcome)
                 ]),
-                pings,
-                "{outcome:?}"
+                after_present,
+                "{outcome:?} after a present"
             );
         }
     }
