@@ -127,8 +127,8 @@ pub struct WindowTaskConfig {
     pub screenshot_gpu: Option<crate::devtools::ScreenshotGpu>,
 }
 
-/// Whether a new window's task waits for the system's visibility report
-/// before it attempts its first frame (`WindowTaskParts::first_frame_on_visible`).
+/// Whether a new window's first present waits for the system's visibility
+/// report (`WindowTaskParts::first_frame_on_visible`).
 /// The host's windows and the `testing` harness's new windows both read it.
 pub(crate) const NEW_WINDOW_FIRST_FRAME_ON_VISIBLE: bool =
     new_window_first_frame_on_visible(cfg!(target_os = "macos"));
@@ -161,9 +161,12 @@ pub(crate) struct WindowTaskParts {
     pub size: Size,
     pub latency_profile: LatencyProfile,
     pub os_activity: Arc<OsActivityCell>,
-    /// The window is shown but the system has not yet reported it visible
-    /// (a new window): the task produces nothing until the host's first
-    /// `Occluded { occluded: false }`.
+    /// A new window not yet reported visible: its render thread was spawned
+    /// holding its first present, which the host releases on the system's
+    /// first visibility report. The task builds and publishes its first
+    /// frame at once, and builds on demand for at most
+    /// [`FIRST_FRAME_FLAT_RETRY`] while it waits; past that, with no report,
+    /// it treats the window as occluded.
     pub first_frame_on_visible: bool,
     #[cfg(feature = "metrics")]
     pub timings: Arc<crate::metrics::WindowTimings>,
@@ -223,6 +226,14 @@ pub struct WindowTask {
     /// Until it has, a failed present is retried every native period
     /// (`RetryBackoff::fail_first_frame`).
     presented: bool,
+    /// While a new window waits for its first visibility report: the
+    /// instant after which, with no report, the task treats the window as
+    /// occluded. `None` once the report came, the window was reported
+    /// occluded, or the instant passed, and for a window that never waited.
+    first_frame_by: Option<Instant>,
+    /// The handle that releases the render thread's first present, until
+    /// the host takes it (`take_first_present_release`).
+    first_present: Option<super::render_thread::FirstPresentRelease>,
     /// When to produce: one frame per slot, the input rule, idle stop.
     scheduler: FrameScheduler,
     /// The late latch's per-frame join: each published frame's u, r
@@ -464,7 +475,14 @@ impl WindowTask {
         // hand-off across the thread boundary. The render thread signals the
         // wake slot with `RETRY` after a transiently skipped present, so the
         // retry frame always has demand (audit C4+C6).
-        let render_thread = RenderThread::spawn(compositor, id, Arc::clone(&wake), render_timings);
+        let render_thread = RenderThread::spawn(
+            compositor,
+            id,
+            Arc::clone(&wake),
+            render_timings,
+            NEW_WINDOW_FIRST_FRAME_ON_VISIBLE,
+        );
+        let first_present = render_thread.first_present_release();
         let sink: Arc<dyn LinkSink> = Arc::clone(&wake) as Arc<dyn LinkSink>;
         let link = Box::new(LinkThread::global().register(vsync, sink));
         #[cfg_attr(not(feature = "devtools"), allow(unused_mut))]
@@ -490,33 +508,40 @@ impl WindowTask {
         {
             task.screenshot_gpu = screenshot_gpu;
         }
+        task.first_present = Some(first_present);
         task
+    }
+
+    /// The handle the host calls when the system reports the window visible,
+    /// which lets the render thread present the frame already built. Taken
+    /// once, by the host, before the task moves to its UI thread.
+    pub(crate) fn take_first_present_release(
+        &mut self,
+    ) -> Option<super::render_thread::FirstPresentRelease> {
+        self.first_present.take()
     }
 
     /// Assemble a window task. The scheduler starts with the window active
     /// and the initial geometry pending, so the first iteration produces the
-    /// first frame; a window that waits for its visibility report produces it
-    /// when the report arrives.
+    /// first frame, also for a window not yet reported visible: its render
+    /// thread holds the drawable, not the build.
     pub(crate) fn from_parts(parts: WindowTaskParts) -> Self {
         let tick_arrival = parts.link.tick_arrival();
-        let mut scheduler = window_scheduler(parts.period, tick_arrival);
+        let scheduler = window_scheduler(parts.period, tick_arrival);
+        let activity = ActivityState::ACTIVE;
         // wgpu refuses a drawable until the system reports the window
-        // visible, about 12.5 ms after an opaque window is shown (measured).
-        // A new window therefore starts occluded: the loop attempts no frame
-        // until the host's first `Occluded { occluded: false }`, and the
-        // exposure that report produces is the window's first frame.
-        let activity = ActivityState {
-            occluded: parts.first_frame_on_visible,
-            ..ActivityState::ACTIVE
-        };
-        if parts.first_frame_on_visible {
-            scheduler.observe(SchedulerEvent::Activity(activity));
+        // visible, about 12.5 ms after an opaque window is shown (measured),
+        // and a window's first frame costs about 24 ms of CPU. The frame is
+        // built during that wait; the render thread presents it on the
+        // report. One clock read per window.
+        let first_frame_by = parts.first_frame_on_visible.then(|| {
+            let now = parts.clock.now();
             // The T3 fail-fast reads it: a window never reported visible
-            // fails fast instead of running with no frame. One clock read
-            // per window.
+            // fails fast instead of running with no frame on screen.
             #[cfg(feature = "metrics")]
-            parts.timings.note_occluded(parts.clock.now(), true);
-        }
+            parts.timings.note_occluded(now, true);
+            now + FIRST_FRAME_FLAT_RETRY
+        });
         let registry_shutdown = RegistryShutdownGuard(Arc::clone(parts.container.scheduler()));
         let mut step = FrameStep::new(FrameStepParts {
             session_id: parts.session_id,
@@ -541,6 +566,8 @@ impl WindowTask {
             armed: None,
             retry: RetryBackoff::default(),
             presented: false,
+            first_frame_by,
+            first_present: None,
             scheduler,
             cost_join: StageCostJoin::new(),
             clock: parts.clock,
@@ -1205,6 +1232,21 @@ impl WindowTask {
             // the bits; `observe_registrations` also keeps them demand.
             return;
         }
+        if let Some(by) = self.first_frame_by
+            && now >= by
+        {
+            // A new window still not reported visible after the flat retry:
+            // taken to be hidden after all (another Space, minimised, the
+            // app hidden). It builds nothing more until it is reported
+            // visible, which exposes it as any occluded window.
+            self.first_frame_by = None;
+            self.set_activity(ActivityState {
+                occluded: true,
+                ..self.activity
+            });
+            self.step.clear_consumed_input();
+            return;
+        }
         let _reclaim = self._registry_shutdown.0.defer_reclaim();
         let outcome = self.step.run(produce, now);
         #[cfg(feature = "testing")]
@@ -1480,6 +1522,14 @@ impl WindowTask {
             }
             WindowEvent::RedrawRequested => self.request(Lane::Paint, now),
             WindowEvent::Occluded { occluded } => {
+                if self.first_frame_by.take().is_some() && !occluded {
+                    // A new window's first visibility report. The host has
+                    // released the render thread, which presents the frame
+                    // this task already built: nothing to build here.
+                    #[cfg(feature = "metrics")]
+                    self.timings.note_occluded(now, false);
+                    return;
+                }
                 if self.activity.occluded == occluded {
                     return;
                 }
@@ -1627,7 +1677,9 @@ const RETRY_FORGET_SLOTS: u32 = 64;
 /// system reports the window visible, which took 12.5 ms for an opaque
 /// window and about 158 ms for a transparent one (one machine, measured).
 /// Past it the window is taken to be hidden after all, and per-period
-/// retries would only spend power.
+/// retries would only spend power. A new window not reported visible by
+/// then is treated as occluded, for the same reason: it stops building
+/// frames nobody sees.
 const FIRST_FRAME_FLAT_RETRY: Duration = Duration::from_millis(250);
 
 /// When the re-produce a transient present failure owes is due (H-3).

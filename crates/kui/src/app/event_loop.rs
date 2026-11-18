@@ -413,8 +413,10 @@ impl AppHandler {
                 active: Arc::clone(&a11y_active),
             },
         );
-        window.set_visible(true);
 
+        // The window stays hidden until its first frame is being built: the
+        // surface and the layer's background come first, so the window is
+        // never shown without them.
         let surface = WindowSurface::new(
             &self.graphics,
             window.clone(),
@@ -479,8 +481,15 @@ impl AppHandler {
 
         self.record_window_open(session_id, id, window.as_ref());
         self.maybe_start_devtools(&mut task);
+        if let Some(entry) = self.windows.get_mut(id) {
+            entry.first_present = task.take_first_present_release();
+        }
+        // The UI thread builds the first frame at once (the scheduler starts
+        // with geometry pending, so no redraw request is needed); the window
+        // is shown while it does. Its render thread takes the drawable only
+        // when the system reports the window visible (`handle_occluded`).
         self.spawn_window_task(task, id);
-        window.request_redraw();
+        window.set_visible(true);
         if options.focus_on_open {
             Self::focus_window_with_attention(window.as_ref());
         }
@@ -1510,8 +1519,15 @@ impl AppHandler {
     /// minimized). While occluded, the `WindowTask`'s frame scheduler idles
     /// and its link stops, so nothing presents to an invisible surface; the
     /// exposure produces one full-damage frame.
+    ///
+    /// A visible report first lets a new window's render thread present the
+    /// frame its UI thread already built, here on the main thread, so the
+    /// present does not wait for the UI thread to take the event.
     fn handle_occluded(&self, id: WindowId, occluded: bool) {
         if let Some(entry) = self.windows.get(id) {
+            if !occluded && let Some(first_present) = &entry.first_present {
+                first_present.window_visible();
+            }
             let _ = entry.event_tx.send(WindowEvent::Occluded { occluded });
         }
     }

@@ -2996,42 +2996,259 @@ fn a_retry_owed_before_a_registration_deadline_is_armed_first() {
     run.harness.shutdown();
 }
 
+/// How long a test that expects the render thread to present nothing waits
+/// for a present that should not come (wall clock: nothing can report that
+/// none is coming).
+const NO_PRESENT_PAUSE: Duration = Duration::from_millis(30);
+
 /// A new window is shown before the system reports it visible, and wgpu
-/// refuses a drawable until then. Its loop produces nothing until the
-/// host's first `Occluded { occluded: false }`, and that report produces
-/// the first frame at once, which reaches the presenter.
+/// refuses a drawable until then. Its loop builds and publishes the first
+/// frame at once, at creation, without waiting for the report.
 #[test]
 #[cfg_attr(
     not(target_os = "macos"),
     ignore = "only a macOS window waits for its visibility report"
 )]
-fn the_first_frame_waits_for_the_window_to_be_reported_visible() {
-    let mut run = Manual::start_before_visible(Box::new(empty));
-    run.send(WindowEvent::RedrawRequested);
-    run.steps(40);
-    let state = run.harness.probe();
-    assert!(
-        state.frames.is_empty(),
-        "no frame before the window is reported visible: {:?}",
-        state.frames
-    );
-    assert!(!run.link.lock().running, "the link waits too");
-    assert_eq!(
-        state.parks_with_pending_unarmed, 0,
-        "a wait for the visibility report is not a HOST-15 park"
-    );
-    let visible = run.now();
-    run.send(WindowEvent::Occluded { occluded: false });
+fn a_new_window_builds_its_first_frame_before_it_is_reported_visible() {
+    let created = Instant::now();
+    let run = Manual::start_before_visible(Box::new(empty));
     let state = run.harness.probe();
     assert_eq!(
         state.frames.len(),
         1,
-        "the visibility report produces the first frame: {:?}",
+        "the first frame is built before the report: {:?}",
         state.frames
     );
-    assert_eq!(state.frames[0].at, visible, "at once");
-    assert!(state.frames[0].published);
+    assert!(state.frames[0].published, "and published");
+    assert!(
+        state.frames[0].at >= created && state.frames[0].at <= run.now(),
+        "at creation, on the loop's clock"
+    );
+    assert_eq!(
+        state.parks_with_pending_unarmed, 0,
+        "a wait for the visibility report is not a HOST-15 park"
+    );
+    run.harness.shutdown();
+}
+
+/// The drawable is the only thing held back: until the window is reported
+/// visible the render thread requests none, also for frames published while
+/// it waits. The report releases one acquire.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn no_drawable_is_requested_before_the_visible_report() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    run.steps(8);
+    run.send(WindowEvent::RedrawRequested);
+    run.steps(32);
+    let state = run.harness.probe();
+    assert!(
+        state.published_through.is_some(),
+        "frames were published while the window waits: {:?}",
+        state.frames
+    );
+    std::thread::sleep(NO_PRESENT_PAUSE);
+    assert_eq!(run.harness.acquires(), 0, "no drawable before the report");
+    assert!(
+        run.harness
+            .presented_until(Duration::ZERO, |_| false)
+            .is_empty(),
+        "and no present"
+    );
+    run.send(WindowEvent::Occluded { occluded: false });
     run.wait_presented(1);
+    assert_eq!(run.harness.acquires(), 1, "the report releases one acquire");
+    run.harness.shutdown();
+}
+
+/// The visibility report presents the frame already built: the loop builds
+/// nothing for it, and the frame presented is the one published before it.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn the_visible_report_presents_the_held_frame_with_no_new_build() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    run.steps(8);
+    let before = run.harness.probe();
+    let built = before.published_through.expect("the first frame was built");
+    run.send(WindowEvent::Occluded { occluded: false });
+    let frames = run.wait_presented(1);
+    assert_eq!(
+        frames[0].frame_id, built,
+        "the frame built before the report"
+    );
+    run.steps(40);
+    let state = run.harness.probe();
+    assert_eq!(
+        state.frames.len(),
+        before.frames.len(),
+        "the report builds nothing: {:?}",
+        &state.frames[before.frames.len()..]
+    );
+    run.harness.shutdown();
+}
+
+/// Content that changes while the first frame waits is built and published
+/// as usual; the mailbox keeps only the newest, and the report presents it
+/// alone, with one acquire.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn the_newest_frame_published_while_waiting_is_the_one_presented() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    run.steps(8);
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(420, 300, 1.0),
+    });
+    run.steps(8);
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(440, 300, 1.0),
+    });
+    run.steps(8);
+    let state = run.harness.probe();
+    let published = published(&state);
+    assert_eq!(
+        published.len(),
+        3,
+        "the first frame and two resizes: {published:?}"
+    );
+    let newest = state.published_through.expect("a published frame");
+    run.send(WindowEvent::Occluded { occluded: false });
+    let frames = run.wait_presented(1);
+    assert_eq!(frames[0].frame_id, newest, "the newest frame wins");
+    assert_eq!(frames[0].viewport.width, 440.0, "with the newest geometry");
+    std::thread::sleep(NO_PRESENT_PAUSE);
+    assert_eq!(
+        run.harness.presented_until(Duration::ZERO, |_| false).len(),
+        1,
+        "nothing queued behind it"
+    );
+    assert_eq!(run.harness.acquires(), 1);
+    run.harness.shutdown();
+}
+
+/// Run an endless animation for `ms` and return the frames the presenter
+/// received once the render thread has caught up.
+fn animate(run: &mut Manual, ms: u32) -> Vec<PresentedFrame> {
+    let parks = run.harness.probe().parks;
+    let animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    run.steps(ms);
+    animation.pause();
+    run.steps(32);
+    run.harness.presented_through_published(SETTLE)
+}
+
+/// The first-present hold costs the steady state nothing: the render thread
+/// of a window that never waited never consults it, a new window's consults
+/// it once however many frames follow, and each presented frame takes one
+/// drawable in both.
+#[test]
+fn the_first_present_hold_is_consulted_once_per_window_at_most() {
+    let mut shown = Manual::start(Box::new(empty));
+    let presented = animate(&mut shown, 160);
+    assert!(presented.len() > 15, "{}", presented.len());
+    assert_eq!(
+        shown.harness.first_present_waits(),
+        0,
+        "never for a shown window"
+    );
+    assert_eq!(
+        shown.harness.acquires() as usize,
+        presented.len(),
+        "one drawable per presented frame"
+    );
+    shown.harness.shutdown();
+
+    let mut new = Manual::start_before_visible(Box::new(empty));
+    new.send(WindowEvent::Occluded { occluded: false });
+    let presented = animate(&mut new, 160);
+    assert!(presented.len() > 15, "{}", presented.len());
+    assert_eq!(
+        new.harness.first_present_waits(),
+        u32::from(cfg!(target_os = "macos")),
+        "once for a new macOS window, before its first present"
+    );
+    assert_eq!(new.harness.acquires() as usize, presented.len());
+    new.harness.shutdown();
+}
+
+/// A window whose visibility report never comes (another Space, minimised
+/// at creation, the app hidden) does not spin. The render thread waits on
+/// its mailbox with no timeout and requests no drawable. The loop builds
+/// what the first `FIRST_FRAME_FLAT_RETRY` (250 ms) of demand asks for, as
+/// long as the flat retry would have retried, then treats the window as
+/// occluded: an endless animation stops, the link stops, no deadline is
+/// armed, and nothing wakes it afterwards.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_window_never_reported_visible_stops_building_after_the_flat_retry() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    let created = run.now();
+    assert_eq!(
+        run.harness.probe().frames.len(),
+        1,
+        "the first frame is built at creation"
+    );
+    let parks = run.harness.probe().parks;
+    let _animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    run.steps(300);
+    let state = run.harness.probe();
+    let last = state.frames.last().expect("frames").at;
+    assert!(
+        state.frames.len() > 10,
+        "the animation ran while the window might still be shown: {}",
+        state.frames.len()
+    );
+    assert!(
+        last < created + Duration::from_millis(250),
+        "no frame from 250 ms on: the last at {:?}",
+        last - created
+    );
+    assert!(!run.link.lock().running, "the link stopped");
+    assert_eq!(run.link.lock().armed, None, "no deadline is armed");
+    let before = run.harness.settle(SETTLE);
+    run.steps(1000);
+    let state = run.harness.settle(SETTLE);
+    assert_eq!(state.frames.len(), before.frames.len(), "no frame");
+    assert_eq!(state.wakes, before.wakes, "no wake over the next second");
+    std::thread::sleep(NO_PRESENT_PAUSE);
+    assert_eq!(run.harness.acquires(), 0, "and no drawable, ever");
+    // A late report is an ordinary exposure: one full-damage frame.
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(8);
+    let after = run.harness.probe();
+    assert!(
+        after.frames.len() > state.frames.len(),
+        "a late report exposes the window"
+    );
+    assert!(
+        !run.harness
+            .presented_until(SETTLE, |frames| !frames.is_empty())
+            .is_empty(),
+        "and presents"
+    );
     run.harness.shutdown();
 }
 
@@ -3062,8 +3279,10 @@ fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
     run.harness.skip_presents_occluded(4);
     run.send(WindowEvent::Occluded { occluded: false });
     for retries in 1..=4 {
+        // At least: the first frame waits in the mailbox, so the release
+        // can refuse it and refuse its immediate retry before this reads.
         run.harness
-            .wait_until(SETTLE, |state| state.retries == retries && state.parked);
+            .wait_until(SETTLE, |state| state.retries >= retries && state.parked);
         step_until_frames(&mut run, usize::try_from(retries).unwrap(), 4 * 8);
     }
     let state = run.harness.probe();
