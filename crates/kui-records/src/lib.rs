@@ -1,0 +1,52 @@
+//! The plain-data vocabulary between KUI's app thread and its drawing
+//! thread.
+//!
+//! Paint code writes **records**: fixed-size structs in the exact byte
+//! layout the GPU reads, one array per kind, drawn by vertex pulling from
+//! storage buffers. The drawing thread copies record bytes into GPU memory
+//! and never rewrites a field. Each record ends with `row: u32, flags: u32`;
+//! `row` indexes the resolved property rows (the world transform, opacity
+//! and clip) and `flags` holds the common bits ([`flags`]) in bits 0-7 and
+//! the kind's own bits from bit 8.
+//!
+//! What crosses between the threads in one frame is a [`FrameDelta`]: the
+//! changed segments' runs of records copied into its pooled, 16-aligned
+//! byte arena, segment removals, order-key edits, local property rows and
+//! palette writes. A reused delta allocates nothing.
+//!
+//! The crate depends on no GPU, window or framework crate (checked by
+//! `kui-test`'s `leaf_crate_dependencies` test), so paint code can write
+//! records without pulling in wgpu. Each GPU-visible struct's WGSL
+//! declaration is exported from [`wgsl`], and the `records_match_wgsl` test
+//! holds the Rust and WGSL layouts equal member by member.
+
+mod arena;
+pub mod bindings;
+mod color;
+mod delta;
+pub mod f16;
+pub mod flags;
+mod fold;
+mod handles;
+#[cfg(test)]
+mod layout_tests;
+mod line;
+mod quad;
+mod record;
+mod reserved;
+mod row;
+pub mod wgsl;
+
+pub use arena::AlignedArena;
+pub use color::{Paint, Paint32, PaletteEntry};
+pub use delta::{
+    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FrameDelta, Layer, OrderEdit, PaletteRangeError,
+    PaletteWrite, PresentModeRequest, PresentTime, RangeWrite, Riders, RowWrite, Run,
+    SegmentHeader, SegmentRecorder, SegmentWrite, SurfaceGeometry,
+};
+pub use handles::{PropId, RangeId, SegmentId, SlotRef};
+pub use line::{LineCap, LineRec};
+pub use quad::{QuadRec, QuadVariant};
+pub use record::{KindId, Record};
+pub use reserved::{EffectRec, GlyphRec, ImageRec, SeriesDrawRec, SpriteRec};
+pub use row::{NO_PARENT, RowKind, RowLocal, RowResolved};

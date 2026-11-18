@@ -1,0 +1,546 @@
+//! The fold of a displaced delta into a newer one, against a model of the
+//! drawing thread: applying the folded delta must equal applying the older
+//! delta and then the newer one. A table names each rule; a seeded random
+//! run checks chains of folds over valid app-side op sequences.
+
+use std::collections::BTreeMap;
+
+use kui_records::{
+    DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, PresentModeRequest,
+    PropId, QuadRec, Riders, RowKind, RowLocal, SegmentHeader, SegmentId, SurfaceGeometry,
+};
+
+/// A segment as the model holds it: generation, order key, and its runs
+/// as (kind, bytes).
+type ModelSegment = (u32, u64, Vec<(KindId, Vec<u8>)>);
+
+/// One fold case: the rule, the state before, the older delta, the newer
+/// delta, and a check on the fold.
+type Case<'a> = (
+    &'a str,
+    &'a [Op],
+    (DeltaFlags, &'a [Op]),
+    (DeltaFlags, &'a [Op]),
+    Check,
+);
+
+/// What the drawing thread holds after applying deltas.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Model {
+    /// Segment index to (generation, order key, runs as (kind, bytes)).
+    segments: BTreeMap<u32, ModelSegment>,
+    /// Row index to (generation, parent).
+    rows: BTreeMap<u32, (u32, u32)>,
+    palette: BTreeMap<u32, [f32; 4]>,
+}
+
+/// The drawing thread's apply, in the order `FrameDelta` documents.
+fn apply(model: &mut Model, delta: &FrameDelta) {
+    if delta.flags.contains(DeltaFlags::FULL) {
+        model.segments.clear();
+        model.rows.clear();
+    }
+    for id in delta.removed() {
+        if model
+            .segments
+            .get(&id.index())
+            .is_some_and(|s| s.0 == id.generation())
+        {
+            model.segments.remove(&id.index());
+        }
+    }
+    for write in delta.segments() {
+        let runs = delta
+            .runs_of(write)
+            .iter()
+            .map(|run| (run.kind, delta.run_bytes(run).to_vec()))
+            .collect();
+        model.segments.insert(
+            write.id.index(),
+            (write.id.generation(), write.order_key, runs),
+        );
+    }
+    for edit in delta.order_edits() {
+        if let Some(segment) = model.segments.get_mut(&edit.id.index())
+            && segment.0 == edit.id.generation()
+        {
+            segment.1 = edit.key;
+        }
+    }
+    for row in delta.rows() {
+        model
+            .rows
+            .insert(row.id.index(), (row.id.generation(), row.row.parent));
+    }
+    for write in delta.palette_writes() {
+        for (i, entry) in delta.palette_entries(write).iter().enumerate() {
+            model.palette.insert(write.first + i as u32, entry.rgba);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    /// Write segment (index, generation) with an order key and a content tag.
+    Write(u32, u32, u64, u32),
+    Remove(u32, u32),
+    Order(u32, u32, u64),
+    /// Row (index, generation) with a parent.
+    Row(u32, u32, u32),
+    /// Palette from a slot, a count and a value.
+    Palette(u16, u16, f32),
+}
+
+fn build(flags: DeltaFlags, ops: &[Op]) -> FrameDelta {
+    let mut delta = FrameDelta::new();
+    build_into(&mut delta, flags, ops);
+    delta
+}
+
+fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
+    delta.flags.insert(flags);
+    for &op in ops {
+        match op {
+            Op::Write(index, generation, order_key, tag) => {
+                let mut segment = delta.begin_segment(SegmentHeader {
+                    id: SegmentId::new(index, generation),
+                    layer: Layer::Base,
+                    root_row: 0,
+                    order_key,
+                    clip_group: 0,
+                });
+                segment.push(&[QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), tag)]);
+                if tag % 2 == 1 {
+                    segment.push(&[LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), tag); 2]);
+                }
+                segment.finish([0.0, 0.0, 1.0, 1.0]);
+            }
+            Op::Remove(index, generation) => {
+                delta.remove_segment(SegmentId::new(index, generation))
+            }
+            Op::Order(index, generation, key) => {
+                delta.set_order_key(SegmentId::new(index, generation), key)
+            }
+            Op::Row(index, generation, parent) => {
+                delta.write_row(
+                    PropId::new(index, generation),
+                    RowLocal::new(parent, RowKind::Affine),
+                );
+            }
+            Op::Palette(first, count, value) => {
+                let entries = vec![PaletteEntry { rgba: [value; 4] }; count.into()];
+                delta.write_palette(first, &entries).expect("in range");
+            }
+        }
+    }
+}
+
+/// Applying `folded` equals applying `older` then `newer`, from `start`.
+fn assert_equivalent(
+    start: &Model,
+    older: &FrameDelta,
+    newer: &FrameDelta,
+    folded: &FrameDelta,
+    case: &str,
+) {
+    let mut sequential = start.clone();
+    apply(&mut sequential, older);
+    apply(&mut sequential, newer);
+    let mut at_once = start.clone();
+    apply(&mut at_once, folded);
+    assert_eq!(
+        at_once, sequential,
+        "{case}: the folded delta means something else"
+    );
+}
+
+fn written(delta: &FrameDelta) -> Vec<(u32, u32, u64)> {
+    let mut out: Vec<_> = delta
+        .segments()
+        .iter()
+        .map(|w| (w.id.index(), w.id.generation(), w.order_key))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn removed(delta: &FrameDelta) -> Vec<(u32, u32)> {
+    let mut out: Vec<_> = delta
+        .removed()
+        .iter()
+        .map(|id| (id.index(), id.generation()))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+type Check = fn(&FrameDelta);
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one table row per rule")]
+fn fold_rules() {
+    use Op::*;
+    let full = DeltaFlags::FULL;
+    let none = DeltaFlags::EMPTY;
+    // (rule, state before, older, newer, what the fold holds)
+    let cases: &[Case] = &[
+        (
+            "the newest write per id wins",
+            &[],
+            (none, &[Write(1, 0, 10, 1)]),
+            (none, &[Write(1, 0, 20, 2)]),
+            |d| {
+                assert_eq!(written(d), [(1, 0, 20)]);
+            },
+        ),
+        (
+            "an older write of another id survives",
+            &[],
+            (none, &[Write(1, 0, 10, 3)]),
+            (none, &[Write(2, 0, 5, 4)]),
+            |d| {
+                assert_eq!(written(d), [(1, 0, 10), (2, 0, 5)]);
+            },
+        ),
+        (
+            "a remove after a write wins",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Write(1, 0, 1, 1)]),
+            (none, &[Remove(1, 0)]),
+            |d| {
+                assert_eq!((written(d), removed(d)), (vec![], vec![(1, 0)]));
+            },
+        ),
+        (
+            "a stale remove does not drop a newer generation",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Remove(1, 0), Write(1, 1, 3, 5)]),
+            (none, &[Remove(1, 0)]),
+            |d| {
+                assert_eq!((written(d), removed(d)), (vec![(1, 1, 3)], vec![(1, 0)]));
+            },
+        ),
+        (
+            "a write with a new generation after a remove wins",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Remove(1, 0)]),
+            (none, &[Write(1, 1, 7, 2)]),
+            |d| {
+                assert_eq!((written(d), removed(d)), (vec![(1, 1, 7)], vec![(1, 0)]));
+            },
+        ),
+        (
+            "a remount then a remove leaves nothing",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Remove(1, 0), Write(1, 1, 1, 1)]),
+            (none, &[Remove(1, 1)]),
+            |d| {
+                assert_eq!((written(d), removed(d)), (vec![], vec![(1, 0), (1, 1)]));
+            },
+        ),
+        (
+            "removals are not repeated",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Remove(1, 0)]),
+            (none, &[Remove(1, 0)]),
+            |d| {
+                assert_eq!(removed(d), [(1, 0)]);
+            },
+        ),
+        (
+            "order edits fold by id, newest wins",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Order(1, 0, 5)]),
+            (none, &[Order(1, 0, 7)]),
+            |d| {
+                assert_eq!(d.order_edits().len(), 1);
+                assert_eq!(d.order_edits()[0].key, 7);
+            },
+        ),
+        (
+            "an older order edit of another id survives",
+            &[Write(1, 0, 0, 0), Write(2, 0, 0, 0)],
+            (none, &[Order(1, 0, 5)]),
+            (none, &[Order(2, 0, 3)]),
+            |d| {
+                assert_eq!(d.order_edits().len(), 2);
+            },
+        ),
+        (
+            "a newer write overrides an older order edit",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Order(1, 0, 5)]),
+            (none, &[Write(1, 0, 9, 2)]),
+            |d| {
+                assert!(d.order_edits().is_empty());
+                assert_eq!(written(d), [(1, 0, 9)]);
+            },
+        ),
+        (
+            "a remove drops an older order edit",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Order(1, 0, 5)]),
+            (none, &[Remove(1, 0)]),
+            |d| {
+                assert!(d.order_edits().is_empty());
+            },
+        ),
+        (
+            "a newer order edit applies over an older write",
+            &[],
+            (none, &[Write(1, 0, 5, 3)]),
+            (none, &[Order(1, 0, 9)]),
+            |d| {
+                assert_eq!(written(d), [(1, 0, 5)]);
+                assert_eq!(d.order_edits()[0].key, 9);
+            },
+        ),
+        (
+            "the newest row per id wins",
+            &[],
+            (none, &[Row(3, 0, 1), Row(4, 0, 2)]),
+            (none, &[Row(3, 0, 8)]),
+            |d| {
+                let mut rows: Vec<_> = d
+                    .rows()
+                    .iter()
+                    .map(|r| (r.id.index(), r.row.parent))
+                    .collect();
+                rows.sort_unstable();
+                assert_eq!(rows, [(3, 8), (4, 2)]);
+            },
+        ),
+        (
+            "older palette writes apply first",
+            &[],
+            (none, &[Palette(0, 4, 0.25)]),
+            (none, &[Palette(2, 1, 0.75)]),
+            |d| {
+                let firsts: Vec<_> = d.palette_writes().iter().map(|p| p.first).collect();
+                assert_eq!(firsts, [0, 2]);
+                assert!(d.flags.contains(DeltaFlags::PALETTE));
+            },
+        ),
+        (
+            "a full newer delta drops the older one",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Write(1, 0, 4, 3), Remove(5, 0)]),
+            (full, &[Write(2, 0, 1, 2)]),
+            |d| {
+                assert_eq!((written(d), removed(d)), (vec![(2, 0, 1)], vec![]));
+            },
+        ),
+        (
+            "a full older delta makes the fold full",
+            &[Write(9, 0, 0, 0)],
+            (full, &[Write(1, 0, 1, 1)]),
+            (none, &[Write(2, 0, 2, 2)]),
+            |d| {
+                assert!(d.flags.contains(DeltaFlags::FULL));
+                assert_eq!(written(d), [(1, 0, 1), (2, 0, 2)]);
+            },
+        ),
+    ];
+    for &(rule, start, (older_flags, older_ops), (newer_flags, newer_ops), check) in cases {
+        let mut model = Model::default();
+        apply(&mut model, &build(DeltaFlags::FULL, start));
+        let older = build(older_flags, older_ops);
+        let newer = build(newer_flags, newer_ops);
+        let mut folded = build(newer_flags, newer_ops);
+        folded.absorb_displaced(&older);
+        check(&folded);
+        assert_equivalent(&model, &older, &newer, &folded, rule);
+    }
+}
+
+#[test]
+fn a_folded_write_and_edit_of_one_id_survive_a_second_fold() {
+    // A folded delta can hold an older write and a newer edit of the same
+    // index; folding it again must keep the edit's key.
+    let first = build(DeltaFlags::EMPTY, &[Op::Write(4, 0, 18, 2)]);
+    let mut second = build(DeltaFlags::EMPTY, &[Op::Order(4, 0, 84)]);
+    second.absorb_displaced(&first);
+    let mut third = build(DeltaFlags::EMPTY, &[Op::Write(1, 0, 1, 2)]);
+    third.absorb_displaced(&second);
+    let mut model = Model::default();
+    apply(&mut model, &third);
+    assert_eq!(model.segments[&4].1, 84);
+}
+
+#[test]
+fn surviving_writes_carry_their_bytes() {
+    let older = build(
+        DeltaFlags::EMPTY,
+        &[Op::Write(1, 0, 10, 3), Op::Write(4, 2, 1, 6)],
+    );
+    let mut newer = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 5, 4)]);
+    newer.absorb_displaced(&older);
+    for write in older.segments() {
+        let folded = newer
+            .segments()
+            .iter()
+            .find(|w| w.id == write.id)
+            .expect("survives");
+        let runs: Vec<_> = newer
+            .runs_of(folded)
+            .iter()
+            .map(|r| (r.kind, newer.run_bytes(r).to_vec()))
+            .collect();
+        let original: Vec<_> = older
+            .runs_of(write)
+            .iter()
+            .map(|r| (r.kind, older.run_bytes(r).to_vec()))
+            .collect();
+        assert_eq!(runs, original);
+        assert!(newer.runs_of(folded).iter().all(|r| r.offset % 16 == 0));
+    }
+}
+
+#[test]
+fn riders_keep_the_newest_request_and_fill_gaps() {
+    let geometry = SurfaceGeometry {
+        width: 800.0,
+        height: 600.0,
+        scale: 2.0,
+    };
+    let mut older = FrameDelta::new();
+    older.riders = Riders {
+        geometry: Some(geometry),
+        present_mode: Some(PresentModeRequest::Immediate),
+    };
+    let mut newer = FrameDelta::new();
+    newer.riders.present_mode = Some(PresentModeRequest::Fifo);
+    newer.flags.insert(DeltaFlags::FULL);
+    newer.absorb_displaced(&older);
+    assert_eq!(
+        newer.riders,
+        Riders {
+            geometry: Some(geometry),
+            present_mode: Some(PresentModeRequest::Fifo)
+        }
+    );
+}
+
+/// A small xorshift generator: the run is the same on every machine.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % u64::from(n)) as u32
+    }
+}
+
+/// The app side's view: what is mounted, with which content.
+#[derive(Default)]
+struct App {
+    /// Index to (generation, order key, tag) of the mounted segments.
+    live: BTreeMap<u32, (u32, u64, u32)>,
+    /// Index to the next generation to mount with.
+    next_generation: BTreeMap<u32, u32>,
+    /// Ids unmounted at some point, for stale edits.
+    dead: Vec<(u32, u32)>,
+    rows: BTreeMap<u32, (u32, u32)>,
+}
+
+impl App {
+    fn full_frame(&self) -> Vec<Op> {
+        let mut ops: Vec<_> = self
+            .live
+            .iter()
+            .map(|(&i, &(g, k, t))| Op::Write(i, g, k, t))
+            .collect();
+        ops.extend(self.rows.iter().map(|(&i, &(g, p))| Op::Row(i, g, p)));
+        ops
+    }
+
+    fn frame(&mut self, rng: &mut Rng) -> Vec<Op> {
+        let mut ops = Vec::new();
+        for _ in 0..rng.below(12) {
+            let index = rng.below(12);
+            let live = self.live.get(&index).copied();
+            let op = match (rng.below(7), live) {
+                (0 | 1, Some((generation, key, _))) => {
+                    let tag = rng.below(1000);
+                    let key = if rng.below(2) == 0 {
+                        key
+                    } else {
+                        u64::from(rng.below(100))
+                    };
+                    self.live.insert(index, (generation, key, tag));
+                    Op::Write(index, generation, key, tag)
+                }
+                (2, Some((generation, _, _))) => {
+                    self.live.remove(&index);
+                    self.dead.push((index, generation));
+                    Op::Remove(index, generation)
+                }
+                (3, Some((generation, _, tag))) => {
+                    let key = u64::from(rng.below(100));
+                    self.live.insert(index, (generation, key, tag));
+                    Op::Order(index, generation, key)
+                }
+                (4, _) if !self.dead.is_empty() => {
+                    let (index, generation) = self.dead[rng.below(self.dead.len() as u32) as usize];
+                    if self.live.get(&index).is_some_and(|l| l.0 == generation) {
+                        continue;
+                    }
+                    Op::Order(index, generation, u64::from(rng.below(100)))
+                }
+                (5, _) => {
+                    let row = (rng.below(6), rng.below(2), rng.below(50));
+                    self.rows.insert(row.0, (row.1, row.2));
+                    Op::Row(row.0, row.1, row.2)
+                }
+                (6, _) => Op::Palette(
+                    rng.below(8) as u16,
+                    1 + rng.below(3) as u16,
+                    rng.below(4) as f32,
+                ),
+                (_, None) => {
+                    let generation = *self.next_generation.entry(index).or_insert(0);
+                    self.next_generation.insert(index, generation + 1);
+                    let (key, tag) = (u64::from(rng.below(100)), rng.below(1000));
+                    self.live.insert(index, (generation, key, tag));
+                    Op::Write(index, generation, key, tag)
+                }
+                _ => continue,
+            };
+            ops.push(op);
+        }
+        ops
+    }
+}
+
+#[test]
+fn chains_of_folds_equal_applying_each_delta() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for round in 0..20_000 {
+        let mut app = App::default();
+        let mut model = Model::default();
+        // A random starting state, applied as a full delta.
+        let setup = app.frame(&mut rng);
+        apply(&mut model, &build(DeltaFlags::FULL, &setup));
+        let mut sequential = model.clone();
+        let mut folded: Option<FrameDelta> = None;
+        for _ in 0..=rng.below(4) {
+            let delta = if rng.below(10) == 0 {
+                let _ = app.frame(&mut rng);
+                build(DeltaFlags::FULL, &app.full_frame())
+            } else {
+                build(DeltaFlags::EMPTY, &app.frame(&mut rng))
+            };
+            apply(&mut sequential, &delta);
+            let mut newest = delta;
+            if let Some(older) = folded.take() {
+                newest.absorb_displaced(&older);
+            }
+            folded = Some(newest);
+        }
+        let mut at_once = model;
+        apply(&mut at_once, folded.as_ref().expect("at least one delta"));
+        assert_eq!(at_once, sequential, "round {round}");
+    }
+}

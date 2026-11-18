@@ -1,0 +1,111 @@
+//! The line record: one anti-aliased segment with caps and an optional
+//! dash, for UI strokes, grid lines, the crosshair and drawings. Indicator
+//! lines are a series kind, never this record: at 32 B a point they would
+//! be eight times the 4 B series points.
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::color::{Paint, Paint32};
+use crate::flags;
+
+/// A line segment, 32 bytes, alignment 16.
+///
+/// | Offset | Field | Meaning |
+/// |---|---|---|
+/// | 0 | `ab` | a.x, a.y, b.x, b.y in local units |
+/// | 16 | `width` | local units, or device px under `PIXEL_FIXED` |
+/// | 20 | `color` | colour word 0 |
+/// | 24 | `row` | resolved-row index |
+/// | 28 | `flags` | common bits; bits 8-9 the [`LineCap`]; bits 16-23 the dash id (0 solid) |
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
+pub struct LineRec {
+    /// a.x, a.y, b.x, b.y in the segment's local units.
+    pub ab: [f32; 4],
+    /// The width.
+    pub width: f32,
+    /// The colour (colour word 0).
+    pub color: Paint32,
+    /// The resolved-row index.
+    pub row: u32,
+    /// Common bits, the cap and the dash id.
+    pub flags: u32,
+}
+
+/// How a line's ends are drawn, in its flag bits 8-9. Value 3 is reserved.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineCap {
+    /// The line ends at its end points.
+    Butt = 0,
+    /// The line extends half its width past each end.
+    Square = 1,
+    /// Each end is a half disc.
+    Round = 2,
+}
+
+impl LineRec {
+    /// A solid butt-capped segment from `a` to `b`, drawn with `row`.
+    pub const fn new(a: [f32; 2], b: [f32; 2], width: f32, color: Paint, row: u32) -> Self {
+        Self {
+            ab: [a[0], a[1], b[0], b[1]],
+            width,
+            color: color.word(),
+            row,
+            flags: color.apply_flag(0, 0),
+        }
+    }
+
+    /// The same line with `cap`.
+    pub const fn with_cap(mut self, cap: LineCap) -> Self {
+        self.flags = (self.flags & !flags::LINE_CAP_MASK) | (cap as u32) << flags::LINE_CAP_SHIFT;
+        self
+    }
+
+    /// The same line with dash table entry `dash` (0 is solid).
+    pub const fn with_dash(mut self, dash: u8) -> Self {
+        self.flags =
+            (self.flags & !flags::LINE_DASH_MASK) | (dash as u32) << flags::LINE_DASH_SHIFT;
+        self
+    }
+
+    /// The same line with the common `bits` added; only bits 0-7 are taken.
+    pub const fn with_common_flags(mut self, bits: u32) -> Self {
+        self.flags |= bits & flags::COMMON_MASK;
+        self
+    }
+
+    /// The cap, or `None` for the reserved value.
+    pub const fn cap(&self) -> Option<LineCap> {
+        match (self.flags & flags::LINE_CAP_MASK) >> flags::LINE_CAP_SHIFT {
+            0 => Some(LineCap::Butt),
+            1 => Some(LineCap::Square),
+            2 => Some(LineCap::Round),
+            _ => None,
+        }
+    }
+
+    /// The dash id; 0 is solid.
+    pub const fn dash(&self) -> u8 {
+        ((self.flags & flags::LINE_DASH_MASK) >> flags::LINE_DASH_SHIFT) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_and_dash_use_their_own_bits() {
+        let line = LineRec::new([10.0, 20.0], [110.0, 20.0], 10.0, Paint::slot(2), 1)
+            .with_cap(LineCap::Round)
+            .with_dash(200)
+            .with_common_flags(flags::PIXEL_FIXED);
+        assert_eq!(line.cap(), Some(LineCap::Round));
+        assert_eq!(line.dash(), 200);
+        assert_eq!(line.flags & flags::COMMON_MASK, flags::PIXEL_FIXED);
+        let line = line.with_cap(LineCap::Butt).with_dash(0);
+        assert_eq!((line.cap(), line.dash()), (Some(LineCap::Butt), 0));
+        assert_eq!(line.flags, flags::PIXEL_FIXED);
+    }
+}
