@@ -925,8 +925,12 @@ impl HeadlessLoop {
             pointer,
         });
         if needs_frame(outcome) {
-            self.step
-                .note_input(timestamp.instant, now, self.activity.occluded);
+            self.step.note_input(
+                timestamp.instant,
+                timestamp.received,
+                now,
+                self.activity.occluded,
+            );
         }
         self.step.sync_after_input();
         self.woken = true;
@@ -1066,10 +1070,10 @@ mod tests {
                 "scheduled on the receipt"
             );
             let mut measured = InputSpan::default();
-            measured.note(at, received);
+            measured.note_received(at, received, received);
             assert_eq!(
                 frame_loop.step.pending_input, measured,
-                "measured from the OS time"
+                "measured from the OS time, with the receipt beside it"
             );
         }
 
@@ -1085,7 +1089,7 @@ mod tests {
             // An input that asked for a frame, consumed while the window
             // shows.
             let now = frame_loop.now();
-            frame_loop.step.note_input(now, now, false);
+            frame_loop.step.note_input(now, now, now, false);
             assert!(!frame_loop.step.pending_input.is_empty());
             let shown = frame_loop.activity();
             frame_loop.set_activity(ActivityState {
