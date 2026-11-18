@@ -69,6 +69,7 @@ pub(crate) mod frame_mailbox;
 mod frame_step;
 #[cfg(feature = "testing")]
 mod headless;
+pub(crate) mod host_calls;
 mod render_thread;
 mod runtime;
 #[cfg(feature = "testing")]
@@ -84,7 +85,7 @@ pub use clipboard::{
     SystemClipboardService,
 };
 #[cfg(feature = "testing")]
-pub use frame_step::{CaptureSink, FrameStep, FrameStepParts, StepOutcome, WindowHost};
+pub use frame_step::{CaptureSink, FrameStep, FrameStepParts, StepOutcome};
 
 use std::any::TypeId;
 use std::sync::Arc;

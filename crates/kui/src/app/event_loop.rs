@@ -49,6 +49,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
 use super::event_clock::{EventClock, OsInputKind};
+use super::host_calls::{HostCallCell, HostCallSink, make_host_calls};
 use super::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreads};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{WindowTask, WindowTaskConfig};
@@ -91,11 +92,22 @@ pub(crate) enum HostWake {
     /// The window's UI thread unwound (its death notice, H07 cut 1): close
     /// the window.
     UiThreadDied(WindowId),
+    /// Window `.0`'s UI thread wrote host calls (cursor, pointer grab,
+    /// IME): take them and make them on this thread.
+    HostCalls(WindowId),
 }
 
 impl HostWaker for EventLoopProxy<HostWake> {
     fn wake(&self) -> Result<(), HostClosed> {
         self.send_event(HostWake::Commands).map_err(|_| HostClosed)
+    }
+}
+
+impl HostCallSink for EventLoopProxy<HostWake> {
+    fn queue(&self, id: WindowId) {
+        // Queues the wake and returns. A host that has exited has closed
+        // its windows, so their calls go with them.
+        let _ = self.send_event(HostWake::HostCalls(id));
     }
 }
 
@@ -385,6 +397,9 @@ impl AppHandler {
         // all signal it.
         let wake = WakeSlot::new();
         let (event_tx, event_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
+        // `self.proxy.clone()` clones the `Arc`, not the proxy: each winit
+        // proxy adds a run-loop source that is never removed.
+        let host_calls = Arc::new(HostCallCell::new(id, self.proxy.clone()));
         #[cfg(feature = "testing")]
         crate::window::injector::register(session_id, event_tx.clone(), window.clone());
         // Per-window AT-activation latch (audit G7): starts inactive; the
@@ -414,8 +429,13 @@ impl AppHandler {
             options.latency_profile,
             options.background,
         );
-        self.windows
-            .insert(id, window.clone(), event_tx, accessibility_adapter);
+        self.windows.insert(
+            id,
+            window.clone(),
+            event_tx,
+            Arc::clone(&host_calls),
+            accessibility_adapter,
+        );
         // S-05, S-06: the display's caps go to the task, and its native
         // period seeds the window's period below.
         self.read_display(id);
@@ -438,7 +458,7 @@ impl AppHandler {
         let mut task = WindowTask::new(WindowTaskConfig {
             id,
             session_id,
-            window: window.clone(),
+            host_calls,
             surface,
             container,
             event_rx,
@@ -1098,6 +1118,7 @@ impl ApplicationHandler<HostWake> for AppHandler {
             }
             HostWake::OsActivity => self.broadcast_os_activity(),
             HostWake::UiThreadDied(id) => self.fail_close(event_loop, id),
+            HostWake::HostCalls(id) => self.apply_host_calls(id),
         }
     }
 
@@ -1118,6 +1139,16 @@ impl ApplicationHandler<HostWake> for AppHandler {
         let Some(session_id) = self.session_store.read().session_id_for_window(id) else {
             return;
         };
+
+        // Calls the window's UI thread wrote before this event reached the
+        // host are made before it, not at the turn's end when their wake is
+        // delivered: an IME switch made on a click is on before the key
+        // that follows it. One atomic load when the cell is clean.
+        if let Some(entry) = self.windows.get(id)
+            && let Some(calls) = entry.host_calls.take_if_queued()
+        {
+            make_host_calls(calls, entry.window.as_ref(), id);
+        }
 
         if let Some(entry) = self.windows.get_mut(id) {
             entry
@@ -1243,6 +1274,16 @@ impl AppHandler {
         if os_activity_changed(&self.os_activity, read) {
             self.ui_threads.signal_all(WakeReason::EVENT);
         }
+    }
+
+    /// Make the calls window `id`'s UI thread wrote since the host last
+    /// took them, on this thread. A window that closed meanwhile has no
+    /// entry, and its calls go with it.
+    fn apply_host_calls(&self, id: WindowId) {
+        let Some(entry) = self.windows.get(id) else {
+            return;
+        };
+        make_host_calls(entry.host_calls.take(), entry.window.as_ref(), id);
     }
 
     /// Read a new window's display into its entry and send the present-mode
