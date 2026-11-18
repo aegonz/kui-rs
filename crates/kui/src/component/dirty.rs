@@ -256,6 +256,17 @@ impl DirtyFlags {
     ///
     /// Rebuild conservatively implies layout and paint: view data
     /// changed → geometry may have changed → primitives may have changed.
+    ///
+    /// The paint flag set here is not counted with the `mark_*` calls
+    /// (the count the container compares at each paint-flag clear) and has
+    /// no ancestor aggregate. That is safe today because fresh
+    /// flags only reach the tree through a build, and builds run in a
+    /// reconcile, an overlay content update, or a layout pass (layout-time
+    /// realization, such as virtualized cells); each of those makes the
+    /// frame's paint-flag clear the whole-tree walk, which reaches the new
+    /// element. An element built and attached anywhere else would leave
+    /// its flag to the scoped clear; debug builds catch that in the check
+    /// after each scoped clear.
     #[inline]
     pub const fn needs_rebuild() -> Self {
         Self {
