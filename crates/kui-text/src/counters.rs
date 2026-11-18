@@ -163,6 +163,7 @@ pub(crate) fn note_shape() {
 /// other window rendering instead of cascading `PoisonError` panics (the
 /// audit's dev and test hygiene for GPU-17). Release builds abort on any
 /// panic, so this changes debug and test builds only.
+#[inline]
 pub fn lock_text_system(system: &Mutex<TextSystem>) -> MutexGuard<'_, TextSystem> {
     TEXT_LOCK_ACQUISITIONS.with(|count| count.set(count.get() + 1));
     #[cfg(feature = "metrics")]
