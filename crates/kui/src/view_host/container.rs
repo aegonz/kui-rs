@@ -2245,6 +2245,44 @@ impl ViewContainer {
         Self::find_element(root, focused_id).is_some_and(|element| element.accepts_text_input())
     }
 
+    /// The focused text input's caret in window logical coordinates: where
+    /// the OS input method opens its candidate window. `None` when nothing
+    /// is focused, when the focused element has no caret
+    /// (`Focusable::ime_cursor_area`), before layout, or when the cached
+    /// focus path does not lead to the focused element.
+    ///
+    /// The frame step asks after layout on every produced frame while IME
+    /// is allowed, so the element and its window bounds are read along the
+    /// cached focus path, adding each child's cached bounds: O(depth), no
+    /// search and no allocation. Layout re-validates the path, so after
+    /// layout a mismatch means the focused element is gone; there is then
+    /// no caret to report, and the tree is not searched for one.
+    pub fn focused_ime_cursor_area(&self) -> Option<Rect> {
+        if self.spatial_geometry_authority == SpatialGeometryAuthority::AwaitingLayout {
+            return None;
+        }
+        let focused_id = self.interaction_state.focused()?;
+        let path = self.cached_focus_path.as_deref()?;
+        let mut element = self.reconciler.root()?;
+        let mut origin = self.root_bounds.origin;
+        let mut size = self.root_bounds.size;
+        for &index in path {
+            let local = element
+                .cached_child_bounds()
+                .get(index)
+                .copied()
+                .unwrap_or(Rect::ZERO);
+            element = element.children().get(index)?.as_ref();
+            origin = Point::new(origin.x + local.origin.x, origin.y + local.origin.y);
+            size = local.size;
+        }
+        if element.element_id() != focused_id {
+            return None;
+        }
+        let caret = element.ime_cursor_area(size)?;
+        Some(caret.offset(origin.x, origin.y))
+    }
+
     /// Forget the layout-owner records of every element retired since the
     /// last drain.
     ///

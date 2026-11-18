@@ -11,6 +11,7 @@
 //! call surface is unchanged for consumers.
 
 use crate::interaction::{FocusBehavior, FocusRestorePolicy};
+use crate::layout::{Rect, Size};
 
 /// Focus participation surface for an element.
 ///
@@ -148,5 +149,17 @@ pub trait Focusable: Send + 'static {
     #[inline]
     fn accepts_text_input(&self) -> bool {
         false
+    }
+
+    /// The caret's rectangle in this element's own coordinates, for the
+    /// element laid out at `size`. While a text input is focused, the
+    /// window hands it, in window coordinates, to the OS input method,
+    /// which opens its candidate window there. Answer only where
+    /// [`Self::accepts_text_input`] is `true`; the default, `None`, sends
+    /// no area. Called after layout on every produced frame while the
+    /// element is focused, so it must not allocate.
+    #[inline]
+    fn ime_cursor_area(&self, _size: Size) -> Option<Rect> {
+        None
     }
 }

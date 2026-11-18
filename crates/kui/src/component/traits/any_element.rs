@@ -239,6 +239,10 @@ pub trait AnyElement: Send + 'static {
     /// [`Focusable::accepts_text_input`]).
     fn accepts_text_input(&self) -> bool;
 
+    /// The caret's rectangle in this element's own coordinates, for the
+    /// element laid out at `size` (see [`Focusable::ime_cursor_area`]).
+    fn ime_cursor_area(&self, size: Size) -> Option<Rect>;
+
     /// Check if this element can receive keyboard focus.
     fn is_focusable(&self) -> bool;
 
@@ -702,6 +706,11 @@ impl<E: Element + 'static> AnyElement for E {
     #[inline]
     fn accepts_text_input(&self) -> bool {
         Element::as_focusable(self).is_some_and(Focusable::accepts_text_input)
+    }
+
+    #[inline]
+    fn ime_cursor_area(&self, size: Size) -> Option<Rect> {
+        Element::as_focusable(self).and_then(|focusable| focusable.ime_cursor_area(size))
     }
 
     #[inline]
