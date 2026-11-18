@@ -431,15 +431,6 @@ impl WindowTimings {
         self.gpu_costs_unplaced.load(Ordering::Relaxed)
     }
 
-    /// Recorder: the late latch's UI cost u of frame `frame_id`, which the
-    /// window task feeds the estimator once its publish returned
-    /// ([`FrameTimingsRing::note_latch_ui`]).
-    #[doc(hidden)]
-    pub fn note_latch_ui(&self, frame_id: u64, ui: Duration) {
-        self.ring
-            .note_latch_ui(frame_id, u64::try_from(ui.as_nanos()).unwrap_or(u64::MAX));
-    }
-
     /// Recorder: more frames whose GPU cost never reached their record,
     /// `unmeasured` never measured and `unplaced` measured with no record
     /// left to take it (render thread).
@@ -526,19 +517,21 @@ impl WindowTimings {
     /// (V1-D14).
     #[doc(hidden)]
     pub fn commit_frame(&self, record: FrameTimings) {
-        self.commit_frame_amending_gpu_costs(record, &[]);
+        self.commit_frame_amending(record, &[], None);
     }
 
     /// Recorder: [`Self::commit_frame`], and under the ring's same lock
-    /// set each `(frame id, GPU cost in ns)` of `gpu_costs` on its own
-    /// earlier record ([`FrameTimingsRing::commit_amending_gpu_costs`]):
-    /// one lock per present for the record and the costs its poll read.
-    /// Returns how many costs found no record.
+    /// set what the frame carries for earlier frames on their own records
+    /// ([`FrameTimingsRing::commit_amending`]): each `(frame id, GPU cost
+    /// in ns)` its present's poll read, and the previous frame's `(frame
+    /// id, latch u in ns)`. One lock per present. Returns how many GPU
+    /// costs found no record.
     #[doc(hidden)]
-    pub fn commit_frame_amending_gpu_costs(
+    pub fn commit_frame_amending(
         &self,
         record: FrameTimings,
         gpu_costs: &[(u64, u64)],
+        latch_ui: Option<(u64, u64)>,
     ) -> u32 {
         if record.outcome == FrameOutcome::Submitted {
             if let Some(at) = record
@@ -555,7 +548,7 @@ impl WindowTimings {
         {
             self.slots.lock().note_unchanged(record.slot_index, at);
         }
-        self.ring.commit_amending_gpu_costs(record, gpu_costs)
+        self.ring.commit_amending(record, gpu_costs, latch_ui)
     }
 
     /// Recorder: publish the render thread's GPU-timing status.

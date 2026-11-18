@@ -141,6 +141,12 @@ pub struct FrameSnapshot {
     /// a latest-wins overwrite keeps it on its own frame.
     #[cfg(feature = "metrics")]
     pub timings: FrameTimings,
+    /// The previous published frame's `(frame id, latch u in ns)`: the u
+    /// the late latch's estimator took for it, measured once its publish
+    /// returned. This frame's terminal commit sets it on that frame's
+    /// record under the lock it holds already.
+    #[cfg(feature = "metrics")]
+    pub prev_latch_ui: Option<(u64, u64)>,
 }
 
 impl FrameSnapshot {
@@ -178,6 +184,8 @@ impl FrameSnapshot {
             published_at: None,
             #[cfg(feature = "metrics")]
             timings: FrameTimings::default(),
+            #[cfg(feature = "metrics")]
+            prev_latch_ui: None,
         }
     }
 
