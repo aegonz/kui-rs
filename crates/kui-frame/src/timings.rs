@@ -220,6 +220,43 @@ pub enum PresentedSource {
     DrawableMissing,
 }
 
+/// What the host knew of the newest input's OS event time, for a frame
+/// record (`metrics`).
+///
+/// The host's event clock decides it beside the time it hands the
+/// framework (`EventTimestamp::instant`), which this never changes: a stamp
+/// the clock could not trust still reaches the framework as the receipt.
+/// This keeps why, and for a stale or rejected stamp the OS time itself
+/// ([`FrameTimings::input_newest_os_ns`]), so a report can tell a main
+/// thread that held an event from one that had no OS time to give.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum OsEventTime {
+    /// Input the program made (injected, synthesized): no OS event.
+    #[default]
+    Injected,
+    /// The host had an OS event of a type that can back the input, within
+    /// its bounds: the event time is the OS time.
+    Os,
+    /// The host had no OS event of a type that can back the input, or its
+    /// time was not finite.
+    Unmatched,
+    /// The OS time came after the receipt by at most
+    /// [`MAX_OS_FUTURE_SKEW`]: the clock conversion's skew, so the receipt
+    /// stands for it.
+    FutureSkew,
+    /// The OS time came after the receipt by more than
+    /// [`MAX_OS_FUTURE_SKEW`]: no time the event could have had.
+    Rejected,
+    /// The OS time came before the receipt by more than the host's age
+    /// bound: a main thread that held the event that long. The host
+    /// schedules on the receipt; the record keeps the OS time.
+    Stale,
+}
+
+/// How far after its receipt an OS event time may come and still be taken
+/// for clock skew ([`OsEventTime::FutureSkew`]) rather than rejected.
+pub const MAX_OS_FUTURE_SKEW: Duration = Duration::from_millis(1);
+
 /// What a drawable's presented handler reported for a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawableReading {
@@ -386,8 +423,29 @@ pub struct FrameTimings {
     /// among it. The host takes it for the scheduler, so carrying it here
     /// costs no clock read.
     pub input_newest_received_ns: u64,
-    /// Window-task dequeue of the newest consumed input (0 if none).
+    /// Window-task dequeue of the newest consumed input (0 if none): the
+    /// loop-top clock read of the iteration that took it off the channel.
     pub input_newest_dequeued_ns: u64,
+    /// When the host's main thread received the oldest consumed input (0 if
+    /// none). A fold keeps the one beside the older oldest.
+    pub input_oldest_received_ns: u64,
+    /// What the host knew of the newest input's OS event time.
+    pub input_newest_os: OsEventTime,
+    /// The newest input's OS event time, converted, when the host had one
+    /// it did not use ([`OsEventTime::Stale`], [`OsEventTime::Rejected`],
+    /// [`OsEventTime::FutureSkew`]); 0 otherwise, `input_newest_ns` being
+    /// that time.
+    pub input_newest_os_ns: u64,
+    /// The newest input came from a frame this one displaced: this frame
+    /// consumed no input of its own.
+    pub input_newest_carried: bool,
+    /// Frames with input this one displaced, directly or through a frame it
+    /// displaced, whose input it now carries.
+    pub input_folded_frames: u32,
+    /// When the frame step began, after the iteration's event batch was
+    /// dispatched (0 if not stamped): `ProduceStart` is the iteration's
+    /// loop-top read, before the batch.
+    pub step_start_ns: u64,
     /// Presented time (0 if unknown); see `presented_source`.
     pub presented_ns: u64,
     /// Provenance of `presented_ns`.
