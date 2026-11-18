@@ -3253,6 +3253,79 @@ fn a_link_tick_without_a_produce_reaches_the_metrics_hub() {
     run.harness.shutdown();
 }
 
+/// A parked loop woken late lands in the summary of what woke it, in the
+/// bucket of how late: a tick taken 300 µs after its vsync counts in the
+/// tick summary, a deadline taken 300 µs after it in the timed one, each in
+/// the (275, 300] µs bucket of the hub's copy, and nothing else moves.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_parked_loop_woken_late_lands_in_its_summarys_bucket() {
+    const LATE: Duration = Duration::from_micros(300);
+    let bucket = kui_frame::lateness_bucket(300_000);
+    // A tick, on a link an endless animation keeps running.
+    let mut run = Manual::start(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let _animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    run.steps(16);
+    let timings = hub(&run);
+    let before = timings.link_lateness();
+    let vsync = run.base + run.period * run.next_tick;
+    run.next_tick += 1;
+    let armed = run.link.lock().armed;
+    assert!(armed.is_none_or(|at| at > vsync + LATE), "{armed:?}");
+    run.clock.set(vsync + LATE);
+    run.harness.tick(LinkTick {
+        timestamp: vsync,
+        target: vsync + run.period,
+        period: run.period,
+        native_period: run.period,
+    });
+    run.settle();
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(late.tick().samples(), 1, "{late:?}");
+    assert_eq!(late.tick().buckets()[bucket], 1, "{late:?}");
+    assert_eq!(late.tick().max(), Some(LATE));
+    assert_eq!(late.timed().samples(), 0, "{late:?}");
+    assert_eq!(late.busy().samples(), 0, "{late:?}");
+    assert_eq!(
+        (late.coalesced(), late.undelivered(), late.after_sample()),
+        (0, 0, 0)
+    );
+    run.harness.shutdown();
+
+    // A deadline: content demand arms L(k), which a warm estimator puts
+    // a few ms after the tick.
+    let mut run = Manual::start(Box::new(empty));
+    run.warm_stage_costs();
+    run.steps(8);
+    let timings = hub(&run);
+    let before = timings.link_lateness();
+    let parks = run.harness.probe().parks;
+    run.harness.scheduler().request_frame(Lane::Paint);
+    run.parked_after(parks);
+    let at = run
+        .link
+        .lock()
+        .armed
+        .take()
+        .expect("the loop armed L(k) on its link");
+    run.clock.set(at + LATE);
+    run.harness.fire_deadline(at);
+    run.settle();
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(late.timed().samples(), 1, "{late:?}");
+    assert_eq!(late.timed().buckets()[bucket], 1, "{late:?}");
+    assert_eq!(late.tick().samples(), 0, "{late:?}");
+    assert_eq!(late.busy().samples(), 0, "{late:?}");
+    run.harness.shutdown();
+}
+
 /// The window task reports OS occlusion to its hub on the loop's clock,
 /// because an occluded window produces no frame that could (the canary's
 /// T3 fail-fast reads it).

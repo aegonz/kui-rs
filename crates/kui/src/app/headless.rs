@@ -271,6 +271,10 @@ pub struct HeadlessLoop {
     /// The caller handed over something that wakes a window task (an
     /// event, a geometry or activity change) since the last iteration.
     woken: bool,
+    /// The clock moved with no run since the last iteration
+    /// ([`Self::advance`]): the loop was busy, not parked, as it passed
+    /// any tick.
+    stalled: bool,
     last_decision: Option<Decision>,
     produced: Vec<ProducedFrame>,
     fired: FrameDemand,
@@ -344,6 +348,7 @@ impl HeadlessLoop {
             runtime,
             activity: ActivityState::ACTIVE,
             woken: true,
+            stalled: false,
             last_decision: None,
             produced: Vec::new(),
             fired: FrameDemand::EMPTY,
@@ -420,6 +425,9 @@ impl HeadlessLoop {
     /// new instant first, with every tick it passed delivered there.
     pub fn advance(&mut self, dt: Duration) {
         self.clock.advance(dt);
+        // A loop that ran nothing while ticks landed was busy: the next
+        // iteration takes them as a running loop does.
+        self.stalled = true;
     }
 
     /// Hand an input event to the window, as the window task's `Input`
@@ -642,6 +650,14 @@ impl HeadlessLoop {
         self.link.running()
     }
 
+    /// The window's link lateness as its timings hub holds it: the copy
+    /// the loop makes after each tick or deadline it takes.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn link_lateness(&self) -> kui_frame::LinkLateness {
+        self.step.timings().link_lateness()
+    }
+
     /// Whether a window task would iterate at `now`, and whether for a
     /// reclaim pass alone.
     fn due(&self, now: Instant) -> Option<Due> {
@@ -686,13 +702,22 @@ impl HeadlessLoop {
         let runtime = self.runtime.clone();
         let _runtime = runtime.enter();
         self.woken = false;
+        // The first pass follows a park, unless the clock moved under a
+        // stalled loop; the passes a `Produce` leads to follow work.
+        let mut parked = !std::mem::take(&mut self.stalled);
         loop {
             self.link.deliver_due(now, &self.wake);
-            self.observe_wake();
+            #[cfg(feature = "metrics")]
+            if parked
+                && let Some(Decision::WaitUntil(at)) = self.last_decision
+                && at <= now
+            {
+                self.step.note_timed_wake(at, now);
+            }
+            self.observe_wake(now, parked);
+            parked = false;
             self.observe_registrations();
             let decision = self.scheduler.step(now);
-            #[cfg(feature = "metrics")]
-            self.step.note_link_lateness(self.scheduler.link_lateness());
             match decision {
                 Decision::Produce(produce) => self.produce(&produce, now),
                 decision => {
@@ -704,14 +729,29 @@ impl HeadlessLoop {
     }
 
     /// `WindowTask::observe_wake`, for the bits a headless window gets.
-    fn observe_wake(&mut self) {
+    /// Every tick lands by the clock sample: the link delivers the ticks
+    /// due by `now` before the take.
+    fn observe_wake(&mut self, now: Instant, parked: bool) {
+        #[cfg(not(feature = "metrics"))]
+        let _ = (now, parked);
         let reasons = self.wake.take();
         if reasons.is_empty() {
             return;
         }
         if reasons.contains(WakeReason::LINK) {
             self.registry.0.resume_reclaim();
-            if let Some(tick) = self.wake.take_link() {
+            if let Some((tick, delivered)) = self.wake.take_link_counted() {
+                #[cfg(feature = "metrics")]
+                if self.link.running() {
+                    let taken = if parked {
+                        kui_frame::TickTaken::Parked
+                    } else {
+                        kui_frame::TickTaken::Busy
+                    };
+                    self.step.note_link_tick(&tick, delivered, taken, now);
+                }
+                #[cfg(not(feature = "metrics"))]
+                let _ = delivered;
                 self.step.note_native_period(tick.native_period);
                 self.scheduler.observe(SchedulerEvent::Link(tick));
             }
@@ -806,6 +846,8 @@ impl HeadlessLoop {
         if want != self.link.running() {
             if want {
                 self.link.start(now);
+                #[cfg(feature = "metrics")]
+                self.step.restart_link_lateness();
             } else {
                 self.link.stop();
             }

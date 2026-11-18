@@ -368,9 +368,13 @@ pub struct WakeSlot {
     reasons: WakeBits,
     /// Origin of the tick and deadline offsets. Any instant serves.
     origin: Instant,
-    /// The newest link tick ([`tick_words`]); the link thread stores it
-    /// without a lock (DLH-d).
-    link: SeqWords<4>,
+    /// The newest link tick ([`tick_words`]) and, beside it, the count of
+    /// ticks delivered so far; the link thread stores them without a lock
+    /// (DLH-d).
+    link: SeqWords<5>,
+    /// Ticks delivered so far: a taker tells the ticks a newer one
+    /// overwrote from refreshes the link never delivered.
+    ticks_delivered: AtomicU64,
     /// The last deadline to come due, as one offset from `origin`.
     deadline: SeqWords<1>,
     presented: PresentedCell,
@@ -410,6 +414,7 @@ impl WakeSlot {
             reasons: WakeBits::new(),
             origin: Instant::now(),
             link: SeqWords::new(),
+            ticks_delivered: AtomicU64::new(0),
             deadline: SeqWords::new(),
             presented: PresentedCell::new(),
             presented_exact: PresentedCell::new(),
@@ -516,8 +521,16 @@ impl WakeSlot {
     /// channels these bits announce: a send after this take sets its bit
     /// again, so the loop never waits with an event or a request queued.
     pub fn take_channels(&self) -> WakeReason {
+        self.take_channels_seen().0
+    }
+
+    /// [`Self::take_channels`], and every reason pending at the take, the
+    /// others left set: the loop takes it just after its clock sample, so a
+    /// tick or deadline it does not name landed after that sample.
+    pub(crate) fn take_channels_seen(&self) -> (WakeReason, WakeReason) {
         const TAKEN: u32 = WakeReason::EVENT.0 | WakeReason::DEVTOOLS.0;
-        WakeReason(self.reasons.clear(TAKEN) & CHANNEL_BITS)
+        let before = self.reasons.clear(TAKEN);
+        (WakeReason(before & CHANNEL_BITS), WakeReason(before))
     }
 
     /// The pending reasons, without taking them (`testing`).
@@ -538,9 +551,21 @@ impl WakeSlot {
     /// link thread: a call that a store races returns `None`, and that
     /// store's own `LINK` signal wakes the next iteration, which takes it.
     pub fn take_link(&self) -> Option<LinkTick> {
+        self.take_link_counted().map(|(tick, _)| tick)
+    }
+
+    /// [`Self::take_link`], with the count of ticks the link had delivered
+    /// when it stored this one: the ticks since the previous take, less
+    /// one, are ones a newer tick overwrote before the loop took them.
+    pub(crate) fn take_link_counted(&self) -> Option<(LinkTick, u64)> {
         self.link
             .take()
-            .map(|words| tick_from_words(self.origin, words))
+            .map(|[t, target, period, native, delivered]| {
+                (
+                    tick_from_words(self.origin, [t, target, period, native]),
+                    delivered,
+                )
+            })
     }
 
     /// The instant of the last deadline to come due since the last call, if
@@ -715,7 +740,9 @@ impl std::fmt::Debug for SignalHook {
 
 impl LinkSink for WakeSlot {
     fn tick(&self, tick: LinkTick) {
-        self.link.store(tick_words(self.origin, tick));
+        let delivered = self.ticks_delivered.fetch_add(1, Ordering::Relaxed) + 1;
+        let [t, target, period, native] = tick_words(self.origin, tick);
+        self.link.store([t, target, period, native, delivered]);
         self.signal(WakeReason::LINK);
     }
 
@@ -1267,12 +1294,32 @@ mod tests {
         assert_eq!(wake.take_link(), Some(late));
     }
 
+    /// The tick cell carries the count of ticks delivered so far, so a
+    /// taker tells overwritten ticks from refreshes never delivered.
+    #[test]
+    fn a_take_carries_the_count_of_ticks_delivered() {
+        let wake = WakeSlot::new();
+        let at = Instant::now();
+        for k in 0..3 {
+            wake.tick(tick_at(at + REFRESH * k, REFRESH, REFRESH));
+        }
+        let newest = tick_at(at + REFRESH * 2, REFRESH, REFRESH);
+        assert_eq!(
+            wake.take_link_counted(),
+            Some((newest, 3)),
+            "two overwritten"
+        );
+        wake.tick(tick_at(at + REFRESH * 3, REFRESH, REFRESH));
+        assert_eq!(wake.take_link_counted().map(|(_, n)| n), Some(4));
+    }
+
     /// DLH-d: a take finds a store in progress and returns at once.
     #[test]
     fn a_take_never_waits_for_a_tick_store_in_progress() {
         let wake = WakeSlot::new();
         let tick = tick_at(Instant::now(), REFRESH, REFRESH);
-        wake.link.store_with(tick_words(wake.origin, tick), || {
+        let [t, target, period, native] = tick_words(wake.origin, tick);
+        wake.link.store_with([t, target, period, native, 1], || {
             assert_eq!(
                 wake.take_link(),
                 None,

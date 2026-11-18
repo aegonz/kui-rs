@@ -35,8 +35,8 @@ use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
-    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, LinkLatenessSection,
-    PresentedReadingCounts, ProfileName, WindowedExtras,
+    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, LatenessSummarySection,
+    LinkLatenessSection, LinkTickArrival, PresentedReadingCounts, ProfileName, WindowedExtras,
 };
 use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
@@ -481,18 +481,33 @@ fn measure(
 
 /// The interval's link lateness as the report carries it.
 fn link_lateness_section(lateness: &kui_frame::LinkLateness) -> LinkLatenessSection {
+    LinkLatenessSection {
+        tick_arrival: match lateness.tick_arrival() {
+            kui_frame::TickArrival::Punctual => LinkTickArrival::Punctual,
+            kui_frame::TickArrival::Late => LinkTickArrival::Late,
+        },
+        timed: lateness_summary_section(lateness.timed()),
+        tick: lateness_summary_section(lateness.tick()),
+        busy: lateness_summary_section(lateness.busy()),
+        coalesced: lateness.coalesced(),
+        undelivered: lateness.undelivered(),
+        after_sample: lateness.after_sample(),
+    }
+}
+
+/// One histogram as the report carries it.
+fn lateness_summary_section(histogram: &kui_frame::LatenessHistogram) -> LatenessSummarySection {
     let us = |value: Option<Duration>| {
         Metric::from_option(
             value.map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
             NotCapturedReason::NoFramesRecorded,
         )
     };
-    LinkLatenessSection {
-        ticks: lateness.samples(),
-        skipped: lateness.skipped(),
-        p50_us: us(lateness.percentile(500)),
-        p99_us: us(lateness.percentile(990)),
-        max_us: us(lateness.max()),
+    LatenessSummarySection {
+        samples: histogram.samples(),
+        p50_us: us(histogram.percentile(500)),
+        p99_us: us(histogram.percentile(990)),
+        max_us: us(histogram.max()),
     }
 }
 
@@ -2177,39 +2192,74 @@ mod tests {
     fn a_run_reports_its_link_lateness_over_the_interval() {
         let config = config(T3Script::LiveTicks);
         let windows = windows_for(&config).expect("windows");
-        let mut before = kui_frame::LinkLateness::default();
-        before.record(Duration::from_millis(40));
-        let mut after = before;
-        for _ in 0..99 {
-            after.record(Duration::from_micros(120));
+        let period = Duration::from_nanos(8_333_333);
+        let v0 = std::time::Instant::now();
+        let tick = |k: u32| kui_frame::LinkTick {
+            timestamp: v0 + period * k,
+            target: v0 + period * (k + 1),
+            period,
+            native_period: period,
+        };
+        let mut tracker = kui_frame::LinkLatenessTracker::default();
+        tracker.set_tick_arrival(kui_frame::TickArrival::Late);
+        // Before the interval: a 40 ms busy stall.
+        tracker.on_tick(
+            &tick(0),
+            1,
+            kui_frame::TickTaken::Busy,
+            v0 + Duration::from_millis(40),
+        );
+        let before = *tracker.summary();
+        // The interval: 99 parked ticks 120 µs late, refresh 100 never
+        // delivered, a 300 µs late deadline and a 20 ms stall.
+        for k in 1..100 {
+            tracker.on_tick(
+                &tick(k),
+                u64::from(k) + 1,
+                kui_frame::TickTaken::Parked,
+                v0 + period * k + Duration::from_micros(120),
+            );
         }
-        after.record(Duration::from_millis(20));
-        after.note_skipped(3);
+        tracker.on_tick(
+            &tick(101),
+            101,
+            kui_frame::TickTaken::Busy,
+            v0 + period * 101 + Duration::from_millis(20),
+        );
+        tracker.on_deadline(v0, v0 + Duration::from_micros(300));
         let mut run = outcome(0..=u64::MAX);
-        run.link_lateness = after.since(&before);
+        run.link_lateness = tracker.summary().since(&before);
         let report = build_report(&config, &windows, run, &PresentSubmissionMetrics::default())
             .expect("a valid report");
         let Metric::Measured(extras) = &report.windowed else {
             panic!("a T3 report carries its windowed extras");
         };
+        let summary = |samples, p50, p99, max| LatenessSummarySection {
+            samples,
+            p50_us: Metric::Measured(p50),
+            p99_us: Metric::Measured(p99),
+            max_us: Metric::Measured(max),
+        };
         assert_eq!(
             extras.link_lateness,
             LinkLatenessSection {
-                ticks: 100,
-                skipped: 3,
-                p50_us: Metric::Measured(150),
-                p99_us: Metric::Measured(150),
+                tick_arrival: LinkTickArrival::Late,
+                timed: summary(1, 300, 300, 300),
+                tick: summary(99, 120, 120, 120),
                 // The interval's stall overflowed the histogram, so its
                 // max is bounded by the window's largest, the 40 ms stall
                 // before the interval.
-                max_us: Metric::Measured(40_000),
+                busy: summary(1, 40_000, 40_000, 40_000),
+                coalesced: 0,
+                undelivered: 1,
+                after_sample: 0,
             },
-            "the interval's ticks only"
+            "the interval's samples only"
         );
         let quiet = link_lateness_section(&kui_frame::LinkLateness::default());
-        assert_eq!(quiet.ticks, 0);
+        assert_eq!(quiet.tick.samples, 0);
         assert_eq!(
-            quiet.p99_us,
+            quiet.tick.p99_us,
             Metric::NotCaptured(NotCapturedReason::NoFramesRecorded)
         );
     }

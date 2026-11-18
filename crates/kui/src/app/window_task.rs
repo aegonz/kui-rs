@@ -327,6 +327,29 @@ impl Drop for RegistryShutdownGuard {
 /// The scheduler a window runs, active and with its initial geometry
 /// pending, so the first iteration produces the first frame. The window
 /// task and the headless loop (`testing`) build theirs here.
+/// What the loop knew at an iteration's clock sample: whether it had
+/// parked, and the wake reasons already pending then.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+struct LoopSample {
+    parked: bool,
+    at_sample: WakeReason,
+}
+
+impl LoopSample {
+    /// How the loop took a tick it takes this iteration.
+    #[cfg(feature = "metrics")]
+    fn tick_taken(self) -> kui_frame::TickTaken {
+        if !self.at_sample.contains(WakeReason::LINK) {
+            kui_frame::TickTaken::AfterSample
+        } else if self.parked {
+            kui_frame::TickTaken::Parked
+        } else {
+            kui_frame::TickTaken::Busy
+        }
+    }
+}
+
 pub(super) fn window_scheduler(period: Duration, tick_arrival: TickArrival) -> FrameScheduler {
     let mut scheduler = FrameScheduler::new(SchedulerConfig {
         period,
@@ -471,7 +494,8 @@ impl WindowTask {
     /// when the report arrives.
     pub(crate) fn from_parts(parts: WindowTaskParts) -> Self {
         let low_latency = parts.latency_profile.low_latency_present_mode();
-        let mut scheduler = window_scheduler(parts.period, parts.link.tick_arrival());
+        let tick_arrival = parts.link.tick_arrival();
+        let mut scheduler = window_scheduler(parts.period, tick_arrival);
         // wgpu refuses a drawable until the system reports the window
         // visible, about 12.5 ms after an opaque window is shown (measured).
         // A new window therefore starts occluded: the loop attempts no frame
@@ -502,6 +526,8 @@ impl WindowTask {
             timings: Arc::clone(&parts.timings),
         });
         step.set_activity(activity);
+        #[cfg(feature = "metrics")]
+        step.set_link_tick_arrival(tick_arrival);
         Self {
             step,
             event_rx: parts.event_rx,
@@ -744,12 +770,15 @@ impl WindowTask {
             if let Some(probe) = &self.probe {
                 probe.iteration();
             }
-            if std::mem::take(&mut woke) {
+            let parked = std::mem::take(&mut woke);
+            if parked {
                 self.note_loop_wake(now);
             }
             // The channel bits first: a send after this take sets its bit
-            // again, so no park misses a queued event or request.
-            let channels = self.wake.take_channels();
+            // again, so no park misses a queued event or request. The
+            // reasons pending here had landed by the clock sample, to
+            // within the instructions between the two.
+            let (channels, at_sample) = self.wake.take_channels_seen();
             if channels.contains(WakeReason::SHUTDOWN) {
                 break;
             }
@@ -768,13 +797,10 @@ impl WindowTask {
                 Err(TryRecvError::Disconnected) => break,
             }
             self.observe_presented();
-            self.observe_wake(now);
+            self.observe_wake(now, LoopSample { parked, at_sample });
             self.observe_retry(now);
             self.observe_registrations(now);
-            let decision = self.scheduler.step(now);
-            #[cfg(feature = "metrics")]
-            self.step.note_link_lateness(self.scheduler.link_lateness());
-            match decision {
+            match self.scheduler.step(now) {
                 Decision::Produce(produce) => {
                     #[cfg(feature = "metrics")]
                     if waited_inside_slot(&produce.info, self.waited_until.take()) {
@@ -924,7 +950,9 @@ impl WindowTask {
 
     /// Drain wake bits into scheduler events. RECLAIM carries no demand;
     /// cancelled captures drop before waiting or after a producing frame.
-    fn observe_wake(&mut self, now: Instant) {
+    fn observe_wake(&mut self, now: Instant, sample: LoopSample) {
+        #[cfg(not(feature = "metrics"))]
+        let _ = sample;
         let reasons = self.wake.take();
         if reasons.is_empty() {
             return;
@@ -960,16 +988,25 @@ impl WindowTask {
         // `arm` replaced it: that wake then arrives with the new deadline
         // still armed on the link, which `Idle` must still disarm.
         if reasons.contains(WakeReason::DEADLINE)
-            && self
-                .wake
-                .take_deadline()
-                .is_some_and(|fired| self.armed == Some(fired))
+            && let Some(fired) = self.wake.take_deadline()
+            && self.armed == Some(fired)
         {
             self.armed = None;
+            #[cfg(feature = "metrics")]
+            if sample.parked && sample.at_sample.contains(WakeReason::DEADLINE) {
+                self.step.note_timed_wake(fired, now);
+            }
         }
         if reasons.contains(WakeReason::LINK)
-            && let Some(tick) = self.wake.take_link()
+            && let Some((tick, delivered)) = self.wake.take_link_counted()
         {
+            #[cfg(feature = "metrics")]
+            if self.link_running {
+                self.step
+                    .note_link_tick(&tick, delivered, sample.tick_taken(), now);
+            }
+            #[cfg(not(feature = "metrics"))]
+            let _ = delivered;
             self.step.note_native_period(tick.native_period);
             self.scheduler.observe(SchedulerEvent::Link(tick));
             // V1-D21: the link-slot accountant re-phases on the link's own ticks.
@@ -1168,6 +1205,8 @@ impl WindowTask {
         if want != self.link_running {
             if want {
                 self.link.start();
+                #[cfg(feature = "metrics")]
+                self.step.restart_link_lateness();
             } else {
                 self.link.stop();
             }
@@ -1924,7 +1963,14 @@ mod tests {
         /// before an iteration, up to the scheduler's decision.
         fn iterate(&mut self, now: Instant) {
             self.task.observe_presented();
-            self.task.observe_wake(now);
+            let at_sample = self.wake.pending();
+            self.task.observe_wake(
+                now,
+                LoopSample {
+                    parked: true,
+                    at_sample,
+                },
+            );
             self.task.observe_retry(now);
         }
 

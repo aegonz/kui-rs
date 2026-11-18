@@ -500,6 +500,65 @@ fn a_wake_bit_no_iteration_takes_is_a_spin() {
     h.pump();
 }
 
+/// A 30 ms stall while the link keeps delivering: the four ticks that land
+/// in it reach the wake slot, the newest overwrites the other three, and
+/// the stalled loop takes it busy. The summary counts three coalesced
+/// ticks and no undelivered refresh, and one busy sample from the oldest
+/// of them, 30 ms; the parked summaries get nothing.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_stall_coalesces_its_ticks_into_one_busy_sample() {
+    let mut h = Headless::start(filled_rect(), clock_origin());
+    h.settle_start();
+    let _registration =
+        h.frame_loop
+            .binding()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    // Each pump ends on a vsync whose tick is not yet delivered.
+    h.pump_n(4);
+    let before = h.frame_loop.link_lateness();
+    assert!(before.tick().samples() > 0, "the running link's ticks");
+    h.frame_loop.advance(Duration::from_millis(30));
+    let stalled = h.frame_loop.now();
+    h.frame_loop.run_until(stalled, |_| {});
+    let stall = h.frame_loop.link_lateness().since(&before);
+    assert_eq!(stall.coalesced(), 3, "{stall:?}");
+    assert_eq!(stall.undelivered(), 0, "{stall:?}");
+    assert_eq!(stall.busy().samples(), 1, "{stall:?}");
+    assert_eq!(stall.busy().max(), Some(Duration::from_millis(30)));
+    assert_eq!(stall.tick().samples(), 0, "{stall:?}");
+    assert_eq!(stall.timed().samples(), 0, "{stall:?}");
+}
+
+/// A link that never delivers a refresh's tick: the loop counts one
+/// undelivered refresh, and nothing coalesced.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_dropped_refresh_counts_one_undelivered() {
+    let origin = clock_origin();
+    // Vsync 11 delivers no callback; the run ends before vsync 23.
+    let script = LinkScript {
+        skip_every: 12,
+        ..LinkScript::steady(origin, PERIOD, 64)
+    };
+    let mut h = Headless::with_link(filled_rect(), origin, HeadlessLink::Script(script));
+    h.pump_n(4);
+    let _registration =
+        h.frame_loop
+            .binding()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    h.pump_n(14);
+    let lateness = h.frame_loop.link_lateness();
+    assert_eq!(lateness.undelivered(), 1, "{lateness:?}");
+    assert_eq!(lateness.coalesced(), 0, "{lateness:?}");
+    assert_eq!(lateness.busy().samples(), 0, "{lateness:?}");
+    assert!(lateness.tick().samples() >= 12, "{lateness:?}");
+}
+
 /// Every FrameTimings stamp and input receipt is measured from the
 /// process-wide timing epoch, and `InputSpan::note` (`metrics`) rejects a
 /// receipt before it: a loop whose clock starts earlier is refused when it
