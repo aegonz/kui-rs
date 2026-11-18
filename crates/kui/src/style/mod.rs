@@ -35,12 +35,11 @@ mod focus_ring;
 pub(crate) mod paint;
 mod shadow;
 mod stroke;
-mod text_style;
 
 pub use focus_ring::FocusRingStyle;
+pub use kui_text::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};
 pub use kui_types::Color;
 pub(crate) use kui_types::internal::srgb_to_linear;
 pub use paint::{GradientStop, Paint, RadialSize, ResolvedRadii, UnitPoint};
 pub use shadow::Shadow;
 pub use stroke::{DashPattern, LineCap, LineJoin, LineStyle, Stroke};
-pub use text_style::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};
