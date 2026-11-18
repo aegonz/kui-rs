@@ -22,8 +22,9 @@ use crate::lifecycle::LifecycleContext;
 /// `shader_id` must have been registered with
 /// [`ShaderFlavor::Effect`](crate::render::ShaderFlavor::Effect). Pass
 /// new `uniforms` values across rebuilds to drive per-frame parameter
-/// updates; the rebuild diff detects the change and the renderer
-/// rebuilds the bind groups for the next frame.
+/// updates; the rebuild diff detects the change, and the renderer stages
+/// the new values with the frame's other uniforms and writes them before
+/// the frame's passes run. A warm frame makes no new bind group for them.
 pub struct ShaderEffect<Content> {
     content: Content,
     shader_id: crate::render::ShaderId,
