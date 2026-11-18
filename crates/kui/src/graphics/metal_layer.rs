@@ -375,11 +375,61 @@ unsafe fn surface_on_layer(
 /// `false` when the surface is not Metal.
 pub(crate) fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
     with_layer(surface, |layer| {
-        let [red, green, blue, alpha] = srgb_unit(background);
-        let color = CGColor::new_srgb(red, green, blue, alpha);
-        layer.setBackgroundColor(Some(&color));
+        paint_background(layer, background);
         layer.setContentsGravity(top_left_gravity(layer.contentsAreFlipped()));
     })
+}
+
+/// Repaint the window's layer background at run time (a theme switch), on
+/// the main thread, which owns the view. `false` when the window is not an
+/// AppKit window or has no KUI layer.
+///
+/// The render thread holds the surface, so this finds the layer under the
+/// view's layer instead of locking it through wgpu; the background is a
+/// layer property nothing in wgpu-hal writes.
+pub(crate) fn set_window_background(window: &winit::window::Window, background: Color) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return false;
+    };
+    // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
+    // call, and window handles are used on the main thread.
+    let view: &NSObject = unsafe { appkit.ns_view.cast().as_ref() };
+    // SAFETY: `layer` takes no arguments and returns the view's layer, or
+    // nil for a view that has none.
+    let root: Option<Retained<CALayer>> = unsafe { msg_send![view, layer] };
+    root.is_some_and(|root| set_background_under(&root, background))
+}
+
+/// Paint the KUI layer under `root` with `background`, with implicit
+/// actions off. `false` when `root` has no KUI layer.
+fn set_background_under(root: &CALayer, background: Color) -> bool {
+    // SAFETY: the array is read here on the main thread, which owns the
+    // layer tree, and not kept; nothing mutates it meanwhile.
+    let Some(sublayers) = (unsafe { root.sublayers() }) else {
+        return false;
+    };
+    let Some(layer) = sublayers.iter().find(|layer| {
+        objc2_06::runtime::NSObjectProtocol::isKindOfClass(&**layer, WindowLayer::class())
+    }) else {
+        return false;
+    };
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    paint_background(&layer, background);
+    CATransaction::commit();
+    true
+}
+
+/// Set `layer`'s background to `background`, as an sRGB `CGColor`.
+fn paint_background(layer: &CALayer, background: Color) {
+    let [red, green, blue, alpha] = srgb_unit(background);
+    let color = CGColor::new_srgb(red, green, blue, alpha);
+    layer.setBackgroundColor(Some(&color));
 }
 
 /// The gravity constant that pins contents to the visual top-left corner.
@@ -549,6 +599,24 @@ mod tests {
         // SAFETY: a framework-provided constant.
         assert_eq!(&*gravity(&layer), unsafe { kCAGravityBottomLeft });
         drop(surface);
+    }
+
+    /// A run-time background change reaches the KUI layer under the view's
+    /// layer, in the colour asked for, and nothing else.
+    #[test]
+    fn a_background_change_paints_the_kui_layer_under_the_root() {
+        let root = CALayer::new();
+        let other = CALayer::new();
+        root.addSublayer(&other);
+        let layer = WindowLayer::new(&root, None);
+        assert!(set_background_under(&root, Color::rgb(255, 0, 0)));
+        let color = layer.backgroundColor().expect("the background is set");
+        let components = CGColor::components(Some(&color));
+        // SAFETY: an sRGB colour has three components and alpha.
+        let channels = unsafe { std::slice::from_raw_parts(components, 4) };
+        assert_eq!(channels, [1.0, 0.0, 0.0, 1.0]);
+        assert!(other.backgroundColor().is_none(), "only the KUI layer");
+        assert!(!set_background_under(&CALayer::new(), Color::BLACK));
     }
 
     /// The layer's properties are set inside a Core Animation transaction

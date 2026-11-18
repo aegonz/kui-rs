@@ -24,6 +24,7 @@ use crate::damage::FullDamageReason;
 use crate::graphics::{CompositeCheck, Compositor, SurfaceFrameOutcome, SurfaceFrameStatus};
 use crate::layout::Size;
 use crate::render::{FrameSnapshot, RenderDeferrals};
+use crate::style::Color;
 
 use super::frame_mailbox::{FrameMailbox, Publication, SurfaceRiders};
 use super::wake::{WakeReason, WakeSlot};
@@ -405,6 +406,9 @@ trait FrameTarget {
     /// [`Compositor::mark_full_damage`].
     fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason);
 
+    /// [`Compositor::set_background`].
+    fn set_background(&mut self, background: Color);
+
     /// [`Compositor::check`].
     fn check_damage(&mut self, snapshot: &FrameSnapshot) -> CompositeCheck;
 
@@ -432,6 +436,10 @@ impl FrameTarget for Compositor {
 
     fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason) {
         Compositor::mark_full_damage(self, size, reason);
+    }
+
+    fn set_background(&mut self, background: Color) {
+        Compositor::set_background(self, background);
     }
 
     fn check_damage(&mut self, snapshot: &FrameSnapshot) -> CompositeCheck {
@@ -1392,6 +1400,7 @@ fn recycle_spent(mailbox: &FrameMailbox, mut snapshot: FrameSnapshot) {
     snapshot.pending_geometry = None;
     snapshot.present_mode = None;
     snapshot.force_full_damage = None;
+    snapshot.background = None;
     #[cfg(feature = "metrics")]
     {
         snapshot.published_at = None;
@@ -1438,8 +1447,11 @@ fn apply_riders(target: &mut impl FrameTarget, riders: SurfaceRiders) {
 fn check_one_frame(target: &mut impl FrameTarget, snapshot: &mut FrameSnapshot) -> CompositeCheck {
     apply_riders(target, SurfaceRiders::take_from(snapshot));
     // `take_from` dropped forced full damage that a taken resize subsumes,
-    // here or before the take.
+    // here or before the take, unless a background change rides it.
     if let Some(reason) = snapshot.force_full_damage {
+        if let Some(background) = snapshot.background.take() {
+            target.set_background(background);
+        }
         target.mark_full_damage(snapshot.viewport, reason);
     }
     target.check_damage(snapshot)
@@ -3777,6 +3789,7 @@ mod tests {
             size: Size,
             reason: FullDamageReason,
         },
+        Background(Color),
         /// `check_damage`, and whether a reconfiguring rider was still on
         /// the snapshot then.
         Check {
@@ -3828,6 +3841,10 @@ mod tests {
 
         fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason) {
             self.calls.push(TargetCall::FullDamage { size, reason });
+        }
+
+        fn set_background(&mut self, background: Color) {
+            self.calls.push(TargetCall::Background(background));
         }
 
         fn check_damage(&mut self, snapshot: &FrameSnapshot) -> CompositeCheck {
@@ -3946,6 +3963,60 @@ mod tests {
                 },
                 TargetCall::Render { frame_id: 8 },
                 TargetCall::Submitted(SurfaceFrameStatus::Submitted),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_background_change_is_applied_before_its_full_damage() {
+        let mut target = RecordingTarget::new(SurfaceFrameStatus::Submitted);
+        let mut frame = snapshot(10);
+        frame.viewport = Size::new(320.0, 240.0);
+        frame.background = Some(Color::rgb(10, 20, 30));
+        frame.force_full_damage = Some(FullDamageReason::Background);
+        check_one_frame(&mut target, &mut frame);
+        assert_eq!(
+            target.calls,
+            [
+                TargetCall::Background(Color::rgb(10, 20, 30)),
+                TargetCall::FullDamage {
+                    size: Size::new(320.0, 240.0),
+                    reason: FullDamageReason::Background
+                },
+                TargetCall::Check {
+                    frame_id: 10,
+                    rider_left: false
+                },
+            ]
+        );
+        assert_eq!(frame.background, None, "the colour is applied once");
+    }
+
+    #[test]
+    fn a_resize_does_not_drop_the_full_damage_a_background_change_rides() {
+        // A taken resize subsumes forced full damage, but the background
+        // rides inside that damage, so both must stay.
+        let mut target = RecordingTarget::new(SurfaceFrameStatus::Submitted);
+        let mut frame = snapshot(11);
+        frame.viewport = Size::new(320.0, 240.0);
+        frame.pending_geometry = Some(resize_rider(640));
+        frame.background = Some(Color::rgb(1, 2, 3));
+        frame.force_full_damage = Some(FullDamageReason::Background);
+        apply_riders(&mut target, SurfaceRiders::take_from(&mut frame));
+        check_one_frame(&mut target, &mut frame);
+        assert_eq!(
+            target.calls,
+            [
+                resize_call(resize_rider(640)),
+                TargetCall::Background(Color::rgb(1, 2, 3)),
+                TargetCall::FullDamage {
+                    size: Size::new(320.0, 240.0),
+                    reason: FullDamageReason::Background
+                },
+                TargetCall::Check {
+                    frame_id: 11,
+                    rider_left: false
+                },
             ]
         );
     }

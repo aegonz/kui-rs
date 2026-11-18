@@ -1557,6 +1557,12 @@ impl WindowTask {
                     self.request(Lane::Rebuild, now);
                 }
             }
+            WindowEvent::Background { color } => {
+                // One full-damage frame carries the colour; the Geometry
+                // demand produces it, as for an un-occlusion.
+                self.step.stage_background(color);
+                self.observe_geometry(now);
+            }
             WindowEvent::FrameIntervalChanged { interval } => {
                 // One period, owned by the scheduler; the grid follows it.
                 self.scheduler.observe(SchedulerEvent::Period(interval));

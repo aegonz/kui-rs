@@ -96,7 +96,8 @@ impl SurfaceRiders {
     /// full damage for its new viewport and subsumes it, as in V0.
     pub fn take_from(snapshot: &mut FrameSnapshot) -> Self {
         let pending_geometry = snapshot.pending_geometry.take();
-        if pending_geometry.is_some() {
+        // A background change rides the forced damage, so that stays.
+        if pending_geometry.is_some() && snapshot.background.is_none() {
             snapshot.force_full_damage = None;
         }
         Self {
@@ -238,12 +239,14 @@ impl FrameMailbox {
             snapshot.pending_geometry = snapshot.pending_geometry.or(displaced.pending_geometry);
             snapshot.present_mode = snapshot.present_mode.or(displaced.present_mode);
             snapshot.force_full_damage = snapshot.force_full_damage.or(displaced.force_full_damage);
+            snapshot.background = snapshot.background.or(displaced.background);
             // The riders now live on the survivor; the shell goes back
             // rider-CLEAN so a recycled shell can never re-apply a
             // consumed one-shot mutation.
             displaced.pending_geometry = None;
             displaced.present_mode = None;
             displaced.force_full_damage = None;
+            displaced.background = None;
             #[cfg(feature = "metrics")]
             {
                 displaced.published_at = None;
@@ -285,7 +288,8 @@ impl FrameMailbox {
         debug_assert!(
             shell.pending_geometry.is_none()
                 && shell.present_mode.is_none()
-                && shell.force_full_damage.is_none(),
+                && shell.force_full_damage.is_none()
+                && shell.background.is_none(),
             "recycled snapshot shells must be rider-clean — a retained \
              one-shot mutation would leak into the shell's next frame"
         );
@@ -686,6 +690,36 @@ mod tests {
             taken.force_full_damage,
             Some(FullDamageReason::InitialFrame),
             "displaced forced full damage must fold into the survivor",
+        );
+    }
+
+    #[test]
+    fn publish_overwrite_folds_a_displaced_background_change_newest_first() {
+        use crate::style::Color;
+        let mailbox = FrameMailbox::new();
+        let mut older = snapshot(1);
+        older.background = Some(Color::rgb(1, 1, 1));
+        older.force_full_damage = Some(FullDamageReason::Background);
+        publish(&mailbox, older);
+        publish(&mailbox, snapshot(2));
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(taken.background, Some(Color::rgb(1, 1, 1)));
+        assert_eq!(taken.force_full_damage, Some(FullDamageReason::Background));
+        drop(taken);
+
+        let mut older = snapshot(3);
+        older.background = Some(Color::rgb(1, 1, 1));
+        older.force_full_damage = Some(FullDamageReason::Background);
+        let mut newer = snapshot(4);
+        newer.background = Some(Color::rgb(2, 2, 2));
+        newer.force_full_damage = Some(FullDamageReason::Background);
+        publish(&mailbox, older);
+        publish(&mailbox, newer);
+        let taken = mailbox.take_latest().expect("latest frame");
+        assert_eq!(
+            taken.background,
+            Some(Color::rgb(2, 2, 2)),
+            "the newest background wins the fold"
         );
     }
 

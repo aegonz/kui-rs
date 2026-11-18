@@ -237,8 +237,8 @@ pub struct WindowOptions {
     /// sRGB (30, 30, 46).
     ///
     /// Its alpha is ignored: the window's layer and surface are opaque. It
-    /// is read once, when the window is created; a later theme change does
-    /// not reach the layer or the clears.
+    /// is the background at creation; [`WindowHandle::set_background`]
+    /// changes it later.
     pub background: Color,
     /// Optional app-owned live theme controller for this window.
     pub theme_controller: Option<Arc<dyn AnyThemeController>>,
@@ -357,7 +357,7 @@ impl WindowOptions {
 
     /// Set the window's background: the app's theme background, shown
     /// before the first frame and where a live resize reveals the window.
-    /// Opaque, and fixed when the window is created (see the field).
+    /// Opaque; the background at creation (see the field).
     pub const fn background(mut self, background: Color) -> Self {
         self.background = background;
         self
@@ -621,6 +621,12 @@ impl WindowHandle {
     pub fn request_redraw(&self) -> Result<(), WindowError> {
         self.controller.request_redraw(self.session_id)
     }
+
+    /// Change this window's background (a theme switch). See
+    /// [`WindowController::set_background`].
+    pub fn set_background(&self, color: Color) -> Result<(), WindowError> {
+        self.controller.set_background(self.session_id, color)
+    }
 }
 
 /// App-facing window controller.
@@ -707,6 +713,27 @@ impl WindowController {
             session_id,
             response: None,
         })
+    }
+
+    /// Change a window session's background (a theme switch).
+    ///
+    /// It returns at once: the main thread sets the window layer's colour,
+    /// which shows wherever no frame covers, and the window then paints one
+    /// full frame cleared to it. It replaces
+    /// [`WindowOptions::background`](crate::window::WindowOptions) for the
+    /// rest of the window's life.
+    pub fn set_background(
+        &self,
+        session_id: WindowSessionId,
+        color: Color,
+    ) -> Result<(), WindowError> {
+        let record = { self.sessions.read().record(session_id) };
+        match record {
+            Some(record) if record.state == WindowSessionState::Open => {}
+            Some(_) => return Err(WindowError::ClosedSession(session_id)),
+            None => return Err(WindowError::MissingSession(session_id)),
+        }
+        self.send_command(AppCommand::SetBackground { session_id, color })
     }
 
     /// Return a snapshot of open sessions.
