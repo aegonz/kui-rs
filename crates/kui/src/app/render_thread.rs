@@ -954,7 +954,8 @@ impl PresentedTimes {
 }
 
 /// Trade a frame's committed present-call lower bound for its drawable's
-/// reading, or mark it `DrawableMissing` (`metrics`).
+/// reading, or mark it `DrawableMissing`, and feed the input-to-glass
+/// histograms from an exact one (`metrics`).
 #[cfg(feature = "metrics")]
 fn amend_presented(timings: &RenderTimings, frame_id: u64, at: Option<Instant>) {
     use kui_frame::timings::{DrawableReading, stamp_ns};
@@ -966,9 +967,10 @@ fn amend_presented(timings: &RenderTimings, frame_id: u64, at: Option<Instant>) 
         Some(at) => DrawableReading::Presented(stamp_ns(at)),
         None => DrawableReading::Missing,
     };
-    if !sink.ring().amend_presented(frame_id, reading) {
+    match sink.ring().amend_presented(frame_id, reading) {
+        Some(record) => sink.note_presented_glass(&record),
         // The record left the amend search before its reading came.
-        sink.note_presented_amend_missed();
+        None => sink.note_presented_amend_missed(),
     }
 }
 
@@ -5233,6 +5235,55 @@ mod tests {
             *drains.lock().expect("drains"),
             [0, 1, 2],
             "one drain per frame, after its commit"
+        );
+    }
+
+    /// A frame with input, aimed at refresh `frame_id`, its newest input
+    /// 5 ms before its target.
+    #[cfg(feature = "metrics")]
+    fn aimed_with_input(frame_id: u64) -> FrameSnapshot {
+        let mut frame = aimed(frame_id);
+        let input = kui_frame::timings::stamp_ns(frame.target.expect("target"))
+            - Duration::from_millis(5).as_nanos() as u64;
+        frame.timings.input_count = 1;
+        frame.timings.input_oldest_ns = input;
+        frame.timings.input_newest_ns = input;
+        frame.timings.input_newest_dequeued_ns = input;
+        frame
+    }
+
+    /// The input-to-glass histograms hold exact readings only, fed when
+    /// the reading lands; the present-call ones are fed at commit.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn input_to_glass_holds_exact_readings_only() {
+        let timings = observed_timings();
+        // Frame 1 reaches the glass 2 ms after its target; frame 2 reports
+        // no time; frame 3's reading never comes.
+        let presenter = ReadingPresenter::new(
+            |frame_id| match frame_id {
+                1 => Arrival::At {
+                    after: 1,
+                    offset_ns: 2_000_000,
+                },
+                2 => Arrival::NoTime { after: 1 },
+                _ => Arrival::Never,
+            },
+            &timings,
+        );
+        present_snapshots(presenter, (1..=3).map(aimed_with_input), |_, _| {});
+        let latency = timings.input_latency();
+        assert_eq!(latency.frames_with_input, 3);
+        assert_eq!(latency.to_present_call_newest.sample_count(), 3);
+        assert_eq!(latency.to_glass_newest.sample_count(), 1, "only frame 1");
+        assert_eq!(latency.to_glass_oldest.sample_count(), 1);
+        // Input 5 ms before the target, on the glass 2 ms after it: 7 ms;
+        // the present call returned 2 ms before the target: 3 ms.
+        let glass = latency.to_glass_newest.max_upper_bound_ns();
+        assert!(glass >= 7_000_000, "{glass}");
+        assert!(
+            latency.to_present_call_newest.max_upper_bound_ns() < glass,
+            "the glass comes after the present call"
         );
     }
 

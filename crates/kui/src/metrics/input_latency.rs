@@ -92,8 +92,9 @@ impl InputSpan {
 ///
 /// Frames are recorded when they are committed, before their drawable's
 /// presented time arrives, so the presented histograms hold the
-/// present-call lower bound. A frame record's reading amends the record
-/// only; read the records for input to the glass.
+/// present-call lower bound. The glass histograms are fed later, when a
+/// frame's reading amends its record ([`Self::record_glass`]), and hold
+/// exact readings only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputLatencyHistograms {
     /// Submitted frames that carried input, their own or folded in from
@@ -111,6 +112,13 @@ pub struct InputLatencyHistograms {
     pub to_presented_newest: FrameLatencyHistogram,
     /// Oldest consumed input → presented.
     pub to_presented_oldest: FrameLatencyHistogram,
+    /// Newest consumed input → the glass: the drawable's exact presented
+    /// time, fed when its reading lands. Only exact readings; a frame
+    /// whose reading is missing, given up or unmatched is counted by
+    /// `WindowTimings::presented_counters`, never here.
+    pub to_glass_newest: FrameLatencyHistogram,
+    /// Oldest consumed input → the glass.
+    pub to_glass_oldest: FrameLatencyHistogram,
 }
 
 impl InputLatencyHistograms {
@@ -132,6 +140,21 @@ impl InputLatencyHistograms {
             }
             bump(&mut self.to_presented_newest, latency.newest_ns);
             bump(&mut self.to_presented_oldest, latency.oldest_ns);
+        }
+    }
+
+    /// Add one frame's input-to-glass latencies, once its record carries
+    /// its drawable's exact presented time. A record without one (a missing
+    /// reading, or still the lower bound) adds nothing.
+    pub fn record_glass(&mut self, frame: &FrameTimings) {
+        if frame.outcome != kui_frame::timings::FrameOutcome::Submitted
+            || frame.presented_source != PresentedSource::DrawablePresentedTime
+        {
+            return;
+        }
+        if let Some(latency) = frame.input_to_presented() {
+            bump(&mut self.to_glass_newest, latency.newest_ns);
+            bump(&mut self.to_glass_oldest, latency.oldest_ns);
         }
     }
 }
@@ -255,6 +278,35 @@ mod tests {
         assert_eq!(histograms.presented_lower_bound_samples, 1);
         assert_eq!(histograms.presented_exact_samples, 0);
         assert_eq!(histograms.to_presented_newest.sample_count(), 1);
+    }
+
+    #[test]
+    fn the_glass_histograms_take_exact_readings_only() {
+        use kui_frame::timings::{DrawableReading, FrameOutcome};
+
+        let mut histograms = InputLatencyHistograms::default();
+        let mut record = FrameTimings::new(1);
+        let mut span = InputSpan::default();
+        span.note(at_us(1_000), at_us(1_100));
+        span.apply_to(&mut record);
+        record.set_stamp(FrameStage::PresentCalled, at_us(4_000));
+        record.outcome = FrameOutcome::Submitted;
+        record.set_presented_lower_bound();
+        histograms.record_glass(&record);
+        assert_eq!(
+            histograms.to_glass_newest.sample_count(),
+            0,
+            "a lower bound is not the glass"
+        );
+        record.apply_drawable_reading(DrawableReading::Missing);
+        histograms.record_glass(&record);
+        assert_eq!(histograms.to_glass_newest.sample_count(), 0, "nor a miss");
+        record.apply_drawable_reading(DrawableReading::Presented(stamp_ns(at_us(12_000))));
+        histograms.record_glass(&record);
+        assert_eq!(histograms.to_glass_newest.sample_count(), 1);
+        assert_eq!(histograms.to_glass_oldest.sample_count(), 1);
+        assert!(histograms.to_glass_newest.percentile_upper_bound_ns(1, 1) >= 11_000_000);
+        assert_eq!(histograms.frames_with_input, 0, "fed at commit only");
     }
 
     #[test]
