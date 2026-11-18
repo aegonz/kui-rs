@@ -7,11 +7,30 @@ use crate::flags;
 use crate::line::{LineCap, LineRec};
 use crate::quad::{QuadRec, QuadVariant};
 use crate::record::Record;
-use crate::reserved::{EffectRec, ImageRec, SpriteRec};
+use crate::reserved::{EffectRec, GlyphRec, ImageRec, SeriesDrawRec, SpriteRec};
 
 /// The anti-aliasing fringe every record may touch past its edge, in
 /// device pixels.
 pub const AA_PAD_PX: f32 = 1.0;
+
+/// How far snapping can move an edge or a line's centre, in device pixels.
+pub const SNAP_PAD_PX: f32 = 0.5;
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A record kind whose records do not carry their extent.
+///
+/// Paint gives such a run's bounds with
+/// [`crate::SegmentRecorder::push_with_bounds`]: glyphs (the extent is the atlas slot's) and series draws (the range's).
+/// Sealed: every other kind is [`Footprint`].
+pub trait GivenBounds: Record + sealed::Sealed {}
+
+impl sealed::Sealed for GlyphRec {}
+impl GivenBounds for GlyphRec {}
+impl sealed::Sealed for SeriesDrawRec {}
+impl GivenBounds for SeriesDrawRec {}
 
 /// A record kind whose footprint follows from the record alone.
 ///
@@ -25,7 +44,8 @@ pub trait Footprint: Record {
     fn local_bounds(&self) -> [f32; 4];
 
     /// How far past the transformed local box the record draws, in device
-    /// pixels: the anti-aliasing fringe plus any pixel-fixed extent.
+    /// pixels: the anti-aliasing fringe, half a pixel when it snaps, and
+    /// any pixel-fixed extent.
     fn device_pad(&self) -> f32;
 }
 
@@ -51,6 +71,16 @@ pub(crate) fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 
 fn pixel_fixed(flags_word: u32) -> bool {
     flags_word & flags::PIXEL_FIXED != 0
+}
+
+/// The pad every record has: the anti-aliasing fringe, plus the half pixel
+/// a snapped edge can move.
+fn base_pad(flags_word: u32) -> f32 {
+    if flags_word & flags::SNAP != 0 {
+        AA_PAD_PX + SNAP_PAD_PX
+    } else {
+        AA_PAD_PX
+    }
 }
 
 impl QuadRec {
@@ -80,9 +110,9 @@ impl Footprint for QuadRec {
 
     fn device_pad(&self) -> f32 {
         if pixel_fixed(self.flags) {
-            AA_PAD_PX + self.reach()
+            base_pad(self.flags) + self.reach()
         } else {
-            AA_PAD_PX
+            base_pad(self.flags)
         }
     }
 }
@@ -112,9 +142,9 @@ impl Footprint for LineRec {
 
     fn device_pad(&self) -> f32 {
         if pixel_fixed(self.flags) {
-            AA_PAD_PX + self.reach()
+            base_pad(self.flags) + self.reach()
         } else {
-            AA_PAD_PX
+            base_pad(self.flags)
         }
     }
 }
@@ -127,7 +157,7 @@ macro_rules! rect_footprint {
             }
 
             fn device_pad(&self) -> f32 {
-                AA_PAD_PX
+                base_pad(self.flags)
             }
         }
     )*};
@@ -138,11 +168,13 @@ rect_footprint!(SpriteRec, ImageRec, EffectRec);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Paint, SlotRef};
+    use crate::{Paint, RowIndex, SlotRef};
+
+    const R0: RowIndex = RowIndex::ZERO;
 
     #[test]
     fn quads_cover_their_rect_and_shadows_their_reach() {
-        let quad = QuadRec::new([10.0, 20.0, 0.0, 5.0], Paint::slot(1), 0)
+        let quad = QuadRec::new([10.0, 20.0, 0.0, 5.0], Paint::slot(1), R0)
             .with_border(Paint::slot(2), 4.0);
         assert_eq!(
             quad.local_bounds(),
@@ -150,12 +182,12 @@ mod tests {
             "border is inset"
         );
         assert_eq!(quad.device_pad(), AA_PAD_PX);
-        let shadow = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 2.0, 1.0, 0);
+        let shadow = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 2.0, 1.0, R0);
         assert_eq!(shadow.local_bounds(), [-7.0, -7.0, 17.0, 17.0]);
         let fixed = shadow.with_common_flags(flags::PIXEL_FIXED);
         assert_eq!(fixed.local_bounds(), [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(fixed.device_pad(), AA_PAD_PX + 7.0);
-        let inset = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 1.0, -8.0, 0);
+        let inset = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 1.0, -8.0, R0);
         assert_eq!(
             inset.local_bounds(),
             [0.0, 0.0, 10.0, 10.0],
@@ -165,7 +197,7 @@ mod tests {
 
     #[test]
     fn lines_cover_their_stroke_and_caps() {
-        let line = LineRec::new([0.0, 10.0], [100.0, 10.0], 4.0, Paint::slot(1), 0);
+        let line = LineRec::new([0.0, 10.0], [100.0, 10.0], 4.0, Paint::slot(1), R0);
         assert_eq!(line.local_bounds(), [-2.0, 8.0, 102.0, 12.0]);
         let square = line.with_cap(LineCap::Square).local_bounds();
         let reach = 2.0 * std::f32::consts::SQRT_2;
@@ -178,14 +210,38 @@ mod tests {
     #[test]
     fn rect_kinds_cover_their_rect() {
         let slot = SlotRef::new(1, 1).expect("fits");
-        let sprite = SpriteRec::new([4.0, 4.0, 0.0, 0.0], slot, Paint::slot(1), 0);
+        let sprite = SpriteRec::new([4.0, 4.0, 0.0, 0.0], slot, Paint::slot(1), R0);
         assert_eq!(sprite.local_bounds(), [0.0, 0.0, 4.0, 4.0]);
-        let image = ImageRec::new([0.0, 0.0, 2.0, 3.0], [0.0; 4], slot, Paint::slot(1), 0);
+        let image = ImageRec::new([0.0, 0.0, 2.0, 3.0], [0.0; 4], slot, Paint::slot(1), R0);
         assert_eq!(
             (image.local_bounds(), image.device_pad()),
             ([0.0, 0.0, 2.0, 3.0], AA_PAD_PX)
         );
-        let effect = EffectRec::new([1.0, 1.0, 2.0, 2.0], 0, 0, 0);
+        let effect = EffectRec::new([1.0, 1.0, 2.0, 2.0], 0, 0, R0);
         assert_eq!(effect.local_bounds(), [1.0, 1.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn a_snapped_record_pads_the_half_pixel_its_edge_can_move() {
+        // A quad whose left edge sits on a half pixel: snapping moves the
+        // edge to a whole pixel, half a pixel out, and the fringe lies
+        // 1 px past that.
+        let quad = QuadRec::new([10.5, 10.5, 20.5, 20.5], Paint::slot(1), R0)
+            .with_common_flags(flags::SNAP);
+        let pad = quad.device_pad();
+        assert_eq!(pad, AA_PAD_PX + SNAP_PAD_PX);
+        let drawn_left = 10.5_f32.round_ties_even() - AA_PAD_PX;
+        assert!(drawn_left >= quad.local_bounds()[0] - pad);
+        assert!(
+            drawn_left < quad.local_bounds()[0] - AA_PAD_PX,
+            "the fringe alone would miss the moved edge"
+        );
+        let line = LineRec::new([0.0, 3.5], [8.0, 3.5], 1.0, Paint::slot(1), R0)
+            .with_common_flags(flags::SNAP | flags::PIXEL_FIXED);
+        assert_eq!(line.device_pad(), AA_PAD_PX + SNAP_PAD_PX + 0.5);
+        let slot = SlotRef::new(1, 1).expect("fits");
+        let sprite =
+            SpriteRec::new([0.5; 4], slot, Paint::slot(1), R0).with_common_flags(flags::SNAP);
+        assert_eq!(sprite.device_pad(), AA_PAD_PX + SNAP_PAD_PX);
     }
 }

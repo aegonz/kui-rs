@@ -77,14 +77,6 @@ impl AlignedArena {
     pub(crate) fn truncate(&mut self, len: u32) {
         self.blocks.truncate(len as usize / 16);
     }
-
-    /// Copy `len` bytes from offset `from` to offset `to` (all multiples
-    /// of 16) inside the arena; the ranges may overlap.
-    pub(crate) fn copy_within(&mut self, from: u32, len: u32, to: u32) {
-        let from = from as usize / 16;
-        self.blocks
-            .copy_within(from..from + len as usize / 16, to as usize / 16);
-    }
 }
 
 impl std::fmt::Debug for AlignedArena {
@@ -99,14 +91,14 @@ impl std::fmt::Debug for AlignedArena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LineRec, Paint, PaletteEntry, QuadRec};
+    use crate::{LineRec, Paint, PaletteEntry, QuadRec, RowIndex};
 
     #[test]
     fn every_push_starts_16_aligned_at_an_aligned_base() {
         let mut arena = AlignedArena::with_capacity(0);
         let offsets = [
             arena.push(&[1u8, 2, 3]),
-            arena.push(&[QuadRec::new([0.0; 4], Paint::slot(1), 0)]),
+            arena.push(&[QuadRec::new([0.0; 4], Paint::slot(1), RowIndex::ZERO)]),
             arena.push(&[7u32; 5]),
             arena.push(&[LineRec::default(); 3]),
             arena.push(&[PaletteEntry::default()]),

@@ -10,8 +10,8 @@
 
 use crate::arena::AlignedArena;
 use crate::color::PaletteEntry;
-use crate::footprint::{Footprint, union};
-use crate::handles::{PropId, SegmentId};
+use crate::footprint::{AA_PAD_PX, Footprint, GivenBounds, union};
+use crate::handles::{PropId, RowIndex, SegmentId};
 use crate::record::{KindId, Record};
 use crate::row::RowLocal;
 
@@ -39,18 +39,25 @@ pub struct DeltaFlags(u32);
 impl DeltaFlags {
     /// No flag.
     pub const EMPTY: Self = Self(0);
-    /// A full delta (the answer to a RESYNC): the drawing thread drops
-    /// every segment and row it holds and rebuilds from this delta alone.
-    /// The palette is kept.
+    /// A full delta (the answer to a RESYNC or an overflow): the drawing
+    /// thread drops every segment and row it holds and rebuilds from this
+    /// delta alone. Every FULL delta writes the whole live palette, so
+    /// nothing from before it is needed.
     pub const FULL: Self = Self(1 << 0);
     /// The delta writes the palette.
     pub const PALETTE: Self = Self(1 << 1);
     /// The row ids were renumbered (a structural frame).
     pub const ROWS_RENUMBERED: Self = Self(1 << 2);
-    /// Folding passed the accumulated delta's arena budget, so its changes
-    /// were dropped: it carries only riders. The drawing thread keeps what
-    /// it holds and draws it, and the app, told by the fold, publishes a
-    /// [`DeltaFlags::FULL`] delta that also writes the whole palette.
+    /// Folding would have passed the accumulated delta's arena budget or a
+    /// pooled capacity, so its changes were dropped. The protocol:
+    /// - an overflowed delta carries riders only;
+    /// - the drawing thread applies its riders, draws and presents no new
+    ///   content from it (it keeps its last picture), counts the frame and
+    ///   requests a RESYNC through its back-channel;
+    /// - the app thread, told by every fold into the delta
+    ///   ([`crate::FoldReport::overflowed`]), makes its next publication a
+    ///   [`DeltaFlags::FULL`] delta, which writes the whole palette like
+    ///   every FULL delta. Absorbing it clears this flag.
     pub const OVERFLOWED: Self = Self(1 << 3);
 
     /// Whether every flag of `other` is set.
@@ -102,7 +109,7 @@ pub struct SegmentHeader {
     pub layer: Layer,
     /// The row the segment's order and clip group hang from: the node's
     /// own row. Each run names the row its records are drawn with.
-    pub root_row: u32,
+    pub root_row: RowIndex,
     /// Its painter's order across segments: lower draws first.
     pub order_key: u64,
     /// Its clip group.
@@ -118,7 +125,7 @@ pub struct SegmentWrite {
     /// The segment.
     pub id: SegmentId,
     /// The row the segment's order and clip group hang from.
-    pub root_row: u32,
+    pub root_row: RowIndex,
     /// Its clip group.
     pub clip_group: u32,
     /// The first of its runs in [`FrameDelta::runs`].
@@ -281,6 +288,10 @@ struct Index {
     epoch: u32,
     segments: Vec<SegmentSlot>,
     props: Vec<PropSlot>,
+    /// One past the largest segment index entered since the reset.
+    segment_bound: usize,
+    /// One past the largest row index entered since the reset.
+    prop_bound: usize,
 }
 
 /// A segment index's entries in one delta. Each is a position in its
@@ -318,6 +329,8 @@ impl Index {
             epoch: 1,
             segments: Vec::with_capacity(ids),
             props: Vec::with_capacity(ids),
+            segment_bound: 0,
+            prop_bound: 0,
         }
     }
 
@@ -330,6 +343,7 @@ impl Index {
 
     fn segment_mut(&mut self, index: u32) -> &mut SegmentSlot {
         let i = index as usize;
+        self.segment_bound = self.segment_bound.max(i + 1);
         if i >= self.segments.len() {
             self.segments.resize(i + 1, STALE_SEGMENT);
         }
@@ -352,6 +366,7 @@ impl Index {
 
     fn set_prop_row(&mut self, index: u32, row: u32) {
         let i = index as usize;
+        self.prop_bound = self.prop_bound.max(i + 1);
         if i >= self.props.len() {
             self.props.resize(i + 1, STALE_PROP);
         }
@@ -361,7 +376,14 @@ impl Index {
         };
     }
 
+    /// Whether entering every index `other` entered needs no growth.
+    fn holds(&self, other: &Self) -> bool {
+        other.segment_bound <= self.segments.capacity() && other.prop_bound <= self.props.capacity()
+    }
+
     fn reset(&mut self) {
+        self.segment_bound = 0;
+        self.prop_bound = 0;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             // Once every 2^32 resets: stale stamps could match again.
@@ -376,9 +398,10 @@ impl Index {
 /// one frame, with its pooled byte arena.
 ///
 /// **Apply order.** The drawing thread applies a delta's parts in this
-/// order. If [`DeltaFlags::OVERFLOWED`] is set, it applies only the riders
-/// and stops. If [`DeltaFlags::FULL`] is set, it first drops every segment
-/// and row. Then:
+/// order. If [`DeltaFlags::OVERFLOWED`] is set, it applies only the
+/// riders, requests a RESYNC and stops (the flag's doc has the protocol).
+/// If [`DeltaFlags::FULL`] is set, it first drops every segment and row
+/// (the delta writes the whole palette). Then:
 /// 1. removals: a removal of (index, g) removes whatever is live at that
 ///    index with a generation not newer than g;
 /// 2. segment writes: a write replaces whatever is live at its index;
@@ -719,6 +742,12 @@ impl FrameDelta {
             && self.riders == Riders::default()
     }
 
+    /// Whether this delta's index reaches every index `newer` entered
+    /// without growing.
+    pub(crate) fn index_holds(&self, newer: &Self) -> bool {
+        self.index.holds(&newer.index)
+    }
+
     /// Commit a segment write whose runs are already in place: it
     /// replaces this delta's write and order edit of the same index.
     pub(crate) fn commit_write(&mut self, write: SegmentWrite) {
@@ -800,16 +829,59 @@ impl SegmentRecorder<'_> {
     }
 
     /// Append `records` as one run whose footprint paint gives: local
-    /// `bounds` in their row's units, grown by `pad` device pixels. For
-    /// the kinds whose extent is not in the record (glyphs, from their
-    /// slots; series draws, from their ranges). Every record must name the
-    /// same row; if not, nothing is pushed.
-    pub fn push_with_bounds<R: Record>(
+    /// `bounds` in their row's units, grown by `pad` device pixels (at
+    /// least the 1 px anti-aliasing fringe, [`crate::AA_PAD_PX`]). Only for
+    /// the kinds whose records do not carry their extent ([`GivenBounds`]:
+    /// glyphs, from their slots; series draws, from their ranges). Every
+    /// record must name the same row; if not, nothing is pushed. In debug
+    /// builds the bounds must be finite and ordered.
+    ///
+    /// ```
+    /// # use kui_records::*;
+    /// let row = RowIndex::new(2).unwrap();
+    /// let slot = SlotRef::new(1, 1).unwrap();
+    /// let mut delta = FrameDelta::new();
+    /// let mut segment = delta.begin_segment(SegmentHeader {
+    ///     id: SegmentId::new(0, 0).unwrap(),
+    ///     layer: Layer::Base,
+    ///     root_row: row,
+    ///     order_key: 0,
+    ///     clip_group: 0,
+    /// });
+    /// let glyph = GlyphRec::new([0.0, 10.0], slot, Paint::slot(1), row);
+    /// segment.push_with_bounds(&[glyph], [0.0, 0.0, 8.0, 12.0], 0.0).unwrap();
+    /// segment.finish();
+    /// assert_eq!(delta.runs()[0].pad, AA_PAD_PX);
+    /// ```
+    ///
+    /// A kind that carries its extent is refused; it goes through
+    /// [`SegmentRecorder::push`]:
+    ///
+    /// ```compile_fail
+    /// # use kui_records::*;
+    /// # let mut delta = FrameDelta::new();
+    /// # let mut segment = delta.begin_segment(SegmentHeader {
+    /// #     id: SegmentId::new(0, 0).unwrap(),
+    /// #     layer: Layer::Base,
+    /// #     root_row: RowIndex::ZERO,
+    /// #     order_key: 0,
+    /// #     clip_group: 0,
+    /// # });
+    /// let quad = QuadRec::new([0.0, 0.0, 100.0, 100.0], Paint::slot(1), RowIndex::ZERO);
+    /// segment.push_with_bounds(&[quad], [0.0, 0.0, 1.0, 1.0], 1.0).unwrap();
+    /// ```
+    pub fn push_with_bounds<R: GivenBounds>(
         &mut self,
         records: &[R],
         bounds: [f32; 4],
         pad: f32,
     ) -> Result<(), MixedRows> {
+        debug_assert!(
+            bounds.iter().all(|v| v.is_finite())
+                && bounds[0] <= bounds[2]
+                && bounds[1] <= bounds[3],
+            "run bounds must be finite and ordered: {bounds:?}"
+        );
         let Some(first) = records.first() else {
             return Ok(());
         };
@@ -826,7 +898,7 @@ impl SegmentRecorder<'_> {
             offset,
             count: records.len() as u32,
             row,
-            pad,
+            pad: pad.max(AA_PAD_PX),
             kind: R::KIND,
         });
         Ok(())
@@ -894,14 +966,14 @@ mod tests {
         SegmentHeader {
             id: seg(index, generation),
             layer: Layer::Base,
-            root_row: 0,
+            root_row: RowIndex::ZERO,
             order_key,
             clip_group: 0,
         }
     }
 
     fn quad(tag: u32) -> QuadRec {
-        QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), tag)
+        QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), RowIndex::test(tag))
     }
 
     #[test]
@@ -910,7 +982,8 @@ mod tests {
         let mut segment = delta.begin_segment(header(0, 0, 1));
         segment.push(&[quad(1)]);
         segment.push(&[quad(1), quad(1), quad(2)]);
-        segment.push(&[LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), 2); 4]);
+        segment
+            .push(&[LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), RowIndex::test(2)); 4]);
         segment.push::<QuadRec>(&[]);
         segment.push(&[quad(2)]);
         segment.finish();
@@ -954,9 +1027,21 @@ mod tests {
         let mut delta = FrameDelta::new();
         let mut segment = delta.begin_segment(header(3, 0, 0));
         let hairs = [
-            LineRec::new([0.0, 50.0], [800.0, 50.0], 1.0, Paint::slot(1), 7)
-                .with_common_flags(flags::PIXEL_FIXED),
-            LineRec::new([300.0, 0.0], [300.0, 600.0], 2.0, Paint::slot(1), 8),
+            LineRec::new(
+                [0.0, 50.0],
+                [800.0, 50.0],
+                1.0,
+                Paint::slot(1),
+                RowIndex::test(7),
+            )
+            .with_common_flags(flags::PIXEL_FIXED),
+            LineRec::new(
+                [300.0, 0.0],
+                [300.0, 600.0],
+                2.0,
+                Paint::slot(1),
+                RowIndex::test(8),
+            ),
         ];
         segment.push(&hairs);
         segment.finish();
@@ -975,11 +1060,19 @@ mod tests {
     fn a_run_takes_the_union_of_bounds_and_the_largest_pad() {
         let mut delta = FrameDelta::new();
         let mut segment = delta.begin_segment(header(0, 0, 0));
-        segment.push(&[QuadRec::new([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 0)]);
-        segment.push(&[
-            QuadRec::shadow([20.0, 20.0, 30.0, 30.0], Paint::slot(1), 1.0, 2.0, 0)
-                .with_common_flags(flags::PIXEL_FIXED),
-        ]);
+        segment.push(&[QuadRec::new(
+            [0.0, 0.0, 10.0, 10.0],
+            Paint::slot(1),
+            RowIndex::ZERO,
+        )]);
+        segment.push(&[QuadRec::shadow(
+            [20.0, 20.0, 30.0, 30.0],
+            Paint::slot(1),
+            1.0,
+            2.0,
+            RowIndex::ZERO,
+        )
+        .with_common_flags(flags::PIXEL_FIXED)]);
         segment.finish();
         let run = delta.runs()[0];
         assert_eq!(
@@ -989,19 +1082,34 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "finite and ordered")]
+    #[cfg(debug_assertions)]
+    fn given_bounds_must_be_ordered() {
+        use crate::{GlyphRec, SlotRef};
+        let slot = SlotRef::new(1, 1).expect("fits");
+        let mut delta = FrameDelta::new();
+        let mut segment = delta.begin_segment(header(0, 0, 0));
+        let glyph = GlyphRec::new([0.0; 2], slot, Paint::slot(1), RowIndex::ZERO);
+        let _ = segment.push_with_bounds(&[glyph], [10.0, 0.0, 0.0, 12.0], 1.0);
+    }
+
+    #[test]
     fn given_bounds_need_one_row() {
         use crate::{GlyphRec, SlotRef};
         let slot = SlotRef::new(1, 1).expect("fits");
         let mut delta = FrameDelta::new();
         let mut segment = delta.begin_segment(header(0, 0, 0));
         let glyphs = [
-            GlyphRec::new([0.0, 10.0], slot, Paint::slot(1), 4),
-            GlyphRec::new([8.0, 10.0], slot, Paint::slot(1), 4),
+            GlyphRec::new([0.0, 10.0], slot, Paint::slot(1), RowIndex::test(4)),
+            GlyphRec::new([8.0, 10.0], slot, Paint::slot(1), RowIndex::test(4)),
         ];
         segment
             .push_with_bounds(&glyphs, [0.0, 0.0, 16.0, 12.0], 1.0)
             .expect("one row");
-        let mixed = [glyphs[0], GlyphRec::new([0.0; 2], slot, Paint::slot(1), 5)];
+        let mixed = [
+            glyphs[0],
+            GlyphRec::new([0.0; 2], slot, Paint::slot(1), RowIndex::test(5)),
+        ];
         assert_eq!(
             segment.push_with_bounds(&mixed, [0.0; 4], 1.0),
             Err(MixedRows { first: 4, other: 5 })
@@ -1107,10 +1215,13 @@ mod tests {
     fn rows_and_palette_writes() {
         let prop = PropId::new(3, 0).expect("24-bit index");
         let mut delta = FrameDelta::new();
-        delta.write_row(prop, RowLocal::new(crate::NO_PARENT, RowKind::Scroll));
-        delta.write_row(prop, RowLocal::new(1, RowKind::Scroll));
+        delta.write_row(prop, RowLocal::new(None, RowKind::Scroll));
+        delta.write_row(
+            prop,
+            RowLocal::new(Some(RowIndex::test(1)), RowKind::Scroll),
+        );
         assert_eq!(delta.rows().len(), 1);
-        assert_eq!(delta.rows()[0].row.parent, 1);
+        assert_eq!(delta.rows()[0].row.parent(), Some(RowIndex::test(1)));
         let entries = [PaletteEntry { rgba: [0.5; 4] }; 2];
         delta.write_palette(u16::MAX - 1, &entries).expect("fits");
         assert!(delta.flags.contains(DeltaFlags::PALETTE));

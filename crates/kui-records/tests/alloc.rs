@@ -10,8 +10,8 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use kui_records::{
-    DeltaCapacity, FoldReport, FrameDelta, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec,
-    RowKind, RowLocal, SegmentHeader, SegmentId,
+    DeltaCapacity, DeltaFlags, FoldReport, FrameDelta, Layer, LineRec, Paint, PaletteEntry, PropId,
+    QuadRec, RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
 };
 
 struct Counting;
@@ -73,7 +73,7 @@ fn fill(
         let mut segment = delta.begin_segment(SegmentHeader {
             id: seg(first_index + i, 0),
             layer: Layer::Base,
-            root_row: 0,
+            root_row: RowIndex::ZERO,
             order_key: u64::from(i) * 16,
             clip_group: 0,
         });
@@ -89,7 +89,7 @@ fn fill(
     for i in 0..20 {
         delta.write_row(
             prop(first_index + i),
-            RowLocal::new(0, RowKind::Scroll).with_translation(0.0, i as f32),
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Scroll).with_translation(0.0, i as f32),
         );
     }
     delta
@@ -99,8 +99,8 @@ fn fill(
 
 #[test]
 fn reused_deltas_allocate_nothing() {
-    let quads = [QuadRec::new([0.0, 0.0, 100.0, 24.0], Paint::slot(1), 0); 2];
-    let lines = [LineRec::new([0.0; 2], [10.0, 0.0], 1.0, Paint::slot(2), 0); 4];
+    let quads = [QuadRec::new([0.0, 0.0, 100.0, 24.0], Paint::slot(1), RowIndex::ZERO); 2];
+    let lines = [LineRec::new([0.0; 2], [10.0, 0.0], 1.0, Paint::slot(2), RowIndex::ZERO); 4];
     let mut newer = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
 
@@ -110,7 +110,7 @@ fn reused_deltas_allocate_nothing() {
         newer.reset();
         fill(&mut accumulated, 0, 2000, &quads, &lines);
         fill(&mut newer, 1000, 2000, &quads, &lines);
-        accumulated.absorb_newer(&newer);
+        assert!(!accumulated.absorb_newer(&newer).overflowed);
     }
     let folded_segments = accumulated.segments().len();
     assert_eq!(
@@ -133,7 +133,7 @@ fn reused_deltas_allocate_nothing() {
         for _ in 0..100 {
             accumulated.reset();
             fill(&mut accumulated, 0, 2000, &quads, &lines);
-            accumulated.absorb_newer(&newer);
+            assert!(!accumulated.absorb_newer(&newer).overflowed);
         }
     });
     assert_eq!(
@@ -143,16 +143,22 @@ fn reused_deltas_allocate_nothing() {
     assert_eq!(accumulated.segments().len(), folded_segments);
 }
 
-/// One frame of an animating list: ten segments rewritten in place, two
-/// order edits, five rows and one palette entry.
-fn one_frame(delta: &mut FrameDelta, frame: u32, quads: &[QuadRec], lines: &[LineRec]) {
+/// One frame of an animating list: `segments` segments of three runs
+/// rewritten in place, two order edits, five rows and one palette entry.
+fn one_frame(
+    delta: &mut FrameDelta,
+    frame: u32,
+    segments: u32,
+    quads: &[QuadRec],
+    lines: &[LineRec],
+) {
     delta.reset();
     delta.seq = u64::from(frame);
-    for i in 0..10 {
+    for i in 0..segments {
         let mut segment = delta.begin_segment(SegmentHeader {
             id: seg(i, 0),
             layer: Layer::Base,
-            root_row: 0,
+            root_row: RowIndex::ZERO,
             order_key: u64::from(i) * 16,
             clip_group: 0,
         });
@@ -166,7 +172,8 @@ fn one_frame(delta: &mut FrameDelta, frame: u32, quads: &[QuadRec], lines: &[Lin
     for i in 0..5 {
         delta.write_row(
             prop(i),
-            RowLocal::new(0, RowKind::Scroll).with_translation(0.0, frame as f32),
+            RowLocal::new(Some(RowIndex::ZERO), RowKind::Scroll)
+                .with_translation(0.0, frame as f32),
         );
     }
     delta
@@ -176,23 +183,20 @@ fn one_frame(delta: &mut FrameDelta, frame: u32, quads: &[QuadRec], lines: &[Lin
 
 #[test]
 fn a_thousand_folds_cost_the_same_each_and_allocate_nothing() {
-    let quads = [QuadRec::new([0.0, 0.0, 100.0, 24.0], Paint::slot(1), 0); 2];
-    let lines = [LineRec::new([0.0; 2], [10.0, 0.0], 1.0, Paint::slot(2), 0); 4];
-    let capacity = DeltaCapacity {
-        runs: 32 * 1024,
-        edits: 2048,
-        ..DeltaCapacity::STARTING
-    };
-    let mut accumulated = FrameDelta::with_capacity(capacity);
+    // Default shells, as the pool makes them. Five segments of three runs
+    // a frame: a thousand frames' garbage runs fit the default 16,384.
+    let quads = [QuadRec::new([0.0, 0.0, 100.0, 24.0], Paint::slot(1), RowIndex::ZERO); 2];
+    let lines = [LineRec::new([0.0; 2], [10.0, 0.0], 1.0, Paint::slot(2), RowIndex::ZERO); 4];
+    let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     let mut frame = FrameDelta::with_capacity(DeltaCapacity::STARTING);
-    one_frame(&mut accumulated, 0, &quads, &lines);
-    one_frame(&mut frame, 0, &quads, &lines);
+    one_frame(&mut accumulated, 0, 5, &quads, &lines);
+    one_frame(&mut frame, 0, 5, &quads, &lines);
 
     let mut reports = Vec::with_capacity(1000);
     let mut times = Vec::with_capacity(1000);
     let allocations = allocations_during(|| {
         for n in 1..=1000 {
-            one_frame(&mut frame, n, &quads, &lines);
+            one_frame(&mut frame, n, 5, &quads, &lines);
             let start = Instant::now();
             let report = accumulated.absorb_newer(&frame);
             times.push(start.elapsed());
@@ -201,8 +205,8 @@ fn a_thousand_folds_cost_the_same_each_and_allocate_nothing() {
     });
     assert_eq!(allocations, 0, "a fold or a frame allocated");
     let expected = FoldReport {
-        entries: 10 + 30 + 2 + 5 + 1,
-        bytes_copied: 10 * (2 * 48 + 4 * 32) + 16,
+        entries: 5 + 15 + 2 + 5 + 1,
+        bytes_copied: 5 * (2 * 48 + 4 * 32) + 16,
         overflowed: false,
     };
     assert!(
@@ -210,11 +214,7 @@ fn a_thousand_folds_cost_the_same_each_and_allocate_nothing() {
         "the work per fold changed: {:?}",
         reports.iter().find(|r| **r != expected)
     );
-    assert_eq!(
-        accumulated.segments().len(),
-        10,
-        "rewrites replace in place"
-    );
+    assert_eq!(accumulated.segments().len(), 5, "rewrites replace in place");
     assert_eq!(accumulated.seq, 1000);
     let mean = |slice: &[Duration]| slice.iter().sum::<Duration>() / slice.len() as u32;
     println!(
@@ -223,6 +223,38 @@ fn a_thousand_folds_cost_the_same_each_and_allocate_nothing() {
         mean(&times[900..]),
         accumulated.arena().len()
     );
+}
+
+#[test]
+fn a_fold_that_would_grow_a_list_overflows_instead() {
+    // Ten segments of three runs a frame: the default 16,384 runs hold the
+    // first frame and 545 folds; the 546th would grow the list under the
+    // mailbox lock, so it overflows, and so does every fold after it.
+    let quads = [QuadRec::new([0.0, 0.0, 100.0, 24.0], Paint::slot(1), RowIndex::ZERO); 2];
+    let lines = [LineRec::new([0.0; 2], [10.0, 0.0], 1.0, Paint::slot(2), RowIndex::ZERO); 4];
+    let mut accumulated = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    let mut frame = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    one_frame(&mut accumulated, 0, 10, &quads, &lines);
+    one_frame(&mut frame, 0, 10, &quads, &lines);
+
+    let mut overflowed = Vec::with_capacity(1000);
+    let allocations = allocations_during(|| {
+        for n in 1..=1000 {
+            one_frame(&mut frame, n, 10, &quads, &lines);
+            overflowed.push(accumulated.absorb_newer(&frame).overflowed);
+        }
+    });
+    assert_eq!(allocations, 0, "a fold grew a list");
+    assert_eq!(
+        overflowed.iter().position(|&o| o),
+        Some(545),
+        "fold 546 overflows"
+    );
+    assert!(
+        overflowed[545..].iter().all(|&o| o),
+        "the overflow is sticky"
+    );
+    assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
 }
 
 #[test]

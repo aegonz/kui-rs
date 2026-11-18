@@ -10,13 +10,15 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::color::{Paint, Paint32};
 use crate::flags;
-use crate::handles::SlotRef;
+use crate::handles::{RowIndex, SlotRef};
 
 /// A glyph, 32 bytes, alignment 16.
 ///
 /// `origin` @0, `slot` @8, `color` @12, 8 reserved bytes @16, `row` @24,
 /// `flags` @28. The glyph's extent is not in the record (it comes from the
-/// slot), so paint gives a glyph run's bounds itself.
+/// slot), so paint gives a glyph run's bounds itself, with
+/// [`crate::SegmentRecorder::push_with_bounds`]: the union of each glyph's
+/// atlas box placed at its origin.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct GlyphRec {
@@ -27,19 +29,19 @@ pub struct GlyphRec {
     pub(crate) color: Paint32,
     pub(crate) reserved: [u32; 2],
     /// The resolved-row index.
-    pub row: u32,
+    pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
 impl GlyphRec {
     /// The glyph in `slot` at `origin`.
-    pub const fn new(origin: [f32; 2], slot: SlotRef, color: Paint, row: u32) -> Self {
+    pub const fn new(origin: [f32; 2], slot: SlotRef, color: Paint, row: RowIndex) -> Self {
         Self {
             origin,
             slot,
             color: color.word(),
             reserved: [0; 2],
-            row,
+            row: row.get(),
             flags: color.apply_flag(0, 0),
         }
     }
@@ -69,19 +71,19 @@ pub struct SpriteRec {
     pub slot: SlotRef,
     pub(crate) tint: Paint32,
     /// The resolved-row index.
-    pub row: u32,
+    pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
 impl SpriteRec {
     /// A mask sprite from `slot` over `rect`, tinted `tint`, filtered
     /// nearest.
-    pub const fn new(rect: [f32; 4], slot: SlotRef, tint: Paint, row: u32) -> Self {
+    pub const fn new(rect: [f32; 4], slot: SlotRef, tint: Paint, row: RowIndex) -> Self {
         Self {
             rect,
             slot,
             tint: tint.word(),
-            row,
+            row: row.get(),
             flags: tint.apply_flag(0, 0),
         }
     }
@@ -138,20 +140,26 @@ pub struct ImageRec {
     pub slot: SlotRef,
     pub(crate) tint: Paint32,
     /// The resolved-row index.
-    pub row: u32,
+    pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
 impl ImageRec {
     /// The `uv` part of the image in `slot`, drawn over `rect` and
     /// multiplied by `tint`.
-    pub const fn new(rect: [f32; 4], uv: [f32; 4], slot: SlotRef, tint: Paint, row: u32) -> Self {
+    pub const fn new(
+        rect: [f32; 4],
+        uv: [f32; 4],
+        slot: SlotRef,
+        tint: Paint,
+        row: RowIndex,
+    ) -> Self {
         Self {
             rect,
             uv,
             slot,
             tint: tint.word(),
-            row,
+            row: row.get(),
             flags: tint.apply_flag(0, 0),
         }
     }
@@ -189,18 +197,18 @@ pub struct EffectRec {
     /// effects.
     pub kind: u32,
     /// The resolved-row index.
-    pub row: u32,
+    pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
 impl EffectRec {
     /// Effect `kind` over `rect` with parameters `params`.
-    pub const fn new(rect: [f32; 4], params: u32, kind: u32, row: u32) -> Self {
+    pub const fn new(rect: [f32; 4], params: u32, kind: u32, row: RowIndex) -> Self {
         Self {
             rect,
             params,
             kind,
-            row,
+            row: row.get(),
             flags: 0,
         }
     }
@@ -240,26 +248,37 @@ pub struct SeriesDrawRec {
     /// halves of `.y`.
     pub pal: [u16; 4],
     /// The row holding the draw's parameters.
-    pub params_row: u32,
+    pub(crate) params_row: u32,
     /// Reserved, 0: the room for a band's second (lower) range.
     pub(crate) reserved: u32,
     /// The resolved-row index of the range's affine.
-    pub row: u32,
+    pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
 impl SeriesDrawRec {
     /// A draw of `range` in `mode` with palette slots `pal`.
-    pub const fn new(range: u32, mode: u32, pal: [u16; 4], params_row: u32, row: u32) -> Self {
+    pub const fn new(
+        range: u32,
+        mode: u32,
+        pal: [u16; 4],
+        params_row: RowIndex,
+        row: RowIndex,
+    ) -> Self {
         Self {
             range,
             mode,
             pal,
-            params_row,
+            params_row: params_row.get(),
             reserved: 0,
-            row,
+            row: row.get(),
             flags: 0,
         }
+    }
+
+    /// The row holding the draw's parameters.
+    pub const fn params_row(&self) -> u32 {
+        self.params_row
     }
 
     /// The flags word.
@@ -311,7 +330,7 @@ mod tests {
     fn tinted_kinds_set_their_literal_flag_from_the_tint() {
         let slot = SlotRef::new(3, 1).unwrap();
         let lit = Paint::Literal(Color::RED);
-        let sprite = SpriteRec::new([0.0; 4], slot, lit, 0)
+        let sprite = SpriteRec::new([0.0; 4], slot, lit, RowIndex::ZERO)
             .with_rgba(true)
             .with_linear(true);
         assert_eq!(
@@ -320,13 +339,16 @@ mod tests {
         );
         assert_eq!(sprite.tint().decode(true), Some(lit));
         assert_eq!(sprite.with_rgba(false).flags() & flags::SPRITE_RGBA, 0);
-        assert_eq!(SpriteRec::new([0.0; 4], slot, Paint::slot(4), 0).flags(), 0);
-        let image = ImageRec::new([0.0; 4], [0.0, 0.0, 1.0, 1.0], slot, lit, 2);
+        assert_eq!(
+            SpriteRec::new([0.0; 4], slot, Paint::slot(4), RowIndex::ZERO).flags(),
+            0
+        );
+        let image = ImageRec::new([0.0; 4], [0.0, 0.0, 1.0, 1.0], slot, lit, RowIndex::test(2));
         assert_eq!(image.flags(), flags::LIT0);
-        let glyph = GlyphRec::new([1.0, 2.0], slot, Paint::slot(5), 0);
+        let glyph = GlyphRec::new([1.0, 2.0], slot, Paint::slot(5), RowIndex::ZERO);
         assert_eq!(glyph.flags(), 0);
         assert_eq!(glyph.color().decode(false), Some(Paint::slot(5)));
-        let effect = EffectRec::new([0.0; 4], 1, 0, 0).with_common_flags(u32::MAX);
+        let effect = EffectRec::new([0.0; 4], 1, 0, RowIndex::ZERO).with_common_flags(u32::MAX);
         assert_eq!(effect.flags(), flags::SETTABLE);
     }
 }
