@@ -104,7 +104,7 @@ fn constrained_text_button_gives_label_the_content_rect() {
 
     assert_eq!(text.max_width, Some(72.0));
     assert_eq!(text.bounds_height, Some(20.0));
-    assert_eq!(text.style.overflow, TextOverflow::Ellipsis);
+    assert_eq!(text.style.shape.overflow, TextOverflow::Ellipsis);
 }
 
 #[test]
@@ -143,8 +143,8 @@ fn warning_like_hstack_keeps_retry_button_text_bounded() {
     let text = find_text_primitive(&primitives).expect("button should render text content");
 
     assert_eq!(text.max_width, Some(72.0));
-    assert_eq!(text.style.max_lines, 1);
-    assert_eq!(text.style.overflow, TextOverflow::Ellipsis);
+    assert_eq!(text.style.shape.max_lines, 1);
+    assert_eq!(text.style.shape.overflow, TextOverflow::Ellipsis);
 }
 
 #[test]

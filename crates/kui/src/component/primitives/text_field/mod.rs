@@ -401,7 +401,7 @@ impl TextFieldElement {
 
     fn estimate_text_size(text: &str, style: &TextStyle) -> Size {
         let char_width = style.font_size * 0.6;
-        let line_height = style.font_size * style.line_height;
+        let line_height = style.font_size * style.shape.line_height;
         Size::new(grapheme_count(text) as f32 * char_width, line_height)
     }
 
@@ -1172,21 +1172,21 @@ impl Element for TextFieldElement {
         // ambient default. Applied to the single `text_style` that drives
         // measurement, caret offsets, the value text, and the placeholder,
         // so they all stay glyph-consistent.
-        if let Some(family) = &self.style.font_family {
-            text_style.font_family = Some(family.clone());
+        if let Some(family) = self.style.font_family {
+            text_style.shape.family = Some(family);
         }
 
-        if text_style.font_family.is_none()
+        if text_style.shape.family.is_none()
             && let Some(default) = ctx.get::<crate::text::DefaultFontFamily>()
         {
-            text_style.font_family = Some(default.name().to_string());
+            text_style.shape.family = Some(default.family());
         }
 
         // Disable ligatures/contextual substitutions for password masks so the
         // mask character renders identically regardless of count (some fonts
         // substitute repeated `*` or `•` runs into a single composite glyph).
         if self.secure {
-            text_style.shaping = TextShaping::Basic;
+            text_style.shape.shaping = TextShaping::Basic;
         }
 
         let (text, _) = self.text_for_render();
@@ -1463,7 +1463,7 @@ impl TextFieldElement {
         // the selection highlight and the caret.
         let text_y = content_bounds.top() + (content_bounds.height() - self.text_size.height) * 0.5;
         if !text.is_empty() {
-            let mut text_style = self.text_style.clone();
+            let mut text_style = self.text_style;
             text_style.color = if self.disabled {
                 self.style.disabled_text_color
             } else if is_placeholder {

@@ -537,7 +537,7 @@ impl TextField {
             resolved.font_size = self.style.font_size;
         }
         if self.style.font_family != baseline.font_family {
-            resolved.font_family = self.style.font_family.clone();
+            resolved.font_family = self.style.font_family;
         }
         resolved
     }

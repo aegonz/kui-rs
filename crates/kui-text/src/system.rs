@@ -209,10 +209,14 @@ impl TextBuffer {
     ) -> Self {
         crate::note_shape();
         let display_text = match max_width.filter(|width| width.is_finite()) {
-            Some(width) if style.overflow == TextOverflow::Ellipsis && style.max_lines == 1 => {
+            Some(width)
+                if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines == 1 =>
+            {
                 ellipsize_single_line(font_system, text, style, width)
             }
-            Some(width) if style.overflow == TextOverflow::Ellipsis && style.max_lines > 1 => {
+            Some(width)
+                if style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 1 =>
+            {
                 ellipsize_to_max_lines(font_system, text, style, width)
             }
             _ => text.to_string(),
@@ -235,7 +239,7 @@ impl TextBuffer {
         // line width from the content. The key's width lane already
         // collapses `None` and non-finite widths into the one unbounded
         // lane (`WidthKey::Unbounded`), so cache keys are unchanged.
-        let width = if style.max_lines == 1 {
+        let width = if style.shape.max_lines == 1 {
             None
         } else {
             crate::shaped_text_cache::shaping_max_width(style, max_width)
@@ -243,13 +247,13 @@ impl TextBuffer {
         let buffer = shape_buffer(font_system, &display_text, style, width);
 
         // Calculate the actual size
-        let size = measure_buffer(&buffer, style.max_lines, style.letter_spacing);
+        let size = measure_buffer(&buffer, style.shape.max_lines, style.shape.letter_spacing);
 
         Self {
             buffer,
             size,
-            max_lines: style.max_lines,
-            letter_spacing: style.letter_spacing,
+            max_lines: style.shape.max_lines,
+            letter_spacing: style.shape.letter_spacing,
             truncated,
         }
     }
@@ -380,18 +384,18 @@ fn shape_buffer(
     style: &TextStyle,
     width: Option<f32>,
 ) -> Buffer {
-    let metrics = Metrics::new(style.font_size, style.font_size * style.line_height);
+    let metrics = Metrics::new(style.font_size, style.font_size * style.shape.line_height);
     let mut buffer = Buffer::new(font_system, metrics);
     buffer.set_size(width, None);
 
     let attrs = text_style_to_attrs(style);
-    let shaping = match style.shaping {
+    let shaping = match style.shape.shaping {
         TextShaping::Advanced => Shaping::Advanced,
         TextShaping::Basic => Shaping::Basic,
     };
     // GPU-17: cosmic-text panics on a line holding bidi paragraphs of
     // different directions, and it splits lines at `\r` and `\n` only.
-    let text = crate::separators::guard_paragraph_separators(text, style.max_lines == 1);
+    let text = crate::separators::guard_paragraph_separators(text, style.shape.max_lines == 1);
     buffer.set_text(&text, &attrs, shaping, None);
     buffer.shape_until_scroll(font_system, false);
     buffer
@@ -440,7 +444,7 @@ fn measure_single_line_width(
     measure_buffer(
         &shape_buffer(font_system, text, style, None),
         1,
-        style.letter_spacing,
+        style.shape.letter_spacing,
     )
     .width
 }
@@ -453,7 +457,7 @@ fn visual_line_count(buffer: &Buffer) -> u32 {
 }
 
 /// Rewrite `text` so that, wrapped at `max_width`, it occupies at most
-/// `style.max_lines` visual lines, ending in an ellipsis when truncated.
+/// `style.shape.max_lines` visual lines, ending in an ellipsis when truncated.
 ///
 /// Multi-line sibling of [`ellipsize_single_line`]: the same grapheme-prefix
 /// binary search, but with a *line-count* predicate — wrapping at
@@ -470,7 +474,7 @@ fn ellipsize_to_max_lines(
         return String::new();
     }
 
-    let line_budget = style.max_lines;
+    let line_budget = style.shape.max_lines;
     let fits = |font_system: &mut CosmicFontSystem, candidate: &str| {
         visual_line_count(&shape_buffer(
             font_system,
@@ -630,17 +634,17 @@ fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
 
 /// Convert KUI TextStyle to cosmic-text Attrs.
 ///
-/// The returned attrs borrow `style` for the duration of `set_text`, so no
-/// leaked allocation is needed for custom font family names.
-fn text_style_to_attrs(style: &TextStyle) -> Attrs<'_> {
-    let family = match &style.font_family {
-        Some(name) => Family::Name(name.as_str()),
+/// The family name is the interned `&'static str`, so the attrs borrow
+/// nothing from `style`.
+fn text_style_to_attrs(style: &TextStyle) -> Attrs<'static> {
+    let family = match style.shape.family {
+        Some(family) => Family::Name(family.name()),
         None => Family::SansSerif,
     };
 
     Attrs::new()
-        .weight(font_weight_to_cosmic(style.weight))
-        .style(font_style_to_cosmic(style.style))
+        .weight(font_weight_to_cosmic(style.shape.weight))
+        .style(font_style_to_cosmic(style.shape.style))
         .family(family)
 }
 
@@ -737,10 +741,7 @@ mod tests {
     #[test]
     fn test_text_buffer_with_custom_font_family() {
         let mut system = TextSystem::new();
-        let style = TextStyle {
-            font_family: Some("AFontThatProbablyDoesNotExist".to_string()),
-            ..TextStyle::default()
-        };
+        let style = TextStyle::default().font_family("AFontThatProbablyDoesNotExist");
 
         // Should shape successfully (cosmic-text will fall back if unavailable).
         let buffer = system.create_buffer("Hello", &style, None);
@@ -1076,9 +1077,9 @@ mod tests {
         };
         let tracked = TextStyle {
             font_size: 9.0,
-            letter_spacing: 0.27,
             ..TextStyle::default()
-        };
+        }
+        .letter_spacing(0.27);
         let text = "MMMMMMMMMMM"; // 11 clusters, 10 gaps
 
         let base = system.create_buffer(text, &untracked, None);
@@ -1376,10 +1377,7 @@ mod tests {
     fn the_buffer_that_fills_cosmics_match_cache_scans_its_style_twice() {
         use crate::FontMatchScans;
         use crate::match_ledger::COSMIC_MATCH_CACHE_LIMIT;
-        let family = |index: usize| TextStyle {
-            font_family: Some(format!("Family {index}")),
-            ..TextStyle::default()
-        };
+        let family = |index: usize| TextStyle::default().font_family(format!("Family {index}"));
         let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
         // The default style and 254 families: one entry short of the cap.
         let filling = COSMIC_MATCH_CACHE_LIMIT - 2;

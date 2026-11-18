@@ -50,7 +50,7 @@ impl WeekdayHeader {
                     .font_size(self.style.weekday_header_font_size)
                     .bold()
                     .color(color);
-                text.style.letter_spacing = self.style.weekday_header_letter_spacing;
+                text.style.shape.letter_spacing = self.style.weekday_header_letter_spacing;
                 Box::new(text.frame_width(self.style.cell_size.width)) as Box<dyn AnyView>
             })
             .collect();

@@ -147,7 +147,7 @@ impl TextMeasurer {
         if text.is_empty() {
             // Empty text still has line height but no baselines; it never
             // reaches the cache.
-            return TextMetrics::empty(style.font_size * style.line_height);
+            return TextMetrics::empty(style.font_size * style.shape.line_height);
         }
         self.shape(text, style, max_width, 1.0).metrics()
     }
@@ -511,7 +511,7 @@ mod c8_probe {
         let barrier = Arc::new(Barrier::new(2));
 
         let render_barrier = Arc::clone(&barrier);
-        let render_style = style.clone();
+        let render_style = style;
         let render_strings = strings.clone();
         let render_system = Arc::clone(&system);
         let render_cache = Arc::clone(&cache);

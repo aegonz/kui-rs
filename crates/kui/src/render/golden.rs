@@ -88,7 +88,7 @@ fn write_primitive(out: &mut String, primitive: &Primitive, depth: usize) {
                 pos.x,
                 pos.y,
                 font_size,
-                t.style.weight,
+                t.style.shape.weight,
             );
         }
         Primitive::Path(p) => {

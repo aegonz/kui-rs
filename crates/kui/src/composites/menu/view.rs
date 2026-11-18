@@ -552,7 +552,6 @@ impl MenuViewElement {
                 );
                 let header_style = self
                     .text_style
-                    .clone()
                     .color(self.colors.section_header)
                     .font_size(11.0);
                 ctx.draw_text_in_rect(label, header_rect, &header_style);
@@ -663,7 +662,7 @@ impl MenuViewElement {
             (label_right - label_left).max(0.0),
             self.sizing.item_height,
         );
-        let label_style = self.text_style.clone().color(text_color);
+        let label_style = self.text_style.color(text_color);
         ctx.draw_text_in_rect(label, label_rect, &label_style);
 
         if let Some(shortcut) = shortcut {
@@ -696,12 +695,12 @@ impl Element for MenuViewElement {
         // Measure label widths to find optimal panel width.
         let mut max_text_width: f32 = 0.0;
         let mut max_shortcut_width: f32 = 0.0;
-        let mut text_style = self.text_style.clone();
+        let mut text_style = self.text_style;
 
-        if text_style.font_family.is_none()
+        if text_style.shape.family.is_none()
             && let Some(default) = ctx.get::<crate::text::DefaultFontFamily>()
         {
-            text_style.font_family = Some(default.name().to_string());
+            text_style.shape.family = Some(default.family());
         }
 
         if let Some(measurer) = ctx.get::<crate::text::TextMeasurer>() {

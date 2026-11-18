@@ -1258,7 +1258,7 @@ pub(crate) fn text_damage_bounds(
 }
 
 fn text_damage_outset(text: &TextPrimitive) -> f32 {
-    (text.style.font_size * text.style.line_height.max(1.0))
+    (text.style.font_size * text.style.shape.line_height.max(1.0))
         .ceil()
         .max(SDF_AA_OUTSET)
 }

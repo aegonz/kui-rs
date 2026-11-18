@@ -7,9 +7,10 @@
 //! once a frame at scale 1, not once per pass (MR-10), and once more at any
 //! other scale. A 1 px resize reshapes no label that fits.
 //!
-//! [`TextKey`] hashes every input that changes a shape: content, family,
-//! exact font size and letter spacing at the shaping scale, line height,
-//! weight, style, shaping mode, overflow, line cap and a [`WidthKey`].
+//! [`TextKey`] holds every input that changes a shape: the content's hash,
+//! the exact font size at the shaping scale, every [`ShapeAttrs`] field
+//! (the family as its interned id, letter spacing at the shaping scale)
+//! and a [`WidthKey`].
 //! [`ShapedTextCache`] keeps the content beside each `Arc<ShapedText>`
 //! and compares it on every hit.
 //!
@@ -26,7 +27,6 @@
 //! its laid-out width ([`ShapedText::laid_out_alias`]) is stored under
 //! that lane too, sharing the `Arc`s, so render and damage hit it.
 
-use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +35,8 @@ use std::sync::{Arc, Mutex};
 use lru::LruCache;
 use rustc_hash::FxHasher;
 
-use crate::style::{FontStyle, TextOverflow, TextStyle};
+use crate::family::FontFamily;
+use crate::style::{FontStyle, ShapeAttrs, TextOverflow, TextStyle};
 
 use super::counters::lock_text_system;
 use super::{ShapedText, TextSystem};
@@ -48,7 +49,7 @@ const DEFAULT_CAPACITY: usize = 10_000;
 /// `Ellipsis` with a line cap of 1 (single-line) or more (multi-line);
 /// `max_lines == 0` never truncates.
 pub(crate) fn ellipsis_truncates(style: &TextStyle) -> bool {
-    style.overflow == TextOverflow::Ellipsis && style.max_lines > 0
+    style.shape.overflow == TextOverflow::Ellipsis && style.shape.max_lines > 0
 }
 
 /// The width cosmic-text wraps at for a caller's `max_width` (F2): whole
@@ -87,7 +88,7 @@ impl WidthKey {
             Some(width) if width.is_finite() => {
                 if ellipsis_truncates(style) {
                     Self::Exact(width.to_bits())
-                } else if style.max_lines == 1 {
+                } else if style.shape.max_lines == 1 {
                     // `TextBuffer::new` shapes single-line text unbounded.
                     Self::Unbounded
                 } else {
@@ -114,16 +115,23 @@ impl WidthKey {
 pub struct TextKey {
     content_hash: u64,
     content_len: u32,
-    family_hash: u64,
     font_size_bits: u32,
+    shape: ShapeKey,
+    width: WidthKey,
+}
+
+/// [`ShapeAttrs`] as hashable key fields, letter spacing at the shaping
+/// scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    family: Option<FontFamily>,
     letter_spacing_bits: u32,
     line_height_bits: u32,
+    max_lines: u32,
     weight: u16,
     italic: bool,
     shaping: u8,
     overflow: u8,
-    max_lines: u32,
-    width: WidthKey,
 }
 
 impl TextKey {
@@ -136,24 +144,46 @@ impl TextKey {
     /// The key for shaping at `scale`: font size, letter spacing and width
     /// are multiplied by it, as the shaped style is. Equal to
     /// [`Self::new`] at `scale == 1.0`.
+    ///
+    /// Both structs are destructured without `..`: a style field added and
+    /// not named here does not compile, so no shaping input can be left out
+    /// of the key by accident. The family is an interned id, so the content
+    /// is the only string hashed.
     #[must_use]
     pub fn scaled(content: &str, style: &TextStyle, max_width: Option<f32>, scale: f32) -> Self {
+        let TextStyle {
+            shape,
+            font_size,
+            color: _,
+            decoration: _,
+            align: _,
+        } = *style;
+        let ShapeAttrs {
+            family,
+            weight,
+            style: font_style,
+            shaping,
+            overflow,
+            max_lines,
+            line_height,
+            letter_spacing,
+        } = shape;
         let mut content_hasher = FxHasher::default();
         content.hash(&mut content_hasher);
-        let mut family_hasher = FxHasher::default();
-        style.font_family.as_deref().hash(&mut family_hasher);
         Self {
             content_hash: content_hasher.finish(),
             content_len: u32::try_from(content.len()).unwrap_or(u32::MAX),
-            family_hash: family_hasher.finish(),
-            font_size_bits: (style.font_size * scale).to_bits(),
-            letter_spacing_bits: (style.letter_spacing * scale).to_bits(),
-            line_height_bits: style.line_height.to_bits(),
-            weight: style.weight.to_numeric(),
-            italic: style.style == FontStyle::Italic,
-            shaping: style.shaping as u8,
-            overflow: style.overflow as u8,
-            max_lines: style.max_lines,
+            font_size_bits: (font_size * scale).to_bits(),
+            shape: ShapeKey {
+                family,
+                letter_spacing_bits: (letter_spacing * scale).to_bits(),
+                line_height_bits: line_height.to_bits(),
+                max_lines,
+                weight: weight.to_numeric(),
+                italic: font_style == FontStyle::Italic,
+                shaping: shaping as u8,
+                overflow: overflow as u8,
+            },
             width: WidthKey::for_request(style, max_width.map(|width| width * scale)),
         }
     }
@@ -385,15 +415,14 @@ pub(crate) fn shape_cached(
         }
         return shaped;
     }
-    let (style, max_width): (Cow<'_, TextStyle>, Option<f32>) =
-        if scale.to_bits() == 1.0_f32.to_bits() {
-            (Cow::Borrowed(style), max_width)
-        } else {
-            let mut scaled = style.clone();
-            scaled.font_size *= scale;
-            scaled.letter_spacing *= scale;
-            (Cow::Owned(scaled), max_width.map(|width| width * scale))
-        };
+    let (style, max_width) = if scale.to_bits() == 1.0_f32.to_bits() {
+        (*style, max_width)
+    } else {
+        let mut scaled = *style;
+        scaled.font_size *= scale;
+        scaled.shape.letter_spacing *= scale;
+        (scaled, max_width.map(|width| width * scale))
+    };
     let (buffer, generation) = {
         let mut system = lock_text_system(system);
         let generation = cache.generation();
@@ -415,9 +444,9 @@ fn oracle_shape_uncached(
     max_width: Option<f32>,
     scale: f32,
 ) -> ShapedText {
-    let mut scaled = style.clone();
+    let mut scaled = *style;
     scaled.font_size *= scale;
-    scaled.letter_spacing *= scale;
+    scaled.shape.letter_spacing *= scale;
     let max_width = max_width.map(|width| width * scale);
     ShapedText::from_buffer(&lock_text_system(system).create_buffer(content, &scaled, max_width))
 }
@@ -531,34 +560,16 @@ mod tests {
         let variants = [
             TextStyle {
                 font_size: 14.1,
-                ..base.clone()
+                ..base
             },
-            TextStyle {
-                letter_spacing: 0.5,
-                ..base.clone()
-            },
-            TextStyle {
-                line_height: 1.2,
-                ..base.clone()
-            },
-            TextStyle {
-                weight: FontWeight::Bold,
-                ..base.clone()
-            },
-            base.clone().italic(),
-            TextStyle {
-                shaping: TextShaping::Basic,
-                ..base.clone()
-            },
-            TextStyle {
-                overflow: TextOverflow::Visible,
-                ..base.clone()
-            },
-            TextStyle {
-                max_lines: 3,
-                ..base.clone()
-            },
-            base.clone().font_family("Inter"),
+            base.letter_spacing(0.5),
+            base.line_height(1.2),
+            base.weight(FontWeight::Bold),
+            base.italic(),
+            base.shaping(TextShaping::Basic),
+            base.overflow(TextOverflow::Visible),
+            base.max_lines(3),
+            base.font_family("Inter"),
         ];
         for variant in &variants {
             assert_ne!(key(variant), key(&base), "{variant:?}");
@@ -568,11 +579,24 @@ mod tests {
             TextKey::new("hello", &base, None)
         );
         let painted = base
-            .clone()
             .color(Color::RED)
             .underline()
             .align(Align2::CENTER_CENTER);
         assert_eq!(key(&painted), key(&base));
+    }
+
+    /// The key holds the family's interned id, not a 64-bit hash of its
+    /// name, so building a key hashes the content and no family string.
+    #[test]
+    fn the_family_is_not_hashed_per_lookup() {
+        assert_eq!(std::mem::size_of::<TextKey>(), 48);
+        let first = TextKey::new("x", &TextStyle::default().font_family("Inter"), None);
+        let again = TextKey::new(
+            "x",
+            &TextStyle::default().font_family(String::from("Inter")),
+            None,
+        );
+        assert_eq!(first, again, "one name is one family across interns");
     }
 
     #[test]

@@ -67,8 +67,8 @@ fn text_button_uses_single_line_ellipsis_policy() {
     let text = find_text_primitive(&primitives).expect("button should render text content");
 
     assert_eq!(&text.content[..], "Retry Secure Storage");
-    assert_eq!(text.style.max_lines, 1);
-    assert_eq!(text.style.overflow, TextOverflow::Ellipsis);
+    assert_eq!(text.style.shape.max_lines, 1);
+    assert_eq!(text.style.shape.overflow, TextOverflow::Ellipsis);
 }
 
 #[test]
@@ -80,8 +80,8 @@ fn custom_text_content_keeps_default_overflow_policy() {
     );
     let text = find_text_primitive(&primitives).expect("button should render text content");
 
-    assert_eq!(text.style.max_lines, 0);
-    assert_eq!(text.style.overflow, TextOverflow::Clip);
+    assert_eq!(text.style.shape.max_lines, 0);
+    assert_eq!(text.style.shape.overflow, TextOverflow::Clip);
 }
 
 #[test]

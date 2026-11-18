@@ -244,7 +244,6 @@ mod tests {
         let style = TextStyle::default();
         let here = counted(|| {
             let other = measurer.clone();
-            let style = style.clone();
             std::thread::spawn(move || {
                 let _ = other.measure("counters: another thread", &style, None);
             })

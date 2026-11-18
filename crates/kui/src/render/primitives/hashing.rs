@@ -202,16 +202,16 @@ fn hash_text_style(style: &TextStyle, hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     hash_f32(style.font_size, hasher);
     hash_color(style.color, hasher);
-    style.font_family.hash(hasher);
-    style.weight.hash(hasher);
-    style.style.hash(hasher);
+    style.shape.family.hash(hasher);
+    style.shape.weight.hash(hasher);
+    style.shape.style.hash(hasher);
     style.decoration.hash(hasher);
-    hash_f32(style.line_height, hasher);
-    hash_f32(style.letter_spacing, hasher);
+    hash_f32(style.shape.line_height, hasher);
+    hash_f32(style.shape.letter_spacing, hasher);
     style.align.hash(hasher);
-    style.overflow.hash(hasher);
-    hasher.write_u32(style.max_lines);
-    style.shaping.hash(hasher);
+    style.shape.overflow.hash(hasher);
+    hasher.write_u32(style.shape.max_lines);
+    style.shape.shaping.hash(hasher);
 }
 
 /// Numeric path-command encoding: discriminant byte + point bits.

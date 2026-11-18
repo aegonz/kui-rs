@@ -56,7 +56,7 @@ fn secure_text_field_layout_uses_basic_shaping_to_avoid_ligatures() {
         &mut layout_ctx,
     );
 
-    assert_eq!(element.text_style.shaping, TextShaping::Basic);
+    assert_eq!(element.text_style.shape.shaping, TextShaping::Basic);
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn non_secure_text_field_layout_keeps_advanced_shaping() {
         &mut layout_ctx,
     );
 
-    assert_eq!(element.text_style.shaping, TextShaping::Advanced);
+    assert_eq!(element.text_style.shape.shaping, TextShaping::Advanced);
 }
 
 #[test]

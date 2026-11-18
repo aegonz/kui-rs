@@ -4,6 +4,8 @@
 
 use kui_types::{Align2, Color};
 
+use crate::family::FontFamily;
+
 /// Font weight for text rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontWeight {
@@ -129,53 +131,71 @@ pub enum TextShaping {
     Basic,
 }
 
-/// Complete text style configuration.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TextStyle {
-    /// Font family name (e.g., "JetBrainsMono Nerd Font", "Inter").
-    ///
-    /// If `None`, uses the system default sans-serif font.
-    /// The name should match a font installed on the system or loaded via `App::font()`.
-    pub font_family: Option<String>,
-    /// Font size in pixels.
-    pub font_size: f32,
-    /// Text color.
-    pub color: Color,
+/// Every style field that changes a shape, apart from the font size: the
+/// part of a [`TextStyle`] the shaped-text cache keys on.
+///
+/// The cache's key is built by destructuring this struct without `..`, so a
+/// field added here and left out of the key does not compile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeAttrs {
+    /// Font family. `None` uses the environment's default family, else the
+    /// system sans-serif font.
+    pub family: Option<FontFamily>,
     /// Font weight.
     pub weight: FontWeight,
     /// Font style (normal/italic).
     pub style: FontStyle,
-    /// Text decoration (underline, strikethrough).
-    pub decoration: TextDecoration,
-    /// Line height multiplier (1.0 = single spaced).
-    pub line_height: f32,
-    /// Letter spacing in pixels (0.0 = normal).
-    pub letter_spacing: f32,
-    /// Text alignment within its bounds.
-    pub align: Align2,
+    /// Shaping mode (advanced/basic).
+    pub shaping: TextShaping,
     /// Overflow behavior.
     pub overflow: TextOverflow,
     /// Maximum number of lines (0 = unlimited).
     pub max_lines: u32,
-    /// Shaping mode (advanced/basic).
-    pub shaping: TextShaping,
+    /// Line height multiplier (1.0 = single spaced).
+    pub line_height: f32,
+    /// Letter spacing in pixels (0.0 = normal).
+    pub letter_spacing: f32,
+}
+
+impl Default for ShapeAttrs {
+    fn default() -> Self {
+        Self {
+            family: None,
+            weight: FontWeight::Normal,
+            style: FontStyle::Normal,
+            shaping: TextShaping::Advanced,
+            overflow: TextOverflow::Clip,
+            max_lines: 0,
+            line_height: 1.4,
+            letter_spacing: 0.0,
+        }
+    }
+}
+
+/// Complete text style configuration. `Copy`: copying one allocates
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    /// Every field that changes the shape apart from the size.
+    pub shape: ShapeAttrs,
+    /// Font size in pixels.
+    pub font_size: f32,
+    /// Text color.
+    pub color: Color,
+    /// Text decoration (underline, strikethrough).
+    pub decoration: TextDecoration,
+    /// Text alignment within its bounds.
+    pub align: Align2,
 }
 
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
-            font_family: None,
+            shape: ShapeAttrs::default(),
             font_size: 14.0,
             color: Color::WHITE,
-            weight: FontWeight::Normal,
-            style: FontStyle::Normal,
             decoration: TextDecoration::NONE,
-            line_height: 1.4,
-            letter_spacing: 0.0,
             align: Align2::LEFT_TOP,
-            overflow: TextOverflow::Clip,
-            max_lines: 0,
-            shaping: TextShaping::Advanced,
         }
     }
 }
@@ -187,19 +207,22 @@ impl TextStyle {
         Self::default()
     }
 
-    /// Set the font family by name.
+    /// Set the font family.
     ///
-    /// The name should match a font installed on the system or loaded via `App::font()`.
+    /// A name is interned on each call; code that names a family on every
+    /// rebuild passes [`font_family!`](crate::font_family) instead. The
+    /// name should match a font installed on the system or loaded via
+    /// `App::font()`.
     ///
     /// # Example
     ///
     /// ```ignore
-    /// TextStyle::new().font_family("JetBrainsMono Nerd Font")
     /// TextStyle::new().font_family("Inter")
+    /// TextStyle::new().font_family(font_family!("JetBrainsMono Nerd Font"))
     /// ```
     #[inline]
-    pub fn font_family(mut self, family: impl Into<String>) -> Self {
-        self.font_family = Some(family.into());
+    pub fn font_family(mut self, family: impl Into<FontFamily>) -> Self {
+        self.shape.family = Some(family.into());
         self
     }
 
@@ -220,28 +243,28 @@ impl TextStyle {
     /// Set the font weight.
     #[inline]
     pub fn weight(mut self, weight: FontWeight) -> Self {
-        self.weight = weight;
+        self.shape.weight = weight;
         self
     }
 
     /// Set the font style.
     #[inline]
     pub fn style(mut self, style: FontStyle) -> Self {
-        self.style = style;
+        self.shape.style = style;
         self
     }
 
     /// Set italic style.
     #[inline]
     pub fn italic(mut self) -> Self {
-        self.style = FontStyle::Italic;
+        self.shape.style = FontStyle::Italic;
         self
     }
 
     /// Set bold weight.
     #[inline]
     pub fn bold(mut self) -> Self {
-        self.weight = FontWeight::Bold;
+        self.shape.weight = FontWeight::Bold;
         self
     }
 
@@ -269,14 +292,14 @@ impl TextStyle {
     /// Set line height multiplier.
     #[inline]
     pub fn line_height(mut self, height: f32) -> Self {
-        self.line_height = height;
+        self.shape.line_height = height;
         self
     }
 
     /// Set letter spacing.
     #[inline]
     pub fn letter_spacing(mut self, spacing: f32) -> Self {
-        self.letter_spacing = spacing;
+        self.shape.letter_spacing = spacing;
         self
     }
 
@@ -290,29 +313,29 @@ impl TextStyle {
     /// Set overflow behavior.
     #[inline]
     pub fn overflow(mut self, overflow: TextOverflow) -> Self {
-        self.overflow = overflow;
+        self.shape.overflow = overflow;
         self
     }
 
     /// Set maximum number of lines.
     #[inline]
     pub fn max_lines(mut self, max: u32) -> Self {
-        self.max_lines = max;
+        self.shape.max_lines = max;
         self
     }
 
     /// Create a single-line style with ellipsis overflow.
     #[inline]
     pub fn single_line(mut self) -> Self {
-        self.max_lines = 1;
-        self.overflow = TextOverflow::Ellipsis;
+        self.shape.max_lines = 1;
+        self.shape.overflow = TextOverflow::Ellipsis;
         self
     }
 
     /// Set the shaping mode.
     #[inline]
     pub fn shaping(mut self, shaping: TextShaping) -> Self {
-        self.shaping = shaping;
+        self.shape.shaping = shaping;
         self
     }
 
@@ -322,7 +345,7 @@ impl TextStyle {
     /// and other text where shaper rewrites are undesirable.
     #[inline]
     pub fn disable_ligatures(mut self) -> Self {
-        self.shaping = TextShaping::Basic;
+        self.shape.shaping = TextShaping::Basic;
         self
     }
 }
@@ -395,18 +418,18 @@ mod tests {
     #[test]
     fn test_text_style_default() {
         let style = TextStyle::default();
-        assert_eq!(style.font_family, None);
+        assert_eq!(style.shape.family, None);
         assert_eq!(style.font_size, 14.0);
         assert_eq!(style.color, Color::WHITE);
-        assert_eq!(style.weight, FontWeight::Normal);
-        assert_eq!(style.style, FontStyle::Normal);
+        assert_eq!(style.shape.weight, FontWeight::Normal);
+        assert_eq!(style.shape.style, FontStyle::Normal);
         assert_eq!(style.decoration, TextDecoration::NONE);
-        assert_eq!(style.line_height, 1.4);
-        assert_eq!(style.letter_spacing, 0.0);
+        assert_eq!(style.shape.line_height, 1.4);
+        assert_eq!(style.shape.letter_spacing, 0.0);
         assert_eq!(style.align, Align2::LEFT_TOP);
-        assert_eq!(style.overflow, TextOverflow::Clip);
-        assert_eq!(style.max_lines, 0);
-        assert_eq!(style.shaping, TextShaping::Advanced);
+        assert_eq!(style.shape.overflow, TextOverflow::Clip);
+        assert_eq!(style.shape.max_lines, 0);
+        assert_eq!(style.shape.shaping, TextShaping::Advanced);
     }
 
     #[test]
@@ -417,21 +440,21 @@ mod tests {
     #[test]
     fn test_text_style_shaping_setter() {
         let style = TextStyle::new().shaping(TextShaping::Basic);
-        assert_eq!(style.shaping, TextShaping::Basic);
+        assert_eq!(style.shape.shaping, TextShaping::Basic);
     }
 
     #[test]
     fn test_text_style_disable_ligatures_helper() {
         let style = TextStyle::new().disable_ligatures();
-        assert_eq!(style.shaping, TextShaping::Basic);
+        assert_eq!(style.shape.shaping, TextShaping::Basic);
     }
 
     #[test]
     fn test_text_style_font_family() {
         let style = TextStyle::new().font_family("JetBrainsMono Nerd Font");
         assert_eq!(
-            style.font_family,
-            Some("JetBrainsMono Nerd Font".to_string())
+            style.shape.family.map(FontFamily::name),
+            Some("JetBrainsMono Nerd Font")
         );
     }
 
@@ -446,8 +469,8 @@ mod tests {
 
         assert_eq!(style.font_size, 16.0);
         assert_eq!(style.color, Color::RED);
-        assert_eq!(style.weight, FontWeight::Bold);
-        assert_eq!(style.style, FontStyle::Italic);
+        assert_eq!(style.shape.weight, FontWeight::Bold);
+        assert_eq!(style.shape.style, FontStyle::Italic);
         assert!(style.decoration.underline);
     }
 
@@ -467,14 +490,14 @@ mod tests {
 
         assert_eq!(style.font_size, 20.0);
         assert_eq!(style.color, Color::BLUE);
-        assert_eq!(style.weight, FontWeight::Medium);
-        assert_eq!(style.style, FontStyle::Italic);
+        assert_eq!(style.shape.weight, FontWeight::Medium);
+        assert_eq!(style.shape.style, FontStyle::Italic);
         assert_eq!(style.decoration, TextDecoration::STRIKETHROUGH);
-        assert_eq!(style.line_height, 1.5);
-        assert_eq!(style.letter_spacing, 0.5);
+        assert_eq!(style.shape.line_height, 1.5);
+        assert_eq!(style.shape.letter_spacing, 0.5);
         assert_eq!(style.align, Align2::CENTER_CENTER);
-        assert_eq!(style.overflow, TextOverflow::Ellipsis);
-        assert_eq!(style.max_lines, 3);
+        assert_eq!(style.shape.overflow, TextOverflow::Ellipsis);
+        assert_eq!(style.shape.max_lines, 3);
     }
 
     #[test]
@@ -487,7 +510,7 @@ mod tests {
     #[test]
     fn test_text_style_single_line() {
         let style = TextStyle::new().single_line();
-        assert_eq!(style.max_lines, 1);
-        assert_eq!(style.overflow, TextOverflow::Ellipsis);
+        assert_eq!(style.shape.max_lines, 1);
+        assert_eq!(style.shape.overflow, TextOverflow::Ellipsis);
     }
 }

@@ -37,7 +37,10 @@ mod shadow;
 mod stroke;
 
 pub use focus_ring::FocusRingStyle;
-pub use kui_text::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};
+pub use kui_text::{
+    FontFamily, FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping,
+    TextStyle, font_family,
+};
 pub use kui_types::Color;
 pub(crate) use kui_types::srgb_to_linear;
 pub use paint::{GradientStop, Paint, RadialSize, ResolvedRadii, UnitPoint};

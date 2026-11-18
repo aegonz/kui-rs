@@ -79,7 +79,7 @@ fn draw_text_runs_advances_x_by_first_run_width() {
     let first_style = TextStyle::default();
     let second_style = TextStyle::default().font_size(18.0);
     let runs = vec![
-        ("12:34:56".to_string(), first_style.clone()),
+        ("12:34:56".to_string(), first_style),
         (" 100.25".to_string(), second_style),
     ];
     let origin = Point::new(10.0, 20.0);
@@ -155,7 +155,7 @@ fn transformed_draw_text_scales_style_metrics() {
     // transform carries the scale, applied at consumption time.
     assert_eq!(text.position, Point::new(10.0, 20.0));
     assert_eq!(text.style.font_size, 12.0);
-    assert_eq!(text.style.letter_spacing, 1.25);
+    assert_eq!(text.style.shape.letter_spacing, 1.25);
     assert_eq!(text.transform, Transform2D::scale_uniform(2.0));
     assert_eq!(text.world_position(), Point::new(20.0, 40.0));
 }
@@ -199,7 +199,7 @@ fn transformed_draw_text_in_rect_scales_style_and_bounds() {
     // values are derived at consumption time by combining the transform.
     assert_eq!(text.position, Point::new(4.0, 8.0));
     assert_eq!(text.style.font_size, 13.0);
-    assert_eq!(text.style.letter_spacing, 0.5);
+    assert_eq!(text.style.shape.letter_spacing, 0.5);
     assert_eq!(text.max_width, Some(100.0));
     assert_eq!(text.bounds_height, Some(50.0));
     assert_eq!(text.transform, Transform2D::scale_uniform(2.0));
@@ -246,7 +246,7 @@ fn test_render_context_draw_text_in_rect_empty() {
 ///
 /// The original implementation built `TextPrimitive::content: String` via
 /// `content.into()` and deep-cloned `TextPrimitive::style: TextStyle` (which
-/// owns an inner `font_family: Option<String>`) on every call. For repeat
+/// then owned its family name as a `String`) on every call. For repeat
 /// callers — axis ticks, scrub labels, status text — the pair is
 /// process-stable but allocated freshly each frame. dhat-heap attributed
 /// this site as #4 hot in the sub-ms-followup baseline.
@@ -271,8 +271,8 @@ fn test_render_context_draw_text_in_rect_empty() {
 /// allocator and the delta is thread-local. Measured baseline is 219
 /// allocs (2/call + amortized buffer growth). Known regression
 /// signatures clear the budget by a wide margin: restoring the
-/// per-call deep `TextStyle` clone (`font_family: String` +
-/// `Arc::new`) adds +2/call (≈ 419); restoring the discarded
+/// per-call `Arc::new` of the style adds +1/call (≈ 319; +2 while the
+/// family was a `String`); restoring the discarded
 /// default-style `Arc::new` in `TextPrimitive::new` adds +1/call
 /// (≈ 319).
 #[test]
@@ -281,8 +281,8 @@ fn draw_text_in_rect_steady_state_alloc_budget() {
 
     const CALLS: usize = 100;
     let bounds = Rect::from_xywh(0.0, 0.0, 100.0, 50.0);
-    // Use a font_family-bearing style so the deep clone has work to do
-    // pre-fix; post-fix the work is a single `Arc::clone` refcount bump.
+    // A style that names a family: the memo's work is a single
+    // `Arc::clone` refcount bump.
     let style = TextStyle::default()
         .font_family("JetBrainsMono Nerd Font")
         .font_size(12.0);
@@ -310,7 +310,7 @@ fn draw_text_in_rect_steady_state_alloc_budget() {
         "{CALLS} repeat draw_text_in_rect calls must allocate at most \
          {budget} times (one Arc<str> + one clip-group children Vec per \
          call + small overhead); got {}. A regression that restores the \
-         per-call deep TextStyle clone (font_family: String), the \
+         per-call style Arc, the \
          discarded default-style Arc, or per-call String content will \
          push this past the budget.",
         delta.allocs,

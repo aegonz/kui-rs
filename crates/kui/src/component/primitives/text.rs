@@ -13,7 +13,7 @@ use crate::interaction::ElementId;
 use crate::layout::{Align2, BoxConstraints, Flexibility, Point, Rect, Size};
 use crate::lifecycle::LifecycleContext;
 use crate::render::RenderContext;
-use crate::style::{Color, FontStyle, TextOverflow, TextStyle};
+use crate::style::{Color, FontFamily, FontStyle, TextOverflow, TextStyle};
 
 /// A text view for displaying text.
 ///
@@ -81,7 +81,7 @@ impl TextView {
     /// (e.g. `0.1em` at 9px → `0.9`).
     #[inline]
     pub fn letter_spacing(mut self, px: f32) -> Self {
-        self.style.letter_spacing = px;
+        self.style.shape.letter_spacing = px;
         self
     }
 
@@ -127,7 +127,7 @@ impl TextView {
     ///     .font_family("JetBrainsMono Nerd Font")
     /// ```
     #[inline]
-    pub fn font_family(mut self, family: impl Into<String>) -> Self {
+    pub fn font_family(mut self, family: impl Into<FontFamily>) -> Self {
         self.style = self.style.font_family(family);
         self.explicit_font_family = true;
         self
@@ -152,7 +152,7 @@ impl TextView {
     /// Set text overflow behavior.
     #[inline]
     pub fn overflow(mut self, overflow: TextOverflow) -> Self {
-        self.style.overflow = overflow;
+        self.style.shape.overflow = overflow;
         self.explicit_overflow = true;
         self
     }
@@ -160,7 +160,7 @@ impl TextView {
     /// Set the maximum number of lines.
     #[inline]
     pub fn max_lines(mut self, max_lines: u32) -> Self {
-        self.style.max_lines = max_lines;
+        self.style.shape.max_lines = max_lines;
         self.explicit_max_lines = true;
         self
     }
@@ -183,7 +183,7 @@ impl TextView {
     }
 
     fn resolved_style(&self, ctx: &BuildContext<'_>) -> TextStyle {
-        let mut style = self.style.clone();
+        let mut style = self.style;
         let control_style = ctx.get::<ControlContentStyle>();
 
         if !self.explicit_color {
@@ -203,22 +203,22 @@ impl TextView {
         }
 
         if !self.explicit_font_family
-            && style.font_family.is_none()
+            && style.shape.family.is_none()
             && let Some(env_family) = ctx.get::<EnvFontFamily>()
         {
-            style.font_family = Some(env_family.0.clone());
+            style.shape.family = Some(env_family.0);
         }
 
         if !self.explicit_weight
             && let Some(env_weight) = ctx.get::<EnvFontWeight>()
         {
-            style.weight = env_weight.0;
+            style.shape.weight = env_weight.0;
         }
 
         if !self.explicit_italic
             && let Some(env_italic) = ctx.get::<EnvFontItalic>()
         {
-            style.style = if env_italic.0 {
+            style.shape.style = if env_italic.0 {
                 FontStyle::Italic
             } else {
                 FontStyle::Normal
@@ -234,13 +234,13 @@ impl TextView {
         if !self.explicit_max_lines
             && let Some(env_limit) = ctx.get::<LineLimit>()
         {
-            style.max_lines = env_limit.0;
+            style.shape.max_lines = env_limit.0;
         }
 
         if !self.explicit_overflow
             && let Some(env_mode) = ctx.get::<TruncationMode>()
         {
-            style.overflow = env_mode.0;
+            style.shape.overflow = env_mode.0;
         }
 
         style
@@ -261,7 +261,7 @@ impl View for TextView {
             id: ElementId::new(),
             dirty: DirtyFlags::needs_rebuild(),
             content: self.content.clone(),
-            style: style.clone(),
+            style,
             min_scale,
             animated_color: AnimatedField::new(style.color),
             effective_style: None,
@@ -384,7 +384,7 @@ impl TextElement {
         // Rough estimate: ~0.6 * font_size per character width
         // Line height is font_size * line_height
         let char_width = self.style.font_size * 0.6;
-        let line_height = self.style.font_size * self.style.line_height;
+        let line_height = self.style.font_size * self.style.shape.line_height;
 
         let width = self.content.len() as f32 * char_width;
         let height = line_height;
@@ -404,11 +404,11 @@ impl Element for TextElement {
         }
 
         // Apply default font family from environment if not set explicitly
-        let mut style = self.style.clone();
-        if style.font_family.is_none()
+        let mut style = self.style;
+        if style.shape.family.is_none()
             && let Some(default) = ctx.get::<crate::text::DefaultFontFamily>()
         {
-            style.font_family = Some(default.name().to_string());
+            style.shape.family = Some(default.family());
         }
 
         // Track the width constraint — `BoxConstraints` now carries the real
@@ -505,7 +505,7 @@ impl Element for TextElement {
                     self.cached_metrics = Some((shrunk_key, metrics));
                 } else {
                     let char_width = style.font_size * 0.6;
-                    let line_height = style.font_size * style.line_height;
+                    let line_height = style.font_size * style.shape.line_height;
                     measured = Size::new(self.content.len() as f32 * char_width, line_height);
                 }
             }
@@ -555,7 +555,7 @@ impl Element for TextElement {
         let bounds = Rect::new(Point::ZERO, size);
 
         // Use effective style (with default font applied) or fall back to original style
-        let mut style = self.effective_style.as_ref().unwrap_or(&self.style).clone();
+        let mut style = *self.effective_style.as_ref().unwrap_or(&self.style);
         style.color = self.animated_color.value();
         ctx.draw_text_in_rect(&self.content, bounds, &style);
     }
@@ -926,14 +926,14 @@ mod tests {
     #[test]
     fn test_text_view_letter_spacing_carries_into_style() {
         let view = TextView::new("SCRUBBER ZOOM").letter_spacing(1.26);
-        assert_eq!(view.style.letter_spacing, 1.26);
+        assert_eq!(view.style.shape.letter_spacing, 1.26);
 
         // The built element carries the tracking through to its resolved style.
         let env = Environment::new();
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = view.build(&mut ctx);
-        assert_eq!(element.style().letter_spacing, 1.26);
+        assert_eq!(element.style().shape.letter_spacing, 1.26);
     }
 
     #[test]
@@ -942,12 +942,12 @@ mod tests {
             .overflow(TextOverflow::Visible)
             .max_lines(2);
 
-        assert_eq!(view.style.overflow, TextOverflow::Visible);
-        assert_eq!(view.style.max_lines, 2);
+        assert_eq!(view.style.shape.overflow, TextOverflow::Visible);
+        assert_eq!(view.style.shape.max_lines, 2);
 
         let truncated = TextView::new("Hello").truncate();
-        assert_eq!(truncated.style.overflow, TextOverflow::Ellipsis);
-        assert_eq!(truncated.style.max_lines, 1);
+        assert_eq!(truncated.style.shape.overflow, TextOverflow::Ellipsis);
+        assert_eq!(truncated.style.shape.max_lines, 1);
     }
 
     #[test]
@@ -1276,7 +1276,7 @@ mod tests {
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = TextView::new("hi").build(&mut ctx);
-        assert_eq!(element.style.weight, FontWeight::SemiBold);
+        assert_eq!(element.style.shape.weight, FontWeight::SemiBold);
     }
 
     #[test]
@@ -1286,7 +1286,7 @@ mod tests {
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = TextView::new("hi").bold().build(&mut ctx);
-        assert_eq!(element.style.weight, FontWeight::Bold);
+        assert_eq!(element.style.shape.weight, FontWeight::Bold);
     }
 
     #[test]
@@ -1296,7 +1296,7 @@ mod tests {
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = TextView::new("hi").build(&mut ctx);
-        assert_eq!(element.style.style, FontStyle::Italic);
+        assert_eq!(element.style.shape.style, FontStyle::Italic);
     }
 
     #[test]
@@ -1306,7 +1306,10 @@ mod tests {
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = TextView::new("hi").build(&mut ctx);
-        assert_eq!(element.style.font_family.as_deref(), Some("Inter"));
+        assert_eq!(
+            element.style.shape.family.map(FontFamily::name),
+            Some("Inter")
+        );
     }
 
     #[test]
@@ -1318,7 +1321,10 @@ mod tests {
         let element = TextView::new("hi")
             .font_family("Comic Sans")
             .build(&mut ctx);
-        assert_eq!(element.style.font_family.as_deref(), Some("Comic Sans"));
+        assert_eq!(
+            element.style.shape.family.map(FontFamily::name),
+            Some("Comic Sans")
+        );
     }
 
     #[test]
@@ -1328,7 +1334,7 @@ mod tests {
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = TextView::new("hi").build(&mut ctx);
-        assert_eq!(element.style.max_lines, 3);
+        assert_eq!(element.style.shape.max_lines, 3);
     }
 
     #[test]
@@ -1338,7 +1344,7 @@ mod tests {
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = TextView::new("hi").max_lines(5).build(&mut ctx);
-        assert_eq!(element.style.max_lines, 5);
+        assert_eq!(element.style.shape.max_lines, 5);
     }
 
     #[test]
@@ -1348,7 +1354,7 @@ mod tests {
         let _harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = _harness.build_context(&env);
         let element = TextView::new("hi").build(&mut ctx);
-        assert_eq!(element.style.overflow, TextOverflow::Ellipsis);
+        assert_eq!(element.style.shape.overflow, TextOverflow::Ellipsis);
     }
 
     #[test]

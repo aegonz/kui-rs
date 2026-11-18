@@ -246,22 +246,22 @@ impl ShapedText {
         if self.fit.truncated {
             return false;
         }
-        if style.max_lines == 1 {
-            return style.overflow != TextOverflow::Ellipsis
+        if style.shape.max_lines == 1 {
+            return style.shape.overflow != TextOverflow::Ellipsis
                 || (width > 0.0 && self.size.width <= width);
         }
         if self.fit.rtl || self.fit.untracked_width > width {
             return false;
         }
         !crate::shaped_text_cache::ellipsis_truncates(style)
-            || (width > 0.0 && self.fit.line_count <= style.max_lines)
+            || (width > 0.0 && self.fit.line_count <= style.shape.max_lines)
     }
 
     /// Whether this shape, made at `width`, is the unbounded shape: the
     /// cache then stores it once, under `WidthKey::Unbounded`. Implies
     /// [`Self::fits`] at `width`, so the request that stored it finds it.
     pub(crate) fn equals_unbounded_shape(&self, style: &TextStyle, width: Option<f32>) -> bool {
-        (style.max_lines == 1 || !self.fit.wrapped) && self.fits(style, width)
+        (style.shape.max_lines == 1 || !self.fit.wrapped) && self.fits(style, width)
     }
 
     /// The laid-out width, when this shape (made at `shaping_width`, the
@@ -288,7 +288,7 @@ impl ShapedText {
         if laid_out <= 0.0 || laid_out >= shaping_width {
             return None;
         }
-        if style.max_lines == 1 {
+        if style.shape.max_lines == 1 {
             return crate::shaped_text_cache::ellipsis_truncates(style).then_some(laid_out);
         }
         (!self.fit.rtl && self.fit.untracked_width <= laid_out).then_some(laid_out)
@@ -330,10 +330,7 @@ mod tests {
         let mut system = TextSystem::new();
         let spacing = 2.0_f32;
         let untracked_style = TextStyle::default();
-        let tracked_style = TextStyle {
-            letter_spacing: spacing,
-            ..Default::default()
-        };
+        let tracked_style = TextStyle::default().letter_spacing(spacing);
         let text = "AVAX";
 
         let untracked =
@@ -368,10 +365,7 @@ mod tests {
     fn from_buffer_does_not_split_combining_mark_clusters() {
         let mut system = TextSystem::new();
         let spacing = 3.0_f32;
-        let tracked_style = TextStyle {
-            letter_spacing: spacing,
-            ..Default::default()
-        };
+        let tracked_style = TextStyle::default().letter_spacing(spacing);
         let untracked_style = TextStyle::default();
         // Two grapheme clusters; the combining mark shares the first.
         let text = "e\u{301}b";
@@ -404,10 +398,7 @@ mod tests {
     #[test]
     fn from_buffer_matches_buffer_size() {
         let mut system = TextSystem::new();
-        let style = TextStyle {
-            letter_spacing: 1.5,
-            ..Default::default()
-        };
+        let style = TextStyle::default().letter_spacing(1.5);
         let buffer = system.create_buffer("Tracked Width", &style, None);
         let shaped = ShapedText::from_buffer(&buffer);
         assert_eq!(shaped.size, buffer.size());
@@ -451,10 +442,7 @@ mod tests {
         let mut system = TextSystem::new();
         let spacing = 2.0_f32;
         let untracked_style = TextStyle::default();
-        let tracked_style = TextStyle {
-            letter_spacing: spacing,
-            ..Default::default()
-        };
+        let tracked_style = TextStyle::default().letter_spacing(spacing);
         // Hebrew "shalom" — pure RTL, four single-glyph letter clusters.
         let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
 
@@ -530,10 +518,7 @@ mod tests {
         let mut system = TextSystem::new();
         let spacing = 3.0_f32;
         let untracked_style = TextStyle::default();
-        let tracked_style = TextStyle {
-            letter_spacing: spacing,
-            ..Default::default()
-        };
+        let tracked_style = TextStyle::default().letter_spacing(spacing);
         // First-strong character is Hebrew, so the paragraph base
         // direction is RTL; "abc" forms an embedded LTR island.
         let text = "\u{5d0}\u{5d1}\u{5d2} abc";

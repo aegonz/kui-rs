@@ -108,10 +108,9 @@ fn changed_text_with_measurer_marks_measured_old_and_new_bounds() {
     let style = crate::style::TextStyle::default()
         .font_size(12.0)
         .line_height(1.0);
-    let first_text =
-        crate::render::TextPrimitive::new("old", Point::new(40.0, 30.0)).style(style.clone());
+    let first_text = crate::render::TextPrimitive::new("old", Point::new(40.0, 30.0)).style(style);
     let second_text =
-        crate::render::TextPrimitive::new("updated", Point::new(44.0, 30.0)).style(style.clone());
+        crate::render::TextPrimitive::new("updated", Point::new(44.0, 30.0)).style(style);
 
     let _ = tracker.diff(&[Primitive::Text(first_text.clone())], viewport);
     let damage = tracker.diff(&[Primitive::Text(second_text.clone())], viewport);
@@ -2015,12 +2014,12 @@ fn text_change_with_translate_transform_damages_world_position() {
     let old = Primitive::Text(
         crate::render::TextPrimitive::new("hello", local_position)
             .transform(transform)
-            .style(style.clone()),
+            .style(style),
     );
     let new = Primitive::Text(
         crate::render::TextPrimitive::new("world", local_position)
             .transform(transform)
-            .style(style.clone()),
+            .style(style),
     );
 
     let _ = tracker.diff(&[old], viewport);

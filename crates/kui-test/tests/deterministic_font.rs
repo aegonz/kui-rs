@@ -126,15 +126,7 @@ fn bundled_font_metrics_are_pinned() {
 fn default_family_aliases_to_bundled_font() {
     let m = fonts::text_measurer();
     let default = m.measure("Sample", &style(16.0), None);
-    let explicit = m.measure(
-        "Sample",
-        &TextStyle {
-            font_family: Some(fonts::FAMILY.to_string()),
-            font_size: 16.0,
-            ..TextStyle::default()
-        },
-        None,
-    );
+    let explicit = m.measure("Sample", &style(16.0).font_family(fonts::FAMILY), None);
     assert_eq!(
         default,
         explicit,
