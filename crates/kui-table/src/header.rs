@@ -774,11 +774,13 @@ impl<CellInput: Send + Sync + 'static, ColumnKey: TableKey> HeaderElement<CellIn
         }
     }
 
+    /// Sets no paint flag: nothing reads this header's own paint flag, and
+    /// the table repaints the header with itself through the invalidation
+    /// it reports for the change.
     pub(crate) fn set_drop_indicator(&mut self, x: Option<f32>) {
         let next = x.filter(|value| value.is_finite());
         if self.drop_indicator_x != next {
             self.drop_indicator_x = next;
-            self.dirty.mark_paint();
         }
     }
 

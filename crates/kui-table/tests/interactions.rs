@@ -666,6 +666,38 @@ fn row_hover_is_one_table_owned_quad_without_cell_remounts() {
 }
 
 #[test]
+fn row_hover_repaints_through_its_outcome_without_a_whole_tree_paint_clear() {
+    let fixture = SourceFixture::new(1_000, 20);
+    let mut harness = fixture.configured_harness(Size::new(320.0, 180.0), |table| {
+        table.style(TableStyle::default().row_hover_background(ROW_HOVER))
+    });
+    harness.pump();
+    harness.move_mouse(120.0, 100.0);
+    let hovered = row_hover_rects(&mut harness);
+    assert_eq!(hovered.len(), 1);
+    let overrides = harness.paint_clear_overrides();
+
+    // Row to row inside the body: a paint-only hover change the Table
+    // reports through its event outcome. Its frame keeps the scoped
+    // paint-flag clear (no handler-side mark forced the whole-tree walk)
+    // and still paints the new row.
+    harness.move_mouse(120.0, 128.0);
+    let next = row_hover_rects(&mut harness);
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].top(), hovered[0].top());
+    assert!(next[0].contains(kui::layout::Point::new(120.0, 128.0)));
+    harness.move_mouse(120.0, 156.0);
+    let last = row_hover_rects(&mut harness);
+    assert_eq!(last.len(), 1);
+    assert!(last[0].contains(kui::layout::Point::new(120.0, 156.0)));
+    assert_eq!(
+        harness.paint_clear_overrides(),
+        overrides,
+        "a hover change must not force the whole-tree paint-flag clear",
+    );
+}
+
+#[test]
 fn mixed_fixed_intrinsic_and_flex_columns_keep_header_and_body_aligned() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

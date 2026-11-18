@@ -551,6 +551,42 @@ fn accepted_reorder_records_stable_boundaries_and_commits_on_publication() {
 }
 
 #[test]
+fn drop_indicator_moves_repaint_through_the_outcome_without_a_whole_tree_paint_clear() {
+    let reordered = OperationFixture::new(20, 3);
+    let mut harness = reordered.harness(Size::new(320.0, 180.0), 0);
+    harness.pump();
+    harness.mouse_down(MouseButton::Left, 120.0, 15.0);
+    harness.move_mouse(10.0, 15.0);
+    let first = operation_indicator_rects(&mut harness);
+    assert_eq!(
+        first.len(),
+        1,
+        "active reorder paints one transient drop rail"
+    );
+    let overrides = harness.paint_clear_overrides();
+
+    // Moving the drag to another boundary only moves the rail: a
+    // paint-only change the Table reports through its event outcome. Its
+    // frame keeps the scoped paint-flag clear and paints the moved rail.
+    harness.move_mouse(170.0, 15.0);
+    let moved = operation_indicator_rects(&mut harness);
+    assert_eq!(moved.len(), 1);
+    assert_ne!(
+        moved[0].left(),
+        first[0].left(),
+        "the rail follows the drag"
+    );
+    assert_eq!(
+        harness.paint_clear_overrides(),
+        overrides,
+        "a drop-indicator change must not force the whole-tree paint-flag clear",
+    );
+
+    harness.mouse_up(MouseButton::Left, 170.0, 15.0);
+    assert!(operation_indicator_rects(&mut harness).is_empty());
+}
+
+#[test]
 fn source_committed_sort_and_transient_drop_indicators_render_and_clear() {
     let sorted = OperationFixture::new(20, 3);
     let mut sorted_harness = sorted.harness(Size::new(320.0, 180.0), 0);
