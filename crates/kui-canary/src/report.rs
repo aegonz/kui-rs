@@ -199,10 +199,11 @@ pub struct LinkLatenessSection {
     pub landed_while_busy: u64,
 }
 
-/// Frame-start lateness (`kui_frame::FrameStart`): clock sample minus the
-/// instant the frame was planned to start, for an iteration whose wait
-/// blocked and that produced it. Retry deadlines, registration waits and
-/// frames an event started are not in it.
+/// Frame-start lateness (`kui_frame::FrameStart`).
+///
+/// Clock sample minus the instant the frame was planned to start, for an
+/// iteration whose wait blocked and that produced it. Retry deadlines,
+/// registration waits and frames an event started are not in it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameStartSection {

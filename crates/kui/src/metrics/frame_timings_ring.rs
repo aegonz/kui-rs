@@ -48,9 +48,9 @@ struct RingState {
 
 impl RingState {
     /// Append `record`.
-    fn append(&mut self, capacity: u64, record: FrameTimings) {
+    fn append(&mut self, capacity: u64, record: &FrameTimings) {
         let index = (self.committed % capacity) as usize;
-        self.records[index] = record;
+        self.records[index] = *record;
         self.committed += 1;
     }
 
@@ -140,7 +140,7 @@ impl FrameTimingsRing {
     /// Append `record`, overwriting the oldest one when full.
     pub fn commit(&self, record: FrameTimings) {
         let capacity = self.capacity as u64;
-        self.lock().append(capacity, record);
+        self.lock().append(capacity, &record);
     }
 
     /// Attach `gpu` to the newest record with `frame_id`, searching at most
@@ -177,7 +177,7 @@ impl FrameTimingsRing {
     ) -> u32 {
         let capacity = self.capacity as u64;
         let mut state = self.lock();
-        state.append(capacity, record);
+        state.append(capacity, &record);
         if let Some((frame_id, ui_ns)) = latch_ui
             && let Some(earlier) = state.newest_with(capacity, frame_id)
         {
