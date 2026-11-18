@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use kui::component::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
+use kui::component::{InputEvent, PointerGestureEvent, PointerSignalEvent};
 use kui::event::WheelSequenceEvent;
 use kui::input::{Modifiers, MouseButton, ScrollDelta};
 use kui_perf_schema::{Distribution, Metric, NotCapturedReason};
@@ -143,27 +143,29 @@ impl HarnessProbe {
 
 /// Dispatch a pointer move into the container without pumping.
 ///
+/// The dispatch helpers here stamp events on the harness's clock
+/// (`Harness::next_timestamp`), not the wall clock, so a run's input
+/// timeline does not depend on how fast the host ran it.
+///
 /// The offscreen driver's next `pump_timed` then measures the frame the move
 /// caused, instead of a harness helper pumping it before the timed window.
 pub fn move_pointer(harness: &mut Harness, x: f32, y: f32) {
+    let timestamp = harness.next_timestamp();
     let _ = harness
         .container_mut()
-        .handle_input_outcome(InputEvent::MouseMoved {
-            x,
-            y,
-            timestamp: EventTimestamp::now(),
-        });
+        .handle_input_outcome(InputEvent::MouseMoved { x, y, timestamp });
 }
 
 /// Dispatch a pixel wheel sample without pumping.
 pub fn scroll_at(harness: &mut Harness, dx: f64, dy: f64, x: f32, y: f32) {
+    let timestamp = harness.next_timestamp();
     let _ = harness
         .container_mut()
         .handle_pointer_signal_input(PointerSignalEvent::Scroll {
             delta: ScrollDelta::Pixels { x: dx, y: dy },
             x,
             y,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
 }
 
@@ -174,6 +176,7 @@ pub fn wheel_sequence(harness: &mut Harness, event: WheelSequenceEvent) {
 
 /// Dispatch a left-button press or release without pumping.
 pub fn press_at(harness: &mut Harness, pressed: bool, x: f32, y: f32) {
+    let timestamp = harness.next_timestamp();
     let _ = harness
         .container_mut()
         .handle_input_outcome(InputEvent::MouseButton {
@@ -182,7 +185,7 @@ pub fn press_at(harness: &mut Harness, pressed: bool, x: f32, y: f32) {
             modifiers: Modifiers::empty(),
             x,
             y,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         });
 }
 

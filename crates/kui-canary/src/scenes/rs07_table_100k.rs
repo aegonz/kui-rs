@@ -468,6 +468,9 @@ pub struct Table100kScene {
     data: Arc<InMemoryTableDataSource<TableRow, u64, TableColumn>>,
     columns: Arc<InMemoryTableColumnSource<TableRow, TableColumn>>,
     drive: Mutex<Drive>,
+    /// The data source's worker is paused and its jobs run on the frame
+    /// thread, in `tick` (`with_inline_upserts`).
+    inline_upserts: bool,
     // Declared last, so it drops after the sources whose workers run on it.
     #[expect(dead_code, reason = "held so the sources' workers keep running")]
     runtime: tokio::runtime::Runtime,
@@ -476,6 +479,19 @@ pub struct Table100kScene {
 impl Table100kScene {
     /// RS-07 for `config`, with `config.weights.table_rows` rows.
     pub fn new(config: SceneConfig) -> Self {
+        Self::build(config, false)
+    }
+
+    /// RS-07 with the data source's worker paused: each frame's upsert and
+    /// sort jobs run on the calling thread at the end of `tick`
+    /// (`drain_worker_inline`), as the table benchmark rows do, so their
+    /// work and allocations are the frame thread's and repeat from run to
+    /// run. The threaded scene is what production's scheduling does.
+    pub fn with_inline_upserts(config: SceneConfig) -> Self {
+        Self::build(config, true)
+    }
+
+    fn build(config: SceneConfig, inline_upserts: bool) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("canary-rs07")
@@ -484,11 +500,13 @@ impl Table100kScene {
             .expect("RS-07's table runtime builds");
         let context = RuntimeContext::new(runtime.handle().clone());
         let rows = synthetic_rows(config.weights.table_rows);
+        let keyed = rows.iter().map(|row| (row.id, row.clone())).collect();
         let data = Arc::new(
-            InMemoryTableDataSource::new(
-                context.clone(),
-                rows.iter().map(|row| (row.id, row.clone())).collect(),
-            )
+            if inline_upserts {
+                InMemoryTableDataSource::new_with_paused_worker(context.clone(), keyed)
+            } else {
+                InMemoryTableDataSource::new(context.clone(), keyed)
+            }
             .expect("RS-07's rows have unique keys"),
         );
         data.register_comparator(
@@ -510,6 +528,7 @@ impl Table100kScene {
             chrome: ChromeHandles::new(),
             probe: HarnessProbe::new(T1_FRAMES),
             drive: Mutex::new(Drive::default()),
+            inline_upserts,
             data,
             columns,
             config,
@@ -593,7 +612,7 @@ impl Table100kScene {
                 let timestamp = EventTimestamp {
                     instant: stamped,
                     received: stamped,
-                    ..EventTimestamp::now()
+                    ..harness.next_timestamp()
                 };
                 let at = grid.center();
                 wheel_sequence(harness, phase.event(id, at.x, at.y, timestamp));
@@ -653,6 +672,9 @@ impl Scene for Table100kScene {
             && let T1Phase::Upsert(sample) = t1_phase(frame)
         {
             self.feed.catch_up(frame_elapsed(sample));
+            if self.inline_upserts {
+                self.data.drain_worker_inline();
+            }
         }
     }
 
@@ -663,7 +685,7 @@ impl Scene for Table100kScene {
         let mut drive = self.drive.lock();
         drive.grid = grid;
         drive.track = track;
-        drive.epoch = Some(Instant::now());
+        drive.epoch = Some(harness.now());
     }
 
     fn drive_input(&self, harness: &mut Harness, frame: u64) {
