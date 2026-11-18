@@ -3330,6 +3330,86 @@ fn a_parked_loop_woken_late_lands_in_its_summarys_bucket() {
     run.harness.shutdown();
 }
 
+/// A frame's start is filed under the wake that started it at its planned
+/// instant: the timed wake at L(k), or the slot's tick. A frame an event
+/// started is not filed.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_frame_start_is_filed_under_the_wake_that_started_it() {
+    use kui_frame::FrameStart;
+
+    const LATE: Duration = Duration::from_micros(300);
+    let bucket = kui_frame::lateness_bucket(300_000);
+    let starts = |late: &kui_frame::LinkLateness| {
+        [FrameStart::Latch, FrameStart::Tick, FrameStart::Backup]
+            .map(|start| late.frame_start(start).samples())
+    };
+
+    // The slot's tick starts an animation's frame.
+    let mut run = Manual::start(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let _animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    run.steps(16);
+    let timings = hub(&run);
+    let before = timings.link_lateness();
+    let produced = run.harness.probe().frames.len();
+    let vsync = run.base + run.period * run.next_tick;
+    run.next_tick += 1;
+    run.clock.set(vsync + LATE);
+    run.harness.tick(LinkTick {
+        timestamp: vsync,
+        target: vsync + run.period,
+        period: run.period,
+        native_period: run.period,
+    });
+    run.settle();
+    assert!(
+        run.harness.probe().frames.len() > produced,
+        "the tick produced"
+    );
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(starts(&late), [0, 1, 0], "{late:?}");
+    assert_eq!(late.frame_start(FrameStart::Tick).buckets()[bucket], 1);
+    run.harness.shutdown();
+
+    // The timed wake at L(k) starts a content frame; a resize, which an
+    // event starts at once, is not filed.
+    let mut run = Manual::start(Box::new(empty));
+    run.warm_stage_costs();
+    run.steps(8);
+    let timings = hub(&run);
+    let before = timings.link_lateness();
+    let parks = run.harness.probe().parks;
+    run.harness.scheduler().request_frame(Lane::Paint);
+    run.parked_after(parks);
+    let at = run
+        .link
+        .lock()
+        .armed
+        .take()
+        .expect("the loop armed L(k) on its link");
+    run.clock.set(at + LATE);
+    run.harness.fire_deadline(at);
+    run.settle();
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(starts(&late), [1, 0, 0], "{late:?}");
+    assert_eq!(late.frame_start(FrameStart::Latch).buckets()[bucket], 1);
+    let before = timings.link_lateness();
+    run.steps(8);
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(640, 300, 1.0),
+    });
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(starts(&late), [0, 0, 0], "{late:?}");
+    run.harness.shutdown();
+}
+
 /// A wait that returns at once did not park. A tick that lands during an
 /// iteration's work, beside an event's bit the batch left set, makes the
 /// next wait return without blocking: the next iteration takes it as busy

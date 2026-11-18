@@ -174,6 +174,10 @@ pub struct LinkLatenessSection {
     /// When the window's link calls back after a refresh: what the `tick`
     /// summary includes beside the loop's wake.
     pub tick_arrival: LinkTickArrival,
+    /// How late a parked loop's wake started the frames the scheduler had
+    /// planned for an instant, keyed by what started them: the figure the
+    /// latch's reserve is read from. The summaries below are diagnostics.
+    pub frame_start: FrameStartSection,
     /// The loop parked with a deadline and woke for it: clock sample minus
     /// the deadline.
     pub timed: LatenessSummarySection,
@@ -193,6 +197,23 @@ pub struct LinkLatenessSection {
     /// `busy` summary cannot time, since no sample follows them. Read it
     /// beside `busy`.
     pub landed_while_busy: u64,
+}
+
+/// Frame-start lateness (`kui_frame::FrameStart`): clock sample minus the
+/// instant the frame was planned to start, for an iteration whose wait
+/// blocked and that produced it. Retry deadlines, registration waits and
+/// frames an event started are not in it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameStartSection {
+    /// Started by the timed wake at L(k): minus the deadline.
+    pub latch: LatenessSummarySection,
+    /// Started by the slot's tick: minus the tick's refresh time, the
+    /// link's delivery included (`tick_arrival` says how late by design).
+    pub tick: LatenessSummarySection,
+    /// Started by the slot's backup deadline when its tick had not come:
+    /// minus the deadline.
+    pub backup: LatenessSummarySection,
 }
 
 /// A link's tick arrival kind (`kui_frame::TickArrival`).

@@ -277,6 +277,16 @@ pub struct WindowTask {
     /// next `Produce` or `Idle` (A9's `WaitedForLatch`).
     #[cfg(feature = "metrics")]
     waited_until: Option<Instant>,
+    /// The planned start the armed deadline waits for: the deadline and
+    /// what the scheduler waits for there. `None` for a retry's deadline,
+    /// a registration's wait or no wait.
+    #[cfg(feature = "metrics")]
+    planned: Option<(Instant, kui_frame::WaitCause)>,
+    /// What this iteration's take found that can start a planned frame:
+    /// the armed deadline it took, fired by the clock sample, and the V(k)
+    /// of a tick it took as a parked wake.
+    #[cfg(feature = "metrics")]
+    took: TookForStart,
 
     /// Devtools requests from the debug socket server, opened by
     /// [`Self::open_devtools`]; `None` until the event loop wires a window
@@ -334,6 +344,20 @@ impl Drop for RegistryShutdownGuard {
 struct LoopSample {
     parked: bool,
     at_sample: WakeReason,
+}
+
+/// What an iteration's take found that can start a planned frame
+/// ([`WindowTask::note_frame_start`]).
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg(feature = "metrics")]
+struct TookForStart {
+    /// The armed deadline, taken by a parked wake that had it by the clock
+    /// sample.
+    deadline: Option<Instant>,
+    /// The V(k) of a tick taken by a parked wake.
+    tick: Option<Instant>,
+    /// The iteration handled window events.
+    events: bool,
 }
 
 impl LoopSample {
@@ -551,6 +575,10 @@ impl WindowTask {
             timings: parts.timings,
             #[cfg(feature = "metrics")]
             waited_until: None,
+            #[cfg(feature = "metrics")]
+            planned: None,
+            #[cfg(feature = "metrics")]
+            took: TookForStart::default(),
             #[cfg(feature = "devtools")]
             devtools_rx: None,
             #[cfg(feature = "devtools")]
@@ -787,8 +815,16 @@ impl WindowTask {
                 self.serve_pending_devtools();
             }
             self.observe_os_activity();
+            #[cfg(feature = "metrics")]
+            {
+                self.took = TookForStart::default();
+            }
             match self.event_rx.try_recv() {
                 Ok(first) => {
+                    #[cfg(feature = "metrics")]
+                    {
+                        self.took.events = true;
+                    }
                     self.step.container.scheduler().resume_reclaim();
                     self.process_event_batch(first, now);
                 }
@@ -803,20 +839,32 @@ impl WindowTask {
             match self.scheduler.step(now) {
                 Decision::Produce(produce) => {
                     #[cfg(feature = "metrics")]
-                    if waited_inside_slot(&produce.info, self.waited_until.take()) {
-                        self.timings
-                            .note_slot_outcome(kui_frame::SlotOutcome::WaitedForLatch);
+                    {
+                        if waited_inside_slot(&produce.info, self.waited_until.take()) {
+                            self.timings
+                                .note_slot_outcome(kui_frame::SlotOutcome::WaitedForLatch);
+                        }
+                        if parked {
+                            self.note_frame_start(now);
+                        }
+                        self.planned = None;
                     }
                     self.produce(&produce, now);
                     continue;
                 }
                 Decision::WaitUntil(at) => {
+                    // H-3: a re-produce owed before `at` wakes the loop too.
+                    let armed = self.retry.due().map_or(at, |due| due.min(at));
                     #[cfg(feature = "metrics")]
                     {
                         self.waited_until = Some(at);
+                        self.planned = (armed == at)
+                            .then(|| self.scheduler.wait_cause(now))
+                            .flatten()
+                            .filter(|cause| *cause != kui_frame::WaitCause::Registration)
+                            .map(|cause| (at, cause));
                     }
-                    // H-3: a re-produce owed before `at` wakes the loop too.
-                    self.arm(self.retry.due().map_or(at, |due| due.min(at)));
+                    self.arm(armed);
                     self.step.container.scheduler().reclaim();
                     if !self.scheduler.wants_link() {
                         self.step.container.scheduler().shrink_idle_capacity(now);
@@ -827,6 +875,7 @@ impl WindowTask {
                     #[cfg(feature = "metrics")]
                     {
                         self.waited_until = None;
+                        self.planned = None;
                     }
                     self.step.container.scheduler().reclaim();
                     match self.retry.due() {
@@ -1010,6 +1059,8 @@ impl WindowTask {
                 self.step.note_deadline_landed_while_busy();
             } else if sample.parked {
                 self.step.note_timed_wake(fired, now);
+                // One that fired after the sample started nothing yet.
+                self.took.deadline = (fired <= now).then_some(fired);
             }
         }
         if reasons.contains(WakeReason::LINK)
@@ -1017,8 +1068,11 @@ impl WindowTask {
         {
             #[cfg(feature = "metrics")]
             if self.link_running {
-                self.step
-                    .note_link_tick(&tick, delivered, sample.tick_taken(), now);
+                let taken = sample.tick_taken();
+                self.step.note_link_tick(&tick, delivered, taken, now);
+                if taken == kui_frame::TickTaken::Parked {
+                    self.took.tick = Some(tick.timestamp);
+                }
             }
             #[cfg(not(feature = "metrics"))]
             let _ = delivered;
@@ -1277,6 +1331,30 @@ impl WindowTask {
         {
             self.demand_pending = true;
         }
+    }
+
+    /// A parked iteration is producing: file the frame's start under what
+    /// started it, when the scheduler had planned it for an instant and
+    /// this wake was that instant's (the armed L(k) or backup deadline, or
+    /// the tick a backup stood in for). Retry deadlines, registration
+    /// waits and frames an event started are not filed.
+    #[cfg(feature = "metrics")]
+    fn note_frame_start(&mut self, now: Instant) {
+        use kui_frame::{FrameStart, WaitCause};
+        let took = self.took;
+        let Some((at, cause)) = self.planned else {
+            return;
+        };
+        if took.events {
+            return;
+        }
+        let start = match (took.deadline, took.tick, cause) {
+            (Some(fired), _, WaitCause::Latch) if fired == at => (FrameStart::Latch, at),
+            (Some(fired), _, WaitCause::Backup) if fired == at => (FrameStart::Backup, at),
+            (None, Some(timestamp), WaitCause::Backup) => (FrameStart::Tick, timestamp),
+            _ => return,
+        };
+        self.step.note_frame_start(start.0, start.1, now);
     }
 
     /// Link-slot wake note (`metrics`).

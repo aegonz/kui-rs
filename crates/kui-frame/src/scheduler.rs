@@ -259,6 +259,18 @@ pub struct Produce {
     pub budget: Duration,
 }
 
+/// What a [`Decision::WaitUntil`] waits for ([`FrameScheduler::wait_cause`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitCause {
+    /// L(k), the latch point of the slot it waits in.
+    Latch,
+    /// The next slot's start plus the entry delay: the backup for a tick
+    /// that has not come.
+    Backup,
+    /// A registration's own `ControlFlow::WaitUntil` deadline.
+    Registration,
+}
+
 /// What the host does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -722,7 +734,37 @@ impl FrameScheduler {
             })
     }
 
-    fn due_in(&self, slot: Slot, current: bool) -> Option<Instant> {
+    /// What the `WaitUntil` that [`Self::step`] returned at `now` waits
+    /// for, read before anything else changes the scheduler: L(k), the
+    /// next slot's start (a backup for its tick), or a registration's own
+    /// deadline. `None` when that step did not wait. It repeats the
+    /// step's choice of slot; the host asks only to file its wakes, so
+    /// the step's own path is unchanged.
+    pub fn wait_cause(&mut self, now: Instant) -> Option<WaitCause> {
+        if self.activity.occluded || !self.has_pending() {
+            return None;
+        }
+        let current = self.current_slot(now);
+        let free = !self.is_consumed(current.index);
+        let slot = if free { current } else { current.next() };
+        let due = self.due_in(slot, free)?;
+        if free && due <= now {
+            return None;
+        }
+        let (start, latch) = self.start_and_latch(slot, free);
+        Some(if due == start {
+            WaitCause::Backup
+        } else if due == latch {
+            WaitCause::Latch
+        } else {
+            WaitCause::Registration
+        })
+    }
+
+    /// When `slot` may start (its V(k), or for a slot not yet current its
+    /// V(k) plus the entry delay) and its latch point L(k), never before
+    /// that start.
+    fn start_and_latch(&self, slot: Slot, current: bool) -> (Instant, Instant) {
         let start = if current {
             slot.begin
         } else {
@@ -735,6 +777,11 @@ impl FrameScheduler {
             latch_reserve(self.config.latch_reserve),
         )
         .max(start);
+        (start, latch)
+    }
+
+    fn due_in(&self, slot: Slot, current: bool) -> Option<Instant> {
+        let (start, latch) = self.start_and_latch(slot, current);
         let fast = self.pointer_events_before(slot.index) >= FAST_POINTER_EVENTS;
         let late_latch = fast && self.input_rule == InputRule::LateLatch;
         let mut due: Option<Instant> = None;
