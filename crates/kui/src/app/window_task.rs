@@ -54,7 +54,6 @@ use kui_frame::{
     ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, LATCH_RESERVE, Lane,
     LinkSink, Produce, SchedulerConfig, SchedulerEvent, TickArrival, VsyncSource,
 };
-use winit::window::Window;
 
 use wgpu::PresentMode;
 
@@ -71,7 +70,8 @@ use crate::text::{DefaultFontFamily, TextMeasurer};
 use crate::view_host::ViewContainer;
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
-use super::frame_step::{FramePublisher, FrameStep, FrameStepParts, StepOutcome, WindowHost};
+use super::frame_step::{FramePublisher, FrameStep, FrameStepParts, StepOutcome};
+use super::host_calls::HostCallCell;
 use super::render_thread::{RenderThread, RenderTimings};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_activity::os_flags_after;
@@ -85,8 +85,9 @@ pub struct WindowTaskConfig {
     pub id: WindowId,
     /// The app-facing session id.
     pub session_id: WindowSessionId,
-    /// Window handle for cursor updates.
-    pub window: Arc<Window>,
+    /// The window's host-call cell: the frame step writes cursor,
+    /// pointer-grab and IME calls into it, and the host makes them.
+    pub host_calls: Arc<HostCallCell>,
     /// GPU surface (created on main thread, ownership transferred).
     pub surface: WindowSurface,
     /// View container with the view factory.
@@ -148,9 +149,8 @@ const fn new_window_first_frame_on_visible(macos: bool) -> bool {
 /// winit window and the GPU surface, so the `testing` harness can supply its
 /// own host, presenter, clock and link.
 pub(crate) struct WindowTaskParts {
-    pub id: WindowId,
     pub session_id: WindowSessionId,
-    pub host: Arc<dyn WindowHost>,
+    pub host_calls: Arc<HostCallCell>,
     pub render_thread: RenderThread,
     pub available_present_modes: Vec<PresentMode>,
     pub container: ViewContainer,
@@ -394,7 +394,7 @@ impl WindowTask {
         let WindowTaskConfig {
             id,
             session_id,
-            window,
+            host_calls,
             surface,
             mut container,
             event_rx,
@@ -441,9 +441,8 @@ impl WindowTask {
         let link = Box::new(LinkThread::global().register(vsync, sink));
         #[cfg_attr(not(feature = "devtools"), allow(unused_mut))]
         let mut task = Self::from_parts(WindowTaskParts {
-            id,
             session_id,
-            host: window,
+            host_calls,
             render_thread,
             available_present_modes,
             container,
@@ -493,9 +492,8 @@ impl WindowTask {
         }
         let registry_shutdown = RegistryShutdownGuard(Arc::clone(parts.container.scheduler()));
         let mut step = FrameStep::new(FrameStepParts {
-            id: parts.id,
             session_id: parts.session_id,
-            host: parts.host,
+            host_calls: parts.host_calls,
             publisher: FramePublisher::Render(parts.render_thread),
             container: parts.container,
             command_tx: parts.command_tx,
@@ -1892,9 +1890,8 @@ mod tests {
             let render_thread =
                 RenderThread::spawn_with(NoPresenter, id, Arc::clone(&wake), render_timings);
             let task = WindowTask::from_parts(WindowTaskParts {
-                id,
                 session_id,
-                host: Arc::new(NoHost),
+                host_calls: HostCallCell::counting(id).0,
                 render_thread,
                 available_present_modes: vec![PresentMode::Fifo],
                 container,
@@ -1958,23 +1955,6 @@ mod tests {
 
     impl crate::event::wake_queue::HostWaker for NoWaker {
         fn wake(&self) -> Result<(), crate::event::wake_queue::HostClosed> {
-            Ok(())
-        }
-    }
-
-    struct NoHost;
-
-    impl WindowHost for NoHost {
-        fn set_cursor(&self, _icon: winit::window::CursorIcon) {}
-
-        fn set_cursor_visible(&self, _visible: bool) {}
-
-        fn set_ime_allowed(&self, _allowed: bool) {}
-
-        fn set_cursor_grab(
-            &self,
-            _mode: winit::window::CursorGrabMode,
-        ) -> Result<(), winit::error::ExternalError> {
             Ok(())
         }
     }

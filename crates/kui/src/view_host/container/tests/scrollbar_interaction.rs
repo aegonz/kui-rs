@@ -1684,7 +1684,7 @@ fn scrollbar_drag_runs_through_pointer_session() {
 /// Session start must request an OS pointer grab so winit keeps
 /// delivering motion past the window edge. End of session must release
 /// the grab. The flags are surfaced through `InteractionState` and
-/// drained by `FrameStep::apply_pointer_grab_if_changed` in production.
+/// drained by `FrameStep::apply_host_calls` in production.
 #[test]
 fn scrollbar_drag_requests_os_pointer_grab() {
     let (handle, tx) = test_runtime_and_channel();

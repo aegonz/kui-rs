@@ -77,20 +77,20 @@ use kui::app::testing::{
 use kui::app::wake::{WakeReason, WakeSlot};
 use kui::component::{
     AnyView, BuildContext, DirtyFlags, Element, Empty, EventTimestamp, InputEvent,
-    InteractionModifiers, LayoutCtx, LayoutModifiers, RectView, VStack, View, VisualModifiers,
-    ZStack,
+    InteractionModifiers, LayoutCtx, LayoutModifiers, RectView, TextField, VStack, View,
+    VisualModifiers, ZStack,
 };
 use kui::composites::{Button, PulseOpacity, Spinner};
 use kui::event::{WindowEvent, WindowGeometry};
 use kui::graphics::GpuCostSample;
-use kui::input::{Modifiers, MouseButton};
+use kui::input::{CursorStyle, Modifiers, MouseButton};
 use kui::interaction::ElementId;
 use kui::layout::{BoxConstraints, Rect, Size};
 use kui::render::RenderContext;
 use kui::scheduler::{FrameRegistration, SchedulerBinding};
 use kui::state::Observable;
 use kui::view_host::ViewFactory;
-use kui::{Reactive, ReactiveContext};
+use kui::{DynView, Reactive, ReactiveContext};
 use kui_frame::link_thread::{LinkControl, LinkThread};
 use kui_frame::{
     Activity, Clock, ControlFlow, DeadlineGrid, FrameKind, LATCH_RESERVE, Lane, LinkSink, LinkTick,
@@ -571,6 +571,151 @@ fn a_pointer_in_a_quiet_slot_renders_at_once() {
     assert_eq!(
         frame.at, at,
         "a free slot renders in the same iteration, before any tick"
+    );
+    run.harness.shutdown();
+}
+
+/// The loop hands cursor changes to the host through the window's
+/// host-call cell and never waits for the host. The harness is a host that
+/// takes nothing until the test does: a change wakes it once, the changes
+/// after it wait in the cell while the loop keeps producing, the take gets
+/// the newest, and the first change after the take wakes it again.
+#[test]
+fn a_cursor_change_wakes_the_host_once_until_it_takes_the_calls() {
+    let mut run = Manual::start(Box::new(|| {
+        Box::new(
+            RectView::new()
+                .size(120.0, 40.0)
+                .cursor(CursorStyle::Pointer),
+        ) as Box<dyn AnyView>
+    }));
+    run.steps(40);
+    let first = run.harness.take_host_calls();
+    assert_eq!(
+        first.ime_allowed,
+        Some(false),
+        "the first frame tells the host that IME is off: {first:?}"
+    );
+    let woken = run.harness.host_call_wakes();
+    assert_eq!(woken, 1, "the first frame's calls woke the host once");
+
+    let moved = |run: &Manual, x: f32, tick: u64| {
+        let at = run.now();
+        WindowEvent::Input(InputEvent::MouseMoved {
+            x,
+            y: 20.0,
+            timestamp: EventTimestamp {
+                instant: at,
+                received: at,
+                tick,
+            },
+        })
+    };
+    let into_rect = moved(&run, 20.0, 1);
+    run.send(into_rect);
+    run.steps(16);
+    assert_eq!(
+        run.harness.host_call_wakes(),
+        woken + 1,
+        "entering the rect changed the cursor"
+    );
+    let produced = run.harness.probe().frames.len();
+    let out_of_rect = moved(&run, 300.0, 2);
+    run.send(out_of_rect);
+    run.steps(16);
+    assert!(
+        run.harness.probe().frames.len() > produced,
+        "the loop produces while the host has taken nothing"
+    );
+    assert_eq!(
+        run.harness.host_call_wakes(),
+        woken + 1,
+        "a change before the host's take owes no wake"
+    );
+    assert_eq!(
+        run.harness.take_host_calls().cursor,
+        Some(CursorStyle::Default.to_winit()),
+        "the take gets the newest cursor"
+    );
+
+    let back = moved(&run, 20.0, 3);
+    run.send(back);
+    run.steps(16);
+    assert_eq!(
+        run.harness.host_call_wakes(),
+        woken + 2,
+        "a change after the take wakes the host again"
+    );
+    assert_eq!(
+        run.harness.take_host_calls().cursor,
+        Some(CursorStyle::Pointer.to_winit())
+    );
+    run.harness.shutdown();
+}
+
+/// A focused text field hands the host IME and its caret's area. The area
+/// follows the caret, and an unchanged IME state is not sent again.
+#[test]
+fn a_focused_text_field_hands_the_host_ime_and_its_caret_area() {
+    let mut run = Manual::start(Box::new(|| {
+        Box::new(Reactive::scope(|ctx: &mut ReactiveContext<'_>| {
+            DynView::new({
+                let value = ctx.state(0, String::new);
+                Box::new(TextField::new(value).placeholder("Name"))
+            })
+        })) as Box<dyn AnyView>
+    }));
+    run.steps(40);
+    let first = run.harness.take_host_calls();
+    assert_eq!(first.ime_allowed, Some(false), "{first:?}");
+    assert_eq!(first.ime_area, None, "no text input is focused");
+
+    let stamp = |run: &Manual, tick: u64| {
+        let at = run.now();
+        EventTimestamp {
+            instant: at,
+            received: at,
+            tick,
+        }
+    };
+    let focus = WindowEvent::Input(InputEvent::WindowFocusGained {
+        timestamp: stamp(&run, 1),
+    });
+    run.send(focus);
+    let click = WindowEvent::Input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 50.0,
+        y: 20.0,
+        modifiers: Modifiers::default(),
+        timestamp: stamp(&run, 2),
+    });
+    run.send(click);
+    run.steps(16);
+    let focused = run.harness.take_host_calls();
+    assert_eq!(
+        focused.ime_allowed,
+        Some(true),
+        "a focused text field allows IME: {focused:?}"
+    );
+    let before = focused.ime_area.expect("and hands the host its caret");
+    assert_eq!(before.width, 1, "the caret is one logical pixel wide");
+
+    let commit = WindowEvent::Input(InputEvent::ImeCommit {
+        text: "abc".to_owned(),
+        timestamp: stamp(&run, 3),
+    });
+    run.send(commit);
+    run.steps(16);
+    let typed = run.harness.take_host_calls();
+    assert_eq!(
+        typed.ime_allowed, None,
+        "IME stays allowed, and is not sent again"
+    );
+    let after = typed.ime_area.expect("the caret moved");
+    assert!(
+        after.x > before.x,
+        "the area follows the caret: {before:?}, then {after:?}"
     );
     run.harness.shutdown();
 }

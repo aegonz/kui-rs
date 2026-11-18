@@ -25,76 +25,24 @@ use kui_frame::{
     ActivityState, Clock, FrameDemand, FrameKind, LATCH_RESERVE, Lane, Produce, StageBudgets,
 };
 use wgpu::PresentMode;
-use winit::window::{CursorGrabMode, CursorIcon, Window};
+use winit::window::CursorGrabMode;
 
 use crate::damage::FullDamageReason;
 use crate::event::wake_queue::HostSendError;
 use crate::event::{AppCommand, AppCommandTx, WindowGeometry};
 use crate::frame::{DeferredWork, WorkBudget};
-use crate::layout::Size;
+use crate::layout::{Rect, Size};
 use crate::render::PendingWindowGeometry;
 use crate::scene::SceneId;
 use crate::view_host::ViewContainer;
-use crate::window::{WindowId, WindowSessionId};
+use crate::window::WindowSessionId;
 
 #[cfg(feature = "testing")]
 use super::frame_mailbox::FrameMailbox;
+use super::host_calls::{HostCallCell, HostCalls, ImeArea};
 use super::render_thread::RenderThread;
 #[cfg(feature = "testing")]
 use crate::render::FrameSnapshot;
-
-/// The winit calls a frame step makes.
-///
-/// winit 0.30 runs each off-main call synchronously on the main thread
-/// (`MainThreadBound::get_on_main`), and that wait counts in the frame's UI
-/// time, so every call site is deduplicated and profiled
-/// (`kui::host_dispatch`).
-pub trait WindowHost: Send + Sync {
-    /// `Window::set_cursor`.
-    fn set_cursor(&self, icon: CursorIcon);
-    /// `Window::set_cursor_visible`.
-    fn set_cursor_visible(&self, visible: bool);
-    /// `Window::set_ime_allowed`.
-    fn set_ime_allowed(&self, allowed: bool);
-    /// `Window::set_cursor_grab`.
-    fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError>;
-}
-
-impl WindowHost for Window {
-    fn set_cursor(&self, icon: CursorIcon) {
-        Self::set_cursor(self, icon);
-    }
-
-    fn set_cursor_visible(&self, visible: bool) {
-        Self::set_cursor_visible(self, visible);
-    }
-
-    fn set_ime_allowed(&self, allowed: bool) {
-        Self::set_ime_allowed(self, allowed);
-    }
-
-    fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
-        Self::set_cursor_grab(self, mode)
-    }
-}
-
-/// The winit calls of a window that has none (`testing`): the headless
-/// step and `LoopHarness` use it.
-#[cfg(feature = "testing")]
-pub(crate) struct NullHost;
-
-#[cfg(feature = "testing")]
-impl WindowHost for NullHost {
-    fn set_cursor(&self, _icon: CursorIcon) {}
-
-    fn set_cursor_visible(&self, _visible: bool) {}
-
-    fn set_ime_allowed(&self, _allowed: bool) {}
-
-    fn set_cursor_grab(&self, _mode: CursorGrabMode) -> Result<(), winit::error::ExternalError> {
-        Ok(())
-    }
-}
 
 /// Where a step publishes its frames (test-spine map D1 (a)).
 ///
@@ -248,12 +196,11 @@ pub enum StepOutcome {
 /// publisher and the command sender are crate-internal, so the fields are
 /// `pub(crate)`.
 pub struct FrameStepParts {
-    /// The window's id.
-    pub(crate) id: WindowId,
     /// The app-facing session id.
     pub(crate) session_id: WindowSessionId,
-    /// The winit calls (production: the window itself).
-    pub(crate) host: Arc<dyn WindowHost>,
+    /// The window's host-call cell; the host takes what the step writes
+    /// into it.
+    pub(crate) host_calls: Arc<HostCallCell>,
     /// Where frames go: the render thread, or a headless capture.
     pub(crate) publisher: FramePublisher,
     /// The window's view container.
@@ -272,10 +219,10 @@ pub struct FrameStepParts {
 
 /// One production step of a window. See the module docs.
 pub struct FrameStep {
-    id: WindowId,
     pub(super) session_id: WindowSessionId,
-    /// The winit calls; each one is a synchronous main-thread dispatch.
-    pub(super) host: Arc<dyn WindowHost>,
+    /// Cursor, pointer-grab and IME calls for the host. A write never
+    /// waits for the main thread.
+    host_calls: Arc<HostCallCell>,
     /// Where frames go. In production, the producer handle to the render
     /// thread, which owns the GPU surface, swap chain, renderer and damage
     /// state: the UI thread never touches the surface.
@@ -313,9 +260,13 @@ pub struct FrameStep {
     /// The native period the link reported when the host last read the
     /// window's display (S-05); `None` before the first tick.
     reported_native_period: Option<Duration>,
-    /// The IME state last applied, so redundant `set_ime_allowed` calls are
-    /// skipped. `None` until the first poll.
+    /// The IME-allowed state last handed to the host, so an unchanged one is
+    /// not sent again. `None` until the first poll.
     ime_allowed_applied: Option<bool>,
+    /// The IME area last handed to the host, so a caret that has not moved
+    /// by a whole logical pixel is not sent again. Cleared when IME is
+    /// switched, so a field focused again gets its area again.
+    ime_area_sent: Option<ImeArea>,
     /// Monotonic per-window frame counter, stamped onto each snapshot.
     pub(super) frame_id: u64,
     /// The running step's work deadline on the loop's clock (FW1'); `None`
@@ -363,9 +314,8 @@ impl FrameStep {
         // FW1': layout and rebuild read the work budget on the loop's clock.
         container.set_work_clock(Arc::clone(&parts.clock));
         Self {
-            id: parts.id,
             session_id: parts.session_id,
-            host: parts.host,
+            host_calls: parts.host_calls,
             publisher: parts.publisher,
             container,
             command_tx: parts.command_tx,
@@ -384,6 +334,7 @@ impl FrameStep {
             last_reported_active_scene_id: None,
             reported_native_period: None,
             ime_allowed_applied: None,
+            ime_area_sent: None,
             frame_id: 0,
             work_deadline: None,
             deferred: Vec::new(),
@@ -668,73 +619,70 @@ impl FrameStep {
         );
     }
 
-    /// Apply cursor style, visibility, pointer grab and IME state when they
-    /// changed. Deduplicated: each winit call is a synchronous main-thread
-    /// dispatch.
-    pub(crate) fn apply_cursor_if_changed(&mut self) {
+    /// Hand the host the cursor, visibility, pointer-grab and IME-allowed
+    /// changes since the last call. Each is state, so only the newest value
+    /// matters: they go into the window's host-call cell, which wakes the
+    /// host once until it takes them. Nothing here waits on the main
+    /// thread, and nothing is written when nothing changed.
+    pub(crate) fn apply_host_calls(&mut self) {
+        let mut calls = HostCalls::default();
         let interaction_state = self.container.interaction_state_mut();
         if interaction_state.cursor_changed() {
-            let cursor_style = interaction_state.current_cursor();
-            {
-                profiling::scope!("kui::host_dispatch");
-                self.host.set_cursor(cursor_style.to_winit());
-            }
+            calls.cursor = Some(interaction_state.current_cursor().to_winit());
             interaction_state.acknowledge_cursor_change();
         }
         if interaction_state.cursor_visibility_changed() {
-            let visible = interaction_state.is_cursor_visible();
-            {
-                profiling::scope!("kui::host_dispatch");
-                self.host.set_cursor_visible(visible);
-            }
+            calls.cursor_visible = Some(interaction_state.is_cursor_visible());
             interaction_state.acknowledge_cursor_visibility_change();
         }
-        self.apply_pointer_grab_if_changed();
-        self.apply_ime_if_changed();
-    }
-
-    /// Mirror the focused element's text-input interest into the OS IME
-    /// state (audit C-004). Enabled exactly while a text input is focused:
-    /// without it the platform never delivers `Ime::*` events, and leaving
-    /// it on globally swallows plain keystrokes into composition on some
-    /// layouts.
-    fn apply_ime_if_changed(&mut self) {
-        let desired = self.container.focused_element_accepts_text_input();
-        if self.ime_allowed_applied != Some(desired) {
-            profiling::scope!("kui::host_dispatch");
-            self.host.set_ime_allowed(desired);
-            self.ime_allowed_applied = Some(desired);
+        if interaction_state.pointer_grab_changed() {
+            let grab = interaction_state.is_pointer_grab_active();
+            interaction_state.acknowledge_pointer_grab_change();
+            // `Confined` on Windows and X11; skipped on macOS (AppKit tracks
+            // drags past the edge, and its only mode, `Locked`, freezes the
+            // cursor mid-drag) and Wayland (only the wrong-semantics
+            // `Locked` exists). The host logs a grab that fails; dispatch
+            // never waits on it.
+            if Self::platform_supports_confined_grab() {
+                calls.grab = Some(if grab {
+                    CursorGrabMode::Confined
+                } else {
+                    CursorGrabMode::None
+                });
+            }
+        }
+        // Mirror the focused element's text-input interest into the OS IME
+        // state (audit C-004): enabled exactly while a text input is
+        // focused. Without it the platform never delivers `Ime::*` events,
+        // and leaving it on globally swallows plain keystrokes into
+        // composition on some layouts.
+        let ime_allowed = self.container.focused_element_accepts_text_input();
+        if self.ime_allowed_applied != Some(ime_allowed) {
+            calls.ime_allowed = Some(ime_allowed);
+            self.ime_allowed_applied = Some(ime_allowed);
+            self.ime_area_sent = None;
+        }
+        if !calls.is_empty() {
+            profiling::scope!("kui::host_calls");
+            self.host_calls.write(calls);
         }
     }
 
-    /// Apply the OS-level pointer grab when it changed: `Confined` on
-    /// Windows and X11, skipped on macOS (AppKit tracks drags past the edge,
-    /// and its only mode, `Locked`, freezes the cursor mid-drag) and Wayland
-    /// (only the wrong-semantics `Locked` exists). Failures are logged and
-    /// never block dispatch.
-    fn apply_pointer_grab_if_changed(&mut self) {
-        let interaction_state = self.container.interaction_state_mut();
-        if !interaction_state.pointer_grab_changed() {
+    /// After layout: hand the host the focused text input's caret when it
+    /// moved by a whole logical pixel, while IME is allowed, so the OS
+    /// input method opens its candidate window at the caret. The caret is
+    /// a layout product, so input alone does not send it.
+    fn send_ime_area(&mut self) {
+        if self.ime_allowed_applied != Some(true) {
             return;
         }
-        let grab = interaction_state.is_pointer_grab_active();
-        interaction_state.acknowledge_pointer_grab_change();
-        if !Self::platform_supports_confined_grab() {
-            return;
-        }
-        let mode = if grab {
-            CursorGrabMode::Confined
-        } else {
-            CursorGrabMode::None
-        };
-        profiling::scope!("kui::host_dispatch");
-        if let Err(err) = self.host.set_cursor_grab(mode) {
-            tracing::warn!(
-                ?err,
-                grab,
-                window_id = ?self.id,
-                "set_cursor_grab failed; drag continues inside window only"
-            );
+        let caret = self.container.focused_ime_cursor_area();
+        if let Some(area) = ime_area_to_send(&mut self.ime_area_sent, caret) {
+            profiling::scope!("kui::host_calls");
+            self.host_calls.write(HostCalls {
+                ime_area: Some(area),
+                ..HostCalls::default()
+            });
         }
     }
 
@@ -759,10 +707,11 @@ impl FrameStep {
         Some(pending)
     }
 
-    /// Rebuild → layout → cursor, focus and scene sync. Returns whether the
-    /// tree or an overlay changed (the accessibility gate's input) and the
-    /// instants after rebuild and after layout. Accessibility is built
-    /// after publish ([`Self::emit_accessibility`], FW1').
+    /// Rebuild → layout → host calls, IME area and scene sync. Returns
+    /// whether the tree or an overlay changed (the accessibility gate's
+    /// input) and the instants after rebuild and after layout.
+    /// Accessibility is built after publish ([`Self::emit_accessibility`],
+    /// FW1').
     fn rebuild_and_layout(&mut self) -> (bool, Instant, Instant) {
         let tree_or_overlay_changed = {
             profiling::scope!("kui::rebuild");
@@ -774,9 +723,11 @@ impl FrameStep {
             self.container.layout();
         }
         // `rebuild()` refreshes cursor-only state and `layout()` refreshes
-        // after path or layout changes: apply the pending OS update here,
-        // without resolving the cursor a second time.
-        self.apply_cursor_if_changed();
+        // after path or layout changes: hand the host the pending OS calls
+        // here, without resolving the cursor a second time, then the caret
+        // that layout placed.
+        self.apply_host_calls();
+        self.send_ime_area();
         self.sync_active_scene_state();
         let after_layout = Instant::now();
         (tree_or_overlay_changed, after_rebuild, after_layout)
@@ -889,10 +840,12 @@ impl FrameStep {
         self.pending_full_damage = Some(reason);
     }
 
-    /// Scene and cursor sync after an input event.
+    /// Scene sync and host calls after an input event. The IME area waits
+    /// for the frame's layout: a key moves the caret's index at once, but
+    /// its rectangle is right only after layout.
     pub(crate) fn sync_after_input(&mut self) {
         self.sync_active_scene_state();
-        self.apply_cursor_if_changed();
+        self.apply_host_calls();
     }
 
     /// Defer `work` to a later frame and re-arm demand now (FW1', ADR-047
@@ -914,8 +867,9 @@ impl FrameStep {
 #[cfg(feature = "testing")]
 impl FrameStep {
     /// A step for a window with no render thread, no winit window and no
-    /// main thread: frames publish into a [`CaptureSink`], winit calls go
-    /// to a null host, and main-thread commands fail as `Closed`, which the
+    /// main thread: frames publish into a [`CaptureSink`], host calls wait
+    /// in a cell nobody but [`Self::take_host_calls`] takes, and main-thread
+    /// commands fail as `Closed`, which the
     /// step reads as a host that reads nothing. `period` seeds the window's
     /// FrameTimings (`metrics`). [`HeadlessLoop`](super::testing::HeadlessLoop)
     /// drives it under the window's scheduler.
@@ -926,6 +880,7 @@ impl FrameStep {
         period: Duration,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let id = crate::window::WindowId::next();
         let session_id = WindowSessionId::next();
         // The receiver rides the dropped tuple: every command send fails.
         let crate::event::ControlChannelsTx { command_tx, .. } =
@@ -944,9 +899,8 @@ impl FrameStep {
             CaptureSink::default()
         };
         Self::new(FrameStepParts {
-            id: WindowId::next(),
             session_id,
-            host: Arc::new(NullHost),
+            host_calls: HostCallCell::counting(id).0,
             publisher: FramePublisher::Capture(sink),
             container,
             command_tx,
@@ -964,6 +918,12 @@ impl FrameStep {
             FramePublisher::Capture(sink) => Some(sink),
             FramePublisher::Render(_) => None,
         }
+    }
+
+    /// Take the host calls the step wrote since the last take, as the host
+    /// does: re-arm the cell, then take.
+    pub fn take_host_calls(&self) -> HostCalls {
+        self.host_calls.take()
     }
 
     /// The lanes the last [`Self::run`] fired, also for a clean step.
@@ -1009,6 +969,19 @@ pub(super) const fn full_damage_to_ride(
     staged: Option<FullDamageReason>,
 ) -> Option<FullDamageReason> {
     if has_pending_geometry { None } else { staged }
+}
+
+/// The IME area to send for `caret`, the focused text input's caret in
+/// window logical coordinates: its whole-pixel area when that differs from
+/// `sent`, the area last sent, which it then becomes. `None` when there is
+/// no caret, or its area was sent already.
+fn ime_area_to_send(sent: &mut Option<ImeArea>, caret: Option<Rect>) -> Option<ImeArea> {
+    let area = ImeArea::from_rect(caret?);
+    if *sent == Some(area) {
+        return None;
+    }
+    *sent = Some(area);
+    Some(area)
 }
 
 /// A step's work budget (FW1'): u(T) of the frame's native period as the
@@ -1924,6 +1897,42 @@ mod tests {
     }
 
     #[test]
+    fn the_ime_area_is_sent_when_the_caret_moves_by_a_whole_logical_pixel() {
+        let caret = |x: f32| Some(Rect::from_xywh(x, 10.0, 1.0, 17.0));
+        let mut sent = None;
+        assert_eq!(
+            ime_area_to_send(&mut sent, caret(20.2)),
+            Some(ImeArea {
+                x: 20,
+                y: 10,
+                width: 1,
+                height: 17,
+            }),
+            "the first area is sent"
+        );
+        assert_eq!(
+            ime_area_to_send(&mut sent, caret(20.4)),
+            None,
+            "a sub-pixel move keeps the area"
+        );
+        assert_eq!(
+            ime_area_to_send(&mut sent, caret(21.0)).map(|area| area.x),
+            Some(21),
+            "a whole-pixel move is sent"
+        );
+        assert_eq!(
+            ime_area_to_send(&mut sent, None),
+            None,
+            "no caret, nothing to send"
+        );
+        assert_eq!(
+            sent.map(|area| area.x),
+            Some(21),
+            "and the area last sent is kept"
+        );
+    }
+
+    #[test]
     fn confined_grab_is_skipped_on_macos() {
         assert_eq!(
             FrameStep::platform_supports_confined_grab(),
@@ -2095,5 +2104,461 @@ mod tests {
             assert_eq!(runs.note_step(&[DeferredWork::Accessibility]), 0);
         }
         assert_eq!(runs.stalled(), 0);
+    }
+}
+
+/// The host calls a step makes reach the host only through the window's
+/// host-call cell: the UI thread never makes one itself, so it never waits
+/// on the main thread.
+#[cfg(all(test, feature = "testing"))]
+mod host_call_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc;
+
+    use kui_frame::{Decision, FrameKind, ManualClock, TickArrival};
+    use parking_lot::{Condvar, Mutex};
+    use winit::window::CursorIcon;
+
+    use super::super::host_calls::{HostCallSink, HostCallTarget, make_host_calls};
+    use super::super::wake::WakeSlot;
+    use super::super::window_task::window_scheduler;
+    use super::*;
+    use crate::component::{
+        AnyView, EventTimestamp, InputEvent, InteractionModifiers, RectView, TextField,
+    };
+    use crate::input::{CursorStyle, MouseButton};
+    use crate::window::WindowId;
+    use crate::{DynView, Reactive, ReactiveContext};
+
+    const PERIOD: Duration = Duration::from_nanos(8_333_333);
+
+    /// A headless step on a manual clock, its first frame produced.
+    struct Rig {
+        step: FrameStep,
+        clock: Arc<ManualClock>,
+        first: Produce,
+        start: Instant,
+        slots: u32,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Rig {
+        fn new(view: fn() -> Box<dyn AnyView>, cell: Arc<HostCallCell>) -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("test runtime");
+            let container =
+                ViewContainer::new(Box::new(view), runtime.handle().clone(), WakeSlot::new());
+            let start = Instant::now();
+            let clock = Arc::new(ManualClock::new(start));
+            let mut step = FrameStep::headless(
+                container,
+                Size::new(800.0, 600.0),
+                PERIOD,
+                Arc::clone(&clock) as Arc<dyn Clock>,
+            );
+            step.host_calls = cell;
+            let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+            let Decision::Produce(first) = scheduler.step(start) else {
+                panic!("the window's scheduler asks for the first frame on its first step");
+            };
+            assert!(matches!(
+                step.run(&first, start),
+                StepOutcome::Published { .. }
+            ));
+            Self {
+                step,
+                clock,
+                first,
+                start,
+                slots: 0,
+                _runtime: runtime,
+            }
+        }
+
+        /// Produce the next slot's frame, as a paint lane request forces it.
+        fn frame(&mut self) -> StepOutcome {
+            self.slots += 1;
+            let at = self.start + PERIOD * self.slots;
+            self.clock.set(at);
+            let mut produce = self.first;
+            produce.info.kind = FrameKind::Content;
+            produce.info.begin = at;
+            produce.info.now = at;
+            produce.info.target = at + PERIOD;
+            produce.info.deadline = at + PERIOD - kui_frame::LATCH_RESERVE;
+            self.step.request(Lane::Paint);
+            self.step.run(&produce, at)
+        }
+
+        /// One input event and the host sync after it, as the window task
+        /// handles one.
+        fn input(&mut self, event: InputEvent) {
+            self.step.container.handle_input(event);
+            self.step.sync_after_input();
+        }
+    }
+
+    fn moved(x: f32, y: f32) -> InputEvent {
+        InputEvent::MouseMoved {
+            x,
+            y,
+            timestamp: EventTimestamp::now(),
+        }
+    }
+
+    fn click(x: f32, y: f32) -> InputEvent {
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+            x,
+            y,
+            modifiers: crate::input::Modifiers::default(),
+            timestamp: EventTimestamp::now(),
+        }
+    }
+
+    fn pointer_rect() -> Box<dyn AnyView> {
+        Box::new(
+            RectView::new()
+                .size(120.0, 40.0)
+                .cursor(CursorStyle::Pointer),
+        )
+    }
+
+    fn text_field() -> Box<dyn AnyView> {
+        Box::new(Reactive::scope(|ctx: &mut ReactiveContext<'_>| {
+            DynView::new({
+                let value = ctx.state(0, String::new);
+                Box::new(TextField::new(value).placeholder("Name"))
+            })
+        }))
+    }
+
+    /// Focus the rig's text field with a click; the frame after it lays the
+    /// caret out.
+    fn focus_the_field(rig: &mut Rig) {
+        rig.input(InputEvent::WindowFocusGained {
+            timestamp: EventTimestamp::now(),
+        });
+        rig.input(click(50.0, 20.0));
+        rig.frame();
+    }
+
+    /// Counts the calls made on it; each would be a synchronous main-thread
+    /// dispatch if the UI thread made it.
+    #[derive(Default)]
+    struct CountingTarget(AtomicU32);
+
+    impl CountingTarget {
+        fn take(&self) -> u32 {
+            self.0.swap(0, Ordering::Relaxed)
+        }
+
+        fn note(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl HostCallTarget for CountingTarget {
+        fn set_cursor(&self, _icon: CursorIcon) {
+            self.note();
+        }
+
+        fn set_cursor_visible(&self, _visible: bool) {
+            self.note();
+        }
+
+        fn set_cursor_grab(
+            &self,
+            _mode: CursorGrabMode,
+        ) -> Result<(), winit::error::ExternalError> {
+            self.note();
+            Ok(())
+        }
+
+        fn set_ime_allowed(&self, _allowed: bool) {
+            self.note();
+        }
+
+        fn set_ime_cursor_area(&self, _area: ImeArea) {
+            self.note();
+        }
+    }
+
+    /// A main thread stuck inside a winit call (AppKit busy): every call
+    /// made on it waits until the test releases it.
+    #[derive(Default)]
+    struct BusyTarget {
+        released: Mutex<bool>,
+        changed: Condvar,
+        entered: AtomicU32,
+    }
+
+    impl BusyTarget {
+        fn wait(&self) {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let mut released = self.released.lock();
+            while !*released {
+                self.changed.wait(&mut released);
+            }
+        }
+
+        fn release(&self) {
+            *self.released.lock() = true;
+            self.changed.notify_all();
+        }
+    }
+
+    impl HostCallTarget for BusyTarget {
+        fn set_cursor(&self, _icon: CursorIcon) {
+            self.wait();
+        }
+
+        fn set_cursor_visible(&self, _visible: bool) {
+            self.wait();
+        }
+
+        fn set_cursor_grab(
+            &self,
+            _mode: CursorGrabMode,
+        ) -> Result<(), winit::error::ExternalError> {
+            self.wait();
+            Ok(())
+        }
+
+        fn set_ime_allowed(&self, _allowed: bool) {
+            self.wait();
+        }
+
+        fn set_ime_cursor_area(&self, _area: ImeArea) {
+            self.wait();
+        }
+    }
+
+    /// Wakes a host on another thread through a channel.
+    struct ChannelSink(Mutex<mpsc::Sender<()>>);
+
+    impl HostCallSink for ChannelSink {
+        fn queue(&self, _id: WindowId) {
+            let _ = self.0.lock().send(());
+        }
+    }
+
+    /// The host is stuck inside the first call the window's first frame
+    /// handed it, and the window keeps producing: a pointer move that
+    /// changes the cursor and the frames after it complete, and the newest
+    /// cursor waits in the cell. Today's synchronous call would wait for
+    /// the host here.
+    #[test]
+    fn host_calls_never_block_the_window_task() {
+        let target = Arc::new(BusyTarget::default());
+        let (wake_tx, woken) = mpsc::channel();
+        let cell = Arc::new(HostCallCell::new(
+            WindowId::next(),
+            Arc::new(ChannelSink(Mutex::new(wake_tx))),
+        ));
+        // The host holds the cell weakly: the cell owns the wake sender, so
+        // the host's loop ends once the window and the test drop the cell.
+        let host = {
+            let (cell, target) = (Arc::downgrade(&cell), Arc::clone(&target));
+            std::thread::spawn(move || {
+                while woken.recv().is_ok() {
+                    if let Some(cell) = cell.upgrade() {
+                        make_host_calls(cell.take(), &*target, WindowId::next());
+                    }
+                }
+            })
+        };
+        let (done_tx, done) = mpsc::channel();
+        let ui = {
+            let cell = Arc::clone(&cell);
+            std::thread::spawn(move || {
+                let mut rig = Rig::new(pointer_rect, cell);
+                rig.input(moved(20.0, 20.0));
+                let published =
+                    (0..3).all(|_| matches!(rig.frame(), StepOutcome::Published { .. }));
+                let _ = done_tx.send(published);
+                rig
+            })
+        };
+        let produced = done.recv_timeout(Duration::from_secs(2));
+        let entered = target.entered.load(Ordering::SeqCst);
+        // The host is still stuck: take as its next turn would.
+        let waiting = cell.take();
+        target.release();
+        let rig = ui.join().expect("the window's thread ends");
+        assert_eq!(
+            produced,
+            Ok(true),
+            "the window produces while the main thread is busy"
+        );
+        assert_eq!(entered, 1, "the host was inside the first frame's call");
+        assert_eq!(
+            waiting.cursor,
+            Some(CursorStyle::Pointer.to_winit()),
+            "the cursor written meanwhile waits in the cell, for the host's next take"
+        );
+        drop(rig);
+        drop(cell);
+        host.join().expect("the host ends with its sink");
+    }
+
+    /// What one pointer move over a control that changes the cursor, and
+    /// one frame step, cost the UI thread in host calls: none made on its
+    /// own thread, so no synchronous main-thread dispatch. The calls are
+    /// made when the host takes them.
+    #[test]
+    fn a_pointer_move_and_a_frame_step_make_no_synchronous_host_call() {
+        let (cell, sink) = HostCallCell::counting(WindowId::next());
+        let target = CountingTarget::default();
+        let mut rig = Rig::new(pointer_rect, Arc::clone(&cell));
+        let first = target.take();
+        let first_wakes = sink.wakes();
+        make_host_calls(cell.take(), &target, WindowId::next());
+        let first_made = target.take();
+
+        rig.input(moved(20.0, 20.0));
+        let pointer = target.take();
+        let pointer_wakes = sink.wakes() - first_wakes;
+        make_host_calls(cell.take(), &target, WindowId::next());
+        let pointer_made = target.take();
+
+        rig.frame();
+        let frame = target.take();
+        let frame_wakes = sink.wakes() - first_wakes - pointer_wakes;
+        println!(
+            "first frame step: {first} synchronous dispatches, {first_wakes} host wake, \
+             {first_made} call made by the host"
+        );
+        println!(
+            "pointer move into the Pointer-cursor rect: {pointer} synchronous dispatches, \
+             {pointer_wakes} host wake, {pointer_made} call made by the host"
+        );
+        println!(
+            "frame step after that move: {frame} synchronous dispatches, {frame_wakes} host wakes"
+        );
+        assert_eq!(
+            (first, pointer, frame),
+            (0, 0, 0),
+            "the UI thread makes no host call itself"
+        );
+        assert_eq!(
+            (first_made, pointer_made),
+            (1, 1),
+            "the host makes IME-allowed, then the cursor"
+        );
+        assert_eq!((first_wakes, pointer_wakes, frame_wakes), (1, 1, 0));
+    }
+
+    /// A click that focuses a text field hands the host IME-allowed before
+    /// the window task reads its next event: the call is in the cell and
+    /// the host woken when the click's host sync returns, with no frame in
+    /// between. A host that takes the owed calls before it handles a window
+    /// event (as `AppHandler::window_event` does) so switches IME on before
+    /// it forwards a keystroke that followed the click.
+    #[test]
+    fn ime_allowed_arrives_before_a_keystroke_that_follows_a_click() {
+        let (cell, sink) = HostCallCell::counting(WindowId::next());
+        let mut rig = Rig::new(text_field, Arc::clone(&cell));
+        assert_eq!(cell.take().ime_allowed, Some(false), "IME starts off");
+        let wakes = sink.wakes();
+
+        rig.input(InputEvent::WindowFocusGained {
+            timestamp: EventTimestamp::now(),
+        });
+        rig.input(click(50.0, 20.0));
+        assert_eq!(sink.wakes(), wakes + 1, "the click woke the host");
+
+        // The host's next window event is the keystroke: it makes the owed
+        // calls first.
+        let before_the_key = cell
+            .take_if_queued()
+            .expect("the click's calls are owed before any frame runs");
+        assert_eq!(
+            before_the_key.ime_allowed,
+            Some(true),
+            "IME is on before the keystroke is forwarded: {before_the_key:?}"
+        );
+        assert!(
+            cell.take().is_empty(),
+            "the click's own wake, delivered later, finds nothing"
+        );
+    }
+
+    /// A focused text field hands the host its caret after layout, after
+    /// IME-allowed, and again only when the caret moves.
+    #[test]
+    fn the_caret_area_is_sent_after_layout_when_it_moves() {
+        let (cell, _sink) = HostCallCell::counting(WindowId::next());
+        let mut rig = Rig::new(text_field, Arc::clone(&cell));
+        let _ = cell.take();
+        rig.input(InputEvent::WindowFocusGained {
+            timestamp: EventTimestamp::now(),
+        });
+        rig.input(click(50.0, 20.0));
+        let clicked = cell.take();
+        assert_eq!(clicked.ime_allowed, Some(true), "{clicked:?}");
+        assert_eq!(
+            clicked.ime_area, None,
+            "input sends no area: the caret is placed by the frame's layout"
+        );
+        rig.frame();
+        let focused = cell.take();
+        let before = focused
+            .ime_area
+            .expect("the frame after focus hands the caret");
+        assert_eq!(before.width, 1, "the caret is one logical pixel wide");
+
+        rig.frame();
+        assert!(cell.take().is_empty(), "an unmoved caret is not sent again");
+
+        rig.input(InputEvent::ImeCommit {
+            text: "abc".to_owned(),
+            timestamp: EventTimestamp::now(),
+        });
+        rig.frame();
+        let typed = cell.take();
+        assert_eq!(
+            typed.ime_allowed, None,
+            "IME stays allowed and is not sent again"
+        );
+        let after = typed.ime_area.expect("the caret moved");
+        assert!(
+            after.x > before.x && after.y == before.y,
+            "the area follows the caret: {before:?}, then {after:?}"
+        );
+    }
+
+    /// A frame in which nothing about the cursor or the caret changed sends
+    /// nothing and allocates nothing for it, while a text field is focused
+    /// (the costliest case: the IME state and the caret are read).
+    #[test]
+    fn a_frame_in_which_nothing_changed_sends_nothing_and_allocates_nothing() {
+        let (cell, sink) = HostCallCell::counting(WindowId::next());
+        let mut rig = Rig::new(text_field, Arc::clone(&cell));
+        focus_the_field(&mut rig);
+        rig.input(moved(52.0, 20.0));
+        rig.frame();
+        let _ = cell.take();
+        let wakes = sink.wakes();
+
+        for _ in 0..8 {
+            assert!(matches!(rig.frame(), StepOutcome::Published { .. }));
+        }
+        assert_eq!(sink.wakes(), wakes, "eight unchanged frames wake no host");
+        assert!(cell.take().is_empty(), "and write nothing");
+
+        rig.step.apply_host_calls();
+        rig.step.send_ime_area();
+        let before = crate::alloc_counter::thread_snapshot();
+        rig.step.apply_host_calls();
+        rig.step.send_ime_area();
+        let allocated = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert!(
+            allocated.is_zero(),
+            "the host sync of an unchanged frame allocates nothing: {allocated:?}"
+        );
+        assert_eq!(sink.wakes(), wakes);
     }
 }

@@ -1,10 +1,11 @@
 //! Testing harness for a window's frame loop (KUI v2 V1 T0; `testing`).
 //!
 //! [`LoopHarness`] runs a real `WindowTask` (its `FrameStep`, `WakeSlot`,
-//! `FrameScheduler` and event channel) with no winit window and no GPU. A
-//! null host takes the winit calls, and a counting presenter stands in for
-//! the compositor on a real render thread. The loop runs on a UI thread of
-//! its own, as production's does, inside a two-worker runtime it enters.
+//! `FrameScheduler` and event channel) with no winit window and no GPU. Its
+//! host calls wait in the window's host-call cell until a test takes them,
+//! and a counting presenter stands in for the compositor on a real render
+//! thread. The loop runs on a UI thread of its own, as production's does,
+//! inside a two-worker runtime it enters.
 //! Each present the presenter counts returns a present-return instant, as
 //! the compositor's does, so the render thread reports presented feedback
 //! and a render cost the way production does. The caller supplies the
@@ -40,13 +41,14 @@ use crate::scheduler::SchedulerBinding;
 use crate::view_host::{ViewContainer, ViewFactory};
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
-use super::frame_step::NullHost;
+use super::host_calls::{CountingSink, HostCallCell};
 use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{NEW_WINDOW_FIRST_FRAME_ON_VISIBLE, WindowTask, WindowTaskParts};
 
 pub use super::headless::{HeadlessConfig, HeadlessLink, HeadlessLoop};
+pub use super::host_calls::{HostCalls, ImeArea};
 
 /// One step the loop produced (published or clean).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +237,8 @@ struct Sent {
 /// ended by then fails the test.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A running window frame loop with a null host and a counting presenter.
+/// A running window frame loop with a counting presenter. Its host calls
+/// wait in the harness until a test takes them ([`Self::take_host_calls`]).
 pub struct LoopHarness {
     /// The runtime the loop's UI thread enters. It drops with the fields,
     /// after `Drop` joined the thread.
@@ -245,6 +248,11 @@ pub struct LoopHarness {
     session_id: WindowSessionId,
     wake: Arc<WakeSlot>,
     scheduler: Arc<SchedulerBinding>,
+    /// The window's host-call cell. The harness is its host and takes only
+    /// when a test asks.
+    host_calls: Arc<HostCallCell>,
+    /// Counts the wakes the cell sent its host.
+    host_call_sink: Arc<CountingSink>,
     probe: Arc<LoopProbe>,
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
     transient_skips: Arc<AtomicU32>,
@@ -319,6 +327,7 @@ impl LoopHarness {
         let occluded_skips = Arc::new(AtomicU32::new(0));
         let present_gate = Arc::new(PresentGate::default());
         let id = WindowId::next();
+        let (host_calls, host_call_sink) = HostCallCell::counting(id);
         let session_id = WindowSessionId::next();
         #[cfg(feature = "metrics")]
         let timings = Arc::new(crate::metrics::WindowTimings::new(
@@ -346,9 +355,8 @@ impl LoopHarness {
         let probe = Arc::new(LoopProbe::default());
         let os_activity = Arc::new(OsActivityCell::default());
         let mut task = WindowTask::from_parts(WindowTaskParts {
-            id,
             session_id,
-            host: Arc::new(NullHost),
+            host_calls: Arc::clone(&host_calls),
             render_thread,
             available_present_modes: vec![wgpu::PresentMode::Fifo],
             container,
@@ -388,6 +396,8 @@ impl LoopHarness {
             session_id,
             wake: config.wake,
             scheduler,
+            host_calls,
+            host_call_sink,
             probe,
             presented,
             transient_skips,
@@ -492,6 +502,20 @@ impl LoopHarness {
     /// (`kui::metrics::window_timings`) while the loop runs.
     pub const fn session_id(&self) -> WindowSessionId {
         self.session_id
+    }
+
+    /// The wakes the window's host-call cell sent its host: one per
+    /// clean-to-dirty edge. The harness never takes on its own, so after a
+    /// change this stays put until [`Self::take_host_calls`].
+    pub fn host_call_wakes(&self) -> u32 {
+        self.host_call_sink.wakes()
+    }
+
+    /// Take the host calls the loop wrote since the last take, as the host
+    /// does: re-arm the cell, then take. The next change wakes the
+    /// harness's host again.
+    pub fn take_host_calls(&self) -> HostCalls {
+        self.host_calls.take()
     }
 
     /// Skip the next `count` presents transiently, as a lost or outdated

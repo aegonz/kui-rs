@@ -13,6 +13,7 @@ use winit::window::Window;
 
 use super::WindowId;
 use crate::accessibility::AccessKitWinitAdapter;
+use crate::app::host_calls::HostCallCell;
 use crate::event::WindowEventTx;
 use crate::window::{DisplayInfo, PresentCaps};
 
@@ -30,10 +31,11 @@ use crate::window::{DisplayInfo, PresentCaps};
 /// ┌─────────────────────────┐        ┌─────────────────────────────────┐
 /// │ WindowEntry             │        │ WindowTask                      │
 /// │ ├── window: Arc<Window> │        │ ├── container: ViewContainer    │
-/// │ └── event_tx ───────────────────►│ ├── event_rx                    │
-/// │     (fire & forget)     │        │ └── render thread handle        │
-/// └─────────────────────────┘        │     (surface and renderer live  │
-///                                    │      on the render thread)      │
+/// │ ├── event_tx ───────────────────►│ ├── event_rx                    │
+/// │ │   (fire & forget)     │        │ ├── host_calls (writes)         │
+/// │ └── host_calls ◄─────────────────│ └── render thread handle        │
+/// │     (taken, then made)  │        │     (surface and renderer live  │
+/// └─────────────────────────┘        │      on the render thread)      │
 ///                                    └─────────────────────────────────┘
 /// ```
 pub(crate) struct WindowEntry {
@@ -48,6 +50,11 @@ pub(crate) struct WindowEntry {
     /// close), the loop's `try_recv` reports the disconnect and the loop
     /// ends.
     pub event_tx: WindowEventTx,
+
+    /// This window's host-call cell: its UI thread writes cursor,
+    /// pointer-grab and IME calls into it and wakes the host with
+    /// `HostWake::HostCalls`; the host takes and makes them.
+    pub host_calls: Arc<HostCallCell>,
 
     /// AccessKit platform adapter for this window.
     pub accessibility_adapter: AccessKitWinitAdapter,
@@ -118,11 +125,13 @@ impl WindowManager {
     /// * `id` - The kui `WindowId` for this window
     /// * `window` - The winit window handle (wrapped in `Arc`)
     /// * `event_tx` - The sender for this window's event channel
+    /// * `host_calls` - The window's host-call cell, shared with its UI thread
     pub fn insert(
         &mut self,
         id: WindowId,
         window: Arc<Window>,
         event_tx: WindowEventTx,
+        host_calls: Arc<HostCallCell>,
         accessibility_adapter: AccessKitWinitAdapter,
     ) {
         let winit_id = window.id();
@@ -131,6 +140,7 @@ impl WindowManager {
             WindowEntry {
                 window,
                 event_tx,
+                host_calls,
                 accessibility_adapter,
                 last_display_info: RefCell::new(None),
                 last_frame_interval: Cell::new(None),

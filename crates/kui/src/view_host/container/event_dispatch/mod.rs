@@ -921,8 +921,8 @@ impl ViewContainer {
         let pointer_gesture_outcome = self.cancel_active_pointer_gesture(cursor, timestamp);
         self.clear_wheel_continuation();
         // While a pointer session is active the OS cursor is
-        // confined to the window (see `apply_pointer_grab_if_changed`
-        // in `app::window_task`). Any `MouseLeft` that races
+        // confined to the window (see `FrameStep::apply_host_calls`
+        // in `app::frame_step`). Any `MouseLeft` that races
         // through the channel right after session start would
         // otherwise tear down hover + gesture state mid-drag.
         if self.has_active_session() {
