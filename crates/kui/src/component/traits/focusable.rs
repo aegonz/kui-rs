@@ -158,6 +158,28 @@ pub trait Focusable: Send + 'static {
     /// [`Self::accepts_text_input`] is `true`; the default, `None`, sends
     /// no area. Called after layout on every produced frame while the
     /// element is focused, so it must not allocate.
+    ///
+    /// Edge cases, as `TextField` answers and the window reports:
+    ///
+    /// - With a selection, the area is the caret end (the end that moves
+    ///   with the keys), not the selection.
+    /// - During composition, it follows the composition's own cursor
+    ///   inside the preedit text (`TextField::render_caret_index`), which
+    ///   is where the caret is drawn.
+    /// - A field scrolled out of its clipping viewport still reports its
+    ///   area, outside the viewport: the window adds the cached child
+    ///   bounds along the focus path (scroll offsets included) and clips
+    ///   nothing.
+    /// - A render-only transform above the field (`.offset`, `.scale` and
+    ///   the like on `TransformEffect`) is not applied: the area is where
+    ///   layout placed the field.
+    /// - The window finds the focused element once for the IME switch and
+    ///   the area (`ViewContainer::focused_text_input`). When the cached
+    ///   focus path no longer leads to the focused element (a tree change
+    ///   before layout re-validates it), the tree is searched, so the IME
+    ///   switch still follows the element; the area is then not reported,
+    ///   since the cached positions along the path are stale, and the next
+    ///   layout reports it again.
     #[inline]
     fn ime_cursor_area(&self, _size: Size) -> Option<Rect> {
         None
