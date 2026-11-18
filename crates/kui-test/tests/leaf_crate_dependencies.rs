@@ -1,0 +1,139 @@
+//! Leaf-crate dependency gate.
+//!
+//! `kui-text` and `kui-types` sit below `kui` and are shared by the crates
+//! built beside it, so neither may pull in the framework, the renderer or
+//! a window. This test reads `cargo metadata`'s resolved graph (all
+//! features, every target platform) and fails when the normal-dependency
+//! closure of either crate reaches `kui`, `kui-frame`, `wgpu` (or any
+//! `wgpu-*` crate), `winit` or any `objc2*` crate. `kui-types` may also
+//! depend on no other KUI crate. Dev- and build-dependencies are not
+//! followed: they never reach a consumer's binary.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+/// The leaf crates this gate guards.
+const LEAVES: &[&str] = &["kui-text", "kui-types"];
+
+#[test]
+fn leaf_crates_reach_no_framework_renderer_or_window_crate() {
+    let metadata = cargo_metadata();
+    let names = package_names(&metadata);
+    let graph = normal_edges(&metadata);
+    let mut offenders = Vec::new();
+    for leaf in LEAVES {
+        let id = names
+            .iter()
+            .find_map(|(id, name)| (name == leaf).then_some(id.as_str()))
+            .unwrap_or_else(|| panic!("cargo metadata lists no package `{leaf}`"));
+        let closure = closure(&graph, id);
+        assert!(
+            !closure.is_empty(),
+            "`{leaf}` has no normal dependencies in the resolved graph; \
+             the gate would check nothing"
+        );
+        for dependency in closure {
+            let name = names[dependency].as_str();
+            if forbidden(leaf, name) {
+                offenders.push(format!("{leaf} -> {name}"));
+            }
+        }
+    }
+    offenders.sort();
+    offenders.dedup();
+    assert!(
+        offenders.is_empty(),
+        "leaf crates reach crates they must never depend on (normal dependencies, \
+         transitively):\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Whether `leaf` may not depend on `name`, directly or transitively.
+fn forbidden(leaf: &str, name: &str) -> bool {
+    let banned = matches!(name, "kui" | "kui-frame" | "winit" | "wgpu")
+        || name.starts_with("wgpu-")
+        || name.starts_with("objc2");
+    // kui-types is the bottom of the KUI stack.
+    banned || (leaf == "kui-types" && name.starts_with("kui"))
+}
+
+fn cargo_metadata() -> Value {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--all-features",
+            "--offline",
+        ])
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON")
+}
+
+/// Package id to package name.
+fn package_names(metadata: &Value) -> HashMap<String, String> {
+    metadata["packages"]
+        .as_array()
+        .expect("metadata has packages")
+        .iter()
+        .map(|package| {
+            (
+                package["id"].as_str().expect("package id").to_owned(),
+                package["name"].as_str().expect("package name").to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Package id to the ids it depends on as a normal dependency, on any
+/// target platform.
+fn normal_edges(metadata: &Value) -> HashMap<String, Vec<String>> {
+    metadata["resolve"]["nodes"]
+        .as_array()
+        .expect("metadata has a resolve graph")
+        .iter()
+        .map(|node| {
+            let deps = node["deps"]
+                .as_array()
+                .expect("node deps")
+                .iter()
+                .filter(|dep| {
+                    dep["dep_kinds"]
+                        .as_array()
+                        .expect("dep kinds")
+                        .iter()
+                        .any(|kind| kind["kind"].is_null())
+                })
+                .map(|dep| dep["pkg"].as_str().expect("dep pkg").to_owned())
+                .collect();
+            (node["id"].as_str().expect("node id").to_owned(), deps)
+        })
+        .collect()
+}
+
+/// Every package `root` reaches through normal dependencies, `root`
+/// itself excluded.
+fn closure<'a>(graph: &'a HashMap<String, Vec<String>>, root: &str) -> BTreeSet<&'a String> {
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<&String> = graph[root].iter().collect();
+    while let Some(id) = stack.pop() {
+        if seen.insert(id) {
+            stack.extend(graph[id].iter());
+        }
+    }
+    seen
+}
