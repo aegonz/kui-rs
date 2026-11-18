@@ -20,6 +20,10 @@ pub const OPAQUE: u32 = 1 << 4;
 pub const COMMON_RESERVED: u32 = 0b1110_0000;
 /// Every common bit.
 pub const COMMON_MASK: u32 = 0xFF;
+/// The common bits paint code may set directly through a record's
+/// `with_common_flags`. The literal-colour bits are set only together with
+/// their colour word, and the reserved bits only by this crate.
+pub const SETTABLE: u32 = SNAP | PIXEL_FIXED | OPAQUE;
 /// The first bit that belongs to the kind.
 pub const KIND_SHIFT: u32 = 8;
 
@@ -46,3 +50,43 @@ pub const LINE_DASH_MASK: u32 = 0xFF << LINE_DASH_SHIFT;
 pub const SPRITE_RGBA: u32 = 1 << 8;
 /// Sprite: set for linear filtering, clear for nearest.
 pub const SPRITE_LINEAR: u32 = 1 << 9;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_bits_are_disjoint_and_kind_ranges_start_at_bit_8() {
+        let common = [SNAP, PIXEL_FIXED, LIT0, LIT1, OPAQUE, COMMON_RESERVED];
+        let mut seen = 0;
+        for bits in common {
+            assert_eq!(seen & bits, 0, "{bits:#x} overlaps another common bit");
+            seen |= bits;
+        }
+        assert_eq!(
+            seen, COMMON_MASK,
+            "the common bits and the reserved ones fill bits 0-7"
+        );
+        assert_eq!(SETTABLE & (LIT0 | LIT1 | COMMON_RESERVED), 0);
+        // Each kind's own fields are disjoint from each other and from the
+        // common byte.
+        let kinds: [&[u32]; 3] = [
+            &[QUAD_VARIANT_MASK],
+            &[LINE_CAP_MASK, LINE_DASH_MASK],
+            &[SPRITE_RGBA, SPRITE_LINEAR],
+        ];
+        for fields in kinds {
+            let mut kind = 0;
+            for &field in fields {
+                assert_eq!(field & COMMON_MASK, 0, "{field:#x} is in the common byte");
+                assert_eq!(
+                    kind & field,
+                    0,
+                    "{field:#x} overlaps another field of its kind"
+                );
+                kind |= field;
+            }
+            assert_eq!(kind >> KIND_SHIFT << KIND_SHIFT, kind);
+        }
+    }
+}

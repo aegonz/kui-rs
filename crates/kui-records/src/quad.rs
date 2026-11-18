@@ -1,6 +1,8 @@
 //! The quad record: a rounded rect with a fill and an optional inset
 //! border, or a blurred shadow box.
 
+use std::mem::offset_of;
+
 use bytemuck::{Pod, Zeroable};
 use kui_types::{CornerRadii, Rect};
 
@@ -11,7 +13,7 @@ use crate::{f16, flags};
 ///
 /// | Offset | Field | Meaning |
 /// |---|---|---|
-/// | 0 | `rect` | x0, y0, x1, y1 in the segment's local units |
+/// | 0 | `rect` | x0, y0, x1, y1 in the local units of the record's row |
 /// | 16 | `radii` | four f16 corner radii: `[0]` = tl, tr; `[1]` = br, bl (low half first) |
 /// | 24 | `fill` | colour word 0 |
 /// | 28 | `border` | colour word 1 |
@@ -19,27 +21,41 @@ use crate::{f16, flags};
 /// | 36 | `aux` | rect: 0. Shadow: sigma and spread as two f16 (sigma low) |
 /// | 40 | `row` | resolved-row index |
 /// | 44 | `flags` | common bits; bits 8-9 the [`QuadVariant`] |
+///
+/// The colour words and the flags are private: they change only through
+/// the constructors and setters, which keep each `LITn` flag in step with
+/// its word and never set a reserved bit.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct QuadRec {
-    /// x0, y0, x1, y1 in the segment's local units.
+    /// x0, y0, x1, y1 in the local units of the record's row.
     pub rect: [f32; 4],
     /// The corner radii as f16: tl and tr in word 0, br and bl in word 1,
     /// the first of each pair in the low half.
     pub radii: [u32; 2],
-    /// The fill colour (colour word 0).
-    pub fill: Paint32,
-    /// The border colour (colour word 1).
-    pub border: Paint32,
-    /// The border width; 0 is no border.
+    pub(crate) fill: Paint32,
+    pub(crate) border: Paint32,
+    /// The border width; 0 is no border. The border is inset, so it never
+    /// grows the quad's footprint.
     pub border_w: f32,
     /// Rect variant: 0. Shadow variant: sigma (low) and spread as f16.
     pub aux: u32,
     /// The resolved-row index.
     pub row: u32,
-    /// Common bits and the variant.
-    pub flags: u32,
+    pub(crate) flags: u32,
 }
+
+const _: () = {
+    assert!(size_of::<QuadRec>() == 48);
+    assert!(offset_of!(QuadRec, rect) == 0);
+    assert!(offset_of!(QuadRec, radii) == 16);
+    assert!(offset_of!(QuadRec, fill) == 24);
+    assert!(offset_of!(QuadRec, border) == 28);
+    assert!(offset_of!(QuadRec, border_w) == 32);
+    assert!(offset_of!(QuadRec, aux) == 36);
+    assert!(offset_of!(QuadRec, row) == 40);
+    assert!(offset_of!(QuadRec, flags) == 44);
+};
 
 /// What a quad draws, in its flag bits 8-9. Values 2 and 3 are reserved.
 #[repr(u32)]
@@ -80,7 +96,8 @@ impl QuadRec {
         )
     }
 
-    /// A shadow box over `rect`, blurred by `sigma` and grown by `spread`.
+    /// A shadow box over `rect`, blurred by `sigma` and grown by `spread`
+    /// (local units, or device px under `PIXEL_FIXED`).
     pub const fn shadow(rect: [f32; 4], color: Paint, sigma: f32, spread: f32, row: u32) -> Self {
         let mut quad = Self::new(rect, color, row);
         quad.aux = f16::pack2(sigma, spread);
@@ -105,6 +122,13 @@ impl QuadRec {
         ])
     }
 
+    /// The same quad filled with `color`.
+    pub const fn with_fill(mut self, color: Paint) -> Self {
+        self.fill = color.word();
+        self.flags = color.apply_flag(self.flags, 0);
+        self
+    }
+
     /// The same quad with an inset border of `width` in `color`.
     pub const fn with_border(mut self, color: Paint, width: f32) -> Self {
         self.border = color.word();
@@ -113,11 +137,36 @@ impl QuadRec {
         self
     }
 
-    /// The same quad with the common `bits` added (for example
-    /// [`flags::SNAP`]); only bits 0-7 are taken.
+    /// The same quad with the common `bits` added; only
+    /// [`flags::SETTABLE`] bits are taken.
     pub const fn with_common_flags(mut self, bits: u32) -> Self {
-        self.flags |= bits & flags::COMMON_MASK;
+        self.flags |= bits & flags::SETTABLE;
         self
+    }
+
+    /// The fill's colour word.
+    pub const fn fill(&self) -> Paint32 {
+        self.fill
+    }
+
+    /// The border's colour word.
+    pub const fn border(&self) -> Paint32 {
+        self.border
+    }
+
+    /// The flags word.
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// The fill as paint chose it (`None` for a malformed palette word).
+    pub const fn fill_paint(&self) -> Option<Paint> {
+        self.fill.decode(self.flags & flags::LIT0 != 0)
+    }
+
+    /// The border as paint chose it (`None` for a malformed palette word).
+    pub const fn border_paint(&self) -> Option<Paint> {
+        self.border.decode(self.flags & flags::LIT1 != 0)
     }
 
     /// The corner radii as f32: tl, tr, br, bl.
@@ -149,16 +198,33 @@ mod tests {
             .with_border(Paint::Literal(Color::RED), 2.0)
             .with_radii([1.0, 2.0, 3.0, 4.0])
             .with_common_flags(flags::SNAP | 0xF00);
-        assert_eq!(quad.fill.decode(false), Some(Paint::slot(9)));
-        assert_eq!(quad.border.decode(true), Some(Paint::Literal(Color::RED)));
+        assert_eq!(quad.fill_paint(), Some(Paint::slot(9)));
+        assert_eq!(quad.border_paint(), Some(Paint::Literal(Color::RED)));
         assert_eq!(
-            quad.flags,
+            quad.flags(),
             flags::LIT1 | flags::SNAP,
             "kind bits are not taken"
         );
         assert_eq!(quad.radii_f32(), [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(quad.variant(), Some(QuadVariant::Rect));
         assert_eq!(quad.row, 4);
+        let refilled = quad.with_fill(Paint::Literal(Color::BLUE));
+        assert_eq!(refilled.fill_paint(), Some(Paint::Literal(Color::BLUE)));
+        assert_eq!(refilled.with_fill(Paint::slot(2)).flags() & flags::LIT0, 0);
+    }
+
+    #[test]
+    fn common_flags_cannot_set_literal_or_reserved_bits() {
+        let quad = QuadRec::new([0.0; 4], Paint::slot(9), 0)
+            .with_common_flags(flags::LIT0 | flags::LIT1 | flags::COMMON_RESERVED);
+        assert_eq!(
+            quad.flags(),
+            0,
+            "a palette word cannot be turned into a literal"
+        );
+        assert_eq!(quad.fill_paint(), Some(Paint::slot(9)));
+        let all = quad.with_common_flags(u32::MAX).flags();
+        assert_eq!(all, flags::SETTABLE);
     }
 
     #[test]

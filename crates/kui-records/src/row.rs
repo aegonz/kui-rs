@@ -10,6 +10,8 @@
 //! `x' = a·x + c·y + tx`, `y' = b·x + d·y + ty`, which is WGSL's
 //! `mat3x2<f32>` times `vec3(x, y, 1.0)`.
 
+use std::mem::offset_of;
+
 use bytemuck::{Pod, Zeroable};
 
 /// A local row's `parent` when it has none.
@@ -36,8 +38,11 @@ pub enum RowKind {
     Anchor = 5,
 }
 
-/// A local property row, 64 bytes, as the app thread writes it. It crosses
-/// in the delta and is read on the CPU by the drawing thread's resolve.
+/// A local property row, 64 bytes, as the app thread writes it.
+///
+/// It crosses in the delta and is read on the CPU by the drawing thread's
+/// resolve; no shader reads it, so it has no WGSL declaration. Its
+/// alignment is 8, which makes a [`crate::RowWrite`] 72 bytes.
 ///
 /// | Offset | Field | Meaning |
 /// |---|---|---|
@@ -151,23 +156,48 @@ impl RowResolved {
         }
     }
 
-    /// The identity row: no transform, opacity 1, no clip, an unbounded
-    /// clip box.
-    pub const IDENTITY: Self = Self::new(
-        IDENTITY,
-        1.0,
-        RowLocal::NO_CLIP,
-        [
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-            f32::INFINITY,
-            f32::INFINITY,
-        ],
-    );
+    /// The clip box of a row with no clip: ±2^24 device pixels on each
+    /// axis. GPU data holds no infinities (shaders may assume none), and
+    /// 2^24 is far past any surface yet exactly representable in f32, so
+    /// `x1 - x0` and products of it stay finite.
+    pub const UNCLIPPED_BOX: [f32; 4] = [-16_777_216.0, -16_777_216.0, 16_777_216.0, 16_777_216.0];
+
+    /// The identity row: no transform, opacity 1, no clip, and
+    /// [`RowResolved::UNCLIPPED_BOX`].
+    pub const IDENTITY: Self = Self::new(IDENTITY, 1.0, RowLocal::NO_CLIP, Self::UNCLIPPED_BOX);
 }
 
 const _: () = {
     assert!(size_of::<RowLocal>() == 64);
     assert!(size_of::<RowResolved>() == 64);
     assert!(align_of::<RowResolved>() == 16);
+    // The fixed first 48 bytes of the resolved row.
+    assert!(offset_of!(RowResolved, affine) == 0);
+    assert!(offset_of!(RowResolved, opacity) == 24);
+    assert!(offset_of!(RowResolved, clip) == 28);
+    assert!(offset_of!(RowResolved, clip_box) == 32);
+    assert!(offset_of!(RowResolved, flags) == 48);
+    assert!(offset_of!(RowLocal, affine) == 8);
+    assert!(offset_of!(RowLocal, params) == 40);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_identity_row_holds_only_finite_values() {
+        let row = RowResolved::IDENTITY;
+        let floats = row
+            .affine
+            .iter()
+            .flatten()
+            .chain(&row.clip_box)
+            .chain([&row.opacity]);
+        for value in floats {
+            assert!(value.is_finite(), "{value}");
+        }
+        let [x0, y0, x1, y1] = row.clip_box;
+        assert!(((x1 - x0) * (y1 - y0)).is_finite());
+    }
+}

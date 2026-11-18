@@ -3,7 +3,9 @@
 //! The numbers are fixed now so that a later kind adds a binding rather
 //! than moving one. Shaders and the renderer both read them from here.
 //! Every storage binding is declared with `min_binding_size` equal to its
-//! element's size.
+//! element's size, and each holds one element type. The same numbers, and
+//! the typed declarations of the bindings whose element types exist, are
+//! in [`crate::wgsl::BINDINGS_WGSL`].
 
 /// The bind group every kind's pipeline uses.
 pub const GROUP: u32 = 0;
@@ -21,8 +23,8 @@ pub const LINES: u32 = 4;
 pub const DASHES: u32 = 5;
 /// The glyph slab ([`crate::GlyphRec`]).
 pub const GLYPHS: u32 = 6;
-/// The sprite and image slab ([`crate::SpriteRec`], [`crate::ImageRec`]).
-pub const SPRITES_IMAGES: u32 = 7;
+/// The sprite slab ([`crate::SpriteRec`]).
+pub const SPRITES: u32 = 7;
 /// The slot table (atlas, sprite and image slots).
 pub const SLOTS: u32 = 8;
 /// Series-draw descriptors ([`crate::SeriesDrawRec`]).
@@ -41,9 +43,12 @@ pub const CLIPS: u32 = 14;
 /// The order ring: `u32` record indices written each frame by the drawing
 /// thread, read by every kind's `vs_ordered` entry point.
 pub const ORDER: u32 = 15;
+/// The image slab ([`crate::ImageRec`]). Images have their own binding
+/// because one storage array holds one element size.
+pub const IMAGES: u32 = 16;
 /// The first texture or sampler binding (mask atlas array, RGBA array,
 /// images, a sampler).
-pub const FIRST_TEXTURE: u32 = 16;
+pub const FIRST_TEXTURE: u32 = 17;
 
 /// The vertex entry point that reads `slab[order[instance_index]]`.
 pub const VS_ORDERED: &str = "vs_ordered";

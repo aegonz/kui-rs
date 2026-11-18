@@ -1,27 +1,78 @@
-//! The Rust layouts against the WGSL declarations, through naga.
+//! The Rust layouts and binding numbers against the WGSL declarations,
+//! through naga.
 //!
 //! A unit test rather than an integration test so it can name the private
-//! reserved fields. naga is a dev-dependency only.
+//! fields. naga is a dev-dependency only.
 
 use std::fmt::Write as _;
 
 use bytemuck::Zeroable;
-use naga::{Expression, Literal, Module, TypeInner, proc::Layouter};
+use naga::{ArraySize, Expression, Literal, Module, ScalarKind, TypeInner, proc::Layouter};
 
+use crate::bindings;
 use crate::flags::*;
-use crate::wgsl::RECORDS_WGSL;
+use crate::wgsl::{PRELUDE_WGSL, RECORDS_WGSL};
 use crate::{
-    EffectRec, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry, QuadRec, RowLocal, RowResolved,
-    SeriesDrawRec, SpriteRec,
+    EffectRec, GlyphRec, ImageRec, LineRec, Paint32, PaletteEntry, QuadRec, RowResolved,
+    SeriesDrawRec, SlotRef, SpriteRec,
 };
 
-/// One Rust struct: its size, alignment, and each field's name, offset and
-/// size in declaration order.
+/// The scalar kind of a member, as WGSL declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    F32,
+    U32,
+}
+
+/// A member's WGSL type: a scalar, a vector, a matrix (columns, rows) or a
+/// fixed array of scalars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Scalar(Kind),
+    Vector(u32, Kind),
+    Matrix(u32, u32, Kind),
+    Array(u32, Kind),
+}
+
+/// The WGSL type each Rust field type must be declared as.
+trait GpuShape {
+    const SHAPE: Shape;
+}
+
+macro_rules! gpu_shape {
+    ($($ty:ty => $shape:expr),* $(,)?) => {
+        $(impl GpuShape for $ty { const SHAPE: Shape = $shape; })*
+    };
+}
+
+gpu_shape! {
+    f32 => Shape::Scalar(Kind::F32),
+    u32 => Shape::Scalar(Kind::U32),
+    Paint32 => Shape::Scalar(Kind::U32),
+    SlotRef => Shape::Scalar(Kind::U32),
+    [f32; 2] => Shape::Vector(2, Kind::F32),
+    [f32; 4] => Shape::Vector(4, Kind::F32),
+    [u32; 2] => Shape::Vector(2, Kind::U32),
+    // Four u16 palette slots, packed two per word.
+    [u16; 4] => Shape::Vector(2, Kind::U32),
+    [[f32; 2]; 3] => Shape::Matrix(3, 2, Kind::F32),
+    [u32; 3] => Shape::Array(3, Kind::U32),
+}
+
+fn shape_of<T: GpuShape>(_: &T) -> Shape {
+    T::SHAPE
+}
+
+/// One member: name, offset, size and type.
+type Member = (&'static str, usize, usize, Shape);
+
+/// One Rust struct: its size, alignment, and each field in declaration
+/// order.
 struct RustLayout {
     name: &'static str,
     size: usize,
     align: usize,
-    members: Vec<(&'static str, usize, usize)>,
+    members: Vec<Member>,
 }
 
 macro_rules! rust_layout {
@@ -35,6 +86,7 @@ macro_rules! rust_layout {
                 stringify!($field),
                 std::mem::offset_of!($ty, $field),
                 size_of_val(&value.$field),
+                shape_of(&value.$field),
             )),*],
         }
     }};
@@ -98,15 +150,6 @@ fn rust_layouts() -> Vec<RustLayout> {
             row,
             flags
         }),
-        rust_layout!(RowLocal {
-            parent,
-            kind,
-            affine,
-            opacity,
-            clip,
-            params,
-            curve
-        }),
         rust_layout!(RowResolved {
             affine,
             opacity,
@@ -147,6 +190,38 @@ fn parse(source: &str) -> Module {
     module
 }
 
+fn kind(scalar: naga::Scalar) -> Option<Kind> {
+    match (scalar.kind, scalar.width) {
+        (ScalarKind::Float, 4) => Some(Kind::F32),
+        (ScalarKind::Uint, 4) => Some(Kind::U32),
+        _ => None,
+    }
+}
+
+/// The member's WGSL type, or `None` for a type no Rust field maps to.
+fn naga_shape(module: &Module, ty: naga::Handle<naga::Type>) -> Option<Shape> {
+    Some(match module.types[ty].inner {
+        TypeInner::Scalar(scalar) => Shape::Scalar(kind(scalar)?),
+        TypeInner::Vector { size, scalar } => Shape::Vector(size as u32, kind(scalar)?),
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => Shape::Matrix(columns as u32, rows as u32, kind(scalar)?),
+        TypeInner::Array {
+            base,
+            size: ArraySize::Constant(n),
+            ..
+        } => {
+            let TypeInner::Scalar(scalar) = module.types[base].inner else {
+                return None;
+            };
+            Shape::Array(n.get(), kind(scalar)?)
+        }
+        _ => return None,
+    })
+}
+
 /// Every difference between the WGSL structs and the Rust layouts.
 fn mismatches(wgsl: &str) -> Vec<String> {
     let layouts = rust_layouts();
@@ -170,26 +245,24 @@ fn mismatches(wgsl: &str) -> Vec<String> {
             continue;
         };
         let layout = layouter[handle];
-        let mut align = layout.alignment.round_up(1) as usize;
-        // naga's IR keeps the offsets and size an `@align` member gives a
-        // struct but not the struct alignment it gives (its layouter takes
-        // the members' type alignments). So a struct whose first member
-        // carries `@align(N)` has alignment N, as WGSL defines it; its
-        // array stride must still equal its size.
-        let first_member_align = format!("struct {name} {{\n    @align({}) ", rust.align);
-        if align < rust.align && wgsl.contains(&first_member_align) {
-            align = rust.align;
-            if layout.to_stride() as usize != rust.size {
-                found.push(format!(
-                    "{name}: array stride {} is not the size",
-                    layout.to_stride()
-                ));
-            }
-        }
-        if (*span as usize, align) != (rust.size, rust.align) {
+        // naga takes a struct's alignment from its members' types and does
+        // not keep the alignment an `@align` member gives it, so the glyph
+        // and series-draw structs read 8 here. What the GPU indexes by is
+        // the array stride, which must equal the Rust size; the Rust
+        // alignment (16, pinned by const asserts) must be a multiple of
+        // naga's.
+        let naga_align = layout.alignment.round_up(1) as usize;
+        if *span as usize != rust.size || layout.to_stride() as usize != rust.size {
             found.push(format!(
-                "{name}: WGSL size {span} align {align}, Rust size {} align {}",
-                rust.size, rust.align
+                "{name}: WGSL size {span} stride {}, Rust size {}",
+                layout.to_stride(),
+                rust.size
+            ));
+        }
+        if rust.align % naga_align != 0 {
+            found.push(format!(
+                "{name}: WGSL align {naga_align}, Rust align {}",
+                rust.align
             ));
         }
         let wgsl_members: Vec<_> = members
@@ -199,6 +272,7 @@ fn mismatches(wgsl: &str) -> Vec<String> {
                     m.name.as_deref().unwrap_or("<unnamed>"),
                     m.offset as usize,
                     layouter[m.ty].size as usize,
+                    naga_shape(&module, m.ty),
                 )
             })
             .collect();
@@ -209,10 +283,12 @@ fn mismatches(wgsl: &str) -> Vec<String> {
                 rust.members.len()
             ));
         }
-        for (wgsl_member, rust_member) in wgsl_members.iter().zip(&rust.members) {
-            if wgsl_member != rust_member {
+        for (wgsl_member, &(field, offset, size, shape)) in wgsl_members.iter().zip(&rust.members) {
+            if *wgsl_member != (field, offset, size, Some(shape)) {
                 found.push(format!(
-                    "{name}: WGSL member (name, offset, size) {wgsl_member:?}, Rust field {rust_member:?}"
+                    "{name}: WGSL member (name, offset, size, type) {wgsl_member:?}, \
+                     Rust field {:?}",
+                    (field, offset, size, shape)
                 ));
             }
         }
@@ -243,7 +319,7 @@ fn rust_fields_tile_each_struct_with_no_gap() {
     // of a list above would show here.
     for layout in rust_layouts() {
         let mut end = 0;
-        for &(field, offset, size) in &layout.members {
+        for &(field, offset, size, _) in &layout.members {
             assert_eq!(
                 offset, end,
                 "{}.{field} does not start where the field before ends",
@@ -277,6 +353,22 @@ fn layout_check_catches_a_swapped_member() {
 }
 
 #[test]
+fn layout_check_catches_a_changed_member_type() {
+    for (from, to) in [
+        ("    border_w: f32,", "    border_w: u32,"),
+        ("    radii: vec2<u32>,", "    radii: vec2<f32>,"),
+    ] {
+        let changed = RECORDS_WGSL.replacen(from, to, 1);
+        assert_ne!(changed, RECORDS_WGSL, "the mutant must change the WGSL");
+        let found = mismatches(&changed);
+        assert!(
+            found.iter().any(|line| line.starts_with("QuadRec:")),
+            "`{to}` against the Rust field went unnoticed: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn wgsl_constants_match_rust() {
     let expected: &[(&str, u32)] = &[
         ("FLAG_SNAP", SNAP),
@@ -294,8 +386,27 @@ fn wgsl_constants_match_rust() {
         ("SPRITE_LINEAR", SPRITE_LINEAR),
         ("PAINT_SLOT_MASK", Paint32::SLOT_MASK),
         ("PAINT_ALPHA_SHIFT", Paint32::ALPHA_SHIFT),
+        ("KUI_GROUP", bindings::GROUP),
+        ("BINDING_GLOBALS", bindings::GLOBALS),
+        ("BINDING_ROWS", bindings::ROWS),
+        ("BINDING_PALETTE", bindings::PALETTE),
+        ("BINDING_QUADS", bindings::QUADS),
+        ("BINDING_LINES", bindings::LINES),
+        ("BINDING_DASHES", bindings::DASHES),
+        ("BINDING_GLYPHS", bindings::GLYPHS),
+        ("BINDING_SPRITES", bindings::SPRITES),
+        ("BINDING_SLOTS", bindings::SLOTS),
+        ("BINDING_SERIES_DRAWS", bindings::SERIES_DRAWS),
+        ("BINDING_SERIES_BARS", bindings::SERIES_BARS),
+        ("BINDING_SERIES_POINTS", bindings::SERIES_POINTS),
+        ("BINDING_SERIES_LOD", bindings::SERIES_LOD),
+        ("BINDING_EFFECT_PARAMS", bindings::EFFECT_PARAMS),
+        ("BINDING_CLIPS", bindings::CLIPS),
+        ("BINDING_ORDER", bindings::ORDER),
+        ("BINDING_IMAGES", bindings::IMAGES),
+        ("BINDING_FIRST_TEXTURE", bindings::FIRST_TEXTURE),
     ];
-    let module = parse(RECORDS_WGSL);
+    let module = parse(PRELUDE_WGSL);
     let mut seen = 0;
     for (_, constant) in module.constants.iter() {
         let name = constant.name.as_deref().unwrap_or("<unnamed>");
@@ -308,4 +419,75 @@ fn wgsl_constants_match_rust() {
         seen += 1;
     }
     assert_eq!(seen, expected.len(), "every Rust constant has a WGSL twin");
+}
+
+#[test]
+fn bindings_match_rust() {
+    let expected: &[(&str, u32, &str)] = &[
+        ("kui_rows", bindings::ROWS, "RowResolved"),
+        ("kui_palette", bindings::PALETTE, "PaletteEntry"),
+        ("kui_quads", bindings::QUADS, "QuadRec"),
+        ("kui_lines", bindings::LINES, "LineRec"),
+        ("kui_glyphs", bindings::GLYPHS, "GlyphRec"),
+        ("kui_sprites", bindings::SPRITES, "SpriteRec"),
+        ("kui_series_draws", bindings::SERIES_DRAWS, "SeriesDrawRec"),
+        ("kui_order", bindings::ORDER, "u32"),
+        ("kui_images", bindings::IMAGES, "ImageRec"),
+    ];
+    let module = parse(PRELUDE_WGSL);
+    let mut seen = 0;
+    for (_, global) in module.global_variables.iter() {
+        let name = global.name.as_deref().unwrap_or("<unnamed>");
+        let binding = global.binding.as_ref().expect("every global is bound");
+        assert_eq!(
+            global.space,
+            naga::AddressSpace::Storage {
+                access: naga::StorageAccess::LOAD
+            }
+        );
+        let TypeInner::Array { base, .. } = module.types[global.ty].inner else {
+            panic!("{name} is not an array");
+        };
+        let element = match &module.types[base] {
+            naga::Type {
+                name: Some(name), ..
+            } => name.clone(),
+            naga::Type {
+                inner: TypeInner::Scalar(s),
+                ..
+            } if kind(*s) == Some(Kind::U32) => "u32".to_owned(),
+            other => panic!("{name}: element type {other:?}"),
+        };
+        let rust = expected.iter().find(|(n, ..)| *n == name);
+        assert_eq!(
+            rust.map(|&(_, b, e)| (bindings::GROUP, b, e)),
+            Some((binding.group, binding.binding, element.as_str())),
+            "WGSL binding {name}"
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, expected.len(), "every declared binding is checked");
+    // No two bindings share a number, the reserved ones included.
+    let mut numbers = [
+        bindings::GLOBALS,
+        bindings::ROWS,
+        bindings::PALETTE,
+        bindings::QUADS,
+        bindings::LINES,
+        bindings::DASHES,
+        bindings::GLYPHS,
+        bindings::SPRITES,
+        bindings::SLOTS,
+        bindings::SERIES_DRAWS,
+        bindings::SERIES_BARS,
+        bindings::SERIES_POINTS,
+        bindings::SERIES_LOD,
+        bindings::EFFECT_PARAMS,
+        bindings::CLIPS,
+        bindings::ORDER,
+        bindings::IMAGES,
+    ];
+    numbers.sort_unstable();
+    assert_eq!(numbers.to_vec(), (0..=16).collect::<Vec<_>>());
+    assert_eq!(bindings::FIRST_TEXTURE, 17, "textures follow the buffers");
 }

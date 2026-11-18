@@ -1,28 +1,34 @@
 //! The record kinds whose size and fixed fields are set now and whose
 //! drawing comes later. Their reserved bytes are private and 0, so a later
 //! kind can give them a meaning without changing a size or an offset.
+//! Colour words and flags are private, as in the quad and the line: the
+//! constructors set each `LITn` flag from its colour.
+
+use std::mem::offset_of;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{Paint, Paint32};
+use crate::flags;
 use crate::handles::SlotRef;
 
-/// A glyph, 32 bytes, alignment 16: `origin` @0, `slot` @8, `color` @12,
-/// 8 reserved bytes @16, `row` @24, `flags` @28.
+/// A glyph, 32 bytes, alignment 16.
+///
+/// `origin` @0, `slot` @8, `color` @12, 8 reserved bytes @16, `row` @24,
+/// `flags` @28. The glyph's extent is not in the record (it comes from the
+/// slot), so paint gives a glyph run's bounds itself.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct GlyphRec {
-    /// The glyph's origin in local units.
+    /// The glyph's origin in the local units of the record's row.
     pub origin: [f32; 2],
     /// The glyph's atlas slot.
     pub slot: SlotRef,
-    /// The colour (colour word 0).
-    pub color: Paint32,
+    pub(crate) color: Paint32,
     pub(crate) reserved: [u32; 2],
     /// The resolved-row index.
     pub row: u32,
-    /// Common bits; the kind's bits are not yet assigned.
-    pub flags: u32,
+    pub(crate) flags: u32,
 }
 
 impl GlyphRec {
@@ -37,51 +43,145 @@ impl GlyphRec {
             flags: color.apply_flag(0, 0),
         }
     }
+
+    /// The colour word.
+    pub const fn color(&self) -> Paint32 {
+        self.color
+    }
+
+    /// The flags word.
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
 }
 
-/// A sprite, 32 bytes, alignment 16: `rect` @0, `slot` @16, `tint` @20,
-/// `row` @24, `flags` @28. Flag bit 8 set: RGBA, clear: a mask tinted by
-/// `tint`. Bit 9 set: linear filtering, clear: nearest.
+/// A sprite, 32 bytes, alignment 16.
+///
+/// `rect` @0, `slot` @16, `tint` @20, `row` @24, `flags` @28. Flag bit 8
+/// set: RGBA, clear: a mask tinted by `tint`. Bit 9 set: linear filtering,
+/// clear: nearest.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct SpriteRec {
-    /// x0, y0, x1, y1 in local units.
+    /// x0, y0, x1, y1 in the local units of the record's row.
     pub rect: [f32; 4],
     /// The sprite's slot.
     pub slot: SlotRef,
-    /// The tint (colour word 0).
-    pub tint: Paint32,
+    pub(crate) tint: Paint32,
     /// The resolved-row index.
     pub row: u32,
-    /// Common bits, RGBA and filtering.
-    pub flags: u32,
+    pub(crate) flags: u32,
 }
 
-/// An image, 48 bytes, alignment 16: `rect` @0, `uv` @16, `slot` @32,
-/// `tint` @36, `row` @40, `flags` @44.
+impl SpriteRec {
+    /// A mask sprite from `slot` over `rect`, tinted `tint`, filtered
+    /// nearest.
+    pub const fn new(rect: [f32; 4], slot: SlotRef, tint: Paint, row: u32) -> Self {
+        Self {
+            rect,
+            slot,
+            tint: tint.word(),
+            row,
+            flags: tint.apply_flag(0, 0),
+        }
+    }
+
+    /// The same sprite as an RGBA image (`true`) or a tinted mask.
+    pub const fn with_rgba(mut self, rgba: bool) -> Self {
+        self.flags = if rgba {
+            self.flags | flags::SPRITE_RGBA
+        } else {
+            self.flags & !flags::SPRITE_RGBA
+        };
+        self
+    }
+
+    /// The same sprite filtered linearly (`true`) or nearest.
+    pub const fn with_linear(mut self, linear: bool) -> Self {
+        self.flags = if linear {
+            self.flags | flags::SPRITE_LINEAR
+        } else {
+            self.flags & !flags::SPRITE_LINEAR
+        };
+        self
+    }
+
+    /// The same sprite with the common `bits` added; only
+    /// [`flags::SETTABLE`] bits are taken.
+    pub const fn with_common_flags(mut self, bits: u32) -> Self {
+        self.flags |= bits & flags::SETTABLE;
+        self
+    }
+
+    /// The tint's colour word.
+    pub const fn tint(&self) -> Paint32 {
+        self.tint
+    }
+
+    /// The flags word.
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
+}
+
+/// An image, 48 bytes, alignment 16.
+///
+/// `rect` @0, `uv` @16, `slot` @32, `tint` @36, `row` @40, `flags` @44.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct ImageRec {
-    /// x0, y0, x1, y1 in local units.
+    /// x0, y0, x1, y1 in the local units of the record's row.
     pub rect: [f32; 4],
     /// u0, v0, u1, v1 of the source.
     pub uv: [f32; 4],
     /// The image's slot.
     pub slot: SlotRef,
-    /// The tint (colour word 0).
-    pub tint: Paint32,
+    pub(crate) tint: Paint32,
     /// The resolved-row index.
     pub row: u32,
-    /// Common bits; the kind's bits are not yet assigned.
-    pub flags: u32,
+    pub(crate) flags: u32,
 }
 
-/// An effect marker, 32 bytes, alignment 16: `rect` @0, `params` @16,
-/// `kind` @20, `row` @24, `flags` @28.
+impl ImageRec {
+    /// The `uv` part of the image in `slot`, drawn over `rect` and
+    /// multiplied by `tint`.
+    pub const fn new(rect: [f32; 4], uv: [f32; 4], slot: SlotRef, tint: Paint, row: u32) -> Self {
+        Self {
+            rect,
+            uv,
+            slot,
+            tint: tint.word(),
+            row,
+            flags: tint.apply_flag(0, 0),
+        }
+    }
+
+    /// The same image with the common `bits` added; only
+    /// [`flags::SETTABLE`] bits are taken.
+    pub const fn with_common_flags(mut self, bits: u32) -> Self {
+        self.flags |= bits & flags::SETTABLE;
+        self
+    }
+
+    /// The tint's colour word.
+    pub const fn tint(&self) -> Paint32 {
+        self.tint
+    }
+
+    /// The flags word.
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
+}
+
+/// An effect marker, 32 bytes, alignment 16.
+///
+/// `rect` @0, `params` @16, `kind` @20, `row` @24, `flags` @28. It has no
+/// colour word, so no `LITn` flag.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct EffectRec {
-    /// The area the effect covers, in local units.
+    /// The area the effect covers, in the local units of the record's row.
     pub rect: [f32; 4],
     /// The index of the effect's parameters in the effect-parameter buffer.
     pub params: u32,
@@ -90,32 +190,62 @@ pub struct EffectRec {
     pub kind: u32,
     /// The resolved-row index.
     pub row: u32,
-    /// Common bits; the kind's bits are not yet assigned.
-    pub flags: u32,
+    pub(crate) flags: u32,
+}
+
+impl EffectRec {
+    /// Effect `kind` over `rect` with parameters `params`.
+    pub const fn new(rect: [f32; 4], params: u32, kind: u32, row: u32) -> Self {
+        Self {
+            rect,
+            params,
+            kind,
+            row,
+            flags: 0,
+        }
+    }
+
+    /// The same effect with the common `bits` added; only
+    /// [`flags::SETTABLE`] bits are taken.
+    pub const fn with_common_flags(mut self, bits: u32) -> Self {
+        self.flags |= bits & flags::SETTABLE;
+        self
+    }
+
+    /// The flags word.
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
 }
 
 /// One draw of a series range, 32 bytes, alignment 16.
 ///
-/// `range` @0, `mode` @4, `pal` @8, `params_row` @16, 4 reserved bytes @20, `row` @24 (the
-/// range's affine), `flags` @28. Its instance count does not come from a
-/// record count: it is the bars in view, or one per device column.
+/// `range` @0, `mode` @4, `pal` @8, `params_row` @16, 4 reserved bytes
+/// @20, `row` @24 (the range's affine), `flags` @28. Its instance count does
+/// not come from a record count: it is the bars in view, or one per device
+/// column. Its footprint comes from the range, so paint gives a series
+/// run's bounds itself.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct SeriesDrawRec {
-    /// The series range's index.
+    /// The series range's index. It carries no generation: a range write
+    /// and the draws that read it arrive in the same delta, and the drawing
+    /// thread checks the range's generation on its own table.
     pub range: u32,
     /// How the range is drawn; the values are assigned with the series
     /// kinds.
     pub mode: u32,
-    /// Four palette slots.
+    /// Four palette slots. WGSL reads them as `vec2<u32>`: `pal[0]` is the
+    /// low half of `.x`, `pal[1]` its high half, `pal[2]` and `pal[3]` the
+    /// halves of `.y`.
     pub pal: [u16; 4],
     /// The row holding the draw's parameters.
     pub params_row: u32,
+    /// Reserved, 0: the room for a band's second (lower) range.
     pub(crate) reserved: u32,
     /// The resolved-row index of the range's affine.
     pub row: u32,
-    /// Common bits; the kind's bits are not yet assigned.
-    pub flags: u32,
+    pub(crate) flags: u32,
 }
 
 impl SeriesDrawRec {
@@ -130,5 +260,73 @@ impl SeriesDrawRec {
             row,
             flags: 0,
         }
+    }
+
+    /// The flags word.
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
+}
+
+// The plan's fixed fields, offset by offset.
+const _: () = {
+    assert!(offset_of!(GlyphRec, origin) == 0);
+    assert!(offset_of!(GlyphRec, slot) == 8);
+    assert!(offset_of!(GlyphRec, color) == 12);
+    assert!(offset_of!(GlyphRec, reserved) == 16);
+    assert!(offset_of!(GlyphRec, row) == 24);
+    assert!(offset_of!(GlyphRec, flags) == 28);
+    assert!(offset_of!(SpriteRec, rect) == 0);
+    assert!(offset_of!(SpriteRec, slot) == 16);
+    assert!(offset_of!(SpriteRec, tint) == 20);
+    assert!(offset_of!(SpriteRec, row) == 24);
+    assert!(offset_of!(SpriteRec, flags) == 28);
+    assert!(offset_of!(ImageRec, rect) == 0);
+    assert!(offset_of!(ImageRec, uv) == 16);
+    assert!(offset_of!(ImageRec, slot) == 32);
+    assert!(offset_of!(ImageRec, tint) == 36);
+    assert!(offset_of!(ImageRec, row) == 40);
+    assert!(offset_of!(ImageRec, flags) == 44);
+    assert!(offset_of!(EffectRec, rect) == 0);
+    assert!(offset_of!(EffectRec, params) == 16);
+    assert!(offset_of!(EffectRec, kind) == 20);
+    assert!(offset_of!(EffectRec, row) == 24);
+    assert!(offset_of!(EffectRec, flags) == 28);
+    assert!(offset_of!(SeriesDrawRec, range) == 0);
+    assert!(offset_of!(SeriesDrawRec, mode) == 4);
+    assert!(offset_of!(SeriesDrawRec, pal) == 8);
+    assert!(offset_of!(SeriesDrawRec, params_row) == 16);
+    assert!(offset_of!(SeriesDrawRec, reserved) == 20);
+    assert!(offset_of!(SeriesDrawRec, row) == 24);
+    assert!(offset_of!(SeriesDrawRec, flags) == 28);
+};
+
+#[cfg(test)]
+mod tests {
+    use kui_types::Color;
+
+    use super::*;
+
+    #[test]
+    fn tinted_kinds_set_their_literal_flag_from_the_tint() {
+        let slot = SlotRef::new(3, 1).unwrap();
+        let lit = Paint::Literal(Color::RED);
+        let sprite = SpriteRec::new([0.0; 4], slot, lit, 0)
+            .with_rgba(true)
+            .with_linear(true);
+        assert_eq!(
+            sprite.flags(),
+            flags::LIT0 | flags::SPRITE_RGBA | flags::SPRITE_LINEAR
+        );
+        assert_eq!(sprite.tint().decode(true), Some(lit));
+        assert_eq!(sprite.with_rgba(false).flags() & flags::SPRITE_RGBA, 0);
+        assert_eq!(SpriteRec::new([0.0; 4], slot, Paint::slot(4), 0).flags(), 0);
+        let image = ImageRec::new([0.0; 4], [0.0, 0.0, 1.0, 1.0], slot, lit, 2);
+        assert_eq!(image.flags(), flags::LIT0);
+        let glyph = GlyphRec::new([1.0, 2.0], slot, Paint::slot(5), 0);
+        assert_eq!(glyph.flags(), 0);
+        assert_eq!(glyph.color().decode(false), Some(Paint::slot(5)));
+        let effect = EffectRec::new([0.0; 4], 1, 0, 0).with_common_flags(u32::MAX);
+        assert_eq!(effect.flags(), flags::SETTABLE);
     }
 }
