@@ -1,4 +1,4 @@
-//! Scene identity, frame classes, tiers, scripts and the [`CanaryScene`] contract.
+//! Scene identity, frame populations, tiers, scripts and the [`CanaryScene`] contract.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -138,7 +138,7 @@ impl SceneId {
 /// The frame population a sample belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FrameClass {
+pub enum FramePopulation {
     /// A renderer's first frame.
     FirstFrame,
     /// Live-feed frames without input.
@@ -222,7 +222,7 @@ pub enum FrameClass {
     SeekLanding,
 }
 
-impl FrameClass {
+impl FramePopulation {
     /// The snake_case name.
     pub const fn name(self) -> &'static str {
         match self {
@@ -426,32 +426,32 @@ impl T3Script {
         }
     }
 
-    /// The frame class of the script's frames.
-    pub const fn class(self) -> FrameClass {
+    /// The frame population of the script's frames.
+    pub const fn class(self) -> FramePopulation {
         match self {
-            Self::LiveTicks | Self::TwoWindows | Self::DenseLive => FrameClass::LiveTick,
-            Self::Crosshair { .. } | Self::IdleToActive { .. } => FrameClass::Crosshair,
-            Self::Replay { .. } => FrameClass::Replay,
+            Self::LiveTicks | Self::TwoWindows | Self::DenseLive => FramePopulation::LiveTick,
+            Self::Crosshair { .. } | Self::IdleToActive { .. } => FramePopulation::Crosshair,
+            Self::Replay { .. } => FramePopulation::Replay,
             Self::Spinner
             | Self::StaticIdle
             | Self::InactivePulseCaret
-            | Self::SparseFeedSoak { .. } => FrameClass::Idle,
-            Self::TabCycle => FrameClass::TabSwitch,
-            Self::LiveResize => FrameClass::Resize,
-            Self::TableWheel => FrameClass::Wheel,
-            Self::TableThumbDrag => FrameClass::ThumbDrag,
-            Self::TableUpserts => FrameClass::Upsert,
+            | Self::SparseFeedSoak { .. } => FramePopulation::Idle,
+            Self::TabCycle => FramePopulation::TabSwitch,
+            Self::LiveResize => FramePopulation::Resize,
+            Self::TableWheel => FramePopulation::Wheel,
+            Self::TableThumbDrag => FramePopulation::ThumbDrag,
+            Self::TableUpserts => FramePopulation::Upsert,
             // A T3 report's class matches the T1 class of the same pointer rate.
             Self::ChartCrosshair { hz } => {
                 if hz > 120 {
-                    FrameClass::CrosshairBurst
+                    FramePopulation::CrosshairBurst
                 } else {
-                    FrameClass::Crosshair
+                    FramePopulation::Crosshair
                 }
             }
-            Self::ChartGestures => FrameClass::Pan,
-            Self::ReplayGroup => FrameClass::Replay,
-            Self::ScrubSeek { .. } => FrameClass::SeekPreview,
+            Self::ChartGestures => FramePopulation::Pan,
+            Self::ReplayGroup => FramePopulation::Replay,
+            Self::ScrubSeek { .. } => FramePopulation::SeekPreview,
         }
     }
 
@@ -592,7 +592,7 @@ pub trait CanaryScene: Scene {
     /// Frames of the configured offscreen tier (T1 or T2).
     fn frames(&self) -> u64;
     /// The class of offscreen `frame` (T3: the script's class).
-    fn frame_class(&self, frame: u64) -> FrameClass;
+    fn frame_class(&self, frame: u64) -> FramePopulation;
     /// Harness-side readings recorded during the run.
     fn readings(&self) -> ReplicaReadings;
     /// The windowed scripts this scene serves.
@@ -668,6 +668,27 @@ mod tests {
         assert_eq!(frame_elapsed(59), Duration::from_micros(1_000_020));
     }
 
+    /// A report names a population as its snake_case name, whatever the
+    /// Rust type is called.
+    #[test]
+    fn a_population_serializes_as_its_name() {
+        for population in [
+            FramePopulation::FirstFrame,
+            FramePopulation::LiveTick,
+            FramePopulation::Crosshair,
+            FramePopulation::FullDamage,
+            FramePopulation::TabFollowUp,
+            FramePopulation::Zoom500,
+        ] {
+            let json = serde_json::to_value(population).expect("serialize");
+            assert_eq!(json, population.name());
+        }
+        assert_eq!(
+            serde_json::to_value(FramePopulation::LiveTick).expect("serialize"),
+            "live_tick"
+        );
+    }
+
     #[test]
     fn scripts_serialize_with_their_parameters() {
         let json = serde_json::to_value(T3Script::Crosshair { hz: 1000 }).expect("serialize");
@@ -689,10 +710,10 @@ mod tests {
     #[test]
     fn b1_classes_and_script_are_named() {
         for (class, name) in [
-            (FrameClass::Zoom80, "zoom_80"),
-            (FrameClass::Zoom500, "zoom_500"),
-            (FrameClass::Zoom2000, "zoom_2000"),
-            (FrameClass::SnapshotReplace, "snapshot_replace"),
+            (FramePopulation::Zoom80, "zoom_80"),
+            (FramePopulation::Zoom500, "zoom_500"),
+            (FramePopulation::Zoom2000, "zoom_2000"),
+            (FramePopulation::SnapshotReplace, "snapshot_replace"),
         ] {
             assert_eq!(class.name(), name);
             assert_eq!(serde_json::to_value(class).expect("serialize"), name);
@@ -700,7 +721,7 @@ mod tests {
         let script = T3Script::DenseLive;
         assert_eq!(T3Script::parse("dense_live"), Some(script));
         assert_eq!(script.scene(), SceneId::B1DenseLive);
-        assert_eq!(script.class(), FrameClass::LiveTick);
+        assert_eq!(script.class(), FramePopulation::LiveTick);
         assert_eq!(script.default_duration(), Duration::from_mins(1));
     }
 
@@ -741,19 +762,19 @@ mod tests {
     #[test]
     fn b2_to_b4_classes_are_named() {
         for (class, name) in [
-            (FrameClass::CrosshairBurst, "crosshair_burst"),
-            (FrameClass::Pan, "pan"),
-            (FrameClass::PanMomentum, "pan_momentum"),
-            (FrameClass::Pinch, "pinch"),
-            (FrameClass::AxisDrag, "axis_drag"),
-            (FrameClass::BackfillLanding, "backfill_landing"),
-            (FrameClass::Replay1x, "replay_1x"),
-            (FrameClass::Replay16x, "replay_16x"),
-            (FrameClass::Replay64x, "replay_64x"),
-            (FrameClass::Replay1024x, "replay_1024x"),
-            (FrameClass::SkipQuiet, "skip_quiet"),
-            (FrameClass::SeekPreview, "seek_preview"),
-            (FrameClass::SeekLanding, "seek_landing"),
+            (FramePopulation::CrosshairBurst, "crosshair_burst"),
+            (FramePopulation::Pan, "pan"),
+            (FramePopulation::PanMomentum, "pan_momentum"),
+            (FramePopulation::Pinch, "pinch"),
+            (FramePopulation::AxisDrag, "axis_drag"),
+            (FramePopulation::BackfillLanding, "backfill_landing"),
+            (FramePopulation::Replay1x, "replay_1x"),
+            (FramePopulation::Replay16x, "replay_16x"),
+            (FramePopulation::Replay64x, "replay_64x"),
+            (FramePopulation::Replay1024x, "replay_1024x"),
+            (FramePopulation::SkipQuiet, "skip_quiet"),
+            (FramePopulation::SeekPreview, "seek_preview"),
+            (FramePopulation::SeekLanding, "seek_landing"),
         ] {
             assert_eq!(class.name(), name);
             assert_eq!(serde_json::to_value(class).expect("serialize"), name);
@@ -767,42 +788,42 @@ mod tests {
                 T3Script::ChartCrosshair { hz: 120 },
                 "chart_crosshair_120",
                 SceneId::B2ChartManipulation,
-                FrameClass::Crosshair,
+                FramePopulation::Crosshair,
                 60,
             ),
             (
                 T3Script::ChartCrosshair { hz: 1000 },
                 "chart_crosshair_1000",
                 SceneId::B2ChartManipulation,
-                FrameClass::CrosshairBurst,
+                FramePopulation::CrosshairBurst,
                 60,
             ),
             (
                 T3Script::ChartGestures,
                 "chart_gestures",
                 SceneId::B2ChartManipulation,
-                FrameClass::Pan,
+                FramePopulation::Pan,
                 60,
             ),
             (
                 T3Script::ReplayGroup,
                 "replay_group",
                 SceneId::B3ReplayGroup,
-                FrameClass::Replay,
+                FramePopulation::Replay,
                 150,
             ),
             (
                 T3Script::ScrubSeek { hz: 120 },
                 "scrub_seek_120",
                 SceneId::B4ScrubSeek,
-                FrameClass::SeekPreview,
+                FramePopulation::SeekPreview,
                 60,
             ),
             (
                 T3Script::ScrubSeek { hz: 1000 },
                 "scrub_seek_1000",
                 SceneId::B4ScrubSeek,
-                FrameClass::SeekPreview,
+                FramePopulation::SeekPreview,
                 60,
             ),
         ] {

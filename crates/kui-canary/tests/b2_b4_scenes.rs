@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use kui_canary::dense::replay::{Playback, RANGE_NS};
 use kui_canary::report::CanaryRunReport;
-use kui_canary::scene::{CanaryScene, FrameClass, SceneConfig, SceneId};
+use kui_canary::scene::{CanaryScene, FramePopulation, SceneConfig, SceneId};
 use kui_canary::scenes::b2_chart_manipulation::ChartManipulationScene;
 use kui_canary::scenes::b3_replay_group::ReplayGroupScene;
 use kui_canary::scenes::b4_scrub_seek::ScrubSeekScene;
@@ -16,7 +16,7 @@ fn config() -> SceneConfig {
     SceneConfig::t1(ReplicaWeights::calibrated())
 }
 
-fn classes(report: &CanaryRunReport) -> Vec<FrameClass> {
+fn classes(report: &CanaryRunReport) -> Vec<FramePopulation> {
     report.classes.iter().map(|class| class.class).collect()
 }
 
@@ -28,7 +28,7 @@ fn workload(report: &CanaryRunReport) -> &WorkloadReadings {
         .expect("B scenes measure their workload")
 }
 
-fn has_exactly(found: &[FrameClass], expected: &[FrameClass]) {
+fn has_exactly(found: &[FramePopulation], expected: &[FramePopulation]) {
     assert_eq!(found.len(), expected.len(), "{found:?}");
     for class in expected {
         assert!(found.contains(class), "{class:?} missing from {found:?}");
@@ -44,10 +44,10 @@ fn b2_runs_the_crosshair_then_the_first_pan() {
     has_exactly(
         &classes(&report),
         &[
-            FrameClass::FirstFrame,
-            FrameClass::Crosshair,
-            FrameClass::CrosshairBurst,
-            FrameClass::Pan,
+            FramePopulation::FirstFrame,
+            FramePopulation::Crosshair,
+            FramePopulation::CrosshairBurst,
+            FramePopulation::Pan,
         ],
     );
     let workload = workload(&report);
@@ -67,9 +67,9 @@ fn b3_plays_at_1x_and_coalesces_the_bursts() {
     has_exactly(
         &classes(&report),
         &[
-            FrameClass::FirstFrame,
-            FrameClass::Replay1x,
-            FrameClass::Replay16x,
+            FramePopulation::FirstFrame,
+            FramePopulation::Replay1x,
+            FramePopulation::Replay16x,
         ],
     );
     let workload = workload(&report);
@@ -106,11 +106,11 @@ fn b4_drags_commits_and_lands_four_results() {
     has_exactly(
         &classes(&report),
         &[
-            FrameClass::FirstFrame,
-            FrameClass::SeekPreview,
-            FrameClass::SeekLanding,
-            FrameClass::LiveTick,
-            FrameClass::Replay1x,
+            FramePopulation::FirstFrame,
+            FramePopulation::SeekPreview,
+            FramePopulation::SeekLanding,
+            FramePopulation::LiveTick,
+            FramePopulation::Replay1x,
         ],
     );
     let workload = workload(&report);

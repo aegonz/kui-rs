@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use kui_canary::scene::{CanaryScene, FrameClass, SceneConfig, SceneId, Tier};
+use kui_canary::scene::{CanaryScene, FramePopulation, SceneConfig, SceneId, Tier};
 use kui_canary::scenes::rs01_charts_live::ChartsLiveScene;
 use kui_canary::t1::run_t1;
 use kui_canary::weights::ReplicaWeights;
@@ -27,11 +27,11 @@ fn rs01_t1_run_is_valid_and_client_app_sized() {
         "RS-01 must be at least client-app's 520 elements (GA2): {elements}"
     );
     assert_eq!(report.readings.boundary_sections, Metric::Measured(6));
-    let classes: Vec<FrameClass> = report.classes.iter().map(|class| class.class).collect();
+    let classes: Vec<FramePopulation> = report.classes.iter().map(|class| class.class).collect();
     for class in [
-        FrameClass::LiveTick,
-        FrameClass::Crosshair,
-        FrameClass::Population,
+        FramePopulation::LiveTick,
+        FramePopulation::Crosshair,
+        FramePopulation::Population,
     ] {
         assert!(
             classes.contains(&class),

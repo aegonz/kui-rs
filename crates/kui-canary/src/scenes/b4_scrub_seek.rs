@@ -26,7 +26,7 @@ use crate::dense::scrub::{ScrubTrackElement, track_point};
 use crate::feed::due;
 use crate::probe::{HarnessProbe, ReplicaReadings, move_pointer, press_at};
 use crate::scene::{
-    CanaryScene, FRAME_DT, FrameClass, LiveStimulus, SceneConfig, SceneId, T3Script, Tier,
+    CanaryScene, FRAME_DT, FramePopulation, LiveStimulus, SceneConfig, SceneId, T3Script, Tier,
     frame_elapsed,
 };
 use crate::scenes::b1_dense_live::LOGICAL_SIZE;
@@ -154,24 +154,24 @@ impl ScrubSeekScene {
     }
 
     /// The T1 class of `frame`.
-    pub fn t1_class(frame: u64) -> FrameClass {
+    pub fn t1_class(frame: u64) -> FramePopulation {
         if frame == 0 {
-            return FrameClass::FirstFrame;
+            return FramePopulation::FirstFrame;
         }
         if DRAG_A.contains(&frame) || DRAG_B.contains(&frame) {
-            return FrameClass::SeekPreview;
+            return FramePopulation::SeekPreview;
         }
         for (commit, p95) in COMMITS {
             let landings = Rpc::ALL.map(|rpc| landing_frame(commit, rpc.latency(p95)));
             if landings.contains(&frame) {
-                return FrameClass::SeekLanding;
+                return FramePopulation::SeekLanding;
             }
             let last = landings.into_iter().max().unwrap_or(commit);
             if frame > commit && frame < last {
-                return FrameClass::LiveTick;
+                return FramePopulation::LiveTick;
             }
         }
-        FrameClass::Replay1x
+        FramePopulation::Replay1x
     }
 }
 
@@ -249,12 +249,12 @@ impl CanaryScene for ScrubSeekScene {
         T1_FRAMES
     }
 
-    fn frame_class(&self, frame: u64) -> FrameClass {
+    fn frame_class(&self, frame: u64) -> FramePopulation {
         match self.config.tier {
             Tier::T3 => self
                 .config
                 .script
-                .map_or(FrameClass::SeekPreview, T3Script::class),
+                .map_or(FramePopulation::SeekPreview, T3Script::class),
             Tier::T1 | Tier::T1Cold | Tier::T2 => Self::t1_class(frame),
         }
     }
@@ -291,18 +291,18 @@ mod tests {
 
     #[test]
     fn the_t1_classes_follow_two_drags_and_their_landings() {
-        let classes: Vec<FrameClass> = (0..T1_FRAMES).map(ScrubSeekScene::t1_class).collect();
+        let classes: Vec<FramePopulation> = (0..T1_FRAMES).map(ScrubSeekScene::t1_class).collect();
         let count = |class| classes.iter().filter(|c| **c == class).count();
-        assert_eq!(count(FrameClass::FirstFrame), 1);
-        assert_eq!(count(FrameClass::SeekPreview), 120);
-        assert_eq!(count(FrameClass::SeekLanding), 8);
-        assert_eq!(count(FrameClass::LiveTick), 27);
-        assert_eq!(count(FrameClass::Replay1x), 85);
-        assert_eq!(classes[61], FrameClass::SeekLanding);
-        assert_eq!(classes[64], FrameClass::LiveTick);
-        assert_eq!(classes[67], FrameClass::Replay1x);
-        assert_eq!(classes[209], FrameClass::SeekLanding);
-        assert_eq!(classes[210], FrameClass::Replay1x);
+        assert_eq!(count(FramePopulation::FirstFrame), 1);
+        assert_eq!(count(FramePopulation::SeekPreview), 120);
+        assert_eq!(count(FramePopulation::SeekLanding), 8);
+        assert_eq!(count(FramePopulation::LiveTick), 27);
+        assert_eq!(count(FramePopulation::Replay1x), 85);
+        assert_eq!(classes[61], FramePopulation::SeekLanding);
+        assert_eq!(classes[64], FramePopulation::LiveTick);
+        assert_eq!(classes[67], FramePopulation::Replay1x);
+        assert_eq!(classes[209], FramePopulation::SeekLanding);
+        assert_eq!(classes[210], FramePopulation::Replay1x);
     }
 
     #[test]

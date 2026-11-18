@@ -10,7 +10,7 @@ use kui::component::AnyElement;
 use kui::composites::VirtualGridElement;
 use kui_canary::census::find_first;
 use kui_canary::fling::{FlingDirection, FlingScript};
-use kui_canary::scene::{CanaryScene, FRAME_DT, FrameClass, SceneConfig};
+use kui_canary::scene::{CanaryScene, FRAME_DT, FramePopulation, SceneConfig};
 use kui_canary::scenes::rs07_table_100k::{
     DRAG_FRAMES, ROW_HEIGHT, T1_FRAMES, Table100kScene, UPSERT_START, WHEEL_FLINGS, WHEEL_START,
 };
@@ -122,5 +122,5 @@ fn rs07_drags_flings_and_upserts_in_one_t1_run() {
         .measured()
         .expect("the drag frames' realized cells");
     assert!(realized.max > 0, "{realized:?}");
-    assert_eq!(scene.frame_class(0), FrameClass::ThumbDrag);
+    assert_eq!(scene.frame_class(0), FramePopulation::ThumbDrag);
 }

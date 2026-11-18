@@ -1234,7 +1234,7 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
-    use crate::scene::FrameClass;
+    use crate::scene::FramePopulation;
     use crate::workload::{WorkloadCounters, WorkloadProbe, WorkloadReadings, bump};
 
     fn config(script: T3Script) -> T3Config {
@@ -1851,8 +1851,8 @@ mod tests {
             1
         }
 
-        fn frame_class(&self, _frame: u64) -> FrameClass {
-            FrameClass::LiveTick
+        fn frame_class(&self, _frame: u64) -> FramePopulation {
+            FramePopulation::LiveTick
         }
 
         fn readings(&self) -> ReplicaReadings {

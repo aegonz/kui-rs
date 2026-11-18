@@ -25,7 +25,7 @@ use crate::dense::{ChartData, dense_workspace};
 use crate::feed::due;
 use crate::probe::{HarnessProbe, ReplicaReadings, gesture, move_pointer, press_at};
 use crate::scene::{
-    CanaryScene, FrameClass, LiveStimulus, SceneConfig, SceneId, T3Script, Tier, frame_elapsed,
+    CanaryScene, FramePopulation, LiveStimulus, SceneConfig, SceneId, T3Script, Tier, frame_elapsed,
 };
 use crate::scenes::b1_dense_live::{CHARTS, LOGICAL_SIZE};
 use crate::t3::pointer::GridSweep;
@@ -165,18 +165,18 @@ fn axis_input(moved: u64) -> GestureInput {
 }
 
 /// The class of a T1 frame whose first cycle step is `step`.
-pub fn step_class(step: u64) -> FrameClass {
+pub fn step_class(step: u64) -> FramePopulation {
     let step = step % CYCLE_STEPS;
     if PAN.contains(&step) || BACKFILL_PAN.contains(&step) || RETURN_PAN.contains(&step) {
-        FrameClass::Pan
+        FramePopulation::Pan
     } else if MOMENTUM.contains(&step) {
-        FrameClass::PanMomentum
+        FramePopulation::PanMomentum
     } else if PINCH.contains(&step) {
-        FrameClass::Pinch
+        FramePopulation::Pinch
     } else if AXIS.contains(&step) {
-        FrameClass::AxisDrag
+        FramePopulation::AxisDrag
     } else {
-        FrameClass::LiveTick
+        FramePopulation::LiveTick
     }
 }
 
@@ -372,15 +372,15 @@ impl ChartManipulationScene {
     }
 
     /// The T1 class of `frame`.
-    pub fn t1_class(frame: u64) -> FrameClass {
+    pub fn t1_class(frame: u64) -> FramePopulation {
         if frame == 0 {
-            FrameClass::FirstFrame
+            FramePopulation::FirstFrame
         } else if CROSSHAIR_FRAMES.contains(&frame) {
-            FrameClass::Crosshair
+            FramePopulation::Crosshair
         } else if BURST_FRAMES.contains(&frame) {
-            FrameClass::CrosshairBurst
+            FramePopulation::CrosshairBurst
         } else if frame == BACKFILL_FRAME {
-            FrameClass::BackfillLanding
+            FramePopulation::BackfillLanding
         } else {
             step_class((frame - GESTURE_FIRST_FRAME) * 2)
         }
@@ -479,9 +479,12 @@ impl CanaryScene for ChartManipulationScene {
         T1_FRAMES
     }
 
-    fn frame_class(&self, frame: u64) -> FrameClass {
+    fn frame_class(&self, frame: u64) -> FramePopulation {
         match self.config.tier {
-            Tier::T3 => self.config.script.map_or(FrameClass::Pan, T3Script::class),
+            Tier::T3 => self
+                .config
+                .script
+                .map_or(FramePopulation::Pan, T3Script::class),
             Tier::T1 | Tier::T1Cold | Tier::T2 => Self::t1_class(frame),
         }
     }
@@ -527,20 +530,20 @@ mod tests {
 
     #[test]
     fn the_t1_classes_follow_the_script() {
-        let classes: Vec<FrameClass> = (0..T1_FRAMES)
+        let classes: Vec<FramePopulation> = (0..T1_FRAMES)
             .map(ChartManipulationScene::t1_class)
             .collect();
         let count = |class| classes.iter().filter(|c| **c == class).count();
-        assert_eq!(count(FrameClass::FirstFrame), 1);
-        assert_eq!(count(FrameClass::Crosshair), 120);
-        assert_eq!(count(FrameClass::CrosshairBurst), 60);
-        assert_eq!(count(FrameClass::Pan), 182);
-        assert_eq!(count(FrameClass::PanMomentum), 60);
-        assert_eq!(count(FrameClass::Pinch), 119);
-        assert_eq!(count(FrameClass::AxisDrag), 61);
-        assert_eq!(count(FrameClass::BackfillLanding), 1);
-        assert_eq!(count(FrameClass::LiveTick), 62);
-        assert_eq!(classes[581], FrameClass::BackfillLanding);
+        assert_eq!(count(FramePopulation::FirstFrame), 1);
+        assert_eq!(count(FramePopulation::Crosshair), 120);
+        assert_eq!(count(FramePopulation::CrosshairBurst), 60);
+        assert_eq!(count(FramePopulation::Pan), 182);
+        assert_eq!(count(FramePopulation::PanMomentum), 60);
+        assert_eq!(count(FramePopulation::Pinch), 119);
+        assert_eq!(count(FramePopulation::AxisDrag), 61);
+        assert_eq!(count(FramePopulation::BackfillLanding), 1);
+        assert_eq!(count(FramePopulation::LiveTick), 62);
+        assert_eq!(classes[581], FramePopulation::BackfillLanding);
         assert_eq!(BACKFILL_FRAME, 581);
     }
 
