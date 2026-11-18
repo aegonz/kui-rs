@@ -3312,8 +3312,9 @@ fn count_focus_lookup() {
 }
 
 /// Focused-element lookups made on this thread so far (`test`): each walks
-/// the cached focus path, or searches the tree on a mismatch.
-#[cfg(test)]
+/// the cached focus path, or searches the tree on a mismatch. Read by the
+/// frame step's host-call tests, which need `testing`.
+#[cfg(all(test, feature = "testing"))]
 pub(crate) fn focus_lookups() -> u64 {
     FOCUS_LOOKUPS.with(std::cell::Cell::get)
 }
