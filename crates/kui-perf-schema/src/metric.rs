@@ -42,6 +42,10 @@ pub enum NotCapturedReason {
     NoDrawableReadings,
     /// Some frames carried a drawable's reading, too few for this value.
     TooFewDrawableReadings,
+    /// Every input of the interval was injected by the driver, which stamps
+    /// it as it sends it: no OS event preceded it, so nothing measured the
+    /// OS's share.
+    InjectedInput,
 }
 
 /// A measured value, or the documented reason it is absent.
@@ -220,7 +224,7 @@ mod tests {
 
     /// Every reason with its wire name. The exhaustive match makes a new
     /// variant fail to compile here until it is listed.
-    const REASONS: [(NotCapturedReason, &str); 16] = [
+    const REASONS: [(NotCapturedReason, &str); 17] = [
         (
             NotCapturedReason::DriverLacksMeasurement,
             "driver_lacks_measurement",
@@ -264,6 +268,7 @@ mod tests {
             NotCapturedReason::TooFewDrawableReadings,
             "too_few_drawable_readings",
         ),
+        (NotCapturedReason::InjectedInput, "injected_input"),
     ];
 
     const fn listed(reason: NotCapturedReason) -> bool {
@@ -283,7 +288,8 @@ mod tests {
             | NotCapturedReason::CalibrationIdUnset
             | NotCapturedReason::HostProbeUnavailable
             | NotCapturedReason::NoDrawableReadings
-            | NotCapturedReason::TooFewDrawableReadings => true,
+            | NotCapturedReason::TooFewDrawableReadings
+            | NotCapturedReason::InjectedInput => true,
         }
     }
 
