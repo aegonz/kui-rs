@@ -14,7 +14,9 @@ use std::mem::offset_of;
 
 use bytemuck::{Pod, Zeroable};
 
-/// A local row's `parent` when it has none.
+use crate::handles::RowIndex;
+
+/// How a local row's `parent` word encodes "no parent".
 pub const NO_PARENT: u32 = u32::MAX;
 
 /// The identity affine.
@@ -56,8 +58,9 @@ pub enum RowKind {
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct RowLocal {
-    /// The parent row's index, or [`NO_PARENT`].
-    pub parent: u32,
+    /// The parent row's index, or [`NO_PARENT`]; set only from a
+    /// [`RowIndex`], so it always fits in 24 bits or is `NO_PARENT`.
+    pub(crate) parent: u32,
     /// The row's [`RowKind`] as a `u32`.
     pub kind: u32,
     /// The affine relative to the parent, as three columns.
@@ -75,11 +78,14 @@ impl RowLocal {
     /// `clip` when the row adds no clip.
     pub const NO_CLIP: u32 = u32::MAX;
 
-    /// A row of `kind` under `parent` with the identity affine, opacity 1,
-    /// no clip and zero parameters.
-    pub const fn new(parent: u32, kind: RowKind) -> Self {
+    /// A row of `kind` under `parent` (`None`: a root) with the identity
+    /// affine, opacity 1, no clip and zero parameters.
+    pub const fn new(parent: Option<RowIndex>, kind: RowKind) -> Self {
         Self {
-            parent,
+            parent: match parent {
+                Some(row) => row.get(),
+                None => NO_PARENT,
+            },
             kind: kind as u32,
             affine: IDENTITY,
             opacity: 1.0,
@@ -99,6 +105,15 @@ impl RowLocal {
     pub const fn with_translation(mut self, dx: f32, dy: f32) -> Self {
         self.affine[2] = [dx, dy];
         self
+    }
+
+    /// The parent row, or `None` for a root.
+    pub const fn parent(&self) -> Option<RowIndex> {
+        if self.parent == NO_PARENT {
+            None
+        } else {
+            Some(RowIndex::from_trusted(self.parent))
+        }
     }
 
     /// The row's kind, or `None` for a value no kind has.

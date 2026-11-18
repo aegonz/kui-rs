@@ -7,8 +7,19 @@
 use std::collections::BTreeMap;
 
 use kui_records::{
-    DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry, PresentModeRequest,
-    PropId, QuadRec, Riders, RowKind, RowLocal, SegmentHeader, SegmentId, SurfaceGeometry,
+    DeltaCapacity, DeltaFlags, FrameDelta, KindId, Layer, LineRec, Paint, PaletteEntry,
+    PresentModeRequest, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal, SegmentHeader,
+    SegmentId, SurfaceGeometry,
+};
+
+/// Room for every delta these tests build: a fold that would pass a
+/// capacity overflows, so the shells are sized like a real pool's.
+const TEST_CAPACITY: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 64 << 10,
+    segments: 256,
+    runs: 1024,
+    edits: 256,
+    ids: 64,
 };
 
 /// A segment as the model holds it: generation, order key, and its runs
@@ -41,8 +52,10 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
         return;
     }
     if delta.flags.contains(DeltaFlags::FULL) {
+        // A full delta writes the whole palette, so nothing older is kept.
         model.segments.clear();
         model.rows.clear();
+        model.palette.clear();
     }
     for id in delta.removed() {
         if model
@@ -74,7 +87,7 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
     for row in delta.rows() {
         model
             .rows
-            .insert(row.id.index(), (row.id.generation(), row.row.parent));
+            .insert(row.id.index(), (row.id.generation(), parent_of(&row.row)));
     }
     for write in delta.palette_writes() {
         for (i, entry) in delta.palette_entries(write).iter().enumerate() {
@@ -99,8 +112,16 @@ fn seg(index: u32, generation: u32) -> SegmentId {
     SegmentId::new(index, generation).expect("24-bit index")
 }
 
+fn row(index: u32) -> RowIndex {
+    RowIndex::new(index).expect("24-bit index")
+}
+
+fn parent_of(local: &RowLocal) -> u32 {
+    local.parent().map_or(u32::MAX, RowIndex::get)
+}
+
 fn build(flags: DeltaFlags, ops: &[Op]) -> FrameDelta {
-    let mut delta = FrameDelta::new();
+    let mut delta = FrameDelta::with_capacity(TEST_CAPACITY);
     build_into(&mut delta, flags, ops);
     delta
 }
@@ -113,13 +134,15 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
                 let mut segment = delta.begin_segment(SegmentHeader {
                     id: seg(index, generation),
                     layer: Layer::Base,
-                    root_row: 0,
+                    root_row: RowIndex::ZERO,
                     order_key,
                     clip_group: 0,
                 });
-                segment.push(&[QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), tag)]);
+                segment.push(&[QuadRec::new([0.0, 0.0, 1.0, 1.0], Paint::slot(1), row(tag))]);
                 if tag % 2 == 1 {
-                    segment.push(&[LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), tag); 2]);
+                    segment.push(
+                        &[LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), row(tag)); 2],
+                    );
                 }
                 segment.finish();
             }
@@ -128,7 +151,7 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
             Op::Row(index, generation, parent) => {
                 delta.write_row(
                     PropId::new(index, generation).expect("24-bit index"),
-                    RowLocal::new(parent, RowKind::Affine),
+                    RowLocal::new(Some(row(parent)), RowKind::Affine),
                 );
             }
             Op::Palette(first, count, value) => {
@@ -335,7 +358,7 @@ fn fold_rules() {
                 let mut rows: Vec<_> = d
                     .rows()
                     .iter()
-                    .map(|r| (r.id.index(), r.row.parent))
+                    .map(|r| (r.id.index(), parent_of(&r.row)))
                     .collect();
                 rows.sort_unstable();
                 assert_eq!(rows, [(3, 8), (4, 2)]);
@@ -353,7 +376,7 @@ fn fold_rules() {
             },
         ),
         (
-            "a full newer delta drops the older one but not its palette",
+            "a full newer delta replaces everything, the palette too",
             &[Write(1, 0, 0, 0)],
             (
                 none,
@@ -364,11 +387,11 @@ fn fold_rules() {
                     Palette(0, 1, 0.25),
                 ],
             ),
-            (full, &[Write(2, 0, 1, 2)]),
+            (full, &[Write(2, 0, 1, 2), Palette(0, 3, 1.0)]),
             |d| {
                 assert_eq!((written(d), removed(d)), (vec![(2, 0, 1)], vec![]));
                 let firsts: Vec<_> = d.palette_writes().iter().map(|p| p.first).collect();
-                assert_eq!(firsts, [1, 0]);
+                assert_eq!(firsts, [0], "only the full delta's palette");
                 assert!(d.flags.contains(DeltaFlags::FULL | DeltaFlags::PALETTE));
             },
         ),
@@ -401,8 +424,10 @@ fn a_folded_write_and_edit_of_one_id_survive_a_second_fold() {
     // A folded delta can hold an older write and a newer edit of the same
     // index; folding it again must keep the edit's key.
     let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(4, 0, 18, 2)]);
-    accumulated.absorb_newer(&build(DeltaFlags::EMPTY, &[Op::Order(4, 0, 84)]));
-    accumulated.absorb_newer(&build(DeltaFlags::EMPTY, &[Op::Write(1, 0, 1, 2)]));
+    for ops in [&[Op::Order(4, 0, 84)], &[Op::Write(1, 0, 1, 2)]] {
+        let report = accumulated.absorb_newer(&build(DeltaFlags::EMPTY, ops));
+        assert!(!report.overflowed);
+    }
     let mut model = Model::default();
     apply(&mut model, &accumulated);
     assert_eq!(model.segments[&4].1, 84);
@@ -467,7 +492,8 @@ fn riders_keep_the_newest_request_and_fill_gaps() {
     newer.seq = 9;
     newer.riders.present_mode = Some(PresentModeRequest::Fifo);
     newer.flags.insert(DeltaFlags::FULL);
-    accumulated.absorb_newer(&newer);
+    let report = accumulated.absorb_newer(&newer);
+    assert!(!report.overflowed);
     assert_eq!(accumulated.seq, 9);
     assert_eq!(
         accumulated.riders,
@@ -500,6 +526,8 @@ struct App {
     /// Ids unmounted at some point, for stale edits.
     dead: Vec<(u32, u32)>,
     rows: BTreeMap<u32, (u32, u32)>,
+    /// Slot to value of every palette entry written.
+    palette: BTreeMap<u16, f32>,
 }
 
 impl App {
@@ -518,6 +546,12 @@ impl App {
             .map(|(&i, &(g, k, t))| Op::Write(i, g, k, t))
             .collect();
         ops.extend(self.rows.iter().map(|(&i, &(g, p))| Op::Row(i, g, p)));
+        // Every full delta writes the whole palette.
+        ops.extend(
+            self.palette
+                .iter()
+                .map(|(&slot, &v)| Op::Palette(slot, 1, v)),
+        );
         ops
     }
 
@@ -559,11 +593,14 @@ impl App {
                     self.rows.insert(row.0, (row.1, row.2));
                     Op::Row(row.0, row.1, row.2)
                 }
-                (6, _) => Op::Palette(
-                    rng.below(8) as u16,
-                    1 + rng.below(3) as u16,
-                    rng.below(4) as f32,
-                ),
+                (6, _) => {
+                    let (first, count) = (rng.below(8) as u16, 1 + rng.below(3) as u16);
+                    let value = rng.below(4) as f32;
+                    for slot in first..first + count {
+                        self.palette.insert(slot, value);
+                    }
+                    Op::Palette(first, count, value)
+                }
                 // A remount over the live occupant, with no removal.
                 (7, Some((generation, _, _))) => {
                     self.dead.push((index, generation));
@@ -627,13 +664,17 @@ fn passing_the_budget_overflows_until_a_full_delta() {
     let budget = 3 * frame_bytes;
     let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 1, 3)]);
     accumulated.riders.present_mode = Some(PresentModeRequest::Mailbox);
-    let mut overflows = 0;
+    let mut overflowed = Vec::new();
     for _ in 0..4 {
         let report = accumulated.absorb_newer_within(&frame, budget);
-        overflows += usize::from(report.overflowed);
+        overflowed.push(report.overflowed);
         assert!(accumulated.arena().len() as usize <= budget);
     }
-    assert_eq!(overflows, 1, "the third frame would pass the budget");
+    assert_eq!(
+        overflowed,
+        [false, false, true, true],
+        "the third frame passes the budget, and every later fold says so"
+    );
     assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
     assert!(accumulated.segments().is_empty() && accumulated.rows().is_empty());
     assert_eq!(
@@ -663,5 +704,49 @@ fn passing_the_budget_overflows_until_a_full_delta() {
         &full,
         &accumulated,
         "after the overflow",
+    );
+}
+
+#[test]
+fn both_full_paths_replace_the_palette() {
+    // A FULL folded into an ordinary delta and one folded into an
+    // overflowed delta must mean the same: the FULL's palette alone.
+    let older = build(
+        DeltaFlags::EMPTY,
+        &[Op::Palette(4, 2, 0.5), Op::Write(1, 0, 1, 3)],
+    );
+    let full = build(
+        DeltaFlags::FULL,
+        &[Op::Write(2, 0, 1, 2), Op::Palette(0, 1, 1.0)],
+    );
+    let mut ordinary = build(
+        DeltaFlags::EMPTY,
+        &[Op::Palette(4, 2, 0.5), Op::Write(1, 0, 1, 3)],
+    );
+    assert!(!ordinary.absorb_newer(&full).overflowed);
+    let mut overflowed = build(
+        DeltaFlags::EMPTY,
+        &[Op::Palette(4, 2, 0.5), Op::Write(1, 0, 1, 3)],
+    );
+    let tiny = overflowed.arena().len() as usize;
+    assert!(overflowed.absorb_newer_within(&older, tiny).overflowed);
+    assert!(!overflowed.absorb_newer(&full).overflowed);
+    let palette = |d: &FrameDelta| -> Vec<_> {
+        d.palette_writes()
+            .iter()
+            .map(|w| (w.first, d.palette_entries(w).to_vec()))
+            .collect()
+    };
+    assert_eq!(palette(&ordinary), palette(&full));
+    assert_eq!(palette(&overflowed), palette(&full));
+    assert_eq!(ordinary.flags, overflowed.flags);
+    assert_eq!(written(&ordinary), written(&overflowed));
+    let start = Model::default();
+    assert_equivalent(
+        &start,
+        &older,
+        &full,
+        &ordinary,
+        "full into an ordinary delta",
     );
 }

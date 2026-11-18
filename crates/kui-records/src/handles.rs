@@ -98,6 +98,48 @@ handle!(
     RangeId
 );
 
+/// A resolved-row index, as records, local rows and segments name a row.
+///
+/// It is limited to 24 bits like every other index, so a wild row index
+/// cannot be written into a record. The drawing thread still bounds-checks
+/// it against its table.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Pod, Zeroable)]
+pub struct RowIndex(u32);
+
+impl RowIndex {
+    /// The largest row index.
+    pub const MAX_INDEX: u32 = (1 << 24) - 1;
+    /// Row 0.
+    pub const ZERO: Self = Self(0);
+
+    /// The row index `index`, or an error if it does not fit in 24 bits.
+    pub const fn new(index: u32) -> Result<Self, IndexTooLarge> {
+        if index > Self::MAX_INDEX {
+            Err(IndexTooLarge { index })
+        } else {
+            Ok(Self(index))
+        }
+    }
+
+    /// The index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+    /// Row `index` in this crate's tests, which name small rows only.
+    #[cfg(test)]
+    pub(crate) const fn test(index: u32) -> Self {
+        assert!(index <= Self::MAX_INDEX);
+        Self(index)
+    }
+
+    /// A word this crate wrote from a `RowIndex`.
+    pub(crate) const fn from_trusted(index: u32) -> Self {
+        debug_assert!(index <= Self::MAX_INDEX);
+        Self(index)
+    }
+}
+
 /// A slot in a device-level table (glyph atlas, sprite and image slots).
 ///
 /// A 24-bit index and an 8-bit generation in one word, as the GPU reads it
@@ -186,6 +228,14 @@ mod tests {
         );
         assert!(PropId::new(u32::MAX, 0).is_err());
         assert!(RangeId::new(1 << 24, 0).is_err());
+        assert_eq!(
+            RowIndex::new(RowIndex::MAX_INDEX).map(RowIndex::get),
+            Ok(RowIndex::MAX_INDEX)
+        );
+        assert_eq!(
+            RowIndex::new(1 << 24),
+            Err(IndexTooLarge { index: 1 << 24 })
+        );
     }
 
     #[test]

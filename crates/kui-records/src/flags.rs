@@ -7,8 +7,12 @@
 /// Snap the record's edges to device pixels after the row transform. Paint
 /// sets it only on records that stay axis-aligned under their row; the
 /// renderer never snaps a record without it.
+///
+/// A snapped edge or line centre moves by up to half a device pixel, so a
+/// snapped run's footprint pad grows by 0.5 px.
 pub const SNAP: u32 = 1 << 0;
-/// Widths (a border, a line) are in device pixels whatever the row's scale.
+/// Widths (a border, a line) are in device pixels whatever the row's
+/// scale, and so are a shadow quad's sigma and spread.
 pub const PIXEL_FIXED: u32 = 1 << 1;
 /// Colour word 0 is a literal sRGB8 colour, not a palette reference.
 pub const LIT0: u32 = 1 << 2;

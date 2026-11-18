@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::color::{Paint, Paint32};
 use crate::flags;
+use crate::handles::RowIndex;
 
 /// A line segment, 32 bytes, alignment 16.
 ///
@@ -31,7 +32,7 @@ pub struct LineRec {
     pub width: f32,
     pub(crate) color: Paint32,
     /// The resolved-row index.
-    pub row: u32,
+    pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
@@ -58,12 +59,12 @@ pub enum LineCap {
 
 impl LineRec {
     /// A solid butt-capped segment from `a` to `b`, drawn with `row`.
-    pub const fn new(a: [f32; 2], b: [f32; 2], width: f32, color: Paint, row: u32) -> Self {
+    pub const fn new(a: [f32; 2], b: [f32; 2], width: f32, color: Paint, row: RowIndex) -> Self {
         Self {
             ab: [a[0], a[1], b[0], b[1]],
             width,
             color: color.word(),
-            row,
+            row: row.get(),
             flags: color.apply_flag(0, 0),
         }
     }
@@ -132,10 +133,16 @@ mod tests {
 
     #[test]
     fn cap_and_dash_use_their_own_bits() {
-        let line = LineRec::new([10.0, 20.0], [110.0, 20.0], 10.0, Paint::slot(2), 1)
-            .with_cap(LineCap::Round)
-            .with_dash(200)
-            .with_common_flags(flags::PIXEL_FIXED | flags::LIT0 | flags::COMMON_RESERVED);
+        let line = LineRec::new(
+            [10.0, 20.0],
+            [110.0, 20.0],
+            10.0,
+            Paint::slot(2),
+            RowIndex::test(1),
+        )
+        .with_cap(LineCap::Round)
+        .with_dash(200)
+        .with_common_flags(flags::PIXEL_FIXED | flags::LIT0 | flags::COMMON_RESERVED);
         assert_eq!(line.cap(), Some(LineCap::Round));
         assert_eq!(line.dash(), 200);
         assert_eq!(

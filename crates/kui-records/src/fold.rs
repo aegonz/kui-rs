@@ -8,7 +8,9 @@
 
 use crate::delta::{ARENA_BUDGET_BYTES, DeltaFlags, FrameDelta, Run, SegmentWrite};
 
-/// What one fold did.
+/// What one fold did. The caller must read it: an overflow is the
+/// app thread's signal to publish a [`DeltaFlags::FULL`] delta next.
+#[must_use = "an overflowed fold must be answered with a FULL delta"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FoldReport {
     /// The newer delta's entries replayed: removals, segment writes, runs,
@@ -16,9 +18,11 @@ pub struct FoldReport {
     pub entries: usize,
     /// Bytes copied into the accumulated arena.
     pub bytes_copied: usize,
-    /// Whether this fold would have passed the arena budget, so the
-    /// accumulated delta was marked [`DeltaFlags::OVERFLOWED`]. The caller
-    /// counts it and publishes a [`DeltaFlags::FULL`] delta next.
+    /// Whether the accumulated delta is [`DeltaFlags::OVERFLOWED`] after
+    /// this fold: newly, because the newer delta would have passed the
+    /// arena budget or grown a pooled list, or still, because no FULL delta
+    /// has been absorbed since. Every such fold reports it. The caller
+    /// counts it and publishes a FULL delta next.
     pub overflowed: bool,
 }
 
@@ -40,48 +44,35 @@ impl FrameDelta {
     /// sequence number and target come from `newer`; each rider is
     /// `newer`'s when it has one.
     ///
-    /// - A `newer` that is [`DeltaFlags::FULL`] replaces every segment and
-    ///   row; this delta's palette writes are kept (moved to the front of
-    ///   the arena), since a full delta keeps the palette.
-    /// - If the arena holds bytes and would pass `budget_bytes`, the
-    ///   changes are dropped
-    ///   and the result is [`DeltaFlags::OVERFLOWED`]: riders only, until a
-    ///   full delta is absorbed.
-    ///
-    /// Nothing is allocated when this delta's capacities hold the result.
+    /// - A `newer` that is [`DeltaFlags::FULL`] replaces everything this
+    ///   delta holds, its palette writes included (every FULL delta writes
+    ///   the whole palette), and clears [`DeltaFlags::OVERFLOWED`].
+    /// - **The fold never allocates.** If replaying `newer` would pass
+    ///   `budget_bytes` or the capacity of the arena, of any list (runs,
+    ///   segment writes, removals, order edits, rows, palette writes) or of
+    ///   the private index, the changes are dropped and the result is
+    ///   [`DeltaFlags::OVERFLOWED`]: riders only, until a FULL delta is
+    ///   absorbed. The one exception is a delta emptied by a FULL `newer`:
+    ///   it takes that delta whatever its size, since refusing could never
+    ///   end, and a delta built past its shell was already counted when it
+    ///   was built ([`FrameDelta::arena_over_budget`]).
     pub fn absorb_newer_within(&mut self, newer: &Self, budget_bytes: usize) -> FoldReport {
         debug_assert!(newer.ranges().is_empty(), "range writes are not built yet");
         self.seq = newer.seq;
         self.target = newer.target;
         self.riders.absorb_newer(&newer.riders);
-        let newer_full = newer.flags.contains(DeltaFlags::FULL);
 
-        if self.flags.contains(DeltaFlags::OVERFLOWED) {
-            if !newer_full {
-                return FoldReport::default();
-            }
-            // The full delta answering the overflow writes the whole
-            // palette, so nothing of this one is kept.
+        if newer.flags.contains(DeltaFlags::FULL) {
             self.clear_changes();
             self.palette.clear();
             self.bytes.clear();
             self.flags = DeltaFlags::EMPTY;
-        } else if newer_full {
-            self.clear_changes();
-            self.compact_palette();
-            self.flags = if self.palette.is_empty() {
-                DeltaFlags::EMPTY
-            } else {
-                DeltaFlags::PALETTE
+        } else if self.flags.contains(DeltaFlags::OVERFLOWED) {
+            return FoldReport {
+                overflowed: true,
+                ..FoldReport::default()
             };
-        }
-
-        // An empty arena takes any delta: the budget bounds accumulation,
-        // and a single delta built past it is already counted by its
-        // builder (`arena_over_budget`).
-        if !self.bytes.is_empty()
-            && self.bytes.len() as usize + newer.bytes.len() as usize > budget_bytes
-        {
+        } else if !self.holds_room_for(newer, budget_bytes) {
             self.clear_changes();
             self.palette.clear();
             self.bytes.clear();
@@ -130,16 +121,33 @@ impl FrameDelta {
         report
     }
 
-    /// Move the palette writes' entries to the front of the arena, in
-    /// order, and drop everything after them.
-    fn compact_palette(&mut self) {
-        let mut end = 0;
-        for write in &mut self.palette {
-            let len = write.count * 16;
-            self.bytes.copy_within(write.offset, len, end);
-            write.offset = end;
-            end += len;
-        }
-        self.bytes.truncate(end);
+    /// Whether replaying `newer` here stays within `budget_bytes` and every
+    /// capacity, so it allocates nothing. Each of `newer`'s entries adds at
+    /// most one entry here, and its index bounds say how far this delta's
+    /// index would have to reach.
+    fn holds_room_for(&self, newer: &Self, budget_bytes: usize) -> bool {
+        let fits = |len: usize, more: usize, capacity: usize| len + more <= capacity;
+        let bytes = self.bytes.len() as usize;
+        let more_bytes = newer.bytes.len() as usize;
+        fits(bytes, more_bytes, budget_bytes.min(self.bytes.capacity()))
+            && fits(self.runs.len(), newer.runs.len(), self.runs.capacity())
+            && fits(
+                self.segments.len(),
+                newer.segments.len(),
+                self.segments.capacity(),
+            )
+            && fits(
+                self.removed.len(),
+                newer.removed.len(),
+                self.removed.capacity(),
+            )
+            && fits(self.order.len(), newer.order.len(), self.order.capacity())
+            && fits(self.rows.len(), newer.rows.len(), self.rows.capacity())
+            && fits(
+                self.palette.len(),
+                newer.palette.len(),
+                self.palette.capacity(),
+            )
+            && self.index_holds(newer)
     }
 }

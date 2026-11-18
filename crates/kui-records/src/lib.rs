@@ -47,8 +47,8 @@ pub use delta::{
     Run, SegmentHeader, SegmentRecorder, SegmentWrite, SurfaceGeometry,
 };
 pub use fold::FoldReport;
-pub use footprint::{AA_PAD_PX, Footprint};
-pub use handles::{IndexTooLarge, PropId, RangeId, SegmentId, SlotRef};
+pub use footprint::{AA_PAD_PX, Footprint, GivenBounds, SNAP_PAD_PX};
+pub use handles::{IndexTooLarge, PropId, RangeId, RowIndex, SegmentId, SlotRef};
 pub use line::{LineCap, LineRec};
 pub use quad::{QuadRec, QuadVariant};
 pub use record::{KindId, Record};

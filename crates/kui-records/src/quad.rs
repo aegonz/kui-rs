@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use kui_types::{CornerRadii, Rect};
 
 use crate::color::{Paint, Paint32};
+use crate::handles::RowIndex;
 use crate::{f16, flags};
 
 /// A quad, 48 bytes, alignment 16.
@@ -41,7 +42,7 @@ pub struct QuadRec {
     /// Rect variant: 0. Shadow variant: sigma (low) and spread as f16.
     pub aux: u32,
     /// The resolved-row index.
-    pub row: u32,
+    pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
@@ -69,7 +70,7 @@ pub enum QuadVariant {
 
 impl QuadRec {
     /// A filled rect with square corners and no border, drawn with `row`.
-    pub const fn new(rect: [f32; 4], fill: Paint, row: u32) -> Self {
+    pub const fn new(rect: [f32; 4], fill: Paint, row: RowIndex) -> Self {
         Self {
             rect,
             radii: [0, 0],
@@ -77,13 +78,13 @@ impl QuadRec {
             border: Paint32::palette(0, 0),
             border_w: 0.0,
             aux: 0,
-            row,
+            row: row.get(),
             flags: fill.apply_flag(0, 0),
         }
     }
 
     /// A filled `kui_types::Rect`.
-    pub fn from_rect(rect: Rect, fill: Paint, row: u32) -> Self {
+    pub fn from_rect(rect: Rect, fill: Paint, row: RowIndex) -> Self {
         Self::new(
             [
                 rect.origin.x,
@@ -98,7 +99,13 @@ impl QuadRec {
 
     /// A shadow box over `rect`, blurred by `sigma` and grown by `spread`
     /// (local units, or device px under `PIXEL_FIXED`).
-    pub const fn shadow(rect: [f32; 4], color: Paint, sigma: f32, spread: f32, row: u32) -> Self {
+    pub const fn shadow(
+        rect: [f32; 4],
+        color: Paint,
+        sigma: f32,
+        spread: f32,
+        row: RowIndex,
+    ) -> Self {
         let mut quad = Self::new(rect, color, row);
         quad.aux = f16::pack2(sigma, spread);
         quad.flags |= (QuadVariant::Shadow as u32) << flags::QUAD_VARIANT_SHIFT;
@@ -194,7 +201,7 @@ mod tests {
 
     #[test]
     fn constructors_set_words_and_their_literal_flags() {
-        let quad = QuadRec::new([0.0, 0.0, 10.0, 5.0], Paint::slot(9), 4)
+        let quad = QuadRec::new([0.0, 0.0, 10.0, 5.0], Paint::slot(9), RowIndex::test(4))
             .with_border(Paint::Literal(Color::RED), 2.0)
             .with_radii([1.0, 2.0, 3.0, 4.0])
             .with_common_flags(flags::SNAP | 0xF00);
@@ -215,7 +222,7 @@ mod tests {
 
     #[test]
     fn common_flags_cannot_set_literal_or_reserved_bits() {
-        let quad = QuadRec::new([0.0; 4], Paint::slot(9), 0)
+        let quad = QuadRec::new([0.0; 4], Paint::slot(9), RowIndex::ZERO)
             .with_common_flags(flags::LIT0 | flags::LIT1 | flags::COMMON_RESERVED);
         assert_eq!(
             quad.flags(),
@@ -229,7 +236,7 @@ mod tests {
 
     #[test]
     fn shadows_pack_sigma_and_spread() {
-        let quad = QuadRec::shadow([0.0; 4], Paint::slot(1), 6.0, -2.0, 0);
+        let quad = QuadRec::shadow([0.0; 4], Paint::slot(1), 6.0, -2.0, RowIndex::ZERO);
         assert_eq!(quad.variant(), Some(QuadVariant::Shadow));
         assert_eq!(f16::unpack2(quad.aux), (6.0, -2.0));
         assert_eq!(
