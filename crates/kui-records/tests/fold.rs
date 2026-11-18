@@ -1,7 +1,8 @@
-//! The fold of a displaced delta into a newer one, against a model of the
-//! drawing thread: applying the folded delta must equal applying the older
-//! delta and then the newer one. A table names each rule; a seeded random
-//! run checks chains of folds over valid app-side op sequences.
+//! The fold of a newer delta into the accumulated one, against a model of
+//! the drawing thread: applying the folded delta must equal applying the
+//! accumulated delta and then the newer one. A table names each rule; a
+//! seeded random run checks chains of folds over valid app-side op
+//! sequences.
 
 use std::collections::BTreeMap;
 
@@ -36,6 +37,9 @@ struct Model {
 
 /// The drawing thread's apply, in the order `FrameDelta` documents.
 fn apply(model: &mut Model, delta: &FrameDelta) {
+    if delta.flags.contains(DeltaFlags::OVERFLOWED) {
+        return;
+    }
     if delta.flags.contains(DeltaFlags::FULL) {
         model.segments.clear();
         model.rows.clear();
@@ -44,7 +48,7 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
         if model
             .segments
             .get(&id.index())
-            .is_some_and(|s| s.0 == id.generation())
+            .is_some_and(|s| s.0 <= id.generation())
         {
             model.segments.remove(&id.index());
         }
@@ -91,6 +95,10 @@ enum Op {
     Palette(u16, u16, f32),
 }
 
+fn seg(index: u32, generation: u32) -> SegmentId {
+    SegmentId::new(index, generation).expect("24-bit index")
+}
+
 fn build(flags: DeltaFlags, ops: &[Op]) -> FrameDelta {
     let mut delta = FrameDelta::new();
     build_into(&mut delta, flags, ops);
@@ -103,7 +111,7 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
         match op {
             Op::Write(index, generation, order_key, tag) => {
                 let mut segment = delta.begin_segment(SegmentHeader {
-                    id: SegmentId::new(index, generation),
+                    id: seg(index, generation),
                     layer: Layer::Base,
                     root_row: 0,
                     order_key,
@@ -113,17 +121,13 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
                 if tag % 2 == 1 {
                     segment.push(&[LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), tag); 2]);
                 }
-                segment.finish([0.0, 0.0, 1.0, 1.0]);
+                segment.finish();
             }
-            Op::Remove(index, generation) => {
-                delta.remove_segment(SegmentId::new(index, generation))
-            }
-            Op::Order(index, generation, key) => {
-                delta.set_order_key(SegmentId::new(index, generation), key)
-            }
+            Op::Remove(index, generation) => delta.remove_segment(seg(index, generation)),
+            Op::Order(index, generation, key) => delta.set_order_key(seg(index, generation), key),
             Op::Row(index, generation, parent) => {
                 delta.write_row(
-                    PropId::new(index, generation),
+                    PropId::new(index, generation).expect("24-bit index"),
                     RowLocal::new(parent, RowKind::Affine),
                 );
             }
@@ -235,7 +239,34 @@ fn fold_rules() {
             (none, &[Remove(1, 0), Write(1, 1, 1, 1)]),
             (none, &[Remove(1, 1)]),
             |d| {
-                assert_eq!((written(d), removed(d)), (vec![], vec![(1, 0), (1, 1)]));
+                assert_eq!((written(d), removed(d)), (vec![], vec![(1, 1)]));
+            },
+        ),
+        (
+            "a replace without a remove, then a remove, leaves nothing",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Write(1, 1, 1, 1)]),
+            (none, &[Remove(1, 1)]),
+            |d| {
+                assert_eq!((written(d), removed(d)), (vec![], vec![(1, 1)]));
+            },
+        ),
+        (
+            "a replace and its remove in one delta leave nothing",
+            &[Write(1, 0, 0, 0)],
+            (none, &[]),
+            (none, &[Write(1, 1, 1, 1), Remove(1, 1)]),
+            |d| {
+                assert_eq!((written(d), removed(d)), (vec![], vec![(1, 1)]));
+            },
+        ),
+        (
+            "a stale remove keeps the newer occupant",
+            &[Write(1, 0, 0, 0)],
+            (none, &[Write(1, 1, 1, 1)]),
+            (none, &[Remove(1, 0)]),
+            |d| {
+                assert_eq!(written(d), [(1, 1, 1)]);
             },
         ),
         (
@@ -291,8 +322,8 @@ fn fold_rules() {
             (none, &[Write(1, 0, 5, 3)]),
             (none, &[Order(1, 0, 9)]),
             |d| {
-                assert_eq!(written(d), [(1, 0, 5)]);
-                assert_eq!(d.order_edits()[0].key, 9);
+                assert_eq!(written(d), [(1, 0, 9)], "the write takes the key");
+                assert!(d.order_edits().is_empty());
             },
         ),
         (
@@ -311,7 +342,7 @@ fn fold_rules() {
             },
         ),
         (
-            "older palette writes apply first",
+            "accumulated palette writes apply first",
             &[],
             (none, &[Palette(0, 4, 0.25)]),
             (none, &[Palette(2, 1, 0.75)]),
@@ -322,12 +353,23 @@ fn fold_rules() {
             },
         ),
         (
-            "a full newer delta drops the older one",
+            "a full newer delta drops the older one but not its palette",
             &[Write(1, 0, 0, 0)],
-            (none, &[Write(1, 0, 4, 3), Remove(5, 0)]),
+            (
+                none,
+                &[
+                    Palette(1, 2, 0.5),
+                    Write(1, 0, 4, 3),
+                    Remove(5, 0),
+                    Palette(0, 1, 0.25),
+                ],
+            ),
             (full, &[Write(2, 0, 1, 2)]),
             |d| {
                 assert_eq!((written(d), removed(d)), (vec![(2, 0, 1)], vec![]));
+                let firsts: Vec<_> = d.palette_writes().iter().map(|p| p.first).collect();
+                assert_eq!(firsts, [1, 0]);
+                assert!(d.flags.contains(DeltaFlags::FULL | DeltaFlags::PALETTE));
             },
         ),
         (
@@ -346,8 +388,9 @@ fn fold_rules() {
         apply(&mut model, &build(DeltaFlags::FULL, start));
         let older = build(older_flags, older_ops);
         let newer = build(newer_flags, newer_ops);
-        let mut folded = build(newer_flags, newer_ops);
-        folded.absorb_displaced(&older);
+        let mut folded = build(older_flags, older_ops);
+        let report = folded.absorb_newer(&newer);
+        assert!(!report.overflowed, "{rule}");
         check(&folded);
         assert_equivalent(&model, &older, &newer, &folded, rule);
     }
@@ -357,42 +400,54 @@ fn fold_rules() {
 fn a_folded_write_and_edit_of_one_id_survive_a_second_fold() {
     // A folded delta can hold an older write and a newer edit of the same
     // index; folding it again must keep the edit's key.
-    let first = build(DeltaFlags::EMPTY, &[Op::Write(4, 0, 18, 2)]);
-    let mut second = build(DeltaFlags::EMPTY, &[Op::Order(4, 0, 84)]);
-    second.absorb_displaced(&first);
-    let mut third = build(DeltaFlags::EMPTY, &[Op::Write(1, 0, 1, 2)]);
-    third.absorb_displaced(&second);
+    let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(4, 0, 18, 2)]);
+    accumulated.absorb_newer(&build(DeltaFlags::EMPTY, &[Op::Order(4, 0, 84)]));
+    accumulated.absorb_newer(&build(DeltaFlags::EMPTY, &[Op::Write(1, 0, 1, 2)]));
     let mut model = Model::default();
-    apply(&mut model, &third);
+    apply(&mut model, &accumulated);
     assert_eq!(model.segments[&4].1, 84);
 }
 
 #[test]
 fn surviving_writes_carry_their_bytes() {
-    let older = build(
+    let newer = build(
         DeltaFlags::EMPTY,
         &[Op::Write(1, 0, 10, 3), Op::Write(4, 2, 1, 6)],
     );
-    let mut newer = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 5, 4)]);
-    newer.absorb_displaced(&older);
-    for write in older.segments() {
-        let folded = newer
+    let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 5, 4)]);
+    let report = accumulated.absorb_newer(&newer);
+    assert_eq!(report.bytes_copied, newer.arena().len() as usize);
+    for write in newer.segments() {
+        let folded = accumulated
             .segments()
             .iter()
             .find(|w| w.id == write.id)
-            .expect("survives");
-        let runs: Vec<_> = newer
+            .expect("absorbed");
+        let runs: Vec<_> = accumulated
             .runs_of(folded)
             .iter()
-            .map(|r| (r.kind, newer.run_bytes(r).to_vec()))
+            .map(|r| {
+                (
+                    r.kind,
+                    r.row,
+                    r.bounds,
+                    r.pad,
+                    accumulated.run_bytes(r).to_vec(),
+                )
+            })
             .collect();
-        let original: Vec<_> = older
+        let original: Vec<_> = newer
             .runs_of(write)
             .iter()
-            .map(|r| (r.kind, older.run_bytes(r).to_vec()))
+            .map(|r| (r.kind, r.row, r.bounds, r.pad, newer.run_bytes(r).to_vec()))
             .collect();
         assert_eq!(runs, original);
-        assert!(newer.runs_of(folded).iter().all(|r| r.offset % 16 == 0));
+        assert!(
+            accumulated
+                .runs_of(folded)
+                .iter()
+                .all(|r| r.offset % 16 == 0)
+        );
     }
 }
 
@@ -403,17 +458,19 @@ fn riders_keep_the_newest_request_and_fill_gaps() {
         height: 600.0,
         scale: 2.0,
     };
-    let mut older = FrameDelta::new();
-    older.riders = Riders {
+    let mut accumulated = FrameDelta::new();
+    accumulated.riders = Riders {
         geometry: Some(geometry),
         present_mode: Some(PresentModeRequest::Immediate),
     };
     let mut newer = FrameDelta::new();
+    newer.seq = 9;
     newer.riders.present_mode = Some(PresentModeRequest::Fifo);
     newer.flags.insert(DeltaFlags::FULL);
-    newer.absorb_displaced(&older);
+    accumulated.absorb_newer(&newer);
+    assert_eq!(accumulated.seq, 9);
     assert_eq!(
-        newer.riders,
+        accumulated.riders,
         Riders {
             geometry: Some(geometry),
             present_mode: Some(PresentModeRequest::Fifo)
@@ -446,6 +503,14 @@ struct App {
 }
 
 impl App {
+    fn mount(&mut self, index: u32, rng: &mut Rng) -> Op {
+        let generation = *self.next_generation.entry(index).or_insert(0);
+        self.next_generation.insert(index, generation + 1);
+        let (key, tag) = (u64::from(rng.below(100)), rng.below(1000));
+        self.live.insert(index, (generation, key, tag));
+        Op::Write(index, generation, key, tag)
+    }
+
     fn full_frame(&self) -> Vec<Op> {
         let mut ops: Vec<_> = self
             .live
@@ -461,7 +526,7 @@ impl App {
         for _ in 0..rng.below(12) {
             let index = rng.below(12);
             let live = self.live.get(&index).copied();
-            let op = match (rng.below(7), live) {
+            let op = match (rng.below(9), live) {
                 (0 | 1, Some((generation, key, _))) => {
                     let tag = rng.below(1000);
                     let key = if rng.below(2) == 0 {
@@ -499,13 +564,18 @@ impl App {
                     1 + rng.below(3) as u16,
                     rng.below(4) as f32,
                 ),
-                (_, None) => {
-                    let generation = *self.next_generation.entry(index).or_insert(0);
-                    self.next_generation.insert(index, generation + 1);
-                    let (key, tag) = (u64::from(rng.below(100)), rng.below(1000));
-                    self.live.insert(index, (generation, key, tag));
-                    Op::Write(index, generation, key, tag)
+                // A remount over the live occupant, with no removal.
+                (7, Some((generation, _, _))) => {
+                    self.dead.push((index, generation));
+                    self.mount(index, rng)
                 }
+                // A stale removal: its generation is older than anything
+                // mounted at its index since.
+                (8, _) if !self.dead.is_empty() => {
+                    let (index, generation) = self.dead[rng.below(self.dead.len() as u32) as usize];
+                    Op::Remove(index, generation)
+                }
+                (_, None) => self.mount(index, rng),
                 _ => continue,
             };
             ops.push(op);
@@ -533,14 +603,65 @@ fn chains_of_folds_equal_applying_each_delta() {
                 build(DeltaFlags::EMPTY, &app.frame(&mut rng))
             };
             apply(&mut sequential, &delta);
-            let mut newest = delta;
-            if let Some(older) = folded.take() {
-                newest.absorb_displaced(&older);
+            match &mut folded {
+                Some(accumulated) => {
+                    let report = accumulated.absorb_newer(&delta);
+                    assert!(!report.overflowed);
+                }
+                None => folded = Some(delta),
             }
-            folded = Some(newest);
         }
         let mut at_once = model;
         apply(&mut at_once, folded.as_ref().expect("at least one delta"));
         assert_eq!(at_once, sequential, "round {round}");
     }
+}
+
+#[test]
+fn passing_the_budget_overflows_until_a_full_delta() {
+    let frame = build(
+        DeltaFlags::EMPTY,
+        &[Op::Write(1, 0, 1, 3), Op::Row(0, 0, 1)],
+    );
+    let frame_bytes = frame.arena().len() as usize;
+    let budget = 3 * frame_bytes;
+    let mut accumulated = build(DeltaFlags::EMPTY, &[Op::Write(2, 0, 1, 3)]);
+    accumulated.riders.present_mode = Some(PresentModeRequest::Mailbox);
+    let mut overflows = 0;
+    for _ in 0..4 {
+        let report = accumulated.absorb_newer_within(&frame, budget);
+        overflows += usize::from(report.overflowed);
+        assert!(accumulated.arena().len() as usize <= budget);
+    }
+    assert_eq!(overflows, 1, "the third frame would pass the budget");
+    assert!(accumulated.flags.contains(DeltaFlags::OVERFLOWED));
+    assert!(accumulated.segments().is_empty() && accumulated.rows().is_empty());
+    assert_eq!(
+        accumulated.riders.present_mode,
+        Some(PresentModeRequest::Mailbox)
+    );
+    let mut model = Model::default();
+    apply(
+        &mut model,
+        &build(DeltaFlags::FULL, &[Op::Write(9, 0, 0, 0)]),
+    );
+    let before = model.clone();
+    apply(&mut model, &accumulated);
+    assert_eq!(model, before, "an overflowed delta keeps what is drawn");
+
+    let full = build(
+        DeltaFlags::FULL,
+        &[Op::Write(1, 0, 1, 3), Op::Palette(0, 2, 1.0)],
+    );
+    let report = accumulated.absorb_newer_within(&full, budget);
+    assert!(!report.overflowed);
+    assert!(!accumulated.flags.contains(DeltaFlags::OVERFLOWED));
+    assert!(accumulated.flags.contains(DeltaFlags::FULL));
+    assert_equivalent(
+        &before,
+        &FrameDelta::new(),
+        &full,
+        &accumulated,
+        "after the overflow",
+    );
 }

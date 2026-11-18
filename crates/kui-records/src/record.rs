@@ -64,6 +64,9 @@ pub trait Record: Pod + sealed::Sealed {
     /// `size_of::<Self>()`, also the `min_binding_size` of the kind's
     /// storage binding.
     const SIZE: usize = Self::KIND.record_size();
+
+    /// The resolved-row index the record is drawn with.
+    fn row(&self) -> u32;
 }
 
 macro_rules! record_kind {
@@ -71,11 +74,17 @@ macro_rules! record_kind {
         impl sealed::Sealed for $ty {}
         impl Record for $ty {
             const KIND: KindId = KindId::$kind;
+
+            fn row(&self) -> u32 {
+                self.row
+            }
         }
         const _: () = {
             assert!(size_of::<$ty>() == KindId::$kind.record_size());
             assert!(align_of::<$ty>() == 16);
             assert!(size_of::<$ty>() % 16 == 0);
+            assert!(std::mem::offset_of!($ty, row) == size_of::<$ty>() - 8);
+            assert!(std::mem::offset_of!($ty, flags) == size_of::<$ty>() - 4);
         };
     };
 }

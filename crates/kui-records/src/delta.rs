@@ -10,12 +10,14 @@
 
 use crate::arena::AlignedArena;
 use crate::color::PaletteEntry;
+use crate::footprint::{Footprint, union};
 use crate::handles::{PropId, SegmentId};
 use crate::record::{KindId, Record};
 use crate::row::RowLocal;
 
-/// The starting arena budget of one delta shell. Exceeding it is allowed
-/// (the arena grows) and reported by [`FrameDelta::arena_over_budget`].
+/// The arena budget of one delta shell. A delta built past it grows (and
+/// [`FrameDelta::arena_over_budget`] reports it); the fold's default
+/// budget is this too.
 pub const ARENA_BUDGET_BYTES: usize = 4 << 20;
 
 /// "None" in the delta's private index.
@@ -39,11 +41,17 @@ impl DeltaFlags {
     pub const EMPTY: Self = Self(0);
     /// A full delta (the answer to a RESYNC): the drawing thread drops
     /// every segment and row it holds and rebuilds from this delta alone.
+    /// The palette is kept.
     pub const FULL: Self = Self(1 << 0);
     /// The delta writes the palette.
     pub const PALETTE: Self = Self(1 << 1);
     /// The row ids were renumbered (a structural frame).
     pub const ROWS_RENUMBERED: Self = Self(1 << 2);
+    /// Folding passed the accumulated delta's arena budget, so its changes
+    /// were dropped: it carries only riders. The drawing thread keeps what
+    /// it holds and draws it, and the app, told by the fold, publishes a
+    /// [`DeltaFlags::FULL`] delta that also writes the whole palette.
+    pub const OVERFLOWED: Self = Self(1 << 3);
 
     /// Whether every flag of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -53,6 +61,11 @@ impl DeltaFlags {
     /// Set the flags of `other`.
     pub const fn insert(&mut self, other: Self) {
         self.0 |= other.0;
+    }
+
+    /// Clear the flags of `other`.
+    pub const fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
     }
 
     /// The raw bits.
@@ -87,7 +100,8 @@ pub struct SegmentHeader {
     pub id: SegmentId,
     /// Its layer.
     pub layer: Layer,
-    /// The row its records are drawn with when they name no other.
+    /// The row the segment's order and clip group hang from: the node's
+    /// own row. Each run names the row its records are drawn with.
     pub root_row: u32,
     /// Its painter's order across segments: lower draws first.
     pub order_key: u64,
@@ -95,18 +109,15 @@ pub struct SegmentHeader {
     pub clip_group: u32,
 }
 
-/// One segment's new contents: its runs, bounds and order key.
+/// One segment's new contents: its runs and order key. Its footprint is
+/// its runs' footprints; a segment with no runs has none.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SegmentWrite {
     /// Painter's order across segments: lower draws first.
     pub order_key: u64,
-    /// The union of the records' bounds in local units (x0, y0, x1, y1),
-    /// computed by paint as it writes, so the drawing thread never scans
-    /// records.
-    pub bounds: [f32; 4],
     /// The segment.
     pub id: SegmentId,
-    /// The row its records are drawn with when they name no other.
+    /// The row the segment's order and clip group hang from.
     pub root_row: u32,
     /// Its clip group.
     pub clip_group: u32,
@@ -119,13 +130,25 @@ pub struct SegmentWrite {
     pub layer: Layer,
 }
 
-/// A run: consecutive records of one kind inside a segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A run: consecutive records of one kind and one row inside a segment,
+/// with the footprint paint computed as it wrote them.
+///
+/// The run's footprint is `bounds`, transformed by `row`'s world affine,
+/// grown by `pad` device pixels. Every record of the run names `row`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Run {
+    /// The union of the records' local boxes, x0, y0, x1, y1 in `row`'s
+    /// local units.
+    pub bounds: [f32; 4],
     /// Where the records start in the delta's arena (a multiple of 16).
     pub offset: u32,
     /// How many records.
     pub count: u32,
+    /// The resolved-row index every record of the run is drawn with.
+    pub row: u32,
+    /// How far past the transformed `bounds` the records draw, in device
+    /// pixels: the largest pixel-fixed reach plus 1 px of anti-aliasing.
+    pub pad: f32,
     /// Their kind.
     pub kind: KindId,
 }
@@ -198,8 +221,9 @@ pub enum PresentModeRequest {
 
 /// One-shot requests riding a delta.
 ///
-/// The drawing thread applies them before it draws. A displaced delta's riders are never lost: the newer delta's
-/// own request wins, and a field it leaves empty takes the older one's.
+/// The drawing thread applies them before it draws. Folding never loses
+/// one: the newer delta's own request wins, and a field it leaves empty
+/// keeps the accumulated one's.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Riders {
     /// A resize.
@@ -209,10 +233,11 @@ pub struct Riders {
 }
 
 impl Riders {
-    /// Fold the riders of a displaced, older delta into these.
-    pub fn fold_displaced(&mut self, older: &Self) {
-        self.geometry = self.geometry.or(older.geometry);
-        self.present_mode = self.present_mode.or(older.present_mode);
+    /// Take the requests of a newer delta, keeping these where it has
+    /// none.
+    pub fn absorb_newer(&mut self, newer: &Self) {
+        self.geometry = newer.geometry.or(self.geometry);
+        self.present_mode = newer.present_mode.or(self.present_mode);
     }
 }
 
@@ -223,11 +248,13 @@ pub struct DeltaCapacity {
     pub arena_bytes: usize,
     /// Segment writes.
     pub segments: usize,
-    /// Runs.
+    /// Runs. An accumulated delta keeps superseded runs as garbage, so
+    /// this bounds how many it holds before the vector grows.
     pub runs: usize,
     /// Removals, order edits, row writes and palette writes, each.
     pub edits: usize,
-    /// The largest segment or row index expected, plus one.
+    /// The largest segment or row index expected, plus one: the private
+    /// index's length.
     pub ids: usize,
 }
 
@@ -245,14 +272,20 @@ impl DeltaCapacity {
 /// One delta's lookup of its own entries by id index, so a later write of
 /// the same id and the fold find an earlier entry in O(1). Entries carry
 /// the epoch of the delta's contents they belong to, so a reset is O(1).
-#[derive(Debug, Default)]
+///
+/// Its memory is proportional to the largest index the delta has seen
+/// (16 bytes per segment index, 8 per row index), which the 24-bit index
+/// limit of the handles bounds.
+#[derive(Debug)]
 struct Index {
     epoch: u32,
     segments: Vec<SegmentSlot>,
     props: Vec<PropSlot>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// A segment index's entries in one delta. Each is a position in its
+/// list, or `NONE`; an index has at most one of each.
+#[derive(Debug, Clone, Copy)]
 struct SegmentSlot {
     epoch: u32,
     write: u32,
@@ -260,17 +293,23 @@ struct SegmentSlot {
     order: u32,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct PropSlot {
     epoch: u32,
     row: u32,
 }
 
-const EMPTY_SEGMENT: SegmentSlot = SegmentSlot {
+/// Stamped with epoch 0, which a live index never has.
+const STALE_SEGMENT: SegmentSlot = SegmentSlot {
     epoch: 0,
     write: NONE,
     remove: NONE,
     order: NONE,
+};
+
+const STALE_PROP: PropSlot = PropSlot {
+    epoch: 0,
+    row: NONE,
 };
 
 impl Index {
@@ -285,20 +324,20 @@ impl Index {
     fn segment(&self, index: u32) -> SegmentSlot {
         match self.segments.get(index as usize) {
             Some(slot) if slot.epoch == self.epoch => *slot,
-            _ => EMPTY_SEGMENT,
+            _ => STALE_SEGMENT,
         }
     }
 
     fn segment_mut(&mut self, index: u32) -> &mut SegmentSlot {
         let i = index as usize;
         if i >= self.segments.len() {
-            self.segments.resize(i + 1, SegmentSlot::default());
+            self.segments.resize(i + 1, STALE_SEGMENT);
         }
         let slot = &mut self.segments[i];
         if slot.epoch != self.epoch {
             *slot = SegmentSlot {
                 epoch: self.epoch,
-                ..EMPTY_SEGMENT
+                ..STALE_SEGMENT
             };
         }
         slot
@@ -314,7 +353,7 @@ impl Index {
     fn set_prop_row(&mut self, index: u32, row: u32) {
         let i = index as usize;
         if i >= self.props.len() {
-            self.props.resize(i + 1, PropSlot::default());
+            self.props.resize(i + 1, STALE_PROP);
         }
         self.props[i] = PropSlot {
             epoch: self.epoch,
@@ -326,8 +365,8 @@ impl Index {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             // Once every 2^32 resets: stale stamps could match again.
-            self.segments.fill(SegmentSlot::default());
-            self.props.fill(PropSlot::default());
+            self.segments.fill(STALE_SEGMENT);
+            self.props.fill(STALE_PROP);
             self.epoch = 1;
         }
     }
@@ -337,13 +376,22 @@ impl Index {
 /// one frame, with its pooled byte arena.
 ///
 /// **Apply order.** The drawing thread applies a delta's parts in this
-/// order: if [`DeltaFlags::FULL`] is set, it first drops every segment and
-/// row; then removals (each only if the generation matches the live one),
-/// segment writes (a write whose generation differs from the live one
-/// replaces it), order edits (each only if the generation matches), local
-/// rows, and palette writes in list order. The builder and
-/// [`FrameDelta::absorb_displaced`] keep a delta's meaning under that
-/// order.
+/// order. If [`DeltaFlags::OVERFLOWED`] is set, it applies only the riders
+/// and stops. If [`DeltaFlags::FULL`] is set, it first drops every segment
+/// and row. Then:
+/// 1. removals: a removal of (index, g) removes whatever is live at that
+///    index with a generation not newer than g;
+/// 2. segment writes: a write replaces whatever is live at its index;
+/// 3. order edits: each applies only if the live generation equals its
+///    own;
+/// 4. local rows;
+/// 5. palette writes, in list order.
+///
+/// Building a delta by a sequence of calls means the same as applying
+/// those calls one by one in that order, and so does
+/// [`FrameDelta::absorb_newer`]. That holds for the app's own use of its
+/// id spaces: a generation is never reused, and an index is rewritten only
+/// with its live generation or a newer one.
 ///
 /// **Reuse.** [`FrameDelta::reset`] keeps every capacity; a reset delta
 /// refilled with the same shape allocates nothing.
@@ -362,8 +410,6 @@ pub struct FrameDelta {
     pub(crate) segments: Vec<SegmentWrite>,
     pub(crate) runs: Vec<Run>,
     pub(crate) removed: Vec<SegmentId>,
-    /// For each removal, the previous removal of the same index, or NONE.
-    removed_prev: Vec<u32>,
     pub(crate) order: Vec<OrderEdit>,
     pub(crate) rows: Vec<RowWrite>,
     pub(crate) palette: Vec<PaletteWrite>,
@@ -398,6 +444,27 @@ impl std::fmt::Display for PaletteRangeError {
 
 impl std::error::Error for PaletteRangeError {}
 
+/// Records given as one run that name more than one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MixedRows {
+    /// The first record's row.
+    pub first: u32,
+    /// The first other row found.
+    pub other: u32,
+}
+
+impl std::fmt::Display for MixedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "records of one run name rows {} and {}",
+            self.first, self.other
+        )
+    }
+}
+
+impl std::error::Error for MixedRows {}
+
 impl FrameDelta {
     /// An empty delta with no capacity.
     pub fn new() -> Self {
@@ -410,7 +477,6 @@ impl FrameDelta {
             segments: Vec::new(),
             runs: Vec::new(),
             removed: Vec::new(),
-            removed_prev: Vec::new(),
             order: Vec::new(),
             rows: Vec::new(),
             palette: Vec::new(),
@@ -426,7 +492,6 @@ impl FrameDelta {
             segments: Vec::with_capacity(capacity.segments),
             runs: Vec::with_capacity(capacity.runs),
             removed: Vec::with_capacity(capacity.edits),
-            removed_prev: Vec::with_capacity(capacity.edits),
             order: Vec::with_capacity(capacity.edits),
             rows: Vec::with_capacity(capacity.edits),
             palette: Vec::with_capacity(capacity.edits),
@@ -441,14 +506,19 @@ impl FrameDelta {
         self.target = PresentTime::default();
         self.flags = DeltaFlags::EMPTY;
         self.riders = Riders::default();
+        self.clear_changes();
+        self.palette.clear();
         self.bytes.clear();
+    }
+
+    /// Drop every segment, run, removal, order edit, row and range write,
+    /// keeping the palette writes and the arena.
+    pub(crate) fn clear_changes(&mut self) {
         self.segments.clear();
         self.runs.clear();
         self.removed.clear();
-        self.removed_prev.clear();
         self.order.clear();
         self.rows.clear();
-        self.palette.clear();
         self.ranges.clear();
         self.index.reset();
     }
@@ -467,36 +537,63 @@ impl FrameDelta {
         }
     }
 
-    /// Remove a segment. Drops an earlier write and order edit of the same
-    /// id in this delta.
+    /// Remove whatever is live at `id`'s index with a generation not newer
+    /// than `id`'s. Drops this delta's write and order edit of the index
+    /// when their generation is not newer either; an index keeps one
+    /// removal, of the newest generation asked for.
     pub fn remove_segment(&mut self, id: SegmentId) {
         let slot = self.index.segment(id.index());
-        if slot.write != NONE && self.segments[slot.write as usize].id == id {
+        if slot.write != NONE
+            && self.segments[slot.write as usize].id.generation() <= id.generation()
+        {
             self.drop_write(slot.write);
         }
-        if slot.order != NONE && self.order[slot.order as usize].id == id {
+        if slot.order != NONE && self.order[slot.order as usize].id.generation() <= id.generation()
+        {
             self.drop_order_edit(slot.order);
         }
-        if !self.removes(id) {
-            self.push_remove(id);
+        if slot.remove == NONE {
+            let at = self.removed.len() as u32;
+            self.removed.push(id);
+            self.index.segment_mut(id.index()).remove = at;
+        } else {
+            let pending = &mut self.removed[slot.remove as usize];
+            if pending.generation() < id.generation() {
+                *pending = id;
+            }
         }
     }
 
     /// Give a segment that is not re-recorded a new order key. A write of
-    /// the same id in this delta takes the key in place.
+    /// the same id in this delta takes the key in place. An edit that can
+    /// match nothing live is dropped: one of another generation than this
+    /// delta's write, or of a generation this delta removes.
     pub fn set_order_key(&mut self, id: SegmentId, key: u64) {
         let slot = self.index.segment(id.index());
-        if slot.write != NONE && self.segments[slot.write as usize].id == id {
-            self.segments[slot.write as usize].order_key = key;
-        } else if slot.order != NONE {
-            // Of two edits of one index, the later generation's is the
-            // live occupant's; the earlier one's edit is a no-op.
+        if slot.write != NONE {
+            let write = &mut self.segments[slot.write as usize];
+            if write.id == id {
+                write.order_key = key;
+            }
+            return;
+        }
+        if slot.remove != NONE && id.generation() <= self.removed[slot.remove as usize].generation()
+        {
+            // The removal took every generation up to its own.
+            return;
+        }
+        if slot.order != NONE {
+            // Of two edits of one index, only the later generation's can
+            // match the live occupant: the earlier one names a segment
+            // already replaced.
             let pending = &mut self.order[slot.order as usize];
-            if not_older(id, pending.id) {
+            if pending.id.generation() <= id.generation() {
                 *pending = OrderEdit { id, key };
             }
         } else {
-            self.push_order_edit(OrderEdit { id, key });
+            let at = self.order.len() as u32;
+            self.order.push(OrderEdit { id, key });
+            self.index.segment_mut(id.index()).order = at;
         }
     }
 
@@ -507,7 +604,9 @@ impl FrameDelta {
         if at != NONE {
             self.rows[at as usize] = RowWrite { id, row };
         } else {
-            self.push_row(RowWrite { id, row });
+            let at = self.rows.len() as u32;
+            self.rows.push(RowWrite { id, row });
+            self.index.set_prop_row(id.index(), at);
         }
     }
 
@@ -524,16 +623,20 @@ impl FrameDelta {
                 count: entries.len(),
             });
         }
+        self.push_palette(first.into(), entries);
+        Ok(())
+    }
+
+    pub(crate) fn push_palette(&mut self, first: u32, entries: &[PaletteEntry]) {
         if !entries.is_empty() {
             let offset = self.bytes.push(entries);
             self.palette.push(PaletteWrite {
-                first: first as u32,
+                first,
                 count: entries.len() as u32,
                 offset,
             });
             self.flags.insert(DeltaFlags::PALETTE);
         }
-        Ok(())
     }
 
     /// The segment writes, in no particular order (each index at most once).
@@ -541,7 +644,8 @@ impl FrameDelta {
         &self.segments
     }
 
-    /// Every run; a segment's are [`FrameDelta::runs_of`].
+    /// Every run, superseded ones included; a segment's are
+    /// [`FrameDelta::runs_of`].
     pub fn runs(&self) -> &[Run] {
         &self.runs
     }
@@ -563,7 +667,7 @@ impl FrameDelta {
         (run.kind == R::KIND).then(|| bytemuck::cast_slice(self.run_bytes(run)))
     }
 
-    /// The removed segments.
+    /// The removals (each index at most once).
     pub fn removed(&self) -> &[SegmentId] {
         &self.removed
     }
@@ -615,59 +719,19 @@ impl FrameDelta {
             && self.riders == Riders::default()
     }
 
-    /// Whether this delta removes exactly `id`.
-    pub(crate) fn removes(&self, id: SegmentId) -> bool {
-        let mut at = self.index.segment(id.index()).remove;
-        while at != NONE {
-            if self.removed[at as usize] == id {
-                return true;
-            }
-            at = self.removed_prev[at as usize];
+    /// Commit a segment write whose runs are already in place: it
+    /// replaces this delta's write and order edit of the same index.
+    pub(crate) fn commit_write(&mut self, write: SegmentWrite) {
+        let slot = self.index.segment(write.id.index());
+        if slot.write != NONE {
+            self.drop_write(slot.write);
         }
-        false
-    }
-
-    /// Whether this delta writes the segment index `index` (any generation).
-    pub(crate) fn writes_index(&self, index: u32) -> bool {
-        self.index.segment(index).write != NONE
-    }
-
-    /// The position of this delta's order edit of `index`, if any.
-    pub(crate) fn order_edit_of(&self, index: u32) -> Option<usize> {
-        let at = self.index.segment(index).order;
-        (at != NONE).then_some(at as usize)
-    }
-
-    /// Whether this delta writes the row index `index`.
-    pub(crate) fn writes_row(&self, index: u32) -> bool {
-        self.index.prop_row(index) != NONE
-    }
-
-    pub(crate) fn push_write(&mut self, write: SegmentWrite) {
+        if slot.order != NONE {
+            self.drop_order_edit(slot.order);
+        }
         let at = self.segments.len() as u32;
         self.segments.push(write);
         self.index.segment_mut(write.id.index()).write = at;
-    }
-
-    pub(crate) fn push_remove(&mut self, id: SegmentId) {
-        let at = self.removed.len() as u32;
-        let slot = self.index.segment_mut(id.index());
-        let prev = slot.remove;
-        slot.remove = at;
-        self.removed.push(id);
-        self.removed_prev.push(prev);
-    }
-
-    pub(crate) fn push_order_edit(&mut self, edit: OrderEdit) {
-        let at = self.order.len() as u32;
-        self.order.push(edit);
-        self.index.segment_mut(edit.id.index()).order = at;
-    }
-
-    pub(crate) fn push_row(&mut self, write: RowWrite) {
-        let at = self.rows.len() as u32;
-        self.rows.push(write);
-        self.index.set_prop_row(write.id.index(), at);
     }
 
     /// Drop the write at `at`; its runs and bytes stay as garbage until
@@ -691,13 +755,6 @@ impl FrameDelta {
     }
 }
 
-/// Whether `id`'s generation is the same as `other`'s or later, in serial
-/// number order (so a generation that wrapped past `u32::MAX` is still
-/// later).
-pub(crate) const fn not_older(id: SegmentId, other: SegmentId) -> bool {
-    (id.generation().wrapping_sub(other.generation()) as i32) >= 0
-}
-
 /// Writes one segment's runs into a delta. Dropped without
 /// [`SegmentRecorder::finish`], it takes its runs and bytes back out.
 #[must_use = "a segment is written only when it is finished"]
@@ -710,52 +767,100 @@ pub struct SegmentRecorder<'a> {
 }
 
 impl SegmentRecorder<'_> {
-    /// Append `records` as a run, copying their bytes into the arena at a
-    /// 16-aligned offset. Records of the same kind as the previous run
-    /// extend it.
-    pub fn push<R: Record>(&mut self, records: &[R]) {
+    /// Append `records`, copying their bytes into the arena at a 16-aligned
+    /// offset. Records are split into runs where their row changes; a run
+    /// that continues the previous one's kind and row extends it. Each
+    /// run's bounds and pad are the union of its records' footprints.
+    pub fn push<R: Footprint>(&mut self, records: &[R]) {
         if records.is_empty() {
             return;
         }
-        let delta = &mut *self.delta;
-        let offset = delta.bytes.push(records);
-        let count = records.len() as u32;
-        if delta.runs.len() as u32 > self.run_start
-            && let Some(last) = delta.runs.last_mut()
-            && last.kind == R::KIND
-        {
-            debug_assert_eq!(last.offset as usize + last.byte_len(), offset as usize);
-            last.count += count;
-        } else {
-            delta.runs.push(Run {
-                offset,
-                count,
+        let offset = self.delta.bytes.push(records);
+        let mut start = 0;
+        while start < records.len() {
+            let row = records[start].row();
+            let mut bounds = records[start].local_bounds();
+            let mut pad = records[start].device_pad();
+            let mut end = start + 1;
+            while end < records.len() && records[end].row() == row {
+                bounds = union(bounds, records[end].local_bounds());
+                pad = pad.max(records[end].device_pad());
+                end += 1;
+            }
+            self.add_run(Run {
+                bounds,
+                offset: offset + (start * R::SIZE) as u32,
+                count: (end - start) as u32,
+                row,
+                pad,
                 kind: R::KIND,
             });
+            start = end;
         }
     }
 
-    /// Finish the segment with the union of its records' local `bounds`.
-    pub fn finish(mut self, bounds: [f32; 4]) {
-        self.finished = true;
-        let delta = &mut *self.delta;
-        let header = self.header;
-        let slot = delta.index.segment(header.id.index());
-        if slot.write != NONE {
-            delta.drop_write(slot.write);
+    /// Append `records` as one run whose footprint paint gives: local
+    /// `bounds` in their row's units, grown by `pad` device pixels. For
+    /// the kinds whose extent is not in the record (glyphs, from their
+    /// slots; series draws, from their ranges). Every record must name the
+    /// same row; if not, nothing is pushed.
+    pub fn push_with_bounds<R: Record>(
+        &mut self,
+        records: &[R],
+        bounds: [f32; 4],
+        pad: f32,
+    ) -> Result<(), MixedRows> {
+        let Some(first) = records.first() else {
+            return Ok(());
+        };
+        let row = first.row();
+        if let Some(other) = records.iter().find(|r| r.row() != row) {
+            return Err(MixedRows {
+                first: row,
+                other: other.row(),
+            });
         }
-        let slot = delta.index.segment(header.id.index());
-        if slot.order != NONE {
-            delta.drop_order_edit(slot.order);
-        }
-        delta.push_write(SegmentWrite {
-            order_key: header.order_key,
+        let offset = self.delta.bytes.push(records);
+        self.add_run(Run {
             bounds,
+            offset,
+            count: records.len() as u32,
+            row,
+            pad,
+            kind: R::KIND,
+        });
+        Ok(())
+    }
+
+    fn add_run(&mut self, run: Run) {
+        let delta = &mut *self.delta;
+        if delta.runs.len() as u32 > self.run_start
+            && let Some(last) = delta.runs.last_mut()
+            && last.kind == run.kind
+            && last.row == run.row
+        {
+            debug_assert_eq!(last.offset as usize + last.byte_len(), run.offset as usize);
+            last.count += run.count;
+            last.bounds = union(last.bounds, run.bounds);
+            last.pad = last.pad.max(run.pad);
+        } else {
+            delta.runs.push(run);
+        }
+    }
+
+    /// Finish the segment. With no runs pushed it is an empty segment: it
+    /// draws nothing and has no footprint.
+    pub fn finish(mut self) {
+        self.finished = true;
+        let header = self.header;
+        let run_count = self.delta.runs.len() as u32 - self.run_start;
+        self.delta.commit_write(SegmentWrite {
+            order_key: header.order_key,
             id: header.id,
             root_row: header.root_row,
             clip_group: header.clip_group,
             run_start: self.run_start,
-            run_count: delta.runs.len() as u32 - self.run_start,
+            run_count,
             layer: header.layer,
         });
     }
@@ -771,19 +876,23 @@ impl Drop for SegmentRecorder<'_> {
 }
 
 const _: () = {
-    assert!(size_of::<SegmentWrite>() == 56);
+    assert!(size_of::<SegmentWrite>() == 40);
     assert!(size_of::<RowWrite>() == 72);
-    assert!(size_of::<Run>() == 12);
+    assert!(size_of::<Run>() == 36);
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LineRec, Paint, QuadRec, RowKind};
+    use crate::{LineRec, Paint, QuadRec, RowKind, flags};
+
+    fn seg(index: u32, generation: u32) -> SegmentId {
+        SegmentId::new(index, generation).expect("24-bit index")
+    }
 
     fn header(index: u32, generation: u32, order_key: u64) -> SegmentHeader {
         SegmentHeader {
-            id: SegmentId::new(index, generation),
+            id: seg(index, generation),
             layer: Layer::Base,
             root_row: 0,
             order_key,
@@ -796,114 +905,210 @@ mod tests {
     }
 
     #[test]
-    fn runs_of_one_kind_merge_and_kinds_alternate() {
+    fn runs_split_by_kind_and_row_and_merge_when_both_continue() {
         let mut delta = FrameDelta::new();
-        let mut seg = delta.begin_segment(header(0, 0, 1));
-        seg.push(&[quad(1)]);
-        seg.push(&[quad(2), quad(3)]);
-        seg.push(&[LineRec::default(); 4]);
-        seg.push::<QuadRec>(&[]);
-        seg.push(&[quad(4)]);
-        seg.finish([0.0, 0.0, 1.0, 1.0]);
+        let mut segment = delta.begin_segment(header(0, 0, 1));
+        segment.push(&[quad(1)]);
+        segment.push(&[quad(1), quad(1), quad(2)]);
+        segment.push(&[LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), 2); 4]);
+        segment.push::<QuadRec>(&[]);
+        segment.push(&[quad(2)]);
+        segment.finish();
         let write = delta.segments()[0];
-        let runs = delta.runs_of(&write);
-        let shape: Vec<_> = runs
+        let shape: Vec<_> = delta
+            .runs_of(&write)
             .iter()
-            .map(|run| (run.kind, run.count, run.offset))
+            .map(|run| (run.kind, run.row, run.count, run.offset))
             .collect();
         assert_eq!(
             shape,
             [
-                (KindId::Quad, 3, 0),
-                (KindId::Line, 4, 144),
-                (KindId::Quad, 1, 272)
+                (KindId::Quad, 1, 3, 0),
+                (KindId::Quad, 2, 1, 144),
+                (KindId::Line, 2, 4, 192),
+                (KindId::Quad, 2, 1, 320),
             ]
         );
-        let rows: Vec<u32> = delta
-            .run_records::<QuadRec>(&runs[0])
-            .unwrap()
-            .iter()
-            .map(|q| q.row)
-            .collect();
-        assert_eq!(rows, [1, 2, 3]);
+        let runs = delta.runs_of(&write);
+        for run in runs {
+            assert!(match run.kind {
+                KindId::Quad => delta
+                    .run_records::<QuadRec>(run)
+                    .unwrap()
+                    .iter()
+                    .all(|q| q.row == run.row),
+                _ => delta
+                    .run_records::<LineRec>(run)
+                    .unwrap()
+                    .iter()
+                    .all(|l| l.row == run.row),
+            });
+        }
         assert!(delta.run_records::<LineRec>(&runs[0]).is_none());
+    }
+
+    #[test]
+    fn a_crosshair_of_two_rows_is_two_runs_with_their_own_bounds() {
+        // The horizontal hair hangs from the price row, the vertical one
+        // from the time row: one run each, never one shared box.
+        let mut delta = FrameDelta::new();
+        let mut segment = delta.begin_segment(header(3, 0, 0));
+        let hairs = [
+            LineRec::new([0.0, 50.0], [800.0, 50.0], 1.0, Paint::slot(1), 7)
+                .with_common_flags(flags::PIXEL_FIXED),
+            LineRec::new([300.0, 0.0], [300.0, 600.0], 2.0, Paint::slot(1), 8),
+        ];
+        segment.push(&hairs);
+        segment.finish();
+        let runs = delta.runs_of(&delta.segments()[0]);
+        let shape: Vec<_> = runs.iter().map(|r| (r.row, r.bounds, r.pad)).collect();
+        assert_eq!(
+            shape,
+            [
+                (7, [0.0, 50.0, 800.0, 50.0], 1.5),
+                (8, [299.0, -1.0, 301.0, 601.0], 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_takes_the_union_of_bounds_and_the_largest_pad() {
+        let mut delta = FrameDelta::new();
+        let mut segment = delta.begin_segment(header(0, 0, 0));
+        segment.push(&[QuadRec::new([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 0)]);
+        segment.push(&[
+            QuadRec::shadow([20.0, 20.0, 30.0, 30.0], Paint::slot(1), 1.0, 2.0, 0)
+                .with_common_flags(flags::PIXEL_FIXED),
+        ]);
+        segment.finish();
+        let run = delta.runs()[0];
+        assert_eq!(
+            (run.count, run.bounds, run.pad),
+            (2, [0.0, 0.0, 30.0, 30.0], 6.0)
+        );
+    }
+
+    #[test]
+    fn given_bounds_need_one_row() {
+        use crate::{GlyphRec, SlotRef};
+        let slot = SlotRef::new(1, 1).expect("fits");
+        let mut delta = FrameDelta::new();
+        let mut segment = delta.begin_segment(header(0, 0, 0));
+        let glyphs = [
+            GlyphRec::new([0.0, 10.0], slot, Paint::slot(1), 4),
+            GlyphRec::new([8.0, 10.0], slot, Paint::slot(1), 4),
+        ];
+        segment
+            .push_with_bounds(&glyphs, [0.0, 0.0, 16.0, 12.0], 1.0)
+            .expect("one row");
+        let mixed = [glyphs[0], GlyphRec::new([0.0; 2], slot, Paint::slot(1), 5)];
+        assert_eq!(
+            segment.push_with_bounds(&mixed, [0.0; 4], 1.0),
+            Err(MixedRows { first: 4, other: 5 })
+        );
+        segment.finish();
+        assert_eq!(delta.runs().len(), 1);
+        assert_eq!(delta.runs()[0].bounds, [0.0, 0.0, 16.0, 12.0]);
+        assert_eq!(
+            delta.arena().len(),
+            64,
+            "the refused records are not copied"
+        );
+    }
+
+    #[test]
+    fn an_empty_segment_has_no_runs() {
+        let mut delta = FrameDelta::new();
+        delta.begin_segment(header(2, 0, 5)).finish();
+        let write = delta.segments()[0];
+        assert_eq!((write.run_count, write.order_key), (0, 5));
+        assert!(delta.runs_of(&write).is_empty() && delta.arena().is_empty());
     }
 
     #[test]
     fn a_rewrite_in_the_same_delta_replaces_the_first() {
         let mut delta = FrameDelta::new();
         for tag in [1, 2] {
-            let mut seg = delta.begin_segment(header(5, 0, tag.into()));
-            seg.push(&[quad(tag)]);
-            seg.finish([0.0; 4]);
+            let mut segment = delta.begin_segment(header(5, 0, tag.into()));
+            segment.push(&[quad(tag)]);
+            segment.finish();
         }
         assert_eq!(delta.segments().len(), 1);
         let write = delta.segments()[0];
         assert_eq!(write.order_key, 2);
-        assert_eq!(
-            delta
-                .run_records::<QuadRec>(&delta.runs_of(&write)[0])
-                .unwrap()[0]
-                .row,
-            2
-        );
+        assert_eq!(delta.runs_of(&write)[0].row, 2);
     }
 
     #[test]
-    fn remove_after_write_drops_the_write_and_order_keys_land_in_writes() {
+    fn a_remove_takes_a_replacing_write_of_its_generation() {
+        // gen 1 is written over a live gen 0 without a removal, then
+        // removed: nothing may stay drawn, so the removal of gen 1 must
+        // take gen 0 too.
+        let mut delta = FrameDelta::new();
+        let mut segment = delta.begin_segment(header(1, 1, 0));
+        segment.push(&[quad(1)]);
+        segment.finish();
+        delta.remove_segment(seg(1, 1));
+        assert!(delta.segments().is_empty());
+        assert_eq!(delta.removed(), [seg(1, 1)]);
+    }
+
+    #[test]
+    fn removes_keep_newer_writes_and_one_entry_per_index() {
         let mut delta = FrameDelta::new();
         for index in 0..3 {
-            let mut seg = delta.begin_segment(header(index, 0, 0));
-            seg.push(&[quad(index)]);
-            seg.finish([0.0; 4]);
+            let mut segment = delta.begin_segment(header(index, 2, 0));
+            segment.push(&[quad(index)]);
+            segment.finish();
         }
-        delta.remove_segment(SegmentId::new(0, 0));
-        delta.remove_segment(SegmentId::new(0, 0));
-        delta.set_order_key(SegmentId::new(2, 0), 9);
-        delta.set_order_key(SegmentId::new(7, 0), 3);
-        delta.set_order_key(SegmentId::new(7, 0), 4);
+        delta.remove_segment(seg(0, 2));
+        delta.remove_segment(seg(0, 0));
+        delta.remove_segment(seg(1, 1));
+        delta.set_order_key(seg(2, 2), 9);
+        delta.set_order_key(seg(2, 1), 4);
+        delta.set_order_key(seg(7, 0), 3);
+        delta.set_order_key(seg(7, 1), 4);
+        delta.set_order_key(seg(7, 0), 5);
         let mut written: Vec<_> = delta
             .segments()
             .iter()
             .map(|w| (w.id.index(), w.order_key))
             .collect();
         written.sort_unstable();
-        assert_eq!(written, [(1, 0), (2, 9)]);
-        assert_eq!(
-            delta.removed(),
-            [SegmentId::new(0, 0)],
-            "removals are not repeated"
-        );
+        assert_eq!(written, [(1, 0), (2, 9)], "a stale remove keeps gen 2");
+        assert_eq!(delta.removed(), [seg(0, 2), seg(1, 1)]);
         assert_eq!(
             delta.order_edits(),
             [OrderEdit {
-                id: SegmentId::new(7, 0),
+                id: seg(7, 1),
                 key: 4
             }]
         );
-        // A later write of index 7 takes over its pending edit.
-        let seg = delta.begin_segment(header(7, 0, 11));
-        seg.finish([0.0; 4]);
+        // A removal drops an edit it covers, and a covered edit is refused.
+        delta.remove_segment(seg(7, 1));
+        delta.set_order_key(seg(7, 1), 6);
+        assert!(delta.order_edits().is_empty());
+        // A later write of an index takes over its pending edit.
+        delta.set_order_key(seg(8, 0), 1);
+        delta.begin_segment(header(8, 0, 11)).finish();
         assert!(delta.order_edits().is_empty());
     }
 
     #[test]
     fn an_unfinished_segment_takes_its_bytes_back() {
         let mut delta = FrameDelta::new();
-        let mut seg = delta.begin_segment(header(0, 0, 0));
-        seg.push(&[quad(1)]);
-        drop(seg);
+        let mut segment = delta.begin_segment(header(0, 0, 0));
+        segment.push(&[quad(1)]);
+        drop(segment);
         assert!(delta.runs().is_empty() && delta.arena().is_empty() && delta.segments().is_empty());
     }
 
     #[test]
     fn rows_and_palette_writes() {
+        let prop = PropId::new(3, 0).expect("24-bit index");
         let mut delta = FrameDelta::new();
-        delta.write_row(
-            PropId::new(3, 0),
-            RowLocal::new(crate::NO_PARENT, RowKind::Scroll),
-        );
-        delta.write_row(PropId::new(3, 0), RowLocal::new(1, RowKind::Scroll));
+        delta.write_row(prop, RowLocal::new(crate::NO_PARENT, RowKind::Scroll));
+        delta.write_row(prop, RowLocal::new(1, RowKind::Scroll));
         assert_eq!(delta.rows().len(), 1);
         assert_eq!(delta.rows()[0].row.parent, 1);
         let entries = [PaletteEntry { rgba: [0.5; 4] }; 2];
@@ -922,12 +1127,12 @@ mod tests {
     #[test]
     fn reset_empties_and_forgets_the_index() {
         let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
-        let seg = delta.begin_segment(header(4, 0, 0));
-        seg.finish([0.0; 4]);
-        delta.remove_segment(SegmentId::new(9, 1));
+        delta.begin_segment(header(4, 0, 0)).finish();
+        delta.remove_segment(seg(9, 1));
         delta.reset();
         assert!(delta.is_empty());
-        assert!(!delta.writes_index(4) && !delta.removes(SegmentId::new(9, 1)));
+        delta.set_order_key(seg(9, 1), 2);
+        assert_eq!(delta.order_edits().len(), 1, "the old removal is forgotten");
         assert!(delta.arena().capacity() >= ARENA_BUDGET_BYTES);
     }
 }

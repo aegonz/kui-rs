@@ -12,7 +12,8 @@
 //! What crosses between the threads in one frame is a [`FrameDelta`]: the
 //! changed segments' runs of records copied into its pooled, 16-aligned
 //! byte arena, segment removals, order-key edits, local property rows and
-//! palette writes. A reused delta allocates nothing.
+//! palette writes. Each run carries its row and footprint, so the drawing
+//! thread never scans records. A reused delta allocates nothing.
 //!
 //! The crate depends on no GPU, window or framework crate (checked by
 //! `kui-test`'s `leaf_crate_dependencies` test), so paint code can write
@@ -27,6 +28,7 @@ mod delta;
 pub mod f16;
 pub mod flags;
 mod fold;
+mod footprint;
 mod handles;
 #[cfg(test)]
 mod layout_tests;
@@ -40,11 +42,13 @@ pub mod wgsl;
 pub use arena::AlignedArena;
 pub use color::{Paint, Paint32, PaletteEntry};
 pub use delta::{
-    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FrameDelta, Layer, OrderEdit, PaletteRangeError,
-    PaletteWrite, PresentModeRequest, PresentTime, RangeWrite, Riders, RowWrite, Run,
-    SegmentHeader, SegmentRecorder, SegmentWrite, SurfaceGeometry,
+    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FrameDelta, Layer, MixedRows, OrderEdit,
+    PaletteRangeError, PaletteWrite, PresentModeRequest, PresentTime, RangeWrite, Riders, RowWrite,
+    Run, SegmentHeader, SegmentRecorder, SegmentWrite, SurfaceGeometry,
 };
-pub use handles::{PropId, RangeId, SegmentId, SlotRef};
+pub use fold::FoldReport;
+pub use footprint::{AA_PAD_PX, Footprint};
+pub use handles::{IndexTooLarge, PropId, RangeId, SegmentId, SlotRef};
 pub use line::{LineCap, LineRec};
 pub use quad::{QuadRec, QuadVariant};
 pub use record::{KindId, Record};
