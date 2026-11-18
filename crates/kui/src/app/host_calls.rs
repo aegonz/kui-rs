@@ -193,9 +193,10 @@ impl HostCallCell {
     }
 
     /// Host: [`Self::take`] when a wake is owed, else nothing, without
-    /// locking. The host calls it before it handles a window event, so the
-    /// calls the UI thread wrote before that event reached the host are
-    /// made before it, and their wake, when it comes, finds the cell empty.
+    /// locking. The host calls it at the start of every run-loop turn and
+    /// before each window event, so the calls are made before any event of
+    /// a later turn than their write is handled, and their wake, when it
+    /// comes, finds the cell empty.
     pub(crate) fn take_if_queued(&self) -> Option<HostCalls> {
         // SeqCst, as `write`'s swap: a write whose swap this load misses
         // has also sent its wake, which takes it.
@@ -268,6 +269,10 @@ impl HostCallTarget for Window {
         Self::set_ime_allowed(self, allowed);
     }
 
+    // On macOS this reaches winit's `inputContext().expect("input context")`
+    // (`platform_impl/macos/view.rs`) on the main thread: a view with no
+    // input context panics there, as it did when the UI thread's call ran
+    // on the main thread through winit's synchronous dispatch.
     fn set_ime_cursor_area(&self, area: ImeArea) {
         Self::set_ime_cursor_area(
             self,
@@ -297,6 +302,19 @@ pub(crate) fn make_host_calls(calls: HostCalls, target: &impl HostCallTarget, id
             }
             HostCall::ImeAllowed(allowed) => target.set_ime_allowed(allowed),
             HostCall::ImeArea(area) => target.set_ime_cursor_area(area),
+        }
+    }
+}
+
+/// Host: make the calls each of `windows` owes, on its own target, before
+/// their wakes are delivered. A window that owes nothing costs one atomic
+/// load and gets no call.
+pub(crate) fn make_owed_host_calls<'a, T: HostCallTarget + 'a>(
+    windows: impl IntoIterator<Item = (&'a HostCallCell, &'a T)>,
+) {
+    for (cell, target) in windows {
+        if let Some(calls) = cell.take_if_queued() {
+            make_host_calls(calls, target, cell.id);
         }
     }
 }
@@ -524,6 +542,42 @@ mod tests {
         assert!(cell.take().is_empty(), "the wake finds the cell empty");
         cell.write(cursor(CursorIcon::Text));
         assert_eq!(sink.wakes(), 2, "a write after the early take wakes again");
+    }
+
+    /// The drain at a run-loop turn's start: each window that owes calls has
+    /// them made on its own window, and a clean window gets no call.
+    #[test]
+    fn a_turn_start_drain_makes_each_owed_window_s_calls_and_no_other() {
+        let (owing, owing_sink) = HostCallCell::counting(WindowId::next());
+        let (clean, _clean_sink) = HostCallCell::counting(WindowId::next());
+        let (answered, _answered_sink) = HostCallCell::counting(WindowId::next());
+        owing.write(HostCalls {
+            ime_allowed: Some(true),
+            ..HostCalls::default()
+        });
+        answered.write(cursor(CursorIcon::Text));
+        let _ = answered.take();
+        let targets = [
+            Recorder::default(),
+            Recorder::default(),
+            Recorder::default(),
+        ];
+        make_owed_host_calls([
+            (&*owing, &targets[0]),
+            (&*clean, &targets[1]),
+            (&*answered, &targets[2]),
+        ]);
+        assert_eq!(*targets[0].0.lock(), [HostCall::ImeAllowed(true)]);
+        assert!(
+            targets[1].0.lock().is_empty(),
+            "a clean window gets nothing"
+        );
+        assert!(
+            targets[2].0.lock().is_empty(),
+            "a window whose wake was answered gets nothing"
+        );
+        assert!(owing.take().is_empty(), "the wake finds the cell empty");
+        assert_eq!(owing_sink.wakes(), 1);
     }
 
     /// The latch under two threads: however the writes and the takes
