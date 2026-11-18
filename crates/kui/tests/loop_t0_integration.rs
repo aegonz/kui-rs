@@ -287,15 +287,15 @@ impl Manual {
     }
 
     /// [`Self::start`] for a new window as the host opens one
-    /// ([`LoopHarness::start_new_window`]).
-    fn start_new_window(view: ViewFactory) -> Self {
+    /// ([`LoopHarness::start_before_visible`]).
+    fn start_before_visible(view: ViewFactory) -> Self {
         Self::launch(
             view,
             WakeSlot::new(),
             Duration::ZERO,
             PERIOD,
             ScriptedLink::default(),
-            LoopHarness::start_new_window,
+            LoopHarness::start_before_visible,
         )
     }
 
@@ -2664,10 +2664,10 @@ fn a_retry_owed_before_a_registration_deadline_is_armed_first() {
 #[test]
 #[cfg_attr(
     not(target_os = "macos"),
-    ignore = "only a macOS window awaits its visibility report"
+    ignore = "only a macOS window waits for its visibility report"
 )]
 fn the_first_frame_waits_for_the_window_to_be_reported_visible() {
-    let mut run = Manual::start_new_window(Box::new(empty));
+    let mut run = Manual::start_before_visible(Box::new(empty));
     run.send(WindowEvent::RedrawRequested);
     run.steps(40);
     let state = run.harness.probe();
@@ -2715,10 +2715,10 @@ fn wait_skips_taken(run: &Manual) {
 #[test]
 #[cfg_attr(
     not(target_os = "macos"),
-    ignore = "only a macOS window awaits its visibility report"
+    ignore = "only a macOS window waits for its visibility report"
 )]
 fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
-    let mut run = Manual::start_new_window(Box::new(empty));
+    let mut run = Manual::start_before_visible(Box::new(empty));
     run.steps(8);
     run.harness.skip_presents_occluded(4);
     run.send(WindowEvent::Occluded { occluded: false });
@@ -2752,10 +2752,10 @@ fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
 #[test]
 #[cfg_attr(
     not(target_os = "macos"),
-    ignore = "only a macOS window awaits its visibility report"
+    ignore = "only a macOS window waits for its visibility report"
 )]
 fn an_occluded_window_owes_no_retry_for_an_occluded_skip() {
-    let mut run = Manual::start_new_window(Box::new(empty));
+    let mut run = Manual::start_before_visible(Box::new(empty));
     run.steps(8);
     let hold = run.harness.hold_presents();
     run.harness.skip_presents_occluded(1);
@@ -3134,17 +3134,17 @@ fn occlusion_reaches_the_metrics_hub() {
     run.harness.shutdown();
 }
 
-/// A new window that awaits its visibility report is recorded occluded
+/// A new window that waits for its visibility report is recorded occluded
 /// from its creation, so a canary window that is never reported visible
 /// fails fast instead of running its whole duration with no frame.
 #[cfg(feature = "metrics")]
 #[test]
 #[cfg_attr(
     not(target_os = "macos"),
-    ignore = "only a macOS window awaits its visibility report"
+    ignore = "only a macOS window waits for its visibility report"
 )]
 fn a_new_window_is_occluded_in_the_metrics_hub_until_reported_visible() {
-    let mut run = Manual::start_new_window(Box::new(empty));
+    let mut run = Manual::start_before_visible(Box::new(empty));
     let created = run.now();
     let hub = hub(&run);
     let limit = Duration::from_secs(5);
