@@ -1058,10 +1058,24 @@ impl PresentedTimes {
     }
 
     /// Reset the depth when the present mode or the display changed: every
-    /// frame noted so far belongs to the previous one.
-    fn follow_display(&mut self, wake: &WakeSlot, present_mode: Option<PresentMode>) {
+    /// frame noted so far belongs to the previous one. A new present mode
+    /// is noted on the window's hub (`metrics`), only when it changes.
+    fn follow_display(
+        &mut self,
+        timings: &RenderTimings,
+        wake: &WakeSlot,
+        present_mode: Option<PresentMode>,
+    ) {
         let display_generation = wake.display_generation();
         if present_mode != self.present_mode || display_generation != self.display_generation {
+            #[cfg(feature = "metrics")]
+            if present_mode != self.present_mode
+                && let Some(sink) = timings.sink()
+            {
+                sink.note_present_mode(present_mode);
+            }
+            #[cfg(not(feature = "metrics"))]
+            let _ = timings;
             self.present_mode = present_mode;
             self.display_generation = display_generation;
             self.depth.reset();
@@ -1131,7 +1145,7 @@ impl PresentedTimes {
         if outcome.status() != SurfaceFrameStatus::Submitted {
             return;
         }
-        self.follow_display(wake, present_mode);
+        self.follow_display(timings, wake, present_mode);
         self.newest_noted = snapshot.frame_id;
         let period_ns = u64::try_from(snapshot.native_period.as_nanos()).unwrap_or(u64::MAX);
         self.wait_period_ns = period_ns;
@@ -1160,7 +1174,7 @@ impl PresentedTimes {
         wake: &WakeSlot,
         presenter: &mut impl PresentFrame,
     ) {
-        self.follow_display(wake, presenter.present_mode());
+        self.follow_display(timings, wake, presenter.present_mode());
         let Self {
             join,
             depth,
@@ -6074,6 +6088,32 @@ mod tests {
             wake.display_depth(),
             None,
             "{OLD} readings from before the reset joined the new depth"
+        );
+    }
+
+    /// The window's hub follows the mode the frames are presented in, and
+    /// counts the depth's changes: from none to three under Fifo, and back
+    /// to none when Immediate resets it.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_hub_reads_the_present_mode_and_the_depth_s_changes() {
+        let timings = observed_timings();
+        let mut presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 3 * PERIOD_NS,
+            },
+            &timings,
+        );
+        let frames = kui_frame::MIN_DEPTH_SAMPLES as u64;
+        presenter.immediate_from = Some(frames + 1);
+        present_frames(presenter, frames + 5);
+        assert_eq!(timings.present_mode(), Some(PresentMode::Immediate));
+        assert_eq!(timings.display_depth(), None);
+        assert_eq!(
+            timings.display_depth_changes(),
+            2,
+            "none to three under Fifo, then the reset to none"
         );
     }
 
