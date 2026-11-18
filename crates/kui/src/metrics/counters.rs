@@ -28,8 +28,6 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use kui_text::FontMatchScans;
-#[cfg(test)]
-use kui_text::internal::note_font_match_scan;
 pub use kui_types::{FramePath, FramePathScope};
 
 thread_local! {
@@ -116,6 +114,24 @@ pub(crate) fn note_pipeline_compile() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::style::TextStyle;
+    use crate::text::TextSystem;
+
+    /// The deterministic face kui-test bundles.
+    const TUFFY: &[u8] = include_bytes!("../../../kui-test/fonts/Tuffy.ttf");
+
+    /// Make one real font-match scan on the calling thread: a fresh text
+    /// system's first buffer in the default style scans once.
+    fn note_font_match_scan() {
+        let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
+        let before = FontMatchScans::this_thread();
+        let _buffer = system.create_buffer("scan", &TextStyle::default(), None);
+        assert_eq!(
+            FontMatchScans::this_thread().since(before).total(),
+            1,
+            "a fresh text system's first buffer scans once",
+        );
+    }
 
     /// Run `work` on a fresh thread and return what that thread counted.
     fn on_thread(work: impl FnOnce() + Send + 'static) -> (PipelineCompiles, FontMatchScans) {
