@@ -160,24 +160,58 @@ pub struct WindowedExtras {
     /// The primary window's drawable readings over the interval that never
     /// reached a frame record.
     pub presented_readings: PresentedReadingCounts,
-    /// How late the primary window's loop took its display link's ticks
-    /// over the interval.
+    /// How late the primary window's loop woke for its deadlines and took
+    /// its display link's ticks over the interval.
     pub link_lateness: LinkLatenessSection,
 }
 
-/// How late a window's loop took its display link's ticks over one interval.
-///
-/// From `kui::metrics::WindowTimings::link_lateness`: each tick's vsync to
-/// the loop's clock sample for the iteration that took it. Percentiles and
-/// the max read as their histogram bucket's upper edge (exact for a sample
-/// past the last edge), in µs; not captured when no tick was taken.
+/// How late a window's loop woke and took its display link's ticks over
+/// one interval (`kui::metrics::WindowTimings::link_lateness`), each
+/// sample from the loop's one clock sample per iteration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkLatenessSection {
-    /// Ticks the loop took.
-    pub ticks: u64,
-    /// Refreshes the running link skipped.
-    pub skipped: u64,
+    /// When the window's link calls back after a refresh: what the `tick`
+    /// summary includes beside the loop's wake.
+    pub tick_arrival: LinkTickArrival,
+    /// The loop parked with a deadline and woke for it: clock sample minus
+    /// the deadline.
+    pub timed: LatenessSummarySection,
+    /// The loop parked and woke for a tick: clock sample minus the oldest
+    /// untaken tick's refresh time, the link's delivery included.
+    pub tick: LatenessSummarySection,
+    /// The loop was running when a tick landed (a diagnostic of its work):
+    /// clock sample minus the oldest untaken tick's refresh time.
+    pub busy: LatenessSummarySection,
+    /// Ticks the link delivered that a newer one overwrote before the loop
+    /// took them.
+    pub coalesced: u64,
+    /// Refreshes the link never delivered: its own skips.
+    pub undelivered: u64,
+    /// Ticks that landed after the iteration's clock sample, which gave no
+    /// sample.
+    pub after_sample: u64,
+}
+
+/// A link's tick arrival kind (`kui_frame::TickArrival`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTickArrival {
+    /// Just after the refresh: the view link.
+    Punctual,
+    /// Half a period or more after it: CVDisplayLink.
+    Late,
+}
+
+/// One lateness histogram over an interval.
+///
+/// Percentiles and the max read as their bucket's upper edge (exact for a
+/// sample past the last edge), in µs; not captured with no sample.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatenessSummarySection {
+    /// Samples taken.
+    pub samples: u64,
     /// Median lateness.
     pub p50_us: Metric<u64>,
     /// 99th-percentile lateness.

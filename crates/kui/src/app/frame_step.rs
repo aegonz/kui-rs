@@ -284,9 +284,10 @@ pub struct FrameStep {
     /// This window's FrameTimings hub, shared with the render thread.
     #[cfg(feature = "metrics")]
     timings: Arc<crate::metrics::WindowTimings>,
-    /// The link-lateness sample and skip counts last copied to `timings`.
+    /// How late the loop wakes and takes its link's ticks, copied to
+    /// `timings` after each sample.
     #[cfg(feature = "metrics")]
-    link_lateness_seen: (u64, u64),
+    link_lateness: kui_frame::LinkLatenessTracker,
     /// Redraw-requesting input consumed since the last produced frame.
     #[cfg(feature = "metrics")]
     pub(super) pending_input: crate::metrics::InputSpan,
@@ -347,7 +348,7 @@ impl FrameStep {
             #[cfg(feature = "metrics")]
             timings: parts.timings,
             #[cfg(feature = "metrics")]
-            link_lateness_seen: (0, 0),
+            link_lateness: kui_frame::LinkLatenessTracker::default(),
             #[cfg(feature = "metrics")]
             pending_input: crate::metrics::InputSpan::default(),
             #[cfg(feature = "devtools")]
@@ -840,16 +841,48 @@ impl FrameStep {
 }
 
 impl FrameStep {
-    /// Copy the scheduler's display-link lateness to the window's timings
-    /// after a step that took a tick or counted a skipped refresh; any
-    /// other step copies nothing.
+    /// The loop took `tick`, the link's `delivered`-th, at its clock
+    /// sample `now` ([`kui_frame::LinkLatenessTracker::on_tick`]); the
+    /// window's timings copy the bucket it changed.
     #[cfg(feature = "metrics")]
-    pub(crate) fn note_link_lateness(&mut self, lateness: &kui_frame::LinkLateness) {
-        let seen = (lateness.samples(), lateness.skipped());
-        if seen != self.link_lateness_seen {
-            self.link_lateness_seen = seen;
-            self.timings.note_link_lateness(lateness);
-        }
+    pub(crate) fn note_link_tick(
+        &mut self,
+        tick: &kui_frame::LinkTick,
+        delivered: u64,
+        taken: kui_frame::TickTaken,
+        now: Instant,
+    ) {
+        let change = self.link_lateness.on_tick(tick, delivered, taken, now);
+        self.timings
+            .note_link_lateness(self.link_lateness.summary(), change);
+    }
+
+    /// The parked loop woke for its deadline `at` at its clock sample
+    /// `now`.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_timed_wake(&mut self, at: Instant, now: Instant) {
+        let change = self.link_lateness.on_deadline(at, now);
+        self.timings
+            .note_link_lateness(self.link_lateness.summary(), Some(change));
+    }
+
+    /// The link (re)started: the gap to its next tick is not a skip.
+    #[cfg(feature = "metrics")]
+    pub(crate) const fn restart_link_lateness(&mut self) {
+        self.link_lateness.restart();
+    }
+
+    /// Record the link's tick arrival kind beside the lateness summary.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn set_link_tick_arrival(&mut self, arrival: kui_frame::TickArrival) {
+        self.link_lateness.set_tick_arrival(arrival);
+        self.timings.note_link_tick_arrival(arrival);
+    }
+
+    /// This window's FrameTimings hub.
+    #[cfg(all(feature = "metrics", feature = "testing"))]
+    pub(crate) const fn timings(&self) -> &Arc<crate::metrics::WindowTimings> {
+        &self.timings
     }
 
     /// Request `lane` for the next frame (it forces the frame to render).

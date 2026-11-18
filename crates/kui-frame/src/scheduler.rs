@@ -54,7 +54,6 @@ use crate::activity::ActivityState;
 use crate::demand::{ControlFlow, FrameDemand, Lane};
 use crate::info::{FrameInfo, FrameKind, SlotIndex};
 use crate::latch::{LATCH_RESERVE, StageBudgets, StageCostEstimator, latch_point, latch_reserve};
-use crate::lateness::LinkLateness;
 use crate::slot::{Anchor, Slot};
 use crate::vsync::rate::NATIVE_PERIOD_PRECISION_DIVISOR;
 use crate::vsync::{LinkTick, TickArrival, sanitize_period};
@@ -420,10 +419,6 @@ pub struct FrameScheduler {
     pointer_cadence: PointerCadence,
     activity: ActivityState,
     last_presented: Option<Presented>,
-    /// The vsync timestamp of the newest tick the running link delivered,
-    /// until the next step measures how late the loop took it.
-    untaken_tick: Option<Instant>,
-    link_lateness: LinkLateness,
 }
 
 impl FrameScheduler {
@@ -461,8 +456,6 @@ impl FrameScheduler {
             pointer_cadence: PointerCadence::default(),
             activity: ActivityState::ACTIVE,
             last_presented: None,
-            untaken_tick: None,
-            link_lateness: LinkLateness::default(),
         }
     }
 
@@ -509,10 +502,6 @@ impl FrameScheduler {
     /// for a frame labelled into a slot that begins just after `now`.
     pub fn step(&mut self, now: Instant) -> Decision {
         self.outstanding = None;
-        if let Some(vsync) = self.untaken_tick.take() {
-            self.link_lateness
-                .record(now.saturating_duration_since(vsync));
-        }
         if self.activity.occluded || !self.has_pending() {
             return Decision::Idle;
         }
@@ -553,14 +542,6 @@ impl FrameScheduler {
     /// The pointer input rule in force.
     pub const fn input_rule(&self) -> InputRule {
         self.input_rule
-    }
-
-    /// How late the host's loop took the running link's ticks: each
-    /// tick's vsync timestamp to the clock sample of the next step, and the
-    /// refreshes the link skipped while it ran ([`LinkLateness`]). A tick
-    /// the link sent while stopped is not counted.
-    pub const fn link_lateness(&self) -> &LinkLateness {
-        &self.link_lateness
     }
 
     /// Whether the host should keep the vsync source running.
@@ -1006,16 +987,6 @@ impl FrameScheduler {
         // only, until the restarted link's first tick carries both periods.
         let running = self.wants_link();
         let periods = running || !self.reading_since_tick;
-        if running {
-            // Refreshes between two ticks of a link that kept running are
-            // ones it skipped; a tick after a stop or a start is not late.
-            if self.ticking
-                && let Some(last) = self.last_tick
-            {
-                self.link_lateness.note_skipped(index - last - 1);
-            }
-            self.untaken_tick = Some(tick.timestamp);
-        }
         self.ticking = running;
         if running {
             self.reading_since_tick = false;

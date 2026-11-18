@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use kui_frame::timings::{
     FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, timing_epoch,
 };
-use kui_frame::{LATENESS_BUCKETS, LinkLateness, SlotOutcome, SlotOutcomeCounts};
+use kui_frame::{
+    LATENESS_BUCKETS, LatenessChange, LatenessHistogram, LatenessSummary, LinkLateness,
+    SlotOutcome, SlotOutcomeCounts, TickArrival,
+};
 use parking_lot::Mutex;
 
 use super::frame_timings_ring::FrameTimingsRing;
@@ -62,12 +65,49 @@ pub struct WindowTimings {
     presented_given_up: AtomicU64,
     /// Times the render thread woke with no frame to read readings.
     presented_timed_wakes: AtomicU64,
-    /// The window task's display-link lateness summary, copied after each
-    /// step that took a tick.
-    link_lateness_buckets: [AtomicU32; LATENESS_BUCKETS],
-    link_lateness_samples: AtomicU64,
-    link_lateness_skipped: AtomicU64,
-    link_lateness_max_ns: AtomicU64,
+    /// The window task's link lateness ([`LinkLateness`]): its timed, tick
+    /// and busy histograms, in that order, then its counts.
+    link_lateness: [LatenessCells; 3],
+    link_coalesced: AtomicU64,
+    link_undelivered: AtomicU64,
+    link_after_sample: AtomicU64,
+    /// [`TickArrival`]: 0 `Punctual`, 1 `Late`.
+    link_tick_arrival: AtomicU8,
+}
+
+/// One [`LatenessHistogram`] as atomics.
+#[derive(Debug)]
+struct LatenessCells {
+    buckets: [AtomicU32; LATENESS_BUCKETS],
+    samples: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+impl LatenessCells {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU32::new(0)),
+            samples: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn load(&self) -> LatenessHistogram {
+        LatenessHistogram::from_parts(
+            std::array::from_fn(|bucket| self.buckets[bucket].load(Ordering::Relaxed)),
+            self.samples.load(Ordering::Relaxed),
+            self.max_ns.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// The index of `summary`'s cells.
+const fn lateness_cells(summary: LatenessSummary) -> usize {
+    match summary {
+        LatenessSummary::Timed => 0,
+        LatenessSummary::Tick => 1,
+        LatenessSummary::Busy => 2,
+    }
 }
 
 /// [`WindowTimings::display_depth`]'s "no reading".
@@ -122,10 +162,11 @@ impl WindowTimings {
             presented_dropped: AtomicU64::new(0),
             presented_given_up: AtomicU64::new(0),
             presented_timed_wakes: AtomicU64::new(0),
-            link_lateness_buckets: std::array::from_fn(|_| AtomicU32::new(0)),
-            link_lateness_samples: AtomicU64::new(0),
-            link_lateness_skipped: AtomicU64::new(0),
-            link_lateness_max_ns: AtomicU64::new(0),
+            link_lateness: std::array::from_fn(|_| LatenessCells::new()),
+            link_coalesced: AtomicU64::new(0),
+            link_undelivered: AtomicU64::new(0),
+            link_after_sample: AtomicU64::new(0),
+            link_tick_arrival: AtomicU8::new(0),
         }
     }
 
@@ -379,39 +420,57 @@ impl WindowTimings {
         self.presented_timed_wakes.load(Ordering::Relaxed)
     }
 
-    /// How late the window's loop took its display link's ticks, since the
-    /// window opened ([`LinkLateness`]). Each field is read on its own, so
-    /// a read that races the window task's copy can mix one tick's counts:
-    /// a summary is exact once the window is quiet, and within a tick of it
-    /// otherwise.
+    /// How late the window's loop woke for its deadlines and took its
+    /// display link's ticks, since the window opened ([`LinkLateness`]).
+    /// Each field is read on its own, so a read that races the window
+    /// task's copy can mix one sample's counts: a summary is exact once the
+    /// window is quiet, and within a sample of it otherwise.
     pub fn link_lateness(&self) -> LinkLateness {
+        let [timed, tick, busy] = &self.link_lateness;
         LinkLateness::from_parts(
-            std::array::from_fn(|bucket| {
-                self.link_lateness_buckets[bucket].load(Ordering::Relaxed)
-            }),
-            self.link_lateness_samples.load(Ordering::Relaxed),
-            self.link_lateness_skipped.load(Ordering::Relaxed),
-            self.link_lateness_max_ns.load(Ordering::Relaxed),
+            timed.load(),
+            tick.load(),
+            busy.load(),
+            self.link_coalesced.load(Ordering::Relaxed),
+            self.link_undelivered.load(Ordering::Relaxed),
+            self.link_after_sample.load(Ordering::Relaxed),
+            match self.link_tick_arrival.load(Ordering::Relaxed) {
+                0 => TickArrival::Punctual,
+                _ => TickArrival::Late,
+            },
         )
     }
 
-    /// Recorder: the window task's scheduler summary, after a step that
-    /// took a tick. One writer; relaxed stores that order nothing.
+    /// Recorder: the window task's summary after a tick or deadline it
+    /// took. It copies the one bucket `change` names, that histogram's
+    /// sample count and max, and the three counts: at most six relaxed
+    /// stores. One writer; the stores order nothing.
     #[doc(hidden)]
-    pub fn note_link_lateness(&self, lateness: &LinkLateness) {
-        for (cell, &count) in self.link_lateness_buckets.iter().zip(lateness.buckets()) {
-            cell.store(count, Ordering::Relaxed);
+    pub fn note_link_lateness(&self, lateness: &LinkLateness, change: Option<LatenessChange>) {
+        if let Some(LatenessChange { summary, bucket }) = change {
+            let cells = &self.link_lateness[lateness_cells(summary)];
+            let histogram = lateness.histogram(summary);
+            cells.buckets[bucket].store(histogram.buckets()[bucket], Ordering::Relaxed);
+            cells.samples.store(histogram.samples(), Ordering::Relaxed);
+            cells.max_ns.store(histogram.max_ns(), Ordering::Relaxed);
         }
-        self.link_lateness_samples
-            .store(lateness.samples(), Ordering::Relaxed);
-        self.link_lateness_skipped
-            .store(lateness.skipped(), Ordering::Relaxed);
-        self.link_lateness_max_ns.store(
-            lateness
-                .max()
-                .map_or(0, |max| u64::try_from(max.as_nanos()).unwrap_or(u64::MAX)),
-            Ordering::Relaxed,
-        );
+        self.link_coalesced
+            .store(lateness.coalesced(), Ordering::Relaxed);
+        self.link_undelivered
+            .store(lateness.undelivered(), Ordering::Relaxed);
+        self.link_after_sample
+            .store(lateness.after_sample(), Ordering::Relaxed);
+    }
+
+    /// Recorder: the window's link's tick arrival kind, stored beside the
+    /// summary when the window task starts.
+    #[doc(hidden)]
+    pub fn note_link_tick_arrival(&self, arrival: TickArrival) {
+        let encoded = match arrival {
+            TickArrival::Punctual => 0,
+            TickArrival::Late => 1,
+        };
+        self.link_tick_arrival.store(encoded, Ordering::Relaxed);
     }
 
     /// Recorder: a frame's record took its drawable's reading; an exact one
@@ -759,15 +818,32 @@ mod tests {
     }
 
     #[test]
-    fn link_lateness_reads_back_the_summary_the_window_task_noted() {
+    fn link_lateness_copies_each_change_and_reads_back_the_summary() {
         let timings = WindowTimings::new(WindowSessionId::next(), Duration::from_micros(8_333), 16);
         assert_eq!(timings.link_lateness(), LinkLateness::default());
-        let mut lateness = LinkLateness::default();
-        lateness.record(Duration::from_micros(120));
-        lateness.record(Duration::from_millis(30));
-        lateness.note_skipped(2);
-        timings.note_link_lateness(&lateness);
-        assert_eq!(timings.link_lateness(), lateness);
+        let mut tracker = kui_frame::LinkLatenessTracker::default();
+        tracker.set_tick_arrival(TickArrival::Late);
+        timings.note_link_tick_arrival(TickArrival::Late);
+        let at = Instant::now();
+        let period = Duration::from_micros(8_333);
+        let tick = |k: u32| kui_frame::LinkTick {
+            timestamp: at + period * k,
+            target: at + period * (k + 1),
+            period,
+            native_period: period,
+        };
+        let changes = [
+            Some(tracker.on_deadline(at, at + Duration::from_micros(300))),
+            tracker.on_tick(&tick(0), 1, kui_frame::TickTaken::Parked, at),
+            tracker.on_tick(&tick(4), 4, kui_frame::TickTaken::Busy, at + period * 4),
+            tracker.on_tick(&tick(5), 5, kui_frame::TickTaken::AfterSample, at),
+        ];
+        for change in changes {
+            timings.note_link_lateness(tracker.summary(), change);
+        }
+        assert_eq!(timings.link_lateness(), *tracker.summary());
+        assert_eq!(timings.link_lateness().coalesced(), 2);
+        assert_eq!(timings.link_lateness().undelivered(), 1);
     }
 
     #[test]

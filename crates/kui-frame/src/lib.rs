@@ -79,7 +79,10 @@ pub use latch::{
     HANDOFF_AND_ACQUIRE, LATCH_RESERVE, MIN_STAGE_COST_SAMPLES, REFERENCE_PERIOD,
     STAGE_COST_WINDOW, StageBudgets, StageCostEstimator, latch_point, latch_reserve,
 };
-pub use lateness::{LATENESS_BUCKET_EDGES_US, LATENESS_BUCKETS, LinkLateness};
+pub use lateness::{
+    LATENESS_BUCKETS, LatenessChange, LatenessHistogram, LatenessSummary, LinkLateness,
+    LinkLatenessTracker, TickTaken, lateness_bucket, lateness_bucket_edge,
+};
 pub use outcome::{SlotOutcome, SlotOutcomeCounts};
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
 pub use presented_join::{
