@@ -451,6 +451,17 @@ impl FrameStep {
         snapshot.present_mode = self.pending_present_mode.take();
         snapshot.force_full_damage =
             full_damage_to_ride(pending_geometry.is_some(), self.pending_full_damage.take());
+        // What the frame was for and what its step did, from bits the step
+        // already holds, before the demand is cleared.
+        #[cfg(feature = "metrics")]
+        let class = {
+            use kui_frame::timings::FrameClass;
+            FrameClass::from_demand(lanes.union(self.requested))
+                .with_if(FrameClass::REBUILT, tree_or_overlay_changed)
+                .with_if(FrameClass::LAID_OUT, self.container.laid_out())
+                .with_if(FrameClass::INPUT, self.input_consumed)
+                .with_if(FrameClass::GEOMETRY, pending_geometry.is_some())
+        };
         self.requested = FrameDemand::EMPTY;
         self.input_consumed = false;
         self.retry_pending = false;
@@ -467,6 +478,10 @@ impl FrameStep {
             !lanes.is_empty(),
             u32::try_from(self.deferred.len()).unwrap_or(u32::MAX),
         );
+        #[cfg(feature = "metrics")]
+        {
+            snapshot.timings.class = class;
+        }
 
         // Append the visible devtools cursor marker over the recorded frame.
         // Kept 1:1 with `primitive_ids`; it forces a full redraw so the damage
@@ -1377,6 +1392,78 @@ mod tests {
                 "the clean run counts once"
             );
         }
+    }
+
+    /// A frame's record names its class: the window's first frame mounts
+    /// the tree, lays it out and applies the window's geometry; a frame
+    /// whose only demand is a Paint request repaints only.
+    #[cfg(all(feature = "testing", feature = "metrics"))]
+    #[test]
+    fn a_paint_only_frame_and_a_rebuilding_frame_carry_different_classes() {
+        use kui_frame::timings::FrameClass;
+        use kui_frame::{Decision, LATCH_RESERVE, ManualClock, SlotIndex, TickArrival};
+
+        use super::super::wake::WakeSlot;
+        use super::super::window_task::window_scheduler;
+
+        const PERIOD: Duration = Duration::from_nanos(8_333_333);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let container = ViewContainer::new(
+            Box::new(|| Box::new(crate::component::Empty) as Box<dyn crate::component::AnyView>),
+            runtime.handle().clone(),
+            WakeSlot::new(),
+        );
+        let start = Instant::now();
+        let clock = Arc::new(ManualClock::new(start));
+        let mut step = FrameStep::headless(
+            container,
+            Size::new(200.0, 100.0),
+            PERIOD,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+        let Decision::Produce(first) = scheduler.step(start) else {
+            panic!("the window's scheduler asks for the first frame");
+        };
+        step.run(&first, start);
+        // The capture sink commits each frame's record to the window's
+        // timings, as the render thread does.
+        let class_of = |step: &FrameStep| {
+            let mut records = Vec::new();
+            step.timings.ring().latest(1, &mut records);
+            records.last().expect("a committed record").class
+        };
+        let mounted = class_of(&step);
+
+        let begin = first.info.begin + PERIOD;
+        clock.set(begin);
+        let mut second = first;
+        second.info.slot = SlotIndex(first.info.slot.0 + 1);
+        second.info.begin = begin;
+        second.info.now = begin;
+        second.info.target = begin + PERIOD;
+        second.info.deadline = begin + PERIOD - LATCH_RESERVE;
+        step.request(Lane::Paint);
+        assert!(matches!(
+            step.run(&second, begin),
+            StepOutcome::Published { frame_id: 2, .. }
+        ));
+        let painted = class_of(&step);
+
+        assert!(
+            mounted.contains(
+                FrameClass::REBUILT
+                    .with(FrameClass::LAID_OUT)
+                    .with(FrameClass::GEOMETRY)
+            ),
+            "the first frame rebuilt, laid out and resized: {mounted:?}"
+        );
+        assert!(!mounted.is_paint_only());
+        assert_eq!(painted, FrameClass::PAINT, "a Paint request repaints only");
+        assert!(painted.is_paint_only());
+        assert_ne!(mounted, painted);
     }
 
     /// The step builds accessibility after it records and publishes the

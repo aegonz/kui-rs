@@ -392,6 +392,9 @@ pub struct ViewContainer {
     root_mount_pending: bool,
     /// Whether the container needs layout.
     needs_layout: bool,
+    /// Whether the last layout pass ran past its clean early-out; the
+    /// frame step copies it into the frame's class.
+    laid_out: bool,
     /// Whether the next layout pass must be a FULL relayout (drop the owner
     /// cache, re-measure the whole tree) rather than an incremental one
     /// (layout-engine-v2 Phase 6). Defaults true (first frame) and is set by
@@ -887,6 +890,7 @@ impl ViewContainer {
             full_tree_reconcile_reason: None,
             root_mount_pending: true,
             needs_layout: true,
+            laid_out: false,
             needs_full_relayout: true,
             last_layout_structural_version: 0,
             hover: crate::interaction::HoverTracker::new(),
@@ -1072,6 +1076,7 @@ impl ViewContainer {
             full_tree_reconcile_reason: None,
             root_mount_pending: true,
             needs_layout: true,
+            laid_out: false,
             needs_full_relayout: true,
             last_layout_structural_version: 0,
             hover: crate::interaction::HoverTracker::new(),
@@ -2575,6 +2580,13 @@ impl ViewContainer {
         size
     }
 
+    /// Whether the last layout pass ran past its clean early-out, as a
+    /// pure paint frame's does not.
+    #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+    pub(crate) const fn laid_out(&self) -> bool {
+        self.laid_out
+    }
+
     /// [`Self::layout`]'s pass.
     #[allow(clippy::too_many_lines)] // frame-orchestration method: prune → animation gate → incremental/full layout → focus → overlays → hover settle
     fn layout_pass(&mut self) -> Size {
@@ -2632,10 +2644,12 @@ impl ViewContainer {
             self.needs_layout = true;
         }
         if !self.needs_layout && self.reconciler.has_root() {
+            self.laid_out = false;
             return self.root_bounds.size;
         }
 
         self.needs_layout = false;
+        self.laid_out = true;
         // A layout pass that gets past the early-out can set paint flags
         // with no ancestor aggregate (`mark_layout` implies paint;
         // layout-time child builds — VirtualGrid cells — start

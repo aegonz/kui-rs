@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::demand::{FrameDemand, Lane};
+
 /// One frame's main-pass GPU timing, from pass-level timestamp writes.
 ///
 /// Durations only: wgpu-profiler reports times in an undefined origin.
@@ -234,6 +236,76 @@ pub struct InputLatency {
     pub oldest_ns: u64,
 }
 
+/// What a produced frame was for and what its step did.
+///
+/// The lanes its demand named, and whether its rebuild reconciled the
+/// tree, its layout pass ran, it consumed input or it applied new
+/// geometry: a copy of bits the frame step already holds, so a reader can
+/// split costs by kind of frame. It serializes as its bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct FrameClass(u8);
+
+impl FrameClass {
+    /// The frame's demand (fired registrations and requests) named Paint.
+    pub const PAINT: Self = Self(1);
+    /// Its demand named Layout.
+    pub const LAYOUT: Self = Self(1 << 1);
+    /// Its demand named Rebuild.
+    pub const REBUILD: Self = Self(1 << 2);
+    /// Its rebuild reconciled the tree or an overlay.
+    pub const REBUILT: Self = Self(1 << 3);
+    /// Its layout pass ran past the clean early-out.
+    pub const LAID_OUT: Self = Self(1 << 4);
+    /// It consumed input.
+    pub const INPUT: Self = Self(1 << 5);
+    /// It applied a new size or scale factor.
+    pub const GEOMETRY: Self = Self(1 << 6);
+
+    /// The lanes of `demand`.
+    pub const fn from_demand(demand: FrameDemand) -> Self {
+        let mut class = Self(0);
+        if demand.contains(Lane::Paint) {
+            class.0 |= Self::PAINT.0;
+        }
+        if demand.contains(Lane::Layout) {
+            class.0 |= Self::LAYOUT.0;
+        }
+        if demand.contains(Lane::Rebuild) {
+            class.0 |= Self::REBUILD.0;
+        }
+        class
+    }
+
+    /// This class with `other`'s bits too.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// This class with `other`'s bits when `on`.
+    #[must_use]
+    pub const fn with_if(self, other: Self, on: bool) -> Self {
+        if on { self.with(other) } else { self }
+    }
+
+    /// Whether every bit of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The raw bits.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// A frame that only repainted: its rebuild reconciled nothing and its
+    /// layout pass did not run.
+    pub const fn is_paint_only(self) -> bool {
+        self.0 & (Self::REBUILT.0 | Self::LAID_OUT.0) == 0
+    }
+}
+
 /// One frame's stage stamps, consumed input and outcome.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FrameTimings {
@@ -286,6 +358,19 @@ pub struct FrameTimings {
     /// (FW1'). Accessibility, built after publish, is not counted here; the
     /// window's running total is `FrameStep::deferrals_total` in kui.
     pub deferred_items: u32,
+    /// What the frame was for and what its step did.
+    pub class: FrameClass,
+    /// The frame's render cost r, in ns, as the window's late latch takes
+    /// it: the render thread's check plus the end of its selection to the
+    /// present call's return, acquire wait left out. `None` for a frame
+    /// that was not presented or still carried a surface rider.
+    pub render_cost_ns: Option<u64>,
+    /// The frame's GPU cost g, in ns: its submit's return to the end of the
+    /// sentinel committed after its present. It arrives with a later
+    /// frame's present, one to four frames on, and is amended onto this
+    /// record by frame id; until then, and off Metal, it is `None`. The
+    /// frame's UI cost is [`Self::ui_ns`].
+    pub gpu_cost_ns: Option<u64>,
     /// Main-pass GPU timing, amended frames later (`gpu-timing`). Frames are
     /// sampled, with at most one timed frame in flight: 1 frame in 2 is
     /// timed when frames are paced, roughly 1 in 3 when a swapchain bounds
@@ -431,6 +516,24 @@ mod tests {
 
     fn at(offset: Duration) -> Instant {
         timing_epoch() + offset
+    }
+
+    #[test]
+    fn a_frame_class_copies_the_demand_lanes_and_what_the_step_did() {
+        let mut demand = FrameDemand::from(Lane::Paint);
+        let paint = FrameClass::from_demand(demand);
+        assert_eq!(paint, FrameClass::PAINT);
+        assert!(paint.is_paint_only());
+        demand.insert(Lane::Rebuild);
+        let rebuild = FrameClass::from_demand(demand)
+            .with_if(FrameClass::REBUILT, true)
+            .with_if(FrameClass::LAID_OUT, true)
+            .with_if(FrameClass::INPUT, false);
+        assert!(rebuild.contains(FrameClass::PAINT.with(FrameClass::REBUILD)));
+        assert!(!rebuild.contains(FrameClass::INPUT));
+        assert!(!rebuild.is_paint_only());
+        assert!(!FrameClass::LAID_OUT.is_paint_only());
+        assert_eq!(rebuild.bits(), 1 | 1 << 2 | 1 << 3 | 1 << 4);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use wgpu::{
 use winit::window::Window;
 
 use super::GraphicsContext;
-use super::gpu_completion::{GpuCompletion, GpuCostSample};
+use super::gpu_completion::{GpuCompletion, GpuCompletions, GpuCostSample};
 use crate::damage::DamageRegion;
 use crate::layout::{Rect, Size};
 use crate::render::{
@@ -170,6 +170,9 @@ pub struct SurfaceFrameOutcome {
     present_returned_at: Option<Instant>,
     /// What this present's sentinel ring knew of the GPU's time (G-time).
     gpu_cost: GpuCostSample,
+    /// The earlier frames whose GPU costs this present's poll read, each
+    /// tagged with its frame.
+    gpu_completions: GpuCompletions,
     /// The id of the drawable this frame was presented in, when the window's
     /// layer reports presented times (macOS).
     drawable_id: Option<u64>,
@@ -206,6 +209,7 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
+            gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
     }
@@ -223,6 +227,7 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
+            gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
     }
@@ -231,6 +236,13 @@ impl SurfaceFrameOutcome {
     #[inline]
     pub(crate) const fn with_gpu_cost(mut self, gpu_cost: GpuCostSample) -> Self {
         self.gpu_cost = gpu_cost;
+        self
+    }
+
+    /// This outcome with the frames its present's poll found completed.
+    #[inline]
+    pub(crate) const fn with_gpu_completions(mut self, completed: GpuCompletions) -> Self {
+        self.gpu_completions = completed;
         self
     }
 
@@ -267,6 +279,16 @@ impl SurfaceFrameOutcome {
         self.gpu_cost
     }
 
+    /// The earlier frames whose GPU costs this present's poll read, oldest
+    /// first, each tagged with its own frame id: a frame's cost arrives
+    /// with a later frame's present, one to four frames on. Empty for a
+    /// skip, off Metal, and when no sentinel had completed.
+    #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn gpu_completions(self) -> GpuCompletions {
+        self.gpu_completions
+    }
+
     /// This outcome with the drawable its frame was presented in.
     #[inline]
     pub(crate) const fn with_drawable(mut self, drawable_id: Option<u64>) -> Self {
@@ -299,6 +321,7 @@ impl SurfaceFrameOutcome {
             stamps: RenderStageStamps::new(),
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
+            gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
     }
@@ -318,6 +341,7 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at,
             gpu_cost: GpuCostSample::Unmeasured,
+            gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
     }
@@ -339,6 +363,7 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
+            gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
     }
@@ -628,6 +653,10 @@ pub struct WindowSurface {
 
     /// The GPU-completion sentinels of this surface's frames (G-time).
     gpu_completion: GpuCompletion,
+
+    /// The id of the frame being rendered, which its sentinel carries
+    /// ([`Self::begin_frame`]).
+    frame_id: u64,
 
     /// The window's background (`WindowOptions::background`): the colour
     /// of the Metal layer, and of every clear and damage clear.
@@ -1035,6 +1064,7 @@ impl WindowSurface {
             display_list_replay_scratch: DisplayListReplayScratch::new(),
             retained_render_scratch: RetainedRenderScratch::new(),
             gpu_completion: GpuCompletion::new(&context.queue),
+            frame_id: 0,
             background,
             clear_color: linear_clear_color(background),
         }
@@ -1626,9 +1656,13 @@ impl WindowSurface {
         let submitted_ns = GpuCompletion::submit_returned();
         self.queue.present(frame);
         let outcome = SurfaceFrameOutcome::submitted(stamps);
-        let gpu_cost = self.gpu_completion.after_present(submitted_ns);
+        let gpu_cost = self
+            .gpu_completion
+            .after_present(self.frame_id, submitted_ns);
         self.renderer.finalize_frame();
-        let outcome = outcome.with_drawable(self.presented_drawable());
+        let outcome = outcome
+            .with_drawable(self.presented_drawable())
+            .with_gpu_completions(self.gpu_completion.completed());
         outcome.with_gpu_cost(gpu_cost)
     }
 
@@ -1794,6 +1828,13 @@ impl WindowSurface {
         started: Option<std::time::Instant>,
     ) {
         self.renderer.begin_render_stage(budget, started);
+    }
+
+    /// Name the frame about to be rendered, so that its GPU cost comes back
+    /// tagged with its id. A present outside the compositor's frame path
+    /// keeps the last id it was given.
+    pub(crate) const fn begin_frame(&mut self, frame_id: u64) {
+        self.frame_id = frame_id;
     }
 
     /// The render work the renderer deferred in the frame just rendered,
@@ -2592,7 +2633,7 @@ mod tests {
             "GpuCompletion::submit_returned()",
             "self.queue.present(frame);",
             "SurfaceFrameOutcome::submitted(stamps)",
-            "self.gpu_completion.after_present(submitted_ns)",
+            ".after_present(self.frame_id, submitted_ns)",
         ];
         let at: Vec<usize> = steps
             .iter()

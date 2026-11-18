@@ -33,12 +33,17 @@
 //! without wgpu-core's registry lock (`wgpu::Queue::as_hal`). A frame's cost
 //! is reported by a later frame's poll. What the ring knows is a
 //! [`GpuCostSample`]; the window task turns it into the late latch's g.
+//!
+//! Each sentinel also carries the id of the frame it follows, so a poll
+//! names every frame whose sentinel it found completed
+//! ([`GpuCompletions`]): the render thread records each cost against its
+//! own frame, one to [`IN_FLIGHT`] frames after that frame was presented.
 
 use std::time::Duration;
 
 /// Sentinels kept in flight at most. A GPU that falls this far behind gets
-/// no new sentinel until one completes. Only the Metal ring reads it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// no new sentinel until one completes, and one poll reads at most this
+/// many frames' costs.
 pub(crate) const IN_FLIGHT: usize = 4;
 
 /// Polls without a new sample after which the last one is no longer
@@ -66,6 +71,62 @@ pub enum GpuCostSample {
     /// An earlier frame's measured time from its submit's return to the
     /// GPU's completion of it, read within the last four polls.
     Fresh(Duration),
+}
+
+/// One frame's measured GPU cost, from its submit's return to its
+/// sentinel's end, tagged with the frame's id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameGpuCost {
+    /// The frame the sentinel followed.
+    pub(crate) frame_id: u64,
+    /// Its submit's return to its sentinel's `GPUEndTime`.
+    pub(crate) cost: Duration,
+}
+
+/// The frames whose sentinels one poll found completed, oldest first: at
+/// most [`IN_FLIGHT`], held inline so a poll allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GpuCompletions {
+    len: u8,
+    costs: [FrameGpuCost; IN_FLIGHT],
+}
+
+impl Default for GpuCompletions {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl GpuCompletions {
+    /// No completed frame.
+    pub(crate) const EMPTY: Self = Self {
+        len: 0,
+        costs: [FrameGpuCost {
+            frame_id: 0,
+            cost: Duration::ZERO,
+        }; IN_FLIGHT],
+    };
+
+    /// Append one frame's cost. A ring never holds more than
+    /// [`IN_FLIGHT`] sentinels, so a full list drops the cost.
+    pub(crate) fn push(&mut self, cost: FrameGpuCost) {
+        if let Some(slot) = self.costs.get_mut(usize::from(self.len)) {
+            *slot = cost;
+            self.len += 1;
+        }
+    }
+
+    /// The completed frames' costs, oldest first.
+    #[cfg_attr(not(any(test, feature = "metrics")), allow(dead_code))]
+    pub(crate) fn as_slice(&self) -> &[FrameGpuCost] {
+        &self.costs[..usize::from(self.len)]
+    }
+
+    /// The newest completed frame's cost.
+    pub(crate) fn newest(&self) -> Option<FrameGpuCost> {
+        self.as_slice().last().copied()
+    }
 }
 
 /// The newest measured GPU cost and how many polls ago it was read.
@@ -117,12 +178,13 @@ mod metal {
     use objc2_06::runtime::ProtocolObject;
     use objc2_metal_03::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
 
-    use super::{GpuCostSample, IN_FLIGHT, SampleAge};
+    use super::{FrameGpuCost, GpuCompletions, GpuCostSample, IN_FLIGHT, SampleAge};
 
-    /// A committed sentinel and the host time (ns) at which its frame's
-    /// submit returned.
+    /// A committed sentinel, the frame it follows and the host time (ns) at
+    /// which that frame's submit returned.
     struct Sentinel {
         buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        frame_id: u64,
         submitted_ns: u64,
     }
 
@@ -133,6 +195,8 @@ mod metal {
         queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
         in_flight: VecDeque<Sentinel>,
         age: SampleAge,
+        /// The frames the last poll found completed.
+        completed: GpuCompletions,
     }
 
     // SAFETY: the ring owns retained Metal command buffers and only reads
@@ -163,6 +227,7 @@ mod metal {
                 queue,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
+                completed: GpuCompletions::EMPTY,
             }
         }
 
@@ -171,14 +236,16 @@ mod metal {
             host_now_ns()
         }
 
-        /// After a frame's present: read the sentinels that completed, then
-        /// commit this frame's. Returns what the ring knows of the GPU's
-        /// time ([`GpuCostSample`]).
-        pub(crate) fn after_present(&mut self, submitted_ns: u64) -> GpuCostSample {
-            let sample = self.poll();
+        /// After frame `frame_id`'s present: read the sentinels that
+        /// completed, then commit this frame's. Returns what the ring knows
+        /// of the GPU's time ([`GpuCostSample`]); [`Self::completed`] names
+        /// the frames the read found.
+        pub(crate) fn after_present(&mut self, frame_id: u64, submitted_ns: u64) -> GpuCostSample {
+            self.poll();
             // Read before this frame's sentinel joins: only an older
             // sentinel still waiting says the GPU is behind.
             let waiting = !self.in_flight.is_empty();
+            let sample = self.completed.newest().map(|newest| newest.cost);
             let cost = self.age.observe(sample, waiting);
             if self.in_flight.len() < IN_FLIGHT
                 && let Some(queue) = &self.queue
@@ -186,17 +253,23 @@ mod metal {
             {
                 self.in_flight.push_back(Sentinel {
                     buffer,
+                    frame_id,
                     submitted_ns,
                 });
             }
             cost
         }
 
-        /// Pop every finished sentinel, oldest first. Returns the newest
-        /// completed one's cost. A sentinel that errored is dropped without
-        /// a sample.
-        fn poll(&mut self) -> Option<Duration> {
-            let mut newest = None;
+        /// The frames whose sentinels the last [`Self::after_present`]
+        /// found completed, oldest first, each with its own cost.
+        pub(crate) const fn completed(&self) -> GpuCompletions {
+            self.completed
+        }
+
+        /// Pop every finished sentinel, oldest first, into `completed`. A
+        /// sentinel that errored is dropped without a sample.
+        fn poll(&mut self) {
+            self.completed = GpuCompletions::EMPTY;
             while let Some(sentinel) = self.in_flight.front() {
                 let status = sentinel.buffer.status();
                 if status == MTLCommandBufferStatus::Completed {
@@ -204,16 +277,18 @@ mod metal {
                     // `status` says it has, so a 0 is skipped, not waited on.
                     let end_ns = secs_to_host_ns(sentinel.buffer.GPUEndTime());
                     if end_ns > 0 {
-                        newest = Some(Duration::from_nanos(
-                            end_ns.saturating_sub(sentinel.submitted_ns),
-                        ));
+                        self.completed.push(FrameGpuCost {
+                            frame_id: sentinel.frame_id,
+                            cost: Duration::from_nanos(
+                                end_ns.saturating_sub(sentinel.submitted_ns),
+                            ),
+                        });
                     }
                 } else if status != MTLCommandBufferStatus::Error {
                     break;
                 }
                 self.in_flight.pop_front();
             }
-            newest
         }
 
         /// Whether every sentinel in flight has finished (tests).
@@ -251,6 +326,7 @@ mod metal {
                 queue: None,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
+                completed: GpuCompletions::EMPTY,
             }
         }
 
@@ -321,8 +397,16 @@ impl GpuCompletion {
         0
     }
 
-    pub(crate) const fn after_present(&mut self, _submitted_ns: u64) -> GpuCostSample {
+    pub(crate) const fn after_present(
+        &mut self,
+        _frame_id: u64,
+        _submitted_ns: u64,
+    ) -> GpuCostSample {
         GpuCostSample::Unmeasured
+    }
+
+    pub(crate) const fn completed(&self) -> GpuCompletions {
+        GpuCompletions::EMPTY
     }
 }
 
@@ -368,6 +452,22 @@ mod tests {
             GpuCostSample::Fresh(next),
             "a new sample is fresh again"
         );
+    }
+
+    #[test]
+    fn completions_keep_each_frame_oldest_first_and_stop_at_the_ring_size() {
+        let mut completed = GpuCompletions::default();
+        assert_eq!(completed.newest(), None);
+        let cost = |frame_id: u64| FrameGpuCost {
+            frame_id,
+            cost: Duration::from_micros(100 * frame_id),
+        };
+        for frame_id in 1..=IN_FLIGHT as u64 + 1 {
+            completed.push(cost(frame_id));
+        }
+        let held: Vec<u64> = completed.as_slice().iter().map(|c| c.frame_id).collect();
+        assert_eq!(held, (1..=IN_FLIGHT as u64).collect::<Vec<_>>());
+        assert_eq!(completed.newest(), Some(cost(IN_FLIGHT as u64)));
     }
 
     #[test]
@@ -482,7 +582,7 @@ mod tests {
         for frame in 0..FRAMES {
             queue.submit(std::iter::once(frame_commands(&device, &view)));
             let submitted = GpuCompletion::submit_returned();
-            costs.push(ring.after_present(submitted));
+            costs.push(ring.after_present(frame as u64, submitted));
             assert_eq!(
                 ring.in_flight(),
                 1,
@@ -600,7 +700,7 @@ mod tests {
         let mut ring = GpuCompletion::without_queue();
         for poll in 0..2 * STALE_AFTER_FRAMES {
             assert_eq!(
-                ring.after_present(GpuCompletion::submit_returned()),
+                ring.after_present(u64::from(poll), GpuCompletion::submit_returned()),
                 GpuCostSample::Unmeasured,
                 "poll {poll}: nothing waits, so nothing says the GPU is behind"
             );
@@ -642,8 +742,8 @@ mod tests {
         let hold = ring.hold_queue().expect("the queue is Metal");
         let mut reports = Vec::with_capacity(FRAMES);
         let mut in_flight = Vec::with_capacity(FRAMES);
-        for _ in 0..FRAMES {
-            reports.push(ring.after_present(GpuCompletion::submit_returned()));
+        for frame in 0..FRAMES {
+            reports.push(ring.after_present(frame as u64, GpuCompletion::submit_returned()));
             in_flight.push(ring.in_flight());
             std::thread::sleep(FRAME_GAP);
         }
@@ -680,11 +780,23 @@ mod tests {
             "the sentinels' costs must differ for the report to name one: {costs:?}"
         );
         assert_eq!(
-            ring.after_present(GpuCompletion::submit_returned()),
+            ring.after_present(FRAMES as u64, GpuCompletion::submit_returned()),
             GpuCostSample::Fresh(newest),
             "one poll pops every finished sentinel and reports the newest: {costs:?}"
         );
         assert_eq!(ring.in_flight(), 1, "only this poll's own sentinel is left");
+        // The frames that got a sentinel, the first IN_FLIGHT, each come
+        // back with their own sentinel's cost, oldest first.
+        let completed: Vec<(u64, Duration)> = ring
+            .completed()
+            .as_slice()
+            .iter()
+            .map(|done| (done.frame_id, done.cost))
+            .collect();
+        let expected: Vec<(u64, Duration)> = (0..IN_FLIGHT as u64)
+            .zip(costs.iter().map(|cost| cost.expect("completed")))
+            .collect();
+        assert_eq!(completed, expected, "each cost names its own frame");
     }
 
     #[cfg(target_os = "macos")]

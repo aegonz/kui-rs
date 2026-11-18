@@ -631,9 +631,15 @@ fn render_loop_with_clock(
                     // to the screen. Only a scripted presenter gives no
                     // instant.
                     let rendered_at = present_returned_at.unwrap_or_else(|| clock.now());
-                    wake.note_render_cost(
-                        check_cost + rendered_at.saturating_duration_since(render_started_at),
-                    );
+                    let render_cost =
+                        check_cost + rendered_at.saturating_duration_since(render_started_at);
+                    wake.note_render_cost(render_cost);
+                    // The frame's record keeps the same r the latch takes.
+                    #[cfg(feature = "metrics")]
+                    {
+                        snapshot.timings.render_cost_ns =
+                            Some(u64::try_from(render_cost.as_nanos()).unwrap_or(u64::MAX));
+                    }
                 }
                 // G-time: what this present's sentinel ring knew of the
                 // GPU's time. A rider configure does not touch the GPU's
@@ -718,6 +724,10 @@ fn render_loop_with_clock(
         }
         #[cfg(feature = "metrics")]
         commit_render_timings(timings, snapshot.frame_id, &mut snapshot.timings, outcome);
+        // The GPU costs this present read belong to earlier frames, whose
+        // records are committed already: each lands on its own frame's.
+        #[cfg(feature = "metrics")]
+        amend_gpu_costs(timings, outcome.gpu_completions());
         readings.note(timings, wake, &snapshot, outcome, presenter.present_mode());
         readings.settle(timings, wake, &mut presenter);
         #[cfg(feature = "gpu-timing")]
@@ -1030,6 +1040,22 @@ fn commit_render_timings(
         SurfaceFrameStatus::Skipped(skipped) => skipped,
     });
     sink.commit_frame(*record);
+}
+
+/// Set each completed frame's GPU cost on its own committed record, by
+/// frame id: at most one per sentinel the ring holds (four) per present,
+/// none off Metal.
+#[cfg(feature = "metrics")]
+fn amend_gpu_costs(timings: &RenderTimings, completed: crate::graphics::GpuCompletions) {
+    let Some(sink) = timings.sink() else {
+        return;
+    };
+    for done in completed.as_slice() {
+        sink.ring().amend_gpu_cost(
+            done.frame_id,
+            u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
 }
 
 /// Commit a latest-wins-displaced frame as `Overwritten`, and return its
@@ -2336,6 +2362,124 @@ mod tests {
             timings.gpu_timing_status(),
             crate::metrics::GpuTimingStatus::Active
         );
+    }
+
+    /// Presents frames 1 to 5 on a stepped clock, each rendering for its
+    /// own time, and reports each frame's GPU cost with the present of the
+    /// frame two after it, as a sentinel ring a frame behind the GPU does.
+    /// The next frame is published from inside each present.
+    #[cfg(feature = "metrics")]
+    struct LaggedGpuPresenter<'a> {
+        clock: &'a SteppedClock,
+        mailbox: &'a FrameMailbox,
+        metrics: &'a crate::metrics::MetricsCollector,
+        last: u64,
+    }
+
+    #[cfg(feature = "metrics")]
+    impl LaggedGpuPresenter<'_> {
+        /// Frame `n`'s UI cost (`ProduceStart` to `Published`), render cost
+        /// and GPU cost: distinct per frame and per stage.
+        fn costs(n: u64) -> (Duration, Duration, Duration) {
+            (
+                Duration::from_micros(1_000 + n),
+                Duration::from_micros(2_000 + n),
+                Duration::from_micros(3_000 + n),
+            )
+        }
+
+        fn frame(&self, n: u64) -> FrameSnapshot {
+            use kui_frame::timings::{FrameStage, FrameTimings};
+
+            let mut frame = snapshot(n);
+            let published_at = self.clock.now();
+            frame.timings = FrameTimings::new(n);
+            frame
+                .timings
+                .set_stamp(FrameStage::ProduceStart, published_at - Self::costs(n).0);
+            frame.timings.set_stamp(FrameStage::Published, published_at);
+            frame
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    impl PresentFrame for LaggedGpuPresenter<'_> {
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            use crate::graphics::{FrameGpuCost, GpuCompletions};
+
+            let n = snapshot.frame_id;
+            let present_returned_at = self.clock.advance(Self::costs(n).1);
+            let mut completed = GpuCompletions::EMPTY;
+            if n > 2 {
+                completed.push(FrameGpuCost {
+                    frame_id: n - 2,
+                    cost: Self::costs(n - 2).2,
+                });
+            }
+            if n == self.last {
+                self.mailbox.shutdown();
+            } else {
+                self.mailbox
+                    .publish(self.frame(n + 1), self.metrics)
+                    .expect("mailbox is live");
+            }
+            SurfaceFrameOutcome::submitted_at(present_returned_at).with_gpu_completions(completed)
+        }
+    }
+
+    /// A frame's GPU cost arrives frames after it was presented, and lands
+    /// on that frame's own record: after frame 5, each of frames 1 to 3
+    /// holds its own UI, render and GPU cost, and frames 4 and 5, whose GPU
+    /// costs have not arrived, hold none yet.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn each_record_holds_its_own_frames_ui_render_and_gpu_costs() {
+        const LAST: u64 = 5;
+        // Every UI stamp falls after the timing epoch.
+        let _ = kui_frame::timings::timing_epoch();
+        let clock = SteppedClock::new();
+        clock.advance(Duration::from_secs(1));
+        let mailbox = FrameMailbox::new();
+        let collector = crate::metrics::MetricsCollector::new();
+        let timings = observed_timings();
+        let presenter = LaggedGpuPresenter {
+            clock: &clock,
+            mailbox: &mailbox,
+            metrics: &collector,
+            last: LAST,
+        };
+        mailbox
+            .publish(presenter.frame(1), &collector)
+            .expect("mailbox is live");
+        render_loop_with_clock(
+            presenter,
+            &mailbox,
+            &WakeSlot::new(),
+            &clock,
+            &collector,
+            &RenderTimings::observing(Arc::clone(&timings)),
+        );
+        let mut records = Vec::new();
+        timings.ring().latest(LAST as usize, &mut records);
+        /// A record's frame and its u, r and g, in ns.
+        type Costs = (u64, Option<u64>, Option<u64>, Option<u64>);
+        let nanos = |d: Duration| u64::try_from(d.as_nanos()).expect("fits");
+        let held: Vec<Costs> = records
+            .iter()
+            .map(|r| (r.frame_id, r.ui_ns(), r.render_cost_ns, r.gpu_cost_ns))
+            .collect();
+        let expected: Vec<Costs> = (1..=LAST)
+            .map(|n| {
+                let (u, r, g) = LaggedGpuPresenter::costs(n);
+                (
+                    n,
+                    Some(nanos(u)),
+                    Some(nanos(r)),
+                    (n + 2 <= LAST).then(|| nanos(g)),
+                )
+            })
+            .collect();
+        assert_eq!(held, expected, "(frame, u, r, g) per record");
     }
 
     #[test]
