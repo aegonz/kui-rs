@@ -22,6 +22,9 @@
 //!   deadline. They are written against a `sync` shim that loom replaces in
 //!   `tests/loom_handoffs.rs`, which models them under every interleaving
 //!   (`RUSTFLAGS="--cfg loom"`; the commands are in that file).
+//! - [`PresentedRing`]: the lock-free ring Metal's presented handlers push
+//!   each drawable's `presentedTime` into for the render thread, on the same
+//!   shim and checked by the same models.
 //!
 //! The crate depends only on `serde` (the timing records derive
 //! `Serialize`) and, on macOS only, `libc` (thread QoS, [`qos`]), the objc2
@@ -54,6 +57,7 @@ mod info;
 mod latch;
 pub mod link_thread;
 mod outcome;
+mod presented;
 pub mod qos;
 mod scheduler;
 mod slot;
@@ -74,6 +78,7 @@ pub use latch::{
     STAGE_COST_WINDOW, StageBudgets, StageCostEstimator, latch_point, latch_reserve,
 };
 pub use outcome::{SlotOutcome, SlotOutcomeCounts};
+pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, Presented, Produce, SchedulerConfig, SchedulerEvent,
 };
