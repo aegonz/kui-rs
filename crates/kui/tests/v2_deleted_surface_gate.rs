@@ -495,6 +495,34 @@ const DELETED: &[(&str, &str)] = &[
         "NullHost",
         "host calls: a headless step's calls wait for FrameStep::take_host_calls",
     ),
+    // latency track (V2, one-refresh target): pipelining is deleted; every
+    // frame targets the next refresh.
+    (
+        "SchedulerConfig::pipelining",
+        "one-refresh target: SchedulerConfig has no pipelining switch",
+    ),
+    (
+        "config.pipelining",
+        "one-refresh target: SchedulerConfig has no pipelining switch",
+    ),
+    (
+        "pipelining: false",
+        "one-refresh target: SchedulerConfig has no pipelining switch",
+    ),
+    (
+        "pipelining: true",
+        "one-refresh target: SchedulerConfig has no pipelining switch",
+    ),
+    (
+        "may_pipeline",
+        "one-refresh target: no frame kind pipelines",
+    ),
+    ("is_pipelined", "one-refresh target: info.target is V(k+1)"),
+    ("t0_pipelining", "one-refresh target: t0_one_refresh_target"),
+    (
+        "ProMotion hold",
+        "one-refresh target: no frame holds a refresh",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

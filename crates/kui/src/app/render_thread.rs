@@ -5324,8 +5324,8 @@ mod tests {
         assert_eq!(timings.display_depth(), Some(3));
     }
 
-    /// A pipelined frame's slot spans two refreshes; the depth still counts
-    /// the display's own refreshes.
+    /// A link the OS runs below the display's rate spans two refreshes per
+    /// slot; the depth still counts the display's own refreshes.
     #[test]
     #[cfg(feature = "metrics")]
     fn the_display_depth_counts_native_refreshes_not_link_slots() {

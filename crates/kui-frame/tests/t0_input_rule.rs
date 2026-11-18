@@ -314,16 +314,6 @@ impl Sweep {
         let mut phase = Duration::ZERO;
         while phase < period {
             let mut sim = steady_at(period);
-            if cost_seed.is_some() {
-                // The host disables pipelining. Keep this variable-cost
-                // experiment on its one-refresh path so spikes expose
-                // slack loss instead of adding an intentional target slot.
-                // Fixed-cost L2 sweeps retain their existing default config.
-                sim.sched = kui_frame::FrameScheduler::new(SchedulerConfig {
-                    pipelining: false,
-                    ..sim.sched.config()
-                });
-            }
             sim.sched.set_input_rule(rule);
             sim.work = WORK;
             if let Some(seed) = cost_seed {

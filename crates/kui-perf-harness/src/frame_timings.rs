@@ -1084,7 +1084,8 @@ mod tests {
         let offsets: [i64; 4] = [-1_000_000, 2_000_000, 2_000_000, 3 * PERIOD as i64];
         for (record, offset) in records.iter_mut().zip(offsets) {
             let target = record.presented_ns + 4_000_000;
-            // A pipelined slot: two refreshes long, the display's one.
+            // A link the OS runs at half the display's rate: two refreshes
+            // long, the display's one.
             record.link_timestamp = target - 2 * PERIOD;
             record.link_target = target;
             record.native_period_ns = PERIOD;
