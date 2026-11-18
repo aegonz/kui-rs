@@ -478,8 +478,11 @@ impl PresentFrame for Compositor {
 /// at once, a repeat backs off to one retry per 32 native periods, so a
 /// persistent failure cannot storm the producer, and a retry that fails
 /// again is retried until a present succeeds, the window is occluded or it
-/// closes. Occlusion skips never signal — the UI thread stops producing
-/// while occluded, and the un-occlude event re-renders with full damage. An
+/// closes. Occlusion skips after the first present never signal — the UI
+/// thread stops producing while occluded, and the un-occlude event
+/// re-renders with full damage. Before it, an occlusion skip signals too:
+/// wgpu refuses a new window's first drawable until the system reports the
+/// window visible, and the first acquire can race that report. An
 /// identical-composite skip (V1-D14, A9) acquired, rendered and presented
 /// nothing because nothing changed. It is not a failure: it never signals
 /// and it has no damage to retain. Exits when the mailbox is shut down
@@ -518,6 +521,9 @@ fn render_loop_with_clock(
     }
     #[cfg(feature = "gpu-timing")]
     let mut gpu_frames: Vec<kui_frame::timings::GpuFrameTiming> = Vec::with_capacity(8);
+    // Whether a frame has been presented: until one has, an occluded skip
+    // asks the window task for a re-produce.
+    let mut has_presented = false;
     // V1-D12 (MR-05), A9: wait for a publication, apply its surface riders,
     // take the newest publication, check its composite, and acquire a
     // drawable only if the composite changes the screen; then take again.
@@ -584,6 +590,7 @@ fn render_loop_with_clock(
                 if deferrals.never_fits() > 0 {
                     wake.note_deferral_suppressed();
                 }
+                has_presented = true;
                 let present_returned_at = outcome.present_returned_at();
                 // A rider still on the snapshot survived the late-rider
                 // rounds: its check applied it, a configure. On a frame
@@ -647,6 +654,19 @@ fn render_loop_with_clock(
                         });
                     metrics.record_present_submission(publish_latency, render_latency);
                 }
+            }
+            SurfaceFrameStatus::Skipped(kui_frame::SlotOutcome::Occluded) if !has_presented => {
+                #[cfg(feature = "metrics")]
+                metrics.record_present_submission_failure();
+                // wgpu refuses a drawable until the system reports the
+                // window visible. The window task produces a new window's
+                // first frame only once the host relayed that report, but
+                // this acquire can still race it, and nothing else would
+                // re-produce the frame. Until the first present, an occluded
+                // skip therefore asks for a re-produce as a transient one
+                // does; the window task retries it every refresh, or drops
+                // it while it knows the window is covered.
+                wake.signal(WakeReason::RETRY);
             }
             SurfaceFrameStatus::Skipped(outcome) if outcome.is_transient() => {
                 #[cfg(feature = "metrics")]
@@ -1178,10 +1198,27 @@ mod tests {
         // The OS will not present an invisible window; retrying is futile.
         // Recovery belongs to the un-occlude event (full-damage re-render).
         let pings = retries_for_script(vec![
+            SurfaceFrameStatus::Submitted,
             SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
             SurfaceFrameStatus::Submitted,
         ]);
         assert_eq!(pings, 0, "an occluded skip must not ping the producer");
+    }
+
+    /// wgpu refuses a drawable until the system reports the window visible,
+    /// and a window's first acquire can race that report. Until the first
+    /// present, an occluded skip asks for a re-produce, which the window
+    /// task retries every refresh, or drops if it knows the window is
+    /// covered. After it, an occluded skip asks for nothing.
+    #[test]
+    fn an_occluded_skip_requests_a_reproduce_only_before_the_first_present() {
+        let pings = retries_for_script(vec![
+            SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
+            SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
+            SurfaceFrameStatus::Submitted,
+            SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
+        ]);
+        assert_eq!(pings, 2, "each occluded skip before the first present");
     }
 
     #[test]
@@ -1202,6 +1239,7 @@ mod tests {
     #[test]
     fn only_transient_skips_request_a_reproduce() {
         let pings = retries_for_script(vec![
+            SurfaceFrameStatus::Submitted,
             SurfaceFrameStatus::Skipped(SlotOutcome::SurfaceLost),
             SurfaceFrameStatus::Skipped(SlotOutcome::Occluded),
             SurfaceFrameStatus::Skipped(SlotOutcome::IdenticalComposite),
@@ -1220,8 +1258,12 @@ mod tests {
             (SlotOutcome::Occluded, 0),
             (SlotOutcome::IdenticalComposite, 0),
         ] {
+            // After a present: before one, an occluded skip asks too.
             assert_eq!(
-                retries_for_script(vec![SurfaceFrameStatus::Skipped(outcome)]),
+                retries_for_script(vec![
+                    SurfaceFrameStatus::Submitted,
+                    SurfaceFrameStatus::Skipped(outcome)
+                ]),
                 pings,
                 "{outcome:?}"
             );

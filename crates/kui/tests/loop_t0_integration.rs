@@ -2692,6 +2692,102 @@ fn the_first_frame_waits_for_the_window_to_be_reported_visible() {
     run.harness.shutdown();
 }
 
+/// Wait until the render thread has taken every present skip the test
+/// asked for, then long enough for the loop to handle a retry signal if a
+/// skip raised one ([`FEEDBACK_PAUSE`]), and for the loop to park.
+fn wait_skips_taken(run: &Manual) {
+    let end = Instant::now() + SETTLE;
+    while run.harness.pending_skips() > 0 {
+        assert!(Instant::now() < end, "the render thread took no skip");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(FEEDBACK_PAUSE);
+    run.settle();
+}
+
+/// The visibility report and the first acquire can race: a drawable wgpu
+/// refuses after the report is retried every refresh, not backed off,
+/// until a present succeeds.
+#[test]
+fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
+    let mut run = Manual::start_awaiting_visible(Box::new(empty));
+    run.steps(8);
+    run.harness.skip_presents_occluded(4);
+    run.send(WindowEvent::Occluded { occluded: false });
+    for retries in 1..=4 {
+        run.harness
+            .wait_until(SETTLE, |state| state.retries == retries && state.parked);
+        step_until_frames(&mut run, usize::try_from(retries).unwrap(), 4 * 8);
+    }
+    let state = run.harness.probe();
+    let frames = &state.frames;
+    assert_eq!(
+        frames.len(),
+        5,
+        "the first frame and four retries: {frames:?}"
+    );
+    assert!(frames.iter().all(|frame| frame.published), "{frames:?}");
+    let gaps: Vec<Duration> = frames
+        .windows(2)
+        .map(|pair| pair[1].at - pair[0].at)
+        .collect();
+    assert!(
+        gaps.iter().all(|gap| *gap < PERIOD * 2),
+        "each retry comes within a refresh of the failure before it: {gaps:?}"
+    );
+    run.wait_presented(1);
+    run.harness.shutdown();
+}
+
+/// An occluded skip of the first frame owes no retry once the window is
+/// known to be covered: the exposure frame repaints.
+#[test]
+fn an_occluded_window_owes_no_retry_for_an_occluded_skip() {
+    let mut run = Manual::start_awaiting_visible(Box::new(empty));
+    run.steps(8);
+    let hold = run.harness.hold_presents();
+    run.harness.skip_presents_occluded(1);
+    run.send(WindowEvent::Occluded { occluded: false });
+    assert_eq!(run.harness.probe().frames.len(), 1, "the first frame");
+    run.send(WindowEvent::Occluded { occluded: true });
+    drop(hold);
+    wait_skips_taken(&run);
+    run.steps(40);
+    let state = run.harness.probe();
+    assert_eq!(
+        state.frames.len(),
+        1,
+        "a covered window re-produces nothing: {:?}",
+        state.frames
+    );
+    assert_eq!(run.link.lock().armed, None, "and arms nothing for it");
+    run.harness.shutdown();
+}
+
+/// After a window's first present, an occluded skip owes no retry, as
+/// before: the occlusion report that follows it hands recovery to the
+/// exposure frame.
+#[test]
+fn an_occluded_skip_after_the_first_present_owes_no_retry() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let before = run.harness.probe();
+    run.harness.skip_presents_occluded(1);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    wait_skips_taken(&run);
+    run.steps(40);
+    let state = run.harness.probe();
+    assert_eq!(state.retries, before.retries, "no retry is signalled");
+    assert_eq!(
+        state.frames.len(),
+        before.frames.len() + 1,
+        "the pointer frame alone: {:?}",
+        &state.frames[before.frames.len()..]
+    );
+    run.harness.shutdown();
+}
+
 /// H-3: occlusion drops a retry still owed, so the occluded window takes no
 /// wake for it, and a present that was already on its way and fails after
 /// the window was covered owes none either. The exposure frame repaints

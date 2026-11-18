@@ -210,6 +210,10 @@ pub struct WindowTask {
     armed: Option<Instant>,
     /// Paces the re-produce a transient present failure owes (H-3).
     retry: RetryBackoff,
+    /// Whether the render thread has presented a frame of this window.
+    /// Until it has, a failed present is retried every native period
+    /// (`RetryBackoff::fail_first_frame`).
+    presented: bool,
     /// When to produce: one frame per slot, the input rule, idle stop.
     scheduler: FrameScheduler,
     /// The loop's clock; `run` samples it once per iteration.
@@ -487,6 +491,7 @@ impl WindowTask {
             link_running: false,
             armed: None,
             retry: RetryBackoff::default(),
+            presented: false,
             scheduler,
             clock: parts.clock,
             activity,
@@ -890,6 +895,7 @@ impl WindowTask {
             // A present succeeded: the screen is current, so a retry still
             // owed is moot and the failure run is over (H-3).
             self.retry.reset();
+            self.presented = true;
             self.scheduler.observe(SchedulerEvent::Presented(presented));
         }
     }
@@ -961,7 +967,12 @@ impl WindowTask {
             // iteration, it would end the run this failure extends and
             // drop the retry the failure owes.
             self.observe_presented();
-            self.retry.fail(now, self.scheduler.config().period);
+            let period = self.scheduler.config().period;
+            if self.presented {
+                self.retry.fail(now, period);
+            } else {
+                self.retry.fail_first_frame(now, period);
+            }
         }
         // ADR-047 rule 2: the renderer deferred render work that fits
         // a later frame, and its region is in the compositor's damage. A
@@ -1461,6 +1472,14 @@ const RETRY_BACKOFF_CAP_SLOTS: u32 = 32;
 /// (an estimate).
 const RETRY_FORGET_SLOTS: u32 = 64;
 
+/// How long a window's first frame is retried every native period before
+/// its failures back off as any other's: wgpu refuses a drawable until the
+/// system reports the window visible, which took 12.5 ms for an opaque
+/// window and about 158 ms for a transparent one (one machine, measured).
+/// Past it the window is taken to be hidden after all, and per-period
+/// retries would only spend power.
+const FIRST_FRAME_FLAT_RETRY: Duration = Duration::from_millis(250);
+
 /// When the re-produce a transient present failure owes is due (H-3).
 ///
 /// The render thread signals `RETRY` on every transient skip (a lost or
@@ -1479,6 +1498,9 @@ struct RetryBackoff {
     last: Option<Instant>,
     /// When the owed re-produce is due, if one is owed.
     due: Option<Instant>,
+    /// When the run's first failure of a window's first frame arrived
+    /// (`fail_first_frame`).
+    flat_since: Option<Instant>,
 }
 
 impl RetryBackoff {
@@ -1499,6 +1521,28 @@ impl RetryBackoff {
         self.failures = self.failures.saturating_add(1);
         self.last = Some(now);
         let due = now + period * slots;
+        let due = self.due.map_or(due, |owed| owed.min(due));
+        self.due = Some(due);
+        due
+    }
+
+    /// A failure of the window's first frame arrived at `now`: retried at
+    /// once, then one native period after each repeat, not backed off, for
+    /// [`FIRST_FRAME_FLAT_RETRY`] from the run's first such failure; after
+    /// that, as [`Self::fail`]. Returns when the owed re-produce is due.
+    fn fail_first_frame(&mut self, now: Instant, period: Duration) -> Instant {
+        let since = *self.flat_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= FIRST_FRAME_FLAT_RETRY {
+            return self.fail(now, period);
+        }
+        // The run's failure count stays 0, so once the window ends the run
+        // backs off from its start: at once, then 1, 2, 4 periods.
+        let due = if self.last.is_some() {
+            now + period
+        } else {
+            now
+        };
+        self.last = Some(now);
         let due = self.due.map_or(due, |owed| owed.min(due));
         self.due = Some(due);
         due
@@ -1722,6 +1766,47 @@ mod tests {
         assert_eq!(backoff.due(), None);
     }
 
+    /// A window's first frame: a failure is retried at once, each repeat
+    /// one native period after it, until `FIRST_FRAME_FLAT_RETRY` after the
+    /// run's first failure; then the run backs off as any other.
+    #[test]
+    fn a_first_frame_failure_is_retried_every_period_until_its_flat_window_ends() {
+        let period = Duration::from_millis(8);
+        let mut backoff = RetryBackoff::default();
+        let start = Instant::now();
+        let mut now = start;
+        let mut flat = Vec::new();
+        while now < start + FIRST_FRAME_FLAT_RETRY {
+            let due = backoff.fail_first_frame(now, period);
+            assert!(backoff.take_due(due), "owed until taken");
+            flat.push((due - now).as_nanos() / period.as_nanos());
+            now = due;
+        }
+        assert_eq!(flat[0], 0, "the first failure is retried at once");
+        assert!(flat.len() > 30, "{flat:?}");
+        assert!(
+            flat[1..].iter().all(|&wait| wait == 1),
+            "every repeat waits one period: {flat:?}"
+        );
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            let due = backoff.fail_first_frame(now, period);
+            assert!(backoff.take_due(due));
+            waits.push((due - now).as_nanos() / period.as_nanos());
+            now = due;
+        }
+        assert_eq!(waits, [0, 1, 2, 4], "past the window, the run backs off");
+        backoff.reset();
+        assert_eq!(
+            backoff.fail_first_frame(now, period),
+            now,
+            "a reset opens a new window"
+        );
+        assert_eq!(backoff.fail_first_frame(now, period), now, "owed once");
+        assert!(backoff.take_due(now));
+        assert_eq!(backoff.fail_first_frame(now, period), now + period);
+    }
+
     const PERIOD: Duration = Duration::from_millis(8);
 
     /// A window task with no window, no GPU and no link, which never runs
@@ -1927,6 +2012,23 @@ mod tests {
             "a failure after a present is the first of a new run"
         );
         assert_eq!(rig.task.retry.due(), None, "nothing else is owed");
+    }
+
+    /// A covered window owes no retry for its first frame either: the
+    /// render thread signals one for an occluded skip before the first
+    /// present, and a task that knows the window is occluded drops it. The
+    /// exposure frame repaints.
+    #[test]
+    fn a_covered_window_owes_no_first_frame_retry() {
+        let mut rig = Rig::new();
+        rig.task.set_activity(ActivityState {
+            occluded: true,
+            ..ActivityState::ACTIVE
+        });
+        rig.wake.signal(WakeReason::RETRY);
+        rig.iterate(Instant::now());
+        assert!(!rig.take_retry(), "no re-produce is owed");
+        assert_eq!(rig.task.retry.due(), None, "nor armed");
     }
 
     /// S-05: the link's ticks carry the display's native period, and the

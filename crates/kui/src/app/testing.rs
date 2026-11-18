@@ -249,6 +249,7 @@ pub struct LoopHarness {
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
     transient_skips: Arc<AtomicU32>,
     defer_next: Arc<Mutex<Option<(Rect, bool)>>>,
+    occluded_skips: Arc<AtomicU32>,
     present_gate: Arc<PresentGate>,
     /// The loop's UI thread; `None` once joined.
     thread: Option<UiThreadHandle>,
@@ -315,6 +316,7 @@ impl LoopHarness {
         let presented = Arc::new(Mutex::new(Vec::new()));
         let transient_skips = Arc::new(AtomicU32::new(0));
         let defer_next = Arc::new(Mutex::new(None));
+        let occluded_skips = Arc::new(AtomicU32::new(0));
         let present_gate = Arc::new(PresentGate::default());
         let id = WindowId::next();
         let session_id = WindowSessionId::next();
@@ -334,6 +336,7 @@ impl LoopHarness {
                 transient_skips: Arc::clone(&transient_skips),
                 defer_next: Arc::clone(&defer_next),
                 deferred: RenderDeferrals::default(),
+                occluded_skips: Arc::clone(&occluded_skips),
                 gate: Arc::clone(&present_gate),
             },
             id,
@@ -389,6 +392,7 @@ impl LoopHarness {
             presented,
             transient_skips,
             defer_next,
+            occluded_skips,
             present_gate,
             thread: Some(thread),
             deaths,
@@ -504,6 +508,19 @@ impl LoopHarness {
     /// wake slot (`WakeSlot::deferrals_suppressed`).
     pub fn defer_next_render(&self, region: Rect, never_fits: bool) {
         *self.defer_next.lock() = Some((region, never_fits));
+    }
+
+    /// Skip the next `count` presents as occluded, as wgpu does for a window
+    /// the system has not reported visible: it refuses the drawable. They
+    /// are skipped after any [`Self::skip_presents`] still pending.
+    pub fn skip_presents_occluded(&self, count: u32) {
+        self.occluded_skips.store(count, Ordering::SeqCst);
+    }
+
+    /// Presents still to skip, transiently or as occluded: 0 once the
+    /// render thread has skipped every one a test asked for.
+    pub fn pending_skips(&self) -> u32 {
+        self.transient_skips.load(Ordering::SeqCst) + self.occluded_skips.load(Ordering::SeqCst)
     }
 
     /// Stop the render thread inside its next present, until the returned
@@ -787,6 +804,9 @@ struct CountingPresenter {
     presented: Arc<Mutex<Vec<PresentedFrame>>>,
     /// Presents still to skip transiently ([`LoopHarness::skip_presents`]).
     transient_skips: Arc<AtomicU32>,
+    /// Presents still to skip as occluded
+    /// ([`LoopHarness::skip_presents_occluded`]).
+    occluded_skips: Arc<AtomicU32>,
     /// Where a present waits while a test holds the presenter.
     gate: Arc<PresentGate>,
     /// Render work the next submitted present defers, and whether it never
@@ -800,14 +820,17 @@ struct CountingPresenter {
 impl PresentFrame for CountingPresenter {
     fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
         self.gate.pass();
-        let skip = self
-            .transient_skips
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+        let take = |left: &AtomicU32| {
+            left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
-            .is_ok();
-        if skip {
+            .is_ok()
+        };
+        if take(&self.transient_skips) {
             return SurfaceFrameOutcome::skipped(SlotOutcome::SurfaceLost);
+        }
+        if take(&self.occluded_skips) {
+            return SurfaceFrameOutcome::skipped(SlotOutcome::Occluded);
         }
         self.presented.lock().push(PresentedFrame {
             frame_id: snapshot.frame_id,
