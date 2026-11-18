@@ -360,6 +360,11 @@ impl ViewContainer {
                         options,
                     );
                 } else {
+                    // The content reconcile marks the whole overlay subtree
+                    // dirty (rebuild implies paint) with no ancestor paint
+                    // aggregate, and may still report no change, so the next
+                    // paint-flag clear must be the full walk (audit I2).
+                    self.scoped_paint_clear_ok = false;
                     let view = request.build_view();
                     changed |= layer.update_overlay(
                         state.overlay_id,
@@ -556,6 +561,9 @@ impl ViewContainer {
                     .update_overlay_presentation(overlay_id, request.kind, &mut mount_ctx, options)
                     .any();
             } else {
+                // See `sync_declarative_overlays`: the content reconcile can
+                // leave paint flags no aggregate covers (audit I2).
+                self.scoped_paint_clear_ok = false;
                 let view = request.build_view();
                 refresh.changed |= layer
                     .update_overlay(
