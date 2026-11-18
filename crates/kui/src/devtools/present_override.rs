@@ -13,8 +13,10 @@ use wgpu::PresentMode;
 /// ProMotion hold is not built until then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentModeOverride {
-    /// Immediate at frame latency 1: the configuration whose acquire-wait
-    /// p99 on RS-01 decides latency 1 against 2 under Immediate.
+    /// Immediate at frame latency 1. Sitting 2 (2026-11-18) measured this
+    /// arm and made it the production configuration where the window
+    /// presents at a variable rate; it still forces Immediate on displays
+    /// where production presents with Fifo.
     Immediate,
     /// Fifo at frame latency 1 with link pacing: GPUI's configuration and
     /// ADR-047 O4's fallback.

@@ -157,12 +157,6 @@ pub enum LatencyProfile {
     LowLatency,
 }
 
-/// Swapchain frame latency under Immediate (V1-D13). It becomes 1 if the
-/// owner's acquire-wait reading at latency 1 on RS-01 shows p99 ≤ 0.2 ms
-/// (docs/perf/v2-v1-present-path-owner-runs.md, reading (a)); until then a
-/// second drawable guards against stalls.
-const IMMEDIATE_FRAME_LATENCY: u32 = 2;
-
 impl LatencyProfile {
     /// Whether this profile should prefer low-latency present modes.
     pub const fn low_latency_present_mode(self) -> bool {
@@ -178,21 +172,22 @@ impl LatencyProfile {
     }
 
     /// `desired_maximum_frame_latency` for a surface presenting in `mode`
-    /// (V1-D13, ADR-047 rule 4).
+    /// (V1-D13, ADR-047 rule 4): 1 for every profile and every mode.
     ///
-    /// Vsync modes run at latency 1: the render thread acquires before it
-    /// takes the newest publication, so one queued frame is enough and a
-    /// second only adds a refresh of content age (MR-05). Immediate keeps
-    /// 2 until the owner's acquire-wait reading (V1-D13).
-    pub const fn frame_latency(self, mode: wgpu::PresentMode) -> u32 {
-        match mode {
-            wgpu::PresentMode::Fifo
-            | wgpu::PresentMode::FifoRelaxed
-            | wgpu::PresentMode::AutoVsync => 1,
-            wgpu::PresentMode::Immediate
-            | wgpu::PresentMode::AutoNoVsync
-            | wgpu::PresentMode::Mailbox => IMMEDIATE_FRAME_LATENCY,
-        }
+    /// Vsync modes run at latency 1 because the render thread acquires
+    /// before it takes the newest publication, so one queued frame is
+    /// enough and a second only adds a refresh of content age (MR-05).
+    ///
+    /// Immediate runs at latency 1 since sitting 2, 2026-11-18, which
+    /// measured on-screen times in a window. At latency 2, about a third
+    /// of the runs on the 120 Hz panel sat for long stretches two
+    /// refreshes (+16.7 ms) after their target (crosshair_120 input to
+    /// glass p50 26.5 ms in such a run); at latency 1 none did, in 6 runs
+    /// on the panel and in every run on two external displays. On the
+    /// panel, acquire wait p99 at latency 1 was 0.02 to 0.09 ms, inside
+    /// V1-D13's 0.2 ms bound.
+    pub const fn frame_latency(self, _mode: wgpu::PresentMode) -> u32 {
+        1
     }
 }
 
@@ -1266,22 +1261,20 @@ mod tests {
         assert_eq!(payload, Some(serde_json::json!({ "tab": "orders" })));
     }
 
+    /// Sitting 2 (2026-11-18) set Immediate to latency 1, the same as the
+    /// vsync modes: every profile and every mode runs at latency 1.
     #[test]
-    fn frame_latency_is_one_under_vsync_and_two_under_immediate_until_the_owner_reading() {
+    fn frame_latency_is_one_under_every_present_mode() {
         for profile in [LatencyProfile::Balanced, LatencyProfile::LowLatency] {
             for mode in [
                 wgpu::PresentMode::Fifo,
                 wgpu::PresentMode::FifoRelaxed,
                 wgpu::PresentMode::AutoVsync,
-            ] {
-                assert_eq!(profile.frame_latency(mode), 1, "{profile:?} {mode:?}");
-            }
-            for mode in [
                 wgpu::PresentMode::Immediate,
                 wgpu::PresentMode::AutoNoVsync,
                 wgpu::PresentMode::Mailbox,
             ] {
-                assert_eq!(profile.frame_latency(mode), 2, "{profile:?} {mode:?}");
+                assert_eq!(profile.frame_latency(mode), 1, "{profile:?} {mode:?}");
             }
         }
     }
