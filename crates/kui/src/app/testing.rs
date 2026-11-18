@@ -122,7 +122,7 @@ pub struct ProbeState {
     pub frames: Vec<ProducedFrame>,
 }
 
-/// Work a test runs on the loop's thread at its next park.
+/// Work a test runs on the loop's thread at its next park or iteration.
 type ParkHook = Box<dyn FnOnce() + Send>;
 
 /// The loop's report channel to a test.
@@ -131,10 +131,15 @@ pub struct LoopProbe {
     state: Mutex<ProbeState>,
     changed: Condvar,
     on_next_park: Mutex<Option<ParkHook>>,
+    on_next_iteration: Mutex<Option<ParkHook>>,
 }
 
 impl LoopProbe {
     pub(crate) fn iteration(&self) {
+        let hook = self.on_next_iteration.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut state = self.state.lock();
         state.iterations += 1;
         state.parked = false;
@@ -201,6 +206,12 @@ impl LoopProbe {
     /// there does to the next iteration.
     pub fn on_next_park(&self, hook: impl FnOnce() + Send + 'static) {
         *self.on_next_park.lock() = Some(Box::new(hook));
+    }
+
+    /// Run `hook` on the loop's thread in its next iteration, just after
+    /// its clock sample and before it takes any wake bit.
+    pub fn on_next_iteration(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_next_iteration.lock() = Some(Box::new(hook));
     }
 
     /// A copy of the report.
@@ -637,6 +648,12 @@ impl LoopHarness {
     /// ([`LoopProbe::on_next_park`]).
     pub fn on_next_park(&self, hook: impl FnOnce() + Send + 'static) {
         self.probe.on_next_park(hook);
+    }
+
+    /// Run `hook` on the loop's thread just after its next clock sample
+    /// ([`LoopProbe::on_next_iteration`]).
+    pub fn on_next_iteration(&self, hook: impl FnOnce() + Send + 'static) {
+        self.probe.on_next_iteration(hook);
     }
 
     /// Frames the presenter received once `done` holds, polled up to

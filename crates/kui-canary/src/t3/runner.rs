@@ -491,7 +491,7 @@ fn link_lateness_section(lateness: &kui_frame::LinkLateness) -> LinkLatenessSect
         busy: lateness_summary_section(lateness.busy()),
         coalesced: lateness.coalesced(),
         undelivered: lateness.undelivered(),
-        after_sample: lateness.after_sample(),
+        landed_while_busy: lateness.landed_while_busy(),
     }
 }
 
@@ -2252,7 +2252,7 @@ mod tests {
                 busy: summary(1, 40_000, 40_000, 40_000),
                 coalesced: 0,
                 undelivered: 1,
-                after_sample: 0,
+                landed_while_busy: 0,
             },
             "the interval's samples only"
         );

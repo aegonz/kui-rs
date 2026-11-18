@@ -873,7 +873,16 @@ impl FrameStep {
     pub(crate) fn note_timed_wake(&mut self, at: Instant, now: Instant) {
         let change = self.link_lateness.on_deadline(at, now);
         self.timings
-            .note_link_lateness(self.link_lateness.summary(), Some(change));
+            .note_link_lateness(self.link_lateness.summary(), change);
+    }
+
+    /// A deadline landed after the iteration's clock sample `now`, while
+    /// the loop was working.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_deadline_landed_while_busy(&mut self) {
+        self.link_lateness.on_landed_while_busy();
+        self.timings
+            .note_link_lateness(self.link_lateness.summary(), None);
     }
 
     /// The link (re)started: the gap to its next tick is not a skip.

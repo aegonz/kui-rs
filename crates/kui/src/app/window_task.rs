@@ -1001,8 +1001,14 @@ impl WindowTask {
             && self.armed == Some(fired)
         {
             self.armed = None;
+            // Timed only when it had fired by the clock sample: one that
+            // fired after it landed while this iteration worked (the
+            // tracker counts a deadline later than the sample the same
+            // way).
             #[cfg(feature = "metrics")]
-            if sample.parked && sample.at_sample.contains(WakeReason::DEADLINE) {
+            if !sample.at_sample.contains(WakeReason::DEADLINE) {
+                self.step.note_deadline_landed_while_busy();
+            } else if sample.parked {
                 self.step.note_timed_wake(fired, now);
             }
         }

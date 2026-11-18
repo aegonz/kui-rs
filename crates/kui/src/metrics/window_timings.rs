@@ -72,7 +72,7 @@ pub struct WindowTimings {
     link_lateness: [LatenessCells; 3],
     link_coalesced: AtomicU64,
     link_undelivered: AtomicU64,
-    link_after_sample: AtomicU64,
+    link_landed_while_busy: AtomicU64,
     /// [`TickArrival`]: 0 `Punctual`, 1 `Late`.
     link_tick_arrival: AtomicU8,
 }
@@ -168,7 +168,7 @@ impl WindowTimings {
             link_lateness: std::array::from_fn(|_| LatenessCells::new()),
             link_coalesced: AtomicU64::new(0),
             link_undelivered: AtomicU64::new(0),
-            link_after_sample: AtomicU64::new(0),
+            link_landed_while_busy: AtomicU64::new(0),
             link_tick_arrival: AtomicU8::new(0),
         }
     }
@@ -463,7 +463,7 @@ impl WindowTimings {
             busy.load(),
             self.link_coalesced.load(Ordering::Relaxed),
             self.link_undelivered.load(Ordering::Relaxed),
-            self.link_after_sample.load(Ordering::Relaxed),
+            self.link_landed_while_busy.load(Ordering::Relaxed),
             match self.link_tick_arrival.load(Ordering::Relaxed) {
                 0 => TickArrival::Punctual,
                 _ => TickArrival::Late,
@@ -488,8 +488,8 @@ impl WindowTimings {
             .store(lateness.coalesced(), Ordering::Relaxed);
         self.link_undelivered
             .store(lateness.undelivered(), Ordering::Relaxed);
-        self.link_after_sample
-            .store(lateness.after_sample(), Ordering::Relaxed);
+        self.link_landed_while_busy
+            .store(lateness.landed_while_busy(), Ordering::Relaxed);
     }
 
     /// Recorder: the window's link's tick arrival kind, stored beside the
@@ -877,7 +877,7 @@ mod tests {
             native_period: period,
         };
         let changes = [
-            Some(tracker.on_deadline(at, at + Duration::from_micros(300))),
+            tracker.on_deadline(at, at + Duration::from_micros(300)),
             tracker.on_tick(&tick(0), 1, kui_frame::TickTaken::Parked, at),
             tracker.on_tick(&tick(4), 4, kui_frame::TickTaken::Busy, at + period * 4),
             tracker.on_tick(&tick(5), 5, kui_frame::TickTaken::AfterSample, at),
