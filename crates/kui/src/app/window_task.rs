@@ -1429,7 +1429,6 @@ impl WindowTask {
                 if result.is_handled() {
                     self.request(Lane::Rebuild, now);
                 }
-                self.step.update_global_focus_snapshot();
                 self.step.sync_active_scene_state();
             }
         }

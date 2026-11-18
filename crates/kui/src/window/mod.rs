@@ -29,7 +29,6 @@
 //! ```
 
 mod display_info;
-mod focus;
 mod id;
 mod manager;
 mod placement;
@@ -42,8 +41,6 @@ pub use display_info::DisplayInfo;
 pub(crate) use display_info::{
     PresentCaps, cache_display_info, next_present_caps, poll_full_screen_exit, reread_display_caps,
 };
-pub use focus::{GlobalFocusedElement, current_window_session, focused_element_globally};
-pub(crate) use focus::{clear_window_focus_state, set_current_window, set_focused_element};
 pub(crate) use id::WindowId;
 #[cfg(any(test, feature = "testing"))]
 pub use injector::{InjectError, NativeResize, WindowInjector, window_injector};

@@ -35,7 +35,7 @@ use crate::layout::Size;
 use crate::render::PendingWindowGeometry;
 use crate::scene::SceneId;
 use crate::view_host::ViewContainer;
-use crate::window::{WindowId, WindowSessionId, set_focused_element};
+use crate::window::{WindowId, WindowSessionId};
 
 #[cfg(feature = "testing")]
 use super::frame_mailbox::FrameMailbox;
@@ -634,10 +634,6 @@ impl FrameStep {
         }
     }
 
-    pub(crate) fn update_global_focus_snapshot(&self) {
-        set_focused_element(self.session_id, self.container.focused_element());
-    }
-
     pub(crate) fn sync_active_scene_state(&mut self) {
         let active_scene_id = self.container.active_scene_id().cloned();
         if active_scene_id == self.last_reported_active_scene_id {
@@ -781,7 +777,6 @@ impl FrameStep {
         // after path or layout changes: apply the pending OS update here,
         // without resolving the cursor a second time.
         self.apply_cursor_if_changed();
-        self.update_global_focus_snapshot();
         self.sync_active_scene_state();
         let after_layout = Instant::now();
         (tree_or_overlay_changed, after_rebuild, after_layout)
@@ -894,9 +889,8 @@ impl FrameStep {
         self.pending_full_damage = Some(reason);
     }
 
-    /// Focus, scene and cursor sync after an input event.
+    /// Scene and cursor sync after an input event.
     pub(crate) fn sync_after_input(&mut self) {
-        self.update_global_focus_snapshot();
         self.sync_active_scene_state();
         self.apply_cursor_if_changed();
     }

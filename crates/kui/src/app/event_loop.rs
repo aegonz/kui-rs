@@ -76,8 +76,8 @@ use crate::window::{
     WindowError, WindowHandle, WindowId, WindowInstancePolicy, WindowManager,
     WindowMonitorIdentity, WindowOpenRequest, WindowPhysicalPosition, WindowPhysicalSize,
     WindowPosition, WindowPresentation, WindowSceneDefinition, WindowSessionChangeHandler,
-    WindowSessionId, WindowSessionState, cache_display_info, clear_window_focus_state,
-    next_present_caps, poll_full_screen_exit, reread_display_caps, set_current_window,
+    WindowSessionId, WindowSessionState, cache_display_info, next_present_caps,
+    poll_full_screen_exit, reread_display_caps,
 };
 
 /// The user event that wakes the winit host (H01).
@@ -1378,7 +1378,6 @@ impl AppHandler {
         self.mouse_wheel_sequences.remove(&id);
         self.session_store.write().mark_closed(session_id);
         self.notify_session_observer();
-        clear_window_focus_state(session_id);
 
         let _ = self
             .channels
@@ -1837,12 +1836,10 @@ impl AppHandler {
 
     fn handle_focused(&mut self, id: WindowId, session_id: WindowSessionId, focused: bool) {
         if focused {
-            set_current_window(Some(session_id));
             self.session_store
                 .write()
                 .set_focused_session(Some(session_id));
         } else {
-            clear_window_focus_state(session_id);
             self.session_store.write().set_focused_session(None);
             if let Some(sequence) = self.mouse_wheel_sequences.get_mut(&id) {
                 sequence.reset();
@@ -1901,7 +1898,6 @@ impl AppHandler {
         self.mouse_wheel_sequences.remove(&id);
         self.session_store.write().mark_closed(session_id);
         self.notify_session_observer();
-        clear_window_focus_state(session_id);
 
         let _ = self
             .channels

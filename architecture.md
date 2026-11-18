@@ -38,10 +38,8 @@ with clean dirty flags skip rebuild through the cached descendant-dirty bit.
 capture. `FocusManager` owns focus paths and tab traversal. Gesture recognizers
 only classify input; they do not own focus or capture.
 
-`kui::current_window()` and `kui::focused_element_globally()` expose a small
-process-wide snapshot for app code that needs cross-window focus awareness.
-Per-window focus still lives in each `ViewContainer`; the global helpers only
-mirror the OS-focused window and its current element target.
+Element focus lives in each window's `ViewContainer`; there is no
+process-wide focus snapshot.
 
 ## Rendering
 

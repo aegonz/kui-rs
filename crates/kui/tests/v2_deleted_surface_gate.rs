@@ -467,6 +467,16 @@ const DELETED: &[(&str, &str)] = &[
         "rebuild_layout_and_accessibility",
         "FW1': FrameStep::rebuild_and_layout; accessibility is built after publish",
     ),
+    // latency track (V2, per-event work): the process-wide focus snapshot,
+    // locked and cloned on every input and frame, had no reader.
+    ("focused_element_globally", "per-event work: focus snapshot"),
+    ("current_window_session", "per-event work: focus snapshot"),
+    ("GlobalFocusedElement", "per-event work: focus snapshot"),
+    (
+        "update_global_focus_snapshot",
+        "per-event work: focus snapshot",
+    ),
+    ("WINDOW_FOCUS_STATE", "per-event work: focus snapshot"),
 ];
 
 /// Directories scanned, relative to the workspace root.
