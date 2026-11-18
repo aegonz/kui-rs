@@ -5759,3 +5759,67 @@ fn a_render_deferral_that_never_fits_is_counted_and_not_rearmed() {
     assert_eq!(state.deferred_wakes, before.deferred_wakes);
     run.harness.shutdown();
 }
+
+/// A run-time background change repaints exactly one frame, carrying the
+/// colour and forced full damage, and then nothing more.
+#[test]
+fn a_background_change_repaints_one_full_damage_frame() {
+    use kui::damage::FullDamageReason;
+    use kui::style::Color;
+
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8);
+    let before = run.wait_presented(1);
+    run.send(WindowEvent::Background {
+        color: Color::rgb(12, 34, 56),
+    });
+    run.steps(8);
+    let frames = run.wait_presented(before.len() + 1);
+    let repaint = frames.last().expect("the repaint");
+    assert_eq!(repaint.background, Some(Color::rgb(12, 34, 56)));
+    assert_eq!(
+        repaint.force_full_damage,
+        Some(FullDamageReason::Background)
+    );
+    run.steps(40);
+    std::thread::sleep(NO_PRESENT_PAUSE);
+    let after = run.harness.presented_until(Duration::ZERO, |_| true);
+    assert_eq!(
+        after.len(),
+        frames.len(),
+        "one repaint and no more: {after:?}"
+    );
+    run.harness.shutdown();
+}
+
+/// A background change that lands in one frame with a resize keeps its
+/// colour and the full damage it rides: the resize does not drop them. The
+/// window is occluded meanwhile, so both wait for the same frame.
+#[test]
+fn a_background_change_with_a_resize_keeps_its_colour() {
+    use kui::style::Color;
+
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(8);
+    let before = run.wait_presented(1);
+    run.send(WindowEvent::Occluded { occluded: true });
+    run.steps(8);
+    run.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(420, 300, 1.0),
+    });
+    run.send(WindowEvent::Background {
+        color: Color::rgb(200, 100, 0),
+    });
+    run.steps(8);
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(8);
+    let frames = run.wait_presented(before.len() + 1);
+    let repaint = frames.last().expect("the repaint");
+    assert_eq!(repaint.viewport, Size::new(420.0, 300.0));
+    assert_eq!(repaint.background, Some(Color::rgb(200, 100, 0)));
+    assert!(
+        repaint.force_full_damage.is_some(),
+        "the colour rides forced full damage: {repaint:?}"
+    );
+    run.harness.shutdown();
+}

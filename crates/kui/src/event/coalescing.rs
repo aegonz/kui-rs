@@ -110,6 +110,7 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::ThemeChanged { .. }
+        | WindowEvent::Background { .. }
         | WindowEvent::AccessibilityAction(_) => None,
     }
 }

@@ -49,6 +49,8 @@ pub enum FullDamageReason {
     DamageRegionTooComplex,
     /// Sparse damage covered enough of the viewport that full damage is simpler.
     DamageRegionTooLarge,
+    /// The window's background changed (`WindowHandle::set_background`).
+    Background,
 }
 
 impl FullDamageReason {
@@ -70,6 +72,7 @@ impl FullDamageReason {
             Self::FrameCallback => 1 << 13,
             Self::DamageRegionTooComplex => 1 << 14,
             Self::DamageRegionTooLarge => 1 << 15,
+            Self::Background => 1 << 16,
         }
     }
 }

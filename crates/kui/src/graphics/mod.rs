@@ -300,6 +300,8 @@ mod metal_layer;
 mod surface;
 
 pub use compositor::{CompositeCheck, Compositor};
+#[cfg(target_os = "macos")]
+pub(crate) use metal_layer::set_window_background;
 // The A5 oracle computes a frame's damage the way the compositor does.
 #[cfg(feature = "incremental-oracle")]
 pub(crate) use compositor::update_damage_for_frame;

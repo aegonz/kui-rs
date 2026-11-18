@@ -1683,6 +1683,11 @@ impl WindowSurface {
     }
 
     /// Install the window's Paint-frame request on the renderer.
+    pub(crate) fn set_background(&mut self, background: Color) {
+        self.background = background;
+        self.clear_color = linear_clear_color(background);
+    }
+
     pub(crate) fn set_repaint(&mut self, repaint: crate::render::Repaint) {
         self.renderer.set_repaint(repaint);
     }

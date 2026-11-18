@@ -17,6 +17,7 @@ use wgpu::PresentMode;
 use crate::damage::FullDamageReason;
 use crate::event::WindowGeometry;
 use crate::layout::Size;
+use crate::style::Color;
 
 use super::layer::Layer;
 use super::{BoundarySlice, Primitive, PrimitiveId};
@@ -89,6 +90,12 @@ pub struct FrameSnapshot {
     /// still combine both onto one snapshot, in which case the render
     /// thread's resize path wins and subsumes the forced damage.
     pub force_full_damage: Option<FullDamageReason>,
+    /// The window's new background, if it changed for this frame
+    /// (`WindowHandle::set_background`): the render thread clears to it
+    /// from this frame on. It rides only with `force_full_damage`, which the
+    /// render thread then keeps also when a resize rides the frame, and it
+    /// is applied inside that branch, so a frame without it pays nothing.
+    pub background: Option<Color>,
     /// Present-mode change to apply on the render thread before this frame,
     /// if any. Nothing in the product sets it since F-65 (the present mode
     /// no longer depends on the display); tests do. `None` leaves the
@@ -177,6 +184,7 @@ impl FrameSnapshot {
             layer_root,
             pending_geometry: None,
             force_full_damage: None,
+            background: None,
             present_mode: None,
             render_budget: DEFAULT_RENDER_BUDGET,
             target: None,
@@ -221,6 +229,7 @@ impl FrameSnapshot {
         self.scale_factor = 1.0;
         self.pending_geometry = None;
         self.force_full_damage = None;
+        self.background = None;
         self.present_mode = None;
         self.render_budget = DEFAULT_RENDER_BUDGET;
         self.target = None;

@@ -74,6 +74,7 @@ use crate::component::{InputEvent, PointerGestureEvent, PointerSignalEvent};
 use crate::environment::SystemColorScheme;
 use crate::layout::Size;
 use crate::metrics::metrics;
+use crate::style::Color;
 use crate::window::WindowSessionId;
 
 /// Main-thread to runtime control queue capacity.
@@ -758,6 +759,16 @@ pub enum WindowEvent {
         /// for 60 Hz, `Duration::from_micros(8_333)` for 120 Hz).
         interval: std::time::Duration,
     },
+
+    /// The window's background changed (`WindowHandle::set_background`).
+    ///
+    /// The main thread has already set the layer's colour; the window task
+    /// stages the new clear colour and one full repaint for the render
+    /// thread.
+    Background {
+        /// The new background colour.
+        color: Color,
+    },
 }
 
 /// Sender half of a per-window event channel.
@@ -795,6 +806,7 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::ThemeChanged { .. }
+        | WindowEvent::Background { .. }
         | WindowEvent::AccessibilityAction(_) => None,
     }
 }

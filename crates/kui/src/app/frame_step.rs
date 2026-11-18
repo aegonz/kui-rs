@@ -33,6 +33,7 @@ use crate::frame::{DeferredWork, WorkBudget};
 use crate::layout::{Rect, Size};
 use crate::render::PendingWindowGeometry;
 use crate::scene::SceneId;
+use crate::style::Color;
 use crate::view_host::{FocusedTextInput, ViewContainer};
 use crate::window::WindowSessionId;
 
@@ -168,6 +169,7 @@ impl CaptureSink {
         spent.pending_geometry = None;
         spent.present_mode = None;
         spent.force_full_damage = None;
+        spent.background = None;
         #[cfg(feature = "metrics")]
         {
             spent.published_at = None;
@@ -241,6 +243,9 @@ pub struct FrameStep {
     /// the stale back buffer must be fully repainted). A resize already
     /// forces full damage, so this stays `None` for resizes.
     pub(super) pending_full_damage: Option<FullDamageReason>,
+    /// A background change (`WindowHandle::set_background`) for the next
+    /// snapshot; it stages full damage with it.
+    pub(super) pending_background: Option<Color>,
     /// Lanes requested since the last produced frame (`RedrawSignal`, winit
     /// `RedrawRequested`, theme, accessibility, devtools). They force the next
     /// step to render even when no registration fires.
@@ -336,6 +341,7 @@ impl FrameStep {
                 FullDamageReason::InitialFrame,
             )),
             pending_full_damage: None,
+            pending_background: None,
             requested: FrameDemand::EMPTY,
             input_consumed: false,
             retry_pending: false,
@@ -463,8 +469,11 @@ impl FrameStep {
         // Render-thread surface and damage mutations ride the frame they
         // apply to, ordered against it with no separate channel.
         snapshot.pending_geometry = pending_geometry;
-        snapshot.force_full_damage =
-            full_damage_to_ride(pending_geometry.is_some(), self.pending_full_damage.take());
+        snapshot.background = self.pending_background.take();
+        snapshot.force_full_damage = full_damage_to_ride(
+            pending_geometry.is_some() && snapshot.background.is_none(),
+            self.pending_full_damage.take(),
+        );
         // What the frame was for and what its step did, from bits the step
         // already holds, before the demand is cleared.
         #[cfg(feature = "metrics")]
@@ -983,6 +992,13 @@ impl FrameStep {
     /// Stage a full repaint that is not a resize (un-occlusion).
     pub(crate) fn stage_full_damage(&mut self, reason: FullDamageReason) {
         self.pending_full_damage = Some(reason);
+    }
+
+    /// Stage the window's new background to ride the next produced frame,
+    /// with the full repaint it needs.
+    pub(crate) fn stage_background(&mut self, background: Color) {
+        self.pending_background = Some(background);
+        self.pending_full_damage = Some(FullDamageReason::Background);
     }
 
     /// Scene sync and host calls after an input event. The IME area waits

@@ -12,6 +12,7 @@ use crate::graphics::{RenderStageStamps, SurfaceFrameOutcome, SurfaceFrameStatus
 use crate::layout::Size;
 use crate::metrics::metrics;
 use crate::render::{FrameSnapshot, LayerTreeDiffer, RecordedPrimitives, RenderDeferrals};
+use crate::style::Color;
 use crate::text::TextMeasurer;
 use kui_frame::SlotOutcome;
 use wgpu::PresentMode;
@@ -268,6 +269,12 @@ impl Compositor {
     pub fn mark_full_damage(&mut self, size: Size, reason: FullDamageReason) {
         self.damage.mark_full_with_reason(size, reason);
         self.primitive_damage.invalidate();
+    }
+
+    /// Clear to `background` from the next frame on. The caller marks full
+    /// damage so the whole frame is repainted in it.
+    pub fn set_background(&mut self, background: Color) {
+        self.surface.set_background(background);
     }
 
     /// Install the window's Paint-frame request on the renderer.

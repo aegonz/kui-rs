@@ -29,6 +29,7 @@ use kui_frame::{Clock, FrameKind, LinkSink, LinkTick, SlotOutcome};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::damage::FullDamageReason;
 use crate::event::{
     ControlChannelsTx, QueueWaker, WindowEvent, WindowEventTx, create_control_channels,
     create_window_channel,
@@ -38,6 +39,7 @@ use crate::layout::{Rect, Size};
 use crate::platform::{OsActivity, OsActivityCell};
 use crate::render::{FrameSnapshot, RenderDeferrals};
 use crate::scheduler::SchedulerBinding;
+use crate::style::Color;
 use crate::view_host::{ViewContainer, ViewFactory};
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
@@ -84,6 +86,10 @@ pub struct PresentedFrame {
     pub target: Option<Instant>,
     /// The display's native period (`FrameSnapshot::native_period`).
     pub native_period: Duration,
+    /// The background change the frame carried (`FrameSnapshot::background`).
+    pub background: Option<Color>,
+    /// The full damage the frame forced (`FrameSnapshot::force_full_damage`).
+    pub force_full_damage: Option<FullDamageReason>,
 }
 
 /// What the loop has reported so far.
@@ -947,6 +953,8 @@ impl PresentFrame for CountingPresenter {
             render_budget: snapshot.render_budget,
             target: snapshot.target,
             native_period: snapshot.native_period,
+            background: snapshot.background,
+            force_full_damage: snapshot.force_full_damage,
         });
         let defer = self.defer_next.lock().take();
         if let Some((region, never_fits)) = defer {

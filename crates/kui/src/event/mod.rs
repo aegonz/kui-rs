@@ -165,6 +165,14 @@ pub(crate) enum AppCommand {
         response: Option<WindowCommandResponse>,
     },
 
+    /// Change a window session's background (a theme switch).
+    SetBackground {
+        /// Session whose background changes.
+        session_id: WindowSessionId,
+        /// The new background colour.
+        color: crate::style::Color,
+    },
+
     /// Apply an AccessKit tree update for a window.
     AccessibilityUpdate {
         /// The window session whose accessibility tree changed.
@@ -213,6 +221,11 @@ impl std::fmt::Debug for AppCommand {
                 .debug_struct("RequestRedraw")
                 .field("session_id", session_id)
                 .finish_non_exhaustive(),
+            Self::SetBackground { session_id, color } => f
+                .debug_struct("SetBackground")
+                .field("session_id", session_id)
+                .field("color", color)
+                .finish(),
             Self::AccessibilityUpdate { session_id, .. } => f
                 .debug_struct("AccessibilityUpdate")
                 .field("session_id", session_id)

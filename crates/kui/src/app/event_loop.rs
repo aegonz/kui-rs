@@ -1325,6 +1325,19 @@ impl AppHandler {
                 }
             }
 
+            AppCommand::SetBackground { session_id, color } => {
+                if let Ok(id) = self.session_window_id(session_id)
+                    && let Some(entry) = self.windows.get(id)
+                {
+                    // The layer now, on this thread, which owns the view: it
+                    // shows wherever no drawable covers. The clear colour and
+                    // the one full repaint go to the window's own threads.
+                    #[cfg(target_os = "macos")]
+                    crate::graphics::set_window_background(&entry.window, color);
+                    let _ = entry.event_tx.send(WindowEvent::Background { color });
+                }
+            }
+
             AppCommand::AccessibilityUpdate { session_id, update } => {
                 if let Ok(id) = self.session_window_id(session_id)
                     && let Some(entry) = self.windows.get_mut(id)
