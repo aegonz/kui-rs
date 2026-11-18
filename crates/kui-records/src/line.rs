@@ -3,6 +3,8 @@
 //! lines are a series kind, never this record: at 32 B a point they would
 //! be eight times the 4 B series points.
 
+use std::mem::offset_of;
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::{Paint, Paint32};
@@ -17,20 +19,30 @@ use crate::flags;
 /// | 20 | `color` | colour word 0 |
 /// | 24 | `row` | resolved-row index |
 /// | 28 | `flags` | common bits; bits 8-9 the [`LineCap`]; bits 16-23 the dash id (0 solid) |
+///
+/// The colour word and the flags are private: they change only through
+/// the constructor and setters, which keep `LIT0` in step with the word.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct LineRec {
-    /// a.x, a.y, b.x, b.y in the segment's local units.
+    /// a.x, a.y, b.x, b.y in the local units of the record's row.
     pub ab: [f32; 4],
     /// The width.
     pub width: f32,
-    /// The colour (colour word 0).
-    pub color: Paint32,
+    pub(crate) color: Paint32,
     /// The resolved-row index.
     pub row: u32,
-    /// Common bits, the cap and the dash id.
-    pub flags: u32,
+    pub(crate) flags: u32,
 }
+
+const _: () = {
+    assert!(size_of::<LineRec>() == 32);
+    assert!(offset_of!(LineRec, ab) == 0);
+    assert!(offset_of!(LineRec, width) == 16);
+    assert!(offset_of!(LineRec, color) == 20);
+    assert!(offset_of!(LineRec, row) == 24);
+    assert!(offset_of!(LineRec, flags) == 28);
+};
 
 /// How a line's ends are drawn, in its flag bits 8-9. Value 3 is reserved.
 #[repr(u32)]
@@ -69,10 +81,33 @@ impl LineRec {
         self
     }
 
-    /// The same line with the common `bits` added; only bits 0-7 are taken.
+    /// The same line with the common `bits` added; only
+    /// [`flags::SETTABLE`] bits are taken.
     pub const fn with_common_flags(mut self, bits: u32) -> Self {
-        self.flags |= bits & flags::COMMON_MASK;
+        self.flags |= bits & flags::SETTABLE;
         self
+    }
+
+    /// The same line in `color`.
+    pub const fn with_color(mut self, color: Paint) -> Self {
+        self.color = color.word();
+        self.flags = color.apply_flag(self.flags, 0);
+        self
+    }
+
+    /// The colour word.
+    pub const fn color(&self) -> Paint32 {
+        self.color
+    }
+
+    /// The colour as paint chose it (`None` for a malformed palette word).
+    pub const fn color_paint(&self) -> Option<Paint> {
+        self.color.decode(self.flags & flags::LIT0 != 0)
+    }
+
+    /// The flags word.
+    pub const fn flags(&self) -> u32 {
+        self.flags
     }
 
     /// The cap, or `None` for the reserved value.
@@ -100,12 +135,22 @@ mod tests {
         let line = LineRec::new([10.0, 20.0], [110.0, 20.0], 10.0, Paint::slot(2), 1)
             .with_cap(LineCap::Round)
             .with_dash(200)
-            .with_common_flags(flags::PIXEL_FIXED);
+            .with_common_flags(flags::PIXEL_FIXED | flags::LIT0 | flags::COMMON_RESERVED);
         assert_eq!(line.cap(), Some(LineCap::Round));
         assert_eq!(line.dash(), 200);
-        assert_eq!(line.flags & flags::COMMON_MASK, flags::PIXEL_FIXED);
+        assert_eq!(
+            line.flags() & flags::COMMON_MASK,
+            flags::PIXEL_FIXED,
+            "LIT0 and reserved bits are refused"
+        );
+        assert_eq!(line.color_paint(), Some(Paint::slot(2)));
         let line = line.with_cap(LineCap::Butt).with_dash(0);
         assert_eq!((line.cap(), line.dash()), (Some(LineCap::Butt), 0));
-        assert_eq!(line.flags, flags::PIXEL_FIXED);
+        assert_eq!(line.flags(), flags::PIXEL_FIXED);
+        let lit = line.with_color(Paint::Literal(kui_types::Color::RED));
+        assert_eq!(
+            lit.color_paint(),
+            Some(Paint::Literal(kui_types::Color::RED))
+        );
     }
 }

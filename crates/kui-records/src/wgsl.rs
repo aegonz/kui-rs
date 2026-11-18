@@ -1,9 +1,14 @@
 //! The WGSL declarations of every GPU-visible struct and flag.
 //!
-//! They are the one source for these layouts on the shader side. A kind's shader is built
-//! by prepending [`RECORDS_WGSL`] (or the pieces it needs). Member names
-//! equal the Rust field names, and the `records_match_wgsl` test checks
-//! every size, alignment and offset against Rust.
+//! They are the one source for these layouts and binding numbers on the
+//! shader side. A kind's shader is built by prepending [`PRELUDE_WGSL`]
+//! (the structs, the flag constants and the bindings). Member names equal
+//! the Rust field names; the `records_match_wgsl` test checks every size,
+//! offset, member type and stride against Rust, and
+//! `bindings_match_rust` checks every binding's group, number and element
+//! type.
+//!
+//! The local property row has no declaration: no shader reads it.
 //!
 //! Glyph and series-draw records have no `vec4` first member, so their
 //! first member carries `@align(16)` to give the struct the alignment 16
@@ -128,21 +133,6 @@ macro_rules! series_draw_wgsl {
     };
 }
 
-macro_rules! row_local_wgsl {
-    () => {
-        "struct RowLocal {
-    parent: u32,
-    kind: u32,
-    affine: mat3x2<f32>,
-    opacity: f32,
-    clip: u32,
-    params: array<f32, 4>,
-    curve: vec2<u32>,
-}
-"
-    };
-}
-
 macro_rules! row_resolved_wgsl {
     () => {
         "struct RowResolved {
@@ -166,6 +156,40 @@ macro_rules! palette_entry_wgsl {
     };
 }
 
+macro_rules! bindings_wgsl {
+    () => {
+        "const KUI_GROUP: u32 = 0u;
+const BINDING_GLOBALS: u32 = 0u;
+const BINDING_ROWS: u32 = 1u;
+const BINDING_PALETTE: u32 = 2u;
+const BINDING_QUADS: u32 = 3u;
+const BINDING_LINES: u32 = 4u;
+const BINDING_DASHES: u32 = 5u;
+const BINDING_GLYPHS: u32 = 6u;
+const BINDING_SPRITES: u32 = 7u;
+const BINDING_SLOTS: u32 = 8u;
+const BINDING_SERIES_DRAWS: u32 = 9u;
+const BINDING_SERIES_BARS: u32 = 10u;
+const BINDING_SERIES_POINTS: u32 = 11u;
+const BINDING_SERIES_LOD: u32 = 12u;
+const BINDING_EFFECT_PARAMS: u32 = 13u;
+const BINDING_CLIPS: u32 = 14u;
+const BINDING_ORDER: u32 = 15u;
+const BINDING_IMAGES: u32 = 16u;
+const BINDING_FIRST_TEXTURE: u32 = 17u;
+@group(KUI_GROUP) @binding(BINDING_ROWS) var<storage, read> kui_rows: array<RowResolved>;
+@group(KUI_GROUP) @binding(BINDING_PALETTE) var<storage, read> kui_palette: array<PaletteEntry>;
+@group(KUI_GROUP) @binding(BINDING_QUADS) var<storage, read> kui_quads: array<QuadRec>;
+@group(KUI_GROUP) @binding(BINDING_LINES) var<storage, read> kui_lines: array<LineRec>;
+@group(KUI_GROUP) @binding(BINDING_GLYPHS) var<storage, read> kui_glyphs: array<GlyphRec>;
+@group(KUI_GROUP) @binding(BINDING_SPRITES) var<storage, read> kui_sprites: array<SpriteRec>;
+@group(KUI_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
+@group(KUI_GROUP) @binding(BINDING_ORDER) var<storage, read> kui_order: array<u32>;
+@group(KUI_GROUP) @binding(BINDING_IMAGES) var<storage, read> kui_images: array<ImageRec>;
+"
+    };
+}
+
 /// The flag bits and colour-word fields as WGSL constants.
 pub const RECORD_FLAGS_WGSL: &str = flags_wgsl!();
 /// `struct QuadRec`.
@@ -182,15 +206,22 @@ pub const IMAGE_REC_WGSL: &str = image_wgsl!();
 pub const EFFECT_REC_WGSL: &str = effect_wgsl!();
 /// `struct SeriesDrawRec`.
 pub const SERIES_DRAW_REC_WGSL: &str = series_draw_wgsl!();
-/// `struct RowLocal` (read on the CPU today; declared so a GPU resolve
-/// would read the same layout).
-pub const ROW_LOCAL_WGSL: &str = row_local_wgsl!();
 /// `struct RowResolved`.
 pub const ROW_RESOLVED_WGSL: &str = row_resolved_wgsl!();
 /// `struct PaletteEntry`.
 pub const PALETTE_ENTRY_WGSL: &str = palette_entry_wgsl!();
 
-/// Every declaration above, in one string.
+/// The binding numbers as WGSL constants, and the typed storage bindings.
+///
+/// A `var<storage, read>` is declared for every binding whose element type
+/// exists: rows, palette, quads, lines, glyphs, sprites, series draws, the
+/// order ring and images. The
+/// frame globals, dash table, slot table, series data, effect parameters
+/// and clip table are declared by the PRs that define their element types.
+/// Needs [`RECORDS_WGSL`] before it.
+pub const BINDINGS_WGSL: &str = bindings_wgsl!();
+
+/// The flag constants and every struct, in one string.
 pub const RECORDS_WGSL: &str = concat!(
     flags_wgsl!(),
     quad_wgsl!(),
@@ -200,7 +231,22 @@ pub const RECORDS_WGSL: &str = concat!(
     image_wgsl!(),
     effect_wgsl!(),
     series_draw_wgsl!(),
-    row_local_wgsl!(),
     row_resolved_wgsl!(),
     palette_entry_wgsl!(),
+);
+
+/// [`RECORDS_WGSL`] then [`BINDINGS_WGSL`]: what every kind's shader
+/// starts with.
+pub const PRELUDE_WGSL: &str = concat!(
+    flags_wgsl!(),
+    quad_wgsl!(),
+    line_wgsl!(),
+    glyph_wgsl!(),
+    sprite_wgsl!(),
+    image_wgsl!(),
+    effect_wgsl!(),
+    series_draw_wgsl!(),
+    row_resolved_wgsl!(),
+    palette_entry_wgsl!(),
+    bindings_wgsl!(),
 );

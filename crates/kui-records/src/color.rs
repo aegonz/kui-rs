@@ -7,8 +7,9 @@ use kui_types::{Color, srgb_to_linear};
 /// by the record's `LITn` flag ([`crate::flags::lit`]), not by the word:
 ///
 /// - **Palette reference** (flag clear): bits 0-15 are the palette slot,
-///   bits 16-23 an alpha multiplier (255 is 1.0), bits 24-31 are 0. A
-///   theme switch rewrites the palette and no record.
+///   bits 16-23 an alpha multiplier (255 is 1.0), bits 24-31 are 0. The
+///   palette entry is premultiplied, so the multiplier scales all four of
+///   its components. A theme switch rewrites the palette and no record.
 /// - **Literal** (flag set): straight-alpha sRGB8 RGBA, red in the low
 ///   byte, for colours not worth a slot.
 ///
@@ -26,7 +27,8 @@ impl Paint32 {
     /// The bits a palette reference keeps at 0.
     pub const PALETTE_RESERVED: u32 = 0xFF00_0000;
 
-    /// A reference to palette `slot`, its alpha multiplied by `alpha / 255`.
+    /// A reference to palette `slot`, its four premultiplied components
+    /// multiplied by `alpha / 255`.
     pub const fn palette(slot: u16, alpha: u8) -> Self {
         Self(slot as u32 | (alpha as u32) << Self::ALPHA_SHIFT)
     }
@@ -62,7 +64,8 @@ impl Paint32 {
 /// becomes a [`Paint32`] word and the matching `LITn` flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Paint {
-    /// Palette `slot`, its alpha multiplied by `alpha / 255`.
+    /// Palette `slot`, its four premultiplied components multiplied by
+    /// `alpha / 255`.
     Palette {
         /// The palette slot.
         slot: u16,
