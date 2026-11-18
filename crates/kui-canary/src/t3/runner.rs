@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use kui::component::EventTimestamp;
 use kui::event::{WheelSequenceId, WindowEvent};
 use kui::layout::Rect;
-use kui::metrics::{FrameMetrics, PresentSubmissionMetrics, WindowTimings};
+use kui::metrics::{FrameMetrics, PresentSubmissionMetrics, PresentedCounters, WindowTimings};
 use kui::window::{InjectError, WindowInjector, window_injector};
 use kui::{
     App, DynView, LatencyProfile, WindowController, WindowError, WindowInstancePolicy,
@@ -35,7 +35,8 @@ use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
-    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, ProfileName, WindowedExtras,
+    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, PresentedReadingCounts, ProfileName,
+    WindowedExtras,
 };
 use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
@@ -164,6 +165,11 @@ struct DriverOutcome {
     /// `stamp_ns` of the interval's start and end.
     interval_ns: RangeInclusive<u64>,
     loaded_threads: u32,
+    /// The primary window's display depth when the interval ended.
+    display_depth: Option<i64>,
+    /// The primary window's readings that joined no frame, over the
+    /// interval.
+    presented_readings: PresentedReadingCounts,
 }
 
 /// Open the script's window(s), measure, close them and report.
@@ -415,6 +421,7 @@ fn measure(
     let (present_baseline, baseline_metrics) = aligned_baseline();
     let mut sampler = MetricsSampler::starting_at(baseline_metrics);
     let started = Instant::now();
+    let presented_at_start = primary_timings.presented_counters();
     let mut reader = WindowTimingsReader::start(Arc::clone(&primary_timings), started);
     let mut secondary_reader =
         secondary_timings.map(|timings| WindowTimingsReader::start(timings, started));
@@ -441,6 +448,9 @@ fn measure(
     log.poll(&primary_timings);
     let primary = reader.finish(ended);
     let secondary = secondary_reader.map(|active| active.finish(ended));
+    let display_depth = primary_timings.display_depth();
+    let presented_readings =
+        presented_since(presented_at_start, primary_timings.presented_counters());
     stop.store(true, Ordering::Release);
     for worker in workers {
         let _ = worker.join();
@@ -458,7 +468,22 @@ fn measure(
         duration: ended.duration_since(started),
         interval_ns: stamp_ns(started)..=stamp_ns(ended),
         loaded_threads,
+        display_depth,
+        presented_readings,
     })
+}
+
+/// The readings that joined no frame between two readings of a window's
+/// cumulative counters.
+const fn presented_since(
+    start: PresentedCounters,
+    end: PresentedCounters,
+) -> PresentedReadingCounts {
+    PresentedReadingCounts {
+        unmatched: end.unmatched.saturating_sub(start.unmatched),
+        dropped: end.dropped.saturating_sub(start.dropped),
+        given_up: end.given_up.saturating_sub(start.given_up),
+    }
 }
 
 /// Whether the app still runs and every window of the run is still open.
@@ -1105,6 +1130,11 @@ fn build_report(
         park_threshold_ms: millis(PARK_THRESHOLD),
         feed_publishes: publishes.len() as u64,
         sampler_missed_submissions: outcome.missed_submissions,
+        display_depth: Metric::from_option(
+            outcome.display_depth,
+            NotCapturedReason::DriverLacksMeasurement,
+        ),
+        presented_readings: outcome.presented_readings,
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
     let scene_readings = windows.primary.readings();
@@ -1982,6 +2012,8 @@ mod tests {
             duration: Duration::from_secs(1),
             interval_ns,
             loaded_threads: 0,
+            display_depth: None,
+            presented_readings: PresentedReadingCounts::default(),
         }
     }
 
@@ -2023,6 +2055,57 @@ mod tests {
         };
         assert_eq!(extras.feed_publishes, 5);
         assert_eq!(extras.presented_per_s_milli, 0);
+    }
+
+    #[test]
+    fn a_run_reports_its_display_depth_and_unjoined_readings() {
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let mut run = outcome(0..=u64::MAX);
+        run.display_depth = Some(2);
+        run.presented_readings = presented_since(
+            PresentedCounters {
+                unmatched: 1,
+                dropped: 0,
+                given_up: 4,
+            },
+            PresentedCounters {
+                unmatched: 3,
+                dropped: 1,
+                given_up: 4,
+            },
+        );
+        let report = build_report(&config, &windows, run, &PresentSubmissionMetrics::default())
+            .expect("a valid report");
+        let Metric::Measured(extras) = &report.windowed else {
+            panic!("a T3 report carries its windowed extras");
+        };
+        assert_eq!(extras.display_depth, Metric::Measured(2));
+        assert_eq!(
+            extras.presented_readings,
+            PresentedReadingCounts {
+                unmatched: 2,
+                dropped: 1,
+                given_up: 0,
+            },
+            "the interval's share of the window's counters"
+        );
+        let mut unread = outcome(0..=u64::MAX);
+        unread.display_depth = None;
+        let report = build_report(
+            &config,
+            &windows,
+            unread,
+            &PresentSubmissionMetrics::default(),
+        )
+        .expect("a valid report");
+        let Metric::Measured(extras) = &report.windowed else {
+            panic!("a T3 report carries its windowed extras");
+        };
+        assert_eq!(
+            extras.display_depth,
+            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+        );
     }
 
     #[test]
