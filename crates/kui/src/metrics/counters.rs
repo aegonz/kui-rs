@@ -28,17 +28,15 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use kui_frame::{FramePath, FramePathScope};
+pub use kui_text::FontMatchScans;
+pub(crate) use kui_text::internal::note_font_match_scan;
 
 thread_local! {
     static THREAD_COMPILES: Cell<PipelineCompiles> = const { Cell::new(PipelineCompiles::ZERO) };
-    static THREAD_SCANS: Cell<FontMatchScans> = const { Cell::new(FontMatchScans::ZERO) };
 }
 
 static FRAME_PATH_COMPILES: AtomicU64 = AtomicU64::new(0);
 static WORKER_COMPILES: AtomicU64 = AtomicU64::new(0);
-static UI_SCANS: AtomicU64 = AtomicU64::new(0);
-static RENDER_SCANS: AtomicU64 = AtomicU64::new(0);
-static WORKER_SCANS: AtomicU64 = AtomicU64::new(0);
 
 /// Shader modules and render pipelines compiled, by thread class.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,63 +86,6 @@ impl PipelineCompiles {
     }
 }
 
-/// Font-match scans (cosmic-text's `get_font_matches` misses), by thread
-/// class. A scan walks every face in the font database (889 on the
-/// owner's Mac, measured) and costs 5-9 ms (measured, MR-09).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FontMatchScans {
-    /// On a window's UI thread. Rule 5 reads 0.
-    pub ui_thread: u64,
-    /// On a window's render thread.
-    pub render_thread: u64,
-    /// On any other thread.
-    pub worker: u64,
-}
-
-impl FontMatchScans {
-    /// No scans.
-    pub const ZERO: Self = Self {
-        ui_thread: 0,
-        render_thread: 0,
-        worker: 0,
-    };
-
-    /// This process's totals.
-    #[must_use]
-    pub fn process() -> Self {
-        Self {
-            ui_thread: UI_SCANS.load(Ordering::Relaxed),
-            render_thread: RENDER_SCANS.load(Ordering::Relaxed),
-            worker: WORKER_SCANS.load(Ordering::Relaxed),
-        }
-    }
-
-    /// The calling thread's totals since it started, split by the mark the
-    /// thread carried at each scan.
-    #[must_use]
-    pub fn this_thread() -> Self {
-        THREAD_SCANS.with(Cell::get)
-    }
-
-    /// The scans between `earlier` and `self`, saturating at zero.
-    #[must_use]
-    pub const fn since(self, earlier: Self) -> Self {
-        Self {
-            ui_thread: self.ui_thread.saturating_sub(earlier.ui_thread),
-            render_thread: self.render_thread.saturating_sub(earlier.render_thread),
-            worker: self.worker.saturating_sub(earlier.worker),
-        }
-    }
-
-    /// Every scan, whatever the thread.
-    #[must_use]
-    pub const fn total(self) -> u64 {
-        self.ui_thread
-            .saturating_add(self.render_thread)
-            .saturating_add(self.worker)
-    }
-}
-
 /// Count one shader module or render pipeline compile on the calling
 /// thread. Only `render::gpu::unified::init::compile` calls it. A compile
 /// on a frame path also logs a warning, once per compile: it is a rule 5
@@ -169,27 +110,6 @@ pub(crate) fn note_pipeline_compile() {
     } else {
         WORKER_COMPILES.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-/// Count one font-match scan on the calling thread. The text system's
-/// `FontMatchLedger` calls it.
-pub(crate) fn note_font_match_scan() {
-    let path = FramePath::current();
-    THREAD_SCANS.with(|cell| {
-        let mut counts = cell.get();
-        match path {
-            Some(FramePath::Ui) => counts.ui_thread += 1,
-            Some(FramePath::Render) => counts.render_thread += 1,
-            None => counts.worker += 1,
-        }
-        cell.set(counts);
-    });
-    let total = match path {
-        Some(FramePath::Ui) => &UI_SCANS,
-        Some(FramePath::Render) => &RENDER_SCANS,
-        None => &WORKER_SCANS,
-    };
-    total.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]

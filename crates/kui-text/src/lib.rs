@@ -10,6 +10,15 @@
 //! text views stay in `kui`, which re-exports this crate's public API under
 //! `kui::text` and `kui::style`.
 
+mod font_match_scans;
 mod style;
 
+pub use font_match_scans::FontMatchScans;
 pub use style::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};
+
+/// Items `kui` needs across the crate boundary. Not part of the stable API:
+/// they may change or go without notice.
+#[doc(hidden)]
+pub mod internal {
+    pub use crate::font_match_scans::note_font_match_scan;
+}
