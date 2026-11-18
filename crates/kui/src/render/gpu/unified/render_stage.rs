@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 /// The render-stage budget r(T) of the frame being rendered and the
 /// instant its clock started (ADR-047 rule R1; PF-15).
 ///
-/// The compositor hands over r(T) and the instant the render thread took
-/// the frame before each frame ([`Self::begin_stage`]). The renderer starts
+/// The compositor hands over r(T) and the instant the frame's render stage
+/// began, the end of the render thread's selection less its composite
+/// check (`FrameSnapshot::render_started_at`), before each frame
+/// ([`Self::begin_stage`]). The renderer starts
 /// the frame's clock ([`Self::begin_frame`]) and stops it
 /// ([`Self::end_frame`]). Nothing here reads a clock: each read takes
 /// `now`, so a caller reads the time once per decision, and a test can
