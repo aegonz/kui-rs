@@ -11,9 +11,11 @@
 //! `kui::text` and `kui::style`.
 
 mod font_match_scans;
+mod raster_cache;
 mod style;
 
 pub use font_match_scans::FontMatchScans;
+pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub use style::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};
 
 /// Items `kui` needs across the crate boundary. Not part of the stable API:
