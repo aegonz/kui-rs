@@ -38,7 +38,7 @@ use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource
 use kui_perf_schema::{
     Distribution, FrameOutcomeCounts, FrameSpans, FrameTimingsSection, GpuTimingSection,
     GpuTimingState, InputLatencySection, LinkSlotSection, Metric, NotCapturedReason,
-    PresentedSourceCounts,
+    PresentedSourceCounts, PresentedTimeSection, RefreshCount, SignedDistribution,
 };
 
 /// The stage pair of every `FrameSpans` field, in `FRAME_SPAN_STAGES` order,
@@ -130,7 +130,55 @@ pub fn summarize_frame_timings(input: &FrameTimingsInput<'_>) -> FrameTimingsSec
         input: input_latency(&submitted),
         link_slots: input.link_slots,
         gpu: gpu_section(records, input.gpu_status),
+        presented: presented_times(&submitted),
     }
+}
+
+/// Submitted frames' drawable times against the refresh each aimed at:
+/// presented - V(k+1), and the same in refreshes of the frame's period.
+/// Not captured when no frame has both a reading and a target.
+fn presented_times(submitted: &[&FrameTimings]) -> Metric<PresentedTimeSection> {
+    let mut after_target = Vec::new();
+    let mut refreshes: Vec<i64> = Vec::new();
+    for record in submitted {
+        if record.presented_source != PresentedSource::DrawablePresentedTime
+            || record.link_target == 0
+            || record.link_timestamp == 0
+        {
+            continue;
+        }
+        let period = record.link_target.saturating_sub(record.link_timestamp);
+        let Some(after) =
+            kui_frame::refreshes_after_target(record.presented_ns, record.link_target, period)
+        else {
+            continue;
+        };
+        let Ok(offset) =
+            i64::try_from(i128::from(record.presented_ns) - i128::from(record.link_target))
+        else {
+            continue;
+        };
+        after_target.push(offset);
+        refreshes.push(after);
+    }
+    let Some(after_target_ns) = SignedDistribution::from_samples(&after_target) else {
+        return Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
+    };
+    refreshes.sort_unstable();
+    let mut counts: Vec<RefreshCount> = Vec::new();
+    for value in refreshes {
+        match counts.last_mut() {
+            Some(last) if last.refreshes == value => last.frames += 1,
+            _ => counts.push(RefreshCount {
+                refreshes: value,
+                frames: 1,
+            }),
+        }
+    }
+    Metric::Measured(PresentedTimeSection {
+        after_target_ns,
+        refreshes_after_target: counts,
+    })
 }
 
 /// `kui::metrics::GpuTimingStatus` as its schema mirror.
@@ -1001,5 +1049,63 @@ mod tests {
             }
         );
         section.validate("test").expect("consistent section");
+    }
+
+    #[test]
+    fn presented_times_are_read_against_the_refresh_each_frame_aimed_at() {
+        use kui_frame::timings::DrawableReading;
+        use kui_perf_schema::{Metric, RefreshCount};
+
+        const PERIOD: u64 = 8_333_333;
+        let mut records: Vec<FrameTimings> = (1..=5)
+            .map(|id| record(id, id * 8, FrameOutcome::Submitted, false))
+            .collect();
+        // Aimed at refresh k + 1, reached the glass at these offsets.
+        let offsets: [i64; 4] = [-1_000_000, 2_000_000, 2_000_000, 3 * PERIOD as i64];
+        for (record, offset) in records.iter_mut().zip(offsets) {
+            let target = record.presented_ns + 4_000_000;
+            record.link_timestamp = target - PERIOD;
+            record.link_target = target;
+            record.apply_drawable_reading(DrawableReading::Presented(
+                target.saturating_add_signed(offset),
+            ));
+        }
+        // The fifth frame's reading came with no target: counted as a
+        // reading, not against a target.
+        let fifth_presented = records[4].presented_ns + 1;
+        records[4].apply_drawable_reading(DrawableReading::Presented(fifth_presented));
+        let section = summarize_frame_timings(&input(&records, GpuTimingStatus::NotCompiled));
+        let Metric::Measured(presented) = &section.presented else {
+            panic!("presented times were read: {:?}", section.presented);
+        };
+        assert_eq!(presented.after_target_ns.samples, 4);
+        assert_eq!(presented.after_target_ns.min, -1_000_000);
+        assert_eq!(presented.after_target_ns.max, 3 * PERIOD as i64);
+        assert_eq!(
+            presented.refreshes_after_target,
+            [
+                RefreshCount {
+                    refreshes: 0,
+                    frames: 3,
+                },
+                RefreshCount {
+                    refreshes: 3,
+                    frames: 1,
+                },
+            ]
+        );
+        section.validate("test").expect("consistent section");
+    }
+
+    #[test]
+    fn frames_without_a_drawable_time_read_no_presented_section() {
+        use kui_perf_schema::Metric;
+
+        let records = [record(1, 0, FrameOutcome::Submitted, false)];
+        let section = summarize_frame_timings(&input(&records, GpuTimingStatus::NotCompiled));
+        assert_eq!(
+            section.presented,
+            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+        );
     }
 }
