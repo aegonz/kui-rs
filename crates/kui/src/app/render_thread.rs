@@ -4263,8 +4263,8 @@ mod tests {
                     exact: false,
                 })
             ),
-            "a returned present stores its present-call lower bound (decision 7 pending) and \
-             signals nothing: the feedback costs the window task no wake (PF-14)"
+            "a returned present stores its present-call lower bound and signals nothing: the \
+             feedback costs the window task no wake (PF-14)"
         );
     }
 
