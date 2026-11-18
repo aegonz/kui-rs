@@ -903,7 +903,7 @@
       "identity": "root"
     },
     "frame_steady_state/overlay/hovered_tooltip": {
-      "wall_ns_median": 2045,
+      "wall_ns_median": 1959,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -938,7 +938,7 @@
       }
     },
     "frame_steady_state/overlay/visible_modal": {
-      "wall_ns_median": 1046,
+      "wall_ns_median": 2433,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1057,7 +1057,7 @@
       }
     },
     "frame_steady_state/table/deep_jump": {
-      "wall_ns_median": 362222,
+      "wall_ns_median": 319840,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1092,7 +1092,7 @@
       }
     },
     "frame_steady_state/table/diagonal": {
-      "wall_ns_median": 118021,
+      "wall_ns_median": 151422,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1127,7 +1127,7 @@
       }
     },
     "frame_steady_state/table/header_recycle": {
-      "wall_ns_median": 234091,
+      "wall_ns_median": 269753,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1162,7 +1162,7 @@
       }
     },
     "frame_steady_state/table/horizontal_scroll": {
-      "wall_ns_median": 265676,
+      "wall_ns_median": 156243,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1197,7 +1197,7 @@
       }
     },
     "frame_steady_state/table/range_update": {
-      "wall_ns_median": 1369657,
+      "wall_ns_median": 406446,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1232,7 +1232,7 @@
       }
     },
     "frame_steady_state/table/reorder_commit": {
-      "wall_ns_median": 668170,
+      "wall_ns_median": 357544,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1267,7 +1267,7 @@
       }
     },
     "frame_steady_state/table/resize_commit": {
-      "wall_ns_median": 548455,
+      "wall_ns_median": 249184,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1302,7 +1302,7 @@
       }
     },
     "frame_steady_state/table/selection_drag": {
-      "wall_ns_median": 727284,
+      "wall_ns_median": 322783,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1372,7 +1372,7 @@
       }
     },
     "frame_steady_state/table/tile_publication": {
-      "wall_ns_median": 381852,
+      "wall_ns_median": 236971,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1407,7 +1407,7 @@
       }
     },
     "frame_steady_state/table/upsert_1_of_100k": {
-      "wall_ns_median": 650653,
+      "wall_ns_median": 2204529,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -1442,7 +1442,7 @@
       }
     },
     "frame_steady_state/table/upsert_20_of_100k": {
-      "wall_ns_median": 1572195,
+      "wall_ns_median": 2254485,
       "alloc": {
         "measured": {
           "iters": 128,
@@ -2380,7 +2380,7 @@
       }
     },
     "text_churn/stable_slot_churn": {
-      "wall_ns_median": 6677,
+      "wall_ns_median": 18697,
       "alloc": {
         "measured": {
           "iters": 128,
