@@ -370,6 +370,12 @@ pub struct FrameTimings {
     /// frame's present, one to four frames on, and is amended onto this
     /// record by frame id; until then, and off Metal, it is `None`. The
     /// frame's UI cost is [`Self::ui_ns`].
+    ///
+    /// g starts at the submit's return, before the present call, while
+    /// [`Self::render_cost_ns`] ends when the present call returns: the two
+    /// overlap by the present call, the `Submitted` stamp to the
+    /// `PresentCalled` stamp, so u + r + g counts that span twice. The
+    /// late latch takes g the same way.
     pub gpu_cost_ns: Option<u64>,
     /// Main-pass GPU timing, amended frames later (`gpu-timing`). Frames are
     /// sampled, with at most one timed frame in flight: 1 frame in 2 is
