@@ -1352,6 +1352,14 @@ impl Harness {
         self.container().full_relayout_passes()
     }
 
+    /// Paint-flag clears that took the whole-tree walk only because a
+    /// handler marked its own paint flags since the last clear (see
+    /// `ViewContainer::paint_clear_overrides`).
+    #[must_use]
+    pub fn paint_clear_overrides(&self) -> u64 {
+        self.container().paint_clear_overrides()
+    }
+
     /// Read-only access to the underlying dirty registry. Useful for
     /// building a [`crate::DirtyObserver`] over the same registry.
     pub fn dirty_registry(&self) -> Arc<DirtyRegistry> {

@@ -72,11 +72,13 @@ thread_local! {
 
 /// Paint marks made on the calling thread that no ancestor aggregate covers.
 ///
-/// The view container reads it before and after an input dispatch: when it
-/// moved, a handler set a paint flag the aggregate-gated clear cannot reach,
-/// and the next clear must walk the whole tree. Elements live on the thread
-/// that dispatches to them, so a thread-local count sees every mark a
-/// dispatch makes.
+/// The view container reads it at every paint-flag clear: when it moved
+/// since the last clear, some handler set a paint flag the aggregate-gated
+/// clear cannot reach, and this clear must walk the whole tree. Elements
+/// live on their window's UI thread, the only thread that marks them, so a
+/// thread-local count sees every mark made between two clears. Another
+/// window on the same thread can only make a clear walk the whole tree
+/// when it did not need to.
 #[inline]
 pub(crate) fn uncovered_paint_marks() -> u64 {
     UNCOVERED_PAINT_MARKS.get()
@@ -326,11 +328,14 @@ impl DirtyFlags {
     /// highlight, focus ring, crosshair overlay, scroll thumb position.
     /// Does NOT imply `needs_layout`.
     ///
-    /// Most event handlers should **NOT** call this directly — returning
-    /// `EventOutcome::redraw()` from a handler triggers the framework's
-    /// auto-mark path. See ADR-016. Use `mark_paint()` directly only
-    /// for state changes outside the event-handler boundary (timers,
-    /// observable callbacks, lifecycle hooks).
+    /// An event handler should **NOT** call this for its own repaint:
+    /// returning `EventOutcome::redraw()` triggers the framework's
+    /// auto-mark path (ADR-016), which also marks the ancestors, so the
+    /// frame's paint-flag clear stays the cheap aggregate-gated walk. A
+    /// direct call is always correct, wherever it runs (handler, timer,
+    /// observable callback, lifecycle hook): it is counted, and the next
+    /// clear then walks the whole tree to reach it. That walk is the cost,
+    /// O(tree) once per frame that made such a mark.
     #[inline]
     pub fn mark_paint(&mut self) {
         count_uncovered_paint_mark();

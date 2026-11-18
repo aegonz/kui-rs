@@ -681,17 +681,28 @@ pub struct ViewContainer {
     /// ancestors, or event paint outcomes (ADR-016), whose automatic mark
     /// is followed by a walk of the delivery path that sets it. Poisoned
     /// (set `false`) by every channel that can set paint flags WITHOUT
-    /// the aggregate: an input dispatch during which a handler called a
-    /// public `DirtyFlags::mark_*` method (counted by
-    /// `component::uncovered_paint_marks`), the long-press deadline pump,
-    /// accessibility actions, recompose frames (rebuild-implied paint +
-    /// fresh builds), overlay sync, and any layout pass that gets past its
-    /// early-out (layout-implied paint + layout-time builds). In debug
+    /// the aggregate: the long-press deadline pump, accessibility actions,
+    /// recompose frames (rebuild-implied paint + fresh builds), overlay
+    /// sync, and any layout pass that gets past its early-out
+    /// (layout-implied paint + layout-time builds). A handler's own call
+    /// to a public `DirtyFlags::mark_*` method, wherever it runs, is
+    /// caught at the clear instead (`marks_at_last_clear`). In debug
     /// builds every scoped clear is followed by a whole-tree check that
     /// no `needs_paint` survived it. Consumed and re-armed by
     /// `render_recorded` after each clear: the clear itself restores
     /// the clean-slate baseline the flag describes.
     scoped_paint_clear_ok: bool,
+    /// [`crate::component::uncovered_paint_marks`] as read at the last
+    /// paint-flag clear. A different reading at the next clear means some
+    /// handler on this thread called a public `DirtyFlags::mark_*` method
+    /// in between (an input handler, a command from menu glue, a focus
+    /// event of a programmatic request, a timer), so that clear must be
+    /// the full walk whatever the frame's classification said.
+    marks_at_last_clear: u64,
+    /// Scoped clears the mark-count comparison turned into full walks: the
+    /// frame's classification missed a mark no aggregate covered. Read by
+    /// [`Self::paint_clear_overrides`].
+    paint_clear_overrides: u64,
     /// The [`crate::component::interactive::auto_focus_arm_generation`]
     /// value this container last claimed before scanning for pending
     /// auto-focus (audit G8). Every site that arms an
@@ -950,6 +961,8 @@ impl ViewContainer {
             overlay_provider_scratch: Vec::new(),
             overlay_provider_paths: Vec::new(),
             scoped_paint_clear_ok: true,
+            marks_at_last_clear: 0,
+            paint_clear_overrides: 0,
             auto_focus_generation_seen: 0,
             focus_request_generation_seen: 0,
             #[cfg(test)]
@@ -1133,6 +1146,8 @@ impl ViewContainer {
             overlay_provider_scratch: Vec::new(),
             overlay_provider_paths: Vec::new(),
             scoped_paint_clear_ok: true,
+            marks_at_last_clear: 0,
+            paint_clear_overrides: 0,
             auto_focus_generation_seen: 0,
             focus_request_generation_seen: 0,
             #[cfg(test)]
@@ -2967,7 +2982,19 @@ impl ViewContainer {
         // `scoped_paint_clear_ok` and pays the full walk, whose O(tree)
         // cost is dominated by whatever poisoned it. The clear itself
         // restores the clean-slate baseline, so the flag re-arms here.
-        if std::mem::replace(&mut self.scoped_paint_clear_ok, true) {
+        //
+        // A handler that called a public `DirtyFlags::mark_*` method since
+        // the last clear set a flag no aggregate covers, wherever it ran
+        // (input dispatch, `dispatch_command`, the focus events of a
+        // drained focus request, a timer); the mark count moved, and the
+        // full walk is the only clear that reaches it.
+        let marks = crate::component::uncovered_paint_marks();
+        let marked = std::mem::replace(&mut self.marks_at_last_clear, marks) != marks;
+        let classified_scoped = std::mem::replace(&mut self.scoped_paint_clear_ok, true);
+        if classified_scoped && marked {
+            self.paint_clear_overrides = self.paint_clear_overrides.wrapping_add(1);
+        }
+        if classified_scoped && !marked {
             self.reconciler.clear_paint_flags_scoped();
             // A flag the scoped walk left behind was set by a channel that
             // neither maintained the aggregate nor poisoned the walk; it
@@ -2990,15 +3017,15 @@ impl ViewContainer {
         self.scoped_paint_clear_ok = false;
     }
 
-    /// Poison the scoped clear if a paint mark no ancestor aggregate covers
-    /// was made since `marks_before` was read from
-    /// [`crate::component::uncovered_paint_marks`]: a handler called a public
-    /// `DirtyFlags::mark_*` method during the dispatch that read it.
-    #[inline]
-    pub(super) fn poison_scoped_paint_clear_if_marked_since(&mut self, marks_before: u64) {
-        if crate::component::uncovered_paint_marks() != marks_before {
-            self.poison_scoped_paint_clear();
-        }
+    /// Paint-flag clears that the frame's classification left scoped but
+    /// that took the full walk because a public `DirtyFlags::mark_*` call
+    /// had been made since the last clear. A frame that ran a reconcile or
+    /// a real layout pass is classified full anyway and is not counted, so
+    /// this counts the marks only the mark-count comparison caught: for
+    /// example a handler that marks its own flags on a pointer move.
+    #[must_use]
+    pub fn paint_clear_overrides(&self) -> u64 {
+        self.paint_clear_overrides
     }
 
     /// Render the view tree and return an owned [`FrameSnapshot`] of the

@@ -26,6 +26,10 @@ pub struct ReplicaReadings {
     pub full_relayout_passes: Metric<u64>,
     /// Frames `full_relayout_passes` covers.
     pub relayout_frames: u64,
+    /// Paint-flag clears over the same frames that walked the whole tree
+    /// only because a handler marked its own paint flags (a miss of the
+    /// frame's classification, caught by the mark count).
+    pub paint_clear_overrides: Metric<u64>,
     /// RS-07's table readings (AT-05, AT-06); not captured elsewhere.
     pub table: Metric<TableReadings>,
     /// The B scenes' workload readings; not captured elsewhere.
@@ -40,6 +44,7 @@ impl ReplicaReadings {
             boundary_sections: Metric::NotCaptured(reason),
             full_relayout_passes: Metric::NotCaptured(reason),
             relayout_frames: 0,
+            paint_clear_overrides: Metric::NotCaptured(reason),
             table: Metric::NotCaptured(reason),
             workload: Metric::NotCaptured(reason),
         }
@@ -70,6 +75,7 @@ pub struct TableReadings {
 struct ProbeState {
     readings: ReplicaReadings,
     base_relayouts: Option<u64>,
+    base_paint_clear_overrides: Option<u64>,
 }
 
 /// Records [`ReplicaReadings`] from the `Scene` hooks of a harness run.
@@ -86,6 +92,7 @@ impl HarnessProbe {
             state: Mutex::new(ProbeState {
                 readings: ReplicaReadings::not_captured(NotCapturedReason::NoFramesRecorded),
                 base_relayouts: None,
+                base_paint_clear_overrides: None,
             }),
         }
     }
@@ -116,10 +123,14 @@ impl HarnessProbe {
     /// Call first in `Scene::drive_input`: frames before `frame` are complete.
     pub fn before_frame(&self, harness: &Harness, frame: u64) {
         let passes = harness.full_relayout_passes();
+        let overrides = harness.paint_clear_overrides();
         let mut state = self.state.lock();
         let base = *state.base_relayouts.get_or_insert(passes);
+        let base_overrides = *state.base_paint_clear_overrides.get_or_insert(overrides);
         if frame <= self.relayout_window_end {
             state.readings.full_relayout_passes = Metric::Measured(passes.saturating_sub(base));
+            state.readings.paint_clear_overrides =
+                Metric::Measured(overrides.saturating_sub(base_overrides));
             state.readings.relayout_frames = frame;
         }
     }
@@ -212,6 +223,7 @@ mod tests {
             "the window closes at its end frame"
         );
         assert!(readings.full_relayout_passes.is_measured());
+        assert_eq!(readings.paint_clear_overrides, Metric::Measured(0));
     }
 
     #[test]
