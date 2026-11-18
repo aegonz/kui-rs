@@ -3407,6 +3407,48 @@ fn a_frame_start_is_filed_under_the_wake_that_started_it() {
     });
     let late = timings.link_lateness().since(&before);
     assert_eq!(starts(&late), [0, 0, 0], "{late:?}");
+
+    // An event the same wake takes beside L(k)'s deadline started the
+    // frame too: it is not filed.
+    let parks = run.harness.probe().parks;
+    run.harness.scheduler().request_frame(Lane::Paint);
+    run.parked_after(parks);
+    let at = run
+        .link
+        .lock()
+        .armed
+        .take()
+        .expect("the loop armed L(k) on its link");
+    let before = timings.link_lateness();
+    let produced = run.harness.probe().frames.len();
+    run.clock.set(at + LATE);
+    let wake = Arc::clone(&run.wake);
+    run.harness.on_next_iteration(move || wake.deadline(at));
+    let parks = run.harness.probe().parks;
+    let now = run.now();
+    run.harness
+        .send(WindowEvent::Input(InputEvent::WindowFocusGained {
+            timestamp: EventTimestamp {
+                instant: now,
+                received: now,
+                tick: 1,
+            },
+        }));
+    // The hook's deadline is the link's, not one the harness sent.
+    run.harness.wait_until(SETTLE, |state| {
+        state.parks > parks && state.parked && wake_slot_is_empty(&run.wake)
+    });
+    assert!(
+        run.harness.probe().frames.len() > produced,
+        "the wake produced"
+    );
+    let late = timings.link_lateness().since(&before);
+    assert_eq!(
+        late.timed().samples(),
+        1,
+        "the deadline was taken: {late:?}"
+    );
+    assert_eq!(starts(&late), [0, 0, 0], "{late:?}");
     run.harness.shutdown();
 }
 
