@@ -2222,27 +2222,10 @@ impl ViewContainer {
     /// focused. Overlay-hosted text inputs are covered: overlays live in
     /// the unified element tree under the reconciler root.
     ///
-    /// The host asks after every input and on every produced frame, so the
-    /// element is resolved through the cached focus path in O(depth). The
-    /// path is a positional cache that layout-time virtualization can move
-    /// under, so its leaf is accepted only when it is the focused id; on a
-    /// mismatch the tree is searched.
+    /// One [`Self::focused_text_input`] lookup, without the caret.
     pub fn focused_element_accepts_text_input(&self) -> bool {
-        let Some(focused_id) = self.interaction_state.focused() else {
-            return false;
-        };
-        if let Some(element) = self
-            .cached_focus_path
-            .as_deref()
-            .and_then(|path| self.element_at_index_path(path))
-            .filter(|element| element.element_id() == focused_id)
-        {
-            return element.accepts_text_input();
-        }
-        let Some(root) = self.reconciler.root() else {
-            return false;
-        };
-        Self::find_element(root, focused_id).is_some_and(|element| element.accepts_text_input())
+        self.focused_lookup()
+            .is_some_and(|(element, _)| element.accepts_text_input())
     }
 
     /// The focused text input's caret in window logical coordinates: where
@@ -2251,21 +2234,74 @@ impl ViewContainer {
     /// (`Focusable::ime_cursor_area`), before layout, or when the cached
     /// focus path does not lead to the focused element.
     ///
-    /// The frame step asks after layout on every produced frame while IME
-    /// is allowed, so the element and its window bounds are read along the
-    /// cached focus path, adding each child's cached bounds: O(depth), no
-    /// search and no allocation. Layout re-validates the path, so after
-    /// layout a mismatch means the focused element is gone; there is then
-    /// no caret to report, and the tree is not searched for one.
+    /// One [`Self::focused_text_input`] lookup.
     pub fn focused_ime_cursor_area(&self) -> Option<Rect> {
-        if self.spatial_geometry_authority == SpatialGeometryAuthority::AwaitingLayout {
-            return None;
+        self.focused_text_input().ime_cursor_area
+    }
+
+    /// What the host mirrors of the focused element, from one lookup:
+    /// whether it takes text, and, when it does, its caret in window
+    /// logical coordinates.
+    ///
+    /// The frame step asks on every produced frame and after every input,
+    /// so the element is resolved through the cached focus path in
+    /// O(depth), adding each child's cached bounds for its window
+    /// position: no search and no allocation. The path is a positional
+    /// cache that a tree change can move under before layout re-validates
+    /// it, so its leaf is accepted only when it is the focused id. On a
+    /// mismatch the tree is searched, so the IME switch still follows the
+    /// focused element wherever it moved; the caret is then `None`, since
+    /// the cached bounds along the path describe the old positions. The
+    /// next layout re-validates the path, and the caret is reported again.
+    pub fn focused_text_input(&self) -> FocusedTextInput {
+        let Some((element, bounds)) = self.focused_lookup() else {
+            return FocusedTextInput::default();
+        };
+        if !element.accepts_text_input() {
+            return FocusedTextInput::default();
         }
+        let ime_cursor_area = bounds.and_then(|bounds| {
+            element
+                .ime_cursor_area(bounds.size)
+                .map(|caret| caret.offset(bounds.origin.x, bounds.origin.y))
+        });
+        FocusedTextInput {
+            accepts_text_input: true,
+            ime_cursor_area,
+        }
+    }
+
+    /// The focused element, and its window bounds when the cached focus
+    /// path led to it after layout. See [`Self::focused_text_input`].
+    fn focused_lookup(&self) -> Option<(&dyn AnyElement, Option<Rect>)> {
+        #[cfg(test)]
+        count_focus_lookup();
         let focused_id = self.interaction_state.focused()?;
-        let path = self.cached_focus_path.as_deref()?;
-        let mut element = self.reconciler.root()?;
-        let mut origin = self.root_bounds.origin;
-        let mut size = self.root_bounds.size;
+        let root = self.reconciler.root()?;
+        if let Some((element, bounds)) = self
+            .cached_focus_path
+            .as_deref()
+            .and_then(|path| Self::walk_with_bounds(root, self.root_bounds, path))
+            .filter(|(element, _)| element.element_id() == focused_id)
+        {
+            let laid_out =
+                self.spatial_geometry_authority != SpatialGeometryAuthority::AwaitingLayout;
+            return Some((element, laid_out.then_some(bounds)));
+        }
+        Self::find_element(root, focused_id).map(|element| (element, None))
+    }
+
+    /// The element at `path` under `root` and its window bounds, from each
+    /// parent's cached child bounds. A child with no cached bounds counts
+    /// as empty at its parent's origin.
+    fn walk_with_bounds<'a>(
+        root: &'a dyn AnyElement,
+        root_bounds: Rect,
+        path: &[usize],
+    ) -> Option<(&'a dyn AnyElement, Rect)> {
+        let mut element = root;
+        let mut origin = root_bounds.origin;
+        let mut size = root_bounds.size;
         for &index in path {
             let local = element
                 .cached_child_bounds()
@@ -2276,11 +2312,7 @@ impl ViewContainer {
             origin = Point::new(origin.x + local.origin.x, origin.y + local.origin.y);
             size = local.size;
         }
-        if element.element_id() != focused_id {
-            return None;
-        }
-        let caret = element.ime_cursor_area(size)?;
-        Some(caret.offset(origin.x, origin.y))
+        Some((element, Rect::new(origin, size)))
     }
 
     /// Forget the layout-owner records of every element retired since the
@@ -3256,6 +3288,34 @@ impl ViewContainer {
     pub fn interaction_state_mut(&mut self) -> &mut InteractionState {
         &mut self.interaction_state
     }
+}
+
+/// The focused element as the host mirrors it: see
+/// [`ViewContainer::focused_text_input`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FocusedTextInput {
+    /// Whether the focused element takes committed text: IME is allowed.
+    pub accepts_text_input: bool,
+    /// Its caret in window logical coordinates, when it takes text and its
+    /// position is known.
+    pub ime_cursor_area: Option<Rect>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FOCUS_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_focus_lookup() {
+    FOCUS_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+}
+
+/// Focused-element lookups made on this thread so far (`test`): each walks
+/// the cached focus path, or searches the tree on a mismatch.
+#[cfg(test)]
+pub(crate) fn focus_lookups() -> u64 {
+    FOCUS_LOOKUPS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
