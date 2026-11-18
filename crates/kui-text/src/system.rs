@@ -386,7 +386,11 @@ fn shape_buffer(
     width: Option<f32>,
 ) -> Buffer {
     let metrics = Metrics::new(style.font_size, style.font_size * style.shape.line_height);
-    let mut buffer = Buffer::new(font_system, metrics);
+    // `Buffer::new` would first shape an empty line in `Attrs::new()`: a
+    // wasted shape, its allocations and a sans-serif font-match lookup on
+    // every miss.
+    // `set_text` below gives the buffer its only line.
+    let mut buffer = Buffer::new_empty(metrics);
     buffer.set_size(width, None);
 
     let attrs = text_style_to_attrs(style);
@@ -1407,12 +1411,10 @@ mod tests {
         );
     }
 
-    /// cosmic's `Buffer::new` shapes an empty line in `Attrs::new()`, the
-    /// default style's key, before the buffer's own text
-    /// (`cosmic-text-0.19.0/src/buffer.rs:406-411`), so a fresh system's
-    /// first buffer in another style matches two styles.
+    /// A buffer matches its own style alone: shaping no empty line first,
+    /// it never looks up the default style for itself.
     #[test]
-    fn every_buffer_matches_the_default_style_first() {
+    fn a_buffer_matches_only_its_own_style() {
         use crate::FontMatchScans;
         let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
         let mut scans = |text: &str, style: &TextStyle| {
@@ -1420,16 +1422,50 @@ mod tests {
             let _ = system.create_buffer(text, style, None);
             FontMatchScans::this_thread().since(before).total()
         };
-        assert_eq!(
-            scans("bold", &TextStyle::default().bold()),
-            2,
-            "the default style, then bold"
-        );
+        assert_eq!(scans("bold", &TextStyle::default().bold()), 1, "bold only");
         assert_eq!(scans("bold again", &TextStyle::default().bold()), 0);
         assert_eq!(
             scans("plain", &TextStyle::default()),
-            0,
-            "the first buffer matched the default style"
+            1,
+            "the bold buffer did not match the default style"
+        );
+    }
+
+    /// A shaping miss shapes the caller's text and nothing else: no empty
+    /// line in `Attrs::new()` first. Read in cosmic's own match cache,
+    /// which clears when a lookup finds it at 256 entries: 254 family
+    /// buffers leave 254 entries, so the 255th family's buffer (two lookups
+    /// of its key) does not clear it. A phantom sans-serif key would be the
+    /// 256th entry and the second lookup would clear it.
+    #[test]
+    fn a_miss_shapes_no_empty_line() {
+        use crate::TextCounters;
+        use crate::match_ledger::COSMIC_MATCH_CACHE_LIMIT;
+        let family = |index: usize| TextStyle::default().font_family(format!("Family {index}"));
+        let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
+        let filling = COSMIC_MATCH_CACHE_LIMIT - 2;
+        let before = TextCounters::this_thread();
+        for index in 0..filling {
+            let _ = system.create_buffer("x", &family(index), None);
+        }
+        assert_eq!(
+            TextCounters::this_thread().since(before).shape_invocations,
+            filling as u64,
+            "one shape per buffer"
+        );
+        let first = system
+            .cosmic_font_system_mut()
+            .get_font_matches(&text_style_to_attrs(&family(0)));
+        assert_eq!(
+            Arc::strong_count(&first),
+            2,
+            "cosmic holds the first family"
+        );
+        let _ = system.create_buffer("x", &family(filling), None);
+        assert_eq!(
+            Arc::strong_count(&first),
+            2,
+            "cosmic's cache holds the families alone, so it did not fill and clear"
         );
     }
 
@@ -1445,8 +1481,8 @@ mod tests {
         use crate::match_ledger::COSMIC_MATCH_CACHE_LIMIT;
         let family = |index: usize| TextStyle::default().font_family(format!("Family {index}"));
         let mut system = TextSystem::with_bundled_fonts([TUFFY], "Tuffy");
-        // The default style and 254 families: one entry short of the cap.
-        let filling = COSMIC_MATCH_CACHE_LIMIT - 2;
+        // 255 families: one entry short of the cap.
+        let filling = COSMIC_MATCH_CACHE_LIMIT - 1;
         for index in 0..filling {
             let _ = system.create_buffer("x", &family(index), None);
         }

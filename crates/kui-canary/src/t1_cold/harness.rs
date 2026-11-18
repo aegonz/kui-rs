@@ -189,11 +189,10 @@ mod tests {
             FontMatchScans::this_thread().since(before),
             FontMatchScans {
                 ui_thread: 0,
-                render_thread: 2,
+                render_thread: 1,
                 worker: 0,
             },
-            "the render half reshapes its one string: the default style every buffer \
-             matches first, then the string's"
+            "the render half reshapes its one string, in its one style"
         );
     }
 
