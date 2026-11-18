@@ -485,6 +485,11 @@ impl WindowTask {
         };
         if parts.awaits_visible {
             scheduler.observe(SchedulerEvent::Activity(activity));
+            // The T3 fail-fast reads it: a window never reported visible
+            // fails fast instead of running with no frame. One clock read
+            // per window.
+            #[cfg(feature = "metrics")]
+            parts.timings.note_occluded(parts.clock.now(), true);
         }
         let registry_shutdown = RegistryShutdownGuard(Arc::clone(parts.container.scheduler()));
         let mut step = FrameStep::new(FrameStepParts {
