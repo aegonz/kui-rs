@@ -10,14 +10,13 @@
 //! shapes in a style the ledger has not seen.
 //!
 //! Every buffer KUI shapes goes through `TextSystem::create_buffer`, and
-//! cosmic looks up two keys for it. Its `Buffer::new` first shapes an empty
-//! line in `Attrs::new()`: sans-serif at normal weight and style, which is
-//! `TextStyle::default()`'s key (`cosmic-text-0.19.0/src/buffer.rs:406-411`).
-//! Then the text is shaped in the `TextStyle`'s family (or sans-serif),
-//! weight and style (KUI never sets stretch; `text_style_to_attrs`).
-//! cosmic's ligature probe and its ellipsis shaping query that second key
-//! again (`shape.rs:982`, `:1426-1434`). The ledger notes both keys, in
-//! that order, once per buffer.
+//! cosmic looks up one key for it: the `TextStyle`'s family (or
+//! sans-serif), weight and style (KUI never sets stretch;
+//! `text_style_to_attrs`). KUI builds the buffer with `Buffer::new_empty`,
+//! so cosmic shapes no empty line in `Attrs::new()` first
+//! (`cosmic-text-0.19.0/src/buffer.rs:406-411`). cosmic's ligature probe
+//! and its ellipsis shaping query that key again (`shape.rs:982`,
+//! `:1426-1434`). The ledger notes the key once per buffer.
 //!
 //! The count is exact while two things hold. First, cosmic's cache stays
 //! below its 256-entry cap. A buffer of non-empty text looks its key up at
@@ -26,8 +25,8 @@
 //! next one finds it full, clears it and scans the key again: a second
 //! scan this ledger does not count. From then on the two clear at
 //! different points and can differ by one scan per clear. Reaching the cap
-//! takes 255 keys besides the default style; 14 families at all 9 weights
-//! in both styles make 252 (computed). Second, cosmic's one query of its
+//! takes 256 keys; 14 families at all 9 weights in both styles make 252
+//! (computed). Second, cosmic's one query of its
 //! own does not run: under `TextShaping::Basic`, a named family that lacks
 //! a glyph falls back to `Family::Monospace` or `Family::SansSerif` at the
 //! same weight and style (`shape.rs:503-522`). That entry can hide a scan,
@@ -58,10 +57,9 @@ pub(super) struct FontMatchLedger {
 
 impl FontMatchLedger {
     /// Note that a buffer in `style` is about to be created: cosmic matches
-    /// `TextStyle::default()`'s key, then `style`'s. Counts each scan that
-    /// cosmic will make on the calling thread.
+    /// `style`'s key. Counts the scan cosmic will make on the calling
+    /// thread, if any.
     pub(super) fn observe_buffer(&mut self, style: &TextStyle) {
-        self.observe_key(None, FontWeight::Normal, FontStyle::Normal);
         self.observe(style);
     }
 
