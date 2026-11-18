@@ -44,6 +44,10 @@ struct Inner {
     slot: Option<FrameSnapshot>,
     /// Set once shutdown is requested; unblocks a parked consumer.
     shutdown: bool,
+    /// Whether the window may be presented to: `false` from creation until
+    /// the system reports a new window visible (`release_first_present`),
+    /// then `true` for good. A mailbox not created held starts `true`.
+    shown: bool,
     /// Last published id for this mailbox's cumulative forward-span metric.
     #[cfg(feature = "metrics")]
     last_published_frame_id: Option<u64>,
@@ -118,6 +122,10 @@ pub struct FrameMailbox {
     /// frame. Separate lock from `inner`: recycling must never contend
     /// with the publish/wait hot path.
     shell_pool: Mutex<Vec<FrameSnapshot>>,
+    /// Calls of [`Self::wait_until_shown`] (`testing`): the render thread
+    /// makes one for a held mailbox and none for any other.
+    #[cfg(any(test, feature = "testing"))]
+    shown_waits: std::sync::atomic::AtomicU32,
 }
 
 /// What [`FrameMailbox::wait_for_publication_within`] woke for.
@@ -134,10 +142,19 @@ pub enum Publication {
 impl FrameMailbox {
     /// Create an empty, live mailbox.
     pub fn new() -> Self {
+        Self::with_first_present_held(false)
+    }
+
+    /// Create an empty, live mailbox whose window is not yet shown when
+    /// `held`: the render thread presents nothing from it until
+    /// [`Self::release_first_present`] (a new macOS window, which wgpu
+    /// refuses a drawable until the system reports it visible).
+    pub fn with_first_present_held(held: bool) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 slot: None,
                 shutdown: false,
+                shown: !held,
                 #[cfg(feature = "metrics")]
                 last_published_frame_id: None,
                 #[cfg(feature = "metrics")]
@@ -145,7 +162,52 @@ impl FrameMailbox {
             }),
             available: Condvar::new(),
             shell_pool: Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "testing"))]
+            shown_waits: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// Whether the window is shown: `false` only for a mailbox created held
+    /// whose first present has not been released. The render thread reads
+    /// it once, when it starts.
+    pub fn is_shown(&self) -> bool {
+        self.inner.lock().expect("frame mailbox poisoned").shown
+    }
+
+    /// Block until the window is shown or shutdown is requested, without
+    /// taking a publication. The render thread calls it once, for its first
+    /// frame, when the mailbox was created held: publications that land
+    /// meanwhile replace one another in the slot (latest-wins) and fold
+    /// their riders, so the frame it presents is the newest. Waits on the
+    /// mailbox's condvar with no timeout: a window that is never shown costs
+    /// the render thread one wake per publication and nothing else.
+    pub fn wait_until_shown(&self) {
+        #[cfg(any(test, feature = "testing"))]
+        self.shown_waits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        while !inner.shown && !inner.shutdown {
+            inner = self.available.wait(inner).expect("frame mailbox poisoned");
+        }
+    }
+
+    /// The system reported the window visible: let the render thread
+    /// present. Idempotent; the host calls it on each visibility report,
+    /// and only the first has an effect.
+    pub fn release_first_present(&self) {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        if inner.shown {
+            return;
+        }
+        inner.shown = true;
+        drop(inner);
+        self.available.notify_all();
+    }
+
+    /// Calls of [`Self::wait_until_shown`] so far (`testing`).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn shown_waits(&self) -> u32 {
+        self.shown_waits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Publish a frame, dropping any older unconsumed one (latest-wins).

@@ -42,7 +42,7 @@ use crate::view_host::{ViewContainer, ViewFactory};
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
 use super::host_calls::{CountingSink, HostCallCell};
-use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
+use super::render_thread::{FirstPresentRelease, PresentFrame, RenderThread, RenderTimings};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{NEW_WINDOW_FIRST_FRAME_ON_VISIBLE, WindowTask, WindowTaskParts};
@@ -290,6 +290,10 @@ pub struct LoopHarness {
     defer_next: Arc<Mutex<Option<(Rect, bool)>>>,
     occluded_skips: Arc<AtomicU32>,
     present_gate: Arc<PresentGate>,
+    /// Drawables the render thread requested (`PresentFrame::acquire`).
+    acquires: Arc<AtomicU32>,
+    /// What the host calls when the system reports the window visible.
+    first_present: FirstPresentRelease,
     /// The loop's UI thread; `None` once joined.
     thread: Option<UiThreadHandle>,
     /// How many death notices the loop's UI thread sent: 1 after it
@@ -313,9 +317,10 @@ impl LoopHarness {
     }
 
     /// [`Self::start`] for a new window as the host opens one. On macOS it
-    /// is shown and not yet reported visible: the loop produces nothing
-    /// until the test sends `WindowEvent::Occluded { occluded: false }`, as
-    /// the host does when the system reports the window visible.
+    /// is shown and not yet reported visible: the loop builds its first
+    /// frame at once, and the render thread presents nothing until the test
+    /// sends `WindowEvent::Occluded { occluded: false }`, as the host does
+    /// when the system reports the window visible.
     pub fn start_before_visible(config: LoopHarnessConfig, view: ViewFactory) -> Self {
         Self::launch(config, view, None, NEW_WINDOW_FIRST_FRAME_ON_VISIBLE)
     }
@@ -357,6 +362,7 @@ impl LoopHarness {
         let defer_next = Arc::new(Mutex::new(None));
         let occluded_skips = Arc::new(AtomicU32::new(0));
         let present_gate = Arc::new(PresentGate::default());
+        let acquires = Arc::new(AtomicU32::new(0));
         let id = WindowId::next();
         let (host_calls, host_call_sink) = HostCallCell::counting(id);
         let session_id = WindowSessionId::next();
@@ -370,7 +376,7 @@ impl LoopHarness {
         let render_timings = RenderTimings::observing(Arc::clone(&timings));
         #[cfg(not(feature = "metrics"))]
         let render_timings = RenderTimings::default();
-        let render_thread = RenderThread::spawn_with(
+        let render_thread = RenderThread::spawn_holding(
             CountingPresenter {
                 presented: Arc::clone(&presented),
                 transient_skips: Arc::clone(&transient_skips),
@@ -378,11 +384,14 @@ impl LoopHarness {
                 deferred: RenderDeferrals::default(),
                 occluded_skips: Arc::clone(&occluded_skips),
                 gate: Arc::clone(&present_gate),
+                acquires: Arc::clone(&acquires),
             },
             id,
             Arc::clone(&config.wake),
             render_timings,
+            first_frame_on_visible,
         );
+        let first_present = render_thread.first_present_release();
         let probe = Arc::new(LoopProbe::default());
         let os_activity = Arc::new(OsActivityCell::default());
         let mut task = WindowTask::from_parts(WindowTaskParts {
@@ -434,6 +443,8 @@ impl LoopHarness {
             defer_next,
             occluded_skips,
             present_gate,
+            acquires,
+            first_present,
             thread: Some(thread),
             deaths,
             os_activity,
@@ -458,8 +469,11 @@ impl LoopHarness {
         response.blocking_recv().expect("a devtools reply")
     }
 
-    /// Send a window event.
+    /// Send a window event. `Occluded { occluded: false }` first releases
+    /// the render thread's first present, as the host does on the main
+    /// thread before it forwards the report.
     pub fn send(&mut self, event: WindowEvent) {
+        self.host_side(&event);
         self.events
             .as_ref()
             .expect("window event channel open")
@@ -477,6 +491,7 @@ impl LoopHarness {
     ///
     /// The channel refused the event; it is returned inside the error.
     pub fn try_send(&mut self, event: WindowEvent) -> Result<(), TrySendError<WindowEvent>> {
+        self.host_side(&event);
         let sent = self
             .events
             .as_ref()
@@ -486,6 +501,21 @@ impl LoopHarness {
             self.sent.events_processed += 1;
         }
         sent
+    }
+
+    /// What the host does on the main thread for `event` before it forwards
+    /// it (`AppHandler::handle_occluded`).
+    fn host_side(&self, event: &WindowEvent) {
+        if matches!(event, WindowEvent::Occluded { occluded: false }) {
+            self.first_present.window_visible();
+        }
+    }
+
+    /// How often the render thread has waited for the window's first
+    /// visibility report: once for a window started before it is visible
+    /// ([`Self::start_before_visible`] on macOS), never for any other.
+    pub fn first_present_waits(&self) -> u32 {
+        self.first_present.waits()
     }
 
     /// Wait up to `timeout` for the loop's UI thread to send its death
@@ -575,6 +605,13 @@ impl LoopHarness {
     /// render thread has skipped every one a test asked for.
     pub fn pending_skips(&self) -> u32 {
         self.transient_skips.load(Ordering::SeqCst) + self.occluded_skips.load(Ordering::SeqCst)
+    }
+
+    /// The drawables the render thread has requested so far: one per
+    /// `PresentFrame::acquire`, which it calls for a checked frame whose
+    /// composite changes the screen, before the present.
+    pub fn acquires(&self) -> u32 {
+        self.acquires.load(Ordering::SeqCst)
     }
 
     /// Stop the render thread inside its next present, until the returned
@@ -875,6 +912,8 @@ struct CountingPresenter {
     occluded_skips: Arc<AtomicU32>,
     /// Where a present waits while a test holds the presenter.
     gate: Arc<PresentGate>,
+    /// Counts `acquire` calls ([`LoopHarness::acquires`]).
+    acquires: Arc<AtomicU32>,
     /// Render work the next submitted present defers, and whether it never
     /// fits ([`LoopHarness::defer_next_render`]).
     defer_next: Arc<Mutex<Option<(Rect, bool)>>>,
@@ -884,6 +923,10 @@ struct CountingPresenter {
 }
 
 impl PresentFrame for CountingPresenter {
+    fn acquire(&mut self) {
+        self.acquires.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
         self.gate.pass();
         let take = |left: &AtomicU32| {

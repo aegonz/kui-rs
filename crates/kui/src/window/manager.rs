@@ -78,6 +78,11 @@ pub(crate) struct WindowEntry {
     /// render thread's display depth belongs to one display. `create_window`
     /// sets it.
     pub wake: Option<Arc<crate::app::wake::WakeSlot>>,
+
+    /// Lets the window's render thread present once the system reports the
+    /// window visible; `handle_occluded` calls it on each visible report,
+    /// and only the first has an effect. `create_window` sets it.
+    pub first_present: Option<crate::app::FirstPresentRelease>,
 }
 
 /// Manages all open windows and their event channels.
@@ -146,6 +151,7 @@ impl WindowManager {
                 last_frame_interval: Cell::new(None),
                 vsync_follower: None,
                 wake: None,
+                first_present: None,
             },
         );
         self.winit_to_id.insert(winit_id, id);

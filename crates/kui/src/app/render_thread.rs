@@ -103,25 +103,43 @@ impl RenderThread {
     /// cost on it. `timings` receives one FrameTimings record per published
     /// frame. It also installs the window's Paint-frame request on the
     /// renderer.
+    ///
+    /// With `first_present_held` the thread requests no drawable and
+    /// presents nothing until the host calls
+    /// [`FirstPresentRelease::window_visible`]: a new macOS window, which
+    /// wgpu refuses a drawable until the system reports it visible.
     pub(crate) fn spawn(
         mut compositor: Compositor,
         window_id: impl std::fmt::Debug,
         wake: Arc<WakeSlot>,
         timings: RenderTimings,
+        first_present_held: bool,
     ) -> Self {
         compositor.set_repaint(paint_request(&wake));
-        Self::spawn_with(compositor, window_id, wake, timings)
+        Self::spawn_holding(compositor, window_id, wake, timings, first_present_held)
     }
 
-    /// [`Self::spawn`] for any presenter (the `testing` loop harness uses a
-    /// counting presenter).
+    /// [`Self::spawn`] for any presenter, never held (tests).
+    #[cfg(test)]
     pub(crate) fn spawn_with<P: PresentFrame + Send + 'static>(
         presenter: P,
         window_id: impl std::fmt::Debug,
         wake: Arc<WakeSlot>,
         timings: RenderTimings,
     ) -> Self {
-        let mailbox = Arc::new(FrameMailbox::new());
+        Self::spawn_holding(presenter, window_id, wake, timings, false)
+    }
+
+    /// [`Self::spawn`] for any presenter (the `testing` loop harness uses a
+    /// counting presenter).
+    pub(crate) fn spawn_holding<P: PresentFrame + Send + 'static>(
+        presenter: P,
+        window_id: impl std::fmt::Debug,
+        wake: Arc<WakeSlot>,
+        timings: RenderTimings,
+        first_present_held: bool,
+    ) -> Self {
+        let mailbox = Arc::new(FrameMailbox::with_first_present_held(first_present_held));
         let consumer = Arc::clone(&mailbox);
         #[cfg(feature = "metrics")]
         let loop_timings = timings.clone();
@@ -183,6 +201,11 @@ impl RenderThread {
         self.mailbox.take_shell()
     }
 
+    /// The host's handle that releases this window's first present.
+    pub(crate) fn first_present_release(&self) -> FirstPresentRelease {
+        FirstPresentRelease(Arc::clone(&self.mailbox))
+    }
+
     /// Signal shutdown and join the render thread.
     ///
     /// Idempotent across the join: if the thread already exited (e.g. it
@@ -209,6 +232,35 @@ impl Drop for RenderThread {
     /// `wait_for_publication_within`.
     fn drop(&mut self) {
         self.shutdown_and_join();
+    }
+}
+
+/// What the host holds to let a new window's render thread present
+/// ([`RenderThread::spawn`] with `first_present_held`).
+///
+/// The render thread builds nothing itself while held: the window's first
+/// frame is built and published on its UI thread at once, and the render
+/// thread waits with it in the mailbox, taking nothing, until the system
+/// reports the window visible. The host calls [`Self::window_visible`] on the
+/// main thread when that report arrives, before it forwards the report to the
+/// window's UI thread, so the frame already built is presented with no
+/// UI-thread work. A mailbox that is not held ignores the call.
+#[derive(Clone)]
+pub(crate) struct FirstPresentRelease(Arc<FrameMailbox>);
+
+impl FirstPresentRelease {
+    /// The system reported the window visible. One lock of the mailbox and,
+    /// the first time only, a condvar notify; never waits for the render
+    /// thread.
+    pub(crate) fn window_visible(&self) {
+        self.0.release_first_present();
+    }
+
+    /// How often the render thread has waited for this release
+    /// (`FrameMailbox::shown_waits`, `testing`).
+    #[cfg(feature = "testing")]
+    pub(crate) fn waits(&self) -> u32 {
+        self.0.shown_waits()
     }
 }
 
@@ -587,6 +639,11 @@ fn render_loop_with_clock(
     // Whether a frame has been presented: until one has, an occluded skip
     // asks the window task for a re-produce.
     let mut has_presented = false;
+    // A new macOS window's first frame waits in the mailbox until the
+    // system reports the window visible: wgpu refuses a drawable before
+    // that. Read once; after the first wait the flag stays clear, so a later
+    // frame pays one branch on this local.
+    let mut first_present_held = !mailbox.is_shown();
     // V1-D12 (MR-05), A9: wait for a publication, apply its surface riders,
     // take the newest publication, check its composite, and acquire a
     // drawable only if the composite changes the screen; then take again.
@@ -603,6 +660,13 @@ fn render_loop_with_clock(
     // Readings are read after each commit, never between the wake and the
     // present, and on the one timed wake `PresentedTimes` asks for.
     while readings.next_publication(mailbox, timings, wake, &mut presenter) {
+        if first_present_held {
+            // Nothing is taken while the window waits, so a newer
+            // publication replaces this one and the newest is presented.
+            // On shutdown the pending frame goes on as any other.
+            mailbox.wait_until_shown();
+            first_present_held = false;
+        }
         #[cfg(feature = "metrics")]
         let render_thread_started_at = clock.now();
         presenter.apply_surface_riders(mailbox.take_surface_riders());
