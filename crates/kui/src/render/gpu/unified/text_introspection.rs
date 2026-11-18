@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::render::TextPrimitive;
 use crate::style::Color;
-use crate::text::PhysicalGlyph as _;
 use crate::text::{GlyphRasterCache, RasterizedGlyph, TextSystem};
 
 use super::UnifiedRenderer;
@@ -63,7 +62,7 @@ pub fn placed_text_glyphs(
     let mut glyphs = Vec::new();
     for run in &shaped.glyph_runs {
         for glyph in &run.glyphs {
-            let physical = glyph.physical((base_x, base_y + run.line_y));
+            let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y));
             let Some(raster) =
                 rasters.get_or_rasterize(system.cosmic_font_system_mut(), physical.cache_key)
             else {

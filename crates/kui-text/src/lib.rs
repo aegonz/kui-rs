@@ -78,19 +78,11 @@ pub mod internal {
         pub use crate::oracle::*;
     }
 
-    /// [`PositionedGlyph::physical`](crate::PositionedGlyph) for kui's
-    /// renderer: the glyph resolved to a physical pixel position and its
-    /// raster cache key.
-    pub trait PhysicalGlyph {
-        /// Convert this shaped glyph into a physical glyph for a final run
-        /// origin.
-        fn physical(&self, offset: (f32, f32)) -> PhysicalPositionedGlyph;
-    }
-
-    impl PhysicalGlyph for crate::PositionedGlyph {
-        #[inline]
-        fn physical(&self, offset: (f32, f32)) -> PhysicalPositionedGlyph {
-            crate::PositionedGlyph::physical(self, offset)
-        }
+    /// A shaped glyph resolved, for kui's renderer, to a physical pixel
+    /// position for a final run origin and its raster cache key.
+    #[inline]
+    #[must_use]
+    pub fn physical(glyph: &crate::PositionedGlyph, offset: (f32, f32)) -> PhysicalPositionedGlyph {
+        glyph.physical(offset)
     }
 }

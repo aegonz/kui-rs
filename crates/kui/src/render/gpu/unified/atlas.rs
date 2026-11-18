@@ -22,7 +22,6 @@ use cosmic_text::CacheKey;
 use rustc_hash::FxHashSet;
 
 use crate::layout::{Rect, Size};
-use crate::text::PhysicalGlyph as _;
 
 use super::super::unified_atlas::AtlasImage;
 use crate::render::{Primitive, PrimitiveSource, TextPrimitive};
@@ -229,7 +228,7 @@ impl UnifiedRenderer {
         let mut text_system = crate::text::lock_text_system(&self.text_system);
         for run in &shaped_text.glyph_runs {
             for glyph in &run.glyphs {
-                let physical = glyph.physical((base_x, base_y + run.line_y));
+                let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y));
                 if !seen.insert(physical.cache_key) {
                     continue;
                 }

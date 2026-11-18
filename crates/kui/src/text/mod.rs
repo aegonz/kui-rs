@@ -12,7 +12,7 @@
 //! `render::gpu::unified_atlas::UnifiedAtlas`.
 
 pub(crate) use kui_text::internal::{
-    PhysicalGlyph, PhysicalPositionedGlyph, lock_text_system, shape_cached,
+    PhysicalPositionedGlyph, lock_text_system, physical, shape_cached,
 };
 pub use kui_text::{
     DefaultFontFamily, FontId, GlyphRasterCache, GlyphRun, PositionedGlyph, RasterCacheStats,

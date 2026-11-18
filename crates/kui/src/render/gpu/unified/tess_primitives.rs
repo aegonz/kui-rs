@@ -21,7 +21,6 @@
 use std::sync::Arc;
 
 use crate::layout::{Rect, Size};
-use crate::text::PhysicalGlyph as _;
 use crate::text::ShapedText;
 
 use super::super::tessellation::color_to_linear;
@@ -380,7 +379,7 @@ impl UnifiedRenderer {
 
         for run in &shaped_text.glyph_runs {
             for glyph in &run.glyphs {
-                let physical = glyph.physical((base_x, base_y + run.line_y));
+                let physical = crate::text::physical(glyph, (base_x, base_y + run.line_y));
                 let Some(sprite) = self.resolve_glyph_sprite(&physical) else {
                     continue;
                 };
