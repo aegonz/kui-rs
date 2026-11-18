@@ -136,7 +136,9 @@ pub fn summarize_frame_timings(input: &FrameTimingsInput<'_>) -> FrameTimingsSec
 
 /// Submitted frames' drawable times against the refresh each aimed at:
 /// presented - V(k+1), and the same in the display's native refreshes.
-/// Not captured when no frame has both a reading and a target.
+/// Not captured when no frame has both a reading and a target: on macOS,
+/// where every window's layer measures them, frames presented with no
+/// reading at all say so ([`NotCapturedReason::NoDrawableReadings`]).
 fn presented_times(submitted: &[&FrameTimings]) -> Metric<PresentedTimeSection> {
     let mut after_target = Vec::new();
     let mut refreshes: Vec<i64> = Vec::new();
@@ -162,7 +164,7 @@ fn presented_times(submitted: &[&FrameTimings]) -> Metric<PresentedTimeSection> 
         refreshes.push(after);
     }
     let Some(after_target_ns) = SignedDistribution::from_samples(&after_target) else {
-        return Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement);
+        return Metric::NotCaptured(no_presented_times_reason(submitted));
     };
     refreshes.sort_unstable();
     let mut counts: Vec<RefreshCount> = Vec::new();
@@ -179,6 +181,24 @@ fn presented_times(submitted: &[&FrameTimings]) -> Metric<PresentedTimeSection> 
         after_target_ns,
         refreshes_after_target: counts,
     })
+}
+
+/// Why no presented time was read against a target. Off macOS the driver
+/// has no reading. On macOS a run that presented frames but read none had
+/// its readings fail, which must not look like a driver without them.
+fn no_presented_times_reason(submitted: &[&FrameTimings]) -> NotCapturedReason {
+    if !cfg!(target_os = "macos") || submitted.is_empty() {
+        return NotCapturedReason::DriverLacksMeasurement;
+    }
+    if submitted
+        .iter()
+        .any(|record| record.presented_source == PresentedSource::DrawablePresentedTime)
+    {
+        // Readings came, but none with a target to read them against.
+        NotCapturedReason::TooFewDrawableReadings
+    } else {
+        NotCapturedReason::NoDrawableReadings
+    }
 }
 
 /// `kui::metrics::GpuTimingStatus` as its schema mirror.
@@ -1099,15 +1119,37 @@ mod tests {
         section.validate("test").expect("consistent section");
     }
 
+    /// Presented frames without a drawable's time read no presented
+    /// section. On macOS, where the layer measures them, that is a failure
+    /// of the readings, not a driver without them.
     #[test]
     fn frames_without_a_drawable_time_read_no_presented_section() {
+        use kui_frame::timings::DrawableReading;
         use kui_perf_schema::Metric;
 
-        let records = [record(1, 0, FrameOutcome::Submitted, false)];
+        let mut records = [record(1, 0, FrameOutcome::Submitted, false)];
         let section = summarize_frame_timings(&input(&records, GpuTimingStatus::NotCompiled));
+        let none = if cfg!(target_os = "macos") {
+            NotCapturedReason::NoDrawableReadings
+        } else {
+            NotCapturedReason::DriverLacksMeasurement
+        };
+        assert_eq!(section.presented, Metric::NotCaptured(none));
+        // A reading with no target to read it against.
+        records[0].link_target = 0;
+        records[0].apply_drawable_reading(DrawableReading::Presented(records[0].presented_ns + 1));
+        let section = summarize_frame_timings(&input(&records, GpuTimingStatus::NotCompiled));
+        let few = if cfg!(target_os = "macos") {
+            NotCapturedReason::TooFewDrawableReadings
+        } else {
+            NotCapturedReason::DriverLacksMeasurement
+        };
+        assert_eq!(section.presented, Metric::NotCaptured(few));
+        let section = summarize_frame_timings(&input(&[], GpuTimingStatus::NotCompiled));
         assert_eq!(
             section.presented,
-            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
+            "nothing presented, nothing to read"
         );
     }
 }

@@ -37,6 +37,11 @@ pub enum NotCapturedReason {
     CalibrationIdUnset,
     /// A host probe (`pmset`, `sysctl`, `/proc`) was missing or unparsable.
     HostProbeUnavailable,
+    /// The window's layer measures presented times, but no presented frame
+    /// carried one: the drawables' readings never arrived.
+    NoDrawableReadings,
+    /// Some frames carried a drawable's reading, too few for this value.
+    TooFewDrawableReadings,
 }
 
 /// A measured value, or the documented reason it is absent.
@@ -215,7 +220,7 @@ mod tests {
 
     /// Every reason with its wire name. The exhaustive match makes a new
     /// variant fail to compile here until it is listed.
-    const REASONS: [(NotCapturedReason, &str); 14] = [
+    const REASONS: [(NotCapturedReason, &str); 16] = [
         (
             NotCapturedReason::DriverLacksMeasurement,
             "driver_lacks_measurement",
@@ -251,6 +256,14 @@ mod tests {
             NotCapturedReason::HostProbeUnavailable,
             "host_probe_unavailable",
         ),
+        (
+            NotCapturedReason::NoDrawableReadings,
+            "no_drawable_readings",
+        ),
+        (
+            NotCapturedReason::TooFewDrawableReadings,
+            "too_few_drawable_readings",
+        ),
     ];
 
     const fn listed(reason: NotCapturedReason) -> bool {
@@ -268,7 +281,9 @@ mod tests {
             | NotCapturedReason::NoPresentedFrames
             | NotCapturedReason::WallOnlyBenchmark
             | NotCapturedReason::CalibrationIdUnset
-            | NotCapturedReason::HostProbeUnavailable => true,
+            | NotCapturedReason::HostProbeUnavailable
+            | NotCapturedReason::NoDrawableReadings
+            | NotCapturedReason::TooFewDrawableReadings => true,
         }
     }
 

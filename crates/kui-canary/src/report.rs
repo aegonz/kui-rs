@@ -181,6 +181,28 @@ pub struct PresentedReadingCounts {
     pub given_up: u64,
 }
 
+/// The share of presented frames a windowed run needs with their
+/// drawable's exact time, in percent.
+pub const MIN_EXACT_PRESENTED_PERCENT: u64 = 99;
+
+/// A windowed run presented frames, and at least
+/// [`MIN_EXACT_PRESENTED_PERCENT`] of them carry their drawable's exact
+/// time: a run whose layer reported nothing (a broken tap) is not valid.
+fn validate_presented_coverage(timings: &FrameTimingsSection) -> Result<()> {
+    let submitted = timings.outcomes.submitted;
+    let exact = timings.input.presented_source.drawable_presented_time;
+    ensure!(
+        submitted > 0,
+        "{CANARY_REPORT_DOCUMENT}: a windowed run presented no frames, so none has an exact time"
+    );
+    ensure!(
+        u128::from(exact) * 100 >= u128::from(submitted) * u128::from(MIN_EXACT_PRESENTED_PERCENT),
+        "{CANARY_REPORT_DOCUMENT}: {exact} of {submitted} presented frames carry an exact \
+         presented time, below {MIN_EXACT_PRESENTED_PERCENT} %"
+    );
+    Ok(())
+}
+
 /// A display depth inside the range the window counts.
 fn validate_display_depth(depth: &Metric<i64>) -> Result<()> {
     if let Metric::Measured(depth) = depth {
@@ -257,6 +279,7 @@ impl CanaryRunReport {
                     secondary.validate(CANARY_REPORT_DOCUMENT)?;
                 }
                 validate_display_depth(&extras.display_depth)?;
+                validate_presented_coverage(&extras.primary_timings)?;
             }
             (Tier::T3, Metric::NotCaptured(_)) => {
                 bail!("{CANARY_REPORT_DOCUMENT}: a T3 run must carry windowed extras")
@@ -761,6 +784,52 @@ mod tests {
         assert!(error.to_string().contains("display_depth"), "{error}");
         let early = i64::from(kui_frame::MIN_DEPTH) - 1;
         assert!(validate_display_depth(&Metric::Measured(early)).is_err());
+    }
+
+    /// A section of `submitted` presented frames, `exact` of them with
+    /// their drawable's time.
+    fn presented_section(submitted: u64, exact: u64) -> kui_perf_schema::FrameTimingsSection {
+        use kui_frame::timings::{DrawableReading, FrameOutcome, FrameStage, FrameTimings};
+
+        let hub = std::sync::Arc::new(kui::metrics::WindowTimings::new(
+            kui::window::WindowSessionId::next(),
+            Duration::from_millis(8),
+            256,
+        ));
+        let start = std::time::Instant::now();
+        let reader = kui_perf_harness::frame_timings::WindowTimingsReader::start(
+            std::sync::Arc::clone(&hub),
+            start,
+        );
+        for frame_id in 1..=submitted {
+            let mut record = FrameTimings::new(frame_id);
+            record.set_stamp(FrameStage::PresentCalled, std::time::Instant::now());
+            record.set_presented_lower_bound();
+            record.outcome = FrameOutcome::Submitted;
+            hub.commit_frame(record);
+            if frame_id <= exact {
+                let presented = kui_frame::timings::stamp_ns(std::time::Instant::now());
+                hub.ring()
+                    .amend_presented(frame_id, DrawableReading::Presented(presented));
+            }
+        }
+        reader.finish(std::time::Instant::now())
+    }
+
+    #[test]
+    fn a_windowed_run_needs_an_exact_time_on_almost_every_presented_frame() {
+        assert!(validate_presented_coverage(&presented_section(100, 99)).is_ok());
+        assert!(validate_presented_coverage(&presented_section(100, 100)).is_ok());
+        let error = validate_presented_coverage(&presented_section(100, 98)).unwrap_err();
+        assert!(error.to_string().contains("exact"), "{error}");
+        assert!(
+            validate_presented_coverage(&presented_section(50, 0)).is_err(),
+            "a broken tap does not look valid"
+        );
+        assert!(
+            validate_presented_coverage(&presented_section(0, 0)).is_err(),
+            "nor does a run that presented nothing"
+        );
     }
 
     #[test]
