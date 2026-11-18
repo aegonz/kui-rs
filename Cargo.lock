@@ -1966,7 +1966,6 @@ name = "kui-text"
 version = "0.32.1"
 dependencies = [
  "cosmic-text",
- "kui-frame",
  "kui-types",
  "lru",
  "parking_lot",

@@ -7,10 +7,12 @@
 //! that only `kui` turns on.
 
 mod color;
+mod frame_path;
 mod geometry;
 pub mod overflow_sink;
 
 pub use color::Color;
+pub use frame_path::{FramePath, FramePathScope};
 pub use geometry::{Align, Align2, CornerRadii, EdgeInsets, Point, Rect, Size};
 pub use overflow_sink::{
     LayoutOverflowEvent, OverflowSinkGuard, drain_layout_overflows, install_overflow_sink,

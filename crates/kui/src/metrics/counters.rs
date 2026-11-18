@@ -27,10 +27,10 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use kui_frame::{FramePath, FramePathScope};
 pub use kui_text::FontMatchScans;
 #[cfg(test)]
 use kui_text::internal::note_font_match_scan;
+pub use kui_types::{FramePath, FramePathScope};
 
 thread_local! {
     static THREAD_COMPILES: Cell<PipelineCompiles> = const { Cell::new(PipelineCompiles::ZERO) };
