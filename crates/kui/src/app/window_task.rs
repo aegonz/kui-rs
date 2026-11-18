@@ -146,6 +146,10 @@ pub(crate) struct WindowTaskParts {
     pub size: Size,
     pub latency_profile: LatencyProfile,
     pub os_activity: Arc<OsActivityCell>,
+    /// The window is shown but the system has not yet reported it visible
+    /// (a new window): the task produces nothing until the host's first
+    /// `Occluded { occluded: false }`.
+    pub awaits_visible: bool,
     #[cfg(feature = "metrics")]
     pub timings: Arc<crate::metrics::WindowTimings>,
 }
@@ -431,6 +435,7 @@ impl WindowTask {
             size,
             latency_profile,
             os_activity,
+            awaits_visible: true,
             #[cfg(feature = "metrics")]
             timings,
         });
@@ -443,13 +448,25 @@ impl WindowTask {
 
     /// Assemble a window task. The scheduler starts with the window active
     /// and the initial geometry pending, so the first iteration produces the
-    /// first frame.
+    /// first frame; a window that awaits its visibility report produces it
+    /// when the report arrives.
     pub(crate) fn from_parts(parts: WindowTaskParts) -> Self {
         let low_latency = parts.latency_profile.low_latency_present_mode();
-        let scheduler = window_scheduler(parts.period, parts.link.tick_arrival());
-        let activity = ActivityState::ACTIVE;
+        let mut scheduler = window_scheduler(parts.period, parts.link.tick_arrival());
+        // wgpu refuses a drawable until the system reports the window
+        // visible, about 12.5 ms after an opaque window is shown (measured).
+        // A new window therefore starts occluded: the loop attempts no frame
+        // until the host's first `Occluded { occluded: false }`, and the
+        // exposure that report produces is the window's first frame.
+        let activity = ActivityState {
+            occluded: parts.awaits_visible,
+            ..ActivityState::ACTIVE
+        };
+        if parts.awaits_visible {
+            scheduler.observe(SchedulerEvent::Activity(activity));
+        }
         let registry_shutdown = RegistryShutdownGuard(Arc::clone(parts.container.scheduler()));
-        let step = FrameStep::new(FrameStepParts {
+        let mut step = FrameStep::new(FrameStepParts {
             id: parts.id,
             session_id: parts.session_id,
             host: parts.host,
@@ -461,6 +478,7 @@ impl WindowTask {
             #[cfg(feature = "metrics")]
             timings: Arc::clone(&parts.timings),
         });
+        step.set_activity(activity);
         Self {
             step,
             event_rx: parts.event_rx,
@@ -1772,6 +1790,7 @@ mod tests {
                 size: Size::new(400.0, 300.0),
                 latency_profile,
                 os_activity: Arc::default(),
+                awaits_visible: false,
                 #[cfg(feature = "metrics")]
                 timings,
             });

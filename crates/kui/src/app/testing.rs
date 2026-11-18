@@ -269,7 +269,15 @@ impl LoopHarness {
     /// its own, inside a two-worker multi-thread runtime, as production
     /// does. The thread has no exit notice.
     pub fn start(config: LoopHarnessConfig, view: ViewFactory) -> Self {
-        Self::launch(config, view, None)
+        Self::launch(config, view, None, false)
+    }
+
+    /// [`Self::start`] for a new window as the host opens one: shown, and
+    /// not yet reported visible. The loop produces nothing until the test
+    /// sends `WindowEvent::Occluded { occluded: false }`, as the host does
+    /// when the system reports the window visible.
+    pub fn start_awaiting_visible(config: LoopHarnessConfig, view: ViewFactory) -> Self {
+        Self::launch(config, view, None, true)
     }
 
     /// [`Self::start`] with an exit notice on the loop's UI thread: `notice`
@@ -283,13 +291,14 @@ impl LoopHarness {
         view: ViewFactory,
         notice: Box<dyn FnOnce() + Send>,
     ) -> Self {
-        Self::launch(config, view, Some(notice))
+        Self::launch(config, view, Some(notice), false)
     }
 
     fn launch(
         config: LoopHarnessConfig,
         view: ViewFactory,
         on_exit: Option<Box<dyn FnOnce() + Send>>,
+        awaits_visible: bool,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -349,6 +358,7 @@ impl LoopHarness {
             size: config.size,
             latency_profile: LatencyProfile::default(),
             os_activity: Arc::clone(&os_activity),
+            awaits_visible,
             #[cfg(feature = "metrics")]
             timings,
         });

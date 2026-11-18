@@ -286,6 +286,19 @@ impl Manual {
         Self::start_on(view, WakeSlot::new(), Duration::ZERO, PERIOD, link)
     }
 
+    /// [`Self::start`] for a new window that is shown and not yet
+    /// reported visible ([`LoopHarness::start_awaiting_visible`]).
+    fn start_awaiting_visible(view: ViewFactory) -> Self {
+        Self::launch(
+            view,
+            WakeSlot::new(),
+            Duration::ZERO,
+            PERIOD,
+            ScriptedLink::default(),
+            LoopHarness::start_awaiting_visible,
+        )
+    }
+
     /// [`Self::start_with_period`] on `link`.
     fn start_on(
         view: ViewFactory,
@@ -294,9 +307,21 @@ impl Manual {
         period: Duration,
         link: ScriptedLink,
     ) -> Self {
+        Self::launch(view, wake, park_delay, period, link, LoopHarness::start)
+    }
+
+    /// [`Self::start_on`], with the harness started by `start`.
+    fn launch(
+        view: ViewFactory,
+        wake: Arc<WakeSlot>,
+        park_delay: Duration,
+        period: Duration,
+        link: ScriptedLink,
+        start: fn(LoopHarnessConfig, ViewFactory) -> LoopHarness,
+    ) -> Self {
         let base = Instant::now();
         let clock = Arc::new(ManualClock::new(base));
-        let harness = LoopHarness::start(
+        let harness = start(
             LoopHarnessConfig {
                 clock: clock.clone(),
                 wake: Arc::clone(&wake),
@@ -2629,6 +2654,41 @@ fn a_retry_owed_before_a_registration_deadline_is_armed_first() {
         "the fourth retry is produced at its due instant: {frames:?}"
     );
     drop(registration);
+    run.harness.shutdown();
+}
+
+/// A new window is shown before the system reports it visible, and wgpu
+/// refuses a drawable until then. Its loop produces nothing until the
+/// host's first `Occluded { occluded: false }`, and that report produces
+/// the first frame at once, which reaches the presenter.
+#[test]
+fn the_first_frame_waits_for_the_window_to_be_reported_visible() {
+    let mut run = Manual::start_awaiting_visible(Box::new(empty));
+    run.send(WindowEvent::RedrawRequested);
+    run.steps(40);
+    let state = run.harness.probe();
+    assert!(
+        state.frames.is_empty(),
+        "no frame before the window is reported visible: {:?}",
+        state.frames
+    );
+    assert!(!run.link.lock().running, "the link waits too");
+    assert_eq!(
+        state.parks_with_pending_unarmed, 0,
+        "a wait for the visibility report is not a HOST-15 park"
+    );
+    let visible = run.now();
+    run.send(WindowEvent::Occluded { occluded: false });
+    let state = run.harness.probe();
+    assert_eq!(
+        state.frames.len(),
+        1,
+        "the visibility report produces the first frame: {:?}",
+        state.frames
+    );
+    assert_eq!(state.frames[0].at, visible, "at once");
+    assert!(state.frames[0].published);
+    run.wait_presented(1);
     run.harness.shutdown();
 }
 
