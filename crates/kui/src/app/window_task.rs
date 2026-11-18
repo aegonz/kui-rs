@@ -1505,13 +1505,14 @@ impl WindowTask {
                 self.scheduler.observe(SchedulerEvent::Period(interval));
                 self.link.set_period(interval);
             }
-            WindowEvent::DisplayCapsChanged { safe_for_immediate } => {
+            WindowEvent::DisplayCapsChanged { .. } => {
                 // No demand (audit J11c): the staged mode rides the next frame
-                // produced for any other reason.
+                // produced for any other reason. The predicate no longer
+                // decides the mode: the low-latency profile takes Immediate
+                // on every display (S2-1).
                 self.step.pending_present_mode = Some(select_present_mode(
                     &self.available_present_modes,
                     self.low_latency,
-                    safe_for_immediate,
                 ));
             }
             WindowEvent::Input(ref input) => {
@@ -1755,27 +1756,10 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn select_present_mode_for_immediate_when_safe_and_supported() {
-        let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        assert_eq!(
-            select_present_mode(&modes, true, true),
-            PresentMode::Immediate
-        );
-    }
-
-    #[test]
-    fn select_present_mode_falls_back_to_vsync_when_unsafe() {
-        let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        // safe_for_immediate = false → must not pick Immediate.
-        let mode = select_present_mode(&modes, true, false);
-        assert_ne!(mode, PresentMode::Immediate);
-    }
-
-    #[test]
     fn select_present_mode_picks_vsync_when_balanced() {
         let modes = [PresentMode::AutoVsync, PresentMode::Immediate];
         // low_latency = false → always vsync.
-        let mode = select_present_mode(&modes, false, true);
+        let mode = select_present_mode(&modes, false);
         assert_ne!(mode, PresentMode::Immediate);
     }
 
@@ -1783,7 +1767,7 @@ mod tests {
     fn select_present_mode_falls_back_when_immediate_unavailable() {
         // Immediate not in the list → must fall through to vsync.
         let modes = [PresentMode::AutoVsync, PresentMode::Fifo];
-        let mode = select_present_mode(&modes, true, true);
+        let mode = select_present_mode(&modes, true);
         assert_ne!(mode, PresentMode::Immediate);
     }
 
@@ -1969,6 +1953,43 @@ mod tests {
         assert_eq!(backoff.fail_first_frame(now, period), now, "owed once");
         assert!(backoff.take_due(now));
         assert_eq!(backoff.fail_first_frame(now, period), now + period);
+    }
+
+    /// S2-1 (sitting 2, 2026-11-18): the low-latency profile presents with
+    /// Immediate on every display whose surface offers it, whether the
+    /// window presents at a variable or a fixed rate; Balanced stays on
+    /// vsync. Rows: the advertised modes, then the mode staged for
+    /// `LowLatency` and for `Balanced`.
+    #[test]
+    fn display_caps_stage_immediate_for_low_latency_on_every_display() {
+        use PresentMode::{AutoVsync, Fifo, Immediate, Mailbox};
+        let table: [(&[PresentMode], PresentMode, PresentMode); 4] = [
+            // Metal advertises exactly these two.
+            (&[Fifo, Immediate], Immediate, Fifo),
+            (&[Fifo, Mailbox, Immediate], Mailbox, Fifo),
+            (&[AutoVsync, Fifo], AutoVsync, AutoVsync),
+            (&[Fifo], Fifo, Fifo),
+        ];
+        for (modes, low_latency, balanced) in table {
+            for (profile, expected) in [
+                (LatencyProfile::LowLatency, low_latency),
+                (LatencyProfile::Balanced, balanced),
+            ] {
+                for safe_for_immediate in [false, true] {
+                    let mut rig = Rig::with_profile(profile);
+                    rig.task.available_present_modes = modes.to_vec();
+                    rig.task.process_event(
+                        WindowEvent::DisplayCapsChanged { safe_for_immediate },
+                        Instant::now(),
+                    );
+                    assert_eq!(
+                        rig.task.step.pending_present_mode,
+                        Some(expected),
+                        "{profile:?} {modes:?} variable rate: {safe_for_immediate}"
+                    );
+                }
+            }
+        }
     }
 
     const PERIOD: Duration = Duration::from_millis(8);
