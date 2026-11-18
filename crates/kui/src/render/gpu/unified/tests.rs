@@ -8150,9 +8150,10 @@ fn a_shader_effect_group_whose_pipeline_builds_is_skipped_and_flagged() {
 }
 
 /// `render_stage_remaining` is r(T) less the time since the stage began,
-/// with one clock read, and r(T) outside a frame. Before any stage was
-/// begun it is the gate's default budget. The r(T) handed over differs
-/// from that default, so a read that used the default would fail.
+/// with one clock read, and r(T) outside a frame, with no clock read.
+/// Before any stage was begun it is the gate's default budget. The r(T)
+/// handed over differs from that default, so a read that used the default
+/// would fail.
 #[test]
 fn render_stage_remaining_counts_from_the_stage_start() {
     use std::time::{Duration, Instant};
@@ -8188,10 +8189,16 @@ fn render_stage_remaining_counts_from_the_stage_start() {
         "one clock read"
     );
     renderer.population_gate.end_frame();
+    let reads = renderer.population_gate.clock_reads();
     assert_eq!(
         renderer.render_stage_remaining(),
         budget,
         "outside a frame: r(T)"
+    );
+    assert_eq!(
+        renderer.population_gate.clock_reads(),
+        reads,
+        "outside a frame nothing is spent, so the clock is not read"
     );
 }
 

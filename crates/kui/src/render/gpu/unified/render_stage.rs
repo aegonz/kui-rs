@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 /// the frame's clock ([`Self::begin_frame`]) and stops it
 /// ([`Self::end_frame`]). Nothing here reads a clock: each read takes
 /// `now`, so a caller reads the time once per decision, and a test can
-/// hold it still.
+/// hold it still. [`Self::remaining`] takes it as a closure, called only
+/// while a frame runs.
 ///
 /// The population gate owns the one instance a renderer has, for as long
 /// as the boundary caches it gates exist. What is left of the budget is
@@ -79,10 +80,14 @@ impl RenderStageBudget {
         })
     }
 
-    /// What is left of r(T) at `now`: zero once it is spent, and all of it
-    /// outside a frame.
-    pub(crate) fn remaining(&self, now: Instant) -> Duration {
-        self.budget.saturating_sub(self.elapsed(now))
+    /// What is left of r(T) at `now()`: zero once it is spent, and all of
+    /// it outside a frame. `now` is called only while a frame runs: outside
+    /// one nothing is spent, and the answer needs no clock.
+    pub(crate) fn remaining(&self, now: impl FnOnce() -> Instant) -> Duration {
+        self.frame_started.map_or(self.budget, |started| {
+            self.budget
+                .saturating_sub(now().saturating_duration_since(started))
+        })
     }
 
     /// Whether work estimated at `estimate` can never fit a frame: its
@@ -110,7 +115,7 @@ mod tests {
         stage.begin_frame(|| unreachable!("the stage start is the frame's clock"));
         let now = taken + Duration::from_micros(500);
         assert_eq!(stage.elapsed(now), Duration::from_micros(500));
-        assert_eq!(stage.remaining(now), Duration::from_micros(1_500));
+        assert_eq!(stage.remaining(|| now), Duration::from_micros(1_500));
     }
 
     #[test]
@@ -153,8 +158,19 @@ mod tests {
         let stage = RenderStageBudget::new(BUDGET);
         let later = Instant::now() + Duration::from_secs(1);
         assert_eq!(stage.elapsed(later), Duration::ZERO);
-        assert_eq!(stage.remaining(later), BUDGET);
+        assert_eq!(stage.remaining(|| later), BUDGET);
         assert_eq!(stage.budget(), BUDGET);
+    }
+
+    #[test]
+    fn outside_a_frame_what_is_left_reads_no_clock() {
+        let mut stage = RenderStageBudget::new(BUDGET);
+        assert_eq!(stage.remaining(|| unreachable!("no frame runs")), BUDGET);
+        stage.begin_stage(BUDGET, Some(Instant::now()));
+        assert_eq!(
+            stage.remaining(|| unreachable!("a stage start alone is no frame")),
+            BUDGET
+        );
     }
 
     #[test]
@@ -163,7 +179,7 @@ mod tests {
         let mut stage = RenderStageBudget::new(BUDGET);
         stage.begin_frame(|| start);
         assert_eq!(
-            stage.remaining(start + Duration::from_millis(3)),
+            stage.remaining(|| start + Duration::from_millis(3)),
             Duration::ZERO
         );
     }

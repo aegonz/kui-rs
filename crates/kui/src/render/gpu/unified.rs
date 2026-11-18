@@ -1013,13 +1013,14 @@ impl UnifiedRenderer {
     /// rendered: r(T) less the time since its render stage began,
     /// zero once it is spent, and r(T) itself outside a frame (before any
     /// stage was begun, the population gate's default budget,
-    /// `DEFAULT_RENDER_BUDGET`). One clock read. The glyph worker's raster
-    /// cap will read it.
+    /// `DEFAULT_RENDER_BUDGET`). One clock read inside a frame, and none
+    /// outside one, where nothing is spent. The glyph worker's raster cap
+    /// will read it.
     ///
     /// Public so that it is not dead code before the glyph worker calls it.
     pub fn render_stage_remaining(&self) -> std::time::Duration {
         let gate = &self.population_gate;
-        gate.stage().remaining(gate.now())
+        gate.stage().remaining(|| gate.now())
     }
 
     /// Defer render work that would draw `region` (logical window
