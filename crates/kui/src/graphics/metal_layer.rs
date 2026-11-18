@@ -731,8 +731,11 @@ mod tests {
     }
 
     /// Every drawable wgpu acquires on the surface passes through the
-    /// window layer, which records its id. Needs a Metal device, not a
-    /// window; skips loudly without one.
+    /// window layer, which records its id, in every build. The ids stay
+    /// unique past the layer's pool of drawables (eight acquires, each
+    /// dropped unpresented) and across a resize, which reconfigures the
+    /// surface. Needs a Metal device, not a window: without one it fails,
+    /// unless `KUI_SKIP_METAL_TESTS=1` asks it to skip, which it says.
     #[test]
     fn acquires_on_the_surface_pass_through_the_window_layer() {
         let root = CALayer::new();
@@ -745,7 +748,11 @@ mod tests {
                 ..Default::default()
             }))
         else {
-            eprintln!(
+            assert!(
+                std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
+                "no Metal adapter: set KUI_SKIP_METAL_TESTS=1 to skip this test"
+            );
+            println!(
                 "SKIPPED acquires_on_the_surface_pass_through_the_window_layer: no Metal adapter"
             );
             return;
@@ -754,22 +761,27 @@ mod tests {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("a device on the Metal adapter");
         let caps = surface.get_capabilities(&adapter);
-        surface.configure(
-            &device,
-            &wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: caps.formats[0],
-                color_space: wgpu::SurfaceColorSpace::Auto,
-                width: 64,
-                height: 64,
-                present_mode: wgpu::PresentMode::Fifo,
-                alpha_mode: caps.alpha_modes[0],
-                view_formats: vec![],
-                desired_maximum_frame_latency: 2,
-            },
-        );
+        let mut config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: caps.formats[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 64,
+            height: 64,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
         let mut ids = Vec::new();
-        for _ in 0..3 {
+        for acquire in 0..8 {
+            if acquire == 4 {
+                // A resize reconfigures the surface: the layer's pool
+                // starts over, and its ids keep counting.
+                config.width = 96;
+                config.height = 48;
+                surface.configure(&device, &config);
+            }
             let (wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = surface.get_current_texture()
             else {
@@ -783,7 +795,7 @@ mod tests {
         }
         assert!(
             ids.windows(2).all(|pair| pair[0] < pair[1]),
-            "new drawables each time: {ids:?}"
+            "a new drawable each time, past the pool and the resize: {ids:?}"
         );
         drop(surface);
     }
