@@ -80,6 +80,7 @@ fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) ->
 mod tests {
     use objc2_06::rc::Retained;
     use objc2_06::{ClassType, msg_send};
+    use objc2_core_graphics_03::{CGColorSpace, kCGColorSpaceSRGB};
     use objc2_quartz_core_03::{CALayer, CATransaction};
 
     use super::*;
@@ -190,6 +191,12 @@ mod tests {
         let components =
             unsafe { std::slice::from_raw_parts(CGColor::components(Some(&color)), count) };
         assert_eq!(components, [1.0, 0.2, 0.0, 0.8]);
+        // Four components hold in any RGB space: the colour is tagged sRGB.
+        let space = CGColor::color_space(Some(&color));
+        let name = CGColorSpace::name(space.as_deref());
+        // SAFETY: a framework-provided constant.
+        let srgb = unsafe { kCGColorSpaceSRGB };
+        assert!(name.as_deref() == Some(srgb), "the background is in sRGB");
         drop(surface);
     }
 }

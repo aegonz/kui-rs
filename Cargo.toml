@@ -140,8 +140,9 @@ objc2-core-graphics-03 = { package = "objc2-core-graphics", version = "0.3.2", d
     "CGDirectDisplay",
     "CGDisplayConfiguration",
     "libc",
-    # The window layer's background colour.
+    # The window layer's background colour, and its colour space (tests).
     "CGColor",
+    "CGColorSpace",
 ] }
 block2-06 = { package = "block2", version = "0.6.2" }
 anyhow = "1"
