@@ -246,6 +246,11 @@ pub struct FrameTimings {
     pub link_timestamp: u64,
     /// The frame's link target, V(k+1), as a stamp (`0` = none).
     pub link_target: u64,
+    /// The display's native refresh period T, in ns (`0` = none): the unit
+    /// a presented time is compared with the target in. The link's slot,
+    /// `link_target - link_timestamp`, can be longer (a pipelined frame, or
+    /// a link the OS runs below the display's rate).
+    pub native_period_ns: u64,
     /// Stage stamps indexed by [`FrameStage::index`]; 0 means not reached.
     pub stamps_ns: [u64; FRAME_STAGE_COUNT],
     /// Redraw-requesting input events consumed since the previous frame.
@@ -304,11 +309,12 @@ impl FrameTimings {
         self.stamps_ns[stage.index()] = stamp_ns(at);
     }
 
-    /// Record the frame's link slot boundaries: `begin` = V(k), `target` =
-    /// V(k+1).
-    pub fn set_link(&mut self, begin: Instant, target: Instant) {
+    /// Record the frame's link slot boundaries, `begin` = V(k) and
+    /// `target` = V(k+1), and the display's native period.
+    pub fn set_link(&mut self, begin: Instant, target: Instant, native_period: Duration) {
         self.link_timestamp = stamp_ns(begin);
         self.link_target = stamp_ns(target);
+        self.native_period_ns = u64::try_from(native_period.as_nanos()).unwrap_or(u64::MAX);
     }
 
     /// The stamp of `stage`, if reached.
@@ -558,9 +564,11 @@ mod tests {
         record.set_link(
             at(Duration::from_millis(8)),
             at(Duration::from_micros(16_333)),
+            Duration::from_micros(8_333),
         );
         assert_eq!(record.link_timestamp, 8_000_000);
         assert_eq!(record.link_target, 16_333_000);
+        assert_eq!(record.native_period_ns, 8_333_000);
     }
 
     #[test]
