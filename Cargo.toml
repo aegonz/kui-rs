@@ -19,6 +19,8 @@ kui-dashboard = { path = "crates/kui-dashboard" }
 kui-frame = { path = "crates/kui-frame" }
 kui-macros = { path = "crates/kui-macros" }
 kui-test = { path = "crates/kui-test" }
+kui-text = { path = "crates/kui-text" }
+kui-types = { path = "crates/kui-types" }
 kui-perf-schema = { path = "crates/kui-perf-schema" }
 winit = "0.30"
 accesskit = "0.25"

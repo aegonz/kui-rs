@@ -1,0 +1,22 @@
+[package]
+name = "kui-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's plain value types: geometry, colour and the layout overflow report"
+license.workspace = true
+repository.workspace = true
+keywords = ["geometry", "color", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# `Color::to_wgpu`. Only `kui` turns it on; nothing else here names wgpu.
+wgpu = ["dep:wgpu"]
+
+[dependencies]
+smallvec.workspace = true
+wgpu = { workspace = true, optional = true }

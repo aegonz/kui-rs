@@ -24,7 +24,7 @@ default = []
 # library builds.
 bench-internals = []
 # Enable performance metrics collection (has small overhead)
-metrics = []
+metrics = ["kui-text/metrics"]
 # KUI v2 V0: opt-in main-pass GPU timing. Requests
 # `wgpu::Features::TIMESTAMP_QUERY` (pass-level only) when the adapter
 # supports it, and lands per-frame GPU times in the metrics FrameTimings ring.
@@ -51,7 +51,7 @@ test-introspection = []
 # invocation, so its debug kui-canary and kui-perf-harness binaries carry the
 # hooks with both switches off. kui-test's tests/zero_production_cost.rs fails
 # if the feature is enabled anywhere but a dev-dependency.
-incremental-oracle = []
+incremental-oracle = ["kui-text/incremental-oracle"]
 # Expose the `kui::test_redraw` module publicly so downstream crates can
 # reuse the `TestRedrawHarness` fixture in their own unit tests. Without
 # this feature the module is `pub(crate)` and only kui's own tests see
@@ -86,6 +86,8 @@ devtools = ["dep:image"]
 arc-swap.workspace = true
 kui-macros.workspace = true
 kui-frame.workspace = true
+kui-text.workspace = true
+kui-types = { workspace = true, features = ["wgpu"] }
 winit.workspace = true
 wgpu.workspace = true
 tokio.workspace = true
