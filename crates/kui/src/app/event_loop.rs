@@ -490,6 +490,9 @@ impl AppHandler {
         // when the system reports the window visible (`handle_occluded`).
         self.spawn_window_task(task, id);
         window.set_visible(true);
+        #[cfg(feature = "metrics")]
+        crate::metrics::startup::StartupTimeline::global()
+            .stamp(crate::metrics::startup::StartupStage::WindowShown);
         if options.focus_on_open {
             Self::focus_window_with_attention(window.as_ref());
         }
@@ -1537,6 +1540,11 @@ impl AppHandler {
     /// frame its UI thread already built, here on the main thread, so the
     /// present does not wait for the UI thread to take the event.
     fn handle_occluded(&self, id: WindowId, occluded: bool) {
+        #[cfg(feature = "metrics")]
+        if !occluded {
+            crate::metrics::startup::StartupTimeline::global()
+                .stamp(crate::metrics::startup::StartupStage::WindowVisible);
+        }
         if let Some(entry) = self.windows.get(id) {
             if !occluded && let Some(first_present) = &entry.first_present {
                 first_present.window_visible();
