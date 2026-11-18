@@ -8,7 +8,9 @@ use crate::component::traits::{
     Element, EventContext, EventHandler, EventOutcome, InputEvent, Lifecycle, View,
 };
 use crate::interaction::ElementId;
-use crate::layout::{Axis, BoxConstraints, EdgeInsets, Point, Rect, Size, Transform2D};
+use crate::layout::{
+    Axis, BoxConstraints, CheckLocalBounds as _, EdgeInsets, Point, Rect, Size, Transform2D,
+};
 use crate::lifecycle::LifecycleContext;
 #[cfg(test)]
 use crate::metrics::{LayoutCacheMissReason, LayoutCacheMissReasons};

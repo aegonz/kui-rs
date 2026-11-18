@@ -13,7 +13,7 @@ use crate::component::traits::{
     RebuildOutcome,
 };
 use crate::interaction::ElementId;
-use crate::layout::{BoxConstraints, Rect, Size, Transform2D};
+use crate::layout::{BoxConstraints, CheckLocalBounds as _, Rect, Size, Transform2D};
 use crate::metrics;
 use crate::reconciler::Reconciler;
 use crate::render::RenderContext;

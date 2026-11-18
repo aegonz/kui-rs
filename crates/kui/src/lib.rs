@@ -218,8 +218,8 @@ pub mod element_prelude {
     pub use crate::input::{CursorStyle, MouseButton};
     pub use crate::interaction::{ElementId, FocusBehavior, FocusRestorePolicy};
     pub use crate::layout::{
-        Align, Align2, Axis, CornerRadii, EdgeInsets, Flexibility, Point, Rect, Size,
-        SizeConstraint, Transform2D,
+        Align, Align2, Axis, CheckLocalBounds, CornerRadii, EdgeInsets, Flexibility, Point, Rect,
+        Size, SizeConstraint, Transform2D,
     };
     pub use crate::lifecycle::MountContext;
     pub use crate::reactive::{DirtyRegistry, ReactiveContext, ReactiveValue};
@@ -276,9 +276,9 @@ pub mod component_author {
         ElementId, FocusBehavior, FocusIndicatorPolicy, FocusRestorePolicy,
     };
     pub use crate::layout::{
-        Align, Align2, AlignContent, AlignItems, Axis, CornerRadii, EdgeInsets, FlexDirection,
-        FlexItemStyle, FlexWrap, Flexibility, GuideValue, HorizontalAlignment, JustifyContent,
-        Length, Point, Rect, Size, VerticalAlignment,
+        Align, Align2, AlignContent, AlignItems, Axis, CheckLocalBounds, CornerRadii, EdgeInsets,
+        FlexDirection, FlexItemStyle, FlexWrap, Flexibility, GuideValue, HorizontalAlignment,
+        JustifyContent, Length, Point, Rect, Size, VerticalAlignment,
     };
     pub use crate::lifecycle::{
         CancellableTask, CancellationToken, MountContext, RuntimeContext, TaskGroup, TaskHandle,

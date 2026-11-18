@@ -548,7 +548,7 @@ impl Harness {
     /// Layout containers (`Stack`, `Padding`, `SafeAreaInset`, etc.) report
     /// via the sink whenever a child's local origin sits outside the
     /// viewport-sensitive heuristic checked by
-    /// [`kui::layout::Rect::check_local_bounds`]. This is a *report*, not
+    /// [`kui::layout::CheckLocalBounds::check_local_bounds`]. This is a *report*, not
     /// an error — small viewports with natural-width children legitimately
     /// produce overflow shapes. Tests use this accessor to assert overflow
     /// happens (or does not) at a given viewport size.

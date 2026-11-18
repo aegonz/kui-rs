@@ -39,7 +39,7 @@ mod stroke;
 pub use focus_ring::FocusRingStyle;
 pub use kui_text::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};
 pub use kui_types::Color;
-pub(crate) use kui_types::internal::srgb_to_linear;
+pub(crate) use kui_types::srgb_to_linear;
 pub use paint::{GradientStop, Paint, RadialSize, ResolvedRadii, UnitPoint};
 pub use shadow::Shadow;
 pub use stroke::{DashPattern, LineCap, LineJoin, LineStyle, Stroke};
