@@ -473,6 +473,20 @@ fn measure(
     })
 }
 
+/// The window's display depth, or why it is absent: off macOS the driver
+/// has no drawable readings; on macOS, none arrived, or too few frames
+/// carried one (`exact_frames`) for the depth.
+fn display_depth_metric(depth: Option<i64>, exact_frames: u64) -> Metric<i64> {
+    let reason = if !cfg!(target_os = "macos") {
+        NotCapturedReason::DriverLacksMeasurement
+    } else if exact_frames == 0 {
+        NotCapturedReason::NoDrawableReadings
+    } else {
+        NotCapturedReason::TooFewDrawableReadings
+    };
+    Metric::from_option(depth, reason)
+}
+
 /// The readings that joined no frame between two readings of a window's
 /// cumulative counters.
 const fn presented_since(
@@ -1119,6 +1133,11 @@ fn build_report(
             alloc_bytes: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
         }]
     };
+    let exact_frames = outcome
+        .primary
+        .input
+        .presented_source
+        .drawable_presented_time;
     let extras = WindowedExtras {
         latency_profile: ProfileName::from(config.profile),
         declared_refresh_hz: config.expect_move_to.unwrap_or(config.refresh_hz),
@@ -1132,10 +1151,7 @@ fn build_report(
         park_threshold_ms: millis(PARK_THRESHOLD),
         feed_publishes: publishes.len() as u64,
         sampler_missed_submissions: outcome.missed_submissions,
-        display_depth: Metric::from_option(
-            outcome.display_depth,
-            NotCapturedReason::DriverLacksMeasurement,
-        ),
+        display_depth: display_depth_metric(outcome.display_depth, exact_frames),
         presented_readings: outcome.presented_readings,
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
@@ -1992,14 +2008,26 @@ mod tests {
         );
     }
 
+    /// A primary window's section: one presented frame, with its
+    /// drawable's exact time, as a valid windowed run needs.
     fn empty_section() -> FrameTimingsSection {
+        use kui_frame::timings::{DrawableReading, FrameOutcome, FrameStage, FrameTimings};
+
         let hub = Arc::new(WindowTimings::new(
             WindowSessionId::next(),
             Duration::from_millis(1),
             8,
         ));
         let now = Instant::now();
-        WindowTimingsReader::start(hub, now).finish(now)
+        let reader = WindowTimingsReader::start(Arc::clone(&hub), now);
+        let mut record = FrameTimings::new(1);
+        record.set_stamp(FrameStage::PresentCalled, now);
+        record.set_presented_lower_bound();
+        record.outcome = FrameOutcome::Submitted;
+        hub.commit_frame(record);
+        hub.ring()
+            .amend_presented(1, DrawableReading::Presented(stamp_ns(now)));
+        reader.finish(now)
     }
 
     fn outcome(interval_ns: RangeInclusive<u64>) -> DriverOutcome {
@@ -2056,7 +2084,8 @@ mod tests {
             panic!("a T3 report carries its windowed extras");
         };
         assert_eq!(extras.feed_publishes, 5);
-        assert_eq!(extras.presented_per_s_milli, 0);
+        // The section's one presented frame, over one second.
+        assert_eq!(extras.presented_per_s_milli, 1_000);
     }
 
     #[test]
@@ -2112,7 +2141,24 @@ mod tests {
         };
         assert_eq!(
             extras.display_depth,
-            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+            Metric::NotCaptured(NotCapturedReason::TooFewDrawableReadings),
+            "one exact frame is too few for a depth"
+        );
+    }
+
+    /// A missing depth names its cause: no reading at all is not a driver
+    /// without readings.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_missing_display_depth_says_whether_any_reading_came() {
+        assert_eq!(display_depth_metric(Some(2), 40), Metric::Measured(2));
+        assert_eq!(
+            display_depth_metric(None, 0),
+            Metric::NotCaptured(NotCapturedReason::NoDrawableReadings)
+        );
+        assert_eq!(
+            display_depth_metric(None, 3),
+            Metric::NotCaptured(NotCapturedReason::TooFewDrawableReadings)
         );
     }
 
