@@ -562,10 +562,13 @@ impl Default for FrameMailbox {
 ///
 /// The input frame N consumed is first shown by N+1, the frame that
 /// displaced it, so N+1's input latency must start at N's input. The
-/// survivor's oldest becomes the earliest non-zero oldest, and the counts
-/// add, saturating. Newest, newest-received and newest-dequeued stay the
-/// survivor's own unless it consumed no input, in which case it takes the
-/// displaced frame's.
+/// survivor's oldest becomes the earliest non-zero oldest, with that
+/// input's receipt, and the counts add, saturating. The newest and what
+/// rides with it (receipt, dequeue, OS-time cause) stay the survivor's own
+/// unless it consumed no input, in which case it takes the displaced
+/// frame's and is marked as carrying it (`input_newest_carried`). The
+/// survivor counts the displaced frame, and every frame that one had
+/// folded, in `input_folded_frames`.
 ///
 /// The displaced record's input fields are left unchanged. It is committed as
 /// `Overwritten`, and `WindowTimings::commit_frame` feeds only `Submitted`
@@ -585,13 +588,21 @@ pub(super) fn fold_displaced_input(
         survivor.input_newest_ns = displaced.input_newest_ns;
         survivor.input_newest_received_ns = displaced.input_newest_received_ns;
         survivor.input_newest_dequeued_ns = displaced.input_newest_dequeued_ns;
+        survivor.input_newest_os = displaced.input_newest_os;
+        survivor.input_newest_os_ns = displaced.input_newest_os_ns;
+        survivor.input_newest_carried = true;
     }
-    survivor.input_oldest_ns = match (survivor.input_oldest_ns, displaced.input_oldest_ns) {
-        (0, theirs) => theirs,
-        (ours, 0) => ours,
-        (ours, theirs) => ours.min(theirs),
-    };
+    let theirs_older = survivor.input_oldest_ns == 0
+        || (displaced.input_oldest_ns != 0 && displaced.input_oldest_ns < survivor.input_oldest_ns);
+    if theirs_older {
+        survivor.input_oldest_ns = displaced.input_oldest_ns;
+        survivor.input_oldest_received_ns = displaced.input_oldest_received_ns;
+    }
     survivor.input_count = survivor.input_count.saturating_add(displaced.input_count);
+    survivor.input_folded_frames = survivor
+        .input_folded_frames
+        .saturating_add(displaced.input_folded_frames)
+        .saturating_add(1);
 }
 
 #[cfg(test)]
@@ -1090,6 +1101,30 @@ mod tests {
         assert_eq!(survivor.input_oldest_ns, stamp_us(1_000));
         assert_eq!(survivor.input_newest_ns, stamp_us(5_000));
         assert_eq!(survivor.input_newest_dequeued_ns, stamp_us(5_300));
+    }
+
+    /// A report must tell a survivor answering its own input from one that
+    /// only carries a displaced frame's, and count the frames folded.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_fold_marks_carried_input_counts_the_folded_frames_and_keeps_the_oldest_receipt() {
+        let mailbox = FrameMailbox::new();
+        let mut first = snapshot_with_input(1, &[(1_000, 1_100), (2_000, 2_100)]);
+        first.timings.input_oldest_received_ns = stamp_us(1_050);
+        publish(&mailbox, first);
+        publish(&mailbox, snapshot_with_input(2, &[]));
+        publish(&mailbox, snapshot_with_input(3, &[]));
+        let carried = mailbox.take_latest().expect("frame 3 survives").timings;
+        assert!(carried.input_newest_carried, "no input of its own");
+        assert_eq!(carried.input_folded_frames, 2, "frames 1 and 2");
+        assert_eq!(carried.input_oldest_received_ns, stamp_us(1_050));
+
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot_with_input(4, &[(1_000, 1_100)]));
+        publish(&mailbox, snapshot_with_input(5, &[(5_000, 5_300)]));
+        let own = mailbox.take_latest().expect("frame 5 survives").timings;
+        assert!(!own.input_newest_carried, "its newest is its own");
+        assert_eq!(own.input_folded_frames, 1);
     }
 
     #[test]

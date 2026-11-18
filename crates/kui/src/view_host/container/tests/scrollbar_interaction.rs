@@ -156,11 +156,7 @@ fn wheel_scroll_at(x: f64, y: f64, px: f32, py: f32, instant: Instant) -> Pointe
         delta: ScrollDelta::Pixels { x, y },
         x: px,
         y: py,
-        timestamp: EventTimestamp {
-            instant,
-            received: instant,
-            tick: 0,
-        },
+        timestamp: EventTimestamp::new(instant, instant, 0),
     }
 }
 
@@ -169,11 +165,7 @@ fn flick_mounted_scroll_view(container: &mut ViewContainer, x: f32, y: f32) {
     container.handle_pointer_gesture_input(PointerGestureEvent::PanZoomStart {
         x,
         y,
-        timestamp: EventTimestamp {
-            instant: start,
-            received: start,
-            tick: 0,
-        },
+        timestamp: EventTimestamp::new(start, start, 0),
     });
     for i in 0..5_u64 {
         container.handle_pointer_gesture_input(PointerGestureEvent::PanZoomUpdate {
@@ -181,21 +173,21 @@ fn flick_mounted_scroll_view(container: &mut ViewContainer, x: f32, y: f32) {
             scale_delta: 0.0,
             x,
             y,
-            timestamp: EventTimestamp {
-                instant: start + Duration::from_millis(i * 16),
-                received: start + Duration::from_millis(i * 16),
-                tick: i,
-            },
+            timestamp: EventTimestamp::new(
+                start + Duration::from_millis(i * 16),
+                start + Duration::from_millis(i * 16),
+                i,
+            ),
         });
     }
     container.handle_pointer_gesture_input(PointerGestureEvent::PanZoomEnd {
         x,
         y,
-        timestamp: EventTimestamp {
-            instant: start + Duration::from_millis(80),
-            received: start + Duration::from_millis(80),
-            tick: 80,
-        },
+        timestamp: EventTimestamp::new(
+            start + Duration::from_millis(80),
+            start + Duration::from_millis(80),
+            80,
+        ),
     });
     assert!(
         mounted_scroll_view(container).is_momentum_active(),
@@ -786,11 +778,7 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
     let _ = container.handle_pointer_gesture_input(PointerGestureEvent::PanZoomStart {
         x: 50.0,
         y: 50.0,
-        timestamp: EventTimestamp {
-            instant: start,
-            received: start,
-            tick: 100,
-        },
+        timestamp: EventTimestamp::new(start, start, 100),
     });
     assert!(
         container
@@ -799,11 +787,11 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
                 scale_delta: 0.0,
                 x: 50.0,
                 y: 50.0,
-                timestamp: EventTimestamp {
-                    instant: start + Duration::from_millis(16),
-                    received: start + Duration::from_millis(16),
-                    tick: 101,
-                },
+                timestamp: EventTimestamp::new(
+                    start + Duration::from_millis(16),
+                    start + Duration::from_millis(16),
+                    101
+                ),
             })
             .is_handled(),
     );
@@ -817,11 +805,11 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
         Some(Point::new(0.0, 50.0)),
     );
 
-    let press_timestamp = EventTimestamp {
-        instant: start + Duration::from_millis(32),
-        received: start + Duration::from_millis(32),
-        tick: 102,
-    };
+    let press_timestamp = EventTimestamp::new(
+        start + Duration::from_millis(32),
+        start + Duration::from_millis(32),
+        102,
+    );
     let outcome = container.handle_input_outcome(InputEvent::MouseButton {
         button: MouseButton::Left,
         pressed: true,
@@ -865,11 +853,11 @@ fn exclusive_thumb_promotion_cancels_full_latched_pan_path_before_drag() {
         Some(Axis::Vertical),
     );
     let blur_outcome = container.handle_input_outcome(InputEvent::WindowFocusLost {
-        timestamp: EventTimestamp {
-            instant: start + Duration::from_millis(48),
-            received: start + Duration::from_millis(48),
-            tick: 103,
-        },
+        timestamp: EventTimestamp::new(
+            start + Duration::from_millis(48),
+            start + Duration::from_millis(48),
+            103,
+        ),
     });
     assert!(blur_outcome.is_handled());
     container.layout();

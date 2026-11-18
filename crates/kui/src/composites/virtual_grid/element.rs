@@ -4471,11 +4471,7 @@ mod tests {
             delta: crate::input::ScrollDelta::Lines { x: 0.0, y: lines_y },
             x: 25.0,
             y: 30.0,
-            timestamp: crate::component::EventTimestamp {
-                instant: now,
-                received: now,
-                tick: 0,
-            },
+            timestamp: crate::component::EventTimestamp::new(now, now, 0),
         };
         EventHandler::on_pointer_signal(element, &event, Rect::from_xywh(0.0, 0.0, 50.0, 60.0))
     }
@@ -5102,11 +5098,7 @@ mod tests {
             scale_delta: 0.0,
             x: 10.0,
             y: 10.0,
-            timestamp: crate::component::EventTimestamp {
-                instant: now,
-                received: now,
-                tick: 1,
-            },
+            timestamp: crate::component::EventTimestamp::new(now, now, 1),
         };
         assert!(
             EventHandler::on_pointer_gesture(

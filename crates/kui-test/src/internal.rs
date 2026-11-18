@@ -65,11 +65,7 @@ impl TimestampCursor {
     }
 
     pub(crate) fn next(&mut self) -> EventTimestamp {
-        let ts = EventTimestamp {
-            instant: self.next_instant,
-            received: self.next_instant,
-            tick: self.next_tick,
-        };
+        let ts = EventTimestamp::new(self.next_instant, self.next_instant, self.next_tick);
         self.next_instant += Duration::from_millis(16);
         self.next_tick += 1;
         ts
@@ -80,11 +76,7 @@ impl TimestampCursor {
     /// event time. The tick still counts events; the legacy cursor does not
     /// move.
     pub(crate) fn next_at(&mut self, instant: Instant) -> EventTimestamp {
-        let ts = EventTimestamp {
-            instant,
-            received: instant,
-            tick: self.next_tick,
-        };
+        let ts = EventTimestamp::new(instant, instant, self.next_tick);
         self.next_tick += 1;
         ts
     }

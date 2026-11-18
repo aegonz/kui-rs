@@ -1274,11 +1274,9 @@ fn momentum_enabled_fling_activates_and_settles() {
     // velocity tracker sees coherent 16 ms inter-sample intervals regardless
     // of real wall-clock resolution in the test runner.
     let ts_at = |ms: u64| -> kui::component::EventTimestamp {
-        kui::component::EventTimestamp {
-            instant: base_ts + std::time::Duration::from_millis(ms),
-            received: base_ts + std::time::Duration::from_millis(ms),
-            tick: ms, // monotonic; used for ordering only
-        }
+        let at = base_ts + std::time::Duration::from_millis(ms);
+        // The tick is monotonic; it is used for ordering only.
+        kui::component::EventTimestamp::new(at, at, ms)
     };
 
     // Started lifecycle event at t=0 ms (no motion).
@@ -1398,10 +1396,12 @@ fn momentum_cancel_discards_velocity_without_launching_fling() {
     let cx = VIEWPORT_W / 2.0;
     let cy = VIEWPORT_H / 2.0;
     let base_ts = h.now();
-    let ts_at = |ms: u64| kui::component::EventTimestamp {
-        instant: base_ts + std::time::Duration::from_millis(ms),
-        received: base_ts + std::time::Duration::from_millis(ms),
-        tick: ms,
+    let ts_at = |ms: u64| {
+        kui::component::EventTimestamp::new(
+            base_ts + std::time::Duration::from_millis(ms),
+            base_ts + std::time::Duration::from_millis(ms),
+            ms,
+        )
     };
 
     h.dispatch_pointer_gesture_settle_once(PointerGestureEvent::PanZoomStart {
@@ -1475,11 +1475,11 @@ fn momentum_fling_stops_when_bounded_edge_clamps() {
     let cy = VIEWPORT_H / 2.0;
     let base_ts = h.now();
     let ts_at = |ms: u64| -> kui::component::EventTimestamp {
-        kui::component::EventTimestamp {
-            instant: base_ts + std::time::Duration::from_millis(ms),
-            received: base_ts + std::time::Duration::from_millis(ms),
-            tick: ms,
-        }
+        kui::component::EventTimestamp::new(
+            base_ts + std::time::Duration::from_millis(ms),
+            base_ts + std::time::Duration::from_millis(ms),
+            ms,
+        )
     };
 
     h.dispatch_pointer_gesture_settle_once(PointerGestureEvent::PanZoomStart {

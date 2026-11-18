@@ -425,11 +425,11 @@ impl LatchRig {
 }
 
 fn timestamp_after(base: EventTimestamp, millis: u64) -> EventTimestamp {
-    EventTimestamp {
-        instant: base.instant + Duration::from_millis(millis),
-        received: base.instant + Duration::from_millis(millis),
-        tick: base.tick + millis,
-    }
+    EventTimestamp::new(
+        base.instant + Duration::from_millis(millis),
+        base.instant + Duration::from_millis(millis),
+        base.tick + millis,
+    )
 }
 
 fn wheel_direct(id: u64, event: PointerGestureEvent) -> WheelSequenceEvent {

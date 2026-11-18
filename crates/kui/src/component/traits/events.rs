@@ -22,7 +22,8 @@ use crate::layout::Point;
 /// ```
 ///
 /// Input from the OS uses [`Self::from_os`] with the OS event time and the
-/// receive time; `now` is the receive time for both.
+/// receive time; `now` is the receive time for both. [`Self::new`] takes
+/// all three, for input made with chosen times.
 #[derive(Debug, Clone, Copy)]
 pub struct EventTimestamp {
     /// When the input happened, for latency measurement: the OS event time
@@ -44,6 +45,43 @@ pub struct EventTimestamp {
     /// This is serializable and strictly increasing within a process.
     /// Use for event ordering and deterministic replay.
     pub tick: u64,
+
+    /// What the host knew of the OS event time, for frame records
+    /// (`metrics`; zero-sized without it).
+    os: OsStamp,
+}
+
+/// What the host's event clock knew of an input's OS event time.
+///
+/// Only frame records read it, so without `metrics` it is zero-sized and
+/// the clock fills nothing in.
+#[cfg(feature = "metrics")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OsStamp {
+    /// Why the event time is, or is not, the OS time.
+    pub(crate) cause: kui_frame::timings::OsEventTime,
+    /// The converted OS time the clock had but did not use.
+    pub(crate) unused: Option<Instant>,
+}
+
+#[cfg(feature = "metrics")]
+impl OsStamp {
+    /// No OS time known yet: the stamp of input that carries none.
+    pub(crate) const NONE: Self = Self {
+        cause: kui_frame::timings::OsEventTime::Injected,
+        unused: None,
+    };
+}
+
+/// Zero-sized without `metrics`: nothing reads it.
+#[cfg(not(feature = "metrics"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OsStamp;
+
+#[cfg(not(feature = "metrics"))]
+impl OsStamp {
+    /// Nothing to know without `metrics`.
+    pub(crate) const NONE: Self = Self;
 }
 
 /// The next event tick: unique and increasing within the process.
@@ -72,6 +110,20 @@ impl EventTimestamp {
             instant: now,
             received: now,
             tick: next_tick(),
+            os: OsStamp::NONE,
+        }
+    }
+
+    /// A timestamp with the given times and tick, for input made with
+    /// chosen times (tests, replay, an injector that stamps before it
+    /// sends). It carries no OS event, as [`Self::now`]'s does not.
+    #[inline]
+    pub fn new(instant: Instant, received: Instant, tick: u64) -> Self {
+        Self {
+            instant,
+            received,
+            tick,
+            os: OsStamp::NONE,
         }
     }
 
@@ -93,7 +145,23 @@ impl EventTimestamp {
             instant,
             received,
             tick: next_tick(),
+            os: OsStamp::NONE,
         }
+    }
+
+    /// The same timestamp with what the event clock knew of the OS time.
+    #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn with_os_stamp(mut self, os: OsStamp) -> Self {
+        self.os = os;
+        self
+    }
+
+    /// What the event clock knew of the OS time (`metrics`).
+    #[cfg(feature = "metrics")]
+    #[inline]
+    pub(crate) const fn os_stamp(&self) -> OsStamp {
+        self.os
     }
 
     /// Duration since an earlier timestamp.

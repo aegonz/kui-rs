@@ -847,11 +847,7 @@ impl ScriptedLoop for Windowed {
         match action {
             Action::PointerLeft => {
                 let now = self.clock.now();
-                let timestamp = EventTimestamp {
-                    instant: now,
-                    received: now,
-                    tick,
-                };
+                let timestamp = EventTimestamp::new(now, now, tick);
                 self.harness
                     .send(WindowEvent::Input(InputEvent::MouseLeft { timestamp }));
             }
@@ -891,11 +887,7 @@ impl ScriptedLoop for HeadlessRun {
         match action {
             Action::PointerLeft => {
                 let now = frame_loop.now();
-                let timestamp = EventTimestamp {
-                    instant: now,
-                    received: now,
-                    tick,
-                };
+                let timestamp = EventTimestamp::new(now, now, tick);
                 frame_loop.input(InputEvent::MouseLeft { timestamp });
             }
             Action::RequestPaint => frame_loop.binding().request_frame(Lane::Paint),

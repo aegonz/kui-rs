@@ -147,23 +147,28 @@ impl EventClock {
     ) -> EventTimestamp {
         // A non-finite time is refused here, before the mapping can give it
         // an instant that passes the age bound.
-        let os_at = os
+        let mapped = os
             .filter(|event| {
                 kind.accepts(event.ns_event_type)
                     && event.timestamp_s.is_finite()
                     && event.timestamp_s > 0.0
             })
-            .map(|event| to_instant(event.timestamp_s))
-            .filter(|at| {
-                *at <= received && received.saturating_duration_since(*at) <= MAX_OS_EVENT_AGE
-            });
+            .map(|event| to_instant(event.timestamp_s));
+        let os_at = mapped.filter(|at| {
+            *at <= received && received.saturating_duration_since(*at) <= MAX_OS_EVENT_AGE
+        });
         crate::metrics::note_input_stamp(os_at.is_some());
         let at = os_at.unwrap_or(received);
         // Never before the previous stamp: event order and time order agree.
         let at = self.last.map_or(at, |last| at.max(last));
         self.last = Some(at);
         // The receipt rides along: the frame scheduler schedules on it.
-        EventTimestamp::from_os(at, received)
+        let stamp = EventTimestamp::from_os(at, received);
+        // Frame records keep why the time is or is not the OS time; what
+        // the framework schedules and measures on stays `at`.
+        #[cfg(feature = "metrics")]
+        let stamp = stamp.with_os_stamp(os_stamp(mapped, os_at.is_some(), received));
+        stamp
     }
 
     #[cfg(target_os = "macos")]
@@ -177,6 +182,40 @@ impl EventClock {
                 clock
             }
         }
+    }
+}
+
+/// What a frame record keeps of the OS time the clock had: `mapped` is the
+/// converted time of an event that can back the input, `trusted` whether
+/// the clock used it.
+#[cfg(feature = "metrics")]
+fn os_stamp(
+    mapped: Option<Instant>,
+    trusted: bool,
+    received: Instant,
+) -> crate::component::OsStamp {
+    use kui_frame::timings::{MAX_OS_FUTURE_SKEW, OsEventTime};
+
+    let Some(at) = mapped else {
+        return crate::component::OsStamp {
+            cause: OsEventTime::Unmatched,
+            unused: None,
+        };
+    };
+    let cause = if trusted {
+        OsEventTime::Os
+    } else if at > received {
+        if at.duration_since(received) <= MAX_OS_FUTURE_SKEW {
+            OsEventTime::FutureSkew
+        } else {
+            OsEventTime::Rejected
+        }
+    } else {
+        OsEventTime::Stale
+    };
+    crate::component::OsStamp {
+        cause,
+        unused: (!trusted).then_some(at),
     }
 }
 
@@ -254,6 +293,44 @@ mod tests {
                 .stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| os_at);
         assert_eq!(stamp.instant, os_at);
         assert_eq!(stamp.received, received, "the receipt rides along");
+    }
+
+    /// A frame record learns why an event time is not the OS time, and the
+    /// OS time the clock did not use; what the framework gets is unchanged.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn the_stamp_keeps_why_the_os_time_was_not_used() {
+        use kui_frame::timings::OsEventTime;
+
+        let _os = counting_os_stamps();
+        let received = receipt();
+        let stamp_at = |os_at: Instant| {
+            EventClock::new()
+                .stamp_with(OsInputKind::Pointer, Some(moved(10.0)), received, |_| os_at)
+        };
+        let trusted = stamp_at(received - Duration::from_millis(2));
+        assert_eq!(trusted.os_stamp().cause, OsEventTime::Os);
+        assert_eq!(trusted.os_stamp().unused, None);
+        let skewed_at = received + Duration::from_micros(400);
+        let skewed = stamp_at(skewed_at);
+        assert_eq!(skewed.instant, received, "the framework gets the receipt");
+        assert_eq!(skewed.os_stamp().cause, OsEventTime::FutureSkew);
+        assert_eq!(skewed.os_stamp().unused, Some(skewed_at));
+        let future = stamp_at(received + Duration::from_millis(3));
+        assert_eq!(future.instant, received);
+        assert_eq!(future.os_stamp().cause, OsEventTime::Rejected);
+        let stale_at = received - MAX_OS_EVENT_AGE - Duration::from_millis(40);
+        let stale = stamp_at(stale_at);
+        assert_eq!(stale.instant, received, "behaviour keeps the receipt");
+        assert_eq!(stale.os_stamp().cause, OsEventTime::Stale);
+        assert_eq!(stale.os_stamp().unused, Some(stale_at), "the age is kept");
+        let unmatched =
+            EventClock::new().stamp_with(OsInputKind::Pointer, None, received, |_| received);
+        assert_eq!(unmatched.os_stamp().cause, OsEventTime::Unmatched);
+        assert_eq!(
+            EventTimestamp::now().os_stamp().cause,
+            OsEventTime::Injected
+        );
     }
 
     #[test]

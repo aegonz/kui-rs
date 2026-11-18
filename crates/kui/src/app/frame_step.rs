@@ -26,6 +26,7 @@ use kui_frame::{
 };
 use winit::window::CursorGrabMode;
 
+use crate::component::EventTimestamp;
 use crate::damage::FullDamageReason;
 use crate::event::wake_queue::HostSendError;
 use crate::event::{AppCommand, AppCommandTx, WindowGeometry};
@@ -387,6 +388,13 @@ impl FrameStep {
     #[allow(clippy::too_many_lines)]
     pub fn run(&mut self, produce: &Produce, now: Instant) -> StepOutcome {
         profiling::scope!("kui::frame_step");
+        // The step's start on its record, after the iteration's event batch
+        // was dispatched: `now` is the loop-top read before the batch, and
+        // no clock is read between the batch and here, so this is the one
+        // read a report needs to tell event dispatch from the step's work.
+        // It exists only where frames are recorded (`metrics`).
+        #[cfg(feature = "metrics")]
+        let step_start = Instant::now();
         let info = &produce.info;
         // One writer: `FrameScheduler::produce` sets `info.now` from the
         // sample it stepped with, which is this `now`.
@@ -495,6 +503,7 @@ impl FrameStep {
             info,
             UiStageInstants {
                 produce_start: now,
+                step_start,
                 rebuilt: after_rebuild,
                 laid_out: after_layout,
                 recorded: after_render,
@@ -603,27 +612,22 @@ impl FrameStep {
         self.has_pending_marks() || self.container.accessibility_continuation_pending()
     }
 
-    /// Redraw-requesting input with event time `at` (the OS event time, or
-    /// the receive time when the host had none), which the host's main
-    /// thread `received` (the time the scheduler reads), was dequeued at
+    /// Redraw-requesting input stamped `timestamp` (its event time: the OS
+    /// event time, or the receive time when the host had none; and the
+    /// main thread's receipt, which the scheduler reads), dequeued at
     /// `now`. The next frame must render, and with `metrics` it rides that
-    /// frame's input-latency record, measured from `at`, with its receipt
-    /// beside it. Input taken while the window is occluded is not recorded:
-    /// nothing presents it. The window task notes the link-slot demand.
-    pub(crate) fn note_input(
-        &mut self,
-        at: Instant,
-        received: Instant,
-        now: Instant,
-        occluded: bool,
-    ) {
+    /// frame's input-latency record, measured from the event time, with its
+    /// receipt and what the host knew of its OS time beside it. Input taken
+    /// while the window is occluded is not recorded: nothing presents it.
+    /// The window task notes the link-slot demand.
+    pub(crate) fn note_input(&mut self, timestamp: EventTimestamp, now: Instant, occluded: bool) {
         self.input_consumed = true;
         #[cfg(feature = "metrics")]
         if !occluded {
-            self.pending_input.note_received(at, received, now);
+            self.pending_input.note_timestamp(timestamp, now);
         }
         #[cfg(not(feature = "metrics"))]
-        let _ = (at, received, now, occluded);
+        let _ = (timestamp, now, occluded);
     }
 
     /// Update the scale factor for the window.
@@ -1278,6 +1282,8 @@ fn report_native_period(
 #[derive(Clone, Copy)]
 struct UiStageInstants {
     produce_start: Instant,
+    /// `FrameStep::run` entry, after the iteration's event batch.
+    step_start: Instant,
     rebuilt: Instant,
     laid_out: Instant,
     recorded: Instant,
@@ -1299,6 +1305,7 @@ fn ui_frame_timings(
     record.slot_index = info.slot.0;
     record.set_link(info.begin, info.target, info.native_period);
     record.set_stamp(FrameStage::ProduceStart, ui.produce_start);
+    record.step_start_ns = kui_frame::timings::stamp_ns(ui.step_start);
     record.set_stamp(FrameStage::Rebuilt, ui.rebuilt);
     record.set_stamp(FrameStage::LaidOut, ui.laid_out);
     // FW1': accessibility is built after publish; the stage keeps its slot.
@@ -1666,7 +1673,7 @@ mod tests {
         // Input with a forced full redraw, and nothing to reconcile.
         let mut produce = first;
         let begin = next(&mut produce, FrameKind::Input);
-        step.note_input(begin, begin, false);
+        step.note_input(EventTimestamp::new(begin, begin, 0), begin, false);
         step.stage_full_damage(FullDamageReason::Input);
         step.request(Lane::Paint);
         step.run(&produce, begin);
@@ -2360,6 +2367,7 @@ mod tests {
         input.note(at(100), at(150));
         let ui = UiStageInstants {
             produce_start: at(200),
+            step_start: at(230),
             rebuilt: at(260),
             laid_out: at(300),
             recorded: at(400),
@@ -2373,6 +2381,11 @@ mod tests {
         assert_eq!(
             record.stamp(FrameStage::ProduceStart),
             Some(stamp_ns(at(200)))
+        );
+        assert_eq!(
+            record.step_start_ns,
+            stamp_ns(at(230)),
+            "the step's own start, after the event batch"
         );
         assert_eq!(record.stamp(FrameStage::Rebuilt), Some(stamp_ns(at(260))));
         assert_eq!(record.stamp(FrameStage::LaidOut), Some(stamp_ns(at(300))));

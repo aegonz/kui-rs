@@ -925,12 +925,7 @@ impl HeadlessLoop {
             pointer,
         });
         if needs_frame(outcome) {
-            self.step.note_input(
-                timestamp.instant,
-                timestamp.received,
-                now,
-                self.activity.occluded,
-            );
+            self.step.note_input(timestamp, now, self.activity.occluded);
         }
         self.step.sync_after_input();
         self.woken = true;
@@ -1009,11 +1004,7 @@ mod tests {
             pointer: true,
         });
         frame_loop.input(InputEvent::MouseLeft {
-            timestamp: EventTimestamp {
-                instant: at,
-                received,
-                tick: 0,
-            },
+            timestamp: EventTimestamp::new(at, received, 0),
         });
         let scheduled = format!("{:?}", frame_loop.scheduler);
         assert_eq!(scheduled, format!("{by_receipt:?}"));
@@ -1056,11 +1047,7 @@ mod tests {
                 pointer: true,
             });
             frame_loop.note_input(
-                EventTimestamp {
-                    instant: at,
-                    received,
-                    tick: 0,
-                },
+                EventTimestamp::new(at, received, 0),
                 true,
                 &EventOutcome::redraw(),
             );
@@ -1089,7 +1076,9 @@ mod tests {
             // An input that asked for a frame, consumed while the window
             // shows.
             let now = frame_loop.now();
-            frame_loop.step.note_input(now, now, now, false);
+            frame_loop
+                .step
+                .note_input(EventTimestamp::new(now, now, 0), now, false);
             assert!(!frame_loop.step.pending_input.is_empty());
             let shown = frame_loop.activity();
             frame_loop.set_activity(ActivityState {
