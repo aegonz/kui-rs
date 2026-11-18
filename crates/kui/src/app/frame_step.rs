@@ -2461,11 +2461,12 @@ mod host_call_tests {
     /// A click that focuses a text field hands the host IME-allowed before
     /// the window task reads its next event: the call is in the cell and
     /// the host woken when the click's host sync returns, with no frame in
-    /// between. A host that takes the owed calls before it handles a window
-    /// event (as `AppHandler::window_event` does) so switches IME on before
-    /// it forwards a keystroke that followed the click.
+    /// between. A host drain before its next event (at the start of a
+    /// run-loop turn, or before a window event, as `AppHandler` does) so
+    /// takes the click's IME state. A key that winit has already routed in
+    /// the turn the click's wake arrived in is not covered.
     #[test]
-    fn ime_allowed_arrives_before_a_keystroke_that_follows_a_click() {
+    fn a_drain_before_the_next_event_takes_the_click_s_ime_state() {
         let (cell, sink) = HostCallCell::counting(WindowId::next());
         let mut rig = Rig::new(text_field, Arc::clone(&cell));
         assert_eq!(cell.take().ime_allowed, Some(false), "IME starts off");
@@ -2477,15 +2478,14 @@ mod host_call_tests {
         rig.input(click(50.0, 20.0));
         assert_eq!(sink.wakes(), wakes + 1, "the click woke the host");
 
-        // The host's next window event is the keystroke: it makes the owed
-        // calls first.
+        // The host drains before it handles its next event.
         let before_the_key = cell
             .take_if_queued()
             .expect("the click's calls are owed before any frame runs");
         assert_eq!(
             before_the_key.ime_allowed,
             Some(true),
-            "IME is on before the keystroke is forwarded: {before_the_key:?}"
+            "the drain carries IME on: {before_the_key:?}"
         );
         assert!(
             cell.take().is_empty(),

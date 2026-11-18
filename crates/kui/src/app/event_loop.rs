@@ -43,13 +43,13 @@ pub struct EnvEntry {
 }
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{Ime, WindowEvent as WinitWindowEvent};
+use winit::event::{Ime, StartCause, WindowEvent as WinitWindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
 use super::event_clock::{EventClock, OsInputKind};
-use super::host_calls::{HostCallCell, HostCallSink, make_host_calls};
+use super::host_calls::{HostCallCell, HostCallSink, make_host_calls, make_owed_host_calls};
 use super::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreads};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{WindowTask, WindowTaskConfig};
@@ -1107,6 +1107,19 @@ impl ApplicationHandler<HostWake> for AppHandler {
         }
     }
 
+    /// The start of a run-loop turn, before winit handles the event that
+    /// woke the loop: every window's pending host calls are made now, so
+    /// they are applied before any event of a later turn is handled. The
+    /// wakes for them, delivered at this turn's end, find the cells empty.
+    ///
+    /// Not covered: a key that arrives in the same turn as the click's wake
+    /// can still reach the system before IME is on, so with a Japanese or
+    /// Chinese input method the first key after a click may be typed as a
+    /// raw letter.
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
+        self.drain_host_calls();
+    }
+
     /// A proxy wake: re-arm the latch, then drain (lost-wake safe, H01).
     /// A window's death notice closes that window; the turn's
     /// `about_to_wait` then drops it, since its thread has ended.
@@ -1140,17 +1153,14 @@ impl ApplicationHandler<HostWake> for AppHandler {
             return;
         };
 
-        // Calls the window's UI thread wrote before this event reached the
-        // host are made before it, not at the turn's end when their wake is
-        // delivered: an IME switch made on a click is on before the key
-        // that follows it. One atomic load when the cell is clean.
-        if let Some(entry) = self.windows.get(id)
-            && let Some(calls) = entry.host_calls.take_if_queued()
-        {
-            make_host_calls(calls, entry.window.as_ref(), id);
-        }
-
         if let Some(entry) = self.windows.get_mut(id) {
+            // Calls this window's UI thread has written by now are made
+            // before the event is handled, not at the turn's end when their
+            // wake is delivered. This does not reach a key that arrives in
+            // the same turn as a click's wake: winit decides whether IME
+            // takes a key before it reports it, so that key can still meet
+            // IME off. One atomic load when the cell is clean.
+            make_owed_host_calls([(&*entry.host_calls, entry.window.as_ref())]);
             entry
                 .accessibility_adapter
                 .process_event(entry.window.as_ref(), &event);
@@ -1274,6 +1284,15 @@ impl AppHandler {
         if os_activity_changed(&self.os_activity, read) {
             self.ui_threads.signal_all(WakeReason::EVENT);
         }
+    }
+
+    /// Make every window's owed calls: one atomic load per clean window.
+    fn drain_host_calls(&self) {
+        make_owed_host_calls(
+            self.windows
+                .entries()
+                .map(|entry| (&*entry.host_calls, entry.window.as_ref())),
+        );
     }
 
     /// Make the calls window `id`'s UI thread wrote since the host last

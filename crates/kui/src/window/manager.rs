@@ -189,6 +189,11 @@ impl WindowManager {
         }
     }
 
+    /// Every registered window's entry, in no particular order.
+    pub fn entries(&self) -> impl Iterator<Item = &WindowEntry> {
+        self.windows.values()
+    }
+
     /// Returns `true` if there are no windows registered.
     pub fn is_empty(&self) -> bool {
         self.windows.is_empty()
