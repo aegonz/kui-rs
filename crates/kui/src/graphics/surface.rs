@@ -46,7 +46,23 @@ pub const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-const CLEAR_STYLE_COLOR: Color = Color::rgb(30, 30, 46);
+/// A window's background when its options name none
+/// (`WindowOptions::background`): the sRGB colour of [`CLEAR_COLOR`].
+pub(crate) const CLEAR_STYLE_COLOR: Color = Color::rgb(30, 30, 46);
+
+/// The clear colour of a window whose background is `background`, in the
+/// linear light a render pass clears in (the GPU encodes it to sRGB when it
+/// writes an sRGB surface). Alpha is not premultiplied.
+fn linear_clear_color(background: Color) -> wgpu::Color {
+    let [r, g, b, a] = background.to_f32();
+    let linear = |channel: f32| f64::from(crate::style::srgb_to_linear(channel));
+    wgpu::Color {
+        r: linear(r),
+        g: linear(g),
+        b: linear(b),
+        a: f64::from(a),
+    }
+}
 
 /// Result of attempting to render and submit one surface frame for present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,6 +506,7 @@ impl PresentPolicy {
 ///     &graphics_context,
 ///     window.clone(),
 ///     LatencyProfile::default(),
+///     background,
 /// );
 ///
 /// // Handle resize (called from WindowEvent::Resized handler)
@@ -569,6 +586,13 @@ pub struct WindowSurface {
 
     /// The GPU-completion sentinels of this surface's frames (G-time).
     gpu_completion: GpuCompletion,
+
+    /// The window's background (`WindowOptions::background`): the colour
+    /// of the Metal layer, and of every clear and damage clear.
+    background: Color,
+
+    /// `background` in linear light, for the render passes that clear.
+    clear_color: wgpu::Color,
 }
 
 /// Primitive stream for one frame in either ownership mode (audit
@@ -672,8 +696,14 @@ impl RetainedRenderScratch {
         }
     }
 
-    /// Prepare sparse damage buffers while retaining existing capacity.
-    pub fn prepare_sparse_damage(&mut self, damage: &DamageRegion, scale_factor: f32) {
+    /// Prepare sparse damage buffers while retaining existing capacity. The
+    /// damage clears paint the window's `background`.
+    pub fn prepare_sparse_damage(
+        &mut self,
+        damage: &DamageRegion,
+        scale_factor: f32,
+        background: Color,
+    ) {
         self.physical_damage.clear();
         self.clear_primitives.clear();
         self.scoped_primitives.clear();
@@ -685,8 +715,12 @@ impl RetainedRenderScratch {
                 .iter()
                 .map(|rect| logical_to_physical_damage(*rect, scale_factor)),
         );
-        self.clear_primitives
-            .extend(damage.rects().iter().copied().map(clear_damage_primitive));
+        self.clear_primitives.extend(
+            damage
+                .rects()
+                .iter()
+                .map(|rect| clear_damage_primitive(*rect, background)),
+        );
     }
 
     /// Physical damage rects prepared by the last sparse damage pass.
@@ -789,12 +823,14 @@ impl WindowSurface {
     ///     &context,
     ///     window,
     ///     LatencyProfile::default(),
+    ///     background,
     /// );
     /// ```
     pub fn new(
         context: &GraphicsContext,
         window: Arc<Window>,
         latency_profile: LatencyProfile,
+        background: Color,
     ) -> Self {
         let low_latency = latency_profile.low_latency_present_mode();
         let size = window.inner_size();
@@ -900,6 +936,19 @@ impl WindowSurface {
 
         surface.configure(&context.device, &config);
 
+        // The layer shows the window's background wherever no drawable
+        // covers it: before the first frame, and beside the last frame during
+        // a live resize, which the top-left gravity crops or reveals instead
+        // of stretching.
+        #[cfg(target_os = "macos")]
+        if !(super::metal_layer::set_background_color(&surface, background)
+            && super::metal_layer::set_top_left_gravity(&surface))
+        {
+            tracing::debug!(
+                "the window surface is not Metal; its layer keeps the default background and gravity"
+            );
+        }
+
         // The renderer clones its pipelines out of the device's set: it
         // compiles nothing once the set has built this format.
         let renderer = UnifiedRenderer::with_pipelines(
@@ -925,6 +974,8 @@ impl WindowSurface {
             display_list_replay_scratch: DisplayListReplayScratch::new(),
             retained_render_scratch: RetainedRenderScratch::new(),
             gpu_completion: GpuCompletion::new(&context.queue),
+            background,
+            clear_color: linear_clear_color(background),
         }
     }
 
@@ -1071,7 +1122,7 @@ impl WindowSurface {
     /// This method performs a complete render cycle:
     /// 1. Acquires the next swap chain texture
     /// 2. Creates a command encoder
-    /// 3. Begins a render pass that clears to [`CLEAR_COLOR`]
+    /// 3. Begins a render pass that clears to the window's background
     /// 4. Submits commands to the GPU
     /// 5. Presents the frame to the window
     ///
@@ -1147,7 +1198,7 @@ impl WindowSurface {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        load: wgpu::LoadOp::Clear(self.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1508,7 +1559,7 @@ impl WindowSurface {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        clear_retained_frame(&mut encoder, &view);
+        clear_retained_frame(&mut encoder, &view, self.clear_color);
         let viewport = Size::new(self.config.width as f32, self.config.height as f32);
         self.renderer.render_source(
             &mut encoder,
@@ -1565,7 +1616,7 @@ impl WindowSurface {
         if let Some(damage) = damage
             && !force_full_render
         {
-            scratch.prepare_sparse_damage(damage, scale_factor);
+            scratch.prepare_sparse_damage(damage, scale_factor, self.background);
 
             if boundary_slices.is_empty() {
                 let scoped_source =
@@ -1610,7 +1661,7 @@ impl WindowSurface {
                 );
             }
         } else {
-            clear_retained_frame(&mut encoder, &retained_view);
+            clear_retained_frame(&mut encoder, &retained_view, self.clear_color);
             self.renderer.render_source(
                 &mut encoder,
                 &retained_view,
@@ -1712,14 +1763,18 @@ impl WindowSurface {
     }
 }
 
-fn clear_retained_frame(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+fn clear_retained_frame(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    clear_color: wgpu::Color,
+) {
     let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("retained_frame_clear_pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                load: wgpu::LoadOp::Clear(clear_color),
                 store: wgpu::StoreOp::Store,
             },
             depth_slice: None,
@@ -1731,8 +1786,8 @@ fn clear_retained_frame(encoder: &mut wgpu::CommandEncoder, view: &wgpu::Texture
     });
 }
 
-fn clear_damage_primitive(rect: Rect) -> Primitive {
-    Primitive::filled_rect(rect, CLEAR_STYLE_COLOR)
+fn clear_damage_primitive(rect: Rect, background: Color) -> Primitive {
+    Primitive::filled_rect(rect, background)
 }
 
 fn copy_retained_frame_to_surface(
@@ -1817,6 +1872,30 @@ fn logical_to_physical_damage(rect: Rect, scale_factor: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window's background is sRGB bytes; a render pass clears in linear
+    /// light. Each channel is decoded with the sRGB transfer function, and
+    /// alpha is kept as it is.
+    #[test]
+    fn the_clear_colour_is_the_background_in_linear_light() {
+        let clear = linear_clear_color(Color::rgba(255, 0, 128, 51));
+        let expected = [1.0, 0.0, 0.215_860_5, 0.2];
+        for (channel, (got, want)) in [clear.r, clear.g, clear.b, clear.a]
+            .into_iter()
+            .zip(expected)
+            .enumerate()
+        {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "channel {channel}: {got} != {want}"
+            );
+        }
+        // The default background clears to the colour its damage clears
+        // paint, sRGB (30, 30, 46).
+        let default = linear_clear_color(CLEAR_STYLE_COLOR);
+        assert!((default.r - 0.012_983_031).abs() < 1e-5, "{default:?}");
+        assert!((default.b - 0.027_320_892).abs() < 1e-5, "{default:?}");
+    }
 
     #[test]
     fn select_present_mode_default_prefers_autovsync() {
@@ -2012,16 +2091,15 @@ mod tests {
     }
 
     #[test]
-    fn damage_clear_primitive_uses_framework_background_color() {
-        let Primitive::Rect(rect) = clear_damage_primitive(Rect::from_xywh(1.0, 2.0, 3.0, 4.0))
+    fn damage_clear_primitive_paints_the_window_background() {
+        let background = Color::rgb(250, 240, 230);
+        let Primitive::Rect(rect) =
+            clear_damage_primitive(Rect::from_xywh(1.0, 2.0, 3.0, 4.0), background)
         else {
             panic!("clear primitive should be a rectangle");
         };
         assert_eq!(rect.bounds, Rect::from_xywh(1.0, 2.0, 3.0, 4.0));
-        assert_eq!(
-            rect.fill,
-            Some(crate::style::Paint::Solid(CLEAR_STYLE_COLOR))
-        );
+        assert_eq!(rect.fill, Some(crate::style::Paint::Solid(background)));
     }
 
     /// Audit C-017: the sparse-damage-with-slices path must not re-clone
@@ -2039,7 +2117,7 @@ mod tests {
         damage.mark_rect(Rect::from_xywh(4.0, 8.0, 16.0, 20.0));
         damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
         let mut scratch = RetainedRenderScratch::new();
-        scratch.prepare_sparse_damage(&damage, 2.0);
+        scratch.prepare_sparse_damage(&damage, 2.0, CLEAR_STYLE_COLOR);
         let clear_count = scratch.clear_primitives().len();
         let expected_clears = scratch.clear_primitives().to_vec();
 
@@ -2107,7 +2185,7 @@ mod tests {
         damage.mark_rect(Rect::from_xywh(4.0, 8.0, 16.0, 20.0));
         damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
         let mut scratch = RetainedRenderScratch::new();
-        scratch.prepare_sparse_damage(&damage, 2.0);
+        scratch.prepare_sparse_damage(&damage, 2.0, CLEAR_STYLE_COLOR);
 
         let primitives = vec![
             Primitive::filled_rect(Rect::from_xywh(0.0, 0.0, 10.0, 10.0), Color::BLUE),
@@ -2151,7 +2229,7 @@ mod tests {
         damage.mark_rect(Rect::from_xywh(4.0, 8.0, 16.0, 20.0));
         damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
         let mut scratch = RetainedRenderScratch::new();
-        scratch.prepare_sparse_damage(&damage, 2.0);
+        scratch.prepare_sparse_damage(&damage, 2.0, CLEAR_STYLE_COLOR);
         let shift = scratch.clear_primitives().len();
         assert_eq!(shift, 2);
 
@@ -2193,7 +2271,7 @@ mod tests {
         damage.mark_rect(Rect::from_xywh(32.0, 48.0, 8.0, 12.0));
         let mut scratch = RetainedRenderScratch::new();
 
-        scratch.prepare_sparse_damage(&damage, 2.0);
+        scratch.prepare_sparse_damage(&damage, 2.0, CLEAR_STYLE_COLOR);
         assert_eq!(
             scratch.physical_damage(),
             &[
@@ -2208,7 +2286,7 @@ mod tests {
 
         let mut smaller_damage = DamageRegion::new();
         smaller_damage.mark_rect(Rect::from_xywh(1.0, 2.0, 3.0, 4.0));
-        scratch.prepare_sparse_damage(&smaller_damage, 3.0);
+        scratch.prepare_sparse_damage(&smaller_damage, 3.0, CLEAR_STYLE_COLOR);
 
         assert_eq!(
             scratch.physical_damage(),

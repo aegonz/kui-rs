@@ -341,7 +341,7 @@ impl Color {
 
 /// sRGB electro-optical transfer (gamma-encoded `[0,1]` → linear `[0,1]`).
 #[inline]
-fn srgb_to_linear(c: f32) -> f32 {
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.040_448_237 {
         c / 12.92
     } else {

@@ -39,6 +39,7 @@ mod stroke;
 mod text_style;
 
 pub use color::Color;
+pub(crate) use color::srgb_to_linear;
 pub use focus_ring::FocusRingStyle;
 pub use paint::{GradientStop, Paint, RadialSize, ResolvedRadii, UnitPoint};
 pub use shadow::Shadow;
