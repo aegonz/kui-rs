@@ -9,6 +9,8 @@
 //! `kui-types` may also depend on no other KUI crate, and `kui-records` on
 //! none but `kui-types` (so neither `kui-text` nor any renderer crate), and
 //! not on `naga`, which its layout test uses as a dev-dependency only.
+//! `kui-records` is also held to an allowlist: its direct normal
+//! dependencies are exactly `bytemuck` and `kui-types`.
 //! Dev- and build-dependencies are not followed: they never reach a
 //! consumer's binary.
 
@@ -21,6 +23,9 @@ use serde_json::Value;
 /// The leaf crates this gate guards.
 const LEAVES: &[&str] = &["kui-records", "kui-text", "kui-types"];
 
+/// The direct normal dependencies `kui-records` has, and may have.
+const RECORDS_ALLOWLIST: &[&str] = &["bytemuck", "kui-types"];
+
 #[test]
 fn leaf_crates_reach_no_framework_renderer_or_window_crate() {
     let metadata = cargo_metadata();
@@ -28,10 +33,7 @@ fn leaf_crates_reach_no_framework_renderer_or_window_crate() {
     let graph = normal_edges(&metadata);
     let mut offenders = Vec::new();
     for leaf in LEAVES {
-        let id = names
-            .iter()
-            .find_map(|(id, name)| (name == leaf).then_some(id.as_str()))
-            .unwrap_or_else(|| panic!("cargo metadata lists no package `{leaf}`"));
+        let id = package_id(&names, leaf);
         let closure = closure(&graph, id);
         assert!(
             !closure.is_empty(),
@@ -53,6 +55,31 @@ fn leaf_crates_reach_no_framework_renderer_or_window_crate() {
          transitively):\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn kui_records_depends_on_exactly_its_allowlist() {
+    let metadata = cargo_metadata();
+    let names = package_names(&metadata);
+    let graph = normal_edges(&metadata);
+    let direct: BTreeSet<&str> = graph[package_id(&names, "kui-records")]
+        .iter()
+        .map(|dependency| names[dependency].as_str())
+        .collect();
+    let allowed: BTreeSet<&str> = RECORDS_ALLOWLIST.iter().copied().collect();
+    assert_eq!(
+        direct, allowed,
+        "kui-records' normal dependencies changed; a new one needs a review of the \
+         leaf-crate rule first"
+    );
+}
+
+/// The id of the package named `name`.
+fn package_id<'a>(names: &'a HashMap<String, String>, name: &str) -> &'a str {
+    names
+        .iter()
+        .find_map(|(id, package)| (package == name).then_some(id.as_str()))
+        .unwrap_or_else(|| panic!("cargo metadata lists no package `{name}`"))
 }
 
 /// Whether `leaf` may not depend on `name`, directly or transitively.
