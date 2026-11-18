@@ -1,21 +1,22 @@
 //! Devtools present-mode override for the owner's present-mode A/B
-//! (V1-D15).
+//! (V1-D15), decided in sitting 2, 2026-11-18 (ruling S2-1).
 
 use wgpu::PresentMode;
 
 /// A forced present configuration, read once per window surface from
 /// [`PresentModeOverride::ENV`] in devtools builds.
 ///
-/// The A/B compares production (no override: `LowLatency` presents
-/// Immediate where the window presents at a variable rate, at
-/// [`crate::window::LatencyProfile::frame_latency`]) with the two candidates
-/// below. Its verdict waits for presentedTime (owner decision 7).
+/// The A/B compares production (no override) with the two candidates
+/// below. Sitting 2 measured it with exact on-screen times and made
+/// [`Self::Immediate`] production: `LowLatency` presents Immediate on every
+/// display that offers it, at
+/// [`crate::window::LatencyProfile::frame_latency`]. Still pending: an eye
+/// check for tearing on external displays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentModeOverride {
-    /// Immediate at frame latency 1. Sitting 2 (2026-11-18) measured this
-    /// arm and made it the production configuration where the window
-    /// presents at a variable rate; it still forces Immediate on displays
-    /// where production presents with Fifo.
+    /// Immediate at frame latency 1: the production configuration of the
+    /// low-latency profile since sitting 2 (2026-11-18). It still forces
+    /// Immediate for a Balanced window.
     Immediate,
     /// Fifo at frame latency 1 with link pacing: GPUI's configuration and
     /// ADR-047 O4's fallback.

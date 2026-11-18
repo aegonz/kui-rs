@@ -71,10 +71,11 @@ impl DisplayInfo {
         self.screen_rates().is_variable_refresh()
     }
 
-    /// Whether a window presents at a variable rate here, which makes
-    /// Immediate safe for the low-latency profile (ADR-046 decision 30): a
+    /// Whether a window presents at a variable rate here: a
     /// variable-refresh built-in panel, or full screen on any
-    /// variable-refresh display. Adaptive-Sync scheduling applies only to
+    /// variable-refresh display. Since S2-1 (sitting 2, 2026-11-18) it no
+    /// longer chooses the present mode: the low-latency profile takes
+    /// Immediate on every display. Adaptive-Sync scheduling applies only to
     /// full-screen apps, so a windowed window on an Adaptive-Sync external
     /// is composited at the mode's fixed rate.
     #[must_use]
@@ -341,8 +342,6 @@ pub(crate) fn poll_full_screen_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graphics::select_present_mode;
-    use wgpu::PresentMode;
 
     /// A display from its refresh range in Hz: NSScreen's
     /// `minimumRefreshInterval` is 1 / max, `maximumRefreshInterval` 1 / min.
@@ -406,19 +405,6 @@ mod tests {
         }
         // Nothing known: fixed.
         assert!(!rate_only(Some(120_000)).presents_at_variable_rate(true));
-    }
-
-    #[test]
-    fn the_low_latency_profile_takes_fifo_where_the_rate_is_fixed() {
-        // Metal advertises exactly Fifo and Immediate.
-        let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        let pick = |info: &DisplayInfo, full_screen| {
-            select_present_mode(&modes, true, info.presents_at_variable_rate(full_screen))
-        };
-        assert_eq!(pick(&display(144, 144, false), false), PresentMode::Fifo);
-        assert_eq!(pick(&display(144, 48, false), false), PresentMode::Fifo);
-        assert_eq!(pick(&display(144, 48, false), true), PresentMode::Immediate);
-        assert_eq!(pick(&display(120, 10, true), false), PresentMode::Immediate);
     }
 
     #[test]
@@ -487,14 +473,14 @@ mod tests {
     }
 
     #[test]
-    fn a_native_period_change_rereads_the_display_and_flips_the_present_mode() {
+    fn a_native_period_change_rereads_the_display_and_flips_the_predicate() {
         // S-05: the ProMotion panel set to a fixed 60 Hz in System
         // Settings. winit sends no event; the link's native period moves
         // from 8.33 to 16.67 ms, and the window task sends
         // NativePeriodChanged once.
         let cached = RefCell::new(None);
         let caps = Cell::new(PresentCaps::default());
-        // create_window: the panel at 10 to 120 Hz, windowed: Immediate.
+        // create_window: the panel at 10 to 120 Hz, windowed: variable rate.
         assert!(cache_display_info(&cached, display(120, 10, true)));
         assert_eq!(
             next_present_caps(&cached, &caps, false),
@@ -507,9 +493,6 @@ mod tests {
             (Some(false), false)
         );
         assert_eq!(cached.borrow().as_ref(), Some(&fixed));
-        // The window task stages Fifo under the low-latency profile.
-        let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        assert_eq!(select_present_mode(&modes, true, false), PresentMode::Fifo);
         // The same mode read again, or no screen, sends nothing.
         assert_eq!(
             reread_display_caps(Some(fixed), false, &cached, &caps),

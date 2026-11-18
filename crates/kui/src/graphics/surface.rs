@@ -437,9 +437,8 @@ impl SurfaceFrameStatus {
 /// - **Immediate**: No vsync wait, may tear on backends that surface raw
 ///   scanout. On macOS this just toggles `CAMetalLayer.displaySyncEnabled
 ///   = NO`; the Core Animation compositor still paces presentation against
-///   the panel, so tearing is rare under variable-rate presentation (a
-///   variable-refresh built-in panel, or full screen on a variable-refresh
-///   display). On fixed-refresh displays it can produce visible tearing.
+///   the display. Whether it tears on a fixed-refresh display is not yet
+///   checked by eye (S2-1).
 /// - **AutoVsync**: Driver's preferred vsync-on mode. Tear-free, blocks on
 ///   the next display refresh.
 /// - **Fifo**: Plain double-buffered vsync. Guaranteed available on all
@@ -452,54 +451,43 @@ impl SurfaceFrameStatus {
 ///
 /// 1. **Mailbox** if available (Vulkan / DX12 / GL) — best of all worlds;
 ///    tear-free triple buffer, no vsync wait.
-/// 2. **Immediate** if available AND `safe_for_immediate` is `true` — the
-///    macOS / Metal path; only selected where the window presents at a
-///    variable rate (a variable-refresh built-in panel, or full screen on a
-///    variable-refresh display), so that tearing risk is low.
+/// 2. **Immediate** if available — the macOS / Metal path, on every
+///    display: variable-refresh or fixed, built in or external, windowed or
+///    full screen.
 /// 3. Fall through to the default vsync ladder.
 ///
-/// The `safe_for_immediate` guard means `LowLatency` degrades gracefully on
-/// fixed-refresh displays of any rate and on a windowed Adaptive-Sync
-/// external: the vsync fallback avoids tearing without the caller needing
-/// special-case logic.
-///
-/// Historical note: the Phase D implementation always chose Immediate on
-/// Metal. ADR-025 introduced the `safe_for_immediate` gate to prevent
-/// tearing on non-VRR external monitors.
+/// Immediate on every display is ruling S2-1 (sitting 2, 2026-11-18),
+/// which amends ADR-046 decision 30. Until then Immediate was taken only
+/// where the window presents at a variable rate, and fixed-refresh
+/// displays got Fifo. Measured with Immediate forced on two fixed-rate
+/// externals (crosshair_120, input to glass p50 / p99): a 165 Hz display
+/// 9.45 / 15.51 ms against Fifo's 15.29 / 23.14, with Fifo missing 28 to
+/// 2,633 refreshes a minute; a 75 Hz display 12.74 / 20.81 ms against
+/// 24.51 / 40.73. Immediate presented once per refresh on both.
 ///
 /// # Arguments
 ///
 /// * `available` - The slice of present modes the surface advertises
 ///   (`SurfaceCapabilities::present_modes`).
 /// * `low_latency` - If true, prefer Mailbox / Immediate over vsync.
-/// * `safe_for_immediate` - If true, the window presents at a variable rate
-///   (ADR-046 decision 30), computed from
-///   [`crate::window::DisplayInfo::presents_at_variable_rate`].
 ///
 /// # Returns
 ///
 /// The selected `PresentMode`.
-pub(crate) fn select_present_mode(
-    available: &[PresentMode],
-    low_latency: bool,
-    safe_for_immediate: bool,
-) -> PresentMode {
+pub(crate) fn select_present_mode(available: &[PresentMode], low_latency: bool) -> PresentMode {
     if low_latency {
         // Mailbox: tear-free triple buffer, no vsync. Vulkan/DX12/GL.
         if available.contains(&PresentMode::Mailbox) {
             return PresentMode::Mailbox;
         }
-        // Immediate: no vsync wait. Only safe where the window presents at a
-        // variable rate; on fixed-refresh displays we choose vsync.
-        if safe_for_immediate && available.contains(&PresentMode::Immediate) {
+        // Immediate: no vsync wait, on every display (S2-1).
+        if available.contains(&PresentMode::Immediate) {
             return PresentMode::Immediate;
         }
-        if safe_for_immediate {
-            warn!(
-                "Low-latency requested but neither Mailbox nor Immediate available; \
-                 falling back to VSync"
-            );
-        }
+        warn!(
+            "Low-latency requested but neither Mailbox nor Immediate available; \
+             falling back to VSync"
+        );
     }
 
     // Default: vsync-on. AutoVsync lets the backend pick the smartest vsync
@@ -951,20 +939,6 @@ impl WindowSurface {
         let low_latency = latency_profile.low_latency_present_mode();
         let size = window.inner_size();
 
-        // Query display capabilities first.
-        //
-        // On macOS the window has been made visible but may not yet be placed
-        // on an NSScreen at this point, so `DisplayInfo::for_window` can return
-        // None even on a 120Hz ProMotion panel. Defaulting that None to `false`
-        // pessimistically forced vsync (Fifo) at startup, adding latency on
-        // high-refresh displays. Default the None case to the caller's
-        // `low_latency` intent instead (optimistic); the reactive
-        // `DisplayCapsChanged` path corrects the mode once the window is placed.
-        // Non-macOS keeps the original conservative `false` default.
-        let safe_for_immediate = crate::window::DisplayInfo::for_window(window.as_ref())
-            .map(|d| d.presents_at_variable_rate(window.fullscreen().is_some()))
-            .unwrap_or(cfg!(target_os = "macos") && low_latency);
-
         // On macOS the surface goes on the window's own Metal layer, which
         // reports its drawables' presented times, in every build.
         #[cfg(target_os = "macos")]
@@ -1019,11 +993,8 @@ impl WindowSurface {
                 supported
             }),
         };
-        let (present_mode, frame_latency) = present_policy.resolve(select_present_mode(
-            &caps.present_modes,
-            low_latency,
-            safe_for_immediate,
-        ));
+        let (present_mode, frame_latency) =
+            present_policy.resolve(select_present_mode(&caps.present_modes, low_latency));
 
         let (surface_usage, retained_presentation) = surface_usage_for_caps(caps.usages);
         if !retained_presentation {
@@ -1241,8 +1212,8 @@ impl WindowSurface {
     /// The list of present modes available at surface-creation time.
     ///
     /// Used by `WindowTask`'s `DisplayCapsChanged` arm to call
-    /// `select_present_mode` with the live caps and the new
-    /// `safe_for_immediate` signal — keeping policy logic in one place.
+    /// `select_present_mode` with the live caps — keeping policy logic in
+    /// one place.
     ///
     /// The returned slice reflects caps at construction; the set does not
     /// change across the lifetime of a surface on the same adapter.
@@ -2135,17 +2106,14 @@ mod tests {
     #[test]
     fn select_present_mode_default_prefers_autovsync() {
         let modes = [PresentMode::AutoVsync, PresentMode::Fifo];
-        assert_eq!(
-            select_present_mode(&modes, false, true),
-            PresentMode::AutoVsync
-        );
+        assert_eq!(select_present_mode(&modes, false), PresentMode::AutoVsync);
     }
 
     #[test]
     fn select_present_mode_default_falls_back_to_fifo() {
         // Metal advertises only Fifo + Immediate.
         let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        assert_eq!(select_present_mode(&modes, false, true), PresentMode::Fifo);
+        assert_eq!(select_present_mode(&modes, false), PresentMode::Fifo);
     }
 
     #[test]
@@ -2156,47 +2124,29 @@ mod tests {
             PresentMode::Mailbox,
             PresentMode::Immediate,
         ];
-        assert_eq!(
-            select_present_mode(&modes, true, true),
-            PresentMode::Mailbox
-        );
+        assert_eq!(select_present_mode(&modes, true), PresentMode::Mailbox);
     }
 
     #[test]
     fn select_present_mode_low_latency_falls_through_when_no_low_modes() {
         // Pathological backend: no Mailbox, no Immediate. Honour vsync.
         let modes = [PresentMode::AutoVsync, PresentMode::Fifo];
-        assert_eq!(
-            select_present_mode(&modes, true, true),
-            PresentMode::AutoVsync
-        );
+        assert_eq!(select_present_mode(&modes, true), PresentMode::AutoVsync);
     }
 
     #[test]
     fn select_present_mode_low_latency_ultimate_fallback_is_fifo() {
         // Most restrictive surface: Fifo only (the universal guarantee).
         let modes = [PresentMode::Fifo];
-        assert_eq!(select_present_mode(&modes, true, true), PresentMode::Fifo);
+        assert_eq!(select_present_mode(&modes, true), PresentMode::Fifo);
     }
 
     #[test]
-    fn select_present_mode_low_latency_falls_back_to_fifo_on_a_fixed_refresh_display() {
+    fn select_present_mode_low_latency_picks_immediate_on_metal() {
+        // wgpu-hal/metal advertises exactly Fifo + Immediate. The
+        // low-latency pick is Immediate on every display (S2-1).
         let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        // No variable-rate presentation → Immediate is unsafe → must pick a vsync mode.
-        assert_eq!(select_present_mode(&modes, true, false), PresentMode::Fifo);
-    }
-
-    #[test]
-    fn select_present_mode_low_latency_picks_immediate_when_safe() {
-        // This is the macOS-specific win: wgpu-hal/metal advertises exactly
-        // Fifo + Immediate. Phase D made Immediate the low-latency pick;
-        // ADR-025 gates it on `safe_for_immediate` so tearing is avoided on
-        // fixed-refresh displays.
-        let modes = [PresentMode::Fifo, PresentMode::Immediate];
-        assert_eq!(
-            select_present_mode(&modes, true, true),
-            PresentMode::Immediate
-        );
+        assert_eq!(select_present_mode(&modes, true), PresentMode::Immediate);
     }
 
     #[test]
