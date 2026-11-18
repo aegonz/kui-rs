@@ -6,7 +6,9 @@
 //! event time the host stamped, or the receive time for input without one
 //! the host could trust (a focus change, a file drop, injected input, any
 //! platform but macOS). The receive time of an OS-stamped event
-//! (`EventTimestamp::received`) schedules its frame and is not recorded.
+//! (`EventTimestamp::received`) schedules its frame; the record carries the
+//! newest input's receive time beside its event time, so the span from the
+//! OS event to the host's receipt can be read per frame.
 //! Events coalesced away in the per-window queue
 //! (`QueueCoalesceKey::PointerMove`) never reach the window task, so the
 //! *oldest consumed* input is the oldest event the task processed.
@@ -24,6 +26,7 @@ pub struct InputSpan {
     count: u32,
     oldest_at: Option<Instant>,
     newest_at: Option<Instant>,
+    newest_received: Option<Instant>,
     newest_dequeued: Option<Instant>,
 }
 
@@ -43,6 +46,13 @@ impl InputSpan {
     /// `EventTimestamp::from_os` raises an earlier OS event time to it, so
     /// every one qualifies by construction. Debug builds assert it.
     pub fn note(&mut self, at: Instant, dequeued: Instant) {
+        self.note_received(at, at, dequeued);
+    }
+
+    /// [`Self::note`] for input the host's main thread `received` after its
+    /// event time `at` (an OS-stamped event; `received == at` otherwise).
+    /// The newest input's receipt rides the record with its event time.
+    pub fn note_received(&mut self, at: Instant, received: Instant, dequeued: Instant) {
         debug_assert!(
             at >= timing_epoch(),
             "an event time before the timing epoch would record a latency too low \
@@ -54,6 +64,7 @@ impl InputSpan {
         self.oldest_at = Some(self.oldest_at.map_or(at, |oldest| oldest.min(at)));
         if self.newest_at.is_none_or(|newest| at >= newest) {
             self.newest_at = Some(at);
+            self.newest_received = Some(received);
             self.newest_dequeued = Some(dequeued);
         }
     }
@@ -79,6 +90,7 @@ impl InputSpan {
         frame.input_count = self.count;
         frame.input_oldest_ns = self.oldest_at.map_or(0, stamp_ns);
         frame.input_newest_ns = self.newest_at.map_or(0, stamp_ns);
+        frame.input_newest_received_ns = self.newest_received.map_or(0, stamp_ns);
         frame.input_newest_dequeued_ns = self.newest_dequeued.map_or(0, stamp_ns);
     }
 }
@@ -189,6 +201,48 @@ mod tests {
         assert_eq!(record.input_oldest_ns, stamp_ns(at_us(1_000)));
         assert_eq!(record.input_newest_ns, stamp_ns(at_us(7_000)));
         assert_eq!(record.input_newest_dequeued_ns, stamp_ns(at_us(7_500)));
+    }
+
+    /// The newest input's receipt rides with its event time; an input
+    /// without an OS time is received when it happened.
+    #[test]
+    fn input_span_carries_the_newest_inputs_receipt() {
+        let mut span = InputSpan::default();
+        span.note_received(at_us(1_000), at_us(1_400), at_us(1_500));
+        span.note_received(at_us(3_000), at_us(3_250), at_us(3_300));
+        span.note_received(at_us(2_000), at_us(2_900), at_us(3_400));
+        let mut record = FrameTimings::new(4);
+        span.apply_to(&mut record);
+        assert_eq!(record.input_newest_ns, stamp_ns(at_us(3_000)));
+        assert_eq!(
+            record.input_newest_received_ns,
+            stamp_ns(at_us(3_250)),
+            "the receipt of the newest event, not of the last noted"
+        );
+        let mut injected = InputSpan::default();
+        injected.note(at_us(5_000), at_us(5_100));
+        injected.apply_to(&mut record);
+        assert_eq!(record.input_newest_received_ns, record.input_newest_ns);
+        InputSpan::default().apply_to(&mut record);
+        assert_eq!(record.input_newest_received_ns, 0, "no input, no receipt");
+    }
+
+    /// The receipt is a copy of a time the host already took: noting it and
+    /// writing it onto a record allocate nothing.
+    #[test]
+    fn noting_and_applying_input_never_allocates() {
+        let mut record = FrameTimings::new(1);
+        let before = crate::alloc_counter::thread_snapshot();
+        for micros in 0..10_000 {
+            let mut span = InputSpan::default();
+            span.note_received(at_us(micros), at_us(micros + 1), at_us(micros + 2));
+            span.apply_to(&mut record);
+        }
+        let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
+        assert!(
+            delta.is_zero(),
+            "input stamping must not allocate: {delta:?}"
+        );
     }
 
     #[test]

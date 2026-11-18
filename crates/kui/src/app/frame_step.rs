@@ -604,20 +604,26 @@ impl FrameStep {
     }
 
     /// Redraw-requesting input with event time `at` (the OS event time, or
-    /// the receive time when the host had none; never the receive time of an
-    /// OS-stamped event, which only the scheduler reads) was dequeued at
+    /// the receive time when the host had none), which the host's main
+    /// thread `received` (the time the scheduler reads), was dequeued at
     /// `now`. The next frame must render, and with `metrics` it rides that
-    /// frame's input-latency record, measured from `at`. Input taken while
-    /// the window is occluded is not recorded: nothing presents it. The
-    /// window task notes the link-slot demand.
-    pub(crate) fn note_input(&mut self, at: Instant, now: Instant, occluded: bool) {
+    /// frame's input-latency record, measured from `at`, with its receipt
+    /// beside it. Input taken while the window is occluded is not recorded:
+    /// nothing presents it. The window task notes the link-slot demand.
+    pub(crate) fn note_input(
+        &mut self,
+        at: Instant,
+        received: Instant,
+        now: Instant,
+        occluded: bool,
+    ) {
         self.input_consumed = true;
         #[cfg(feature = "metrics")]
         if !occluded {
-            self.pending_input.note(at, now);
+            self.pending_input.note_received(at, received, now);
         }
         #[cfg(not(feature = "metrics"))]
-        let _ = (at, now, occluded);
+        let _ = (at, received, now, occluded);
     }
 
     /// Update the scale factor for the window.

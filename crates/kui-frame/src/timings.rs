@@ -380,6 +380,12 @@ pub struct FrameTimings {
     /// Event time of the newest consumed input (0 if none; see
     /// [`InputLatency`]).
     pub input_newest_ns: u64,
+    /// When the host's main thread received the newest consumed input
+    /// (`EventTimestamp::received`; 0 if none). It equals
+    /// `input_newest_ns` for input without an OS event time, injected input
+    /// among it. The host takes it for the scheduler, so carrying it here
+    /// costs no clock read.
+    pub input_newest_received_ns: u64,
     /// Window-task dequeue of the newest consumed input (0 if none).
     pub input_newest_dequeued_ns: u64,
     /// Presented time (0 if unknown); see `presented_source`.

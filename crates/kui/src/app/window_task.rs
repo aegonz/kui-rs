@@ -1537,8 +1537,12 @@ impl WindowTask {
             pointer,
         });
         if needs_frame {
-            self.step
-                .note_input(timestamp.instant, now, self.activity.occluded);
+            self.step.note_input(
+                timestamp.instant,
+                timestamp.received,
+                now,
+                self.activity.occluded,
+            );
             self.note_demand(now);
         }
     }

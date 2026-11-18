@@ -563,9 +563,9 @@ impl Default for FrameMailbox {
 /// The input frame N consumed is first shown by N+1, the frame that
 /// displaced it, so N+1's input latency must start at N's input. The
 /// survivor's oldest becomes the earliest non-zero oldest, and the counts
-/// add, saturating. Newest and newest-dequeued stay the survivor's own
-/// unless it consumed no input, in which case it takes the displaced
-/// frame's.
+/// add, saturating. Newest, newest-received and newest-dequeued stay the
+/// survivor's own unless it consumed no input, in which case it takes the
+/// displaced frame's.
 ///
 /// The displaced record's input fields are left unchanged. It is committed as
 /// `Overwritten`, and `WindowTimings::commit_frame` feeds only `Submitted`
@@ -583,6 +583,7 @@ pub(super) fn fold_displaced_input(
     }
     if survivor.input_count == 0 {
         survivor.input_newest_ns = displaced.input_newest_ns;
+        survivor.input_newest_received_ns = displaced.input_newest_received_ns;
         survivor.input_newest_dequeued_ns = displaced.input_newest_dequeued_ns;
     }
     survivor.input_oldest_ns = match (survivor.input_oldest_ns, displaced.input_oldest_ns) {
@@ -1060,6 +1061,11 @@ mod tests {
             "a survivor without input of its own takes the displaced newest"
         );
         assert_eq!(survivor.input_newest_dequeued_ns, stamp_us(2_100));
+        assert_eq!(
+            survivor.input_newest_received_ns,
+            stamp_us(2_000),
+            "the displaced newest's receipt comes with it"
+        );
         assert_eq!(
             (
                 displaced.timings.input_count,
