@@ -419,8 +419,6 @@ pub struct FrameScheduler {
     pointer_slots: [Option<PointerSlot>; 2],
     pointer_cadence: PointerCadence,
     activity: ActivityState,
-    published: [Option<u64>; 2],
-    presented_through: Option<u64>,
     last_presented: Option<Presented>,
     /// The vsync timestamp of the newest tick the running link delivered,
     /// until the next step measures how late the loop took it.
@@ -462,8 +460,6 @@ impl FrameScheduler {
             pointer_slots: [None; 2],
             pointer_cadence: PointerCadence::default(),
             activity: ActivityState::ACTIVE,
-            published: [None; 2],
-            presented_through: None,
             last_presented: None,
             untaken_tick: None,
             link_lateness: LinkLateness::default(),
@@ -489,10 +485,7 @@ impl FrameScheduler {
                 self.geometry = true;
                 self.activate_link();
             }
-            SchedulerEvent::Presented(presented) => {
-                self.presented_through = self.presented_through.max(Some(presented.frame_id));
-                self.last_presented = Some(presented);
-            }
+            SchedulerEvent::Presented(presented) => self.last_presented = Some(presented),
             SchedulerEvent::Activity(state) => self.on_activity(state),
             SchedulerEvent::Period(period) => self.on_period(period),
             SchedulerEvent::StageCosts {
@@ -604,15 +597,6 @@ impl FrameScheduler {
     /// p95(u + r + g), which L(k) adds m + h + a to.
     pub const fn serial_estimate(&self) -> Duration {
         self.costs.p95()
-    }
-
-    /// Published frames not yet presented (at most 2 are tracked).
-    pub fn frames_in_flight(&self) -> usize {
-        self.published
-            .iter()
-            .flatten()
-            .filter(|id| self.presented_through.is_none_or(|done| **id > done))
-            .count()
     }
 
     /// The latest presented feedback.
@@ -861,12 +845,9 @@ impl FrameScheduler {
         let Some(outstanding) = self.outstanding.take() else {
             return;
         };
-        match published {
-            None => {
-                self.produced = outstanding.previous;
-                self.produced_since_tick = outstanding.previous_since_tick;
-            }
-            Some(id) => self.published = [Some(id), self.published[0]],
+        if published.is_none() {
+            self.produced = outstanding.previous;
+            self.produced_since_tick = outstanding.previous_since_tick;
         }
     }
 
