@@ -77,7 +77,7 @@ impl FontMatchLedger {
         let key = FxBuildHasher.hash_one((family, weight, style));
         let scans = self.seen.insert(key);
         if scans {
-            crate::metrics::counters::note_font_match_scan();
+            crate::font_match_scans::note_font_match_scan();
         }
         scans
     }
@@ -91,7 +91,7 @@ impl FontMatchLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::counters::FontMatchScans;
+    use crate::FontMatchScans;
 
     fn family(index: usize) -> TextStyle {
         TextStyle {

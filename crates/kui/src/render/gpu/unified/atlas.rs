@@ -22,6 +22,7 @@ use cosmic_text::CacheKey;
 use rustc_hash::FxHashSet;
 
 use crate::layout::{Rect, Size};
+use crate::text::PhysicalGlyph as _;
 
 use super::super::unified_atlas::AtlasImage;
 use crate::render::{Primitive, PrimitiveSource, TextPrimitive};

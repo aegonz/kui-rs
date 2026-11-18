@@ -35,7 +35,6 @@ use std::sync::{Arc, Mutex};
 use lru::LruCache;
 use rustc_hash::FxHasher;
 
-use crate::metrics::metrics;
 use crate::style::{FontStyle, TextOverflow, TextStyle};
 
 use super::counters::lock_text_system;
@@ -246,10 +245,12 @@ impl ShapedTextCache {
         };
         if found.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            metrics().inc_text_cache_hit();
+            #[cfg(feature = "metrics")]
+            crate::counters::FRAME_TEXT_COUNTERS.inc_text_cache_hit();
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            metrics().inc_text_cache_miss();
+            #[cfg(feature = "metrics")]
+            crate::counters::FRAME_TEXT_COUNTERS.inc_text_cache_miss();
         }
         found
     }
@@ -357,7 +358,7 @@ impl Default for ShapedTextCache {
 /// builds the scaled style, shapes once under the text lock (reading the
 /// cache generation there, so a font load cannot slip between), and
 /// stores the result.
-pub(crate) fn shape_cached(
+pub fn shape_cached(
     system: &Mutex<TextSystem>,
     cache: &ShapedTextCache,
     content: &str,
@@ -367,7 +368,7 @@ pub(crate) fn shape_cached(
 ) -> Arc<ShapedText> {
     // The oracle's fresh frame neither reads nor fills the cache (A5).
     #[cfg(feature = "incremental-oracle")]
-    if crate::incremental_oracle::bypass_caches() {
+    if crate::oracle::bypass_caches() {
         return Arc::new(oracle_shape_uncached(
             system, content, style, max_width, scale,
         ));
@@ -375,7 +376,7 @@ pub(crate) fn shape_cached(
     let key = TextKey::scaled(content, style, max_width, scale);
     if let Some(shaped) = cache.get(key, content, style) {
         #[cfg(feature = "incremental-oracle")]
-        if crate::incremental_oracle::recompute_on_hit() {
+        if crate::oracle::recompute_on_hit() {
             oracle_recompute_hit(system, content, style, max_width, scale, &shaped);
         }
         return shaped;
@@ -433,7 +434,7 @@ fn oracle_recompute_hit(
     cached: &ShapedText,
 ) {
     let recomputed = oracle_shape_uncached(system, content, style, max_width, scale).metrics();
-    crate::incremental_oracle::count_checked_shape();
+    crate::oracle::count_checked_shape();
     assert_eq!(
         recomputed,
         cached.metrics(),
@@ -445,9 +446,11 @@ fn oracle_recompute_hit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::Align2;
-    use crate::style::{Color, FontWeight, TextShaping};
-    use crate::text::{PhysicalPositionedGlyph, TextCounters};
+    use kui_types::{Align2, Color};
+
+    use crate::TextCounters;
+    use crate::buffer_cache::PhysicalPositionedGlyph;
+    use crate::style::{FontWeight, TextShaping};
 
     const HEBREW: &str = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
 

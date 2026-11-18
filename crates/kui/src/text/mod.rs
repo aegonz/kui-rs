@@ -1,7 +1,9 @@
 //! Text rendering system using cosmic-text.
 //!
-//! Provides font loading, text shaping, glyph rasterization, and the
-//! CPU-side caches that feed the unified GPU renderer's atlas.
+//! The text engine (font loading, shaping, the shaped-text cache, text
+//! measurement and the CPU glyph raster cache) lives in the `kui-text`
+//! crate; this module re-exports its public API at the paths kui has
+//! always used.
 //!
 //! The live render path is `TextSystem`, `ShapedTextCache` (shaped text
 //! that layout, damage and render look up by `TextKey`), and
@@ -9,39 +11,21 @@
 //! rasterization). The GPU atlas itself lives in
 //! `render::gpu::unified_atlas::UnifiedAtlas`.
 
-mod buffer_cache;
-mod counters;
-mod match_ledger;
-mod measurer;
-pub(crate) mod separators;
-mod shaped_text_cache;
-mod system;
+pub(crate) use kui_text::internal::{
+    PhysicalGlyph, PhysicalPositionedGlyph, lock_text_system, shape_cached,
+};
+pub use kui_text::{
+    DefaultFontFamily, FontId, GlyphRasterCache, GlyphRun, PositionedGlyph, RasterCacheStats,
+    RasterizedGlyph, ShapedText, ShapedTextCache, TextBuffer, TextCounters, TextKey, TextMeasurer,
+    TextMetrics, TextSystem, WidthKey,
+};
 
-pub(crate) use buffer_cache::PhysicalPositionedGlyph;
-pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
-pub use counters::TextCounters;
-pub(crate) use counters::{lock_text_system, note_shape};
-pub use kui_text::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
-pub use measurer::{TextMeasurer, TextMetrics};
-pub(crate) use shaped_text_cache::shape_cached;
-pub use shaped_text_cache::{ShapedTextCache, TextKey, WidthKey};
-pub use system::{FontId, TextBuffer, TextSystem};
+pub(crate) mod separators {
+    //! The bidi paragraph separators the text engine guards before shaping.
 
-/// Default font family for the application.
-///
-/// This is stored in the Environment and used by TextElement when
-/// no explicit font family is set on the TextStyle.
-#[derive(Debug, Clone)]
-pub struct DefaultFontFamily(pub String);
-
-impl DefaultFontFamily {
-    /// Create a new default font family.
-    pub fn new(family: impl Into<String>) -> Self {
-        Self(family.into())
-    }
-
-    /// Get the font family name.
-    pub fn name(&self) -> &str {
-        &self.0
-    }
+    #[cfg(test)]
+    pub(crate) use kui_text::internal::is_unsplit_paragraph_separator;
 }
+
+#[cfg(test)]
+mod tests;

@@ -7,8 +7,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::layout::Size;
 use crate::style::TextStyle;
+use kui_types::Size;
 
 use super::counters::lock_text_system;
 use super::{ShapedTextCache, TextSystem, shape_cached};
@@ -217,17 +217,17 @@ mod tests {
         let measurer = TextMeasurer::new();
         let style = TextStyle::default();
         let cache = measurer.shaped_text_cache();
-        let wrong = crate::text::ShapedText::from_buffer(
+        let wrong = crate::ShapedText::from_buffer(
             &lock_text_system(&measurer.shared()).create_buffer("Hello, wider", &style, None),
         );
         cache.insert(
-            crate::text::TextKey::new("Hello", &style, None),
+            crate::TextKey::new("Hello", &style, None),
             "Hello",
             &style,
             Arc::new(wrong),
             cache.generation(),
         );
-        crate::incremental_oracle::set_recompute_on_hit(true);
+        crate::oracle::set_recompute_on_hit(true);
         let _ = measurer.measure_with_metrics("Hello", &style, None);
     }
 
@@ -238,11 +238,11 @@ mod tests {
         let measurer = TextMeasurer::new();
         let style = TextStyle::default();
         let first = measurer.measure_with_metrics("Hello", &style, None);
-        crate::incremental_oracle::set_recompute_on_hit(true);
-        let before = crate::incremental_oracle::checked_hits().shape;
+        crate::oracle::set_recompute_on_hit(true);
+        let before = crate::oracle::checked_shape();
         let hit = measurer.measure_with_metrics("Hello", &style, None);
-        let checked = crate::incremental_oracle::checked_hits().shape - before;
-        crate::incremental_oracle::set_recompute_on_hit(false);
+        let checked = crate::oracle::checked_shape() - before;
+        crate::oracle::set_recompute_on_hit(false);
         assert_eq!(hit, first);
         assert_eq!(checked, 1);
     }
@@ -257,10 +257,10 @@ mod tests {
         let cache = measurer.shaped_text_cache();
         let cached = measurer.measure_with_metrics("Hello", &style, None);
         let (hits, misses) = (cache.hit_count(), cache.miss_count());
-        crate::incremental_oracle::set_bypass_caches(true);
+        crate::oracle::set_bypass_caches(true);
         let fresh = measurer.measure_with_metrics("Hello", &style, None);
         let other = measurer.measure_with_metrics("not cached", &style, None);
-        crate::incremental_oracle::set_bypass_caches(false);
+        crate::oracle::set_bypass_caches(false);
         assert_eq!(fresh, cached);
         assert!(other.size.width > 0.0);
         assert_eq!((cache.hit_count(), cache.miss_count()), (hits, misses));
@@ -441,7 +441,8 @@ mod c8_probe {
     use std::sync::Barrier;
 
     use super::*;
-    use crate::text::{ShapedText, TextCounters, lock_text_system, shape_cached};
+    use crate::counters::lock_text_system;
+    use crate::{ShapedText, TextCounters, shape_cached};
 
     /// Audit C8, by construction: layout and render look up one cache
     /// with one key scheme, so a string layout shaped is a render hit at

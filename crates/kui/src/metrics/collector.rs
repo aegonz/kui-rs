@@ -17,6 +17,8 @@ use super::latency_histogram::{
     latency_bucket_index,
 };
 use super::reasons::{LayoutCacheMissReason, LayoutCacheMissReasons};
+#[cfg(feature = "metrics")]
+use kui_text::internal::FrameTextCounters;
 
 #[cfg(feature = "metrics")]
 static NEXT_PRESENT_SUBMISSION_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -83,10 +85,11 @@ pub struct MetricsCollector {
     render_effect_composites: AtomicU64,
     render_uniform_writes: AtomicU64,
     render_bind_groups_created: AtomicU64,
-    text_cache_hits: AtomicU64,
-    text_cache_misses: AtomicU64,
-    shape_invocations: AtomicU64,
-    text_lock_acquisitions: AtomicU64,
+    /// The global collector's text counts: kui-text's
+    /// `FRAME_TEXT_COUNTERS`, which the text engine bumps. `None` for any
+    /// other collector, which counts into `own_text`.
+    shared_text: Option<&'static FrameTextCounters>,
+    own_text: FrameTextCounters,
     atlas_hits: AtomicU64,
     atlas_misses: AtomicU64,
     frame_alloc_count: AtomicU64,
@@ -209,6 +212,18 @@ fn saturating_atomic_add(counter: &AtomicU64, value: u64) {
 impl MetricsCollector {
     /// Create a new metrics collector with all counters at zero.
     pub const fn new() -> Self {
+        Self::with_shared_text(None)
+    }
+
+    /// The process-wide collector behind [`metrics`]. Its text counts are
+    /// kui-text's, which the text engine bumps without depending on kui.
+    const fn new_global() -> Self {
+        Self::with_shared_text(Some(&kui_text::internal::FRAME_TEXT_COUNTERS))
+    }
+
+    /// A collector with all counters at zero, reporting `shared_text` as
+    /// its text counts when given.
+    const fn with_shared_text(shared_text: Option<&'static FrameTextCounters>) -> Self {
         Self {
             rebuild_count: AtomicU64::new(0),
             layout_cache_hits: AtomicU64::new(0),
@@ -262,10 +277,8 @@ impl MetricsCollector {
             render_effect_composites: AtomicU64::new(0),
             render_uniform_writes: AtomicU64::new(0),
             render_bind_groups_created: AtomicU64::new(0),
-            text_cache_hits: AtomicU64::new(0),
-            text_cache_misses: AtomicU64::new(0),
-            shape_invocations: AtomicU64::new(0),
-            text_lock_acquisitions: AtomicU64::new(0),
+            shared_text,
+            own_text: FrameTextCounters::new(),
             atlas_hits: AtomicU64::new(0),
             atlas_misses: AtomicU64::new(0),
             frame_alloc_count: AtomicU64::new(0),
@@ -299,6 +312,15 @@ impl MetricsCollector {
             animator_ticks_fired: AtomicU64::new(0),
             tween_samples: AtomicU64::new(0),
             simulation_evals: AtomicU64::new(0),
+        }
+    }
+
+    /// The text counts this collector reports.
+    #[inline]
+    fn text_counters(&self) -> &FrameTextCounters {
+        match self.shared_text {
+            Some(shared) => shared,
+            None => &self.own_text,
         }
     }
 
@@ -356,10 +378,7 @@ impl MetricsCollector {
         self.render_effect_composites.store(0, Ordering::Relaxed);
         self.render_uniform_writes.store(0, Ordering::Relaxed);
         self.render_bind_groups_created.store(0, Ordering::Relaxed);
-        self.text_cache_hits.store(0, Ordering::Relaxed);
-        self.text_cache_misses.store(0, Ordering::Relaxed);
-        self.shape_invocations.store(0, Ordering::Relaxed);
-        self.text_lock_acquisitions.store(0, Ordering::Relaxed);
+        self.text_counters().reset();
         self.atlas_hits.store(0, Ordering::Relaxed);
         self.atlas_misses.store(0, Ordering::Relaxed);
         self.frame_alloc_count.store(0, Ordering::Relaxed);
@@ -437,12 +456,9 @@ impl MetricsCollector {
             render_effect_composites: self.render_effect_composites.load(Ordering::Relaxed),
             render_uniform_writes: self.render_uniform_writes.load(Ordering::Relaxed),
             render_bind_groups_created: self.render_bind_groups_created.load(Ordering::Relaxed),
-            text_cache_hits: self.text_cache_hits.load(Ordering::Relaxed),
-            text_cache_misses: self.text_cache_misses.load(Ordering::Relaxed),
-            text: crate::text::TextCounters {
-                shape_invocations: self.shape_invocations.load(Ordering::Relaxed),
-                text_lock_acquisitions: self.text_lock_acquisitions.load(Ordering::Relaxed),
-            },
+            text_cache_hits: self.text_counters().text_cache_hits(),
+            text_cache_misses: self.text_counters().text_cache_misses(),
+            text: self.text_counters().text(),
             atlas_hits: self.atlas_hits.load(Ordering::Relaxed),
             atlas_misses: self.atlas_misses.load(Ordering::Relaxed),
             frame_alloc_count: self.frame_alloc_count.load(Ordering::Relaxed),
@@ -912,25 +928,25 @@ impl MetricsCollector {
     /// Count one shaped-text cache hit.
     #[inline]
     pub fn inc_text_cache_hit(&self) {
-        self.text_cache_hits.fetch_add(1, Ordering::Relaxed);
+        self.text_counters().inc_text_cache_hit();
     }
 
     /// Count one shaped-text cache miss.
     #[inline]
     pub fn inc_text_cache_miss(&self) {
-        self.text_cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.text_counters().inc_text_cache_miss();
     }
 
     /// Count one shape request (`TextBuffer::new`).
     #[inline]
     pub fn inc_shape_invocation(&self) {
-        self.shape_invocations.fetch_add(1, Ordering::Relaxed);
+        self.text_counters().inc_shape_invocation();
     }
 
     /// Count one acquisition of the shared `Mutex<TextSystem>`.
     #[inline]
     pub fn inc_text_lock_acquisition(&self) {
-        self.text_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
+        self.text_counters().inc_text_lock_acquisition();
     }
 
     /// Increment glyph atlas hit count.
@@ -1381,6 +1397,9 @@ impl Default for MetricsCollector {
 ///
 /// This is used by various components to record metrics during frame processing.
 /// Access via `metrics()` function.
+#[cfg(feature = "metrics")]
+static GLOBAL_METRICS: MetricsCollector = MetricsCollector::new_global();
+#[cfg(not(feature = "metrics"))]
 static GLOBAL_METRICS: MetricsCollector = MetricsCollector::new();
 
 /// Get a reference to the global metrics collector.

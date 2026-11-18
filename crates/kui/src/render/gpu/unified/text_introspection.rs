@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::render::TextPrimitive;
 use crate::style::Color;
+use crate::text::PhysicalGlyph as _;
 use crate::text::{GlyphRasterCache, RasterizedGlyph, TextSystem};
 
 use super::UnifiedRenderer;

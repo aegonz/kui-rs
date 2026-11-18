@@ -3,10 +3,10 @@
 
 use cosmic_text::{CacheKey, LayoutGlyph};
 
-use crate::layout::Size;
+use crate::TextBuffer;
 use crate::style::TextOverflow;
 use crate::style::TextStyle;
-use crate::text::TextBuffer;
+use kui_types::Size;
 
 /// Pair each glyph of a layout run with its CLUSTER index, in the run's
 /// EMISSION order.
@@ -87,7 +87,7 @@ impl PositionedGlyph {
 
 /// A shaped glyph resolved to a physical pixel position and raster cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PhysicalPositionedGlyph {
+pub struct PhysicalPositionedGlyph {
     /// Cache key for atlas/raster lookup.
     pub cache_key: CacheKey,
     /// Integer physical X position for glyph rendering.
@@ -220,8 +220,8 @@ impl ShapedText {
     }
 
     /// Size and baselines, as `TextMeasurer` reports them.
-    pub fn metrics(&self) -> crate::text::TextMetrics {
-        crate::text::TextMetrics::new(self.size, self.first_baseline, self.last_baseline)
+    pub fn metrics(&self) -> crate::TextMetrics {
+        crate::TextMetrics::new(self.size, self.first_baseline, self.last_baseline)
     }
 
     /// Whether this shape, made without a width, is exactly what shaping
@@ -252,7 +252,7 @@ impl ShapedText {
         if self.fit.rtl || self.fit.untracked_width > width {
             return false;
         }
-        !crate::text::shaped_text_cache::ellipsis_truncates(style)
+        !crate::shaped_text_cache::ellipsis_truncates(style)
             || (width > 0.0 && self.fit.line_count <= style.max_lines)
     }
 
@@ -288,7 +288,7 @@ impl ShapedText {
             return None;
         }
         if style.max_lines == 1 {
-            return crate::text::shaped_text_cache::ellipsis_truncates(style).then_some(laid_out);
+            return crate::shaped_text_cache::ellipsis_truncates(style).then_some(laid_out);
         }
         (!self.fit.rtl && self.fit.untracked_width <= laid_out).then_some(laid_out)
     }
@@ -312,7 +312,7 @@ impl ShapedText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{TextMetrics, TextSystem};
+    use crate::{TextMetrics, TextSystem};
 
     /// Collect `(x, start)` for every glyph of every run in shaped text.
     fn glyph_x_and_cluster_starts(shaped: &ShapedText) -> Vec<(f32, usize)> {
