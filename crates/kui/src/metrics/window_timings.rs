@@ -65,8 +65,10 @@ pub struct WindowTimings {
     presented_given_up: AtomicU64,
     /// Times the render thread woke with no frame to read readings.
     presented_timed_wakes: AtomicU64,
-    /// Frames whose GPU cost never reached their record.
-    gpu_costs_lost: AtomicU64,
+    /// Frames whose GPU cost was never measured.
+    gpu_costs_unmeasured: AtomicU64,
+    /// Frames whose GPU cost was measured after their record was gone.
+    gpu_costs_unplaced: AtomicU64,
     /// The window task's link lateness ([`LinkLateness`]): its histograms
     /// in `LatenessSummary::ALL`'s order, then its counts.
     link_lateness: [LatenessCells; LATENESS_SUMMARIES],
@@ -155,7 +157,8 @@ impl WindowTimings {
             presented_dropped: AtomicU64::new(0),
             presented_given_up: AtomicU64::new(0),
             presented_timed_wakes: AtomicU64::new(0),
-            gpu_costs_lost: AtomicU64::new(0),
+            gpu_costs_unmeasured: AtomicU64::new(0),
+            gpu_costs_unplaced: AtomicU64::new(0),
             link_lateness: std::array::from_fn(|_| LatenessCells::new()),
             link_coalesced: AtomicU64::new(0),
             link_undelivered: AtomicU64::new(0),
@@ -414,13 +417,18 @@ impl WindowTimings {
         self.presented_timed_wakes.load(Ordering::Relaxed)
     }
 
-    /// Frames whose GPU cost never reached their record: the sentinel ring
-    /// was full or Metal gave no sentinel, the sentinel errored or read no
-    /// end time, or the cost arrived after its record left the amend
-    /// search. Their records read `gpu_cost_ns: None` for good. A frame
+    /// Frames whose GPU cost was never measured: the sentinel ring was
+    /// full or Metal gave no sentinel, or the sentinel errored or read no
+    /// end time. Their records read `gpu_cost_ns: None` for good. A frame
     /// whose cost is still on its way is not counted.
-    pub fn gpu_costs_lost(&self) -> u64 {
-        self.gpu_costs_lost.load(Ordering::Relaxed)
+    pub fn gpu_costs_unmeasured(&self) -> u64 {
+        self.gpu_costs_unmeasured.load(Ordering::Relaxed)
+    }
+
+    /// Frames whose GPU cost was measured but found no record: it arrived
+    /// after the record left the amend search (overwritten in the ring).
+    pub fn gpu_costs_unplaced(&self) -> u64 {
+        self.gpu_costs_unplaced.load(Ordering::Relaxed)
     }
 
     /// Recorder: the late latch's UI cost u of frame `frame_id`, which the
@@ -432,12 +440,18 @@ impl WindowTimings {
             .note_latch_ui(frame_id, u64::try_from(ui.as_nanos()).unwrap_or(u64::MAX));
     }
 
-    /// Recorder: `count` more frames whose GPU cost never reached their
-    /// record (render thread).
+    /// Recorder: more frames whose GPU cost never reached their record,
+    /// `unmeasured` never measured and `unplaced` measured with no record
+    /// left to take it (render thread).
     #[doc(hidden)]
-    pub fn note_gpu_costs_lost(&self, count: u64) {
-        if count > 0 {
-            self.gpu_costs_lost.fetch_add(count, Ordering::Relaxed);
+    pub fn note_gpu_costs_lost(&self, unmeasured: u64, unplaced: u64) {
+        if unmeasured > 0 {
+            self.gpu_costs_unmeasured
+                .fetch_add(unmeasured, Ordering::Relaxed);
+        }
+        if unplaced > 0 {
+            self.gpu_costs_unplaced
+                .fetch_add(unplaced, Ordering::Relaxed);
         }
     }
 
