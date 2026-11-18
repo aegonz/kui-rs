@@ -1,7 +1,6 @@
-//! Text styling types (placeholder implementation).
-//!
-//! Text rendering is deferred - these types define the interface
-//! that will be used when text rendering is implemented.
+//! Text styling types: the font, size, weight, colour, decoration,
+//! alignment and shaping mode that the text system shapes and measures
+//! with and that the shaped-text cache keys on.
 
 use kui_types::{Align2, Color};
 

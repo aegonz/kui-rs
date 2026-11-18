@@ -14,7 +14,8 @@
 //! text views stay in `kui`, which re-exports this crate's public API under
 //! `kui::text` and `kui::style`. Its plain values (`Size`, `Rect`, `Color`)
 //! come from `kui-types`, and so does the thread class its font-scan
-//! counter reads.
+//! counter reads. `kui-test`'s `leaf_crate_dependencies` test checks the
+//! dependency rule.
 
 mod buffer_cache;
 mod counters;
@@ -61,7 +62,8 @@ impl DefaultFontFamily {
 
 /// Items `kui` needs across the crate boundary: its renderer, its metrics
 /// collector and its incremental oracle. Not part of the stable API: they
-/// may change or go without notice.
+/// may change or go without notice. `kui`'s `internal_seam_gate` test fails
+/// when any other crate names this module.
 #[doc(hidden)]
 pub mod internal {
     pub use crate::buffer_cache::PhysicalPositionedGlyph;

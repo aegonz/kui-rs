@@ -22,12 +22,5 @@ pub use kui_text::{
     TextMetrics, TextSystem, WidthKey,
 };
 
-pub(crate) mod separators {
-    //! The bidi paragraph separators the text engine guards before shaping.
-
-    #[cfg(test)]
-    pub(crate) use kui_text::internal::is_unsplit_paragraph_separator;
-}
-
 #[cfg(test)]
 mod tests;
