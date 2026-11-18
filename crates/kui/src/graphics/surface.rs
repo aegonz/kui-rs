@@ -2604,7 +2604,7 @@ mod tests {
         );
         assert!(
             body.contains(
-                "#[cfg(target_os = \"macos\")]\n        let surface =\n            super::metal_layer::create_window_surface("
+                "#[cfg(target_os = \"macos\")]\n        let surface = super::metal_layer::create_window_surface("
             ),
             "macOS makes the surface on the window layer"
         );
