@@ -480,7 +480,9 @@ const fn presented_since(
     end: PresentedCounters,
 ) -> PresentedReadingCounts {
     PresentedReadingCounts {
+        discarded: end.discarded.saturating_sub(start.discarded),
         unmatched: end.unmatched.saturating_sub(start.unmatched),
+        amend_missed: end.amend_missed.saturating_sub(start.amend_missed),
         dropped: end.dropped.saturating_sub(start.dropped),
         given_up: end.given_up.saturating_sub(start.given_up),
     }
@@ -2065,12 +2067,16 @@ mod tests {
         run.display_depth = Some(2);
         run.presented_readings = presented_since(
             PresentedCounters {
+                discarded: 5,
                 unmatched: 1,
+                amend_missed: 0,
                 dropped: 0,
                 given_up: 4,
             },
             PresentedCounters {
+                discarded: 9,
                 unmatched: 3,
+                amend_missed: 1,
                 dropped: 1,
                 given_up: 4,
             },
@@ -2084,7 +2090,9 @@ mod tests {
         assert_eq!(
             extras.presented_readings,
             PresentedReadingCounts {
+                discarded: 4,
                 unmatched: 2,
+                amend_missed: 1,
                 dropped: 1,
                 given_up: 0,
             },

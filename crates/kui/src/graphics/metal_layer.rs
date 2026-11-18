@@ -92,6 +92,65 @@ impl DrawableTap {
     }
 }
 
+/// Discarded drawables a [`DrawableBook`] remembers: more than the layer
+/// has in flight, so a dropped drawable's reading, which arrives within a
+/// few refreshes, still finds its entry.
+pub(crate) const DISCARDED_CAPACITY: usize = 8;
+
+/// The render thread's book of the drawable it holds: which one a present
+/// shows, and which ones it dropped without a present.
+///
+/// Metal reports every drawable it hands out, presented or not (a dropped
+/// one with no time), so the book is what tells a dropped drawable's
+/// reading from a frame's. Fixed size; it never allocates.
+#[derive(Debug, Default)]
+pub(crate) struct DrawableBook {
+    held: Option<u64>,
+    discarded: [Option<u64>; DISCARDED_CAPACITY],
+    next: usize,
+}
+
+// Only `metrics` builds keep a book.
+#[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+impl DrawableBook {
+    pub(crate) const fn new() -> Self {
+        Self {
+            held: None,
+            discarded: [None; DISCARDED_CAPACITY],
+            next: 0,
+        }
+    }
+
+    /// An acquire returned drawable `drawable_id` (`None`: no id known). A
+    /// drawable still held was dropped by the acquire's caller.
+    pub(crate) fn acquired(&mut self, drawable_id: Option<u64>) {
+        self.discard();
+        self.held = drawable_id;
+    }
+
+    /// The held drawable was presented: its id, once.
+    pub(crate) const fn presented(&mut self) -> Option<u64> {
+        self.held.take()
+    }
+
+    /// The held drawable was dropped without a present.
+    pub(crate) fn discard(&mut self) {
+        if let Some(drawable_id) = self.held.take() {
+            self.discarded[self.next] = Some(drawable_id);
+            self.next = (self.next + 1) % DISCARDED_CAPACITY;
+        }
+    }
+
+    /// Whether `drawable_id` was dropped unpresented; forgets it.
+    pub(crate) fn take_discarded(&mut self, drawable_id: u64) -> bool {
+        self.discarded
+            .iter_mut()
+            .find(|entry| **entry == Some(drawable_id))
+            .map(Option::take)
+            .is_some()
+    }
+}
+
 type PresentedHandler = RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLDrawable>>)>;
 
 /// A [`WindowLayer`]'s state.
@@ -570,6 +629,33 @@ mod tests {
             seen.push((entry.drawable_id, entry.reading_host_s()))
         });
         assert_eq!(seen, [(7, Some(12.5)), (8, None)]);
+    }
+
+    /// A drawable dropped without a present is remembered, so its reading
+    /// (which still comes, with no time) is told from a frame's.
+    #[test]
+    fn the_drawable_book_tells_discarded_drawables_from_presented_ones() {
+        let mut book = DrawableBook::new();
+        assert_eq!(book.presented(), None, "nothing held");
+        book.acquired(Some(4));
+        book.discard();
+        book.acquired(Some(5));
+        assert_eq!(book.presented(), Some(5));
+        assert_eq!(book.presented(), None, "a drawable presents once");
+        assert!(book.take_discarded(4), "4 was dropped unpresented");
+        assert!(!book.take_discarded(4), "and its reading comes once");
+        assert!(!book.take_discarded(5), "5 was presented");
+        // A held drawable that a new acquire replaces was dropped too.
+        book.acquired(Some(6));
+        book.acquired(Some(7));
+        assert!(book.take_discarded(6));
+        // The book remembers the newest discards.
+        for id in 10..10 + DISCARDED_CAPACITY as u64 + 2 {
+            book.acquired(Some(id));
+            book.discard();
+        }
+        assert!(!book.take_discarded(10), "the oldest was forgotten");
+        assert!(book.take_discarded(10 + DISCARDED_CAPACITY as u64 + 1));
     }
 
     /// Every drawable wgpu acquires on the surface passes through the
