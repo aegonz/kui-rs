@@ -121,10 +121,11 @@ pub struct TextKey {
 }
 
 /// [`ShapeAttrs`] as hashable key fields, letter spacing at the shaping
-/// scale.
+/// scale. The family is its id, 0 for none, so hashing it is one `u32`
+/// write rather than an `Option` discriminant and the id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ShapeAttrsKey {
-    family: Option<FontFamily>,
+    family: u32,
     letter_spacing_bits: u32,
     line_height_bits: u32,
     max_lines: u32,
@@ -175,7 +176,7 @@ impl TextKey {
             content_len: u32::try_from(content.len()).unwrap_or(u32::MAX),
             font_size_bits: (font_size * scale).to_bits(),
             shape: ShapeAttrsKey {
-                family,
+                family: family.map_or(0, FontFamily::id),
                 letter_spacing_bits: (letter_spacing * scale).to_bits(),
                 line_height_bits: line_height.to_bits(),
                 max_lines,
@@ -598,6 +599,33 @@ mod tests {
             None,
         );
         assert_eq!(first, again, "one name is one family across interns");
+    }
+
+    #[test]
+    fn the_family_hashes_as_one_word() {
+        #[derive(Default)]
+        struct Writes(Vec<usize>);
+        impl Hasher for Writes {
+            fn finish(&self) -> u64 {
+                0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.push(bytes.len());
+            }
+        }
+        let writes = |style: &TextStyle| {
+            let mut hasher = Writes::default();
+            TextKey::new("x", style, None).shape.hash(&mut hasher);
+            hasher.0
+        };
+        let none = writes(&TextStyle::default());
+        let some = writes(&TextStyle::default().font_family("Inter"));
+        assert_eq!(none, some, "a family adds no hasher write");
+        assert_eq!(some[0], 4, "the family is one u32");
+        assert_ne!(
+            TextKey::new("x", &TextStyle::default(), None),
+            TextKey::new("x", &TextStyle::default().font_family("Inter"), None)
+        );
     }
 
     #[test]

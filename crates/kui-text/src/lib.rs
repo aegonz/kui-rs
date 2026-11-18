@@ -41,8 +41,7 @@ pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub(crate) use shaped_text_cache::shape_cached;
 pub use shaped_text_cache::{ShapedTextCache, TextKey, WidthKey};
 pub use style::{
-    FontStyle, FontWeight, NUMERIC_FEATURES, ShapeAttrs, TextDecoration, TextOverflow, TextShaping,
-    TextStyle,
+    FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping, TextStyle,
 };
 pub use system::{FontId, TextBuffer, TextSystem};
 

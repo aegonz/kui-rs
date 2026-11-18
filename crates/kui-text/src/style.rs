@@ -129,9 +129,8 @@ pub enum TextShaping {
     /// for password masks and other contexts where you need predictable,
     /// literal glyph layout.
     Basic,
-    /// Full shaping with the font features [`NUMERIC_FEATURES`] sets:
-    /// contextual alternates, ligatures, kerning and random alternates off,
-    /// tabular figures on, where the font has them. For prices and other
+    /// Full shaping with these OpenType features: `calt`, `liga`, `clig`,
+    /// `kern` and `rand` off, `tnum` on, where the font has them. For prices and other
     /// figures that change in place: a digit's advance does not depend on
     /// its neighbours.
     Numeric,
@@ -143,7 +142,7 @@ pub enum TextShaping {
 ///
 /// `rand` is off because the shaper enables random alternates by default
 /// and they depend on position.
-pub const NUMERIC_FEATURES: [([u8; 4], u32); 6] = [
+pub(crate) const NUMERIC_FEATURES: [([u8; 4], u32); 6] = [
     (*b"calt", 0),
     (*b"liga", 0),
     (*b"clig", 0),

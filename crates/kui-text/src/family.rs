@@ -13,14 +13,17 @@
 //! Interning takes the table's read lock, and its write lock only for a
 //! name it has not seen, which it leaks so [`FontFamily::name`] can hand out
 //! `&'static str` without a lock. The table holds at most
-//! [`FontFamily::CAPACITY`] names. Past that, [`FontFamily::intern`] returns
-//! [`FontFamily::OVERFLOW`], which resolves like a family no font provides,
-//! counts the refusal and warns once: a field that interns what a user types
-//! must not be able to take the process down. [`FontFamily::lookup`] finds a
-//! name without interning it, for a font picker that tries names.
+//! [`FontFamily::CAPACITY`] names of at most [`FontFamily::MAX_NAME_LEN`]
+//! bytes, so the leak is bounded. Past the cap, or for a longer name,
+//! [`FontFamily::intern`] returns [`FontFamily::OVERFLOW`], which resolves
+//! like a family no font provides, counts the refusal and warns once: a
+//! field that interns what a user types must not be able to take the
+//! process down. [`FontFamily::lookup`] finds a name without interning it:
+//! a font picker calls it while the user types and interns only the name
+//! the user commits.
 //!
-//! Code that names a family on every rebuild uses [`font_family!`], which
-//! interns once per call site and then costs one atomic load.
+//! Code that names a fixed family on every rebuild uses [`font_family!`],
+//! which interns once per call site and then costs one atomic load.
 //!
 //! [`font_family!`]: crate::font_family
 
@@ -34,6 +37,9 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 /// Names the process table holds before [`FontFamily::intern`] overflows.
 const CAPACITY: usize = 1024;
+
+/// The longest name, in bytes, [`FontFamily::intern`] adds to a table.
+const MAX_NAME_LEN: usize = 256;
 
 /// The name [`FontFamily::OVERFLOW`] gives the shaper. No font names
 /// itself this, so the shaper falls back as it does for any missing family.
@@ -52,8 +58,13 @@ impl FontFamily {
     /// The number of distinct names the process table holds.
     pub const CAPACITY: usize = CAPACITY;
 
-    /// The family [`Self::intern`] returns once the table is full. It
-    /// resolves like a family no font provides.
+    /// The longest name, in bytes, [`Self::intern`] adds. A longer name
+    /// gets [`Self::OVERFLOW`]; no installed family has such a name.
+    pub const MAX_NAME_LEN: usize = MAX_NAME_LEN;
+
+    /// The family [`Self::intern`] returns once the table is full, or for a
+    /// name longer than [`Self::MAX_NAME_LEN`]. It resolves like a family no
+    /// font provides.
     pub const OVERFLOW: Self = Self(NonZeroU32::new(CAPACITY as u32 + 1).unwrap());
 
     /// The family named `name`, added to the process table if it is new.
@@ -73,13 +84,18 @@ impl FontFamily {
         TABLE.lookup(name)
     }
 
+    /// This family's id: never 0, so a key can store "no family" as 0.
+    pub(crate) const fn id(self) -> u32 {
+        self.0.get()
+    }
+
     /// This family's name. Lock-free.
     pub fn name(self) -> &'static str {
         TABLE.name(self)
     }
 
-    /// How many [`Self::intern`] calls the full table has refused and
-    /// answered with [`Self::OVERFLOW`].
+    /// How many [`Self::intern`] calls the table has refused (because it was
+    /// full or the name was too long) and answered with [`Self::OVERFLOW`].
     pub fn overflow_count() -> u64 {
         TABLE.overflows.load(Ordering::Relaxed)
     }
@@ -112,9 +128,9 @@ impl From<&String> for FontFamily {
     }
 }
 
-/// The [`FontFamily`] named by a string expression, interned the first
-/// time this call site runs and read from a per-site static after that
-/// (one atomic load, no hash, no lock).
+/// The [`FontFamily`] named by a string literal, interned the first time
+/// this call site runs and read from a per-site static after that (one
+/// atomic load, no hash, no lock).
 ///
 /// ```
 /// use kui_text::{FontFamily, font_family};
@@ -123,11 +139,20 @@ impl From<&String> for FontFamily {
 /// assert_eq!(mono.name(), "JetBrainsMono Nerd Font");
 /// ```
 ///
-/// The name is read once per call site: a call site whose expression
-/// yields different names on different runs keeps the first.
+/// Only a literal is accepted. The static keeps the first name a call site
+/// interns, so an expression (a theme's family, a loop's name) would
+/// silently keep its first value; a name computed at run time goes through
+/// [`FontFamily::intern`]:
+///
+/// ```compile_fail
+/// use kui_text::font_family;
+///
+/// let name = "Inter";
+/// let _ = font_family!(name);
+/// ```
 #[macro_export]
 macro_rules! font_family {
-    ($name:expr) => {{
+    ($name:literal) => {{
         static FAMILY: ::std::sync::OnceLock<$crate::FontFamily> = ::std::sync::OnceLock::new();
         *FAMILY.get_or_init(|| $crate::FontFamily::intern($name))
     }};
@@ -163,6 +188,9 @@ impl<const N: usize> FamilyTable<N> {
     fn intern(&self, name: &str) -> FontFamily {
         #[cfg(test)]
         tests::note_intern();
+        if name.len() > MAX_NAME_LEN {
+            return self.overflow(name);
+        }
         if let Some(family) = self.lookup(name) {
             return family;
         }
@@ -189,12 +217,16 @@ impl<const N: usize> FamilyTable<N> {
     fn overflow(&self, name: &str) -> FontFamily {
         let refused = self.overflows.fetch_add(1, Ordering::Relaxed) + 1;
         if !self.warned.swap(true, Ordering::Relaxed) {
+            #[cfg(test)]
+            tests::note_warning();
+            // A refused name can be arbitrarily long; log its length, not it.
             tracing::warn!(
                 capacity = N,
+                max_name_len = MAX_NAME_LEN,
                 refused,
-                name,
-                "the font family table is full: this family and every later new one \
-                 shape in the fallback font"
+                name_len = name.len(),
+                "a font family was refused (the table is full or the name is too long): \
+                 it shapes in the fallback font; later refusals are counted, not logged"
             );
         }
         FontFamily::OVERFLOW
@@ -218,14 +250,23 @@ pub(crate) mod tests {
 
     thread_local! {
         static INTERNS: Cell<u64> = const { Cell::new(0) };
+        static WARNINGS: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(super) fn note_intern() {
         INTERNS.with(|count| count.set(count.get() + 1));
     }
 
+    pub(super) fn note_warning() {
+        WARNINGS.with(|count| count.set(count.get() + 1));
+    }
+
     fn interns() -> u64 {
         INTERNS.with(Cell::get)
+    }
+
+    fn warnings() -> u64 {
+        WARNINGS.with(Cell::get)
     }
 
     #[test]
@@ -283,6 +324,108 @@ pub(crate) mod tests {
         assert_eq!(table.name(first), "First");
         assert_eq!(table.name(FontFamily::OVERFLOW), OVERFLOW_NAME);
         assert_eq!(table.lookup("Third"), None);
+    }
+
+    #[test]
+    fn a_name_past_the_length_cap_overflows_and_is_counted() {
+        let table = FamilyTable::<4>::new();
+        let longest = "x".repeat(MAX_NAME_LEN);
+        let too_long = "x".repeat(MAX_NAME_LEN + 1);
+        let held = table.intern(&longest);
+        assert_ne!(held, FontFamily::OVERFLOW);
+        assert_eq!(table.name(held), longest);
+        assert_eq!(table.intern(&too_long), FontFamily::OVERFLOW);
+        assert_eq!(table.overflows.load(Ordering::Relaxed), 1);
+        assert_eq!(table.lookup(&too_long), None, "a refused name is not held");
+        assert_eq!(table.ids.read().len(), 1);
+    }
+
+    #[test]
+    fn the_overflow_warning_fires_once_per_table() {
+        let table = FamilyTable::<1>::new();
+        let before = warnings();
+        table.intern("Held");
+        assert_eq!(warnings(), before, "no warning below the cap");
+        for name in ["A", "B", "C"] {
+            assert_eq!(table.intern(name), FontFamily::OVERFLOW);
+        }
+        table.intern(&"y".repeat(MAX_NAME_LEN + 1));
+        assert_eq!(warnings() - before, 1, "four refusals, one warning");
+        assert_eq!(table.overflows.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn concurrent_interning_agrees_on_every_id() {
+        const THREADS: usize = 8;
+        const NAMES: usize = 64;
+        let table = FamilyTable::<{ NAMES * 2 }>::new();
+        let shared: Vec<String> = (0..NAMES).map(|i| format!("Shared {i}")).collect();
+        let barrier = std::sync::Barrier::new(THREADS);
+        let per_thread: Vec<Vec<(String, FontFamily)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let (table, shared, barrier) = (&table, &shared, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut seen = Vec::new();
+                        // Each thread walks the shared names from its own
+                        // offset, so first interns race on every name.
+                        for step in 0..NAMES {
+                            let name = &shared[(step + thread * 7) % NAMES];
+                            let family = table.intern(name);
+                            assert_eq!(table.name(family), name.as_str());
+                            seen.push((name.clone(), family));
+                        }
+                        seen
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("interning thread"))
+                .collect()
+        });
+        let mut ids = std::collections::HashMap::new();
+        for (name, family) in per_thread.into_iter().flatten() {
+            assert_ne!(family, FontFamily::OVERFLOW);
+            assert_eq!(
+                *ids.entry(name).or_insert(family),
+                family,
+                "one id per name"
+            );
+        }
+        assert_eq!(ids.len(), NAMES);
+        let distinct: std::collections::HashSet<_> = ids.values().copied().collect();
+        assert_eq!(distinct.len(), NAMES, "one name per id");
+        assert_eq!(table.ids.read().len(), NAMES);
+        assert_eq!(table.overflows.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn concurrent_interning_past_the_cap_overflows_without_panicking() {
+        const THREADS: usize = 8;
+        let table = FamilyTable::<4>::new();
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (table, barrier) = (&table, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..4 {
+                        let family = table.intern(&format!("Thread {thread} name {i}"));
+                        if family != FontFamily::OVERFLOW {
+                            assert_eq!(table.name(family), format!("Thread {thread} name {i}"));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(table.ids.read().len(), 4, "exactly the cap is held");
+        assert_eq!(
+            table.overflows.load(Ordering::Relaxed),
+            u64::try_from(THREADS * 4 - 4).expect("small"),
+            "every other intern is counted"
+        );
     }
 
     #[test]

@@ -640,8 +640,17 @@ fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
 /// Convert KUI TextStyle to cosmic-text Attrs.
 ///
 /// The family name is the interned `&'static str`, so the attrs borrow
-/// nothing from `style`. Only [`TextShaping::Numeric`] carries font
-/// features: one `Vec` on a shaping miss, none on a hit.
+/// nothing from `style`.
+///
+/// Only [`TextShaping::Numeric`] carries font features, and they cost
+/// allocations on a shaping miss (none on a hit). Each numeric buffer
+/// shaped allocates this feature `Vec`, cosmic-text's copy of it into each
+/// line's owned attrs, and, for every word shaped and every fallback font
+/// tried, two more: the attrs copy `AttrsList::get_span` returns and the
+/// harfrust feature list. So a numeric miss costs at least four `Vec`s more
+/// than an `Advanced` one. An ellipsized single-line miss shapes one buffer
+/// per width probe (the full text, the ellipsis, then a binary search over
+/// the graphemes, about log2 of their count), and pays that per probe.
 fn text_style_to_attrs(style: &TextStyle) -> Attrs<'static> {
     let family = match style.shape.family {
         Some(family) => Family::Name(family.name()),
