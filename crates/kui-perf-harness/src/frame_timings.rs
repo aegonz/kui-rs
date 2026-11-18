@@ -452,15 +452,27 @@ impl WindowTimingsReader {
     /// If the window exited with a frame still demanded, each of those
     /// slots also counts as demanded and missed. A `now` at or before the
     /// hub's last recorded event closes nothing new.
-    pub fn finish(mut self, now: Instant) -> FrameTimingsSection {
+    pub fn finish(self, now: Instant) -> FrameTimingsSection {
+        self.finish_with_records(now).0
+    }
+
+    /// [`finish`](Self::finish), handing back the interval's records too,
+    /// in the ring's commit order, for a caller that reads them per frame.
+    pub fn finish_with_records(mut self, now: Instant) -> (FrameTimingsSection, Vec<FrameTimings>) {
         self.read(0);
         let end = self.timings.link_slot_counters(now);
-        summarize_frame_timings(&FrameTimingsInput {
+        let section = summarize_frame_timings(&FrameTimingsInput {
             records: &self.records,
             records_dropped: self.dropped,
             link_slots: link_slot_delta(&self.slots_at_start, &end),
             gpu_status: self.timings.gpu_timing_status(),
-        })
+        });
+        (section, self.records)
+    }
+
+    /// Records the interval's buffer holds before it must grow.
+    pub fn records_capacity(&self) -> usize {
+        self.records.capacity()
     }
 
     fn read(&mut self, hold_back: u64) {
@@ -907,6 +919,42 @@ mod tests {
             "the held-back record was read after its amendment"
         );
         section.validate("test").expect("valid interval");
+    }
+
+    /// The records handed back are the ones the section counted, each once,
+    /// and a buffer reserved for the interval never grows inside it.
+    #[test]
+    fn finishing_with_records_hands_back_the_interval_s_records() {
+        let timings = Arc::new(WindowTimings::new(
+            WindowSessionId::next(),
+            Duration::from_micros(8_333),
+            64,
+        ));
+        timings.commit_frame(record(1, 8, FrameOutcome::Submitted, false));
+        let mut reader =
+            WindowTimingsReader::try_start_with_capacity(Arc::clone(&timings), Instant::now(), 200)
+                .expect("reserved");
+        let reserved = reader.records_capacity();
+        assert!(reserved >= 200);
+        for id in 2..=150 {
+            timings.commit_frame(record(id, id * 8, FrameOutcome::Submitted, id % 3 == 0));
+            if id % 10 == 0 {
+                reader.poll();
+            }
+        }
+        assert_eq!(
+            reader.records_capacity(),
+            reserved,
+            "no growth inside the interval"
+        );
+        let (section, records) = reader.finish_with_records(Instant::now());
+        assert_eq!(section.records, 149);
+        let ids: Vec<u64> = records.iter().map(|record| record.frame_id).collect();
+        assert_eq!(
+            ids,
+            (2..=150).collect::<Vec<_>>(),
+            "each record once, in commit order"
+        );
     }
 
     #[test]
