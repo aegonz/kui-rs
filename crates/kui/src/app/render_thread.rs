@@ -645,6 +645,10 @@ fn render_loop_with_clock(
                 // GPU's time. A rider configure does not touch the GPU's
                 // time, so it is noted on every submitted frame.
                 wake.note_gpu_cost(outcome.gpu_cost());
+                // The same poll's newest cost, with the frame it belongs to.
+                if let Some(newest) = outcome.gpu_newest() {
+                    wake.note_gpu_frame_cost(newest.frame_id, newest.cost);
+                }
                 // V1-D12, ADR-047 rule 4: store this frame's presented
                 // feedback for the FrameScheduler on the window's WakeSlot.
                 // The window task feeds it to the scheduler on its next
@@ -2537,6 +2541,51 @@ mod tests {
                 "the present's report replaces the last one"
             );
         }
+    }
+
+    /// The newest frame-tagged GPU cost a present's poll read reaches the
+    /// wake slot with its frame id, in every build.
+    #[test]
+    fn a_submitted_frame_stores_the_newest_tagged_gpu_cost() {
+        use super::super::wake::WakeSlot;
+        use crate::graphics::FrameGpuCost;
+
+        struct TaggedPresenter;
+
+        impl PresentFrame for TaggedPresenter {
+            fn present_frame(&mut self, _snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+                let newest = FrameGpuCost {
+                    frame_id: 7,
+                    cost: Duration::from_micros(2_500),
+                };
+                let outcome = SurfaceFrameOutcome::for_test(SurfaceFrameStatus::Submitted);
+                #[cfg(not(feature = "metrics"))]
+                let outcome = outcome.with_gpu_newest(Some(newest));
+                #[cfg(feature = "metrics")]
+                let outcome = {
+                    let mut completed = crate::graphics::GpuCompletions::EMPTY;
+                    completed.push(FrameGpuCost {
+                        frame_id: 6,
+                        cost: Duration::from_micros(2_400),
+                    });
+                    completed.push(newest);
+                    outcome.with_gpu_completions(completed)
+                };
+                outcome
+            }
+        }
+
+        let mailbox = FrameMailbox::new();
+        publish(&mailbox, snapshot(9));
+        mailbox.shutdown();
+        let wake = WakeSlot::new();
+        render_loop(TaggedPresenter, &mailbox, &wake, &RenderTimings::default());
+        assert_eq!(
+            wake.take_gpu_frame_cost(),
+            Some((7, Duration::from_micros(2_500))),
+            "frame 7's cost, read at frame 9's present"
+        );
+        assert_eq!(wake.take_gpu_frame_cost(), None, "a take drains");
     }
 
     #[test]
