@@ -11,10 +11,19 @@
 //! and scale. Nothing in wgpu-hal writes the properties `configure_layer`
 //! sets.
 //!
-//! With a [`DrawableTap`], the layer adds one presented handler to each
-//! drawable it hands out and notes the drawable's id; the handler writes
-//! the drawable's presented time into the tap's ring. The handler and the
-//! drawing thread share the ring and nothing else.
+//! With a [`DrawableTap`], which every KUI window's layer has, the layer
+//! adds one presented handler to each drawable it hands out and notes the
+//! drawable's id; the handler writes the drawable's presented time into the
+//! tap's ring. The handler and the drawing thread share the ring and
+//! nothing else.
+//!
+//! Cost, in every build. Every acquire passes through the override: a
+//! `super` dispatch to `nextDrawable` and an `Option` check, then two
+//! Objective-C messages, `addPresentedHandler:` (Metal copies the layer's
+//! one heap block, which is a retain) and `drawableID`, and one relaxed
+//! store. The handler, on a thread Metal picks, sends `drawableID` and
+//! `presentedTime` and pushes one ring entry: atomics only, no lock, no
+//! allocation. The surface also keeps the window alive (`Arc<Window>`).
 //!
 //! Untestable without a window: whether the handlers fire for drawables on
 //! screen, and the presented times they report. The layer's geometry, its
