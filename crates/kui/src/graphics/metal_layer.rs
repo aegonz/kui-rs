@@ -282,8 +282,11 @@ impl WindowLayer {
             .cast()
     }
 
-    /// Take the view layer's new scale or bounds. Inside a notification a
-    /// transaction is open, so the change does not animate.
+    /// Take the view layer's new scale or bounds, in one nested transaction
+    /// with implicit actions off: an open transaction alone does not stop a
+    /// quarter-second animation, which top-left gravity would show during a
+    /// live resize. Its commit restores the enclosing setting. Main thread,
+    /// on a resize or a scale change only.
     fn follow_root(
         &self,
         key_path: Option<&NSString>,
@@ -294,6 +297,8 @@ impl WindowLayer {
         let Some(new) = change.and_then(|change| change.objectForKey(key)) else {
             return;
         };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
         if key_path == Some(ns_string!("contentsScale")) {
             if let Ok(scale) = new.downcast::<NSNumber>() {
                 self.setContentsScale(scale.as_cgfloat());
@@ -305,6 +310,7 @@ impl WindowLayer {
                 self.setFrame(bounds);
             }
         }
+        CATransaction::commit();
     }
 }
 
@@ -418,11 +424,43 @@ fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) ->
 #[cfg(test)]
 mod tests {
     use objc2_06::rc::Retained;
+    use objc2_06::runtime::NSObjectProtocol;
     use objc2_06::{ClassType, msg_send};
     use objc2_core_graphics_03::{CGColorSpace, kCGColorSpaceSRGB};
-    use objc2_quartz_core_03::{CALayer, CATransaction};
+    use objc2_quartz_core_03::{CAAction, CALayer, CALayerDelegate, CATransaction};
 
     use super::*;
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; the probe only
+        // counts the action lookups Core Animation asks it for.
+        #[unsafe(super(NSObject))]
+        #[name = "KuiTestActionProbe"]
+        #[ivars = std::cell::Cell<usize>]
+        struct ActionProbe;
+
+        unsafe impl NSObjectProtocol for ActionProbe {}
+
+        unsafe impl CALayerDelegate for ActionProbe {
+            #[unsafe(method_id(actionForLayer:forKey:))]
+            fn action_for_layer(
+                &self,
+                _layer: &CALayer,
+                _key: &NSString,
+            ) -> Option<Retained<ProtocolObject<dyn CAAction>>> {
+                self.ivars().set(self.ivars().get() + 1);
+                None
+            }
+        }
+    );
+
+    impl ActionProbe {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(std::cell::Cell::new(0));
+            // SAFETY: NSObject's initializer on a fresh allocation.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     /// A Metal-only instance and a surface on the window layer, by the path
     /// a window's surface takes.
@@ -578,6 +616,44 @@ mod tests {
         // SAFETY: the array is read, not mutated.
         let sublayers = unsafe { root.sublayers() }.expect("the view layer has a sublayer");
         assert_eq!(sublayers.count(), 1);
+    }
+
+    /// Following the view layer never animates: a resize or a new scale
+    /// inside a transaction with implicit actions on asks the window layer
+    /// for no action and adds it no animation, and leaves the enclosing
+    /// setting as it was. Core Animation asks a layer's delegate for each
+    /// action it would run, headless too, so the probe sees an animating
+    /// change.
+    #[test]
+    fn following_the_view_layer_does_not_animate() {
+        use objc2_foundation_03::{NSPoint as CGPoint, NSRect as CGRect, NSSize as CGSize};
+
+        let root = CALayer::new();
+        root.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(80.0, 60.0)));
+        let layer = WindowLayer::new(&root, None);
+        let probe = ActionProbe::new();
+        layer.setDelegate(Some(ProtocolObject::from_ref(&*probe)));
+        CATransaction::begin();
+        CATransaction::setDisableActions(false);
+        root.setContentsScale(2.0);
+        root.setBounds(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(300.0, 200.0),
+        ));
+        let follow_asked = probe.ivars().get();
+        let keys = layer.animationKeys().map_or(0, |keys| keys.count());
+        let enclosing = CATransaction::disableActions();
+        // The control: a change made here, with actions on, is asked for.
+        layer.setOpacity(0.5);
+        let control_asked = probe.ivars().get() - follow_asked;
+        CATransaction::commit();
+        layer.setDelegate(None);
+        assert_eq!(control_asked, 1, "the probe sees an animating change");
+        assert_eq!(follow_asked, 0, "the follow asked for an action");
+        assert_eq!(keys, 0, "the follow added an animation");
+        assert!(!enclosing, "the enclosing transaction keeps its actions");
+        assert_eq!(layer.contentsScale(), 2.0);
+        assert_eq!(layer.bounds().size, CGSize::new(300.0, 200.0));
     }
 
     /// Either layer can go first: the window layer stops observing a view
