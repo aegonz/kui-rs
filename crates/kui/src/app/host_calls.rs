@@ -57,13 +57,20 @@ impl HostCalls {
         *self == Self::default()
     }
 
-    /// Fold `newer` in: each call it carries replaces this one's.
+    /// Fold `newer` in: each call it carries replaces this one's. A newer
+    /// IME switch drops the area held before it, which belongs to the field
+    /// that had focus then; only an area written with or after the switch
+    /// is kept.
     pub(crate) fn merge(&mut self, newer: Self) {
         self.cursor = newer.cursor.or(self.cursor);
         self.cursor_visible = newer.cursor_visible.or(self.cursor_visible);
         self.grab = newer.grab.or(self.grab);
         self.ime_allowed = newer.ime_allowed.or(self.ime_allowed);
-        self.ime_area = newer.ime_area.or(self.ime_area);
+        self.ime_area = if newer.ime_allowed.is_some() {
+            newer.ime_area
+        } else {
+            newer.ime_area.or(self.ime_area)
+        };
     }
 
     /// The calls carried, in the order the host makes them: cursor,
@@ -502,6 +509,47 @@ mod tests {
         assert_eq!(
             cell.take().in_order().collect::<Vec<_>>(),
             [HostCall::ImeAllowed(false)]
+        );
+    }
+
+    /// IME switched off and on again within one drain (focus moved from one
+    /// field to another through a non-text element): the host gets IME on
+    /// and no area until the new field's caret is written, never the old
+    /// field's.
+    #[test]
+    fn an_area_written_before_ime_went_off_and_on_again_is_not_made() {
+        let (cell, _sink) = HostCallCell::counting(WindowId::next());
+        cell.write(HostCalls {
+            ime_area: Some(AREA),
+            ..HostCalls::default()
+        });
+        cell.write(HostCalls {
+            ime_allowed: Some(false),
+            ..HostCalls::default()
+        });
+        cell.write(HostCalls {
+            ime_allowed: Some(true),
+            ..HostCalls::default()
+        });
+        assert_eq!(
+            cell.take().in_order().collect::<Vec<_>>(),
+            [HostCall::ImeAllowed(true)],
+            "the old field's area is gone"
+        );
+        let new_area = ImeArea { x: 300, ..AREA };
+        cell.write(HostCalls {
+            ime_area: Some(AREA),
+            ..HostCalls::default()
+        });
+        cell.write(HostCalls {
+            ime_allowed: Some(true),
+            ime_area: Some(new_area),
+            ..HostCalls::default()
+        });
+        assert_eq!(
+            cell.take().in_order().collect::<Vec<_>>(),
+            [HostCall::ImeAllowed(true), HostCall::ImeArea(new_area)],
+            "an area written with the switch is kept"
         );
     }
 
