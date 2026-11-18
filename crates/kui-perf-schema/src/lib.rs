@@ -12,12 +12,15 @@
 //!
 //! - Missing is never zero. Every measured quantity is a `Metric`, either
 //!   `measured` or `not_captured` with a closed `NotCapturedReason`. No
-//!   field has a serde default, so an absent key fails to parse, with two
-//!   exceptions on `AppReport`: reports written before `compiles` and
-//!   `startup` existed have neither, and must stay readable without a
-//!   `SCHEMA_VERSION` change. An absent `startup` reads as `not_captured`
-//!   (`stage_not_stamped`); an absent `compiles` reads as zero counts, the
-//!   one place an absent key reads as zero.
+//!   field has a serde default, so an absent key fails to parse, with four
+//!   exceptions for documents written before the field existed, which must
+//!   stay readable without a `SCHEMA_VERSION` change. On `AppReport`, an
+//!   absent `startup` reads as `not_captured` (`stage_not_stamped`) and an
+//!   absent `compiles` as zero counts. In `FrameTimingsSection`, an absent
+//!   `presented` reads as `not_captured` (`driver_lacks_measurement`), and
+//!   an absent `presented_source.drawable_missing` as 0: no reading could
+//!   be missing before readings existed. Those two are the places an absent
+//!   key reads as zero.
 //! - Populations are explicit. A `Distribution` carries its sample count,
 //!   and an empty population cannot be written as zeros.
 //! - Allocation totals are exact integers with an iteration count, and
@@ -65,7 +68,7 @@ pub use error::SchemaError;
 pub use frame_timings::{
     FRAME_SPAN_STAGES, FRAME_STAGE_NAMES, FrameOutcomeCounts, FrameSpans, FrameTimingsSection,
     GpuTimingSection, GpuTimingState, InputLatencySection, LinkSlotSection, PresentedSourceCounts,
-    REPLACED_FRAME_SPAN_STAGES,
+    PresentedTimeSection, REPLACED_FRAME_SPAN_STAGES, RefreshCount, SignedDistribution,
 };
 pub use identity::{
     AllocatorMode, CALIBRATION_ID_ENV, CaptureIdentity, FrameBoundary, GpuAdapterIdentity,

@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::SchemaError;
-use crate::metric::{Distribution, Metric};
+use crate::metric::{Distribution, Metric, NotCapturedReason};
 
 /// `kui_frame::timings::FrameStage::name()` of every stage, in pipeline order.
 pub const FRAME_STAGE_NAMES: [&str; 13] = [
@@ -332,6 +332,118 @@ pub struct FrameTimingsSection {
     pub link_slots: LinkSlotSection,
     /// GPU timing.
     pub gpu: GpuTimingSection,
+    /// Drawables' presented times against the refresh each frame aimed at.
+    /// Not captured off a windowed macOS driver, when no frame had both a
+    /// reading and a target, and in documents written before the field
+    /// existed (an absent key, the one serde default in this section).
+    #[serde(default = "presented_not_captured")]
+    pub presented: Metric<PresentedTimeSection>,
+}
+
+const fn presented_not_captured() -> Metric<PresentedTimeSection> {
+    Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+}
+
+/// A population of signed values: like [`Distribution`], with its
+/// smallest sample, for a quantity that can be negative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedDistribution {
+    /// Number of samples; at least 1 in a valid document.
+    pub samples: u64,
+    /// Smallest sample.
+    pub min: i64,
+    /// 50th percentile.
+    pub p50: i64,
+    /// 95th percentile.
+    pub p95: i64,
+    /// 99th percentile.
+    pub p99: i64,
+    /// Largest sample.
+    pub max: i64,
+    /// Integer mean, truncated toward zero.
+    pub mean: i64,
+}
+
+impl SignedDistribution {
+    /// Percentiles of `values` by [`Distribution::from_samples`]'s index
+    /// rule, or `None` for an empty population.
+    pub fn from_samples(values: &[i64]) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let at = |q: f64| sorted[((q * (n as f64 - 1.0)).round() as usize).min(n - 1)];
+        let sum: i128 = sorted.iter().map(|value| i128::from(*value)).sum();
+        Some(Self {
+            samples: n as u64,
+            min: sorted[0],
+            p50: at(0.50),
+            p95: at(0.95),
+            p99: at(0.99),
+            max: sorted[n - 1],
+            mean: i64::try_from(sum / n as i128).unwrap_or(i64::MAX),
+        })
+    }
+
+    /// Check the population size and the ordering invariants.
+    pub fn validate(&self, document: &'static str, field: &str) -> Result<(), SchemaError> {
+        if self.samples == 0 {
+            return Err(SchemaError::invalid(
+                document,
+                field,
+                "empty population (samples = 0)",
+            ));
+        }
+        if self.min > self.p50 || self.p50 > self.p95 || self.p95 > self.p99 || self.p99 > self.max
+        {
+            return Err(SchemaError::invalid(
+                document,
+                field,
+                format!(
+                    "percentiles out of order: min {} p50 {} p95 {} p99 {} max {}",
+                    self.min, self.p50, self.p95, self.p99, self.max
+                ),
+            ));
+        }
+        if self.mean < self.min || self.mean > self.max {
+            return Err(SchemaError::invalid(
+                document,
+                field,
+                format!(
+                    "mean {} outside min {} and max {}",
+                    self.mean, self.min, self.max
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Frames that reached the glass `refreshes` refreshes after the one they
+/// aimed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshCount {
+    /// `round((presented - target) / period)`, halves away from zero.
+    pub refreshes: i64,
+    /// Frames, at least 1.
+    pub frames: u64,
+}
+
+/// Submitted frames whose drawable reported a presented time and whose
+/// frame had a target refresh, V(k+1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresentedTimeSection {
+    /// Presented time minus the target refresh, in ns: negative for a frame
+    /// shown before the refresh it aimed at.
+    pub after_target_ns: SignedDistribution,
+    /// The same frames by refreshes after the target, ascending. Their
+    /// most common value is the display depth the window read.
+    pub refreshes_after_target: Vec<RefreshCount>,
 }
 
 impl FrameTimingsSection {
@@ -393,7 +505,61 @@ impl FrameTimingsSection {
             self.outcomes.submitted,
         )?;
         self.validate_input(document)?;
-        self.validate_gpu(document)
+        self.validate_gpu(document)?;
+        self.validate_presented(document)
+    }
+
+    fn validate_presented(&self, document: &'static str) -> Result<(), SchemaError> {
+        let Metric::Measured(presented) = &self.presented else {
+            return Ok(());
+        };
+        let field = "frame_timings.presented.after_target_ns";
+        presented.after_target_ns.validate(document, field)?;
+        let readings = self.input.presented_source.drawable_presented_time;
+        if presented.after_target_ns.samples > readings {
+            return Err(SchemaError::invalid(
+                document,
+                field,
+                format!(
+                    "{} samples exceed the {readings} frames with a drawable's time",
+                    presented.after_target_ns.samples
+                ),
+            ));
+        }
+        let field = "frame_timings.presented.refreshes_after_target";
+        let mut frames: u64 = 0;
+        let mut previous: Option<i64> = None;
+        for count in &presented.refreshes_after_target {
+            if previous.is_some_and(|previous| previous >= count.refreshes) {
+                return Err(SchemaError::invalid(
+                    document,
+                    field,
+                    "refreshes must be ascending and distinct",
+                ));
+            }
+            if count.frames == 0 {
+                return Err(SchemaError::invalid(
+                    document,
+                    field,
+                    format!("{} refreshes with no frame", count.refreshes),
+                ));
+            }
+            previous = Some(count.refreshes);
+            frames = frames.checked_add(count.frames).ok_or_else(|| {
+                SchemaError::invalid(document, field, "the frame counts overflow u64")
+            })?;
+        }
+        if frames != presented.after_target_ns.samples {
+            return Err(SchemaError::invalid(
+                document,
+                field,
+                format!(
+                    "{frames} frames for {} samples",
+                    presented.after_target_ns.samples
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn validate_input(&self, document: &'static str) -> Result<(), SchemaError> {
@@ -546,7 +712,6 @@ fn bounded_population(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metric::NotCapturedReason;
 
     fn measured(samples: u64) -> Metric<Distribution> {
         Metric::Measured(Distribution {
@@ -626,6 +791,7 @@ mod tests {
                 busy_ns: not_captured(NotCapturedReason::GpuTimingNotCompiled),
                 span_ns: not_captured(NotCapturedReason::GpuTimingNotCompiled),
             },
+            presented: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
         }
     }
 
@@ -790,6 +956,7 @@ mod tests {
                 busy_ns: not_captured(NotCapturedReason::GpuTimingNotCompiled),
                 span_ns: not_captured(NotCapturedReason::GpuTimingNotCompiled),
             },
+            presented: Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement),
         };
         empty.validate("test").expect("an empty interval is valid");
     }
@@ -919,6 +1086,124 @@ mod tests {
         let mut state = valid;
         state["gpu"]["status"] = serde_json::json!("sometimes");
         assert!(serde_json::from_value::<FrameTimingsSection>(state).is_err());
+    }
+
+    /// A section whose submitted frames all carry their drawable's time.
+    fn presented_section() -> FrameTimingsSection {
+        let mut section = section();
+        section.input.presented_source = PresentedSourceCounts {
+            none: 0,
+            present_call_lower_bound: 0,
+            drawable_presented_time: 8,
+            drawable_missing: 0,
+        };
+        section.presented = Metric::Measured(PresentedTimeSection {
+            after_target_ns: SignedDistribution::from_samples(&[
+                -1_100_000, 200_000, 900_000, 1_500_000, 2_900_000, 8_000_000, 9_000_000,
+            ])
+            .expect("samples"),
+            refreshes_after_target: vec![
+                RefreshCount {
+                    refreshes: 0,
+                    frames: 5,
+                },
+                RefreshCount {
+                    refreshes: 1,
+                    frames: 2,
+                },
+            ],
+        });
+        section
+    }
+
+    #[test]
+    fn a_section_with_presented_times_validates_and_round_trips() {
+        let section = presented_section();
+        section
+            .validate("test")
+            .expect("consistent presented times");
+        let json = serde_json::to_string(&section).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FrameTimingsSection>(&json).unwrap(),
+            section
+        );
+    }
+
+    #[test]
+    fn a_signed_distribution_keeps_early_frames() {
+        let distribution =
+            SignedDistribution::from_samples(&[-3, -1, 0, 2, 9]).expect("five samples");
+        assert_eq!(distribution.samples, 5);
+        assert_eq!(distribution.min, -3);
+        assert_eq!(distribution.p50, 0);
+        assert_eq!(distribution.max, 9);
+        assert_eq!(distribution.mean, 1, "7 / 5, truncated");
+        assert_eq!(SignedDistribution::from_samples(&[]), None);
+        assert_eq!(
+            SignedDistribution::from_samples(&[-7, -2]).map(|d| d.mean),
+            Some(-4),
+            "a negative mean truncates toward zero"
+        );
+        distribution.validate("test", "x").expect("ordered");
+        let mut disordered = distribution;
+        disordered.min = 1;
+        assert!(disordered.validate("test", "x").is_err(), "min above p50");
+        let mut low_mean = distribution;
+        low_mean.mean = -4;
+        assert!(low_mean.validate("test", "x").is_err(), "mean below min");
+    }
+
+    #[test]
+    fn presented_times_cannot_exceed_the_drawable_readings() {
+        let mut section = presented_section();
+        section.input.presented_source.drawable_presented_time = 6;
+        section.input.presented_source.present_call_lower_bound = 2;
+        let error = section.validate("test").unwrap_err();
+        assert!(
+            error.to_string().contains("frame_timings.presented"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn refresh_counts_cover_the_presented_samples_in_order() {
+        let mut short = presented_section();
+        if let Metric::Measured(presented) = &mut short.presented {
+            presented.refreshes_after_target[1].frames = 1;
+        }
+        let error = short.validate("test").unwrap_err();
+        assert!(
+            error.to_string().contains("refreshes_after_target"),
+            "{error}"
+        );
+
+        let mut unordered = presented_section();
+        if let Metric::Measured(presented) = &mut unordered.presented {
+            presented.refreshes_after_target.swap(0, 1);
+        }
+        let error = unordered.validate("test").unwrap_err();
+        assert!(error.to_string().contains("ascending"), "{error}");
+
+        let mut empty = presented_section();
+        if let Metric::Measured(presented) = &mut empty.presented {
+            presented.refreshes_after_target.push(RefreshCount {
+                refreshes: 4,
+                frames: 0,
+            });
+        }
+        assert!(empty.validate("test").is_err(), "a refresh with no frame");
+    }
+
+    #[test]
+    fn a_document_from_before_presented_times_parses_as_not_captured() {
+        let mut older = serde_json::to_value(section()).unwrap();
+        older.as_object_mut().unwrap().remove("presented");
+        let section: FrameTimingsSection = serde_json::from_value(older).expect("older document");
+        assert_eq!(
+            section.presented,
+            Metric::NotCaptured(NotCapturedReason::DriverLacksMeasurement)
+        );
+        section.validate("test").expect("valid");
     }
 
     #[test]
