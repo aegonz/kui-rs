@@ -231,6 +231,7 @@ fn input_latency(submitted: &[&FrameTimings]) -> InputLatencySection {
             PresentedSource::None => sources.none += 1,
             PresentedSource::PresentCallLowerBound => sources.present_call_lower_bound += 1,
             PresentedSource::DrawablePresentedTime => sources.drawable_presented_time += 1,
+            PresentedSource::DrawableMissing => sources.drawable_missing += 1,
         }
         if let Some(latency) = record.input_to_present_call() {
             newest.push(latency.newest_ns);
@@ -668,6 +669,7 @@ mod tests {
                 none: 0,
                 present_call_lower_bound: 3,
                 drawable_presented_time: 0,
+                drawable_missing: 0,
             },
             "one presented source per submitted record; the Overwritten and \
              SkippedTransient records add no `none`"
@@ -973,6 +975,31 @@ mod tests {
         assert_eq!(section.outcomes.skipped_empty_damage, 1);
         assert_eq!(section.outcomes.submitted, 1);
         assert_eq!(section.swapped_after_acquire, 1);
+        section.validate("test").expect("consistent section");
+    }
+
+    #[test]
+    fn drawable_readings_are_counted_by_their_own_sources() {
+        use kui_frame::timings::DrawableReading;
+
+        let mut records = vec![
+            record(1, 0, FrameOutcome::Submitted, false),
+            record(2, 8, FrameOutcome::Submitted, false),
+            record(3, 16, FrameOutcome::Submitted, false),
+        ];
+        let glass = records[0].presented_ns + 20_000_000;
+        records[0].apply_drawable_reading(DrawableReading::Presented(glass));
+        records[1].apply_drawable_reading(DrawableReading::Missing);
+        let section = summarize_frame_timings(&input(&records, GpuTimingStatus::NotCompiled));
+        assert_eq!(
+            section.input.presented_source,
+            PresentedSourceCounts {
+                none: 0,
+                present_call_lower_bound: 1,
+                drawable_presented_time: 1,
+                drawable_missing: 1,
+            }
+        );
         section.validate("test").expect("consistent section");
     }
 }

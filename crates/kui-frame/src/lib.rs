@@ -58,6 +58,7 @@ mod latch;
 pub mod link_thread;
 mod outcome;
 mod presented;
+mod presented_join;
 pub mod qos;
 mod scheduler;
 mod slot;
@@ -79,6 +80,10 @@ pub use latch::{
 };
 pub use outcome::{SlotOutcome, SlotOutcomeCounts};
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
+pub use presented_join::{
+    DEPTH_WINDOW, DisplayDepth, MAX_DEPTH, MIN_DEPTH, MIN_DEPTH_SAMPLES, PRESENTED_JOIN_CAPACITY,
+    PendingPresent, PresentedJoin, refreshes_after_target,
+};
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, Presented, Produce, SchedulerConfig, SchedulerEvent,
 };

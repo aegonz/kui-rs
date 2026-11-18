@@ -201,9 +201,24 @@ pub enum PresentedSource {
     /// Lower bound: the `Queue::present` return. This is V0's fallback;
     /// the display latched later.
     PresentCallLowerBound,
-    /// Exact `MTLDrawable.presentedTime`. Set only if the presentedTime
-    /// spike's route is adopted.
+    /// Exact: the drawable's own `presentedTime`, from its presented
+    /// handler on Metal. It replaces the lower bound one to three
+    /// refreshes after the present call, when the render thread drains the
+    /// reading.
     DrawablePresentedTime,
+    /// The drawable's presented handler reported no time (`presentedTime`
+    /// 0): the reading is missing, for a drawable Metal did not show or
+    /// could not time. `presented_ns` keeps the present-call lower bound.
+    DrawableMissing,
+}
+
+/// What a drawable's presented handler reported for a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawableReading {
+    /// The drawable reached the glass at this stamp.
+    Presented(u64),
+    /// The handler had no time for it.
+    Missing,
 }
 
 /// Latency from the newest and the oldest input a frame consumed.
@@ -332,8 +347,8 @@ impl FrameTimings {
         self.input_latency_to(self.stamp(FrameStage::PresentCalled)?)
     }
 
-    /// Input → presented latency. It is a lower bound when
-    /// `presented_source` is `PresentCallLowerBound`.
+    /// Input → presented latency. It is a lower bound unless
+    /// `presented_source` is `DrawablePresentedTime`.
     pub fn input_to_presented(&self) -> Option<InputLatency> {
         if self.presented_ns == 0 {
             return None;
@@ -373,6 +388,21 @@ impl FrameTimings {
         if let Some(present_called) = self.stamp(FrameStage::PresentCalled) {
             self.presented_ns = present_called;
             self.presented_source = PresentedSource::PresentCallLowerBound;
+        }
+    }
+
+    /// Record what the frame's drawable reported: its presented time,
+    /// which replaces the lower bound, or no reading, which keeps it and
+    /// marks the source [`PresentedSource::DrawableMissing`].
+    pub const fn apply_drawable_reading(&mut self, reading: DrawableReading) {
+        match reading {
+            DrawableReading::Presented(presented_ns) => {
+                self.presented_ns = presented_ns;
+                self.presented_source = PresentedSource::DrawablePresentedTime;
+            }
+            DrawableReading::Missing => {
+                self.presented_source = PresentedSource::DrawableMissing;
+            }
         }
     }
 
@@ -474,6 +504,38 @@ mod tests {
             PresentedSource::PresentCallLowerBound
         );
         assert_eq!(record.input_to_presented(), record.input_to_present_call());
+    }
+
+    #[test]
+    fn a_drawable_reading_replaces_the_lower_bound() {
+        let mut record = FrameTimings::new(1);
+        record.input_count = 1;
+        record.input_oldest_ns = stamp_ns(at(Duration::from_millis(1)));
+        record.input_newest_ns = record.input_oldest_ns;
+        record.set_stamp(FrameStage::PresentCalled, at(Duration::from_millis(10)));
+        record.set_presented_lower_bound();
+        let glass = stamp_ns(at(Duration::from_millis(25)));
+        record.apply_drawable_reading(DrawableReading::Presented(glass));
+        assert_eq!(
+            record.presented_source,
+            PresentedSource::DrawablePresentedTime
+        );
+        assert_eq!(record.presented_ns, glass);
+        assert_eq!(
+            record.input_to_presented().map(|latency| latency.newest_ns),
+            Some(24_000_000)
+        );
+    }
+
+    #[test]
+    fn a_missing_reading_keeps_the_lower_bound_and_says_so() {
+        let mut record = FrameTimings::new(1);
+        record.set_stamp(FrameStage::PresentCalled, at(Duration::from_millis(10)));
+        record.set_presented_lower_bound();
+        let lower_bound = record.presented_ns;
+        record.apply_drawable_reading(DrawableReading::Missing);
+        assert_eq!(record.presented_source, PresentedSource::DrawableMissing);
+        assert_eq!(record.presented_ns, lower_bound, "0 is never a time");
     }
 
     #[test]
