@@ -11,8 +11,10 @@
 //! rasterization). The GPU atlas itself lives in
 //! `render::gpu::unified_atlas::UnifiedAtlas`.
 
+#[cfg(any(test, feature = "test-introspection"))]
+pub(crate) use kui_text::internal::shape_once;
 pub(crate) use kui_text::internal::{
-    PhysicalPositionedGlyph, lock_text_system, physical, shape_cached, shape_once,
+    PhysicalPositionedGlyph, lock_text_system, physical, shape_cached,
 };
 pub use kui_text::{
     DefaultFontFamily, FontId, GlyphRasterCache, GlyphRun, PositionedGlyph, RasterCacheStats,
