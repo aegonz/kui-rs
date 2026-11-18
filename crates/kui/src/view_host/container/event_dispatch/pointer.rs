@@ -1386,10 +1386,17 @@ fn dispatch_bubble_along_path_with_policy(
              handler may mutate its children, and only during its own dispatch",
             elem.element_id(),
         );
+        let painted_below = invalidate_ancestors;
         let result = dispatch(elem, bounds);
         invalidate_ancestors |= result.invalidation.needs_paint();
         if invalidate_ancestors {
             RepaintBoundaryElement::revoke_capture_of(elem);
+        }
+        // A descendant's paint mark (made by `route_source_invalidation`)
+        // needs the aggregate on every element above it, or the
+        // aggregate-gated paint clear cannot reach it.
+        if painted_below && let Some(flags) = elem.dirty_flags_mut() {
+            flags.mark_descendant_needs_paint();
         }
         if stop_on_handled && result.is_handled() {
             outcome = result;
@@ -1398,9 +1405,14 @@ fn dispatch_bubble_along_path_with_policy(
                 // order. Reading an ancestor early could invalidate raw
                 // descendant pointers that still await dispatch.
                 for &(ancestor, _, _) in stack[..depth].iter().rev() {
-                    // SAFETY: only not-yet-visited ancestors remain, and a
+                    // SAFETY: invariant (2) as in the dispatch loop: only
+                    // not-yet-visited ancestors remain, leaf to root, and a
                     // handler can mutate its own children, never ancestors.
-                    RepaintBoundaryElement::revoke_capture_of(unsafe { &*ancestor });
+                    let ancestor = unsafe { &mut *ancestor };
+                    RepaintBoundaryElement::revoke_capture_of(ancestor);
+                    if let Some(flags) = ancestor.dirty_flags_mut() {
+                        flags.mark_descendant_needs_paint();
+                    }
                 }
             }
             break;

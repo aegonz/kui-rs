@@ -489,7 +489,7 @@ impl ViewContainer {
         // work that can mutate overlay-relevant element state without a
         // recompose, so the next `rebuild()` must run the declarative
         // overlay sync (audit G8; see `handle_input_outcome`) — and
-        // can auto-paint-mark elements with no ancestor aggregate, so
+        // can set paint flags with no ancestor aggregate, so
         // the next paint-flag clear must be the full walk (audit I2).
         self.overlay_sync_pending = true;
         self.poison_scoped_paint_clear();

@@ -73,6 +73,7 @@ pub use key::Key;
 
 // Re-export core traits
 pub use context::{BuildContext, LayoutContext, LayoutCtx, RebuildCause};
+pub(crate) use dirty::uncovered_paint_marks;
 pub use dirty::{DirtyFlags, DirtyKind};
 pub use lifecycle::{ElementNode, ElementTree};
 pub use modifiers::{

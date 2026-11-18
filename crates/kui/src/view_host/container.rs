@@ -678,12 +678,17 @@ pub struct ViewContainer {
     /// walk. `true` only while every `needs_paint` set since the last
     /// clear is aggregate-covered — i.e. came from registry paint-kind
     /// marks, whose mark paths maintain `descendant_needs_paint` on
-    /// ancestors. Poisoned (set `false`) by every channel that can set
-    /// paint flags WITHOUT the aggregate: event dispatch entry points
-    /// (ADR-016 auto-paint), the long-press deadline pump, recompose
-    /// frames (rebuild-implied paint + fresh builds), overlay sync, and
-    /// any layout pass that gets past its early-out (layout-implied
-    /// paint + layout-time builds). Consumed and re-armed by
+    /// ancestors, or event paint outcomes (ADR-016), whose automatic mark
+    /// is followed by a walk of the delivery path that sets it. Poisoned
+    /// (set `false`) by every channel that can set paint flags WITHOUT
+    /// the aggregate: an input dispatch during which a handler called a
+    /// public `DirtyFlags::mark_*` method (counted by
+    /// `component::uncovered_paint_marks`), the long-press deadline pump,
+    /// accessibility actions, recompose frames (rebuild-implied paint +
+    /// fresh builds), overlay sync, and any layout pass that gets past its
+    /// early-out (layout-implied paint + layout-time builds). In debug
+    /// builds every scoped clear is followed by a whole-tree check that
+    /// no `needs_paint` survived it. Consumed and re-armed by
     /// `render_recorded` after each clear: the clear itself restores
     /// the clean-slate baseline the flag describes.
     scoped_paint_clear_ok: bool,
@@ -2954,8 +2959,9 @@ impl ViewContainer {
         // lifecycle — mirroring the reconciler's `clear_rebuild` and the
         // layout memo's `clear_layout`.
         //
-        // Audit I2: a pure paint tick — no recompose, no event dispatch,
-        // layout early-outed; the idle-dashboard hot path — clears via the
+        // Audit I2: a pure paint tick — no recompose, no input that marked
+        // flags outside the aggregate, layout early-outed; the
+        // idle-dashboard and crosshair hot paths — clears via the
         // aggregate-gated scoped walk (O(marked paths)). Any frame that
         // touched an unclassified flag channel poisoned
         // `scoped_paint_clear_ok` and pays the full walk, whose O(tree)
@@ -2963,6 +2969,11 @@ impl ViewContainer {
         // restores the clean-slate baseline, so the flag re-arms here.
         if std::mem::replace(&mut self.scoped_paint_clear_ok, true) {
             self.reconciler.clear_paint_flags_scoped();
+            // A flag the scoped walk left behind was set by a channel that
+            // neither maintained the aggregate nor poisoned the walk; it
+            // would stay set and repaint every frame.
+            #[cfg(debug_assertions)]
+            self.reconciler.assert_no_paint_flag_left();
         } else {
             self.reconciler.clear_paint_flags();
         }
@@ -2977,6 +2988,17 @@ impl ViewContainer {
     #[inline]
     pub(super) fn poison_scoped_paint_clear(&mut self) {
         self.scoped_paint_clear_ok = false;
+    }
+
+    /// Poison the scoped clear if a paint mark no ancestor aggregate covers
+    /// was made since `marks_before` was read from
+    /// [`crate::component::uncovered_paint_marks`]: a handler called a public
+    /// `DirtyFlags::mark_*` method during the dispatch that read it.
+    #[inline]
+    pub(super) fn poison_scoped_paint_clear_if_marked_since(&mut self, marks_before: u64) {
+        if crate::component::uncovered_paint_marks() != marks_before {
+            self.poison_scoped_paint_clear();
+        }
     }
 
     /// Render the view tree and return an owned [`FrameSnapshot`] of the

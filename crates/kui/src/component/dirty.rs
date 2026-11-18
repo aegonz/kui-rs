@@ -60,6 +60,33 @@
 //! }
 //! ```
 
+use std::cell::Cell;
+
+thread_local! {
+    /// Paint marks made on this thread through the public `mark_*` methods.
+    /// Such a mark sets `needs_paint` without the `descendant_needs_paint`
+    /// aggregate on the element's ancestors, so the aggregate-gated paint
+    /// clear cannot reach it.
+    static UNCOVERED_PAINT_MARKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Paint marks made on the calling thread that no ancestor aggregate covers.
+///
+/// The view container reads it before and after an input dispatch: when it
+/// moved, a handler set a paint flag the aggregate-gated clear cannot reach,
+/// and the next clear must walk the whole tree. Elements live on the thread
+/// that dispatches to them, so a thread-local count sees every mark a
+/// dispatch makes.
+#[inline]
+pub(crate) fn uncovered_paint_marks() -> u64 {
+    UNCOVERED_PAINT_MARKS.get()
+}
+
+#[inline]
+fn count_uncovered_paint_mark() {
+    UNCOVERED_PAINT_MARKS.set(UNCOVERED_PAINT_MARKS.get().wrapping_add(1));
+}
+
 /// The kind of dirty mark a state-change wants to apply to its subscribers.
 ///
 /// Subscribers default to `Rebuild` so the framework stays conservatively
@@ -246,6 +273,7 @@ impl DirtyFlags {
     /// `markNeedsPaint`.
     #[inline]
     pub fn mark_rebuild(&mut self) {
+        count_uncovered_paint_mark();
         self.needs_rebuild = true;
         self.needs_layout = true;
         self.needs_paint = true;
@@ -287,6 +315,7 @@ impl DirtyFlags {
     /// at that geometry must be re-emitted.
     #[inline]
     pub fn mark_layout(&mut self) {
+        count_uncovered_paint_mark();
         self.needs_layout = true;
         self.needs_paint = true;
     }
@@ -304,6 +333,16 @@ impl DirtyFlags {
     /// observable callbacks, lifecycle hooks).
     #[inline]
     pub fn mark_paint(&mut self) {
+        count_uncovered_paint_mark();
+        self.needs_paint = true;
+    }
+
+    /// [`mark_paint`](Self::mark_paint) for a caller that sets
+    /// `descendant_needs_paint` on every ancestor of this element itself,
+    /// so the aggregate-gated paint clear reaches the mark. Not counted in
+    /// [`uncovered_paint_marks`].
+    #[inline]
+    pub(crate) fn mark_paint_covered(&mut self) {
         self.needs_paint = true;
     }
 

@@ -49,8 +49,12 @@ use crate::reactive::DirtyRegistry;
 ///
 /// See ADR-016 for the full PAINT-outcome contract.
 ///
-/// Both paths are idempotent. Returns whether retained captures along the
-/// delivery path must also be invalidated.
+/// Both paths are idempotent. Returns whether the delivery path must be
+/// walked: the walk ([`ViewContainer::invalidate_event_boundaries`], or the
+/// bubble of `dispatch_bubble_along_path`) revokes the retained captures
+/// above the element and sets `descendant_needs_paint` on its ancestors, so
+/// the paint mark made here stays reachable by the aggregate-gated paint
+/// clear. Every caller that gets `true` owes that walk.
 #[inline]
 pub(super) fn route_source_invalidation(
     elem: &mut dyn AnyElement,
@@ -62,7 +66,7 @@ pub(super) fn route_source_invalidation(
     }
     let needs_paint = outcome.invalidation.needs_paint();
     if needs_paint && let Some(d) = elem.dirty_flags_mut() {
-        d.mark_paint();
+        d.mark_paint_covered();
     }
     needs_paint
 }
@@ -177,30 +181,54 @@ pub(super) fn gesture_kind(gesture: &crate::gesture::Gesture) -> &'static str {
     }
 }
 
+/// Walk an event's delivery path from the root after a handler on it asked
+/// for paint: revoke the retained capture of every element on the path, and
+/// set `descendant_needs_paint` on every element above the path's end, so
+/// the paint mark [`route_source_invalidation`] made there stays reachable
+/// by the aggregate-gated paint clear.
+///
+/// Returns `false` when the path no longer resolves to its end. The mark at
+/// the end is then not covered, and the caller must disqualify the scoped
+/// clear.
+pub(super) fn revoke_and_aggregate_along(
+    reconciler: &mut crate::reconciler::Reconciler,
+    path: &[usize],
+) -> bool {
+    #[cfg(test)]
+    BOUNDARY_PATH_WALKS.with(|walks| walks.set(walks.get() + 1));
+    let Some(mut element) = reconciler.root_mut() else {
+        return true;
+    };
+    for &index in path {
+        RepaintBoundaryElement::revoke_capture_of(element);
+        if let Some(flags) = element.dirty_flags_mut() {
+            flags.mark_descendant_needs_paint();
+        }
+        let Some(child) = element.children_mut().get_mut(index) else {
+            return false;
+        };
+        element = child.as_mut();
+    }
+    RepaintBoundaryElement::revoke_capture_of(element);
+    true
+}
+
 impl ViewContainer {
     /// Only paint/layout outcomes walk the already resolved delivery path.
     /// The id index can be stale when dispatch recovered via a tree walk;
     /// reusing the actual path avoids another lookup, walk, or allocation.
     ///
-    /// The walk revokes retained captures only, not the general paint
-    /// aggregate: event paint flags still use the conservative clear
-    /// described on `ViewContainer::scoped_paint_clear_ok`.
-    pub(super) fn invalidate_event_boundaries(&self, invalidate_captures: bool, path: &[usize]) {
-        if !invalidate_captures {
-            return;
-        }
-        #[cfg(test)]
-        BOUNDARY_PATH_WALKS.with(|walks| walks.set(walks.get() + 1));
-        let Some(mut element) = self.reconciler.root() else {
-            return;
-        };
-        RepaintBoundaryElement::revoke_capture_of(element);
-        for &index in path {
-            let Some(child) = element.children().get(index) else {
-                return;
-            };
-            element = child.as_ref();
-            RepaintBoundaryElement::revoke_capture_of(element);
+    /// The walk revokes the retained captures along the path and sets the
+    /// paint aggregate on the ancestors of its end (see
+    /// [`revoke_and_aggregate_along`]). A path that no longer resolves
+    /// leaves its end's mark uncovered, so it poisons the scoped clear.
+    pub(super) fn invalidate_event_boundaries(
+        &mut self,
+        invalidate_captures: bool,
+        path: &[usize],
+    ) {
+        if invalidate_captures && !revoke_and_aggregate_along(&mut self.reconciler, path) {
+            self.poison_scoped_paint_clear();
         }
     }
 
@@ -211,12 +239,15 @@ impl ViewContainer {
     /// either, so no element under a capture was within the callback's
     /// reach.
     pub(super) fn invalidate_boundaries_around(
-        &self,
+        &mut self,
         invalidate_captures: bool,
         source: ElementId,
     ) {
-        if invalidate_captures && let Some(path) = self.path_for_id(source) {
-            self.invalidate_event_boundaries(true, path);
+        if invalidate_captures
+            && let Some(path) = self.id_to_path.get(&source)
+            && !revoke_and_aggregate_along(&mut self.reconciler, path)
+        {
+            self.poison_scoped_paint_clear();
         }
     }
 
@@ -329,7 +360,7 @@ impl ViewContainer {
     /// Revoke the captures from the root down to the deepest request still
     /// owed. Nothing is owed, and nothing walked, when no handler asked for
     /// paint.
-    fn settle_revocation(&self, revocation: &mut OwedRevocation, path: &EventPath) {
+    fn settle_revocation(&mut self, revocation: &mut OwedRevocation, path: &EventPath) {
         if let Some(depth) = revocation.owed.take() {
             self.invalidate_event_boundaries(true, path.prefix(depth));
             revocation.settled = Some(depth);
@@ -492,11 +523,13 @@ impl ViewContainer {
         // Event dispatch can mutate overlay-relevant element state without
         // a recompose (audit G8) — sync declarative overlays next frame.
         self.overlay_sync_pending = true;
-        // Dispatch can auto-paint-mark elements with no ancestor
-        // aggregate (ADR-016) — the next clear must be the full walk
-        // (audit I2).
-        self.poison_scoped_paint_clear();
-        self.route_pointer_signal_event(&event)
+        // A handler can set paint flags outside the registry and the paint
+        // outcome, with no ancestor aggregate; only then must the next clear
+        // be the full walk (audit I2).
+        let marks_before = crate::component::uncovered_paint_marks();
+        let result = self.route_pointer_signal_event(&event);
+        self.poison_scoped_paint_clear_if_marked_since(marks_before);
+        result
     }
 
     /// Dispatch a stateful pointer-gesture event (trackpad pan/zoom
@@ -511,12 +544,13 @@ impl ViewContainer {
     pub fn handle_pointer_gesture_input(&mut self, event: PointerGestureEvent) -> EventOutcome {
         profiling::scope!("ViewContainer::handle_pointer_gesture_input");
         // See `handle_pointer_signal_input` — events mutate element state
-        // outside recompose (audit G8) and can auto-paint-mark without
-        // aggregates (audit I2).
+        // outside recompose (audit G8) and handlers can set paint flags
+        // without aggregates (audit I2).
         self.overlay_sync_pending = true;
-        self.poison_scoped_paint_clear();
+        let marks_before = crate::component::uncovered_paint_marks();
         let result = self.route_pointer_gesture_from(super::GestureSource::Independent, &event);
         self.apply_event_result(&result);
+        self.poison_scoped_paint_clear_if_marked_since(marks_before);
         result
     }
 
@@ -525,9 +559,10 @@ impl ViewContainer {
     pub fn handle_wheel_sequence_input(&mut self, event: WheelSequenceEvent) -> EventOutcome {
         profiling::scope!("ViewContainer::handle_wheel_sequence_input");
         self.overlay_sync_pending = true;
-        self.poison_scoped_paint_clear();
+        let marks_before = crate::component::uncovered_paint_marks();
         let result = self.route_wheel_sequence(&event);
         self.apply_event_result(&result);
+        self.poison_scoped_paint_clear_if_marked_since(marks_before);
         result
     }
 
@@ -547,13 +582,16 @@ impl ViewContainer {
         // anchor points), so the next `rebuild()` must run the
         // declarative overlay sync even if it has no recompose work
         // (audit G8). Pure paint ticks — the skip target — dispatch no
-        // events, so they are unaffected. The same dispatch auto-paint-
-        // marks source elements with no ancestor aggregate (ADR-016), so
-        // the next paint-flag clear must be the full walk (audit I2).
+        // events, so they are unaffected. The dispatch's automatic paint
+        // marks (ADR-016) set the ancestor aggregate along the delivery
+        // path, so they leave the scoped paint-flag clear sound; a handler
+        // that marks its flags itself does not, and only then must the next
+        // clear be the full walk (audit I2).
         self.overlay_sync_pending = true;
-        self.poison_scoped_paint_clear();
+        let marks_before = crate::component::uncovered_paint_marks();
         let result = self.route_event(&event);
         let dismiss_changed = self.process_overlay_dismiss_requests();
+        self.poison_scoped_paint_clear_if_marked_since(marks_before);
 
         if dismiss_changed {
             result.or(EventOutcome::layout())

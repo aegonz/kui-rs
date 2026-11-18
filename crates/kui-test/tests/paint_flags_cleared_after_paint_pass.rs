@@ -157,10 +157,10 @@ impl Element for FlagLeafElement {
 /// `DirtyKind::Paint` registry mark with no recompose, no input, no
 /// layout work; the idle-dashboard hot path — must mark via the
 /// dirty-path index (O(depth) visits) and clear via the scoped walk
-/// (visits bounded by the marked path's fanout), while a frame that
-/// dispatched input still pays (and needs) the full-tree clear. The
-/// relational assertion (scoped ≪ full) keeps the pin robust to tree-
-/// shape drift in the harness wrappers.
+/// (visits bounded by the marked path's fanout), as must the frame after an
+/// input that set no paint flag, while a frame that ran layout still pays
+/// (and needs) the full-tree clear. The relational assertion (scoped ≪
+/// full) keeps the pin robust to tree-shape drift in the harness wrappers.
 #[test]
 fn pure_paint_tick_marks_and_clears_in_o_changed_visits() {
     use kui::component::{DirtyKind, VStack};
@@ -213,26 +213,37 @@ fn pure_paint_tick_marks_and_clears_in_o_changed_visits() {
          the tree: {mark_visits} visits for a {total_leaves}-leaf tree"
     );
 
-    // ── Input frame: the poison must force the full walk ──
-    // `dispatch` poisons the scoped clear at the entry point; the event
-    // is ignored by every leaf, so the auto-settle finds no work and
-    // the poison survives to the measured pass: the quiet frame after it.
+    // ── Input frame: a dispatch that marks nothing keeps the scoped walk ──
+    // The move is ignored by every leaf, so no handler set a paint flag and
+    // the frame after it clears as cheaply as the paint tick did.
     let timestamp = h.next_timestamp();
     let _ = h.dispatch(kui::component::InputEvent::MouseMoved {
         x: 5.0,
         y: 5.0,
         timestamp,
     });
-    let full_before = h.paint_clear_visits();
+    let input_before = h.paint_clear_visits();
     h.request_frame(Lane::Paint);
+    h.pump();
+    let input_visits = h.paint_clear_visits() - input_before;
+    assert!(
+        input_visits < total_leaves,
+        "a dispatch that set no paint flag must not force the full-tree clear: \
+         visited {input_visits} of a tree with {total_leaves} leaves"
+    );
+
+    // ── Resize frame: a real layout pass must force the full walk ──
+    // Layout-implied paint marks carry no ancestor aggregate.
+    h.resize(640.0, 480.0);
+    let full_before = h.paint_clear_visits();
     h.pump();
     let full_visits = h.paint_clear_visits() - full_before;
 
     assert!(
         full_visits > total_leaves,
-        "an input frame must take the full-tree clear (auto-paint marks \
-         carry no ancestor aggregate): visited {full_visits} of a tree \
-         with {total_leaves} leaves"
+        "a frame that ran layout must take the full-tree clear (layout-implied \
+         paint marks carry no ancestor aggregate): visited {full_visits} of a \
+         tree with {total_leaves} leaves"
     );
     assert!(
         scoped_visits * 2 < full_visits,

@@ -230,7 +230,7 @@ impl ViewContainer {
         self.begin_session_request_scope(true);
         // Deadline-fired gestures dispatch outside the input entry
         // points, so they need their own scoped-clear poison (audit I2):
-        // handlers can auto-paint-mark with no ancestor aggregate.
+        // handlers can set paint flags with no ancestor aggregate.
         self.poison_scoped_paint_clear();
         for gesture in gestures {
             let result = self.route_gesture(&gesture);
