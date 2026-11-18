@@ -983,7 +983,7 @@ impl WindowSurface {
             // No additional view formats needed
             view_formats: vec![],
             // Frame latency from the latency profile (V1-D13): 1 under
-            // vsync, 2 under Immediate until the owner's reading.
+            // every mode since sitting 2, 2026-11-18.
             desired_maximum_frame_latency: frame_latency,
         };
 
@@ -2493,7 +2493,7 @@ mod tests {
         assert_eq!(policy.resolve(PresentMode::Fifo), (PresentMode::Fifo, 1));
         assert_eq!(
             policy.resolve(PresentMode::Immediate),
-            (PresentMode::Immediate, 2)
+            (PresentMode::Immediate, 1)
         );
     }
 
