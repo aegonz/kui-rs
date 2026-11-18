@@ -22,7 +22,7 @@ use kui::frame::Lane;
 use kui::state::Observable;
 use kui::{Reactive, ReactiveContext};
 use kui_canary::scene::{CanaryScene, SceneConfig, SceneId};
-use kui_canary::scenes::build_scene;
+use kui_canary::scenes::{build_scene, rs07_table_100k};
 use kui_canary::weights::ReplicaWeights;
 use kui_test::Harness;
 
@@ -38,9 +38,73 @@ const CELL_H: f32 = 32.0;
 const GRID_WARMUP: u64 = 60;
 const GRID_FRAMES: u64 = 240;
 
-/// The canary scenes measured, and the scene frames each runs (all of its
-/// T1 script).
-const SCENES: [SceneId; 3] = [SceneId::Rs01, SceneId::B1DenseLive, SceneId::Rs07];
+/// One canary scene run: which scene, in which form, from which frame of
+/// its T1 script to its end. Its workloads are `<scene>/<class><suffix>`.
+#[derive(Clone, Copy)]
+struct SceneRun {
+    id: SceneId,
+    /// RS-07 with its source's jobs drained on the frame thread.
+    inline_upserts: bool,
+    first_frame: u64,
+    suffix: &'static str,
+}
+
+const SCENE_RUNS: [SceneRun; 4] = [
+    SceneRun::whole(SceneId::Rs01),
+    SceneRun::whole(SceneId::B1DenseLive),
+    SceneRun::whole(SceneId::Rs07),
+    // Only the upsert phase: the drag and wheel phases are the threaded
+    // run's, and the same work.
+    SceneRun {
+        id: SceneId::Rs07,
+        inline_upserts: true,
+        first_frame: rs07_table_100k::UPSERT_START,
+        suffix: "_inline",
+    },
+];
+
+impl SceneRun {
+    const fn whole(id: SceneId) -> Self {
+        Self {
+            id,
+            inline_upserts: false,
+            first_frame: 0,
+            suffix: "",
+        }
+    }
+
+    fn scene(self) -> Arc<dyn CanaryScene> {
+        let config = SceneConfig::t1(ReplicaWeights::calibrated());
+        if self.inline_upserts {
+            Arc::new(rs07_table_100k::Table100kScene::with_inline_upserts(config))
+        } else {
+            build_scene(self.id, config)
+                .unwrap_or_else(|| panic!("{} is a built offscreen scene", self.id.code()))
+        }
+    }
+
+    fn workload(self, class: &str) -> String {
+        format!("{}/{class}{}", self.id.short(), self.suffix)
+    }
+
+    /// Its workloads, in the order their first frames run.
+    fn names(self, scene: &dyn CanaryScene) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for frame in self.first_frame..scene.frames() {
+            let name = self.workload(scene.frame_class(frame).name());
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+/// Whether a run of workloads `names` is wanted by `selectors` (name
+/// prefixes; all when empty).
+fn selects(selectors: &[String], name: &str) -> bool {
+    selectors.is_empty() || selectors.iter().any(|s| name.starts_with(s.as_str()))
+}
 
 /// Workloads that are reported and never gate, with the reason.
 pub const ADVISORY: [(&str, &str); 2] = [
@@ -53,7 +117,8 @@ pub const ADVISORY: [(&str, &str); 2] = [
         "rs07/upsert",
         "the table source's upsert jobs run on a worker thread, and how many \
          land before each frame depends on scheduling: published frames, \
-         allocations and instructions differ from run to run",
+         allocations and instructions differ from run to run \
+         (rs07/upsert_inline gates the same work)",
     ),
 ];
 
@@ -67,19 +132,8 @@ pub fn names() -> Vec<String> {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    for id in SCENES {
-        let scene = scene(id);
-        let mut classes: Vec<&str> = (0..scene.frames())
-            .map(|frame| scene.frame_class(frame).name())
-            .collect();
-        classes.dedup();
-        let mut seen = Vec::new();
-        for class in classes {
-            if !seen.contains(&class) {
-                seen.push(class);
-                names.push(format!("{}/{class}", id.short()));
-            }
-        }
+    for run in SCENE_RUNS {
+        names.extend(run.names(run.scene().as_ref()));
     }
     names
 }
@@ -87,25 +141,23 @@ pub fn names() -> Vec<String> {
 /// Run every workload whose name starts with one of `selectors` (all when
 /// empty), in report order.
 pub fn run(selectors: &[String]) -> Vec<WorkloadRun> {
-    let wanted =
-        |name: &str| selectors.is_empty() || selectors.iter().any(|s| name.starts_with(s.as_str()));
     let mut runs = Vec::new();
     for kind in [GridKind::Steady, GridKind::Leaf, GridKind::Pointer] {
-        if wanted(kind.name()) {
+        if selects(selectors, kind.name()) {
             runs.push(run_grid(kind));
         }
     }
-    for id in SCENES {
-        let prefix = format!("{}/", id.short());
-        if selectors.is_empty()
-            || selectors
-                .iter()
-                .any(|s| s.starts_with(&prefix) || prefix.starts_with(s.as_str()))
+    for run in SCENE_RUNS {
+        let scene = run.scene();
+        if run
+            .names(scene.as_ref())
+            .iter()
+            .any(|name| selects(selectors, name))
         {
             runs.extend(
-                run_scene(id)
+                run_scene(run, &scene)
                     .into_iter()
-                    .filter(|run| wanted(&run.workload)),
+                    .filter(|measured| selects(selectors, &measured.workload)),
             );
         }
     }
@@ -121,12 +173,20 @@ struct Mark {
 }
 
 impl Mark {
-    fn now() -> Self {
-        // Wall time first and counters last, so the readings' own cost is
-        // the same for every interval.
+    /// Open an interval: wall time, allocations, then the counters, the
+    /// frame thread's last, so the marks' own work stays outside it.
+    fn start() -> Self {
         let at = Instant::now();
         let alloc = AllocSnapshot::current();
-        let cpu = CpuReading::now();
+        let cpu = CpuReading::start();
+        Self { cpu, alloc, at }
+    }
+
+    /// Close an interval in the reverse order.
+    fn end() -> Self {
+        let cpu = CpuReading::end();
+        let alloc = AllocSnapshot::current();
+        let at = Instant::now();
         Self { cpu, alloc, at }
     }
 }
@@ -256,11 +316,11 @@ fn run_grid(kind: GridKind) -> WorkloadRun {
     }
     let mut totals = Totals::default();
     let published_before = harness.frames_rendered();
-    let before = Mark::now();
+    let before = Mark::start();
     for frame in GRID_WARMUP..GRID_WARMUP + GRID_FRAMES {
         step(&mut harness, frame);
     }
-    let after = Mark::now();
+    let after = Mark::end();
     totals.add(
         before,
         after,
@@ -270,20 +330,14 @@ fn run_grid(kind: GridKind) -> WorkloadRun {
     totals.into_run(kind.name().to_owned())
 }
 
-fn scene(id: SceneId) -> Arc<dyn CanaryScene> {
-    build_scene(id, SceneConfig::t1(ReplicaWeights::calibrated()))
-        .unwrap_or_else(|| panic!("{} is a built offscreen scene", id.code()))
-}
-
 /// Run `id`'s T1 script on the frame loop and report each frame class.
 ///
 /// Each scene frame is 16.667 ms of the scene's timeline (its feeds and
 /// stamps are on a 60 Hz grid), so it runs two native slots of the 120 Hz
 /// loop; both are measured. The scene's input helpers hand events to the
 /// container directly (`kui_canary::probe`), not through the loop's input
-/// path.
-fn run_scene(id: SceneId) -> Vec<WorkloadRun> {
-    let scene = scene(id);
+/// path. Frames before `run.first_frame` are not run.
+fn run_scene(run: SceneRun, scene: &Arc<dyn CanaryScene>) -> Vec<WorkloadRun> {
     scene.setup();
     let (w, h) = scene.size();
     let mut builder = Harness::builder()
@@ -292,22 +346,22 @@ fn run_scene(id: SceneId) -> Vec<WorkloadRun> {
     if scene.deterministic_font() {
         builder = builder.deterministic_font();
     }
-    let for_view = Arc::clone(&scene);
+    let for_view = Arc::clone(scene);
     let mut harness = builder.build(move || for_view.root_blueprint());
     harness.pump_until_idle();
     scene.after_warmup(&mut harness);
     harness.pump_until_idle();
     let mut classes: BTreeMap<&'static str, (usize, Totals)> = BTreeMap::new();
-    for frame in 0..scene.frames() {
+    for frame in run.first_frame..scene.frames() {
         let class = scene.frame_class(frame).name();
         let order = classes.len();
         let published = harness.frames_rendered();
-        let before = Mark::now();
+        let before = Mark::start();
         scene.drive_input(&mut harness, frame);
         scene.tick(frame);
         harness.pump();
         harness.pump();
-        let after = Mark::now();
+        let after = Mark::end();
         classes
             .entry(class)
             .or_insert_with(|| (order, Totals::default()))
@@ -316,8 +370,53 @@ fn run_scene(id: SceneId) -> Vec<WorkloadRun> {
     }
     let mut runs: Vec<(usize, WorkloadRun)> = classes
         .into_iter()
-        .map(|(class, (order, totals))| (order, totals.into_run(format!("{}/{class}", id.short()))))
+        .map(|(class, (order, totals))| (order, totals.into_run(run.workload(class))))
         .collect();
     runs.sort_by_key(|(order, _)| *order);
     runs.into_iter().map(|(_, run)| run).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors_are_name_prefixes() {
+        assert!(selects(&[], "grid/steady"));
+        let grid = ["grid/".to_owned()];
+        assert!(selects(&grid, "grid/leaf") && !selects(&grid, "rs01/live_tick"));
+        // An exact name also selects the names it prefixes.
+        let upsert = ["rs07/upsert".to_owned()];
+        assert!(selects(&upsert, "rs07/upsert") && selects(&upsert, "rs07/upsert_inline"));
+        assert!(!selects(&upsert, "rs07/wheel"));
+    }
+
+    #[test]
+    fn the_names_list_every_workload_once_and_the_advisory_ones_exist() {
+        let names = names();
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[..i].contains(name), "{name} twice");
+        }
+        for (advisory, _) in ADVISORY {
+            assert!(names.iter().any(|name| name == advisory), "{advisory}");
+        }
+        assert!(names.iter().any(|name| name == "rs07/upsert_inline"));
+        assert!(!is_advisory("rs07/upsert_inline"), "the inline form gates");
+    }
+
+    #[test]
+    fn a_grid_run_reports_what_the_names_list() {
+        let selectors = ["grid/".to_owned()];
+        let runs = run(&selectors);
+        let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+        let listed: Vec<String> = names()
+            .into_iter()
+            .filter(|n| selects(&selectors, n))
+            .collect();
+        assert_eq!(measured, listed);
+        for run in &runs {
+            assert_eq!(run.frames, GRID_FRAMES);
+            assert!(run.published > 0 && run.thread_instructions > 0, "{run:?}");
+        }
+    }
 }

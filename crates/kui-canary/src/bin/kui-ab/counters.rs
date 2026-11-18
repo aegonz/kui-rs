@@ -57,15 +57,34 @@ pub struct CpuReading {
 }
 
 impl CpuReading {
-    /// Read both scopes now: the thread first, then the process, so the
-    /// process call's own cost lands outside a thread interval and inside a
-    /// process one, the same amount for every interval.
+    /// Read both scopes at the start of an interval: the process first and
+    /// the thread last, so the process call's cost falls outside the thread
+    /// interval.
     ///
     /// # Panics
     ///
     /// If either call fails: a counter that cannot be read must stop the
     /// run, never read as zero.
-    pub fn now() -> Self {
+    pub fn start() -> Self {
+        let (process_instructions, process_cycles) = process_counts();
+        let (thread_instructions, thread_cycles) = thread_counts();
+        Self {
+            process_instructions,
+            process_cycles,
+            thread_instructions,
+            thread_cycles,
+        }
+    }
+
+    /// Read both scopes at the end of an interval: the thread first, then
+    /// the process. The process interval holds one `proc_pid_rusage` call
+    /// and one thread read, the same for every interval; the thread
+    /// interval holds neither call's own work.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::start`].
+    pub fn end() -> Self {
         let (thread_instructions, thread_cycles) = thread_counts();
         let (process_instructions, process_cycles) = process_counts();
         Self {
@@ -145,9 +164,9 @@ mod tests {
     }
 
     fn instructions_for(turns: u64) -> CpuReading {
-        let before = CpuReading::now();
+        let before = CpuReading::start();
         black_box(spin(turns));
-        CpuReading::now().since(before)
+        CpuReading::end().since(before)
     }
 
     #[test]
