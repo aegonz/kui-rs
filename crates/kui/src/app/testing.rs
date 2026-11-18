@@ -44,7 +44,7 @@ use super::frame_step::NullHost;
 use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::{WakeReason, WakeSlot};
-use super::window_task::{WindowTask, WindowTaskParts};
+use super::window_task::{NEW_WINDOW_AWAITS_VISIBLE, WindowTask, WindowTaskParts};
 
 pub use super::headless::{HeadlessConfig, HeadlessLink, HeadlessLoop};
 
@@ -273,12 +273,12 @@ impl LoopHarness {
         Self::launch(config, view, None, false)
     }
 
-    /// [`Self::start`] for a new window as the host opens one: shown, and
-    /// not yet reported visible. The loop produces nothing until the test
-    /// sends `WindowEvent::Occluded { occluded: false }`, as the host does
-    /// when the system reports the window visible.
-    pub fn start_awaiting_visible(config: LoopHarnessConfig, view: ViewFactory) -> Self {
-        Self::launch(config, view, None, true)
+    /// [`Self::start`] for a new window as the host opens one. On macOS it
+    /// is shown and not yet reported visible: the loop produces nothing
+    /// until the test sends `WindowEvent::Occluded { occluded: false }`, as
+    /// the host does when the system reports the window visible.
+    pub fn start_new_window(config: LoopHarnessConfig, view: ViewFactory) -> Self {
+        Self::launch(config, view, None, NEW_WINDOW_AWAITS_VISIBLE)
     }
 
     /// [`Self::start`] with an exit notice on the loop's UI thread: `notice`

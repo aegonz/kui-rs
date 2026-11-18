@@ -286,16 +286,16 @@ impl Manual {
         Self::start_on(view, WakeSlot::new(), Duration::ZERO, PERIOD, link)
     }
 
-    /// [`Self::start`] for a new window that is shown and not yet
-    /// reported visible ([`LoopHarness::start_awaiting_visible`]).
-    fn start_awaiting_visible(view: ViewFactory) -> Self {
+    /// [`Self::start`] for a new window as the host opens one
+    /// ([`LoopHarness::start_new_window`]).
+    fn start_new_window(view: ViewFactory) -> Self {
         Self::launch(
             view,
             WakeSlot::new(),
             Duration::ZERO,
             PERIOD,
             ScriptedLink::default(),
-            LoopHarness::start_awaiting_visible,
+            LoopHarness::start_new_window,
         )
     }
 
@@ -2663,7 +2663,7 @@ fn a_retry_owed_before_a_registration_deadline_is_armed_first() {
 /// the first frame at once, which reaches the presenter.
 #[test]
 fn the_first_frame_waits_for_the_window_to_be_reported_visible() {
-    let mut run = Manual::start_awaiting_visible(Box::new(empty));
+    let mut run = Manual::start_new_window(Box::new(empty));
     run.send(WindowEvent::RedrawRequested);
     run.steps(40);
     let state = run.harness.probe();
@@ -2710,7 +2710,7 @@ fn wait_skips_taken(run: &Manual) {
 /// until a present succeeds.
 #[test]
 fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
-    let mut run = Manual::start_awaiting_visible(Box::new(empty));
+    let mut run = Manual::start_new_window(Box::new(empty));
     run.steps(8);
     run.harness.skip_presents_occluded(4);
     run.send(WindowEvent::Occluded { occluded: false });
@@ -2743,7 +2743,7 @@ fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
 /// known to be covered: the exposure frame repaints.
 #[test]
 fn an_occluded_window_owes_no_retry_for_an_occluded_skip() {
-    let mut run = Manual::start_awaiting_visible(Box::new(empty));
+    let mut run = Manual::start_new_window(Box::new(empty));
     run.steps(8);
     let hold = run.harness.hold_presents();
     run.harness.skip_presents_occluded(1);
