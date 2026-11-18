@@ -120,3 +120,160 @@ fn modal_text_field_reports_text_input_interest_through_overlay_tree() {
         "a focused text field inside an overlay must report text-input interest"
     );
 }
+
+/// The focused text field's caret, in window coordinates, is the area the
+/// OS input method opens its candidate window at, and it follows the text
+/// the field takes.
+#[test]
+fn focused_text_field_reports_its_caret_as_the_ime_cursor_area() {
+    let (handle, tx) = test_runtime_and_channel();
+    let view_factory: ViewFactory = Box::new(move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            DynView::new({
+                let value = ctx.state(0, String::new);
+                Box::new(TextField::new(value).placeholder("Name"))
+            })
+        }))
+    });
+    let mut container = ViewContainer::new(view_factory, handle, tx);
+    container.resize(Size::new(800.0, 600.0));
+    container.rebuild();
+    container.layout();
+    container.handle_input(InputEvent::WindowFocusGained {
+        timestamp: EventTimestamp::now(),
+    });
+    assert_eq!(
+        container.focused_ime_cursor_area(),
+        None,
+        "nothing is focused yet"
+    );
+
+    container.handle_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 50.0,
+        y: 20.0,
+        modifiers: crate::input::Modifiers::default(),
+        timestamp: EventTimestamp::now(),
+    });
+    container.rebuild();
+    container.layout();
+    let focused = container
+        .interaction_state()
+        .focused()
+        .expect("clicking the text field focuses it");
+    let field = container
+        .element_bounds(focused)
+        .expect("the field is laid out");
+    let before = container
+        .focused_ime_cursor_area()
+        .expect("a focused text field has a caret");
+    assert!(
+        field.contains_rect(&before),
+        "the caret {before:?} lies in the field {field:?}"
+    );
+
+    container.handle_input(InputEvent::ImeCommit {
+        text: "abc".to_owned(),
+        timestamp: EventTimestamp::now(),
+    });
+    container.rebuild();
+    container.layout();
+    let after = container
+        .focused_ime_cursor_area()
+        .expect("the field is still focused");
+    assert!(
+        after.left() > before.left(),
+        "the area follows the committed text: {before:?}, then {after:?}"
+    );
+    assert_eq!(
+        (after.top(), after.height()),
+        (before.top(), before.height()),
+        "on the same line"
+    );
+}
+
+#[test]
+fn focused_button_reports_no_ime_cursor_area() {
+    let (handle, tx) = test_runtime_and_channel();
+    let view_factory: ViewFactory =
+        Box::new(move || Box::new(Button::new(TextView::new("Save")).on_click(|| {})));
+    let mut container = ViewContainer::new(view_factory, handle, tx);
+    container.resize(Size::new(800.0, 600.0));
+    container.rebuild();
+    container.layout();
+    container.handle_input(InputEvent::WindowFocusGained {
+        timestamp: EventTimestamp::now(),
+    });
+    container.handle_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 20.0,
+        y: 15.0,
+        modifiers: crate::input::Modifiers::default(),
+        timestamp: EventTimestamp::now(),
+    });
+    container.rebuild();
+    container.layout();
+    assert!(
+        container.interaction_state().focused().is_some(),
+        "clicking the button focuses it"
+    );
+    assert_eq!(
+        container.focused_ime_cursor_area(),
+        None,
+        "a button has no caret"
+    );
+}
+
+/// A text field in a modal overlay reports its caret in window
+/// coordinates: the overlay lives in the unified tree, so the focus path
+/// reaches it and the overlay's offset is added.
+#[test]
+fn modal_text_field_reports_its_caret_in_window_coordinates() {
+    let (handle, tx) = test_runtime_and_channel();
+    let view_factory: ViewFactory = Box::new(move || {
+        Box::new(Reactive::scope(move |ctx: &mut ReactiveContext<'_>| {
+            DynView::new({
+                let email = ctx.state(0, String::new);
+                Box::new(Empty.with_modal(true, move || {
+                    TextField::new(email.clone()).placeholder("Email")
+                }))
+            })
+        }))
+    });
+    let mut container = ViewContainer::new(view_factory, handle, tx);
+    container.resize(Size::new(800.0, 600.0));
+    container.rebuild();
+    container.layout();
+    container.handle_input(InputEvent::WindowFocusGained {
+        timestamp: EventTimestamp::now(),
+    });
+    let overlay_bounds = container.overlay_layer().expect("layer").entries()[0]
+        .bounds
+        .expect("overlay laid out");
+    container.handle_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: overlay_bounds.right() - 10.0,
+        y: overlay_bounds.origin.y + 10.0,
+        modifiers: crate::input::Modifiers::default(),
+        timestamp: EventTimestamp::now(),
+    });
+    container.rebuild();
+    container.layout();
+    let focused = container
+        .interaction_state()
+        .focused()
+        .expect("clicking the modal text field focuses it");
+    let field = container
+        .element_bounds(focused)
+        .expect("the field is laid out");
+    let caret = container
+        .focused_ime_cursor_area()
+        .expect("a focused text field in an overlay has a caret");
+    assert!(
+        field.contains_rect(&caret),
+        "the caret {caret:?} lies in the field {field:?}, in window coordinates"
+    );
+}

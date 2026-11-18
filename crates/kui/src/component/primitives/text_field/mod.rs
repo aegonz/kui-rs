@@ -1358,6 +1358,30 @@ impl TextFieldElement {
         (bottom > top).then_some((top, bottom - top))
     }
 
+    /// The rectangle the caret is drawn in, in the field's own coordinates,
+    /// for the field laid out at `size`: `render_at` fills it while the
+    /// caret blinks on, and the OS input method opens its candidate window
+    /// at it. `None` when the field has no area or its text band is clipped
+    /// away.
+    fn caret_rect_in(&self, size: Size) -> Option<Rect> {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return None;
+        }
+        let content_bounds = self.content_bounds_for_size(size);
+        let text_y = content_bounds.top() + (content_bounds.height() - self.text_size.height) * 0.5;
+        let (band_top, band_height) = self.text_line_band(content_bounds, text_y)?;
+        let min_x = content_bounds.left();
+        let max_x = (content_bounds.right() - CARET_WIDTH).max(min_x);
+        let cursor_x = (content_bounds.left() + self.caret_text_width() - self.horizontal_scroll)
+            .clamp(min_x, max_x);
+        Some(Rect::from_xywh(
+            cursor_x,
+            band_top,
+            CARET_WIDTH,
+            band_height,
+        ))
+    }
+
     fn selection_rect(&self, content_bounds: Rect, text_y: f32) -> Option<Rect> {
         let (start, end) = self.selection_range()?;
         let start_x =
@@ -1470,17 +1494,9 @@ impl TextFieldElement {
         if self.selection_range().is_none() || !self.ime_preedit.is_empty() {
             let alpha = self.caret_alpha_at(now);
             if alpha > 0.0
-                && let Some((band_top, band_height)) = self.text_line_band(content_bounds, text_y)
+                && let Some(caret) = self.caret_rect_in(size)
             {
-                let cursor_text_width = self.caret_text_width();
-                let min_x = content_bounds.left();
-                let max_x = (content_bounds.right() - CARET_WIDTH).max(min_x);
-                let cursor_x = (content_bounds.left() + cursor_text_width - self.horizontal_scroll)
-                    .clamp(min_x, max_x);
-                ctx.fill_rect(
-                    Rect::from_xywh(cursor_x, band_top, CARET_WIDTH, band_height),
-                    ink.with_alpha_factor(alpha),
-                );
+                ctx.fill_rect(caret, ink.with_alpha_factor(alpha));
             }
         }
 

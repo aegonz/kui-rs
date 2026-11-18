@@ -13,7 +13,7 @@ use crate::input::{
     Command, CommandBinding, Key, Modifiers, PhysicalKey, PhysicalKeyCode, Shortcut,
 };
 use crate::interaction::{FocusBehavior, FocusRestorePolicy};
-use crate::layout::Rect;
+use crate::layout::{Rect, Size};
 use crate::state::FocusRequest;
 
 use super::TextFieldElement;
@@ -188,6 +188,10 @@ impl Focusable for TextFieldElement {
         // whenever this element is the focused target the OS IME should
         // be live for it.
         true
+    }
+
+    fn ime_cursor_area(&self, size: Size) -> Option<Rect> {
+        self.caret_rect_in(size)
     }
 
     fn pending_focus_request(&self) -> Option<FocusRequest> {

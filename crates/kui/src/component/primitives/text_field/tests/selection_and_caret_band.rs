@@ -269,3 +269,59 @@ fn tall_field_selection_spans_line_box() {
         selection.top()
     );
 }
+
+/// The IME area a field reports is the rectangle it draws its caret in, and
+/// it follows the caret.
+#[test]
+fn the_ime_cursor_area_is_the_drawn_caret() {
+    let binding = test_binding("spy");
+    let env = Environment::new();
+    let _harness = crate::test_redraw::test_redraw_harness();
+    let mut build_ctx = _harness.build_context(&env);
+    let mut owner = LayoutOwner::new();
+    let transaction = Transaction::default();
+    let mut layout_ctx = LayoutCtx::for_test(&mut owner, &env, &transaction);
+    let mut element = TextField::new(binding).build(&mut build_ctx);
+    focus(&element);
+    let size = element.layout(
+        BoxConstraints::tight(Size::new(160.0, 26.0)),
+        &mut layout_ctx,
+    );
+    let bounds = Rect::new(Point::ZERO, size);
+    let drawn_caret = |element: &TextFieldElement| {
+        let mut render_ctx = RenderContext::new();
+        element.render_at(&mut render_ctx, size, element.blink_epoch);
+        cursor_rects(&render_ctx.into_primitives())
+            .into_iter()
+            .next()
+            .expect("a focused field renders its caret in the blink-on phase")
+    };
+
+    element.on_event(
+        &key_event(Key::Named(NamedKey::Home), None),
+        &EventContext::test_default(),
+        bounds,
+    );
+    let home = Focusable::ime_cursor_area(&element, size).expect("a field has a caret");
+    assert_eq!(
+        home,
+        drawn_caret(&element),
+        "the IME area is the drawn caret"
+    );
+
+    element.on_event(
+        &key_event(Key::Named(NamedKey::End), None),
+        &EventContext::test_default(),
+        bounds,
+    );
+    let end = Focusable::ime_cursor_area(&element, size).expect("a field has a caret");
+    assert_eq!(
+        end,
+        drawn_caret(&element),
+        "the IME area is the drawn caret"
+    );
+    assert!(
+        end.left() > home.left(),
+        "the area follows the caret: {home:?}, then {end:?}"
+    );
+}

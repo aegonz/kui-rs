@@ -137,3 +137,35 @@ fn focus_lookup_answers_false_once_the_focused_element_is_removed() {
         "with the focused field gone, nothing focused accepts text input"
     );
 }
+
+/// The frame step asks for the focused caret on every produced frame while
+/// IME is allowed; it resolves the field and its window bounds along the
+/// cached focus path and searches nothing.
+#[test]
+fn the_caret_area_walks_no_tree_when_the_cache_is_valid() {
+    let mut h = Harness::builder()
+        .size(800.0, 600.0)
+        .deterministic_font()
+        .record_dispatch(false)
+        .build(move || Box::new(rows_then_field(ROWS)));
+    h.pump_until_idle();
+    h.tab();
+    let field = h.focused().expect("Tab must focus the text field");
+    let bounds = h
+        .container()
+        .element_bounds(field)
+        .expect("the field is laid out");
+
+    incremental_oracle::reset_visits();
+    let caret = h.container().focused_ime_cursor_area();
+    let searched = incremental_oracle::visits().focus_search_visits;
+    let caret = caret.expect("the focused field has a caret");
+    assert!(
+        bounds.contains_rect(&caret),
+        "the caret {caret:?} lies in the field {bounds:?}, below the rows"
+    );
+    assert_eq!(
+        searched, 0,
+        "a valid cached focus path must resolve the caret without a search"
+    );
+}

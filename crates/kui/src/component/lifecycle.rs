@@ -414,6 +414,10 @@ where
         AnyElement::accepts_text_input(&self.inner)
     }
 
+    fn ime_cursor_area(&self, size: Size) -> Option<Rect> {
+        AnyElement::ime_cursor_area(&self.inner, size)
+    }
+
     fn is_focusable(&self) -> bool {
         Element::is_focusable(&self.inner)
     }
