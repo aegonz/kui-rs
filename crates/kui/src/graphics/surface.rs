@@ -941,9 +941,7 @@ impl WindowSurface {
         // a live resize, which the top-left gravity crops or reveals instead
         // of stretching.
         #[cfg(target_os = "macos")]
-        if !(super::metal_layer::set_background_color(&surface, background)
-            && super::metal_layer::set_top_left_gravity(&surface))
-        {
+        if !super::metal_layer::configure_layer(&surface, background) {
             tracing::debug!(
                 "the window surface is not Metal; its layer keeps the default background and gravity"
             );

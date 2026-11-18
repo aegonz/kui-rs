@@ -15,6 +15,13 @@ use objc2_quartz_core_03::{
 
 use crate::style::Color;
 
+/// Set up a new window's layer: its `background`
+/// ([`set_background_color`]) and top-left gravity
+/// ([`set_top_left_gravity`]). `false` when the surface is not Metal.
+pub(crate) fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
+    set_background_color(surface, background) && set_top_left_gravity(surface)
+}
+
 /// Pin the drawable to the layer's visual top-left corner. During a live
 /// resize the last frame is then cropped (shrink) or shown beside a strip
 /// of the layer's background (grow) until a frame of the new size arrives,
@@ -132,6 +139,21 @@ mod tests {
         let (_instance, surface) = surface_on(&layer);
         assert!(layer.contentsAreFlipped(), "the sublayer inherits the flip");
         assert!(set_top_left_gravity(&surface));
+        // SAFETY: a framework-provided constant.
+        assert_eq!(&*gravity(&layer), unsafe { kCAGravityBottomLeft });
+        drop(surface);
+    }
+
+    /// A new window's layer gets both its background and its gravity.
+    #[test]
+    fn configure_layer_sets_the_background_and_the_gravity() {
+        let root = CALayer::new();
+        root.setGeometryFlipped(true);
+        let layer = metal_layer();
+        root.addSublayer(&layer);
+        let (_instance, surface) = surface_on(&layer);
+        assert!(configure_layer(&surface, Color::rgb(1, 2, 3)));
+        assert!(layer.backgroundColor().is_some(), "the background is set");
         // SAFETY: a framework-provided constant.
         assert_eq!(&*gravity(&layer), unsafe { kCAGravityBottomLeft });
         drop(surface);
