@@ -227,7 +227,7 @@ mod tests {
             .fold(0.0_f32, f32::max);
         let bare_one_m = installed.measure("1m", &style, None).width;
 
-        let view = stable_text_slot(text_view_for("1m"), style.clone())
+        let view = stable_text_slot(text_view_for("1m"), style)
             .candidates(vec![
                 Cow::Borrowed("1m"),
                 Cow::Borrowed("15m"),
@@ -266,10 +266,10 @@ mod tests {
         let style = TextStyle::new().font_size(12.0);
 
         // Leading: child sits at x=0 within the slot.
-        let leading = stable_text_slot(text_view_for("1m"), style.clone())
+        let leading = stable_text_slot(text_view_for("1m"), style)
             .candidates(vec![Cow::Borrowed("1m"), Cow::Borrowed("15m")])
             .alignment(HorizontalAlignment::Leading);
-        let trailing = stable_text_slot(text_view_for("1m"), style.clone())
+        let trailing = stable_text_slot(text_view_for("1m"), style)
             .candidates(vec![Cow::Borrowed("1m"), Cow::Borrowed("15m")])
             .alignment(HorizontalAlignment::Trailing);
 

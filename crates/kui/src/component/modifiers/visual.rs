@@ -179,7 +179,7 @@ pub trait VisualModifiers: View + Sized {
     /// Cascade a font family into descendants. Other font atoms inherit
     /// independently.
     #[inline]
-    fn font_family(self, family: impl Into<String>) -> FontScope<Self> {
+    fn font_family(self, family: impl Into<crate::style::FontFamily>) -> FontScope<Self> {
         FontScope::new(self, EnvFont::family_only(family))
     }
 

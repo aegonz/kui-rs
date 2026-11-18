@@ -42,7 +42,7 @@ impl RenderContext {
         {
             return Arc::clone(cached);
         }
-        let arc = Arc::new(style.clone());
+        let arc = Arc::new(*style);
         self.last_text_style = Some(Arc::clone(&arc));
         arc
     }
@@ -549,7 +549,7 @@ impl RenderContext {
         for (text, style) in runs {
             // Force left-horizontal anchoring so x-origins chain by width;
             // keep the caller's vertical alignment for the shared baseline.
-            let mut run_style = style.clone();
+            let mut run_style = *style;
             run_style.align.horizontal = Align::Min;
             self.draw_text(text, Point::new(x, origin.y), &run_style);
             x += self.measure_text(text, &run_style, None).width;
@@ -571,7 +571,7 @@ impl RenderContext {
             .style(style_arc);
         prim.max_width = Some(bounds.width());
         prim.bounds_height = Some(bounds.height());
-        if style.overflow == TextOverflow::Visible {
+        if style.shape.overflow == TextOverflow::Visible {
             self.add(Primitive::Text(prim));
         } else {
             self.with_clip(bounds, |ctx| {

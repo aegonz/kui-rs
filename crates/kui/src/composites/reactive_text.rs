@@ -75,7 +75,7 @@ impl<T> Clone for ReactiveText<T> {
             h_padding: self.h_padding,
             v_padding: self.v_padding,
             candidates: self.candidates.clone(),
-            text_style: self.text_style.clone(),
+            text_style: self.text_style,
             alignment: self.alignment,
             fallback_min_width: self.fallback_min_width,
         }
@@ -301,7 +301,7 @@ impl<T: Clone + Send + Sync + 'static> View for ReactiveText<T> {
             corner_radius: self.corner_radius,
             h_padding: self.h_padding,
             v_padding: self.v_padding,
-            text_style: self.text_style.clone(),
+            text_style: self.text_style,
             alignment: self.alignment,
             slot_width,
             line_height,
@@ -339,7 +339,7 @@ impl<T: Clone + Send + Sync + 'static> View for ReactiveText<T> {
         element.corner_radius = self.corner_radius;
         element.h_padding = self.h_padding;
         element.v_padding = self.v_padding;
-        element.text_style = self.text_style.clone();
+        element.text_style = self.text_style;
         element.alignment = self.alignment;
         element.slot_width = slot_width;
         element.line_height = line_height;
@@ -387,7 +387,6 @@ impl<T: Clone + Send + Sync + 'static> Element for ReactiveTextElement<T> {
                 inner_bounds,
                 &self
                     .text_style
-                    .clone()
                     .color(color)
                     .align(align2_for(self.alignment)),
             );
@@ -399,7 +398,6 @@ impl<T: Clone + Send + Sync + 'static> Element for ReactiveTextElement<T> {
                 bounds,
                 &self
                     .text_style
-                    .clone()
                     .color(color)
                     .align(align2_for(self.alignment)),
             );
@@ -691,7 +689,7 @@ mod tests {
 
         let obs = Observable::new(742.0_f32);
         let view = reactive_text(obs, |v: &f32| format!("{v:.2}"))
-            .text_style(style.clone())
+            .text_style(style)
             .candidates(candidates.to_vec())
             .padding(8.0, 2.0)
             .background_color_fn(|_: &f32| Color::rgb(0, 200, 0));
@@ -850,7 +848,7 @@ mod tests {
             .fold(0.0_f32, f32::max);
         let obs = Observable::new(742.0_f32);
         let view = reactive_text(obs, |v: &f32| format!("{v:.2}"))
-            .text_style(style.clone())
+            .text_style(style)
             .candidates(vec![Cow::Borrowed("100.00"), Cow::Borrowed("999.00")]);
         let harness = crate::test_redraw::test_redraw_harness();
         let mut ctx = harness.build_context(&env);

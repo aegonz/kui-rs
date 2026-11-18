@@ -29,7 +29,7 @@ use crate::lifecycle::{LifecycleContext, MountContext};
 use crate::overlay::{Tooltip, TooltipElement};
 use crate::render::RenderContext;
 use crate::scheduler::SchedulerBinding;
-use crate::style::Color;
+use crate::style::{Color, FontFamily};
 
 use super::text::TextView;
 
@@ -74,7 +74,7 @@ pub struct TruncatingText {
     full: String,
     font_size: Option<f32>,
     color: Option<Color>,
-    font_family: Option<String>,
+    font_family: Option<FontFamily>,
     tooltip_delay: Option<Duration>,
 }
 
@@ -108,7 +108,7 @@ impl TruncatingText {
     /// Set the font family by name (matches [`TextView::font_family`]).
     #[inline]
     #[must_use]
-    pub fn font_family(mut self, family: impl Into<String>) -> Self {
+    pub fn font_family(mut self, family: impl Into<FontFamily>) -> Self {
         self.font_family = Some(family.into());
         self
     }
@@ -131,8 +131,8 @@ impl TruncatingText {
         if let Some(color) = self.color {
             text = text.color(color);
         }
-        if let Some(family) = &self.font_family {
-            text = text.font_family(family.clone());
+        if let Some(family) = self.font_family {
+            text = text.font_family(family);
         }
         text
     }
@@ -157,7 +157,7 @@ impl View for TruncatingText {
             child_bounds: Rect::ZERO,
             full: self.full.clone(),
             font_size: self.font_size,
-            font_family: self.font_family.clone(),
+            font_family: self.font_family,
             truncated: false,
             scheduler: None,
             dirty: DirtyFlags::needs_rebuild(),
@@ -170,7 +170,7 @@ impl View for TruncatingText {
             || element.font_family != self.font_family;
         element.full = self.full.clone();
         element.font_size = self.font_size;
-        element.font_family = self.font_family.clone();
+        element.font_family = self.font_family;
 
         // Reconcile the wrapped Tooltip<TextView>. A truncation gate set on the
         // old child must survive the reconcile, so re-apply it after.
@@ -203,7 +203,7 @@ pub struct TruncatingTextElement {
     child_bounds: Rect,
     full: String,
     font_size: Option<f32>,
-    font_family: Option<String>,
+    font_family: Option<FontFamily>,
     /// Last measured truncation state — the value pushed to the child tooltip's
     /// `armed` flag.
     truncated: bool,
@@ -238,15 +238,15 @@ impl TruncatingTextElement {
         } else if let Some(env_size) = ctx.get::<crate::environment::EnvFontSize>() {
             style.font_size = env_size.0;
         }
-        if let Some(family) = &self.font_family {
-            style.font_family = Some(family.clone());
+        if let Some(family) = self.font_family {
+            style.shape.family = Some(family);
         } else if let Some(env_family) = ctx.get::<crate::environment::EnvFontFamily>() {
-            style.font_family = Some(env_family.0.clone());
+            style.shape.family = Some(env_family.0);
         }
-        if style.font_family.is_none()
+        if style.shape.family.is_none()
             && let Some(default) = ctx.get::<crate::text::DefaultFontFamily>()
         {
-            style.font_family = Some(default.name().to_string());
+            style.shape.family = Some(default.family());
         }
         style
     }

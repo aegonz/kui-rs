@@ -524,7 +524,7 @@ mod tests {
             snapshot
                 .text_primitives()
                 .iter()
-                .map(|text| (text.style.weight, text.style.style))
+                .map(|text| (text.style.shape.weight, text.style.shape.style))
                 .collect()
         };
         assert_eq!(

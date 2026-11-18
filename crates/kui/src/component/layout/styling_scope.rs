@@ -302,8 +302,8 @@ impl<Content: View> FontScope<Content> {
 }
 
 fn install_font_atoms(env: &mut Environment, spec: &crate::environment::EnvFont) {
-    if let Some(family) = &spec.family {
-        env.insert(crate::environment::EnvFontFamily(family.clone()));
+    if let Some(family) = spec.family {
+        env.insert(crate::environment::EnvFontFamily(family));
     }
     if let Some(size) = spec.size {
         env.insert(crate::environment::EnvFontSize(size));
@@ -627,8 +627,8 @@ mod tests {
         let spec = EnvFont::new("Inter", 18.0, FontWeight::SemiBold, true);
         install_font_atoms(&mut probe_env, &spec);
         assert_eq!(
-            probe_env.get::<EnvFontFamily>().map(|f| f.0.clone()),
-            Some("Inter".into())
+            probe_env.get::<EnvFontFamily>().map(|f| f.0.name()),
+            Some("Inter")
         );
         assert_eq!(probe_env.get::<EnvFontSize>().map(|s| s.0), Some(18.0));
         assert_eq!(

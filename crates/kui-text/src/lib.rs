@@ -33,32 +33,39 @@ mod system;
 
 pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
 pub use counters::TextCounters;
-pub use family::FontFamily;
 pub(crate) use counters::note_shape;
+pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
 pub use measurer::{TextMeasurer, TextMetrics};
 pub use raster_cache::{GlyphRasterCache, RasterCacheStats, RasterizedGlyph};
 pub(crate) use shaped_text_cache::shape_cached;
 pub use shaped_text_cache::{ShapedTextCache, TextKey, WidthKey};
-pub use style::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};
+pub use style::{
+    FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping, TextStyle,
+};
 pub use system::{FontId, TextBuffer, TextSystem};
 
 /// Default font family for the application.
 ///
 /// This is stored in the Environment and used by TextElement when
 /// no explicit font family is set on the TextStyle.
-#[derive(Debug, Clone)]
-pub struct DefaultFontFamily(pub String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultFontFamily(pub FontFamily);
 
 impl DefaultFontFamily {
     /// Create a new default font family.
-    pub fn new(family: impl Into<String>) -> Self {
+    pub fn new(family: impl Into<FontFamily>) -> Self {
         Self(family.into())
     }
 
+    /// The font family.
+    pub const fn family(&self) -> FontFamily {
+        self.0
+    }
+
     /// Get the font family name.
-    pub fn name(&self) -> &str {
-        &self.0
+    pub fn name(&self) -> &'static str {
+        self.0.name()
     }
 }
 

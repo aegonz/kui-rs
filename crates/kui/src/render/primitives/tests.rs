@@ -131,7 +131,7 @@ fn transformed_text_scales_style_metrics_and_layout_bounds() {
     // values resolve via the transform.
     assert_eq!(text.position, Point::new(10.0, 20.0));
     assert_eq!(text.style.font_size, 12.0);
-    assert_eq!(text.style.letter_spacing, 1.25);
+    assert_eq!(text.style.shape.letter_spacing, 1.25);
     assert_eq!(text.max_width, Some(100.0));
     assert_eq!(text.bounds_height, Some(40.0));
     assert_eq!(text.transform, Transform2D::scale_uniform(2.0));
@@ -928,10 +928,7 @@ fn structural_hash_path_stroke_cap_must_differ() {
 fn structural_hash_text_weight_must_differ() {
     use crate::style::FontWeight;
     let normal = TextPrimitive::new("hello", Point::new(0.0, 0.0));
-    let bold_style = TextStyle {
-        weight: FontWeight::Bold,
-        ..TextStyle::default()
-    };
+    let bold_style = TextStyle::default().weight(FontWeight::Bold);
     let mut bold = TextPrimitive::new("hello", Point::new(0.0, 0.0));
     bold.style = Arc::new(bold_style);
     assert_ne!(

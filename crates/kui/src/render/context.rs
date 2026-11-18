@@ -322,9 +322,8 @@ pub struct RenderContext {
     /// conversion in the text emitters (`draw_text`,
     /// `draw_text_in_rect`). Repeat callers overwhelmingly pass the same
     /// style frame after frame (axis ticks, scrub labels, status text);
-    /// the memo turns the per-call deep `TextStyle::clone` +
-    /// `Arc::new` (two allocations, one of them a `font_family` String)
-    /// into an equality check + refcount bump. Content-addressed, so it
+    /// the memo turns the per-call `Arc::new` of a style copy (one
+    /// allocation) into an equality check + refcount bump. Content-addressed, so it
     /// can never serve a stale style. Survives `clear()` deliberately —
     /// the steady state being optimized spans frames.
     pub(super) last_text_style: Option<Arc<TextStyle>>,

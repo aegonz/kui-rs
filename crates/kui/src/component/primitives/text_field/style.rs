@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::layout::{EdgeInsets, Size};
-use crate::style::{Color, Stroke};
+use crate::style::{Color, FontFamily, Stroke};
 
 /// Visual configuration for [`TextField`].
 #[derive(Debug, Clone, PartialEq)]
@@ -54,7 +54,7 @@ pub struct TextFieldStyle {
     pub font_size: f32,
     /// Font family for the field's value + placeholder text. `None` uses the
     /// ambient/default UI font (unchanged behavior).
-    pub font_family: Option<String>,
+    pub font_family: Option<FontFamily>,
 }
 
 impl Default for TextFieldStyle {

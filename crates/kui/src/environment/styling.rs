@@ -29,7 +29,7 @@
 //! `.font(spec)` modifier composes these by inserting every atom the spec
 //! has set.
 
-use crate::style::{Color, FontWeight, TextOverflow};
+use crate::style::{Color, FontFamily, FontWeight, TextOverflow};
 
 /// Foreground color cascading through the environment.
 ///
@@ -45,9 +45,9 @@ pub struct ForegroundColor(pub Color);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tint(pub Color);
 
-/// Inherited font family name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnvFontFamily(pub String);
+/// Inherited font family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvFontFamily(pub FontFamily);
 
 /// Inherited font size in pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,8 +87,8 @@ pub struct MinimumScaleFactor(pub f32);
 /// express "size + weight, inherit family and italic" in one modifier.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EnvFont {
-    /// Font family name (e.g. `"Inter"`).
-    pub family: Option<String>,
+    /// Font family (e.g. `"Inter"`).
+    pub family: Option<FontFamily>,
     /// Font size in pixels.
     pub size: Option<f32>,
     /// Font weight.
@@ -100,7 +100,7 @@ pub struct EnvFont {
 impl EnvFont {
     /// Construct a sparse spec with only `family` set.
     #[inline]
-    pub fn family_only(family: impl Into<String>) -> Self {
+    pub fn family_only(family: impl Into<FontFamily>) -> Self {
         Self {
             family: Some(family.into()),
             size: None,
@@ -147,7 +147,7 @@ impl EnvFont {
 
     /// Construct a fully-specified font spec.
     #[inline]
-    pub fn new(family: impl Into<String>, size: f32, weight: FontWeight, italic: bool) -> Self {
+    pub fn new(family: impl Into<FontFamily>, size: f32, weight: FontWeight, italic: bool) -> Self {
         Self {
             family: Some(family.into()),
             size: Some(size),
@@ -159,7 +159,7 @@ impl EnvFont {
     /// Set the family.
     #[inline]
     #[must_use]
-    pub fn with_family(mut self, family: impl Into<String>) -> Self {
+    pub fn with_family(mut self, family: impl Into<FontFamily>) -> Self {
         self.family = Some(family.into());
         self
     }
@@ -192,7 +192,7 @@ impl EnvFont {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::style::{Color, FontWeight, TextOverflow};
+    use crate::style::{Color, FontFamily, FontWeight, TextOverflow};
 
     #[test]
     fn foreground_color_value() {
@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn env_font_family_size_weight_italic_constructors_are_sparse() {
         let f = EnvFont::family_only("Inter");
-        assert_eq!(f.family.as_deref(), Some("Inter"));
+        assert_eq!(f.family.map(FontFamily::name), Some("Inter"));
         assert!(f.size.is_none());
         assert!(f.weight.is_none());
         assert!(f.italic.is_none());
@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn env_font_full_constructor() {
         let f = EnvFont::new("Inter", 16.0, FontWeight::Medium, false);
-        assert_eq!(f.family.as_deref(), Some("Inter"));
+        assert_eq!(f.family.map(FontFamily::name), Some("Inter"));
         assert_eq!(f.size, Some(16.0));
         assert_eq!(f.weight, Some(FontWeight::Medium));
         assert_eq!(f.italic, Some(false));
@@ -260,7 +260,7 @@ mod tests {
             .with_size(20.0)
             .with_weight(FontWeight::Bold)
             .with_italic(true);
-        assert_eq!(f.family.as_deref(), Some("Inter"));
+        assert_eq!(f.family.map(FontFamily::name), Some("Inter"));
         assert_eq!(f.size, Some(20.0));
         assert_eq!(f.weight, Some(FontWeight::Bold));
         assert_eq!(f.italic, Some(true));
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn env_font_family_atom_round_trips() {
         let f = EnvFontFamily("Inter".into());
-        assert_eq!(f.0, "Inter");
+        assert_eq!(f.0.name(), "Inter");
     }
 
     #[test]

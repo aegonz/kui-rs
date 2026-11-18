@@ -41,6 +41,7 @@ use std::hash::BuildHasher;
 
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
+use crate::family::FontFamily;
 use crate::style::{FontStyle, FontWeight, TextStyle};
 
 /// cosmic-text 0.19.0's `FONT_MATCHES_CACHE_SIZE_LIMIT`.
@@ -49,8 +50,8 @@ pub(super) const COSMIC_MATCH_CACHE_LIMIT: usize = 256;
 /// The styles one `FontSystem` has matched since its cache last cleared.
 #[derive(Debug, Default)]
 pub(super) struct FontMatchLedger {
-    /// Hashes of the (family, weight, style) keys, so a lookup builds no
-    /// owned key. Two of 256 keys share a 64-bit hash with odds near 2^-49
+    /// Hashes of the (family id, weight, style) keys, so a lookup hashes no
+    /// name and builds no owned key. Two of 256 keys share a 64-bit hash with odds near 2^-49
     /// (computed for a uniform hash), which would under-count one scan.
     seen: FxHashSet<u64>,
 }
@@ -67,10 +68,15 @@ impl FontMatchLedger {
     /// Note one lookup of `style`'s key. Returns whether cosmic will scan
     /// the database for it, and counts that scan on the calling thread.
     pub(super) fn observe(&mut self, style: &TextStyle) -> bool {
-        self.observe_key(style.font_family.as_deref(), style.weight, style.style)
+        self.observe_key(style.shape.family, style.shape.weight, style.shape.style)
     }
 
-    fn observe_key(&mut self, family: Option<&str>, weight: FontWeight, style: FontStyle) -> bool {
+    fn observe_key(
+        &mut self,
+        family: Option<FontFamily>,
+        weight: FontWeight,
+        style: FontStyle,
+    ) -> bool {
         if self.seen.len() >= COSMIC_MATCH_CACHE_LIMIT {
             self.seen.clear();
         }
@@ -94,10 +100,7 @@ mod tests {
     use crate::FontMatchScans;
 
     fn family(index: usize) -> TextStyle {
-        TextStyle {
-            font_family: Some(format!("Family {index}")),
-            ..TextStyle::default()
-        }
+        TextStyle::default().font_family(format!("Family {index}"))
     }
 
     #[test]

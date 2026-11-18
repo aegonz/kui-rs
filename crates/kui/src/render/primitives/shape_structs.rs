@@ -463,7 +463,7 @@ pub struct TextPrimitive {
     /// Text style. `font_size` / `letter_spacing` are in local CSS points;
     /// the tessellator multiplies them by `transform.scale_factor() * device_scale`.
     /// Stored as `Arc<TextStyle>` so repeat callers share the style by
-    /// refcount rather than deep-cloning the inner `font_family: Option<String>`.
+    /// refcount rather than copying it into every primitive.
     pub style: Arc<TextStyle>,
     /// Maximum width for wrapping in local CSS points (None = no limit).
     pub max_width: Option<f32>,
@@ -485,8 +485,7 @@ impl TextPrimitive {
     /// alloc/dealloc pair per text emit, caught by the live alloc guard
     /// (audit E7). Callers that instead mutate the default through the
     /// builder methods pay the same single allocation as before via
-    /// `Arc::make_mut`'s copy-on-write (the default has no
-    /// `font_family` String to deep-clone).
+    /// `Arc::make_mut`'s copy-on-write.
     #[inline]
     pub fn new(content: impl Into<Arc<str>>, position: Point) -> Self {
         static DEFAULT_STYLE: std::sync::LazyLock<Arc<TextStyle>> =
