@@ -84,7 +84,7 @@ pub use crate::composites::{
 pub use crate::environment::{SystemColorScheme, ThemeController, ThemeMode, ThemeSelection};
 pub use crate::reactive::{ReactiveContext, ReactiveValue};
 pub use crate::state::{Binding, FocusState, Observable, Signal, StateRef};
-pub use crate::style::TextStyle;
+pub use crate::style::{FontFamily, TextStyle, font_family};
 
 #[cfg(test)]
 mod tests {
@@ -128,6 +128,7 @@ mod tests {
         Flex,
         FlexItem,
         FocusState,
+        FontFamily,
         ForEach,
         Frame,
         Grid,
@@ -203,6 +204,7 @@ mod tests {
         WindowHandle,
         WindowOptions,
         ZStack,
+        font_family,
         for_each_identified,
         if_then,
         with_animation,
