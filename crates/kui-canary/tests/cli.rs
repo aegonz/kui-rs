@@ -400,6 +400,33 @@ fn t3_stops_before_the_first_window_when_asked() {
     assert!(is_empty(&dir), "a stopped run wrote a report");
 }
 
+/// `--display` and `--frames-out` parse, and a run stopped before its
+/// first window writes neither a report nor a frame log.
+#[test]
+fn t3_takes_a_display_and_a_frame_log_and_writes_nothing_when_stopped() {
+    let dir = scratch("cli-t3-display");
+    let frames = dir.join("frames.json");
+    let output = canary()
+        .args(["t3", "--script", "crosshair_120", "--display", "2"])
+        .arg("--frames-out")
+        .arg(&frames)
+        .args(["--seconds", "1", "--out-dir"])
+        .arg(&dir)
+        .env(NO_WINDOWS_ENV, "1")
+        .output()
+        .expect("run t3");
+    assert!(!output.status.success(), "t3 ran with {NO_WINDOWS_ENV} set");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains(NO_WINDOWS_ENV),
+        "the options parsed and the guard refused:\n{stderr}"
+    );
+    assert!(
+        is_empty(&dir),
+        "a stopped run wrote a report or a frame log"
+    );
+}
+
 #[test]
 fn check_accepts_a_cold_tier_report() {
     let dir = scratch("cli-cold-check");

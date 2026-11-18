@@ -6,12 +6,13 @@ use anyhow::{Context, Result, bail, ensure};
 use kui::LatencyProfile;
 use kui_perf_schema::{
     AllocatorMode, AppReport, CaptureIdentity, Distribution, FrameTimingsSection, Metric,
-    write_json_atomic,
+    NotCapturedReason, write_json_atomic,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::probe::ReplicaReadings;
 use crate::scene::{ColdTransition, FramePopulation, SceneId, T3Script, Tier};
+use crate::t3::stages::InputStageSection;
 use crate::weights::ReplicaWeights;
 use crate::workload::WorkloadReadings;
 
@@ -21,6 +22,8 @@ use crate::workload::WorkloadReadings;
 /// 5: `ClassSection` carries allocations per frame and `ReplicaReadings` the B scenes' workload.
 /// 6: `WindowedExtras` carries the display depth and the drawable readings that joined no frame,
 ///    and its FrameTimings sections the presented times against their targets.
+/// 7: `WindowedExtras` carries the input frames' stage breakdown, the display and present mode,
+///    the presented-time reader's timed wakes and the display depth's changes.
 pub const CANARY_REPORT_VERSION: u32 = 7;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
@@ -157,12 +160,23 @@ pub struct WindowedExtras {
     /// the one that showed it. Not captured before enough frames joined
     /// their readings, or off macOS.
     pub display_depth: Metric<i64>,
+    /// How often the primary window's display-depth estimate changed over
+    /// the interval, a reset to no estimate included.
+    pub display_depth_changes: u64,
     /// The primary window's drawable readings over the interval that never
     /// reached a frame record.
     pub presented_readings: PresentedReadingCounts,
     /// How late the primary window's loop woke for its deadlines and took
     /// its display link's ticks over the interval.
     pub link_lateness: LinkLatenessSection,
+    /// Times the primary window's drawing thread woke with no frame, only to
+    /// read presented times, over the interval.
+    pub presented_timed_wakes: u64,
+    /// The display the run opened on and how the window presented there.
+    pub display: DisplaySection,
+    /// Where the primary window's input-answering frames spent their time,
+    /// stage by stage.
+    pub input_stages: InputStageSection,
 }
 
 /// How late a window's loop woke and took its display link's ticks over
@@ -242,6 +256,86 @@ pub struct LatenessSummarySection {
     pub p99_us: Metric<u64>,
     /// Largest lateness, an upper bound to the bucket.
     pub max_us: Metric<u64>,
+}
+
+/// A `wgpu::PresentMode` as recorded in reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentModeName {
+    /// `AutoVsync`.
+    AutoVsync,
+    /// `AutoNoVsync`.
+    AutoNoVsync,
+    /// `Fifo`.
+    Fifo,
+    /// `FifoRelaxed`.
+    FifoRelaxed,
+    /// `Immediate`.
+    Immediate,
+    /// `Mailbox`.
+    Mailbox,
+}
+
+impl From<wgpu::PresentMode> for PresentModeName {
+    fn from(mode: wgpu::PresentMode) -> Self {
+        match mode {
+            wgpu::PresentMode::AutoVsync => Self::AutoVsync,
+            wgpu::PresentMode::AutoNoVsync => Self::AutoNoVsync,
+            wgpu::PresentMode::Fifo => Self::Fifo,
+            wgpu::PresentMode::FifoRelaxed => Self::FifoRelaxed,
+            wgpu::PresentMode::Immediate => Self::Immediate,
+            wgpu::PresentMode::Mailbox => Self::Mailbox,
+        }
+    }
+}
+
+/// The display a windowed run opened on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplaySection {
+    /// `--display`: the id the run asked for; `None` when it named none and
+    /// the window opened on the main display.
+    pub requested_id: Option<u32>,
+    /// The display's system id (`CGDirectDisplayID`): the requested one, or
+    /// the main display. Not captured off macOS.
+    pub id: Metric<u32>,
+    /// Whether it is the built-in panel.
+    pub built_in: bool,
+    /// Its current mode's refresh rate (`CGDisplayModeGetRefreshRate`), in
+    /// mHz: the display's native rate.
+    pub mode_refresh_millihertz: Metric<u32>,
+    /// The window link's last tick period when the interval ended: the rate
+    /// the window actually ran at.
+    pub link_period_ns: Metric<u64>,
+    /// The present mode in effect when the interval ended.
+    pub present_mode: Metric<PresentModeName>,
+}
+
+impl DisplaySection {
+    /// The section for a run that asked for `requested` and opened on
+    /// `display` (`None`: no display listed).
+    pub fn new(
+        requested: Option<u32>,
+        display: Option<kui::window::ActiveDisplay>,
+        present_mode: Option<PresentModeName>,
+        link_period: Option<std::time::Duration>,
+    ) -> Self {
+        let absent = NotCapturedReason::DriverLacksMeasurement;
+        Self {
+            requested_id: requested,
+            id: Metric::from_option(display.map(|display| display.id), absent),
+            built_in: display.is_some_and(|display| display.built_in),
+            mode_refresh_millihertz: Metric::from_option(
+                display.and_then(|display| display.refresh_millihertz),
+                absent,
+            ),
+            link_period_ns: Metric::from_option(
+                link_period.map(|period| u64::try_from(period.as_nanos()).unwrap_or(u64::MAX)),
+                absent,
+            ),
+            present_mode: Metric::from_option(present_mode, NotCapturedReason::NoPresentedFrames),
+        }
+    }
 }
 
 /// Drawable readings that never reached a frame record
@@ -362,6 +456,14 @@ impl CanaryRunReport {
                 }
                 validate_display_depth(&extras.display_depth)?;
                 validate_presented_coverage(&extras.primary_timings)?;
+                extras.input_stages.validate(CANARY_REPORT_DOCUMENT)?;
+                ensure!(
+                    extras.display.requested_id.is_none()
+                        || extras.display.id.measured() == extras.display.requested_id.as_ref(),
+                    "{CANARY_REPORT_DOCUMENT}: the run asked for display {:?} and reports {:?}",
+                    extras.display.requested_id,
+                    extras.display.id
+                );
             }
             (Tier::T3, Metric::NotCaptured(_)) => {
                 bail!("{CANARY_REPORT_DOCUMENT}: a T3 run must carry windowed extras")
@@ -404,10 +506,37 @@ pub fn write_canary_report(path: &Path, report: &CanaryRunReport) -> Result<()> 
 }
 
 /// Parse and validate a [`CanaryRunReport`].
+///
+/// A report of another version is refused by its version, before its
+/// fields are read: its fields differ, and a missing or unknown field would
+/// hide the reason.
 pub fn parse_canary_report(json: &str) -> Result<CanaryRunReport> {
+    check_report_version(json, CANARY_REPORT_DOCUMENT)?;
     let report: CanaryRunReport = serde_json::from_str(json)?;
     report.validate()?;
     Ok(report)
+}
+
+/// Refuse a `document` whose `schema_version` is not [`CANARY_REPORT_VERSION`],
+/// naming both versions. Text that is not a JSON object with a version
+/// passes here and fails in the parse that follows.
+fn check_report_version(json: &str, document: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: Option<u32>,
+    }
+    let Ok(Version {
+        schema_version: Some(version),
+    }) = serde_json::from_str::<Version>(json)
+    else {
+        return Ok(());
+    };
+    ensure!(
+        version == CANARY_REPORT_VERSION,
+        "{document}: schema_version {version}, but this kui-canary reads version \
+         {CANARY_REPORT_VERSION}; re-run the report with this build"
+    );
+    Ok(())
 }
 
 /// One fresh-process transition measurement (RS-05).
@@ -550,8 +679,10 @@ pub fn write_cold_report(path: &Path, report: &ColdTierReport) -> Result<()> {
     write_json_atomic(path, report).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Parse and validate a [`ColdTierReport`].
+/// Parse and validate a [`ColdTierReport`], refusing another version first
+/// as [`parse_canary_report`] does.
 pub fn parse_cold_report(json: &str) -> Result<ColdTierReport> {
+    check_report_version(json, COLD_REPORT_DOCUMENT)?;
     let report: ColdTierReport = serde_json::from_str(json)?;
     report.validate()?;
     Ok(report)
@@ -856,6 +987,87 @@ mod tests {
     #[test]
     fn link_lateness_is_report_version_7() {
         const { assert!(CANARY_REPORT_VERSION >= 7) };
+    }
+
+    #[test]
+    fn input_stages_and_the_display_are_report_version_7() {
+        const { assert!(CANARY_REPORT_VERSION >= 7) };
+    }
+
+    /// An older report fails on its version, with both versions named, not
+    /// on the first field it lacks.
+    #[test]
+    fn a_report_of_another_version_names_both_versions() {
+        let mut json = serde_json::to_value(t1_report()).expect("serialize");
+        json["schema_version"] = serde_json::json!(6);
+        json.as_object_mut()
+            .expect("an object")
+            .remove("windowed")
+            .expect("a field an older report might lack");
+        let error = parse_canary_report(&json.to_string()).expect_err("version 6");
+        let text = error.to_string();
+        assert!(text.contains("schema_version 6"), "{text}");
+        assert!(
+            text.contains(&format!("version {CANARY_REPORT_VERSION}")),
+            "{text}"
+        );
+        let mut cold = serde_json::json!({ "schema_version": 5 });
+        cold["runs"] = serde_json::json!(3);
+        let error = parse_cold_report(&cold.to_string()).expect_err("version 5");
+        assert!(
+            error
+                .to_string()
+                .contains("cold-tier report: schema_version 5"),
+            "{error}"
+        );
+        assert!(
+            parse_canary_report("not json").is_err(),
+            "text without a version still fails"
+        );
+    }
+
+    #[test]
+    fn the_display_section_says_what_the_run_asked_for_and_got() {
+        use kui::window::{ActiveDisplay, DisplayBounds};
+
+        let dell = ActiveDisplay {
+            id: 2,
+            built_in: false,
+            main: false,
+            bounds: DisplayBounds {
+                x: 1512.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+            refresh_millihertz: Some(165_000),
+        };
+        let section = DisplaySection::new(
+            Some(2),
+            Some(dell),
+            Some(PresentModeName::Immediate),
+            Some(std::time::Duration::from_nanos(6_060_606)),
+        );
+        let json = serde_json::to_value(&section).expect("serialize");
+        assert_eq!(json["requested_id"], 2);
+        assert_eq!(json["id"]["measured"], 2);
+        assert_eq!(json["mode_refresh_millihertz"]["measured"], 165_000);
+        assert_eq!(json["link_period_ns"]["measured"], 6_060_606);
+        assert_eq!(json["present_mode"]["measured"], "immediate");
+        assert_eq!(
+            serde_json::from_value::<DisplaySection>(json).expect("parse"),
+            section
+        );
+        let unlisted = DisplaySection::new(None, None, None, None);
+        assert_eq!(
+            unlisted.present_mode,
+            Metric::NotCaptured(NotCapturedReason::NoPresentedFrames)
+        );
+        assert!(!unlisted.built_in);
+        assert_eq!(
+            PresentModeName::from(wgpu::PresentMode::Fifo),
+            PresentModeName::Fifo
+        );
     }
 
     #[test]

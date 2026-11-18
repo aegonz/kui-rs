@@ -9,4 +9,4 @@ pub mod resize;
 mod runner;
 pub mod stages;
 
-pub use runner::{NO_WINDOWS_ENV, PARK_MIN_PUBLISHES, PARK_THRESHOLD, T3Config, run_t3};
+pub use runner::{NO_WINDOWS_ENV, PARK_MIN_PUBLISHES, PARK_THRESHOLD, T3Config, T3Run, run_t3};

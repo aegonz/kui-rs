@@ -21,23 +21,26 @@ use kui::{
     App, DynView, LatencyProfile, WindowController, WindowError, WindowInstancePolicy,
     WindowOpenRequest, WindowOptions, WindowSessionContext, WindowSessionId,
 };
-use kui_frame::timings::stamp_ns;
+use kui_frame::timings::{FrameTimings, stamp_ns};
 use kui_perf_harness::frame_timings::WindowTimingsReader;
 use kui_perf_harness::{FrameSample, ReportContext, aggregate_with_present_submission_metrics};
 use kui_perf_schema::{DriverMode, FrameTimingsSection, Metric, NotCapturedReason};
 use kui_test::Harness;
 
+use super::display::{DisplayPlacement, main_display, place_on_display};
+use super::frames::FrameLog;
 use super::gaps::{PresentLog, count_parks};
 use super::load::{LoadedHost, default_threads};
 use super::pointer::{GridSweep, PointerSweep, pace_until};
 use super::resize::{RESIZE_INTERVAL, resize_size_at};
+use super::stages::InputStageSection;
 use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
-    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, FrameStartSection,
-    LatenessSummarySection, LinkLatenessSection, LinkTickArrival, PresentedReadingCounts,
-    ProfileName, WindowedExtras,
+    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, DisplaySection, FrameStartSection,
+    LatenessSummarySection, LinkLatenessSection, LinkTickArrival, PresentModeName,
+    PresentedReadingCounts, ProfileName, WindowedExtras,
 };
 use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
@@ -108,6 +111,34 @@ pub struct T3Config {
     pub loaded_host: bool,
     /// Replica weights.
     pub weights: ReplicaWeights,
+    /// The system id of the display to open the window on (`--display`);
+    /// `None` opens it where KUI opens a window by default, the main
+    /// display.
+    pub display: Option<u32>,
+    /// Keep the interval's per-frame records for [`T3Run::frames`].
+    pub keep_frames: bool,
+}
+
+/// A windowed run's report, and its per-frame records when the config kept
+/// them.
+#[derive(Debug)]
+pub struct T3Run {
+    /// The report.
+    pub report: CanaryRunReport,
+    /// The per-frame records ([`T3Config::keep_frames`]).
+    pub frames: Option<FrameLog>,
+}
+
+/// Frames the driver reserves room for, per second of the interval and per
+/// refresh: a frame per refresh, plus as many replaced frames.
+const RECORDS_PER_REFRESH: u64 = 2;
+
+/// The records a run of `duration` at `refresh_hz` can commit: two per
+/// refresh, plus one ring that the final read may still hold.
+fn expected_records(duration: Duration, refresh_hz: u32, ring_capacity: usize) -> usize {
+    let refreshes = duration.as_secs_f64() * f64::from(refresh_hz.max(1));
+    let records = (refreshes * RECORDS_PER_REFRESH as f64).ceil() as usize;
+    records.saturating_add(ring_capacity)
 }
 
 struct Windows {
@@ -141,6 +172,9 @@ struct DriverInputs {
     secondary_cell: Arc<OnceLock<WindowSessionContext>>,
     /// Raised by `run_t3` once `App::run` returns.
     app_exited: Arc<AtomicBool>,
+    /// The highest refresh rate the window can run at, for the record
+    /// buffer's reservation.
+    expected_hz: u32,
 }
 
 /// Why the measured interval ended.
@@ -174,15 +208,46 @@ struct DriverOutcome {
     /// How late the primary window's loop took its link's ticks, over the
     /// interval.
     link_lateness: kui_frame::LinkLateness,
+    /// The primary window's records over the interval, in commit order.
+    records: Vec<FrameTimings>,
+    /// Timed wakes the drawing thread took to read presented times.
+    presented_timed_wakes: u64,
+    /// Changes of the display-depth estimate over the interval.
+    display_depth_changes: u64,
+    /// The present mode in effect when the interval ended.
+    present_mode: Option<wgpu::PresentMode>,
+    /// The window link's last tick period when the interval ended.
+    link_period: Option<Duration>,
 }
 
 /// Open the script's window(s), measure, close them and report.
 ///
-/// Owner-run: this opens native windows on the current display.
-pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
+/// Owner-run: this opens native windows, on `config.display` or the main
+/// display.
+pub fn run_t3(config: &T3Config) -> Result<T3Run> {
     windows_allowed(std::env::var_os(NO_WINDOWS_ENV).as_deref())?;
     let windows = windows_for(config)?;
     let regions = ensure_script_regions(config.script, probe_regions(config)?)?;
+    let displays = kui::window::active_displays();
+    let place = |scene: &dyn CanaryScene| {
+        config
+            .display
+            .map(|id| place_on_display(&displays, id, window_size(scene)))
+            .transpose()
+    };
+    let primary_place = place(windows.primary.as_ref())?;
+    let secondary_place = windows
+        .secondary
+        .as_ref()
+        .map(|secondary| place(secondary.as_ref()))
+        .transpose()?
+        .flatten();
+    let display = primary_place
+        .map(|placement| placement.display)
+        .or_else(|| main_display(&displays));
+    let display_hz = display
+        .and_then(|display| display.refresh_millihertz)
+        .map_or(0, |millihertz| millihertz.div_ceil(1_000));
     windows.primary.setup();
     if let Some(secondary) = &windows.secondary {
         secondary.setup();
@@ -198,6 +263,7 @@ pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
         primary_cell: Arc::clone(&primary_cell),
         secondary_cell: Arc::clone(&secondary_cell),
         app_exited: Arc::clone(&app_exited),
+        expected_hz: config.refresh_hz.max(display_hz),
     });
     // client-app's App uses this default font (`src/app/bootstrap.rs:50`), so
     // T3 shapes and rasterizes the same faces the app does.
@@ -210,7 +276,12 @@ pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
         )
         .open_initial_window(WindowOpenRequest::new(
             PRIMARY_KIND,
-            window_options(windows.primary.as_ref(), config.profile, "KUI canary"),
+            window_options(
+                windows.primary.as_ref(),
+                config.profile,
+                "KUI canary",
+                primary_place,
+            ),
         ));
     if let Some(secondary) = &windows.secondary {
         app = app
@@ -221,7 +292,12 @@ pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
             )
             .open_initial_window(WindowOpenRequest::new(
                 SECONDARY_KIND,
-                window_options(secondary.as_ref(), config.profile, "KUI canary secondary"),
+                window_options(
+                    secondary.as_ref(),
+                    config.profile,
+                    "KUI canary secondary",
+                    secondary_place,
+                ),
             ));
     }
     app.run();
@@ -232,7 +308,7 @@ pub fn run_t3(config: &T3Config) -> Result<CanaryRunReport> {
     let outcome = driver
         .join()
         .map_err(|_| anyhow!("the T3 driver thread panicked"))??;
-    build_report(config, &windows, outcome, &present_final)
+    build_report(config, &windows, outcome, &present_final, display)
 }
 
 fn windows_for(config: &T3Config) -> Result<Windows> {
@@ -331,12 +407,29 @@ fn scene_factory(
     }
 }
 
-fn window_options(scene: &dyn CanaryScene, profile: LatencyProfile, title: &str) -> WindowOptions {
+/// A scene's window size in logical points.
+fn window_size(scene: &dyn CanaryScene) -> (u32, u32) {
     let (width, height) = scene.size();
-    WindowOptions::new(title)
-        .size(width as u32, height as u32)
+    (width as u32, height as u32)
+}
+
+fn window_options(
+    scene: &dyn CanaryScene,
+    profile: LatencyProfile,
+    title: &str,
+    placement: Option<DisplayPlacement>,
+) -> WindowOptions {
+    let (width, height) = window_size(scene);
+    let options = WindowOptions::new(title)
+        .size(width, height)
         .latency_profile(profile)
-        .focus_on_open(true)
+        .focus_on_open(true);
+    match placement {
+        Some(placement) => options
+            .display(placement.display.id)
+            .position(placement.position.0, placement.position.1),
+        None => options,
+    }
 }
 
 fn spawn_driver(inputs: DriverInputs) -> JoinHandle<Result<DriverOutcome>> {
@@ -424,10 +517,24 @@ fn measure(
     }
     let (present_baseline, baseline_metrics) = aligned_baseline();
     let mut sampler = MetricsSampler::starting_at(baseline_metrics);
-    let started = Instant::now();
+    // Room for every record of the interval, reserved before it starts, so
+    // the driver's copy of each frame's record never allocates.
+    let expected = expected_records(
+        inputs.config.duration,
+        inputs.expected_hz,
+        primary_timings.ring().capacity(),
+    );
     let presented_at_start = primary_timings.presented_counters();
     let lateness_at_start = primary_timings.link_lateness();
-    let mut reader = WindowTimingsReader::start(Arc::clone(&primary_timings), started);
+    let timed_wakes_at_start = primary_timings.presented_timed_wakes();
+    let depth_changes_at_start = primary_timings.display_depth_changes();
+    let started = Instant::now();
+    let mut reader = WindowTimingsReader::try_start_with_capacity(
+        Arc::clone(&primary_timings),
+        started,
+        expected,
+    )
+    .context("reserving the interval's frame records")?;
     let mut secondary_reader =
         secondary_timings.map(|timings| WindowTimingsReader::start(timings, started));
     let mut log = PresentLog::start(&primary_timings);
@@ -451,12 +558,20 @@ fn measure(
     // all stop here, so no stop/join tail enters one and not the others.
     let ended = Instant::now();
     log.poll(&primary_timings);
-    let primary = reader.finish(ended);
+    let (primary, records) = reader.finish_with_records(ended);
     let secondary = secondary_reader.map(|active| active.finish(ended));
     let display_depth = primary_timings.display_depth();
     let presented_readings =
         presented_since(presented_at_start, primary_timings.presented_counters());
     let link_lateness = primary_timings.link_lateness().since(&lateness_at_start);
+    let presented_timed_wakes = primary_timings
+        .presented_timed_wakes()
+        .saturating_sub(timed_wakes_at_start);
+    let display_depth_changes = primary_timings
+        .display_depth_changes()
+        .saturating_sub(depth_changes_at_start);
+    let present_mode = primary_timings.present_mode();
+    let link_period = primary_timings.link_period();
     stop.store(true, Ordering::Release);
     for worker in workers {
         let _ = worker.join();
@@ -477,6 +592,11 @@ fn measure(
         display_depth,
         presented_readings,
         link_lateness,
+        records,
+        presented_timed_wakes,
+        display_depth_changes,
+        present_mode,
+        link_period,
     })
 }
 
@@ -1126,7 +1246,8 @@ fn build_report(
     windows: &Windows,
     outcome: DriverOutcome,
     present_final: &PresentSubmissionMetrics,
-) -> Result<CanaryRunReport> {
+    display: Option<kui::window::ActiveDisplay>,
+) -> Result<T3Run> {
     check_interval(outcome.end, config.duration)?;
     // The stimuli start publishing just before the interval and stop just
     // after it; count only the publishes inside it.
@@ -1161,6 +1282,7 @@ fn build_report(
         }
         Metric::Measured(app)
     };
+    let records_dropped = outcome.primary.records_dropped;
     let slots = outcome.primary.link_slots;
     let submitted = outcome.primary.outcomes.submitted;
     let classes = if submitted == 0 {
@@ -1196,8 +1318,17 @@ fn build_report(
         feed_publishes: publishes.len() as u64,
         sampler_missed_submissions: outcome.missed_submissions,
         display_depth: display_depth_metric(outcome.display_depth, exact_frames),
+        display_depth_changes: outcome.display_depth_changes,
         presented_readings: outcome.presented_readings,
         link_lateness: link_lateness_section(&outcome.link_lateness),
+        presented_timed_wakes: outcome.presented_timed_wakes,
+        display: DisplaySection::new(
+            config.display,
+            display,
+            outcome.present_mode.map(PresentModeName::from),
+            outcome.link_period,
+        ),
+        input_stages: InputStageSection::from_records(&outcome.records),
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
     let scene_readings = windows.primary.readings();
@@ -1227,7 +1358,15 @@ fn build_report(
         windowed: Metric::Measured(extras),
     };
     report.validate()?;
-    Ok(report)
+    let frames = config.keep_frames.then(|| {
+        FrameLog::from_records(
+            config.script,
+            [*outcome.interval_ns.start(), *outcome.interval_ns.end()],
+            records_dropped,
+            &outcome.records,
+        )
+    });
+    Ok(T3Run { report, frames })
 }
 
 #[cfg(test)]
@@ -1252,6 +1391,8 @@ mod tests {
             duration: Duration::from_secs(1),
             loaded_host: false,
             weights: ReplicaWeights::default(),
+            display: None,
+            keep_frames: false,
         }
     }
 
@@ -1808,7 +1949,7 @@ mod tests {
         let feed = windows.primary.live_stimuli().pop().expect("RS-07's feed");
         // 20 upserts/s: two by 100 ms.
         feed.step(Duration::from_millis(100));
-        let report = build_report(
+        let report = report_of(
             &config,
             &windows,
             outcome(0..=u64::MAX),
@@ -1889,7 +2030,7 @@ mod tests {
             }),
             secondary: None,
         };
-        let report = build_report(
+        let report = report_of(
             &config,
             &windows,
             outcome(0..=u64::MAX),
@@ -2075,6 +2216,16 @@ mod tests {
         reader.finish(now)
     }
 
+    /// [`build_report`]'s report, for a run with no display listed.
+    fn report_of(
+        config: &T3Config,
+        windows: &Windows,
+        outcome: DriverOutcome,
+        present_final: &PresentSubmissionMetrics,
+    ) -> Result<CanaryRunReport> {
+        build_report(config, windows, outcome, present_final, None).map(|run| run.report)
+    }
+
     fn outcome(interval_ns: RangeInclusive<u64>) -> DriverOutcome {
         DriverOutcome {
             end: IntervalEnd::Elapsed,
@@ -2090,6 +2241,11 @@ mod tests {
             display_depth: None,
             presented_readings: PresentedReadingCounts::default(),
             link_lateness: kui_frame::LinkLateness::default(),
+            records: Vec::new(),
+            presented_timed_wakes: 0,
+            display_depth_changes: 0,
+            present_mode: None,
+            link_period: None,
         }
     }
 
@@ -2111,7 +2267,7 @@ mod tests {
         feed.step(Duration::from_millis(200));
         let ended = pause();
         feed.step(Duration::from_millis(300));
-        let report = build_report(
+        let report = report_of(
             &config,
             &windows,
             outcome(started..=ended),
@@ -2156,7 +2312,7 @@ mod tests {
                 given_up: 4,
             },
         );
-        let report = build_report(&config, &windows, run, &PresentSubmissionMetrics::default())
+        let report = report_of(&config, &windows, run, &PresentSubmissionMetrics::default())
             .expect("a valid report");
         let Metric::Measured(extras) = &report.windowed else {
             panic!("a T3 report carries its windowed extras");
@@ -2175,7 +2331,7 @@ mod tests {
         );
         let mut unread = outcome(0..=u64::MAX);
         unread.display_depth = None;
-        let report = build_report(
+        let report = report_of(
             &config,
             &windows,
             unread,
@@ -2240,8 +2396,15 @@ mod tests {
         );
         let mut run = outcome(0..=u64::MAX);
         run.link_lateness = tracker.summary().since(&before);
-        let report = build_report(&config, &windows, run, &PresentSubmissionMetrics::default())
-            .expect("a valid report");
+        let report = build_report(
+            &config,
+            &windows,
+            run,
+            &PresentSubmissionMetrics::default(),
+            None,
+        )
+        .expect("a valid report")
+        .report;
         let Metric::Measured(extras) = &report.windowed else {
             panic!("a T3 report carries its windowed extras");
         };
@@ -2308,7 +2471,7 @@ mod tests {
         cut.end = IntervalEnd::Closed {
             after: Duration::from_millis(300),
         };
-        let error = build_report(&config, &windows, cut, &PresentSubmissionMetrics::default())
+        let error = report_of(&config, &windows, cut, &PresentSubmissionMetrics::default())
             .expect_err("closed early");
         assert!(
             error.to_string().contains("closed after 300 ms"),
@@ -2334,7 +2497,7 @@ mod tests {
             &collector.collect(),
         ));
         run.missed_submissions = 2;
-        let report = build_report(
+        let report = report_of(
             &config,
             &windows,
             run,
@@ -2362,7 +2525,7 @@ mod tests {
             Duration::from_millis(8),
             &later.collect(),
         ));
-        let error = build_report(
+        let error = report_of(
             &config,
             &windows,
             run,
@@ -2370,5 +2533,125 @@ mod tests {
         )
         .expect_err("mismatched epochs");
         assert!(error.to_string().contains("epoch"), "{error:#}");
+    }
+
+    /// A presented frame answering one input, whose stages are 0.2, 0.8,
+    /// 1.5, 0.1, 1.4 and 8 ms.
+    fn answered_frame(frame_id: u64) -> FrameTimings {
+        use kui_frame::timings::{DrawableReading, FrameOutcome, FrameStage};
+
+        let base = kui_frame::timings::timing_epoch()
+            + Duration::from_secs(1)
+            + Duration::from_millis(frame_id * 8);
+        let at = |micros: u64| stamp_ns(base + Duration::from_micros(micros));
+        let mut record = FrameTimings::new(frame_id);
+        record.slot_index = frame_id;
+        record.outcome = FrameOutcome::Submitted;
+        record.input_count = 1;
+        record.input_newest_ns = at(0);
+        record.input_oldest_ns = at(0);
+        record.input_newest_received_ns = at(200);
+        record.input_newest_dequeued_ns = at(250);
+        for (stage, micros) in [
+            (FrameStage::ProduceStart, 1_000),
+            (FrameStage::Published, 2_500),
+            (FrameStage::Dequeued, 2_550),
+            (FrameStage::TakeLatest, 2_600),
+            (FrameStage::PresentCalled, 4_000),
+        ] {
+            record.stamps_ns[stage.index()] = at(micros);
+        }
+        record.set_presented_lower_bound();
+        record.apply_drawable_reading(DrawableReading::Presented(at(12_000)));
+        record
+    }
+
+    #[test]
+    fn a_run_reports_its_input_stages_and_the_reader_s_wakes() {
+        let mut config = config(T3Script::LiveTicks);
+        config.display = Some(2);
+        let windows = windows_for(&config).expect("windows");
+        let mut run = outcome(0..=u64::MAX);
+        run.records = (1..=4).map(answered_frame).collect();
+        run.presented_timed_wakes = 3;
+        run.display_depth_changes = 2;
+        run.present_mode = Some(wgpu::PresentMode::Immediate);
+        run.link_period = Some(Duration::from_nanos(6_060_606));
+        let dell = kui::window::ActiveDisplay {
+            id: 2,
+            built_in: false,
+            main: false,
+            bounds: kui::window::DisplayBounds {
+                x: 1512.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+            refresh_millihertz: Some(165_000),
+        };
+        let run = build_report(
+            &config,
+            &windows,
+            run,
+            &PresentSubmissionMetrics::default(),
+            Some(dell),
+        )
+        .expect("a valid report");
+        assert!(run.frames.is_none(), "no per-frame log unless asked for");
+        let Metric::Measured(extras) = &run.report.windowed else {
+            panic!("a T3 report carries its windowed extras");
+        };
+        assert_eq!(extras.presented_timed_wakes, 3);
+        assert_eq!(extras.display_depth_changes, 2);
+        assert_eq!(extras.display.requested_id, Some(2));
+        assert_eq!(extras.display.id, Metric::Measured(2));
+        assert_eq!(
+            extras.display.present_mode,
+            Metric::Measured(PresentModeName::Immediate)
+        );
+        let stages = &extras.input_stages;
+        assert_eq!((stages.input_frames, stages.complete_frames), (4, 4));
+        let total = stages.total_ns.measured().expect("four complete frames");
+        assert_eq!((total.samples, total.p50), (4, 12_000_000));
+        let handoff = stages.handoff_ns.measured().expect("four complete frames");
+        assert_eq!(handoff.p50, 100_000);
+        let json = serde_json::to_string(&run.report).expect("serialize");
+        assert_eq!(
+            crate::report::parse_canary_report(&json).expect("parse"),
+            run.report
+        );
+    }
+
+    #[test]
+    fn a_run_that_keeps_its_frames_logs_each_one_in_frame_order() {
+        let mut config = config(T3Script::LiveTicks);
+        config.keep_frames = true;
+        let windows = windows_for(&config).expect("windows");
+        let mut run = outcome(5..=9);
+        run.records = [3, 1, 2].into_iter().map(answered_frame).collect();
+        let run = build_report(
+            &config,
+            &windows,
+            run,
+            &PresentSubmissionMetrics::default(),
+            None,
+        )
+        .expect("a valid report");
+        let log = run.frames.expect("kept");
+        assert_eq!(log.interval_ns, [5, 9]);
+        let ids: Vec<u64> = log.frames.iter().map(|frame| frame.frame_id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(log.frames[1].slot_gap, Some(1));
+    }
+
+    /// The driver's record buffer holds two records a refresh plus a ring.
+    #[test]
+    fn the_record_buffer_covers_two_records_a_refresh() {
+        assert_eq!(expected_records(Duration::from_secs(10), 120, 1024), 3_424);
+        assert_eq!(
+            expected_records(Duration::from_millis(1_500), 165, 1024),
+            495 + 1024
+        );
+        assert_eq!(expected_records(Duration::ZERO, 0, 8), 8);
     }
 }
