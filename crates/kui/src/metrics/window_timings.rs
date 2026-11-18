@@ -16,7 +16,7 @@ use kui_frame::timings::{
     FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, timing_epoch,
 };
 use kui_frame::{
-    LATENESS_BUCKETS, LatenessChange, LatenessHistogram, LatenessSummary, LinkLateness,
+    LATENESS_BUCKETS, LATENESS_SUMMARIES, LatenessChange, LatenessHistogram, LinkLateness,
     SlotOutcome, SlotOutcomeCounts, TickArrival,
 };
 use parking_lot::Mutex;
@@ -67,9 +67,9 @@ pub struct WindowTimings {
     presented_timed_wakes: AtomicU64,
     /// Frames whose GPU cost never reached their record.
     gpu_costs_lost: AtomicU64,
-    /// The window task's link lateness ([`LinkLateness`]): its timed, tick
-    /// and busy histograms, in that order, then its counts.
-    link_lateness: [LatenessCells; 3],
+    /// The window task's link lateness ([`LinkLateness`]): its histograms
+    /// in `LatenessSummary::ALL`'s order, then its counts.
+    link_lateness: [LatenessCells; LATENESS_SUMMARIES],
     link_coalesced: AtomicU64,
     link_undelivered: AtomicU64,
     link_landed_while_busy: AtomicU64,
@@ -100,15 +100,6 @@ impl LatenessCells {
             self.samples.load(Ordering::Relaxed),
             self.max_ns.load(Ordering::Relaxed),
         )
-    }
-}
-
-/// The index of `summary`'s cells.
-const fn lateness_cells(summary: LatenessSummary) -> usize {
-    match summary {
-        LatenessSummary::Timed => 0,
-        LatenessSummary::Tick => 1,
-        LatenessSummary::Busy => 2,
     }
 }
 
@@ -451,16 +442,14 @@ impl WindowTimings {
     }
 
     /// How late the window's loop woke for its deadlines and took its
-    /// display link's ticks, since the window opened ([`LinkLateness`]).
+    /// display link's ticks, and how late its planned frames started, since
+    /// the window opened ([`LinkLateness`]).
     /// Each field is read on its own, so a read that races the window
     /// task's copy can mix one sample's counts: a summary is exact once the
     /// window is quiet, and within a sample of it otherwise.
     pub fn link_lateness(&self) -> LinkLateness {
-        let [timed, tick, busy] = &self.link_lateness;
         LinkLateness::from_parts(
-            timed.load(),
-            tick.load(),
-            busy.load(),
+            std::array::from_fn(|index| self.link_lateness[index].load()),
             self.link_coalesced.load(Ordering::Relaxed),
             self.link_undelivered.load(Ordering::Relaxed),
             self.link_landed_while_busy.load(Ordering::Relaxed),
@@ -478,7 +467,7 @@ impl WindowTimings {
     #[doc(hidden)]
     pub fn note_link_lateness(&self, lateness: &LinkLateness, change: Option<LatenessChange>) {
         if let Some(LatenessChange { summary, bucket }) = change {
-            let cells = &self.link_lateness[lateness_cells(summary)];
+            let cells = &self.link_lateness[summary.index()];
             let histogram = lateness.histogram(summary);
             cells.buckets[bucket].store(histogram.buckets()[bucket], Ordering::Relaxed);
             cells.samples.store(histogram.samples(), Ordering::Relaxed);
@@ -881,6 +870,11 @@ mod tests {
             tracker.on_tick(&tick(0), 1, kui_frame::TickTaken::Parked, at),
             tracker.on_tick(&tick(4), 4, kui_frame::TickTaken::Busy, at + period * 4),
             tracker.on_tick(&tick(5), 5, kui_frame::TickTaken::AfterSample, at),
+            Some(tracker.on_frame_start(
+                kui_frame::FrameStart::Latch,
+                at,
+                at + Duration::from_micros(40),
+            )),
         ];
         for change in changes {
             timings.note_link_lateness(tracker.summary(), change);

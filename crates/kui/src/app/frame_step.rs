@@ -876,6 +876,20 @@ impl FrameStep {
             .note_link_lateness(self.link_lateness.summary(), change);
     }
 
+    /// A parked loop's wake started a frame planned for `due` (`start`
+    /// says what started it), at the clock sample `now`.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_frame_start(
+        &mut self,
+        start: kui_frame::FrameStart,
+        due: Instant,
+        now: Instant,
+    ) {
+        let change = self.link_lateness.on_frame_start(start, due, now);
+        self.timings
+            .note_link_lateness(self.link_lateness.summary(), Some(change));
+    }
+
     /// A deadline landed after the iteration's clock sample `now`, while
     /// the loop was working.
     #[cfg(feature = "metrics")]

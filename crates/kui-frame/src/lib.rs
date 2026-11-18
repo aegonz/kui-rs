@@ -80,8 +80,9 @@ pub use latch::{
     STAGE_COST_WINDOW, StageBudgets, StageCostEstimator, latch_point, latch_reserve,
 };
 pub use lateness::{
-    LATENESS_BUCKETS, LatenessChange, LatenessHistogram, LatenessSummary, LinkLateness,
-    LinkLatenessTracker, TickTaken, lateness_bucket, lateness_bucket_edge,
+    FrameStart, LATENESS_BUCKETS, LATENESS_SUMMARIES, LatenessChange, LatenessHistogram,
+    LatenessSummary, LinkLateness, LinkLatenessTracker, TickTaken, lateness_bucket,
+    lateness_bucket_edge,
 };
 pub use outcome::{SlotOutcome, SlotOutcomeCounts};
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
@@ -91,6 +92,7 @@ pub use presented_join::{
 };
 pub use scheduler::{
     Decision, FrameScheduler, InputRule, Presented, Produce, SchedulerConfig, SchedulerEvent,
+    WaitCause,
 };
 pub use vsync::{DeadlineGrid, LinkSink, LinkTick, TickArrival, VsyncKind, VsyncSource};
 #[cfg(feature = "testing")]

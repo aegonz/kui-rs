@@ -2,9 +2,19 @@
 //! fixed-size summaries the loop keeps from its one clock sample per
 //! iteration.
 //!
-//! [`LinkLateness`] holds three [`LatenessHistogram`]s and the link's skip
-//! counts:
+//! [`LinkLateness`] holds six [`LatenessHistogram`]s and the link's skip
+//! counts. The frame-start three are the ones a reader of the latch's
+//! reserve reads; the other three are diagnostics:
 //!
+//! - `frame start`, keyed by what started the frame ([`FrameStart`]): an
+//!   iteration whose wait blocked went on to produce a frame the
+//!   scheduler had planned to start at an instant: L(k) (`latch`), the
+//!   slot's tick (`tick`) or the slot's backup deadline when its tick did
+//!   not come (`backup`). A sample is the clock sample minus that
+//!   instant: the deadline for `latch` and `backup`, the tick's V(k) for
+//!   `tick` (the link's delivery included, as in `tick` below). Retry
+//!   deadlines, registration waits and frames an event started never
+//!   enter it.
 //! - `timed`: the loop parked with a deadline and woke for it. A sample is
 //!   the iteration's clock sample minus the deadline.
 //! - `tick`: the loop parked and woke for a tick. A sample is the clock
@@ -219,6 +229,48 @@ pub enum LatenessSummary {
     Tick,
     /// The loop was running when the tick landed.
     Busy,
+    /// A parked loop's wake started a planned frame ([`FrameStart`]).
+    FrameStart(FrameStart),
+}
+
+/// How many histograms [`LinkLateness`] keeps.
+pub const LATENESS_SUMMARIES: usize = 6;
+
+impl LatenessSummary {
+    /// Every summary, in index order.
+    pub const ALL: [Self; LATENESS_SUMMARIES] = [
+        Self::Timed,
+        Self::Tick,
+        Self::Busy,
+        Self::FrameStart(FrameStart::Latch),
+        Self::FrameStart(FrameStart::Tick),
+        Self::FrameStart(FrameStart::Backup),
+    ];
+
+    /// This summary's index in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Timed => 0,
+            Self::Tick => 1,
+            Self::Busy => 2,
+            Self::FrameStart(FrameStart::Latch) => 3,
+            Self::FrameStart(FrameStart::Tick) => 4,
+            Self::FrameStart(FrameStart::Backup) => 5,
+        }
+    }
+}
+
+/// What started a frame the scheduler had planned to start at an instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameStart {
+    /// The timed wake at L(k), the latch deadline.
+    Latch,
+    /// The slot's tick, for a frame due at the slot's start.
+    Tick,
+    /// The slot's backup deadline, its start plus the entry delay, when its
+    /// tick had not come.
+    Backup,
 }
 
 /// The one bucket a sample changed: a reader that mirrors the summary
@@ -244,13 +296,11 @@ pub enum TickTaken {
     AfterSample,
 }
 
-/// A window's link lateness: the three histograms, the skip counts and the
+/// A window's link lateness: the six histograms, the skip counts and the
 /// link's tick arrival kind. See the module docs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkLateness {
-    timed: LatenessHistogram,
-    tick: LatenessHistogram,
-    busy: LatenessHistogram,
+    histograms: [LatenessHistogram; LATENESS_SUMMARIES],
     coalesced: u64,
     undelivered: u64,
     landed_while_busy: u64,
@@ -258,23 +308,19 @@ pub struct LinkLateness {
 }
 
 impl LinkLateness {
-    /// A summary from its parts (a reader that keeps them itself), in the
-    /// order of the accessors.
+    /// A summary from its parts (a reader that keeps them itself): the
+    /// histograms in [`LatenessSummary::ALL`]'s order, then the counts in
+    /// the order of the accessors.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub const fn from_parts(
-        timed: LatenessHistogram,
-        tick: LatenessHistogram,
-        busy: LatenessHistogram,
+        histograms: [LatenessHistogram; LATENESS_SUMMARIES],
         coalesced: u64,
         undelivered: u64,
         landed_while_busy: u64,
         tick_arrival: TickArrival,
     ) -> Self {
         Self {
-            timed,
-            tick,
-            busy,
+            histograms,
             coalesced,
             undelivered,
             landed_while_busy,
@@ -285,31 +331,35 @@ impl LinkLateness {
     /// Deadlines the parked loop woke for: clock sample minus deadline.
     #[must_use]
     pub const fn timed(&self) -> &LatenessHistogram {
-        &self.timed
+        self.histogram(LatenessSummary::Timed)
     }
 
     /// Ticks the parked loop woke for: clock sample minus the oldest
     /// untaken tick's V(k), the link's delivery included.
     #[must_use]
     pub const fn tick(&self) -> &LatenessHistogram {
-        &self.tick
+        self.histogram(LatenessSummary::Tick)
     }
 
     /// Ticks that landed while the loop ran: clock sample minus the oldest
     /// untaken tick's V(k).
     #[must_use]
     pub const fn busy(&self) -> &LatenessHistogram {
-        &self.busy
+        self.histogram(LatenessSummary::Busy)
+    }
+
+    /// Frames a parked loop's wake started at their planned instant, keyed
+    /// by what started them: clock sample minus that instant. The figure a
+    /// reader of the latch's reserve reads.
+    #[must_use]
+    pub const fn frame_start(&self, start: FrameStart) -> &LatenessHistogram {
+        self.histogram(LatenessSummary::FrameStart(start))
     }
 
     /// The histogram `summary` names.
     #[must_use]
     pub const fn histogram(&self, summary: LatenessSummary) -> &LatenessHistogram {
-        match summary {
-            LatenessSummary::Timed => &self.timed,
-            LatenessSummary::Tick => &self.tick,
-            LatenessSummary::Busy => &self.busy,
-        }
+        &self.histograms[summary.index()]
     }
 
     /// Ticks the link delivered that a newer tick overwrote before the loop
@@ -347,9 +397,9 @@ impl LinkLateness {
     #[must_use]
     pub fn since(&self, earlier: &Self) -> Self {
         Self {
-            timed: self.timed.since(&earlier.timed),
-            tick: self.tick.since(&earlier.tick),
-            busy: self.busy.since(&earlier.busy),
+            histograms: std::array::from_fn(|index| {
+                self.histograms[index].since(&earlier.histograms[index])
+            }),
             coalesced: self.coalesced.saturating_sub(earlier.coalesced),
             undelivered: self.undelivered.saturating_sub(earlier.undelivered),
             landed_while_busy: self
@@ -463,15 +513,24 @@ impl LinkLatenessTracker {
         self.summary.landed_while_busy = self.summary.landed_while_busy.saturating_add(1);
     }
 
+    /// A parked loop's wake started a frame planned for `due` (`start`
+    /// says what started it), at its clock sample `now`.
+    pub fn on_frame_start(
+        &mut self,
+        start: FrameStart,
+        due: Instant,
+        now: Instant,
+    ) -> LatenessChange {
+        self.record(
+            LatenessSummary::FrameStart(start),
+            now.saturating_duration_since(due),
+        )
+    }
+
     fn record(&mut self, summary: LatenessSummary, late: Duration) -> LatenessChange {
-        let histogram = match summary {
-            LatenessSummary::Timed => &mut self.summary.timed,
-            LatenessSummary::Tick => &mut self.summary.tick,
-            LatenessSummary::Busy => &mut self.summary.busy,
-        };
         LatenessChange {
             summary,
-            bucket: histogram.record(late),
+            bucket: self.summary.histograms[summary.index()].record(late),
         }
     }
 }
@@ -593,6 +652,28 @@ mod tests {
         assert_eq!(none, None);
         assert_eq!(tracker.summary().landed_while_busy(), 1);
         assert_eq!(tracker.summary().tick().samples(), 3);
+    }
+
+    #[test]
+    fn a_frame_start_lands_in_its_keys_histogram_only() {
+        let due = Instant::now();
+        let mut tracker = LinkLatenessTracker::default();
+        let change = tracker.on_frame_start(FrameStart::Tick, due, due + us(300));
+        assert_eq!(
+            change,
+            LatenessChange {
+                summary: LatenessSummary::FrameStart(FrameStart::Tick),
+                bucket: 11
+            }
+        );
+        let summary = tracker.summary();
+        assert_eq!(summary.frame_start(FrameStart::Tick).samples(), 1);
+        assert_eq!(summary.frame_start(FrameStart::Latch).samples(), 0);
+        assert_eq!(summary.frame_start(FrameStart::Backup).samples(), 0);
+        assert_eq!(summary.tick().samples(), 0);
+        for (index, summary) in LatenessSummary::ALL.into_iter().enumerate() {
+            assert_eq!(summary.index(), index);
+        }
     }
 
     #[test]

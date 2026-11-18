@@ -35,8 +35,9 @@ use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
-    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, LatenessSummarySection,
-    LinkLatenessSection, LinkTickArrival, PresentedReadingCounts, ProfileName, WindowedExtras,
+    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, FrameStartSection,
+    LatenessSummarySection, LinkLatenessSection, LinkTickArrival, PresentedReadingCounts,
+    ProfileName, WindowedExtras,
 };
 use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
@@ -485,6 +486,11 @@ fn link_lateness_section(lateness: &kui_frame::LinkLateness) -> LinkLatenessSect
         tick_arrival: match lateness.tick_arrival() {
             kui_frame::TickArrival::Punctual => LinkTickArrival::Punctual,
             kui_frame::TickArrival::Late => LinkTickArrival::Late,
+        },
+        frame_start: FrameStartSection {
+            latch: lateness_summary_section(lateness.frame_start(kui_frame::FrameStart::Latch)),
+            tick: lateness_summary_section(lateness.frame_start(kui_frame::FrameStart::Tick)),
+            backup: lateness_summary_section(lateness.frame_start(kui_frame::FrameStart::Backup)),
         },
         timed: lateness_summary_section(lateness.timed()),
         tick: lateness_summary_section(lateness.tick()),
@@ -2227,12 +2233,23 @@ mod tests {
             v0 + period * 101 + Duration::from_millis(20),
         );
         tracker.on_deadline(v0, v0 + Duration::from_micros(300));
+        tracker.on_frame_start(
+            kui_frame::FrameStart::Latch,
+            v0,
+            v0 + Duration::from_micros(300),
+        );
         let mut run = outcome(0..=u64::MAX);
         run.link_lateness = tracker.summary().since(&before);
         let report = build_report(&config, &windows, run, &PresentSubmissionMetrics::default())
             .expect("a valid report");
         let Metric::Measured(extras) = &report.windowed else {
             panic!("a T3 report carries its windowed extras");
+        };
+        let none = || LatenessSummarySection {
+            samples: 0,
+            p50_us: Metric::NotCaptured(NotCapturedReason::NoFramesRecorded),
+            p99_us: Metric::NotCaptured(NotCapturedReason::NoFramesRecorded),
+            max_us: Metric::NotCaptured(NotCapturedReason::NoFramesRecorded),
         };
         let summary = |samples, p50, p99, max| LatenessSummarySection {
             samples,
@@ -2244,6 +2261,11 @@ mod tests {
             extras.link_lateness,
             LinkLatenessSection {
                 tick_arrival: LinkTickArrival::Late,
+                frame_start: FrameStartSection {
+                    latch: summary(1, 300, 300, 300),
+                    tick: none(),
+                    backup: none(),
+                },
                 timed: summary(1, 300, 300, 300),
                 tick: summary(99, 120, 120, 120),
                 // The interval's stall overflowed the histogram, so its
