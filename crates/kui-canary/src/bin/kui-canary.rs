@@ -19,6 +19,7 @@ use kui_canary::scene::{ColdTransition, SceneConfig, SceneId, T3Script};
 use kui_canary::scenes::{OFFSCREEN_SCENES, build_scene};
 use kui_canary::t1::run_t1;
 use kui_canary::t1_cold::{BUILT_TRANSITIONS, run_cold_child, run_cold_tier, sample_line};
+use kui_canary::t3::frames::write_frame_log;
 use kui_canary::t3::{T3Config, run_t3};
 use kui_canary::weights::ReplicaWeights;
 use tracing_subscriber::EnvFilter;
@@ -108,6 +109,16 @@ enum Command {
         /// Run the 2x-cores loaded-host spinners.
         #[arg(long)]
         loaded_host: bool,
+        /// Open the window on this display: its system id
+        /// (`CGDirectDisplayID`), as `proto-series displays` prints it. The
+        /// window is centred on it; no system setting changes. By default
+        /// the window opens on the main display.
+        #[arg(long)]
+        display: Option<u32>,
+        /// Write one record per frame of the measured interval to this file
+        /// (JSON), after the run ends.
+        #[arg(long)]
+        frames_out: Option<PathBuf>,
         /// Report directory.
         #[arg(long, default_value = "target/canary")]
         out_dir: PathBuf,
@@ -161,16 +172,20 @@ fn main() -> Result<()> {
             expect_move_to,
             seconds,
             loaded_host,
+            display,
+            frames_out,
             out_dir,
-        } => t3(
-            &script,
-            &profile,
+        } => t3(&T3Args {
+            script: &script,
+            profile: &profile,
             refresh_hz,
             expect_move_to,
             seconds,
             loaded_host,
-            &out_dir,
-        ),
+            display,
+            frames_out: frames_out.as_deref(),
+            out_dir: &out_dir,
+        }),
         Command::Check { dir } => check(&dir),
     }
 }
@@ -339,15 +354,31 @@ fn t2(_selector: &str, _out_dir: &Path) -> Result<()> {
     bail!("T2 (headless GPU at 3024x1964) is {NOT_BUILT}")
 }
 
-fn t3(
-    script: &str,
-    profile: &str,
+/// `kui-canary t3`'s options.
+struct T3Args<'a> {
+    script: &'a str,
+    profile: &'a str,
     refresh_hz: u32,
     expect_move_to: Option<u32>,
     seconds: Option<u64>,
     loaded_host: bool,
-    out_dir: &Path,
-) -> Result<()> {
+    display: Option<u32>,
+    frames_out: Option<&'a Path>,
+    out_dir: &'a Path,
+}
+
+fn t3(args: &T3Args<'_>) -> Result<()> {
+    let &T3Args {
+        script,
+        profile,
+        refresh_hz,
+        expect_move_to,
+        seconds,
+        loaded_host,
+        display,
+        frames_out,
+        out_dir,
+    } = args;
     // Checked first, so a refused move never reaches `run_t3`. The CLI test
     // runs it on `table_wheel`, a built scene, with `NO_WINDOWS_ENV` set, so a
     // lost check ends in that guard's refusal, not in a window.
@@ -370,9 +401,12 @@ fn t3(
         duration: seconds.map_or_else(|| script.default_duration(), Duration::from_secs),
         loaded_host,
         weights: ReplicaWeights::calibrated(),
+        display,
+        keep_frames: frames_out.is_some(),
     };
     std::fs::create_dir_all(out_dir)?;
-    let report = run_t3(&config)?;
+    let run = run_t3(&config)?;
+    let report = run.report;
     let loaded = if loaded_host { "-loaded" } else { "" };
     let measured_hz = expect_move_to.unwrap_or(refresh_hz);
     let path = out_dir.join(format!(
@@ -382,6 +416,15 @@ fn t3(
     ));
     write_canary_report(&path, &report)?;
     eprintln!("kui-canary: T3 {} -> {}", script.label(), path.display());
+    if let (Some(frames_out), Some(frames)) = (frames_out, &run.frames) {
+        write_frame_log(frames_out, frames)?;
+        eprintln!(
+            "kui-canary: T3 {} frames ({}) -> {}",
+            script.label(),
+            frames.frames.len(),
+            frames_out.display()
+        );
+    }
     Ok(())
 }
 
