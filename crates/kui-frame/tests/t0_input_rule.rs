@@ -13,8 +13,8 @@
 //! the pointer is active (an event in the previous two slots, or its next
 //! event may land before L(k)), so a pointer event before L(k) produces at
 //! once in the animation's frame; an idle pointer leaves them at the tick.
-//! Key input is immediate; content-only demand produces at L(k); input
-//! frames never pipeline. Over phase sweeps beside nothing, a content feed
+//! Key input is immediate; content-only demand produces at L(k); every
+//! frame targets the next refresh. Over phase sweeps beside nothing, a content feed
 //! or an animation, under both rules: at 60, 100 and 120 Hz injection the
 //! K-latency gate holds, and at those rates and 125 Hz no event lags a full
 //! slot, periodic or jittered by up to ±1 ms. The jittered sweeps draw one

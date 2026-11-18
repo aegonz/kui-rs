@@ -523,6 +523,10 @@ const DELETED: &[(&str, &str)] = &[
         "ProMotion hold",
         "one-refresh target: no frame holds a refresh",
     ),
+    (
+        "frames_in_flight",
+        "one-refresh target: the scheduler no longer counts unpresented frames",
+    ),
 ];
 
 /// Directories scanned, relative to the workspace root.

@@ -65,19 +65,6 @@ fn heavy_input_and_content_frames_target_the_next_refresh() {
     );
 }
 
-/// With no presented feedback, the two newest published frames stay in
-/// flight.
-#[test]
-fn unpresented_frames_count_as_in_flight() {
-    let mut sim = Sim::steady(300);
-    heavy(&mut sim);
-    sim.present_delay = None;
-    sim.animate_forever();
-    let end = sim.vsync(100);
-    sim.run_until(end);
-    assert_eq!(sim.sched.frames_in_flight(), 2);
-}
-
 fn tick_at(at: Instant) -> SchedulerEvent {
     SchedulerEvent::Link(LinkTick {
         timestamp: at,
