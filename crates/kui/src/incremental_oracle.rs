@@ -118,7 +118,8 @@ impl Drop for BypassScope {
 /// `render_visits` the elements whose `render` was called. The three walk
 /// counters count the nodes the container's whole-tree bookkeeping walks
 /// visit: the routing-id census, the spatial-index collection and the
-/// reconciler's dirty-path index.
+/// reconciler's dirty-path index. `focus_search_visits` counts the nodes the
+/// container's search by id visits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Visits {
     /// `Reconciler::reconcile_any_with_outcome` calls, dirty skips included.
@@ -145,6 +146,11 @@ pub struct Visits {
     /// Nodes the reconciler's dirty-path index collection visits, on a
     /// structural change.
     pub dirty_path_walk_visits: u64,
+    /// Nodes the container's search by id visits (`ViewContainer::find_element`):
+    /// the focused-element lookup behind the text-input query the host makes
+    /// after every input and on every produced frame, and the rare liveness
+    /// check of a layout boundary whose owner records are broken.
+    pub focus_search_visits: u64,
 }
 
 struct VisitCells {
@@ -157,6 +163,7 @@ struct VisitCells {
     routing_walk_visits: Cell<u64>,
     spatial_walk_visits: Cell<u64>,
     dirty_path_walk_visits: Cell<u64>,
+    focus_search_visits: Cell<u64>,
 }
 
 impl VisitCells {
@@ -171,6 +178,7 @@ impl VisitCells {
             routing_walk_visits: Cell::new(0),
             spatial_walk_visits: Cell::new(0),
             dirty_path_walk_visits: Cell::new(0),
+            focus_search_visits: Cell::new(0),
         }
     }
 }
@@ -188,6 +196,7 @@ pub fn visits() -> Visits {
         routing_walk_visits: cells.routing_walk_visits.get(),
         spatial_walk_visits: cells.spatial_walk_visits.get(),
         dirty_path_walk_visits: cells.dirty_path_walk_visits.get(),
+        focus_search_visits: cells.focus_search_visits.get(),
     })
 }
 
@@ -203,6 +212,7 @@ pub fn reset_visits() {
         cells.routing_walk_visits.set(0);
         cells.spatial_walk_visits.set(0);
         cells.dirty_path_walk_visits.set(0);
+        cells.focus_search_visits.set(0);
     });
     VISIT_IDS.with_borrow_mut(|ids| {
         ids.laid_out.clear();
@@ -304,6 +314,11 @@ pub(crate) fn count_spatial_walk_visit() {
 #[inline]
 pub(crate) fn count_dirty_path_walk_visit() {
     VISITS.with(|cells| bump(&cells.dirty_path_walk_visits));
+}
+
+#[inline]
+pub(crate) fn count_focus_search_visit() {
+    VISITS.with(|cells| bump(&cells.focus_search_visits));
 }
 
 /// Cache hits the recompute-on-hit checks verified on the calling thread
