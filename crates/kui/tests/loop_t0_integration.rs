@@ -2662,6 +2662,10 @@ fn a_retry_owed_before_a_registration_deadline_is_armed_first() {
 /// host's first `Occluded { occluded: false }`, and that report produces
 /// the first frame at once, which reaches the presenter.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window awaits its visibility report"
+)]
 fn the_first_frame_waits_for_the_window_to_be_reported_visible() {
     let mut run = Manual::start_new_window(Box::new(empty));
     run.send(WindowEvent::RedrawRequested);
@@ -2709,6 +2713,10 @@ fn wait_skips_taken(run: &Manual) {
 /// refuses after the report is retried every refresh, not backed off,
 /// until a present succeeds.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window awaits its visibility report"
+)]
 fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
     let mut run = Manual::start_new_window(Box::new(empty));
     run.steps(8);
@@ -2742,6 +2750,10 @@ fn an_occluded_first_acquire_while_visible_is_retried_until_presented() {
 /// An occluded skip of the first frame owes no retry once the window is
 /// known to be covered: the exposure frame repaints.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window awaits its visibility report"
+)]
 fn an_occluded_window_owes_no_retry_for_an_occluded_skip() {
     let mut run = Manual::start_new_window(Box::new(empty));
     run.steps(8);

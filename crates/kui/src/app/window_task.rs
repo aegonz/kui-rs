@@ -130,7 +130,19 @@ pub struct WindowTaskConfig {
 /// Whether a new window's task waits for the system's visibility report
 /// before it attempts its first frame (`WindowTaskParts::awaits_visible`).
 /// The host's windows and the `testing` harness's new windows both read it.
-pub(crate) const NEW_WINDOW_AWAITS_VISIBLE: bool = true;
+pub(crate) const NEW_WINDOW_AWAITS_VISIBLE: bool =
+    new_window_awaits_visible(cfg!(target_os = "macos"));
+
+/// The rule behind [`NEW_WINDOW_AWAITS_VISIBLE`], for a target that is
+/// macOS or not.
+///
+/// On macOS wgpu refuses a drawable until the system reports the window
+/// visible, and winit relays the report. Elsewhere wgpu does not refuse,
+/// and winit may never send it (Windows, Wayland): a window that waited
+/// would never draw.
+const fn new_window_awaits_visible(macos: bool) -> bool {
+    macos
+}
 
 /// What `WindowTask::from_parts` assembles: everything `new` builds from the
 /// winit window and the GPU surface, so the `testing` harness can supply its
@@ -1769,6 +1781,17 @@ mod tests {
         assert!(!backoff.take_due(due - Duration::from_nanos(1)));
         assert!(backoff.take_due(due));
         assert_eq!(backoff.due(), None);
+    }
+
+    /// Only macOS waits for the visibility report: there wgpu refuses a
+    /// drawable until it, and winit sends it. Elsewhere wgpu does not
+    /// refuse, and winit may never send the report (Windows, Wayland), so a
+    /// window that waited would never draw.
+    #[test]
+    fn only_a_macos_window_awaits_its_visibility_report() {
+        assert!(new_window_awaits_visible(true));
+        assert!(!new_window_awaits_visible(false));
+        assert_eq!(NEW_WINDOW_AWAITS_VISIBLE, cfg!(target_os = "macos"));
     }
 
     /// A window's first frame: a failure is retried at once, each repeat
