@@ -26,7 +26,7 @@ use crate::layout::Size;
 use crate::render::{FrameSnapshot, RenderDeferrals};
 use crate::style::Color;
 
-use super::frame_mailbox::{FrameMailbox, Publication, SurfaceRiders};
+use super::frame_mailbox::{FrameMailbox, HoldEnd, Publication, SurfaceRiders};
 use super::wake::{WakeReason, WakeSlot};
 
 /// Where this window's render thread commits finished FrameTimings records
@@ -255,6 +255,21 @@ impl FirstPresentRelease {
     /// thread.
     pub(crate) fn window_visible(&self) {
         self.0.release_first_present();
+    }
+
+    /// The system reported the window visible while a geometry change is
+    /// still to be built: the hold stays until the window task releases it
+    /// after publishing the frame at the new geometry, or until the
+    /// backstop (`HELD_REPORT_BACKSTOP`) passes.
+    pub(crate) fn window_visible_after_geometry(&self) {
+        self.0.report_visible_held();
+    }
+
+    /// The window task stopped waiting for the first visibility report:
+    /// the frame now held is stale by the time the window is shown, and the
+    /// render thread presents a newer one instead.
+    pub(crate) fn held_frame_stale(&self) {
+        self.0.mark_held_frame_stale();
     }
 
     /// How often the render thread has waited for this release
@@ -625,6 +640,32 @@ fn submitted_render_cost(
     })
 }
 
+/// End a window's pending first frame without presenting it: the window
+/// closed before it was shown. Its publication is terminal, as a skip's is.
+fn retire_unshown(
+    mailbox: &FrameMailbox,
+    metrics: &crate::metrics::MetricsCollector,
+    timings: &RenderTimings,
+) {
+    let Some(mut snapshot) = mailbox.take_latest() else {
+        return;
+    };
+    #[cfg(feature = "metrics")]
+    {
+        metrics.record_present_submission_failure();
+        commit_render_timings(
+            timings,
+            snapshot.frame_id,
+            &mut snapshot.timings,
+            &snapshot.latch_carry,
+            SurfaceFrameOutcome::skipped(kui_frame::SlotOutcome::Occluded),
+        );
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = (metrics, timings, &mut snapshot);
+    recycle_spent(mailbox, snapshot);
+}
+
 fn render_loop_with_clock(
     mut presenter: impl PresentFrame,
     mailbox: &FrameMailbox,
@@ -671,9 +712,24 @@ fn render_loop_with_clock(
         if first_present_held {
             // Nothing is taken while the window waits, so a newer
             // publication replaces this one and the newest is presented.
-            // On shutdown the pending frame goes on as any other.
-            mailbox.wait_until_shown();
             first_present_held = false;
+            let shown = match mailbox.wait_until_shown() {
+                HoldEnd::Shown => true,
+                HoldEnd::Stale(stale) => {
+                    // The frame built before the window task stopped
+                    // waiting: configure the surface from its riders, then
+                    // present the frame the report itself produces.
+                    presenter.apply_surface_riders(mailbox.take_surface_riders());
+                    mailbox.wait_past_stale(stale)
+                }
+                HoldEnd::Shutdown => false,
+            };
+            if !shown {
+                // Closed before it was shown: the pending frame ends here,
+                // with no drawable and no retry for a task going away.
+                retire_unshown(mailbox, metrics, timings);
+                break;
+            }
         }
         #[cfg(feature = "metrics")]
         let render_thread_started_at = clock.now();

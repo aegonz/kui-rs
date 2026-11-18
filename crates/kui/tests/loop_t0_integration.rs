@@ -5823,3 +5823,233 @@ fn a_background_change_with_a_resize_keeps_its_colour() {
     );
     run.harness.shutdown();
 }
+
+/// The frame a new window built before its task stopped waiting (the flat
+/// retry ran out) is stale when the report finally comes: the report
+/// presents exactly one frame, newer than the held one, with one drawable.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_late_visible_report_presents_one_frame_newer_than_the_held_one() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    // Demand past the flat retry, so the task gives up waiting.
+    let animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    run.steps(300);
+    drop(animation);
+    let held = run
+        .harness
+        .probe()
+        .published_through
+        .expect("frames were built while waiting");
+    std::thread::sleep(NO_PRESENT_PAUSE);
+    assert_eq!(run.harness.acquires(), 0, "nothing presented while waiting");
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(8);
+    let frames = run.wait_presented(1);
+    assert!(
+        frames[0].frame_id > held,
+        "the exposure frame, not the stale one: {frames:?}"
+    );
+    run.steps(40);
+    std::thread::sleep(NO_PRESENT_PAUSE);
+    assert_eq!(
+        run.harness.presented_until(Duration::ZERO, |_| true).len(),
+        1,
+        "one present"
+    );
+    assert_eq!(run.harness.acquires(), 1, "one drawable");
+    run.harness.shutdown();
+}
+
+/// A first report that says occluded also makes the held frame stale: the
+/// later visible report presents one newer frame.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_window_first_reported_occluded_presents_a_frame_newer_than_the_held_one() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    run.steps(8);
+    let held = run
+        .harness
+        .probe()
+        .published_through
+        .expect("the first frame was built");
+    run.send(WindowEvent::Occluded { occluded: true });
+    run.steps(8);
+    run.send(WindowEvent::Occluded { occluded: false });
+    run.steps(8);
+    let frames = run.wait_presented(1);
+    assert!(frames[0].frame_id > held, "{frames:?}");
+    run.steps(40);
+    std::thread::sleep(NO_PRESENT_PAUSE);
+    assert_eq!(run.harness.acquires(), 1, "one drawable");
+    run.harness.shutdown();
+}
+
+/// A resize that reaches the host while the first frame is held, and the
+/// report right after it: the report shows no frame at an old geometry.
+/// The UI thread is held in a layout meanwhile, so both events reach it
+/// before it can publish the new size, which is the race the host closes.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_resize_before_the_visible_report_shows_no_frame_at_the_old_size() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let view = {
+        let gate = Arc::clone(&gate);
+        move || {
+            Box::new(GatedLayout {
+                id: ElementId::new(),
+                gate,
+            }) as Box<dyn AnyView>
+        }
+    };
+    let mut run = Manual::start_before_visible(Box::new(view));
+    run.steps(8);
+    gate.store(true, Ordering::SeqCst);
+    run.harness.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(410, 300, 1.0),
+    });
+    // Let the UI thread enter the gated layout of the 410 frame.
+    std::thread::sleep(Duration::from_millis(20));
+    run.harness.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(420, 300, 1.0),
+    });
+    run.harness.send(WindowEvent::Occluded { occluded: false });
+    std::thread::sleep(Duration::from_millis(20));
+    gate.store(false, Ordering::SeqCst);
+    run.settle();
+    run.steps(8);
+    let frames = run.wait_presented(1);
+    assert_eq!(
+        frames[0].viewport,
+        Size::new(420.0, 300.0),
+        "the first present is at the newest size: {frames:?}"
+    );
+    run.harness.shutdown();
+}
+
+/// A leaf whose layout waits while `gate` is set: a stalled UI thread.
+struct GatedLayout {
+    id: ElementId,
+    gate: Arc<AtomicBool>,
+}
+
+struct GatedLayoutElement {
+    id: ElementId,
+    gate: Arc<AtomicBool>,
+    dirty: DirtyFlags,
+}
+
+impl View for GatedLayout {
+    type Element = GatedLayoutElement;
+
+    fn build(&self, _ctx: &mut BuildContext) -> Self::Element {
+        GatedLayoutElement {
+            id: self.id,
+            gate: Arc::clone(&self.gate),
+            dirty: DirtyFlags::default(),
+        }
+    }
+
+    fn rebuild(&self, _element: &mut Self::Element, _ctx: &mut BuildContext) -> bool {
+        false
+    }
+}
+
+impl Element for GatedLayoutElement {
+    fn layout(&mut self, constraints: BoxConstraints, _ctx: &mut LayoutCtx) -> Size {
+        while self.gate.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        constraints.constrain(Size::new(40.0, 40.0))
+    }
+
+    fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+
+    fn element_id(&self) -> ElementId {
+        self.id
+    }
+
+    fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn dirty_flags_mut(&mut self) -> Option<&mut DirtyFlags> {
+        Some(&mut self.dirty)
+    }
+}
+
+/// The backstop: after a report the host held back for a resize, a UI
+/// thread that publishes nothing still lets the window present, within
+/// the flat retry.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_held_report_is_released_by_the_backstop_when_nothing_is_published() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let view = {
+        let gate = Arc::clone(&gate);
+        move || {
+            Box::new(GatedLayout {
+                id: ElementId::new(),
+                gate,
+            }) as Box<dyn AnyView>
+        }
+    };
+    let mut run = Manual::start_before_visible(Box::new(view));
+    run.steps(8);
+    gate.store(true, Ordering::SeqCst);
+    // The harness's own send: the stalled loop cannot settle.
+    run.harness.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(420, 300, 1.0),
+    });
+    run.harness.send(WindowEvent::Occluded { occluded: false });
+    let reported = Instant::now();
+    let frames = run
+        .harness
+        .presented_until(Duration::from_secs(2), |frames| !frames.is_empty());
+    let waited = reported.elapsed();
+    gate.store(false, Ordering::SeqCst);
+    assert_eq!(frames.len(), 1, "the held frame is presented: {frames:?}");
+    assert!(
+        waited >= Duration::from_millis(200),
+        "only after the backstop: {waited:?}"
+    );
+    run.harness.shutdown();
+}
+
+/// A window closed before it was ever reported visible requests no
+/// drawable and asks its going task for no retry; its loop ends.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_window_closed_before_its_report_requests_no_drawable() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    run.steps(8);
+    let acquires = run.harness.acquire_counter();
+    let wake = Arc::clone(&run.wake);
+    run.harness.shutdown();
+    assert_eq!(acquires.load(Ordering::SeqCst), 0, "no drawable");
+    assert!(
+        !wake.pending().contains(WakeReason::RETRY),
+        "no retry for a task going away"
+    );
+}
