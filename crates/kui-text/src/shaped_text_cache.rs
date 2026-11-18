@@ -353,7 +353,9 @@ impl Default for ShapedTextCache {
 
 /// The shaped text for `content` in `style` at `max_width`, shaped at
 /// `scale`: the one get-or-shape path of layout, damage, atlas preparation
-/// and tessellation. A hit takes no text lock and copies no style (only
+/// and tessellation.
+///
+/// A hit takes no text lock and copies no style (only
 /// the cache's short map lock, never held while shaping). A miss
 /// builds the scaled style, shapes once under the text lock (reading the
 /// cache generation there, so a font load cannot slip between), and

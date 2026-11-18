@@ -58,7 +58,9 @@ impl TextCounters {
 
 /// The text counts kui's global `MetricsCollector` sums per frame
 /// (`FrameMetrics::text` and the shaped-text cache's hits and misses), under
-/// the `metrics` feature. The text engine bumps [`FRAME_TEXT_COUNTERS`]; the
+/// the `metrics` feature.
+///
+/// The text engine bumps [`FRAME_TEXT_COUNTERS`]; the
 /// global collector resets and reads that same instance, and every other
 /// collector keeps one of its own.
 #[cfg(feature = "metrics")]
@@ -150,8 +152,9 @@ pub(crate) fn note_shape() {
     FRAME_TEXT_COUNTERS.inc_shape_invocation();
 }
 
-/// Lock the shared text system, counting the acquisition. Every
-/// acquisition of a `Mutex<TextSystem>` in the crate's non-test code goes
+/// Lock the shared text system, counting the acquisition.
+///
+/// Every acquisition of a `Mutex<TextSystem>` in the crate's non-test code goes
 /// through here; tests that probe a shared text system lock it directly,
 /// and those acquisitions are not counted.
 ///
