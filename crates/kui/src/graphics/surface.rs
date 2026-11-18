@@ -15,7 +15,9 @@ use wgpu::{
 use winit::window::Window;
 
 use super::GraphicsContext;
-use super::gpu_completion::{GpuCompletion, GpuCompletions, GpuCostSample};
+#[cfg(feature = "metrics")]
+use super::gpu_completion::GpuCompletions;
+use super::gpu_completion::{FrameGpuCost, GpuCompletion, GpuCostSample};
 use crate::damage::DamageRegion;
 use crate::layout::{Rect, Size};
 use crate::render::{
@@ -170,8 +172,14 @@ pub struct SurfaceFrameOutcome {
     present_returned_at: Option<Instant>,
     /// What this present's sentinel ring knew of the GPU's time (G-time).
     gpu_cost: GpuCostSample,
+    /// The newest earlier frame's GPU cost this present's poll read,
+    /// tagged with its frame. With `metrics` it is the newest of
+    /// `gpu_completions`.
+    #[cfg(not(feature = "metrics"))]
+    gpu_newest: Option<FrameGpuCost>,
     /// The earlier frames whose GPU costs this present's poll read, each
-    /// tagged with its frame.
+    /// tagged with its frame (`metrics`: the frame records' reader).
+    #[cfg(feature = "metrics")]
     gpu_completions: GpuCompletions,
     /// The id of the drawable this frame was presented in, when the window's
     /// layer reports presented times (macOS).
@@ -209,6 +217,9 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(not(feature = "metrics"))]
+            gpu_newest: None,
+            #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
@@ -227,6 +238,9 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(not(feature = "metrics"))]
+            gpu_newest: None,
+            #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
@@ -239,7 +253,17 @@ impl SurfaceFrameOutcome {
         self
     }
 
+    /// This outcome with the newest frame-tagged GPU cost its present's
+    /// poll read.
+    #[cfg(not(feature = "metrics"))]
+    #[inline]
+    pub(crate) const fn with_gpu_newest(mut self, newest: Option<FrameGpuCost>) -> Self {
+        self.gpu_newest = newest;
+        self
+    }
+
     /// This outcome with the frames its present's poll found completed.
+    #[cfg(feature = "metrics")]
     #[inline]
     pub(crate) const fn with_gpu_completions(mut self, completed: GpuCompletions) -> Self {
         self.gpu_completions = completed;
@@ -283,10 +307,26 @@ impl SurfaceFrameOutcome {
     /// first, each tagged with its own frame id: a frame's cost arrives
     /// with a later frame's present, one to four frames on. Empty for a
     /// skip, off Metal, and when no sentinel had completed.
-    #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+    #[cfg(feature = "metrics")]
     #[inline]
     pub(crate) const fn gpu_completions(self) -> GpuCompletions {
         self.gpu_completions
+    }
+
+    /// The newest earlier frame's GPU cost this present's poll read, with
+    /// its frame id; the render thread stores it on the wake slot.
+    #[cfg(not(feature = "metrics"))]
+    #[inline]
+    pub(crate) const fn gpu_newest(self) -> Option<FrameGpuCost> {
+        self.gpu_newest
+    }
+
+    /// The newest earlier frame's GPU cost this present's poll read, with
+    /// its frame id: the newest of [`Self::gpu_completions`].
+    #[cfg(feature = "metrics")]
+    #[inline]
+    pub(crate) fn gpu_newest(self) -> Option<FrameGpuCost> {
+        self.gpu_completions.as_slice().last().copied()
     }
 
     /// This outcome with the drawable its frame was presented in.
@@ -321,6 +361,9 @@ impl SurfaceFrameOutcome {
             stamps: RenderStageStamps::new(),
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(not(feature = "metrics"))]
+            gpu_newest: None,
+            #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
@@ -341,6 +384,9 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at,
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(not(feature = "metrics"))]
+            gpu_newest: None,
+            #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
@@ -363,6 +409,9 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(not(feature = "metrics"))]
+            gpu_newest: None,
+            #[cfg(feature = "metrics")]
             gpu_completions: GpuCompletions::EMPTY,
             drawable_id: None,
         }
@@ -1665,9 +1714,11 @@ impl WindowSurface {
         let outcome = SurfaceFrameOutcome::submitted(stamps);
         let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
         self.renderer.finalize_frame();
-        let outcome = outcome
-            .with_drawable(self.presented_drawable())
-            .with_gpu_completions(self.gpu_completion.completed());
+        let outcome = outcome.with_drawable(self.presented_drawable());
+        #[cfg(not(feature = "metrics"))]
+        let outcome = outcome.with_gpu_newest(self.gpu_completion.newest_tagged());
+        #[cfg(feature = "metrics")]
+        let outcome = outcome.with_gpu_completions(self.gpu_completion.completed());
         outcome.with_gpu_cost(gpu_cost)
     }
 
@@ -2518,10 +2569,12 @@ mod tests {
                     SurfaceFrameStatus,
                     Option<Instant>,
                     GpuCostSample,
+                    Option<FrameGpuCost>,
                     Option<u64>,
                 )>(),
             "without metrics an outcome carries only its status, the present-return instant, \
-             the GPU cost sample and the drawable it was presented in"
+             the GPU cost sample, the newest frame-tagged GPU cost and the drawable it was \
+             presented in"
         );
     }
 

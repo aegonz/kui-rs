@@ -85,18 +85,21 @@ pub(crate) struct FrameGpuCost {
 
 /// The frames whose sentinels one poll found completed, oldest first: at
 /// most [`IN_FLIGHT`], held inline so a poll allocates nothing.
+#[cfg(any(test, feature = "metrics"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GpuCompletions {
     len: u8,
     costs: [FrameGpuCost; IN_FLIGHT],
 }
 
+#[cfg(any(test, feature = "metrics"))]
 impl Default for GpuCompletions {
     fn default() -> Self {
         Self::EMPTY
     }
 }
 
+#[cfg(any(test, feature = "metrics"))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl GpuCompletions {
     /// No completed frame.
@@ -179,7 +182,9 @@ mod metal {
     use objc2_06::runtime::ProtocolObject;
     use objc2_metal_03::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
 
-    use super::{FrameGpuCost, GpuCompletions, GpuCostSample, IN_FLIGHT, SampleAge};
+    #[cfg(any(test, feature = "metrics"))]
+    use super::GpuCompletions;
+    use super::{FrameGpuCost, GpuCostSample, IN_FLIGHT, SampleAge};
 
     /// A committed sentinel, the frame it follows (`None`: a present that
     /// named no frame) and the host time (ns) at which that frame's submit
@@ -199,7 +204,13 @@ mod metal {
         age: SampleAge,
         /// The newest cost the last poll read, tagged or not.
         newest: Option<Duration>,
-        /// The frames the last poll found completed.
+        /// The newest frame-tagged cost the last poll read (without
+        /// `metrics`, which keeps every one in `completed`).
+        #[cfg(not(feature = "metrics"))]
+        newest_tagged: Option<FrameGpuCost>,
+        /// The frames the last poll found completed (`metrics`: the frame
+        /// records' reader).
+        #[cfg(any(test, feature = "metrics"))]
         completed: GpuCompletions,
     }
 
@@ -232,6 +243,9 @@ mod metal {
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
                 newest: None,
+                #[cfg(not(feature = "metrics"))]
+                newest_tagged: None,
+                #[cfg(any(test, feature = "metrics"))]
                 completed: GpuCompletions::EMPTY,
             }
         }
@@ -272,15 +286,30 @@ mod metal {
 
         /// The frames whose sentinels the last [`Self::after_present`]
         /// found completed, oldest first, each with its own cost.
+        #[cfg(any(test, feature = "metrics"))]
         pub(crate) const fn completed(&self) -> GpuCompletions {
             self.completed
+        }
+
+        /// The newest frame-tagged cost the last [`Self::after_present`]
+        /// read (without `metrics`; with it, the newest of `completed`).
+        #[cfg(not(feature = "metrics"))]
+        pub(crate) const fn newest_tagged(&self) -> Option<FrameGpuCost> {
+            self.newest_tagged
         }
 
         /// Pop every finished sentinel, oldest first, into `completed`. A
         /// sentinel that errored is dropped without a sample.
         fn poll(&mut self) {
-            self.completed = GpuCompletions::EMPTY;
+            #[cfg(any(test, feature = "metrics"))]
+            {
+                self.completed = GpuCompletions::EMPTY;
+            }
             self.newest = None;
+            #[cfg(not(feature = "metrics"))]
+            {
+                self.newest_tagged = None;
+            }
             while let Some(sentinel) = self.in_flight.front() {
                 let status = sentinel.buffer.status();
                 if status == MTLCommandBufferStatus::Completed {
@@ -292,7 +321,13 @@ mod metal {
                             Duration::from_nanos(end_ns.saturating_sub(sentinel.submitted_ns));
                         self.newest = Some(cost);
                         if let Some(frame_id) = sentinel.frame_id {
-                            self.completed.push(FrameGpuCost { frame_id, cost });
+                            let tagged = FrameGpuCost { frame_id, cost };
+                            #[cfg(not(feature = "metrics"))]
+                            {
+                                self.newest_tagged = Some(tagged);
+                            }
+                            #[cfg(any(test, feature = "metrics"))]
+                            self.completed.push(tagged);
                         }
                     }
                 } else if status != MTLCommandBufferStatus::Error {
@@ -338,6 +373,9 @@ mod metal {
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
                 newest: None,
+                #[cfg(not(feature = "metrics"))]
+                newest_tagged: None,
+                #[cfg(any(test, feature = "metrics"))]
                 completed: GpuCompletions::EMPTY,
             }
         }
@@ -417,8 +455,14 @@ impl GpuCompletion {
         GpuCostSample::Unmeasured
     }
 
+    #[cfg(any(test, feature = "metrics"))]
     pub(crate) const fn completed(&self) -> GpuCompletions {
         GpuCompletions::EMPTY
+    }
+
+    #[cfg(not(feature = "metrics"))]
+    pub(crate) const fn newest_tagged(&self) -> Option<FrameGpuCost> {
+        None
     }
 }
 

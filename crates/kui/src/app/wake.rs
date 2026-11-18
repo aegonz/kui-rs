@@ -389,6 +389,9 @@ pub struct WakeSlot {
     /// `Unmeasured`, `u64::MAX` is `Stale`, anything else a fresh cost in
     /// ns.
     gpu_cost_ns: AtomicU64,
+    /// The newest frame-tagged GPU cost: the frame's id and its cost in
+    /// ns, stored together by the render thread.
+    gpu_frame_cost: SeqWords<2>,
     /// Submitted frames whose renderer deferred work that can never fit the
     /// render-stage budget. Counted, never re-armed.
     deferrals_suppressed: AtomicU64,
@@ -422,6 +425,7 @@ impl WakeSlot {
             display_generation: AtomicU64::new(0),
             render_cost_ns: AtomicU64::new(0),
             gpu_cost_ns: AtomicU64::new(GPU_COST_UNMEASURED),
+            gpu_frame_cost: SeqWords::new(),
             deferrals_suppressed: AtomicU64::new(0),
             #[cfg(test)]
             notifies: std::sync::atomic::AtomicUsize::new(0),
@@ -695,6 +699,23 @@ impl WakeSlot {
                 .clamp(1, GPU_COST_STALE - 1),
         };
         self.gpu_cost_ns.store(encoded, Ordering::Relaxed);
+    }
+
+    /// The newest GPU cost the render thread's sentinel ring read with the
+    /// id of its frame: one present's poll can read the costs of up to four
+    /// earlier frames, and this is the newest of them. It does not wake the
+    /// window.
+    pub fn note_gpu_frame_cost(&self, frame_id: u64, cost: Duration) {
+        self.gpu_frame_cost.store([frame_id, nanos(cost)]);
+    }
+
+    /// The newest frame-tagged GPU cost stored since the last call, as
+    /// (frame id, cost). Only the window's UI thread takes it; it never
+    /// waits.
+    pub fn take_gpu_frame_cost(&self) -> Option<(u64, Duration)> {
+        self.gpu_frame_cost
+            .take()
+            .map(|[frame_id, cost]| (frame_id, Duration::from_nanos(cost)))
     }
 
     /// Count a submitted frame whose renderer deferred work that can never

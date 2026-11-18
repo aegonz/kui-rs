@@ -304,7 +304,7 @@ pub use compositor::{CompositeCheck, Compositor};
 #[cfg(feature = "incremental-oracle")]
 pub(crate) use compositor::update_damage_for_frame;
 pub use context::{GpuErrorCount, GraphicsContext, install_gpu_error_handlers};
-#[cfg(all(test, feature = "metrics"))]
+#[cfg(test)]
 pub(crate) use gpu_completion::FrameGpuCost;
 #[cfg(feature = "metrics")]
 pub(crate) use gpu_completion::GpuCompletions;
