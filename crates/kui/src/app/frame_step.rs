@@ -2348,8 +2348,8 @@ mod host_call_tests {
     /// The host is stuck inside the first call the window's first frame
     /// handed it, and the window keeps producing: a pointer move that
     /// changes the cursor and the frames after it complete, and the newest
-    /// cursor waits in the cell. Today's synchronous call would wait for
-    /// the host here.
+    /// cursor waits in the cell. A synchronous call would wait for the host
+    /// here.
     #[test]
     fn host_calls_never_block_the_window_task() {
         let target = Arc::new(BusyTarget::default());
@@ -2372,9 +2372,16 @@ mod host_call_tests {
         };
         let (done_tx, done) = mpsc::channel();
         let ui = {
-            let cell = Arc::clone(&cell);
+            let (cell, target) = (Arc::clone(&cell), Arc::clone(&target));
             std::thread::spawn(move || {
                 let mut rig = Rig::new(pointer_rect, cell);
+                // The move is written only once the host is stuck inside the
+                // first frame's call: written earlier, it would merge into
+                // that call's take.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while target.entered.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
                 rig.input(moved(20.0, 20.0));
                 let published =
                     (0..3).all(|_| matches!(rig.frame(), StepOutcome::Published { .. }));
