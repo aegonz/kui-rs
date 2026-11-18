@@ -177,6 +177,8 @@ enum QueueCoalesceKey {
     /// current monitor refresh rate. Coalesces because only the most
     /// recent monitor wins; intermediate values are stale.
     FrameInterval,
+    /// The window's background: only the newest colour matters.
+    Background,
 }
 
 /// Wakes a receiver that polls with `try_recv` instead of awaiting: the
@@ -800,13 +802,13 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         WindowEvent::RedrawRequested => Some(QueueCoalesceKey::Redraw),
         WindowEvent::Input(InputEvent::MouseMoved { .. }) => Some(QueueCoalesceKey::PointerMove),
         WindowEvent::FrameIntervalChanged { .. } => Some(QueueCoalesceKey::FrameInterval),
+        WindowEvent::Background { .. } => Some(QueueCoalesceKey::Background),
         WindowEvent::Input(_)
         | WindowEvent::PointerSignal(_)
         | WindowEvent::PointerGesture(_)
         | WindowEvent::WheelSequence(_)
         | WindowEvent::Occluded { .. }
         | WindowEvent::ThemeChanged { .. }
-        | WindowEvent::Background { .. }
         | WindowEvent::AccessibilityAction(_) => None,
     }
 }
@@ -902,6 +904,24 @@ mod tests {
         assert!(matches!(
             rx.try_recv().expect("new pointer move should remain queued"),
             WindowEvent::Input(InputEvent::MouseMoved { x, .. }) if x == 2.0
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn a_newer_background_replaces_the_queued_one_on_a_full_queue() {
+        let (tx, mut rx) = bounded_event_channel(1, window_event_coalesce_key);
+        tx.send(WindowEvent::Background {
+            color: Color::rgb(1, 1, 1),
+        })
+        .expect("the first colour queues");
+        tx.send(WindowEvent::Background {
+            color: Color::rgb(2, 2, 2),
+        })
+        .expect("the newer colour replaces the queued one");
+        assert!(matches!(
+            rx.try_recv().expect("the newest colour is queued"),
+            WindowEvent::Background { color } if color == Color::rgb(2, 2, 2)
         ));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }

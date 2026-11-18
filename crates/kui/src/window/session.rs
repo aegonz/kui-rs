@@ -721,7 +721,9 @@ impl WindowController {
     /// which shows wherever no frame covers, and the window then paints one
     /// full frame cleared to it. It replaces
     /// [`WindowOptions::background`](crate::window::WindowOptions) for the
-    /// rest of the window's life.
+    /// rest of the window's life. A session still opening is accepted: the
+    /// command is queued behind the open, so the window exists when the
+    /// main thread takes it.
     pub fn set_background(
         &self,
         session_id: WindowSessionId,
@@ -729,7 +731,11 @@ impl WindowController {
     ) -> Result<(), WindowError> {
         let record = { self.sessions.read().record(session_id) };
         match record {
-            Some(record) if record.state == WindowSessionState::Open => {}
+            Some(record)
+                if matches!(
+                    record.state,
+                    WindowSessionState::Opening | WindowSessionState::Open
+                ) => {}
             Some(_) => return Err(WindowError::ClosedSession(session_id)),
             None => return Err(WindowError::MissingSession(session_id)),
         }
@@ -1082,6 +1088,41 @@ mod tests {
         assert_eq!(decoded.monitor, None);
         assert_eq!(decoded.presentation, WindowPresentation::Windowed);
         assert_eq!(decoded.placement(), WindowPlacement::new(1280, 720));
+    }
+
+    #[test]
+    fn a_background_change_for_a_session_still_opening_is_queued() {
+        struct Quiet;
+        impl crate::event::wake_queue::HostWaker for Quiet {
+            fn wake(&self) -> Result<(), crate::event::wake_queue::HostClosed> {
+                Ok(())
+            }
+        }
+        let (command_tx, mut commands) = crate::event::wake_queue::host_channel(4, Arc::new(Quiet));
+        let sessions: SharedWindowSessionStore = Arc::default();
+        let id = WindowSessionId::next();
+        sessions.write().insert_opening(
+            id,
+            WindowKind::new("workspace"),
+            WindowInstancePolicy::Multiple,
+            WindowOptions::new("Workspace"),
+            None,
+        );
+        let controller = WindowController::new(command_tx, Arc::clone(&sessions));
+        controller
+            .set_background(id, Color::rgb(9, 9, 9))
+            .expect("an opening session takes a background change");
+        commands.begin_drain();
+        assert!(matches!(
+            commands.try_next(),
+            Some(AppCommand::SetBackground { session_id, color })
+                if session_id == id && color == Color::rgb(9, 9, 9)
+        ));
+        sessions.write().mark_closed(id);
+        assert!(matches!(
+            controller.set_background(id, Color::BLACK),
+            Err(WindowError::ClosedSession(_))
+        ));
     }
 
     #[test]
