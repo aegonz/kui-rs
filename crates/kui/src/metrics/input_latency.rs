@@ -89,6 +89,11 @@ impl InputSpan {
 /// displaced in the mailbox is committed as `Overwritten` and never
 /// recorded; its input is measured on the frame that displaced it, which
 /// carries it (see [`FrameTimings::input_count`]).
+///
+/// Frames are recorded when they are committed, before their drawable's
+/// presented time arrives, so the presented histograms hold the
+/// present-call lower bound. A frame record's reading amends the record
+/// only; read the records for input to the glass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputLatencyHistograms {
     /// Submitted frames that carried input, their own or folded in from
