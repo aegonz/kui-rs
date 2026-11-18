@@ -56,3 +56,5 @@ resvg = { workspace = true, optional = true }
 # oracle switches off. tests/zero_production_cost.rs keeps the feature out of
 # every non-dev section.
 kui = { path = "../kui", features = ["test-introspection", "devtools", "incremental-oracle", "testing"] }
+# tests/leaf_crate_dependencies.rs reads `cargo metadata`'s JSON.
+serde_json.workspace = true

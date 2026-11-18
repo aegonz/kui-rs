@@ -1956,6 +1956,7 @@ dependencies = [
  "pollster",
  "resvg",
  "rustc-hash 2.1.2",
+ "serde_json",
  "tokio",
  "tracing",
  "wgpu",
