@@ -8,8 +8,8 @@
 //! outcome (ADR-016's automatic mark) set the flag with no aggregate, and a
 //! handler can also call `DirtyFlags::mark_paint` itself. Now the automatic
 //! mark sets the aggregate along the delivery path, and the container counts
-//! the marks made any other way during a dispatch; only a dispatch that made
-//! one forces the whole-tree clear.
+//! the marks made any other way; only a frame during which one was made takes
+//! the whole-tree clear, counted in `Harness::paint_clear_overrides`.
 //!
 //! Each test builds a tree of flagged leaves with one probe leaf deep in it.
 //! The probe snapshots its own `needs_paint` at the start of every render, so
@@ -279,6 +279,7 @@ fn a_handler_paint_mark_is_cleared_by_the_scoped_clear() {
     let (mut h, probe, (x, y)) = tree_with_probe(PaintRequest::Outcome);
     let nodes = tree_nodes(&mut h);
 
+    let overrides = h.paint_clear_overrides();
     let _ = h.move_mouse_unpumped(x, y);
     let clear_visits = paint_frame_clear_visits(&mut h);
     assert!(
@@ -288,6 +289,11 @@ fn a_handler_paint_mark_is_cleared_by_the_scoped_clear() {
     assert!(
         probe.observed_needs_paint.load(Ordering::Relaxed),
         "the frame after the move must render the probe paint-dirty"
+    );
+    assert_eq!(
+        h.paint_clear_overrides(),
+        overrides,
+        "a paint outcome makes no uncovered mark"
     );
     assert!(
         clear_visits < nodes,
@@ -307,8 +313,14 @@ fn a_direct_paint_mark_in_a_handler_forces_the_full_clear() {
     let (mut h, probe, (x, y)) = tree_with_probe(PaintRequest::DirectMark);
     let nodes = tree_nodes(&mut h);
 
+    let overrides = h.paint_clear_overrides();
     let _ = h.move_mouse_unpumped(x, y);
     let clear_visits = paint_frame_clear_visits(&mut h);
+    assert_eq!(
+        h.paint_clear_overrides(),
+        overrides + 1,
+        "the mark count, not the classification, forced this clear"
+    );
     assert!(
         probe.handled_moves.load(Ordering::Relaxed) > 0,
         "the move must reach the probe"

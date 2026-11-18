@@ -523,13 +523,9 @@ impl ViewContainer {
         // Event dispatch can mutate overlay-relevant element state without
         // a recompose (audit G8) — sync declarative overlays next frame.
         self.overlay_sync_pending = true;
-        // A handler can set paint flags outside the registry and the paint
-        // outcome, with no ancestor aggregate; only then must the next clear
-        // be the full walk (audit I2).
-        let marks_before = crate::component::uncovered_paint_marks();
-        let result = self.route_pointer_signal_event(&event);
-        self.poison_scoped_paint_clear_if_marked_since(marks_before);
-        result
+        // A handler's own paint mark is caught at the next clear, which
+        // compares the mark count (see `scoped_paint_clear_ok`).
+        self.route_pointer_signal_event(&event)
     }
 
     /// Dispatch a stateful pointer-gesture event (trackpad pan/zoom
@@ -544,13 +540,10 @@ impl ViewContainer {
     pub fn handle_pointer_gesture_input(&mut self, event: PointerGestureEvent) -> EventOutcome {
         profiling::scope!("ViewContainer::handle_pointer_gesture_input");
         // See `handle_pointer_signal_input` — events mutate element state
-        // outside recompose (audit G8) and handlers can set paint flags
-        // without aggregates (audit I2).
+        // outside recompose (audit G8).
         self.overlay_sync_pending = true;
-        let marks_before = crate::component::uncovered_paint_marks();
         let result = self.route_pointer_gesture_from(super::GestureSource::Independent, &event);
         self.apply_event_result(&result);
-        self.poison_scoped_paint_clear_if_marked_since(marks_before);
         result
     }
 
@@ -559,10 +552,8 @@ impl ViewContainer {
     pub fn handle_wheel_sequence_input(&mut self, event: WheelSequenceEvent) -> EventOutcome {
         profiling::scope!("ViewContainer::handle_wheel_sequence_input");
         self.overlay_sync_pending = true;
-        let marks_before = crate::component::uncovered_paint_marks();
         let result = self.route_wheel_sequence(&event);
         self.apply_event_result(&result);
-        self.poison_scoped_paint_clear_if_marked_since(marks_before);
         result
     }
 
@@ -585,13 +576,11 @@ impl ViewContainer {
         // events, so they are unaffected. The dispatch's automatic paint
         // marks (ADR-016) set the ancestor aggregate along the delivery
         // path, so they leave the scoped paint-flag clear sound; a handler
-        // that marks its flags itself does not, and only then must the next
-        // clear be the full walk (audit I2).
+        // that marks its flags itself does not, and the next clear catches
+        // that by comparing the mark count (audit I2).
         self.overlay_sync_pending = true;
-        let marks_before = crate::component::uncovered_paint_marks();
         let result = self.route_event(&event);
         let dismiss_changed = self.process_overlay_dismiss_requests();
-        self.poison_scoped_paint_clear_if_marked_since(marks_before);
 
         if dismiss_changed {
             result.or(EventOutcome::layout())
