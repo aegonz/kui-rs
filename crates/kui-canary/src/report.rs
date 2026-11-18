@@ -19,7 +19,9 @@ use crate::workload::WorkloadReadings;
 ///
 /// 4: `ColdSample` carries four compile and scan counts and `ColdTierReport` their maxima.
 /// 5: `ClassSection` carries allocations per frame and `ReplicaReadings` the B scenes' workload.
-pub const CANARY_REPORT_VERSION: u32 = 5;
+/// 6: `WindowedExtras` carries the display depth and the drawable readings that joined no frame,
+///    and its FrameTimings sections the presented times against their targets.
+pub const CANARY_REPORT_VERSION: u32 = 6;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -150,6 +152,40 @@ pub struct WindowedExtras {
     pub feed_publishes: u64,
     /// Present submissions the metrics sampler could not attribute to one frame.
     pub sampler_missed_submissions: u64,
+    /// The primary window's display depth when the interval ended: the
+    /// most common number of refreshes between the one a frame aimed at and
+    /// the one that showed it. Not captured before enough frames joined
+    /// their readings, or off macOS.
+    pub display_depth: Metric<i64>,
+    /// The primary window's drawable readings over the interval that never
+    /// reached a frame record.
+    pub presented_readings: PresentedReadingCounts,
+}
+
+/// Drawable readings that never reached a frame record
+/// (`kui::metrics::PresentedCounters`, over one interval).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresentedReadingCounts {
+    /// Readings for a drawable no remembered frame was presented in.
+    pub unmatched: u64,
+    /// Readings the layer's ring overwrote before the render thread read
+    /// them.
+    pub dropped: u64,
+    /// Presented frames given up while their reading had not come.
+    pub given_up: u64,
+}
+
+/// A display depth inside the range the window counts.
+fn validate_display_depth(depth: &Metric<i64>) -> Result<()> {
+    if let Metric::Measured(depth) = depth {
+        let range = i64::from(kui_frame::MIN_DEPTH)..=i64::from(kui_frame::MAX_DEPTH);
+        ensure!(
+            range.contains(depth),
+            "{CANARY_REPORT_DOCUMENT}: display_depth {depth} is outside {range:?}"
+        );
+    }
+    Ok(())
 }
 
 /// One canary run.
@@ -215,6 +251,7 @@ impl CanaryRunReport {
                 if let Metric::Measured(secondary) = &extras.secondary_timings {
                     secondary.validate(CANARY_REPORT_DOCUMENT)?;
                 }
+                validate_display_depth(&extras.display_depth)?;
             }
             (Tier::T3, Metric::NotCaptured(_)) => {
                 bail!("{CANARY_REPORT_DOCUMENT}: a T3 run must carry windowed extras")
@@ -699,5 +736,42 @@ mod tests {
     #[test]
     fn workload_readings_are_report_version_5() {
         const { assert!(CANARY_REPORT_VERSION >= 5) };
+    }
+
+    #[test]
+    fn presented_times_and_the_display_depth_are_report_version_6() {
+        const { assert!(CANARY_REPORT_VERSION >= 6) };
+    }
+
+    #[test]
+    fn a_display_depth_is_one_the_window_can_read() {
+        validate_display_depth(&Metric::Measured(3)).expect("three refreshes");
+        validate_display_depth(&Metric::Measured(-1)).expect("a refresh early");
+        validate_display_depth(&Metric::NotCaptured(
+            kui_perf_schema::NotCapturedReason::DriverLacksMeasurement,
+        ))
+        .expect("no depth read");
+        let deep = i64::from(kui_frame::MAX_DEPTH) + 1;
+        let error = validate_display_depth(&Metric::Measured(deep)).unwrap_err();
+        assert!(error.to_string().contains("display_depth"), "{error}");
+        let early = i64::from(kui_frame::MIN_DEPTH) - 1;
+        assert!(validate_display_depth(&Metric::Measured(early)).is_err());
+    }
+
+    #[test]
+    fn presented_reading_counts_are_strict_json() {
+        let counts = PresentedReadingCounts {
+            unmatched: 1,
+            dropped: 0,
+            given_up: 2,
+        };
+        let json = serde_json::to_value(counts).expect("serialize");
+        assert_eq!(
+            serde_json::from_value::<PresentedReadingCounts>(json.clone()).expect("parse"),
+            counts
+        );
+        let mut unknown = json;
+        unknown["lost"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<PresentedReadingCounts>(unknown).is_err());
     }
 }
