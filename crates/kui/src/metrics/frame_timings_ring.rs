@@ -3,8 +3,8 @@
 //! One record per published frame, committed by whichever thread owns the
 //! frame's terminal outcome: the render loop, or `RenderThread::publish` for
 //! latest-wins overwrites. Storage is allocated once in [`FrameTimingsRing::new`];
-//! `commit` and `amend_gpu` never allocate, and readers reserve their output
-//! before taking the lock.
+//! `commit`, `amend_gpu` and `amend_presented` never allocate, and readers
+//! reserve their output before taking the lock.
 //!
 //! Records sit in commit order, which is not `frame_id` order:
 //! - The render thread commits `Submitted`, `SkippedTransient` and
@@ -18,15 +18,17 @@
 //! [`read_since`](FrameTimingsRing::read_since) batch by `frame_id`, or
 //! filters it by outcome.
 
-use kui_frame::timings::{FrameTimings, GpuFrameTiming};
+use kui_frame::timings::{DrawableReading, FrameTimings, GpuFrameTiming};
 use parking_lot::Mutex;
 
 /// Default ring capacity: about 8.5 s at 120 Hz.
 pub const DEFAULT_FRAME_TIMINGS_CAPACITY: usize = 1024;
 
-/// How many of the newest records [`FrameTimingsRing::amend_gpu`] searches.
-/// It is also the recommended `hold_back` for incremental readers that
-/// want GPU amendments.
+/// How many of the newest records the amendments search.
+///
+/// [`FrameTimingsRing::amend_gpu`] and [`FrameTimingsRing::amend_presented`]
+/// look this far back. It is also the recommended `hold_back` for
+/// incremental readers that want those amendments.
 pub const GPU_AMEND_SCAN: usize = 32;
 
 /// Result of [`FrameTimingsRing::read_since`].
@@ -96,6 +98,27 @@ impl FrameTimingsRing {
             let index = ((state.committed - back) % capacity) as usize;
             if state.records[index].frame_id == frame_id {
                 state.records[index].gpu = Some(gpu);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Apply a drawable's presented `reading` to the newest record with
+    /// `frame_id`, searching at most [`GPU_AMEND_SCAN`] records back, as
+    /// [`Self::amend_gpu`] does. Returns whether a record matched.
+    ///
+    /// The reading arrives one to three refreshes after the record was
+    /// committed with its present-call lower bound; until then a reader
+    /// sees that bound, under `PresentCallLowerBound`.
+    pub fn amend_presented(&self, frame_id: u64, reading: DrawableReading) -> bool {
+        let capacity = self.capacity as u64;
+        let mut state = self.state.lock();
+        let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
+        for back in 1..=scan {
+            let index = ((state.committed - back) % capacity) as usize;
+            if state.records[index].frame_id == frame_id {
+                state.records[index].apply_drawable_reading(reading);
                 return true;
             }
         }
@@ -410,6 +433,65 @@ mod tests {
     }
 
     #[test]
+    fn amend_presented_sets_the_drawable_reading_on_the_matching_record() {
+        use kui_frame::timings::{DrawableReading, FrameStage, PresentedSource, timing_epoch};
+
+        let ring = FrameTimingsRing::new(8);
+        for frame_id in 1..=5 {
+            let mut record = record(frame_id);
+            record.set_stamp(
+                FrameStage::PresentCalled,
+                timing_epoch() + std::time::Duration::from_millis(frame_id),
+            );
+            record.set_presented_lower_bound();
+            ring.commit(record);
+        }
+        assert!(ring.amend_presented(3, DrawableReading::Presented(25_000_000)));
+        assert!(ring.amend_presented(4, DrawableReading::Missing));
+        assert!(
+            !ring.amend_presented(99, DrawableReading::Missing),
+            "an unknown frame is reported, not invented"
+        );
+        let mut out = Vec::new();
+        ring.latest(8, &mut out);
+        let sources: Vec<_> = out.iter().map(|record| record.presented_source).collect();
+        assert_eq!(
+            sources,
+            [
+                PresentedSource::PresentCallLowerBound,
+                PresentedSource::PresentCallLowerBound,
+                PresentedSource::DrawablePresentedTime,
+                PresentedSource::DrawableMissing,
+                PresentedSource::PresentCallLowerBound,
+            ]
+        );
+        assert_eq!(out[2].presented_ns, 25_000_000);
+        assert_eq!(
+            out[3].presented_ns,
+            out[3].stamps_ns[FrameStage::PresentCalled.index()]
+        );
+    }
+
+    #[test]
+    fn amend_presented_misses_a_record_older_than_the_scan() {
+        use kui_frame::timings::{DrawableReading, PresentedSource};
+
+        let ring = FrameTimingsRing::new(64);
+        for frame_id in 0..=40 {
+            ring.commit(record(frame_id));
+        }
+        let back_33 = 41 - 33;
+        assert!(!ring.amend_presented(back_33, DrawableReading::Presented(7)));
+        assert!(ring.amend_presented(41 - 32, DrawableReading::Presented(7)));
+        let mut out = Vec::new();
+        ring.latest(64, &mut out);
+        assert_eq!(
+            out[back_33 as usize].presented_source,
+            PresentedSource::None
+        );
+    }
+
+    #[test]
     fn commit_and_amend_are_allocation_free_after_construction() {
         let ring = FrameTimingsRing::new(64);
         let before = crate::alloc_counter::thread_snapshot();
@@ -417,6 +499,7 @@ mod tests {
             ring.commit(record(frame_id));
         }
         let _ = ring.amend_gpu(9_999, GpuFrameTiming::default());
+        let _ = ring.amend_presented(9_998, kui_frame::timings::DrawableReading::Missing);
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             delta.is_zero(),

@@ -9,7 +9,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::timings::{
@@ -45,6 +45,35 @@ pub struct WindowTimings {
     /// The window UI thread's QoS: 0 before the thread recorded it, 1 set,
     /// 2 not set (DLH-j).
     qos: AtomicU8,
+    /// The render thread's display-depth reading; [`NO_DEPTH`] for none.
+    display_depth: AtomicI64,
+    /// Moves when the window changes display, so the render thread starts
+    /// its depth reading over.
+    display_generation: AtomicU64,
+    /// Presented readings that joined no frame.
+    presented_unmatched: AtomicU64,
+    /// Presented readings the ring overwrote before the render thread
+    /// drained them.
+    presented_dropped: AtomicU64,
+    /// Presented frames given up before their reading arrived.
+    presented_given_up: AtomicU64,
+}
+
+/// [`WindowTimings::display_depth`]'s "no reading".
+const NO_DEPTH: i64 = i64::MIN;
+
+/// Presented readings that reached no frame record, since the window
+/// opened. Each is rare; a frame whose reading is lost keeps its
+/// present-call lower bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentedCounters {
+    /// Readings for a drawable no remembered frame was presented in.
+    pub unmatched: u64,
+    /// Readings the ring overwrote before the render thread drained them.
+    pub dropped: u64,
+    /// Presented frames the render thread stopped waiting for: its table
+    /// of frames awaiting a reading was full.
+    pub given_up: u64,
 }
 
 impl WindowTimings {
@@ -67,6 +96,11 @@ impl WindowTimings {
             link_period_ns: AtomicU64::new(0),
             slot_outcomes: [const { AtomicU64::new(0) }; SlotOutcome::ALL.len()],
             qos: AtomicU8::new(0),
+            display_depth: AtomicI64::new(NO_DEPTH),
+            display_generation: AtomicU64::new(0),
+            presented_unmatched: AtomicU64::new(0),
+            presented_dropped: AtomicU64::new(0),
+            presented_given_up: AtomicU64::new(0),
         }
     }
 
@@ -246,6 +280,72 @@ impl WindowTimings {
             .store(if ui_thread_set { 1 } else { 2 }, Ordering::Relaxed);
     }
 
+    /// The window's display depth: how many refreshes after the one a
+    /// frame aimed at its drawable usually reached the glass, the most
+    /// common value over the window's recent presented frames
+    /// (`kui_frame::DisplayDepth`).
+    ///
+    /// `None` until enough frames carry their drawable's presented time
+    /// (only on Metal), and again for a while after the window changes
+    /// display or present mode, which start the reading over. It is a
+    /// reading: nothing in KUI acts on it.
+    pub fn display_depth(&self) -> Option<i64> {
+        match self.display_depth.load(Ordering::Relaxed) {
+            NO_DEPTH => None,
+            depth => Some(depth),
+        }
+    }
+
+    /// Recorder: the render thread's depth reading. Relaxed: a reading
+    /// that orders nothing.
+    #[doc(hidden)]
+    pub fn note_display_depth(&self, depth: Option<i64>) {
+        self.display_depth
+            .store(depth.unwrap_or(NO_DEPTH), Ordering::Relaxed);
+    }
+
+    /// Recorder: the window moved to another display (main thread). The
+    /// render thread sees the generation move and starts its depth
+    /// reading over.
+    #[doc(hidden)]
+    pub fn note_display_changed(&self) {
+        self.display_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Moves each time the window changes display.
+    #[doc(hidden)]
+    pub fn display_generation(&self) -> u64 {
+        self.display_generation.load(Ordering::Relaxed)
+    }
+
+    /// Presented readings that reached no frame record, since the window
+    /// opened.
+    pub fn presented_counters(&self) -> PresentedCounters {
+        PresentedCounters {
+            unmatched: self.presented_unmatched.load(Ordering::Relaxed),
+            dropped: self.presented_dropped.load(Ordering::Relaxed),
+            given_up: self.presented_given_up.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Recorder: a reading joined no frame (render thread).
+    #[doc(hidden)]
+    pub fn note_presented_unmatched(&self) {
+        self.presented_unmatched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Recorder: the ring overwrote `count` readings (render thread).
+    #[doc(hidden)]
+    pub fn note_presented_dropped(&self, count: u64) {
+        self.presented_dropped.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Recorder: a presented frame was given up (render thread).
+    #[doc(hidden)]
+    pub fn note_presented_given_up(&self) {
+        self.presented_given_up.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Recorder: commit a terminal frame record (render thread, or
     /// `RenderThread::publish` for overwrites). A submitted frame also
     /// counts as presented for its produce slot and feeds the input-latency
@@ -379,6 +479,44 @@ mod tests {
         assert_eq!(counters.frames_presented, 1);
         assert_eq!(counters.slots_presented, 1);
         assert_eq!(counters.slots_missed, 0);
+    }
+
+    #[test]
+    fn the_display_depth_is_unknown_until_the_render_thread_reads_one() {
+        let timings = window_timings_for_test();
+        assert_eq!(timings.display_depth(), None);
+        timings.note_display_depth(Some(3));
+        assert_eq!(timings.display_depth(), Some(3));
+        timings.note_display_depth(Some(-1));
+        assert_eq!(timings.display_depth(), Some(-1));
+        timings.note_display_depth(None);
+        assert_eq!(timings.display_depth(), None);
+    }
+
+    #[test]
+    fn a_display_change_moves_the_display_generation() {
+        let timings = window_timings_for_test();
+        let before = timings.display_generation();
+        timings.note_display_changed();
+        assert_ne!(timings.display_generation(), before);
+    }
+
+    #[test]
+    fn presented_counters_count_what_never_joined() {
+        let timings = window_timings_for_test();
+        assert_eq!(timings.presented_counters(), PresentedCounters::default());
+        timings.note_presented_unmatched();
+        timings.note_presented_dropped(3);
+        timings.note_presented_given_up();
+        timings.note_presented_given_up();
+        assert_eq!(
+            timings.presented_counters(),
+            PresentedCounters {
+                unmatched: 1,
+                dropped: 3,
+                given_up: 2,
+            }
+        );
     }
 
     #[test]

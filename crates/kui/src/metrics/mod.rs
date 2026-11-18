@@ -157,6 +157,6 @@ pub use link_slots::{DEFAULT_SLOT_PERIOD, LinkSlotAccountant, LinkSlotCounters, 
 pub use reasons::{LayoutCacheMissReason, LayoutCacheMissReasons};
 #[cfg(feature = "metrics")]
 pub use window_timings::{
-    WindowTimings, WindowTimingsRegistration, register_window_timings, window_timings,
-    window_timings_sessions,
+    PresentedCounters, WindowTimings, WindowTimingsRegistration, register_window_timings,
+    window_timings, window_timings_sessions,
 };
