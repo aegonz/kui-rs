@@ -313,7 +313,7 @@ impl Element for LazyVGridElement {
             ));
         }
 
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         constraints.constrain(Size::new(total_width, total_height))
     }
 
@@ -769,6 +769,6 @@ mod tests {
         );
         let _ = new_view.rebuild(&mut element, &mut build_ctx);
         assert_eq!(element.columns.len(), 2);
-        assert!(element.dirty.needs_layout);
+        assert!(element.dirty.needs_layout());
     }
 }

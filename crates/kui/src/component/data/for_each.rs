@@ -818,7 +818,7 @@ mod tests {
         let mut element = view.build(&mut ctx);
 
         // After build, element should be dirty
-        assert!(Element::dirty_flags(&element).needs_rebuild);
+        assert!(Element::dirty_flags(&element).rebuild_needed());
 
         // After rebuild, dirty flag should be cleared
         let view2 = ForEach::new(items, |&id| id, |_| RectView::new().size(100.0, 30.0));
@@ -826,7 +826,7 @@ mod tests {
 
         // Now element should be clean
         assert!(
-            !Element::dirty_flags(&element).needs_rebuild,
+            !Element::dirty_flags(&element).rebuild_needed(),
             "ForEach should clear its dirty flag after rebuild"
         );
     }

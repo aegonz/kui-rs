@@ -612,7 +612,7 @@ impl Element for DisclosureElement {
             total_h += body_size.height;
         }
 
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         constraints.constrain(Size::new(total_w, total_h))
     }
 

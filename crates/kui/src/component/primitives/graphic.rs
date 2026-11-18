@@ -339,9 +339,9 @@ mod tests {
             .accessibility_label("Replacement");
 
         let _ = element.element_id();
-        assert!(element.dirty_flags().needs_rebuild);
+        assert!(element.dirty_flags().rebuild_needed());
         assert!(replacement.rebuild(&mut element, &mut build_ctx));
-        assert!(!element.dirty_flags().needs_rebuild);
+        assert!(!element.dirty_flags().rebuild_needed());
         assert!(element.dirty_flags_mut().is_some());
 
         let size = element.layout(BoxConstraints::unbounded(), &mut layout_ctx);

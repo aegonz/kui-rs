@@ -661,7 +661,7 @@ fn grid_rebuild_detects_track_template_change() {
         );
     let changed = new_view.rebuild(&mut element, &mut build_ctx);
     assert!(changed);
-    assert!(element.dirty.needs_layout);
+    assert!(element.dirty.needs_layout());
     assert_eq!(element.columns.len(), 2);
 }
 
@@ -690,7 +690,7 @@ fn grid_rebuild_detects_area_change() {
         );
     let changed = new_view.rebuild(&mut element, &mut build_ctx);
     assert!(changed);
-    assert!(element.dirty.needs_layout);
+    assert!(element.dirty.needs_layout());
 }
 
 #[test]
@@ -718,7 +718,7 @@ fn grid_rebuild_no_op_when_unchanged() {
         );
     let changed = same_view.rebuild(&mut element, &mut build_ctx);
     assert!(!changed);
-    assert!(!element.dirty.needs_layout);
+    assert!(!element.dirty.needs_layout());
 }
 
 #[test]

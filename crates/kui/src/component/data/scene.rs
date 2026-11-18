@@ -99,7 +99,7 @@ where
         // factory; reusing the cached box would discard fresh child props.
         // Pure-descendant-dirty walks ride the dirty
         // path through us without touching the factory.
-        let self_dirty = element.dirty.needs_rebuild;
+        let self_dirty = element.dirty.rebuild_needed();
         let outcome = if element.scene_id != self.scene_id {
             let scope_element_id = ElementId::new();
             let view = (self.factory)();
@@ -152,7 +152,7 @@ where
             element.replace_scene(self.scene_id.clone(), ElementId::new(), &self.child, ctx);
             RebuildOutcome::StructureChanged
         } else {
-            element.rebuild_scene(&self.child, ctx, element.dirty.needs_rebuild)
+            element.rebuild_scene(&self.child, ctx, element.dirty.rebuild_needed())
         };
         element.cached_view = None;
         element.dirty.clear_rebuild();
@@ -220,7 +220,7 @@ where
         let boundary_outcome = element.set_auto_activate(true);
         // Same caching semantics as `SceneScope::rebuild` — see that
         // method for the rationale on `self_dirty`-gated cache reuse.
-        let self_dirty = element.dirty.needs_rebuild;
+        let self_dirty = element.dirty.rebuild_needed();
         let outcome = if element.scene_id != self.active_scene_id {
             let scope_element_id = ElementId::new();
             let view = (self.factory)(&self.active_scene_id);
@@ -1025,7 +1025,7 @@ mod tests {
                 Reconciler::mark_tree_dirty(child.as_element_mut());
             }
             assert!(
-                !element.dirty.needs_rebuild,
+                !element.dirty.rebuild_needed(),
                 "self-dirty flag must stay clear so the cache hits"
             );
             view.rebuild(&mut element, &mut build_ctx);

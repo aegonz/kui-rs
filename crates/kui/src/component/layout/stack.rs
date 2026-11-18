@@ -1134,7 +1134,7 @@ fn stack_layout_cache_miss_reasons(
     proposal: BoxConstraints,
 ) -> LayoutCacheMissReasons {
     let mut reasons = LayoutCacheMissReasons::EMPTY;
-    if stack.dirty.needs_layout {
+    if stack.dirty.needs_layout() {
         reasons.insert(LayoutCacheMissReason::Dirty);
     }
     match stack.last_proposal {
@@ -1190,7 +1190,7 @@ impl Element for StackElement {
         self.cached_child_sizes_version = Some(self.child_sizes_version);
         self.cached_spacing_version = Some(self.spacing_version);
         self.cached_size = Some(size);
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
 
         // Single pass: arrange children into LOCAL rects against the resolved
         // size. `ctx.layout_child` already laid each child's subtree out during

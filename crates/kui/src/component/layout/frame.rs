@@ -1225,7 +1225,7 @@ mod tests {
             .width(200.0)
             .rebuild_outcome(&mut element, &mut ctx);
         assert!(outcome.any_change(), "a snap moves the laid-out width");
-        assert!(element.dirty.needs_layout, "the snap invalidates layout");
+        assert!(element.dirty.needs_layout(), "the snap invalidates layout");
         assert_eq!(
             element.cache_key_version,
             version_before_snap.wrapping_add(1)
@@ -1266,7 +1266,7 @@ mod tests {
             .height(200.0)
             .rebuild_outcome(&mut element, &mut ctx);
         assert!(outcome.any_change(), "a snap moves the laid-out height");
-        assert!(element.dirty.needs_layout, "the snap invalidates layout");
+        assert!(element.dirty.needs_layout(), "the snap invalidates layout");
         assert_eq!(
             element.cache_key_version,
             version_before_snap.wrapping_add(1)
@@ -1606,7 +1606,7 @@ mod tests {
         element.invalidate_layout();
 
         assert_eq!(element.cache_key_version, initial_version.wrapping_add(1));
-        assert!(element.dirty.needs_layout);
+        assert!(element.dirty.needs_layout());
     }
 
     #[test]
@@ -1623,7 +1623,7 @@ mod tests {
             .rebuild(&mut element, &mut build_ctx);
 
         assert_eq!(element.cache_key_version, initial_version.wrapping_add(1));
-        assert!(element.dirty.needs_layout);
+        assert!(element.dirty.needs_layout());
     }
 
     #[test]

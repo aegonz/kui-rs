@@ -117,7 +117,7 @@ impl Element for LayoutProbeElement {
     fn render(&self, _ctx: &mut RenderContext, _size: Size) {
         self.render_count.fetch_add(1, Ordering::Relaxed);
         self.observed_needs_layout_at_render
-            .store(self.dirty.needs_layout, Ordering::Relaxed);
+            .store(self.dirty.needs_layout(), Ordering::Relaxed);
     }
 
     fn element_id(&self) -> ElementId {

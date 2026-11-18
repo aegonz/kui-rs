@@ -767,7 +767,7 @@ impl Reconciler {
     fn clear_marked_paint_in_tree(element: &mut dyn AnyElement) -> u64 {
         let descend = match element.dirty_flags_mut() {
             Some(flags) => {
-                let descend = flags.descendant_needs_paint;
+                let descend = flags.descendant_needs_paint();
                 flags.clear_paint();
                 flags.set_descendant_needs_paint(false);
                 descend

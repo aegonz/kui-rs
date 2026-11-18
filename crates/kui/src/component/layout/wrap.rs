@@ -369,7 +369,7 @@ impl Element for WrapElement {
         let intrinsic_cross = cross_cursor;
         let total = self.axis.pack(intrinsic_main, intrinsic_cross);
 
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         constraints.constrain(total)
     }
 

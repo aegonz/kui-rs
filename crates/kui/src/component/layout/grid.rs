@@ -736,7 +736,7 @@ impl Element for GridElement {
             intrinsic_height,
         );
 
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         constraints.constrain(Size::new(intrinsic_width, intrinsic_height))
     }
 

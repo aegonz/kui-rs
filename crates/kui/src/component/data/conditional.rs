@@ -969,7 +969,7 @@ mod tests {
         let mut element = view.build(&mut ctx);
 
         // After build, element should be dirty
-        assert!(element.dirty.needs_rebuild);
+        assert!(element.dirty.rebuild_needed());
 
         // After rebuild, dirty flag should be cleared
         let view2 = If::new(true, RectView::new().size(100.0, 50.0), Empty);
@@ -977,7 +977,7 @@ mod tests {
 
         // Now element should be clean
         assert!(
-            !element.dirty.needs_rebuild,
+            !element.dirty.rebuild_needed(),
             "If should clear its dirty flag after rebuild"
         );
     }

@@ -232,7 +232,7 @@ impl Element for LinkElement {
         // size. The child fills the link, so the local rect spans the child.
         self.child_size = ctx.layout_child(&mut self.children[0], constraints, true);
         self.child_bounds[0] = Rect::new(Point::ZERO, self.child_size);
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
         constraints.constrain(self.child_size)
     }
 

@@ -220,7 +220,7 @@ fn padding_layout_cache_miss_reasons(
     proposal: BoxConstraints,
 ) -> LayoutCacheMissReasons {
     let mut reasons = LayoutCacheMissReasons::EMPTY;
-    if element.dirty.needs_layout {
+    if element.dirty.needs_layout() {
         reasons.insert(LayoutCacheMissReason::Dirty);
     }
     match element.last_proposal {
@@ -666,7 +666,7 @@ mod tests {
         element.last_proposal = Some(BoxConstraints::loose(Size::new(200.0, 200.0)));
         element.cached_version = Some(element.cache_key_version);
         element.cached_size = Some(Size::new(56.0, 46.0));
-        element.dirty.needs_layout = false;
+        element.dirty.clear_layout();
 
         // A different proposal must be classified as ProposalChanged, not as
         // missing-cache state.
@@ -776,7 +776,7 @@ mod tests {
         element.invalidate_layout();
 
         assert_eq!(element.cache_key_version, initial_version.wrapping_add(1));
-        assert!(element.dirty.needs_layout);
+        assert!(element.dirty.needs_layout());
         assert!(element.last_proposal.is_none());
         assert!(element.cached_version.is_none());
         assert!(element.cached_size.is_none());

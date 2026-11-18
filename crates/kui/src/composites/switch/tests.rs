@@ -1039,7 +1039,7 @@ fn switch_mutable_children_and_dirty_flags_are_exposed() {
     let mut element = build_element(Switch::new(test_binding(false)));
 
     assert!(Element::children_mut(&mut element).is_empty());
-    assert!(Element::dirty_flags(&element).needs_rebuild);
+    assert!(Element::dirty_flags(&element).rebuild_needed());
     Element::dirty_flags_mut(&mut element)
         .expect("switch exposes dirty flags")
         .clear_all();

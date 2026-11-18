@@ -360,9 +360,13 @@ mod tests {
 
         assert_eq!(report.hit_count, 1);
         assert_eq!(report.miss_count, 0);
-        assert!(root.dirty_flags().descendant_dirty);
-        assert!(root.children()[0].dirty_flags().descendant_dirty);
-        assert!(root.children()[0].children()[0].dirty_flags().needs_rebuild);
+        assert!(root.dirty_flags().descendant_dirty());
+        assert!(root.children()[0].dirty_flags().descendant_dirty());
+        assert!(
+            root.children()[0].children()[0]
+                .dirty_flags()
+                .rebuild_needed()
+        );
     }
 
     #[test]
@@ -392,13 +396,13 @@ mod tests {
         let root_flags = root.dirty_flags();
         let parent_flags = root.children()[0].dirty_flags();
         let target_flags = root.children()[0].children()[0].dirty_flags();
-        assert!(root_flags.descendant_needs_paint);
-        assert!(parent_flags.descendant_needs_paint);
-        assert!(target_flags.needs_paint);
+        assert!(root_flags.descendant_needs_paint());
+        assert!(parent_flags.descendant_needs_paint());
+        assert!(target_flags.needs_paint());
         // Rebuild axis untouched at every level.
-        assert!(!root_flags.descendant_dirty && !root_flags.needs_rebuild);
-        assert!(!parent_flags.descendant_dirty && !parent_flags.needs_rebuild);
-        assert!(!target_flags.needs_rebuild && !target_flags.needs_layout);
+        assert!(!root_flags.descendant_dirty() && !root_flags.rebuild_needed());
+        assert!(!parent_flags.descendant_dirty() && !parent_flags.rebuild_needed());
+        assert!(!target_flags.rebuild_needed() && !target_flags.needs_layout());
     }
 
     #[test]
@@ -426,9 +430,9 @@ mod tests {
         assert_eq!(report.hit_count, 0);
         assert_eq!(report.miss_count, 1);
         assert!(report.missed_ids.contains(&target_id));
-        assert!(!root.children()[0].dirty_flags().needs_paint);
-        assert!(!root.children()[1].dirty_flags().needs_paint);
-        assert!(!root.dirty_flags().descendant_needs_paint);
+        assert!(!root.children()[0].dirty_flags().needs_paint());
+        assert!(!root.children()[1].dirty_flags().needs_paint());
+        assert!(!root.dirty_flags().descendant_needs_paint());
     }
 
     #[test]
@@ -454,8 +458,8 @@ mod tests {
         assert_eq!(report.hit_count, 0);
         assert_eq!(report.miss_count, 1);
         assert!(report.missed_ids.contains(&target_id));
-        assert!(!root.children()[0].dirty_flags().needs_rebuild);
-        assert!(!root.children()[1].dirty_flags().needs_rebuild);
+        assert!(!root.children()[0].dirty_flags().rebuild_needed());
+        assert!(!root.children()[1].dirty_flags().rebuild_needed());
     }
 
     #[test]

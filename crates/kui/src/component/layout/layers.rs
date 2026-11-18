@@ -200,7 +200,7 @@ impl Element for BackgroundElement {
         self.child_bounds[0] = local_bounds;
         self.child_bounds[1] = self.alignment.align_rect(self.content_size, local_bounds);
 
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
 
         constraints.constrain(self.content_size)
     }
@@ -454,7 +454,7 @@ impl Element for OverlayElement {
         self.child_bounds[0] = local_bounds;
         self.child_bounds[1] = self.alignment.align_rect(self.overlay_size, local_bounds);
 
-        self.dirty.needs_layout = false;
+        self.dirty.clear_layout();
 
         constraints.constrain(self.content_size)
     }

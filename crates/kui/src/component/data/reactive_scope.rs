@@ -210,7 +210,7 @@ where
             "reconciler must install the ReactiveScope element id"
         );
 
-        if element.dirty.needs_rebuild {
+        if element.dirty.rebuild_needed() {
             return Self::with_scope_id(element.element_id, ctx, |ctx| {
                 self.rebuild_fresh(element, ctx)
             });

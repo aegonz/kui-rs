@@ -739,7 +739,7 @@ mod tests {
         let element = view.build(&mut ctx);
 
         // New elements should be marked as needing rebuild
-        assert!(element.dirty.needs_rebuild);
+        assert!(element.dirty.rebuild_needed());
     }
 
     #[test]
