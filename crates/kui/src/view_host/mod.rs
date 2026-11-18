@@ -63,7 +63,7 @@
 mod container;
 mod debug_overlay;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "testing"))]
 pub(crate) use container::focus_lookups;
 pub use container::{AccessibilityEmit, FocusedTextInput, ViewContainer, ViewFactory};
 
