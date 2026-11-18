@@ -39,6 +39,7 @@ use incremental_oracle_support::{
 };
 use kui::component::AnyView;
 use kui::composites::{AxisExtents, GridCell, ScrollPhysics, TableIndex, VirtualGrid};
+use kui::frame::Lane;
 use kui::input::MouseButton;
 use kui::prelude::*;
 use kui::{DynView, Observable, Reactive, ReactiveContext};
@@ -63,7 +64,6 @@ const AWAY: (f32, f32) = (60.0, 120.0);
 fn grid_harness(rows: &Observable<u64>) -> Harness {
     let rows = rows.clone();
     Harness::builder()
-        .legacy_pump()
         .size(WIDTH, HEIGHT)
         .deterministic_font()
         .record_dispatch(false)
@@ -112,8 +112,16 @@ fn fresh_frame(rows: u64, pointer: (f32, f32)) -> incremental_oracle_support::Ca
     settle(&mut h);
     h.move_mouse(pointer.0, pointer.1);
     settle(&mut h);
-    h.container_mut().force_full_relayout();
+    force_relayout(&mut h);
     pumped_frame(&mut h)
+}
+
+/// Mark the whole tree for layout and ask for the frame that runs it: the
+/// hook asks for no frame, and the frame loop lays out only in a frame
+/// something asked for.
+fn force_relayout(h: &mut Harness) {
+    h.container_mut().force_full_relayout();
+    h.request_frame(Lane::Layout);
 }
 
 /// Whether a scrollbar in `h`'s tree holds a pointer session.
@@ -146,7 +154,7 @@ fn assert_matches_a_fresh_build(h: &mut Harness, rows: u64, pointer: (f32, f32))
     }
     // Lay the grid out again, so the frame draws whatever hold the returned
     // bar took when it mounted, after that layout's fade tick.
-    h.container_mut().force_full_relayout();
+    force_relayout(h);
     let relaid = pumped_frame(h);
     if let Some(diff) = diff_frames(&relaid, &fresh) {
         panic!(
