@@ -176,8 +176,9 @@ pub fn peek_layout_overflow_count() -> usize {
     OVERFLOW_SINK.with(|sink| sink.borrow().as_ref().map_or(0, Vec::len))
 }
 
-/// Record a layout-overflow event. Called by [`Rect::check_local_bounds`]
-/// when the heuristic fires (debug builds only) and by the Stack / Grid
+/// Record a layout-overflow event.
+///
+/// Called by [`Rect::check_local_bounds`] when the heuristic fires (debug builds only) and by the Stack / Grid
 /// geometric overflow checks (all builds). Pushes to the thread-local
 /// sink iff one is installed; drained by the debug overflow overlay and the
 /// test harness via [`drain_layout_overflows`]. No console logging — a

@@ -14,7 +14,8 @@
 //! adopt kui-test.
 //!
 //! The same file gates kui's test-only `incremental-oracle` feature (the
-//! hooks behind `kui::incremental_oracle`, KUI v2 A5): it may be turned on
+//! hooks behind `kui::incremental_oracle`, KUI v2 A5, and the shaped-text
+//! cache's hooks in kui-text, which kui's feature turns on): it may be turned on
 //! only from a `[dev-dependencies]` section, and only of a package that
 //! builds no benches (no `[[bench]]`, no `benches/` directory), since
 //! `cargo bench -p <package>`, which perfcheck runs, builds the package's
@@ -36,6 +37,10 @@ const TARGET_CRATE: &str = "kui-test";
 
 /// kui's test-only feature that may be enabled from dev-dependencies only.
 const ORACLE_FEATURE: &str = "incremental-oracle";
+
+/// The manifests that declare the oracle feature: kui, and kui-text, which
+/// holds the shaped-text cache's hooks and which kui's feature turns on.
+const DECLARING_MANIFESTS: &[&str] = &["crates/kui/Cargo.toml", "crates/kui-text/Cargo.toml"];
 
 #[test]
 fn incremental_oracle_is_only_enabled_from_dev_dependencies() {
@@ -66,7 +71,9 @@ fn incremental_oracle_is_only_enabled_from_dev_dependencies() {
                 continue;
             }
         };
-        let declares = path.ends_with("crates/kui/Cargo.toml");
+        let declares = DECLARING_MANIFESTS
+            .iter()
+            .any(|manifest| path.ends_with(manifest));
         let dev_allowed = !has_benches(&body, path.parent());
         for hit in oracle_feature_hits(&body, declares, dev_allowed) {
             offenders.push(format!("{}: {hit}", path.display()));
@@ -112,8 +119,8 @@ fn oracle_feature_declared(body: &str) -> bool {
 /// Every line of `body` that mentions the oracle feature where it may not,
 /// as `line N: [section] text`: outside a dev-dependency section, or inside
 /// one when `dev_allowed` is false (the package builds benches, see
-/// [`has_benches`]). `declares` is true for kui's own manifest, whose
-/// `[features]` key declaring the feature is allowed. Comments are ignored.
+/// [`has_benches`]). `declares` is true for the [`DECLARING_MANIFESTS`],
+/// whose `[features]` key declaring the feature is allowed. Comments are ignored.
 /// Line-oriented, so a feature listed on the continuation line of a
 /// multi-line array is still caught under its section.
 fn oracle_feature_hits(body: &str, declares: bool, dev_allowed: bool) -> Vec<String> {
