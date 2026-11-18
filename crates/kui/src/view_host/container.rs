@@ -2176,6 +2176,8 @@ impl ViewContainer {
         node: &dyn AnyElement,
         id: crate::interaction::ElementId,
     ) -> Option<&dyn AnyElement> {
+        #[cfg(feature = "incremental-oracle")]
+        crate::incremental_oracle::count_focus_search_visit();
         if node.element_id() == id {
             return Some(node);
         }
