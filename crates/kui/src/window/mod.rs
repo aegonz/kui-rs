@@ -28,6 +28,7 @@
 //!     .run();
 //! ```
 
+mod active_displays;
 mod display_info;
 mod id;
 mod manager;
@@ -37,6 +38,7 @@ mod session;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod injector;
 
+pub use active_displays::{ActiveDisplay, DisplayBounds, active_displays};
 pub use display_info::DisplayInfo;
 pub(crate) use display_info::cache_display_info;
 pub(crate) use id::WindowId;

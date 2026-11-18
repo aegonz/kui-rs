@@ -784,7 +784,10 @@ impl AppHandler {
                 (monitor, identity)
             })
             .collect();
-        let selected_index = Self::best_monitor_index(options.monitor.as_ref(), &monitors)
+        let selected_index = options
+            .display
+            .and_then(|id| Self::display_monitor_index(id, &monitors))
+            .or_else(|| Self::best_monitor_index(options.monitor.as_ref(), &monitors))
             .or_else(|| Self::primary_monitor_index(event_loop, &monitors))
             .or_else(|| (!monitors.is_empty()).then_some(0));
         let (monitor_handle, monitor_identity) = selected_index
@@ -805,6 +808,33 @@ impl AppHandler {
             monitor: resolved.monitor.or(monitor_identity),
             monitor_handle,
         }
+    }
+
+    /// The monitor whose system display id is `id` (`WindowOptions::display`).
+    /// An id no active monitor has is logged and falls through to the saved
+    /// monitor, then the primary one. Only macOS names displays by id here.
+    fn display_monitor_index(
+        id: u32,
+        monitors: &[(MonitorHandle, WindowMonitorIdentity)],
+    ) -> Option<usize> {
+        #[cfg(target_os = "macos")]
+        let found = {
+            use winit::platform::macos::MonitorHandleExtMacOS;
+
+            display_index(monitors.iter().map(|(monitor, _)| monitor.native_id()), id)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let found = {
+            let _ = monitors;
+            None
+        };
+        if found.is_none() {
+            tracing::warn!(
+                display = id,
+                "no active display has this id; using the default"
+            );
+        }
+        found
     }
 
     fn best_monitor_index(
@@ -2393,6 +2423,13 @@ fn logical_scroll_delta(delta: winit::event::MouseScrollDelta, scale_factor: f64
     }
 }
 
+/// The position of display `id` among `ids`, the monitors' system display
+/// ids in winit's order.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn display_index(ids: impl IntoIterator<Item = u32>, id: u32) -> Option<usize> {
+    ids.into_iter().position(|candidate| candidate == id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3416,5 +3453,16 @@ mod tests {
         // overflow regressions. 1 mHz = 1000 seconds per frame.
         let interval = frame_interval_from_millihertz(1).expect("1 mHz is non-zero");
         assert_eq!(interval, std::time::Duration::from_secs(1_000));
+    }
+
+    /// `WindowOptions::display` picks the monitor with that system id,
+    /// wherever winit lists it; an id no monitor has picks none.
+    #[test]
+    fn a_display_id_picks_its_monitor() {
+        let ids = [69_733_382_u32, 1, 2];
+        assert_eq!(display_index(ids, 2), Some(2));
+        assert_eq!(display_index(ids, 69_733_382), Some(0));
+        assert_eq!(display_index(ids, 3), None);
+        assert_eq!(display_index([], 1), None);
     }
 }

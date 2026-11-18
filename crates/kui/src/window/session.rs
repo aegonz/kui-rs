@@ -223,6 +223,12 @@ pub struct WindowOptions {
     pub position: Option<WindowPosition>,
     /// Optional monitor identity used for restore.
     pub monitor: Option<WindowMonitorIdentity>,
+    /// The system id of the display to open the window on
+    /// (`CGDirectDisplayID` on macOS, winit's `MonitorHandle::native_id`).
+    /// It wins over `monitor`; an id no active display has falls back to
+    /// `monitor`, then the primary display. `position` is then clamped to
+    /// that display.
+    pub display: Option<u32>,
     /// Initial/restored presentation state.
     pub presentation: WindowPresentation,
     /// Whether KUI should ask the OS to focus this window after opening it.
@@ -252,6 +258,7 @@ impl fmt::Debug for WindowOptions {
             .field("height", &self.height)
             .field("position", &self.position)
             .field("monitor", &self.monitor)
+            .field("display", &self.display)
             .field("presentation", &self.presentation)
             .field("focus_on_open", &self.focus_on_open)
             .field("resizable", &self.resizable)
@@ -271,6 +278,7 @@ impl WindowOptions {
             min_size: None,
             position: None,
             monitor: None,
+            display: None,
             presentation: WindowPresentation::Windowed,
             focus_on_open: true,
             resizable: true,
@@ -298,6 +306,14 @@ impl WindowOptions {
     /// Set the initial logical screen position.
     pub const fn position(mut self, x: i32, y: i32) -> Self {
         self.position = Some(WindowPosition::new(x, y));
+        self
+    }
+
+    /// Open the window on the display with system id `id` (see
+    /// [`Self::display`]); pair it with [`Self::position`] to place it on
+    /// that display. [`crate::window::active_displays`] lists the ids.
+    pub const fn display(mut self, id: u32) -> Self {
+        self.display = Some(id);
         self
     }
 
