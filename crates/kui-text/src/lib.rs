@@ -9,3 +9,7 @@
 //! or a window. The GPU glyph atlas, glyph uploads, text vertices and the
 //! text views stay in `kui`, which re-exports this crate's public API under
 //! `kui::text` and `kui::style`.
+
+mod style;
+
+pub use style::{FontStyle, FontWeight, TextDecoration, TextOverflow, TextShaping, TextStyle};

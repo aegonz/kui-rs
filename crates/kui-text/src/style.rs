@@ -3,8 +3,7 @@
 //! Text rendering is deferred - these types define the interface
 //! that will be used when text rendering is implemented.
 
-use super::Color;
-use crate::layout::Align2;
+use kui_types::{Align2, Color};
 
 /// Font weight for text rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -332,7 +331,7 @@ impl TextStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::Align2;
+    use kui_types::Align2;
 
     #[test]
     fn test_font_weight_all_values() {
