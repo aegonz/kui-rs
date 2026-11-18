@@ -19,6 +19,7 @@
 
 mod buffer_cache;
 mod counters;
+mod family;
 mod font_match_scans;
 mod match_ledger;
 mod measurer;
@@ -32,6 +33,7 @@ mod system;
 
 pub use buffer_cache::{GlyphRun, PositionedGlyph, ShapedText};
 pub use counters::TextCounters;
+pub use family::FontFamily;
 pub(crate) use counters::note_shape;
 pub use font_match_scans::FontMatchScans;
 pub use measurer::{TextMeasurer, TextMetrics};
