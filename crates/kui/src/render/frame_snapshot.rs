@@ -99,6 +99,13 @@ pub struct FrameSnapshot {
     /// The window task sets it at publish; it is frame content, not a
     /// rider.
     pub render_budget: Duration,
+    /// The refresh the frame aims at (`FrameInfo::target`), which the
+    /// render thread measures the frame's presented time against; `None`
+    /// on a snapshot no frame step produced. Frame content, set at publish.
+    pub target: Option<Instant>,
+    /// The display's native period T (`FrameInfo::native_period`), which
+    /// the display depth counts refreshes of; zero when unknown.
+    pub native_period: Duration,
     /// When this frame's render stage began, as the render thread reckons
     /// it: the end of its selection moved back by its check's own time, so
     /// the stage holds the check but neither the rider configure nor the
@@ -140,7 +147,8 @@ impl FrameSnapshot {
     /// Build a snapshot carrying only the recorded-output fields, with the
     /// window-level fields (`frame_id`, `viewport`, `scale_factor`,
     /// `pending_geometry`, `force_full_damage`, `present_mode`,
-    /// `render_budget`, `render_started_at`, `published_at`, `timings`) at
+    /// `render_budget`, `target`, `native_period`, `render_started_at`,
+    /// `published_at`, `timings`) at
     /// defaults. The producing container fills the
     /// recorded output; the window task and render-thread producer overwrite
     /// the window-level fields they own.
@@ -163,6 +171,8 @@ impl FrameSnapshot {
             force_full_damage: None,
             present_mode: None,
             render_budget: DEFAULT_RENDER_BUDGET,
+            target: None,
+            native_period: Duration::ZERO,
             render_started_at: None,
             #[cfg(feature = "metrics")]
             published_at: None,
@@ -203,6 +213,8 @@ impl FrameSnapshot {
         self.force_full_damage = None;
         self.present_mode = None;
         self.render_budget = DEFAULT_RENDER_BUDGET;
+        self.target = None;
+        self.native_period = Duration::ZERO;
         self.render_started_at = None;
         #[cfg(feature = "metrics")]
         {
@@ -282,6 +294,18 @@ mod tests {
         snapshot.render_started_at = Some(Instant::now());
         snapshot.reuse_taking_recording(&mut vec![], &mut vec![], &mut vec![], None);
         assert_eq!(snapshot.render_started_at, None);
+    }
+
+    #[test]
+    fn a_reused_shell_forgets_its_frames_target_and_period() {
+        let mut snapshot = FrameSnapshot::from_recording(vec![], vec![], vec![], None);
+        assert_eq!(snapshot.target, None);
+        assert_eq!(snapshot.native_period, Duration::ZERO);
+        snapshot.target = Some(Instant::now());
+        snapshot.native_period = Duration::from_nanos(8_333_333);
+        snapshot.reuse_taking_recording(&mut vec![], &mut vec![], &mut vec![], None);
+        assert_eq!(snapshot.target, None);
+        assert_eq!(snapshot.native_period, Duration::ZERO);
     }
 
     #[test]

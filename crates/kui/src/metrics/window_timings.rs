@@ -47,9 +47,6 @@ pub struct WindowTimings {
     qos: AtomicU8,
     /// The render thread's display-depth reading; [`NO_DEPTH`] for none.
     display_depth: AtomicI64,
-    /// Moves when the window changes display, so the render thread starts
-    /// its depth reading over.
-    display_generation: AtomicU64,
     /// Readings from drawables the surface dropped without a present.
     presented_discarded: AtomicU64,
     /// Readings for a drawable neither presented nor dropped as far as the
@@ -113,7 +110,6 @@ impl WindowTimings {
             slot_outcomes: [const { AtomicU64::new(0) }; SlotOutcome::ALL.len()],
             qos: AtomicU8::new(0),
             display_depth: AtomicI64::new(NO_DEPTH),
-            display_generation: AtomicU64::new(0),
             presented_discarded: AtomicU64::new(0),
             presented_unmatched: AtomicU64::new(0),
             presented_amend_missed: AtomicU64::new(0),
@@ -323,20 +319,6 @@ impl WindowTimings {
             .store(depth.unwrap_or(NO_DEPTH), Ordering::Relaxed);
     }
 
-    /// Recorder: the window moved to another display (main thread). The
-    /// render thread sees the generation move and starts its depth
-    /// reading over.
-    #[doc(hidden)]
-    pub fn note_display_changed(&self) {
-        self.display_generation.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Moves each time the window changes display.
-    #[doc(hidden)]
-    pub fn display_generation(&self) -> u64 {
-        self.display_generation.load(Ordering::Relaxed)
-    }
-
     /// Presented readings that reached no frame record, since the window
     /// opened.
     pub fn presented_counters(&self) -> PresentedCounters {
@@ -538,14 +520,6 @@ mod tests {
         assert_eq!(timings.display_depth(), Some(-1));
         timings.note_display_depth(None);
         assert_eq!(timings.display_depth(), None);
-    }
-
-    #[test]
-    fn a_display_change_moves_the_display_generation() {
-        let timings = window_timings_for_test();
-        let before = timings.display_generation();
-        timings.note_display_changed();
-        assert_ne!(timings.display_generation(), before);
     }
 
     #[test]

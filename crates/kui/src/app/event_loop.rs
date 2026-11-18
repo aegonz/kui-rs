@@ -1024,6 +1024,7 @@ fn window_vsync(
     if let Some(entry) = windows.get_mut(id) {
         entry.vsync_follower = follower;
         entry.last_frame_interval.set(Some(period));
+        entry.wake = Some(Arc::clone(wake));
     }
     (period, vsync)
 }
@@ -1044,12 +1045,11 @@ fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>
     false
 }
 
-/// Tell the window's timings that its display changed: the display depth
-/// the render thread reads belongs to one display (`metrics`).
-#[cfg(feature = "metrics")]
-fn note_display_changed(session_id: WindowSessionId) {
-    if let Some(timings) = crate::metrics::window_timings(session_id) {
-        timings.note_display_changed();
+/// Tell the window's render thread that its display changed: the display
+/// depth it reads belongs to one display.
+fn note_display_changed(entry: &WindowEntry) {
+    if let Some(wake) = &entry.wake {
+        wake.note_display_changed();
     }
 }
 
@@ -1579,8 +1579,7 @@ impl AppHandler {
         // interval reads its native period (S-06), then re-send the
         // present-mode predicate if it changed (S-05).
         if log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info) {
-            #[cfg(feature = "metrics")]
-            note_display_changed(session_id);
+            note_display_changed(entry);
         }
         send_frame_interval_if_changed(entry);
         if sync_present_caps(entry) {
@@ -1652,8 +1651,7 @@ impl AppHandler {
         // (S-05). `Moved` fires for every step of a drag; only a changed
         // interval or predicate is forwarded.
         if log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info) {
-            #[cfg(feature = "metrics")]
-            note_display_changed(session_id);
+            note_display_changed(entry);
         }
         send_frame_interval_if_changed(entry);
         if sync_present_caps(entry) {

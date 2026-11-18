@@ -3,8 +3,8 @@
 //! The UI thread produces a [`FrameSnapshot`] per frame and
 //! [`publishes`](FrameMailbox::publish) it without ever blocking on the GPU.
 //! The dedicated render thread parks in
-//! [`wait_for_publication`](FrameMailbox::wait_for_publication) until a
-//! snapshot is published, applies its surface riders, then takes the newest
+//! [`wait_for_publication_within`](FrameMailbox::wait_for_publication_within)
+//! until a snapshot is published, applies its surface riders, then takes the newest
 //! snapshot with
 //! [`take_latest_settled`](FrameMailbox::take_latest_settled), or with
 //! [`take_latest`](FrameMailbox::take_latest) once its late-rider rounds
@@ -252,29 +252,24 @@ impl FrameMailbox {
     }
 
     /// Block until a publication is pending or shutdown is requested,
-    /// without taking it (V1-D12).
+    /// without taking it (V1-D12), or until `timeout` passes when one is
+    /// given.
     ///
-    /// Returns `true` when a frame is pending. The render thread then
-    /// applies its surface riders ([`Self::take_surface_riders`]), takes the
-    /// newest publication and checks its composite, and acquires a drawable
-    /// only if the composite changes the screen (A9). After the acquire it
-    /// takes again. Each take uses [`Self::take_latest_settled`], which
-    /// hands back a rider published meanwhile instead, and
+    /// [`Publication::Pending`] when a frame is pending. The render thread
+    /// then applies its surface riders ([`Self::take_surface_riders`]),
+    /// takes the newest publication and checks its composite, and acquires a
+    /// drawable only if the composite changes the screen (A9). After the
+    /// acquire it takes again. Each take uses [`Self::take_latest_settled`],
+    /// which hands back a rider published meanwhile instead, and
     /// [`Self::take_latest`] once the late-rider rounds are spent. A frame
     /// published while the acquire blocked is therefore the one presented.
-    /// Returns `false` once shutdown is requested and the slot is empty; a
-    /// frame published before shutdown is still reported first. The
-    /// consumer parks here with zero CPU between frames.
-    #[cfg_attr(all(feature = "metrics", not(test)), allow(dead_code))]
-    pub fn wait_for_publication(&self) -> bool {
-        self.wait_for_publication_within(None) == Publication::Pending
-    }
-
-    /// [`Self::wait_for_publication`], giving up after `timeout` when one is
-    /// given: [`Publication::TimedOut`] when it passed with the slot empty
-    /// and no shutdown. `None` waits as long as it takes. A pending frame,
-    /// then shutdown, is checked first, so a timeout never hides either.
-    /// Only a timed wait reads the clock, once.
+    /// [`Publication::Shutdown`] once shutdown is requested and the slot is
+    /// empty; a frame published before shutdown is still reported first.
+    /// [`Publication::TimedOut`] when the timeout passed with neither. A
+    /// pending frame, then shutdown, is checked first, so a timeout never
+    /// hides either. `None` waits as long as it takes; only a timed wait
+    /// reads the clock, once. The consumer parks here with zero CPU between
+    /// frames.
     pub fn wait_for_publication_within(&self, timeout: Option<Duration>) -> Publication {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
@@ -306,10 +301,17 @@ impl FrameMailbox {
         }
     }
 
+    /// [`Self::wait_for_publication_within`] with no timeout: `true` when a
+    /// frame is pending, `false` on shutdown.
+    #[cfg(test)]
+    pub fn wait_for_publication(&self) -> bool {
+        self.wait_for_publication_within(None) == Publication::Pending
+    }
+
     /// Take the newest publication without blocking, or `None` if the slot
     /// is empty. Ignores shutdown.
     ///
-    /// With `metrics`, the first take after [`Self::wait_for_publication`]
+    /// With `metrics`, the first take after [`Self::wait_for_publication_within`]
     /// sets `FrameTimings::swapped_after_acquire` when the frame taken is
     /// not the one it reported: a newer publication displaced it while the
     /// render thread configured the surface. A later take marks nothing; the
@@ -331,7 +333,7 @@ impl FrameMailbox {
     /// pending: apply them, acquire again, and call this again. `Ok(None)`:
     /// nothing is pending. A take marks `swapped_after_acquire` as
     /// [`Self::take_latest`] does, against the frame
-    /// [`Self::wait_for_publication`] reported.
+    /// [`Self::wait_for_publication_within`] reported.
     pub fn take_latest_settled(&self) -> Result<Option<FrameSnapshot>, SurfaceRiders> {
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
         if let Some(pending) = inner.slot.as_mut()

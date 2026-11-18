@@ -292,8 +292,7 @@ impl Compositor {
     }
 
     /// Hand each drawable reading that arrived since the last call to
-    /// `each`; returns how many the layer's ring dropped unread (`metrics`).
-    #[cfg(feature = "metrics")]
+    /// `each`; returns how many the layer's ring dropped unread.
     pub(crate) fn drain_presented(
         &mut self,
         each: impl FnMut(crate::graphics::DrawablePresented),
@@ -302,7 +301,6 @@ impl Compositor {
     }
 
     /// The surface's configured present mode.
-    #[cfg(feature = "metrics")]
     pub(crate) const fn present_mode(&self) -> PresentMode {
         self.surface.present_mode()
     }

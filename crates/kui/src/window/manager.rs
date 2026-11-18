@@ -78,6 +78,11 @@ pub(crate) struct WindowEntry {
     /// `create_window` sets it (in `window_vsync`), and `window_event` calls
     /// it.
     pub vsync_follower: Option<crate::app::vsync_select::DisplayFollower>,
+
+    /// The window's wake slot, told when the window changes display: the
+    /// render thread's display depth belongs to one display. `create_window`
+    /// sets it.
+    pub wake: Option<Arc<crate::app::wake::WakeSlot>>,
 }
 
 /// Manages all open windows and their event channels.
@@ -146,6 +151,7 @@ impl WindowManager {
                 last_frame_interval: Cell::new(None),
                 present_caps: Cell::new(PresentCaps::default()),
                 vsync_follower: None,
+                wake: None,
             },
         );
         self.winit_to_id.insert(winit_id, id);

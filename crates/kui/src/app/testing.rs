@@ -80,6 +80,10 @@ pub struct PresentedFrame {
     /// The snapshot's render-stage budget r(T)
     /// (`FrameSnapshot::render_budget`).
     pub render_budget: Duration,
+    /// The refresh the frame aims at (`FrameSnapshot::target`).
+    pub target: Option<Instant>,
+    /// The display's native period (`FrameSnapshot::native_period`).
+    pub native_period: Duration,
 }
 
 /// What the loop has reported so far.
@@ -860,6 +864,8 @@ impl PresentFrame for CountingPresenter {
             frame_id: snapshot.frame_id,
             viewport: snapshot.viewport,
             render_budget: snapshot.render_budget,
+            target: snapshot.target,
+            native_period: snapshot.native_period,
         });
         let defer = self.defer_next.lock().take();
         if let Some((region, never_fits)) = defer {
