@@ -184,7 +184,6 @@ impl Compositor {
         // A9).
         self.surface
             .begin_render_stage(snapshot.render_budget, snapshot.render_started_at);
-        self.surface.begin_frame(snapshot.frame_id);
         #[cfg(feature = "gpu-timing")]
         self.surface.begin_gpu_timing_frame(snapshot.frame_id);
         profiling::scope!("kui::gpu_render_and_present");
@@ -194,6 +193,7 @@ impl Compositor {
             Some(&self.damage),
             &snapshot.boundary_slices,
             stamps,
+            Some(snapshot.frame_id),
         );
         // What the renderer deferred in this frame. A frame that is not
         // submitted drops it in `on_frame_submitted`.

@@ -123,7 +123,8 @@ impl GpuCompletions {
         &self.costs[..usize::from(self.len)]
     }
 
-    /// The newest completed frame's cost.
+    /// The newest completed frame's cost (tests).
+    #[cfg(test)]
     pub(crate) fn newest(&self) -> Option<FrameGpuCost> {
         self.as_slice().last().copied()
     }
@@ -180,11 +181,12 @@ mod metal {
 
     use super::{FrameGpuCost, GpuCompletions, GpuCostSample, IN_FLIGHT, SampleAge};
 
-    /// A committed sentinel, the frame it follows and the host time (ns) at
-    /// which that frame's submit returned.
+    /// A committed sentinel, the frame it follows (`None`: a present that
+    /// named no frame) and the host time (ns) at which that frame's submit
+    /// returned.
     struct Sentinel {
         buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        frame_id: u64,
+        frame_id: Option<u64>,
         submitted_ns: u64,
     }
 
@@ -195,6 +197,8 @@ mod metal {
         queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
         in_flight: VecDeque<Sentinel>,
         age: SampleAge,
+        /// The newest cost the last poll read, tagged or not.
+        newest: Option<Duration>,
         /// The frames the last poll found completed.
         completed: GpuCompletions,
     }
@@ -227,6 +231,7 @@ mod metal {
                 queue,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
+                newest: None,
                 completed: GpuCompletions::EMPTY,
             }
         }
@@ -239,13 +244,18 @@ mod metal {
         /// After frame `frame_id`'s present: read the sentinels that
         /// completed, then commit this frame's. Returns what the ring knows
         /// of the GPU's time ([`GpuCostSample`]); [`Self::completed`] names
-        /// the frames the read found.
-        pub(crate) fn after_present(&mut self, frame_id: u64, submitted_ns: u64) -> GpuCostSample {
+        /// the frames the read found. A present with no frame id still
+        /// measures the GPU's time and names no frame.
+        pub(crate) fn after_present(
+            &mut self,
+            frame_id: Option<u64>,
+            submitted_ns: u64,
+        ) -> GpuCostSample {
             self.poll();
             // Read before this frame's sentinel joins: only an older
             // sentinel still waiting says the GPU is behind.
             let waiting = !self.in_flight.is_empty();
-            let sample = self.completed.newest().map(|newest| newest.cost);
+            let sample = self.newest;
             let cost = self.age.observe(sample, waiting);
             if self.in_flight.len() < IN_FLIGHT
                 && let Some(queue) = &self.queue
@@ -270,6 +280,7 @@ mod metal {
         /// sentinel that errored is dropped without a sample.
         fn poll(&mut self) {
             self.completed = GpuCompletions::EMPTY;
+            self.newest = None;
             while let Some(sentinel) = self.in_flight.front() {
                 let status = sentinel.buffer.status();
                 if status == MTLCommandBufferStatus::Completed {
@@ -277,12 +288,12 @@ mod metal {
                     // `status` says it has, so a 0 is skipped, not waited on.
                     let end_ns = secs_to_host_ns(sentinel.buffer.GPUEndTime());
                     if end_ns > 0 {
-                        self.completed.push(FrameGpuCost {
-                            frame_id: sentinel.frame_id,
-                            cost: Duration::from_nanos(
-                                end_ns.saturating_sub(sentinel.submitted_ns),
-                            ),
-                        });
+                        let cost =
+                            Duration::from_nanos(end_ns.saturating_sub(sentinel.submitted_ns));
+                        self.newest = Some(cost);
+                        if let Some(frame_id) = sentinel.frame_id {
+                            self.completed.push(FrameGpuCost { frame_id, cost });
+                        }
                     }
                 } else if status != MTLCommandBufferStatus::Error {
                     break;
@@ -326,6 +337,7 @@ mod metal {
                 queue: None,
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
                 age: SampleAge::default(),
+                newest: None,
                 completed: GpuCompletions::EMPTY,
             }
         }
@@ -399,7 +411,7 @@ impl GpuCompletion {
 
     pub(crate) const fn after_present(
         &mut self,
-        _frame_id: u64,
+        _frame_id: Option<u64>,
         _submitted_ns: u64,
     ) -> GpuCostSample {
         GpuCostSample::Unmeasured
@@ -582,7 +594,7 @@ mod tests {
         for frame in 0..FRAMES {
             queue.submit(std::iter::once(frame_commands(&device, &view)));
             let submitted = GpuCompletion::submit_returned();
-            costs.push(ring.after_present(frame as u64, submitted));
+            costs.push(ring.after_present(Some(frame as u64), submitted));
             assert_eq!(
                 ring.in_flight(),
                 1,
@@ -700,7 +712,7 @@ mod tests {
         let mut ring = GpuCompletion::without_queue();
         for poll in 0..2 * STALE_AFTER_FRAMES {
             assert_eq!(
-                ring.after_present(u64::from(poll), GpuCompletion::submit_returned()),
+                ring.after_present(Some(u64::from(poll)), GpuCompletion::submit_returned()),
                 GpuCostSample::Unmeasured,
                 "poll {poll}: nothing waits, so nothing says the GPU is behind"
             );
@@ -719,6 +731,36 @@ mod tests {
     /// sentinel exists, so by then the first sentinel has waited one poll
     /// fewer. Once the hold is committed and every sentinel has finished,
     /// one poll pops them all and reports the newest one's cost.
+    /// A present that names no frame still measures the GPU's time for the
+    /// latch, and its cost names no frame.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_untagged_present_feeds_the_sample_and_names_no_frame() {
+        let _device_lock = METAL_DEVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_device, queue) = match metal_device() {
+            Ok(pair) => pair,
+            Err(reason) => {
+                eprintln!("gpu_completion Metal test skipped: {reason}");
+                return;
+            }
+        };
+        let mut ring = GpuCompletion::new(&queue);
+        let _ = ring.after_present(None, GpuCompletion::submit_returned());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ring.settled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sentinel completes"
+            );
+            std::thread::yield_now();
+        }
+        let sample = ring.after_present(Some(1), GpuCompletion::submit_returned());
+        assert!(matches!(sample, GpuCostSample::Fresh(_)), "{sample:?}");
+        assert_eq!(ring.completed().as_slice(), &[], "no frame named");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_ring_ahead_of_the_gpu_keeps_its_cap_and_reports_the_newest_sentinel() {
@@ -743,7 +785,7 @@ mod tests {
         let mut reports = Vec::with_capacity(FRAMES);
         let mut in_flight = Vec::with_capacity(FRAMES);
         for frame in 0..FRAMES {
-            reports.push(ring.after_present(frame as u64, GpuCompletion::submit_returned()));
+            reports.push(ring.after_present(Some(frame as u64), GpuCompletion::submit_returned()));
             in_flight.push(ring.in_flight());
             std::thread::sleep(FRAME_GAP);
         }
@@ -780,7 +822,7 @@ mod tests {
             "the sentinels' costs must differ for the report to name one: {costs:?}"
         );
         assert_eq!(
-            ring.after_present(FRAMES as u64, GpuCompletion::submit_returned()),
+            ring.after_present(Some(FRAMES as u64), GpuCompletion::submit_returned()),
             GpuCostSample::Fresh(newest),
             "one poll pops every finished sentinel and reports the newest: {costs:?}"
         );

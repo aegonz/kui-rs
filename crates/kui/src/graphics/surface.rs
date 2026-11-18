@@ -654,10 +654,6 @@ pub struct WindowSurface {
     /// The GPU-completion sentinels of this surface's frames (G-time).
     gpu_completion: GpuCompletion,
 
-    /// The id of the frame being rendered, which its sentinel carries
-    /// ([`Self::begin_frame`]).
-    frame_id: u64,
-
     /// The window's background (`WindowOptions::background`): the colour
     /// of the Metal layer, and of every clear and damage clear.
     background: Color,
@@ -1064,7 +1060,6 @@ impl WindowSurface {
             display_list_replay_scratch: DisplayListReplayScratch::new(),
             retained_render_scratch: RetainedRenderScratch::new(),
             gpu_completion: GpuCompletion::new(&context.queue),
-            frame_id: 0,
             background,
             clear_color: linear_clear_color(background),
         }
@@ -1424,6 +1419,7 @@ impl WindowSurface {
             damage,
             boundary_slices,
             RenderStageStamps::new(),
+            None,
         )
     }
 
@@ -1448,12 +1444,16 @@ impl WindowSurface {
             damage,
             boundary_slices,
             RenderStageStamps::new(),
+            None,
         )
     }
 
     /// [`Self::render_frame_primitives_with_damage`], carrying the stage
     /// stamps the caller already took (the compositor's damage-diff stamp),
-    /// so that the outcome reports every render-thread stage.
+    /// so that the outcome reports every render-thread stage, and the id of
+    /// the frame, which its GPU sentinel carries back with its cost. A
+    /// present with no frame id (`None`) measures the GPU's time and names
+    /// no frame.
     pub(crate) fn render_frame_primitives_with_damage_stamped(
         &mut self,
         primitives: &mut Vec<Primitive>,
@@ -1461,6 +1461,7 @@ impl WindowSurface {
         damage: Option<&DamageRegion>,
         boundary_slices: &[BoundarySlice],
         stamps: RenderStageStamps,
+        frame_id: Option<u64>,
     ) -> SurfaceFrameOutcome {
         self.render_frame_stream_with_damage(
             FrameStream::Owned(primitives),
@@ -1468,6 +1469,7 @@ impl WindowSurface {
             damage,
             boundary_slices,
             stamps,
+            frame_id,
         )
     }
 
@@ -1483,6 +1485,7 @@ impl WindowSurface {
             damage,
             &[],
             RenderStageStamps::new(),
+            None,
         )
     }
 
@@ -1493,6 +1496,7 @@ impl WindowSurface {
         damage: Option<&DamageRegion>,
         boundary_slices: &[BoundarySlice],
         mut stamps: RenderStageStamps,
+        frame_id: Option<u64>,
     ) -> SurfaceFrameOutcome {
         // Use the drawable `acquire_frame` held for this frame (V1-D12), or
         // acquire now, once: a rider still on the snapshot after the loop's
@@ -1523,6 +1527,7 @@ impl WindowSurface {
                 boundary_slices,
                 encoder,
                 stamps,
+                frame_id,
             );
         }
 
@@ -1534,6 +1539,7 @@ impl WindowSurface {
             boundary_slices,
             encoder,
             stamps,
+            frame_id,
         )
     }
 
@@ -1650,15 +1656,14 @@ impl WindowSurface {
         frame: wgpu::SurfaceTexture,
         command_buffer: wgpu::CommandBuffer,
         mut stamps: RenderStageStamps,
+        frame_id: Option<u64>,
     ) -> SurfaceFrameOutcome {
         self.queue.submit(std::iter::once(command_buffer));
         stamps.mark_submitted();
         let submitted_ns = GpuCompletion::submit_returned();
         self.queue.present(frame);
         let outcome = SurfaceFrameOutcome::submitted(stamps);
-        let gpu_cost = self
-            .gpu_completion
-            .after_present(self.frame_id, submitted_ns);
+        let gpu_cost = self.gpu_completion.after_present(frame_id, submitted_ns);
         self.renderer.finalize_frame();
         let outcome = outcome
             .with_drawable(self.presented_drawable())
@@ -1668,6 +1673,7 @@ impl WindowSurface {
 
     /// Fast path: no retained scratch texture. Clears the swap-chain
     /// view, renders directly into it, and presents.
+    #[allow(clippy::too_many_arguments)]
     fn render_non_retained_frame(
         &mut self,
         frame: wgpu::SurfaceTexture,
@@ -1676,6 +1682,7 @@ impl WindowSurface {
         boundary_slices: &[BoundarySlice],
         mut encoder: wgpu::CommandEncoder,
         mut stamps: RenderStageStamps,
+        frame_id: Option<u64>,
     ) -> SurfaceFrameOutcome {
         let view = frame
             .texture
@@ -1694,7 +1701,7 @@ impl WindowSurface {
         );
         let command_buffer = encoder.finish();
         stamps.mark_encoded();
-        self.submit_present(frame, command_buffer, stamps)
+        self.submit_present(frame, command_buffer, stamps, frame_id)
     }
 
     /// Retained path: keep a persistent off-screen texture so partial
@@ -1718,6 +1725,7 @@ impl WindowSurface {
         boundary_slices: &[BoundarySlice],
         mut encoder: wgpu::CommandEncoder,
         mut stamps: RenderStageStamps,
+        frame_id: Option<u64>,
     ) -> SurfaceFrameOutcome {
         let retained_recreated = self.ensure_retained_frame();
         let retained = self
@@ -1799,7 +1807,7 @@ impl WindowSurface {
         copy_retained_frame_to_surface(&mut encoder, retained, &frame.texture);
         let command_buffer = encoder.finish();
         stamps.mark_encoded();
-        self.submit_present(frame, command_buffer, stamps)
+        self.submit_present(frame, command_buffer, stamps, frame_id)
     }
 
     /// Returns the current surface size.
@@ -1828,13 +1836,6 @@ impl WindowSurface {
         started: Option<std::time::Instant>,
     ) {
         self.renderer.begin_render_stage(budget, started);
-    }
-
-    /// Name the frame about to be rendered, so that its GPU cost comes back
-    /// tagged with its id. A present outside the compositor's frame path
-    /// keeps the last id it was given.
-    pub(crate) const fn begin_frame(&mut self, frame_id: u64) {
-        self.frame_id = frame_id;
     }
 
     /// The render work the renderer deferred in the frame just rendered,
@@ -2622,7 +2623,7 @@ mod tests {
             assert!(
                 method_body(production, path)
                     .trim_end()
-                    .ends_with("self.submit_present(frame, command_buffer, stamps)"),
+                    .ends_with("self.submit_present(frame, command_buffer, stamps, frame_id)"),
                 "`{path}` ends in `submit_present`"
             );
         }
@@ -2633,7 +2634,7 @@ mod tests {
             "GpuCompletion::submit_returned()",
             "self.queue.present(frame);",
             "SurfaceFrameOutcome::submitted(stamps)",
-            ".after_present(self.frame_id, submitted_ns)",
+            ".after_present(frame_id, submitted_ns)",
         ];
         let at: Vec<usize> = steps
             .iter()
@@ -2650,6 +2651,58 @@ mod tests {
             body.trim_end().ends_with("outcome.with_gpu_cost(gpu_cost)"),
             "the outcome carries the ring's sample"
         );
+    }
+
+    /// The compositor hands each frame's id to the surface as an argument,
+    /// and every step down to the sentinel forwards it: no surface state
+    /// holds an id, so a present outside the frame path tags nothing. A
+    /// `WindowSurface` needs a window, so this reads the production source.
+    #[test]
+    fn the_frame_id_reaches_the_sentinel_as_an_argument() {
+        let compositor = include_str!("compositor.rs");
+        let call = compositor
+            .find("self.surface.render_frame_primitives_with_damage_stamped(")
+            .expect("the compositor renders through the stamped entry");
+        let args = &compositor[call..call + compositor[call..].find(");").expect("call ends")];
+        assert!(
+            args.trim_end()
+                .trim_end_matches(',')
+                .ends_with("Some(snapshot.frame_id)"),
+            "the compositor passes the snapshot's id: {args}"
+        );
+        let source = include_str!("surface.rs");
+        let production = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("surface.rs has a test module")];
+        for (method, forward) in [
+            (
+                "pub(crate) fn render_frame_primitives_with_damage_stamped(",
+                "self.render_frame_stream_with_damage(",
+            ),
+            (
+                "fn render_frame_stream_with_damage(",
+                "self.render_retained_frame(",
+            ),
+            (
+                "fn render_frame_stream_with_damage(",
+                "return self.render_non_retained_frame(",
+            ),
+        ] {
+            let body = method_body(production, method);
+            let at = body
+                .find(forward)
+                .unwrap_or_else(|| panic!("`{method}` calls `{forward}`"));
+            // The call's closing parenthesis sits on its own line, at the
+            // call's indentation.
+            let indent = at - body[..at].rfind('\n').map_or(0, |line| line + 1);
+            let close = format!("\n{})", " ".repeat(indent));
+            let call = &body[at..at + body[at..].find(&close).expect("call ends")];
+            assert!(
+                call.trim_end().trim_end_matches(',').ends_with("frame_id"),
+                "`{method}` forwards the id to `{forward}`: {call}"
+            );
+        }
+        assert!(!production.contains("self.frame_id"), "no stored id");
     }
 
     /// On macOS a window's surface is made on KUI's own Metal layer, never
