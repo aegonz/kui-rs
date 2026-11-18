@@ -50,6 +50,11 @@ pub struct WindowTimings {
     qos: AtomicU8,
     /// The render thread's display-depth reading; [`NO_DEPTH`] for none.
     display_depth: AtomicI64,
+    /// Times the display-depth reading changed value.
+    display_depth_changes: AtomicU64,
+    /// The present mode the render thread last presented in
+    /// ([`present_mode_code`]); 0 before the first present.
+    present_mode: AtomicU8,
     /// Readings from drawables the surface dropped without a present.
     presented_discarded: AtomicU64,
     /// Readings for a drawable neither presented nor dropped as far as the
@@ -118,6 +123,32 @@ impl LatenessCells {
 /// [`WindowTimings::display_depth`]'s "no reading".
 const NO_DEPTH: i64 = i64::MIN;
 
+/// A present mode as [`WindowTimings`] stores it: 0 for none.
+const fn present_mode_code(mode: Option<wgpu::PresentMode>) -> u8 {
+    match mode {
+        None => 0,
+        Some(wgpu::PresentMode::AutoVsync) => 1,
+        Some(wgpu::PresentMode::AutoNoVsync) => 2,
+        Some(wgpu::PresentMode::Fifo) => 3,
+        Some(wgpu::PresentMode::FifoRelaxed) => 4,
+        Some(wgpu::PresentMode::Immediate) => 5,
+        Some(wgpu::PresentMode::Mailbox) => 6,
+    }
+}
+
+/// Inverse of [`present_mode_code`].
+const fn present_mode_from_code(code: u8) -> Option<wgpu::PresentMode> {
+    match code {
+        1 => Some(wgpu::PresentMode::AutoVsync),
+        2 => Some(wgpu::PresentMode::AutoNoVsync),
+        3 => Some(wgpu::PresentMode::Fifo),
+        4 => Some(wgpu::PresentMode::FifoRelaxed),
+        5 => Some(wgpu::PresentMode::Immediate),
+        6 => Some(wgpu::PresentMode::Mailbox),
+        _ => None,
+    }
+}
+
 /// Presented readings that reached no frame record, since the window
 /// opened, by cause. A frame whose reading is lost keeps its present-call
 /// lower bound.
@@ -161,6 +192,8 @@ impl WindowTimings {
             slot_outcomes: [const { AtomicU64::new(0) }; SlotOutcome::ALL.len()],
             qos: AtomicU8::new(0),
             display_depth: AtomicI64::new(NO_DEPTH),
+            display_depth_changes: AtomicU64::new(0),
+            present_mode: AtomicU8::new(0),
             presented_discarded: AtomicU64::new(0),
             presented_unmatched: AtomicU64::new(0),
             presented_amend_missed: AtomicU64::new(0),
@@ -400,12 +433,36 @@ impl WindowTimings {
         }
     }
 
-    /// Recorder: the render thread's depth reading. Relaxed: a reading
-    /// that orders nothing.
+    /// Recorder: the render thread's depth reading, which it notes after
+    /// every drain of the presented times; a change of value is counted.
+    /// Relaxed: a reading that orders nothing, written by one thread.
     #[doc(hidden)]
     pub fn note_display_depth(&self, depth: Option<i64>) {
-        self.display_depth
-            .store(depth.unwrap_or(NO_DEPTH), Ordering::Relaxed);
+        let depth = depth.unwrap_or(NO_DEPTH);
+        if self.display_depth.swap(depth, Ordering::Relaxed) != depth {
+            self.display_depth_changes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// How many times the display-depth reading changed value since the
+    /// window opened, a change to or from "no reading" (a reset after a
+    /// display or present-mode change) included.
+    pub fn display_depth_changes(&self) -> u64 {
+        self.display_depth_changes.load(Ordering::Relaxed)
+    }
+
+    /// The present mode the window's frames were last presented in, `None`
+    /// before its first present.
+    pub fn present_mode(&self) -> Option<wgpu::PresentMode> {
+        present_mode_from_code(self.present_mode.load(Ordering::Relaxed))
+    }
+
+    /// Recorder: the render thread presents in `mode` from now on (render
+    /// thread, on a change only). Relaxed: a reading that orders nothing.
+    #[doc(hidden)]
+    pub fn note_present_mode(&self, mode: Option<wgpu::PresentMode>) {
+        self.present_mode
+            .store(present_mode_code(mode), Ordering::Relaxed);
     }
 
     /// Presented readings that reached no frame record, since the window
@@ -755,6 +812,42 @@ mod tests {
         assert_eq!(timings.display_depth(), Some(-1));
         timings.note_display_depth(None);
         assert_eq!(timings.display_depth(), None);
+    }
+
+    #[test]
+    fn display_depth_changes_count_each_new_value() {
+        let timings = window_timings_for_test();
+        assert_eq!(timings.display_depth_changes(), 0);
+        timings.note_display_depth(None);
+        assert_eq!(timings.display_depth_changes(), 0, "still no reading");
+        for depth in [Some(2), Some(2), Some(2), Some(3), Some(2), None, Some(2)] {
+            timings.note_display_depth(depth);
+        }
+        assert_eq!(
+            timings.display_depth_changes(),
+            5,
+            "none to 2, 2 to 3, 3 to 2, 2 to none, none to 2"
+        );
+        assert_eq!(timings.display_depth(), Some(2));
+    }
+
+    #[test]
+    fn the_present_mode_is_the_last_one_noted() {
+        let timings = window_timings_for_test();
+        assert_eq!(timings.present_mode(), None, "before the first present");
+        for mode in [
+            wgpu::PresentMode::AutoVsync,
+            wgpu::PresentMode::AutoNoVsync,
+            wgpu::PresentMode::Fifo,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Mailbox,
+        ] {
+            timings.note_present_mode(Some(mode));
+            assert_eq!(timings.present_mode(), Some(mode));
+        }
+        timings.note_present_mode(None);
+        assert_eq!(timings.present_mode(), None);
     }
 
     #[test]
