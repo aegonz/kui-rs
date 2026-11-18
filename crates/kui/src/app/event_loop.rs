@@ -50,6 +50,7 @@ use winit::window::{Fullscreen, UserAttentionType, Window, WindowAttributes};
 
 use super::event_clock::{EventClock, OsInputKind};
 use super::host_calls::{HostCallCell, HostCallSink, make_host_calls, make_owed_host_calls};
+use super::render_thread::FirstPresentHold;
 use super::ui_thread::{UI_THREAD_EXIT_TIMEOUT, UiThread, UiThreads};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{WindowTask, WindowTaskConfig};
@@ -488,7 +489,8 @@ impl AppHandler {
 
         self.record_window_open(session_id, id, window.as_ref());
         self.maybe_start_devtools(&mut task);
-        self.start_and_show(task, id, window.as_ref(), options.focus_on_open);
+        let built_at = WindowGeometry::new(size, window.scale_factor());
+        self.start_and_show(task, id, window.as_ref(), options.focus_on_open, built_at);
 
         let _ = self
             .channels
@@ -676,9 +678,16 @@ impl AppHandler {
     /// with geometry pending, so no redraw request is needed); the window is
     /// shown while it does. Its render thread takes the drawable only when
     /// the system reports the window visible (`handle_occluded`).
-    fn start_and_show(&mut self, task: WindowTask, id: WindowId, window: &Window, focus: bool) {
+    fn start_and_show(
+        &mut self,
+        task: WindowTask,
+        id: WindowId,
+        window: &Window,
+        focus: bool,
+        built_at: WindowGeometry,
+    ) {
         if let Some(entry) = self.windows.get_mut(id) {
-            entry.first_present = task.first_present_release();
+            entry.first_present = FirstPresentHold::new(task.first_present_release(), built_at);
             #[cfg(feature = "metrics")]
             {
                 entry.timings = Some(task.timings());
@@ -1189,17 +1198,6 @@ impl ApplicationHandler<HostWake> for AppHandler {
             follower.follow(entry.window.as_ref());
         }
 
-        // A geometry change while the first present is held: the visible
-        // report must not show the frame built at the old geometry.
-        if matches!(
-            event,
-            WinitWindowEvent::Resized(_) | WinitWindowEvent::ScaleFactorChanged { .. }
-        ) && let Some(entry) = self.windows.get_mut(id)
-            && entry.first_present.is_some()
-        {
-            entry.geometry_while_held = true;
-        }
-
         match event {
             WinitWindowEvent::CloseRequested => {
                 self.handle_close_requested(event_loop, id, session_id);
@@ -1515,6 +1513,11 @@ impl AppHandler {
         }
         self.notify_session_observer();
         let _ = entry.event_tx.send(WindowEvent::Resized { geometry });
+        // Before the visible report, a new geometry is not shown at the old
+        // one (`FirstPresentHold`).
+        if let Some(entry) = self.windows.get_mut(id) {
+            entry.first_present.note_geometry(geometry);
+        }
     }
 
     fn handle_scale_factor_changed(
@@ -1574,6 +1577,12 @@ impl AppHandler {
             note_display_changed(entry);
         }
         send_frame_interval_if_changed(entry);
+        // Before the visible report, a new scale is not shown at the old one.
+        if let Some(id) = self.windows.get_by_winit_id(winit_id)
+            && let Some(entry) = self.windows.get_mut(id)
+        {
+            entry.first_present.note_geometry(geometry);
+        }
     }
 
     fn handle_redraw_requested(&self, id: WindowId) {
@@ -1599,13 +1608,7 @@ impl AppHandler {
             if !occluded && let Some(timings) = &entry.timings {
                 timings.note_visible(std::time::Instant::now());
             }
-            if !occluded && let Some(first_present) = entry.first_present.take() {
-                if std::mem::take(&mut entry.geometry_while_held) {
-                    first_present.window_visible_after_geometry();
-                } else {
-                    first_present.window_visible();
-                }
-            }
+            entry.first_present.note_occluded(occluded);
             let _ = entry.event_tx.send(WindowEvent::Occluded { occluded });
         }
     }

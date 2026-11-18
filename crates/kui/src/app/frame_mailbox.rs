@@ -250,11 +250,22 @@ impl FrameMailbox {
     }
 
     /// Block until a publication newer than the stale frame `stale` is
-    /// pending. `false` on shutdown: present nothing more.
+    /// pending, for at most [`HELD_REPORT_BACKSTOP`]: past it the stale
+    /// frame is presented, so a window whose report never reached its task
+    /// is not left blank. `false` on shutdown: present nothing more.
     pub fn wait_past_stale(&self, stale: u64) -> bool {
+        let by = Instant::now() + HELD_REPORT_BACKSTOP;
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
         while !inner.shutdown && inner.slot.as_ref().map(|frame| frame.frame_id) == Some(stale) {
-            inner = self.available.wait(inner).expect("frame mailbox poisoned");
+            let now = Instant::now();
+            if now >= by {
+                break;
+            }
+            inner = self
+                .available
+                .wait_timeout(inner, by - now)
+                .expect("frame mailbox poisoned")
+                .0;
         }
         !inner.shutdown
     }
