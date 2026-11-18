@@ -1978,7 +1978,6 @@ name = "kui-types"
 version = "0.32.1"
 dependencies = [
  "smallvec",
- "wgpu",
 ]
 
 [[package]]

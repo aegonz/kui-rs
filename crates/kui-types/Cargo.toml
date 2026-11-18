@@ -13,10 +13,5 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-# `Color::to_wgpu`. Only `kui` turns it on; nothing else here names wgpu.
-wgpu = ["dep:wgpu"]
-
 [dependencies]
 smallvec.workspace = true
-wgpu = { workspace = true, optional = true }

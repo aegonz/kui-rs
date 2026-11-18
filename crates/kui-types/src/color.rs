@@ -325,21 +325,6 @@ impl Color {
             a: (out_a * 255.0) as u8,
         }
     }
-
-    /// Convert to wgpu-compatible color (linear RGB, premultiplied alpha).
-    ///
-    /// Behind the `wgpu` feature, which `kui` turns on.
-    #[cfg(feature = "wgpu")]
-    #[inline]
-    pub fn to_wgpu(self) -> wgpu::Color {
-        let [r, g, b, a] = self.to_f32();
-        wgpu::Color {
-            r: r as f64,
-            g: g as f64,
-            b: b as f64,
-            a: a as f64,
-        }
-    }
 }
 
 /// sRGB electro-optical transfer (gamma-encoded `[0,1]` → linear `[0,1]`).
