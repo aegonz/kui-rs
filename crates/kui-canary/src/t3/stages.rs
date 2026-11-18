@@ -41,6 +41,11 @@
 //! carries input it did not answer, so it is reported apart, with its
 //! total only (`carried_input`).
 //!
+//! The labels are not yet proved in a window: the planted-delay runs that
+//! check each stage holds what its name says (`--plant`, in
+//! `docs/perf/v2-v0-canary-slim.md`) wait for the owner's go-ahead. Until
+//! they pass, read a stage as the span between the stamps above.
+//!
 //! What the stages hold:
 //! - the event to its receipt: AppKit's dispatch delay, and a main thread
 //!   that held the event; not captured when every input was injected;
