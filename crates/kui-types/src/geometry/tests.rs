@@ -368,7 +368,7 @@ mod rect_tests {
     #[test]
     fn test_check_local_bounds_valid() {
         let container_size = Size::new(100.0, 100.0);
-        let _guard = crate::layout::install_overflow_sink();
+        let _guard = crate::install_overflow_sink();
 
         // These should record no overflow events.
         let valid_bounds = [
@@ -381,7 +381,7 @@ mod rect_tests {
         for bounds in &valid_bounds {
             bounds.check_local_bounds(container_size, "test");
         }
-        let events = crate::layout::drain_layout_overflows();
+        let events = crate::drain_layout_overflows();
         assert!(
             events.is_empty(),
             "expected no overflow events for valid local bounds, got: {events:?}",
@@ -391,13 +391,13 @@ mod rect_tests {
     #[test]
     #[cfg(debug_assertions)]
     fn test_check_local_bounds_reports_overflow_x() {
-        let _guard = crate::layout::install_overflow_sink();
+        let _guard = crate::install_overflow_sink();
         let container_size = Size::new(100.0, 100.0);
         // 500 >> 100 * 2 → overflow report, not panic.
         let overflow = Rect::from_xywh(500.0, 0.0, 50.0, 50.0);
         overflow.check_local_bounds(container_size, "test");
 
-        let events = crate::layout::drain_layout_overflows();
+        let events = crate::drain_layout_overflows();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].container_type, "test");
         assert!((events[0].local_origin.x - 500.0).abs() < 0.01);
@@ -406,12 +406,12 @@ mod rect_tests {
     #[test]
     #[cfg(debug_assertions)]
     fn test_check_local_bounds_reports_overflow_y() {
-        let _guard = crate::layout::install_overflow_sink();
+        let _guard = crate::install_overflow_sink();
         let container_size = Size::new(100.0, 100.0);
         let overflow = Rect::from_xywh(0.0, 800.0, 50.0, 50.0);
         overflow.check_local_bounds(container_size, "test");
 
-        let events = crate::layout::drain_layout_overflows();
+        let events = crate::drain_layout_overflows();
         assert_eq!(events.len(), 1);
         assert!((events[0].local_origin.y - 800.0).abs() < 0.01);
     }

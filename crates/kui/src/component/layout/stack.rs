@@ -40,7 +40,7 @@ pub enum StackOverflowBehavior {
     ///
     /// This is the historical kui behavior and remains the default.
     /// Overflow is reported via the
-    /// [`crate::layout::overflow_sink`] sink and surfaces in
+    /// [`kui_types::overflow_sink`] sink and surfaces in
     /// `tracing::warn!` logs.
     #[default]
     Visible,

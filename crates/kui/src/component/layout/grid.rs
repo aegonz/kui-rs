@@ -35,7 +35,7 @@
 //! # Overflow
 //!
 //! If the resolved track total exceeds the grid's available size, the
-//! excess is reported via the [`crate::layout::overflow_sink`] sink (same
+//! excess is reported via the [`kui_types::overflow_sink`] sink (same
 //! channel that Stack uses for `StackOverflowBehavior::Visible`). The grid
 //! itself does not panic and does not clip.
 //!

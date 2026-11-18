@@ -562,7 +562,7 @@ impl Rect {
     }
 
     /// Check that bounds are LOCAL (relative to parent), reporting overflow
-    /// via the structured [`crate::layout::overflow_sink`] sink rather than
+    /// via the structured [`crate::overflow_sink`] sink rather than
     /// panicking.
     ///
     /// Two distinct conditions are evaluated:
@@ -573,7 +573,7 @@ impl Rect {
     ///    uninitialised value) has leaked into a local-bounds slot.
     /// 2. **Suspicious overflow** — if `|origin|` exceeds
     ///    `max(2 × container_dim, 100)` on either axis, a
-    ///    [`LayoutOverflowEvent`](crate::layout::LayoutOverflowEvent) is
+    ///    [`LayoutOverflowEvent`](crate::LayoutOverflowEvent) is
     ///    recorded on the optional thread-local sink and a `tracing::warn!`
     ///    is emitted. This is a *report*, not an error — small viewports
     ///    with natural-width children legitimately produce this shape, and
@@ -611,9 +611,9 @@ impl Rect {
         let x_threshold = (container_size.width * 2.0).max(100.0);
         let y_threshold = (container_size.height * 2.0).max(100.0);
         if self.origin.x.abs() > x_threshold || self.origin.y.abs() > y_threshold {
-            crate::layout::overflow_sink::record_overflow(crate::layout::LayoutOverflowEvent {
+            crate::overflow_sink::record_overflow(crate::LayoutOverflowEvent {
                 container_type: context,
-                container_origin: crate::layout::Point::ZERO,
+                container_origin: crate::Point::ZERO,
                 container_size,
                 local_origin: self.origin,
                 child_size: self.size,
