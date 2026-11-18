@@ -763,6 +763,79 @@ mod tests {
         assert_eq!(damage.rect(), Some(Rect::from_xywh(0.0, 0.0, 10.0, 10.0)));
     }
 
+    /// A frame whose renderer deferred fitting work leaves its region in
+    /// the damage, so the re-armed frame, though its recording is
+    /// unchanged, checks `Changed` and renders: the check before the
+    /// acquire never skips deferred work. Once nothing is deferred, the
+    /// next unchanged frame checks `Identical` and acquires nothing.
+    #[test]
+    fn an_unchanged_frame_after_a_fitting_deferral_checks_changed() {
+        let size = Size::new(100.0, 80.0);
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+        let mut check = |damage: &mut DamageRegion| {
+            let (primitives, ids) = rect_frame(Color::RED);
+            check_frame_damage(
+                damage,
+                &mut layer_damage,
+                &mut primitive_damage,
+                size,
+                RecordedPrimitives::new(&primitives, &ids),
+            )
+        };
+        let region = Rect::from_xywh(40.0, 20.0, 30.0, 30.0);
+        let mut pending = PendingDeferrals::default();
+        assert_eq!(check(&mut damage), CompositeCheck::Changed, "frame 1");
+        pending.rendered(deferred(region, false));
+        assert!(pending.presented(&mut damage, SurfaceFrameStatus::Submitted));
+        assert_eq!(pending.take().fitting(), 1);
+
+        assert_eq!(
+            check(&mut damage),
+            CompositeCheck::Changed,
+            "the re-armed frame"
+        );
+        assert_eq!(frame_disposition(&damage, None), FrameDisposition::Render);
+        assert_eq!(damage.rect(), Some(region));
+        pending.rendered(RenderDeferrals::default());
+        assert!(pending.presented(&mut damage, SurfaceFrameStatus::Submitted));
+
+        assert_eq!(check(&mut damage), CompositeCheck::Identical, "then idle");
+    }
+
+    /// Work that never fits leaves no region, so the next unchanged frame
+    /// is an identical composite: it acquires nothing and draws nothing.
+    #[test]
+    fn an_unchanged_frame_after_work_that_never_fits_checks_identical() {
+        let size = Size::new(100.0, 80.0);
+        let mut damage = DamageRegion::new();
+        damage.mark_full_with_reason(size, FullDamageReason::InitialFrame);
+        let mut layer_damage = LayerTreeDiffer::new();
+        let mut primitive_damage = PrimitiveDamageTracker::new();
+        let mut check = |damage: &mut DamageRegion| {
+            let (primitives, ids) = rect_frame(Color::RED);
+            check_frame_damage(
+                damage,
+                &mut layer_damage,
+                &mut primitive_damage,
+                size,
+                RecordedPrimitives::new(&primitives, &ids),
+            )
+        };
+        let mut pending = PendingDeferrals::default();
+        assert_eq!(check(&mut damage), CompositeCheck::Changed, "frame 1");
+        pending.rendered(deferred(Rect::from_xywh(40.0, 20.0, 30.0, 30.0), true));
+        assert!(pending.presented(&mut damage, SurfaceFrameStatus::Submitted));
+        assert_eq!(pending.take().never_fits(), 1);
+        assert_eq!(check(&mut damage), CompositeCheck::Identical);
+        assert_eq!(
+            frame_disposition(&damage, None),
+            FrameDisposition::Skip(SlotOutcome::IdenticalComposite)
+        );
+    }
+
     /// Build one frame's recorded stream for the D1 scenario: a single
     /// boundary slice owning `primitives[0]` plus a tail primitive at
     /// index 1, and a layer tree whose only leaf is the boundary's
