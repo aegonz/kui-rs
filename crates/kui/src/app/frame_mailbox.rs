@@ -694,6 +694,24 @@ mod tests {
     }
 
     #[test]
+    fn a_held_first_present_waits_until_released_and_only_then() {
+        let mailbox = Arc::new(FrameMailbox::with_first_present_held(true));
+        assert!(!mailbox.is_shown());
+        let waiter = {
+            let mailbox = Arc::clone(&mailbox);
+            std::thread::spawn(move || mailbox.wait_until_shown())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!waiter.is_finished(), "nothing released it yet");
+        mailbox.release_first_present();
+        waiter.join().expect("the wait returns on release");
+        assert!(mailbox.is_shown());
+        mailbox.wait_until_shown();
+        assert_eq!(mailbox.shown_waits(), 2);
+        assert!(FrameMailbox::new().is_shown(), "not held by default");
+    }
+
+    #[test]
     fn publish_overwrite_folds_a_displaced_background_change_newest_first() {
         use crate::style::Color;
         let mailbox = FrameMailbox::new();

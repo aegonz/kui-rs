@@ -489,13 +489,7 @@ impl AppHandler {
         // is shown while it does. Its render thread takes the drawable only
         // when the system reports the window visible (`handle_occluded`).
         self.spawn_window_task(task, id);
-        window.set_visible(true);
-        #[cfg(feature = "metrics")]
-        crate::metrics::startup::StartupTimeline::global()
-            .stamp(crate::metrics::startup::StartupStage::WindowShown);
-        if options.focus_on_open {
-            Self::focus_window_with_attention(window.as_ref());
-        }
+        Self::show_window(window.as_ref(), options.focus_on_open);
 
         let _ = self
             .channels
@@ -1539,6 +1533,17 @@ impl AppHandler {
     /// A visible report first lets a new window's render thread present the
     /// frame its UI thread already built, here on the main thread, so the
     /// present does not wait for the UI thread to take the event.
+    /// Show a new window, focusing it when asked.
+    fn show_window(window: &Window, focus: bool) {
+        window.set_visible(true);
+        #[cfg(feature = "metrics")]
+        crate::metrics::startup::StartupTimeline::global()
+            .stamp(crate::metrics::startup::StartupStage::WindowShown);
+        if focus {
+            Self::focus_window_with_attention(window);
+        }
+    }
+
     fn handle_occluded(&self, id: WindowId, occluded: bool) {
         #[cfg(feature = "metrics")]
         if !occluded {
