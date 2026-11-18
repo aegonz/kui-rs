@@ -536,9 +536,13 @@ impl FrameStep {
         record_frame_phase_metrics(phase_stamps, alloc_snapshot_start);
         // Frame marker for the optional Puffin CPU profiler.
         profiling::finish_frame!();
+        let ui = after_publish.saturating_duration_since(now);
+        // The record keeps the u the estimator takes from this outcome.
+        #[cfg(feature = "metrics")]
+        self.timings.note_latch_ui(self.frame_id, ui);
         StepOutcome::Published {
             frame_id: self.frame_id,
-            ui: after_publish.saturating_duration_since(now),
+            ui,
         }
     }
 
@@ -1514,6 +1518,53 @@ mod tests {
         assert_eq!(painted, FrameClass::PAINT, "a Paint request repaints only");
         assert!(painted.is_paint_only());
         assert_ne!(mounted, painted);
+    }
+
+    /// A record keeps the u the step hands the estimator: the step's clock
+    /// sample to the loop clock's reading after the publish returned.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_record_keeps_the_latch_ui_cost_the_step_returns() {
+        use kui_frame::{Decision, ManualClock, TickArrival};
+
+        use super::super::wake::WakeSlot;
+        use super::super::window_task::window_scheduler;
+
+        const PERIOD: Duration = Duration::from_nanos(8_333_333);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let container = ViewContainer::new(
+            Box::new(|| Box::new(crate::component::Empty) as Box<dyn crate::component::AnyView>),
+            runtime.handle().clone(),
+            WakeSlot::new(),
+        );
+        let start = Instant::now();
+        let clock = Arc::new(ManualClock::new(start));
+        let mut step = FrameStep::headless(
+            container,
+            Size::new(200.0, 100.0),
+            PERIOD,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let mut scheduler = window_scheduler(PERIOD, TickArrival::Punctual);
+        let Decision::Produce(first) = scheduler.step(start) else {
+            panic!("the window's scheduler asks for the first frame");
+        };
+        // The loop clock reads 700 µs past the step's sample after the
+        // publish.
+        clock.set(start + Duration::from_micros(700));
+        let StepOutcome::Published { frame_id, ui } = step.run(&first, start) else {
+            panic!("the first frame publishes");
+        };
+        assert_eq!(ui, Duration::from_micros(700));
+        let mut records = Vec::new();
+        step.timings.ring().latest(1, &mut records);
+        let record = records.last().expect("a committed record");
+        assert_eq!(
+            (record.frame_id, record.latch_ui_ns),
+            (frame_id, Some(700_000))
+        );
     }
 
     /// The step builds accessibility after it records and publishes the
