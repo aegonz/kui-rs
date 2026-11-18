@@ -31,6 +31,7 @@
 //! and wakes any parked consumer so its loop can exit.
 
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use wgpu::PresentMode;
 
@@ -117,6 +118,17 @@ pub struct FrameMailbox {
     /// frame. Separate lock from `inner`: recycling must never contend
     /// with the publish/wait hot path.
     shell_pool: Mutex<Vec<FrameSnapshot>>,
+}
+
+/// What [`FrameMailbox::wait_for_publication_within`] woke for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    /// A frame is pending.
+    Pending,
+    /// The timeout passed with nothing pending.
+    TimedOut,
+    /// Shutdown was requested and nothing is pending.
+    Shutdown,
 }
 
 impl FrameMailbox {
@@ -253,7 +265,18 @@ impl FrameMailbox {
     /// Returns `false` once shutdown is requested and the slot is empty; a
     /// frame published before shutdown is still reported first. The
     /// consumer parks here with zero CPU between frames.
+    #[cfg_attr(all(feature = "metrics", not(test)), allow(dead_code))]
     pub fn wait_for_publication(&self) -> bool {
+        self.wait_for_publication_within(None) == Publication::Pending
+    }
+
+    /// [`Self::wait_for_publication`], giving up after `timeout` when one is
+    /// given: [`Publication::TimedOut`] when it passed with the slot empty
+    /// and no shutdown. `None` waits as long as it takes. A pending frame,
+    /// then shutdown, is checked first, so a timeout never hides either.
+    /// Only a timed wait reads the clock, once.
+    pub fn wait_for_publication_within(&self, timeout: Option<Duration>) -> Publication {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
         loop {
             if let Some(frame_id) = inner.slot.as_ref().map(|pending| pending.frame_id) {
@@ -263,12 +286,23 @@ impl FrameMailbox {
                 }
                 #[cfg(not(feature = "metrics"))]
                 let _ = frame_id;
-                return true;
+                return Publication::Pending;
             }
             if inner.shutdown {
-                return false;
+                return Publication::Shutdown;
             }
-            inner = self.available.wait(inner).expect("frame mailbox poisoned");
+            inner = match deadline {
+                None => self.available.wait(inner).expect("frame mailbox poisoned"),
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return Publication::TimedOut;
+                    };
+                    self.available
+                        .wait_timeout(inner, left)
+                        .expect("frame mailbox poisoned")
+                        .0
+                }
+            };
         }
     }
 
@@ -897,6 +931,28 @@ mod tests {
             "waiting does not consume the publication"
         );
         assert_eq!(mailbox.take_latest().map(|s| s.frame_id), Some(3));
+    }
+
+    #[test]
+    fn a_timed_wait_times_out_with_nothing_pending() {
+        let mailbox = FrameMailbox::new();
+        assert_eq!(
+            mailbox.wait_for_publication_within(Some(Duration::from_millis(5))),
+            Publication::TimedOut
+        );
+        publish(&mailbox, snapshot(1));
+        assert_eq!(
+            mailbox.wait_for_publication_within(Some(Duration::ZERO)),
+            Publication::Pending,
+            "a pending frame is reported before the timeout is checked"
+        );
+        mailbox.take_latest();
+        mailbox.shutdown();
+        assert_eq!(
+            mailbox.wait_for_publication_within(Some(Duration::ZERO)),
+            Publication::Shutdown,
+            "shutdown is reported before the timeout is checked"
+        );
     }
 
     #[test]
