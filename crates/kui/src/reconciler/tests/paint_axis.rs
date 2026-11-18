@@ -376,3 +376,42 @@ fn full_clear_still_reaches_unaggregated_flags() {
         "full clear over unaggregated flags",
     );
 }
+
+// The debug check after a scoped clear covers both paint flags. A
+// `descendant_needs_paint` aggregate the descent never reached is as stale
+// as a leftover `needs_paint`: the next scoped clear would follow it into a
+// clean subtree, and a repaint boundary above it would miss its cache.
+#[cfg(debug_assertions)]
+#[test]
+fn the_scoped_clear_check_accepts_a_clean_tree() {
+    let env = Environment::new();
+    let FanTree {
+        mut reconciler,
+        leaf_ids,
+    } = warmed_fan_tree(&env);
+    reconciler.apply_paint_only(&set_of(leaf_ids[3][3]));
+    reconciler.clear_paint_flags_scoped();
+    reconciler.assert_no_paint_flag_left();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "child path [2, 2] still has descendant_needs_paint")]
+fn the_scoped_clear_check_catches_a_leftover_descendant_aggregate() {
+    let env = Environment::new();
+    let FanTree { mut reconciler, .. } = warmed_fan_tree(&env);
+
+    // Plant a bare aggregate deep in the tree, with nothing above it: the
+    // scoped descent never reaches it.
+    {
+        let root = reconciler.root_mut().unwrap();
+        let mid = &mut root.children_mut()[2];
+        let leaf = &mut mid.children_mut()[2];
+        leaf.dirty_flags_mut()
+            .unwrap()
+            .set_descendant_needs_paint(true);
+    }
+
+    reconciler.clear_paint_flags_scoped();
+    reconciler.assert_no_paint_flag_left();
+}

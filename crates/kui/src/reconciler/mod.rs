@@ -761,35 +761,57 @@ impl Reconciler {
         }
     }
 
-    /// Panic if any element still has `needs_paint` set: the debug check run
-    /// after [`Self::clear_paint_flags_scoped`]. A flag left set came from a
+    /// Panic if any element still has a paint flag set (`needs_paint` or
+    /// `descendant_needs_paint`): the debug check run after
+    /// [`Self::clear_paint_flags_scoped`]. A flag left set came from a
     /// channel that set it without the ancestor aggregate and without
     /// disqualifying the scoped walk; the full walk would have cleared it.
-    /// Walks the whole tree, so it runs only in debug builds.
+    /// A leftover aggregate is as wrong as a leftover `needs_paint`: the
+    /// next scoped clear would descend into a clean subtree and a repaint
+    /// boundary above it would miss its cache. Walks the whole tree, so it
+    /// runs only in debug builds; the child path is built only on failure.
     #[cfg(debug_assertions)]
     pub(crate) fn assert_no_paint_flag_left(&mut self) {
         // Mirrors the full clear's walk: an element whose flags it can
         // reach (`dirty_flags_mut`) and the children it descends into.
-        fn walk(element: &mut dyn AnyElement, path: &mut Vec<usize>) {
+        // Returns the first flagged element's id and flags, with its child
+        // path collected in reverse while the recursion unwinds.
+        fn find(
+            element: &mut dyn AnyElement,
+        ) -> Option<(ElementId, crate::component::DirtyFlags, Vec<usize>)> {
             let id = element.element_id();
-            if element
+            if let Some(flags) = element
                 .dirty_flags_mut()
-                .is_some_and(|flags| flags.needs_paint())
+                .filter(|flags| flags.any_paint_dirty())
             {
-                panic!(
-                    "element {id:?} at child path {path:?} still needs paint after the scoped \
-                     paint-flag clear: its flag was set without the descendant_needs_paint \
-                     aggregate on its ancestors, and nothing disqualified the scoped clear",
-                );
+                return Some((id, *flags, Vec::new()));
             }
-            for (index, child) in element.children_mut().iter_mut().enumerate() {
-                path.push(index);
-                walk(child.as_mut(), path);
-                path.pop();
-            }
+            element
+                .children_mut()
+                .iter_mut()
+                .enumerate()
+                .find_map(|(index, child)| {
+                    find(child.as_mut()).map(|(id, flags, mut path)| {
+                        path.push(index);
+                        (id, flags, path)
+                    })
+                })
         }
-        if let Some(root) = self.root_mut() {
-            walk(root, &mut Vec::new());
+        let Some(root) = self.root_mut() else {
+            return;
+        };
+        if let Some((id, flags, mut path)) = find(root) {
+            path.reverse();
+            let flag = if flags.needs_paint() {
+                "needs_paint"
+            } else {
+                "descendant_needs_paint"
+            };
+            panic!(
+                "element {id:?} at child path {path:?} still has {flag} after the scoped \
+                 paint-flag clear: its flag was set without the descendant_needs_paint \
+                 aggregate on its ancestors, and nothing disqualified the scoped clear",
+            );
         }
     }
 
