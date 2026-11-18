@@ -190,10 +190,10 @@ mod tests {
         assert!(large.thread_cycles > 0 && large.process_cycles > 0);
     }
 
-    /// How far two single readings of the same work may drift apart. The
-    /// counts include kernel-mode instructions (a preemption or an interrupt
-    /// taken on the thread adds some), and tests run in parallel here, on a
-    /// loaded host.
+    /// How far the lowest of several readings of the same work may drift
+    /// between two conditions. The counts include kernel-mode instructions (a
+    /// preemption or an interrupt taken on the thread adds some), and tests
+    /// run in parallel here, on a loaded host.
     const REPEAT_TOLERANCE: f64 = 0.01;
 
     /// How close to the lowest reading a clean run of the same work lands.
@@ -224,6 +224,10 @@ mod tests {
         );
     }
 
+    /// While another thread spins, the measured thread's lowest count over
+    /// seven readings matches its lowest count alone, and the process scope
+    /// does count the other thread's work. Noise only adds, so the lowest of
+    /// several readings is compared, never a single reading.
     #[test]
     fn the_thread_scope_leaves_out_another_threads_work() {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -235,14 +239,32 @@ mod tests {
                 }
             })
         };
-        // Let the worker start before the interval.
+        // Let the worker start before the intervals.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let reading = instructions_for(5_000_000);
+        let beside: Vec<CpuReading> = (0..7).map(|_| instructions_for(5_000_000)).collect();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         worker.join().unwrap();
-        let alone = instructions_for(5_000_000).thread_instructions;
-        let drift = reading.thread_instructions.abs_diff(alone) as f64 / alone as f64;
-        assert!(drift < REPEAT_TOLERANCE, "{reading:?} against {alone}");
+        let alone: Vec<u64> = (0..7)
+            .map(|_| instructions_for(5_000_000).thread_instructions)
+            .collect();
+        let lowest_beside = beside.iter().map(|r| r.thread_instructions).min().unwrap();
+        let lowest_alone = *alone.iter().min().unwrap();
+        let drift = lowest_beside.abs_diff(lowest_alone) as f64 / lowest_alone as f64;
+        assert!(
+            drift < REPEAT_TOLERANCE,
+            "lowest {lowest_beside} beside the worker against {lowest_alone} alone; \
+             beside: {beside:?}; alone: {alone:?}"
+        );
+        // The worker ran in at least one interval, and the process scope saw it.
+        let most_other = beside
+            .iter()
+            .map(|r| r.process_instructions - r.thread_instructions)
+            .max()
+            .unwrap();
+        assert!(
+            most_other >= 1_000_000,
+            "the process scope never counted the worker: {beside:?}"
+        );
     }
 
     #[test]
