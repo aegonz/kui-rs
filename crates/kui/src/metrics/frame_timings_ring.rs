@@ -3,7 +3,8 @@
 //! One record per published frame, committed by whichever thread owns the
 //! frame's terminal outcome: the render loop, or `RenderThread::publish` for
 //! latest-wins overwrites. Storage is allocated once in [`FrameTimingsRing::new`];
-//! `commit`, `amend_gpu`, `amend_gpu_cost` and `amend_presented` never
+//! `commit`, `commit_amending_gpu_costs`, `amend_gpu`, `amend_gpu_costs` and
+//! `amend_presented` never
 //! allocate, and readers reserve their output before taking the lock.
 //!
 //! Records sit in commit order, which is not `frame_id` order:
@@ -45,11 +46,33 @@ struct RingState {
     committed: u64,
 }
 
+/// Set each `(frame id, GPU cost in ns)` on its record; the misses.
+fn amend_gpu_costs(state: &mut RingState, capacity: u64, gpu_costs: &[(u64, u64)]) -> u32 {
+    let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
+    let mut missed = 0;
+    for &(frame_id, gpu_cost_ns) in gpu_costs {
+        let found = (1..=scan).find(|back| {
+            state.records[((state.committed - back) % capacity) as usize].frame_id == frame_id
+        });
+        match found {
+            Some(back) => {
+                let index = ((state.committed - back) % capacity) as usize;
+                state.records[index].gpu_cost_ns = Some(gpu_cost_ns);
+            }
+            None => missed += 1,
+        }
+    }
+    missed
+}
+
 /// Allocation-free ring of the most recent [`FrameTimings`] records.
 pub struct FrameTimingsRing {
     /// Fixed at construction, so it is read without taking the lock.
     capacity: usize,
     state: Mutex<RingState>,
+    /// Lock acquisitions (tests).
+    #[cfg(test)]
+    locks: std::sync::atomic::AtomicU64,
 }
 
 impl FrameTimingsRing {
@@ -66,7 +89,23 @@ impl FrameTimingsRing {
                 records: vec![FrameTimings::default(); capacity].into_boxed_slice(),
                 committed: 0,
             }),
+            #[cfg(test)]
+            locks: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Take the ring's lock, counting it in tests.
+    fn lock(&self) -> parking_lot::MutexGuard<'_, RingState> {
+        #[cfg(test)]
+        self.locks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.state.lock()
+    }
+
+    /// How many times the ring's lock was taken (tests).
+    #[cfg(test)]
+    pub(crate) fn locks(&self) -> u64 {
+        self.locks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Records the ring holds before wrapping. Does not take the lock.
@@ -76,13 +115,13 @@ impl FrameTimingsRing {
 
     /// Records committed since construction, including overwritten ones.
     pub fn total_committed(&self) -> u64 {
-        self.state.lock().committed
+        self.lock().committed
     }
 
     /// Append `record`, overwriting the oldest one when full.
     pub fn commit(&self, record: FrameTimings) {
         let capacity = self.capacity as u64;
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let index = (state.committed % capacity) as usize;
         state.records[index] = record;
         state.committed += 1;
@@ -92,7 +131,7 @@ impl FrameTimingsRing {
     /// [`GPU_AMEND_SCAN`] records back. Returns whether a record matched.
     pub fn amend_gpu(&self, frame_id: u64, gpu: GpuFrameTiming) -> bool {
         let capacity = self.capacity as u64;
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
         for back in 1..=scan {
             let index = ((state.committed - back) % capacity) as usize;
@@ -104,24 +143,30 @@ impl FrameTimingsRing {
         false
     }
 
-    /// Set the GPU cost of the newest record with `frame_id`, in ns,
-    /// searching at most [`GPU_AMEND_SCAN`] records back, as
-    /// [`Self::amend_gpu`] does. Returns whether a record matched.
-    ///
-    /// The cost arrives with a later frame's present, one to four frames
-    /// after the record was committed; until then a reader sees `None`.
-    pub fn amend_gpu_cost(&self, frame_id: u64, gpu_cost_ns: u64) -> bool {
+    /// Append `record`, and under the same lock set each `(frame id, GPU
+    /// cost in ns)` of `gpu_costs` on its own earlier record, as
+    /// [`Self::amend_gpu_costs`] does. Returns how many costs found no
+    /// record.
+    pub fn commit_amending_gpu_costs(&self, record: FrameTimings, gpu_costs: &[(u64, u64)]) -> u32 {
         let capacity = self.capacity as u64;
-        let mut state = self.state.lock();
-        let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
-        for back in 1..=scan {
-            let index = ((state.committed - back) % capacity) as usize;
-            if state.records[index].frame_id == frame_id {
-                state.records[index].gpu_cost_ns = Some(gpu_cost_ns);
-                return true;
-            }
-        }
-        false
+        let mut state = self.lock();
+        let index = (state.committed % capacity) as usize;
+        state.records[index] = record;
+        state.committed += 1;
+        amend_gpu_costs(&mut state, capacity, gpu_costs)
+    }
+
+    /// Set each `(frame id, GPU cost in ns)` of `gpu_costs` on the newest
+    /// record with that id, searching at most [`GPU_AMEND_SCAN`] records
+    /// back, as [`Self::amend_gpu`] does, under one lock. Returns how many
+    /// found no record.
+    ///
+    /// A cost arrives with a later frame's present, one to four frames
+    /// after the record was committed; until then a reader sees `None`.
+    pub fn amend_gpu_costs(&self, gpu_costs: &[(u64, u64)]) -> u32 {
+        let capacity = self.capacity as u64;
+        let mut state = self.lock();
+        amend_gpu_costs(&mut state, capacity, gpu_costs)
     }
 
     /// Apply a drawable's presented `reading` to the newest record with
@@ -134,7 +179,7 @@ impl FrameTimingsRing {
     /// sees that bound, under `PresentCallLowerBound`.
     pub fn amend_presented(&self, frame_id: u64, reading: DrawableReading) -> Option<FrameTimings> {
         let capacity = self.capacity as u64;
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
         for back in 1..=scan {
             let index = ((state.committed - back) % capacity) as usize;
@@ -171,7 +216,7 @@ impl FrameTimingsRing {
         let capacity = self.capacity as u64;
         let hold_back = hold_back.min(capacity);
         out.reserve(self.capacity - hold_back as usize);
-        let state = self.state.lock();
+        let state = self.lock();
         let oldest = state.committed.saturating_sub(capacity);
         let end = state.committed.saturating_sub(hold_back);
         let start = cursor.max(oldest);
@@ -192,7 +237,7 @@ impl FrameTimingsRing {
     pub fn latest(&self, max: usize, out: &mut Vec<FrameTimings>) {
         let capacity = self.capacity as u64;
         out.reserve(max.min(self.capacity));
-        let state = self.state.lock();
+        let state = self.lock();
         let take = state.committed.min(capacity).min(max as u64);
         for sequence in state.committed - take..state.committed {
             out.push(state.records[(sequence % capacity) as usize]);
@@ -526,16 +571,18 @@ mod tests {
     }
 
     #[test]
-    fn amend_gpu_cost_sets_the_matching_record_and_misses_an_old_one() {
+    fn a_commit_sets_earlier_records_gpu_costs_and_counts_an_old_one() {
         let ring = FrameTimingsRing::new(64);
-        for frame_id in 0..40 {
+        for frame_id in 0..39 {
             ring.commit(record(frame_id));
         }
-        assert!(ring.amend_gpu_cost(37, 900_000));
-        assert!(
-            !ring.amend_gpu_cost(3, 900_000),
+        assert_eq!(
+            ring.commit_amending_gpu_costs(record(39), &[(37, 900_000), (3, 900_000)]),
+            1,
             "frame 3 is older than the scan"
         );
+        assert_eq!(ring.amend_gpu_costs(&[(38, 800_000)]), 0);
+        assert_eq!(ring.total_committed(), 40);
         let mut records = Vec::new();
         ring.latest(4, &mut records);
         let costs: Vec<(u64, Option<u64>)> = records
@@ -544,7 +591,12 @@ mod tests {
             .collect();
         assert_eq!(
             costs,
-            [(36, None), (37, Some(900_000)), (38, None), (39, None)]
+            [
+                (36, None),
+                (37, Some(900_000)),
+                (38, Some(800_000)),
+                (39, None)
+            ]
         );
     }
 
@@ -557,7 +609,8 @@ mod tests {
         }
         let _ = ring.amend_gpu(9_999, GpuFrameTiming::default());
         let _ = ring.amend_presented(9_998, kui_frame::timings::DrawableReading::Missing);
-        let _ = ring.amend_gpu_cost(9_997, 1_200_000);
+        let _ = ring.commit_amending_gpu_costs(record(10_000), &[(9_997, 1_200_000)]);
+        let _ = ring.amend_gpu_costs(&[(9_996, 1_100_000)]);
         let delta = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             delta.is_zero(),

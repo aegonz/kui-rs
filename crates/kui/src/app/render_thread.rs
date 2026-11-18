@@ -726,12 +726,11 @@ fn render_loop_with_clock(
                 metrics.record_present_submission_failure();
             }
         }
+        // The GPU costs this present read belong to earlier frames, whose
+        // records are committed already: each lands on its own frame's,
+        // under the lock that commits this one.
         #[cfg(feature = "metrics")]
         commit_render_timings(timings, snapshot.frame_id, &mut snapshot.timings, outcome);
-        // The GPU costs this present read belong to earlier frames, whose
-        // records are committed already: each lands on its own frame's.
-        #[cfg(feature = "metrics")]
-        amend_gpu_costs(timings, outcome.gpu_completions());
         readings.note(timings, wake, &snapshot, outcome, presenter.present_mode());
         readings.settle(timings, wake, &mut presenter);
         #[cfg(feature = "gpu-timing")]
@@ -1043,23 +1042,25 @@ fn commit_render_timings(
         SurfaceFrameStatus::Submitted => SlotOutcome::Produced,
         SurfaceFrameStatus::Skipped(skipped) => skipped,
     });
-    sink.commit_frame(*record);
+    let (gpu_costs, len) = gpu_cost_pairs(outcome.gpu_completions());
+    sink.commit_frame_amending_gpu_costs(*record, &gpu_costs[..len]);
 }
 
-/// Set each completed frame's GPU cost on its own committed record, by
-/// frame id: at most one per sentinel the ring holds (four) per present,
-/// none off Metal.
+/// Each completed frame's (id, GPU cost in ns), at most one per sentinel
+/// the ring holds (four), none off Metal: a fixed array and its length.
 #[cfg(feature = "metrics")]
-fn amend_gpu_costs(timings: &RenderTimings, completed: crate::graphics::GpuCompletions) {
-    let Some(sink) = timings.sink() else {
-        return;
-    };
-    for done in completed.as_slice() {
-        sink.ring().amend_gpu_cost(
+fn gpu_cost_pairs(
+    completed: crate::graphics::GpuCompletions,
+) -> ([(u64, u64); crate::graphics::GPU_IN_FLIGHT], usize) {
+    let mut pairs = [(0, 0); crate::graphics::GPU_IN_FLIGHT];
+    let done = completed.as_slice();
+    for (pair, done) in pairs.iter_mut().zip(done) {
+        *pair = (
             done.frame_id,
             u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX),
         );
     }
+    (pairs, done.len())
 }
 
 /// Commit a latest-wins-displaced frame as `Overwritten`, and return its
@@ -2462,6 +2463,11 @@ mod tests {
             &clock,
             &collector,
             &RenderTimings::observing(Arc::clone(&timings)),
+        );
+        assert_eq!(
+            timings.ring().locks(),
+            LAST,
+            "one ring lock per present commits its record and the GPU costs its poll read"
         );
         let mut records = Vec::new();
         timings.ring().latest(LAST as usize, &mut records);

@@ -306,9 +306,9 @@ pub(crate) use compositor::update_damage_for_frame;
 pub use context::{GpuErrorCount, GraphicsContext, install_gpu_error_handlers};
 #[cfg(test)]
 pub(crate) use gpu_completion::FrameGpuCost;
-#[cfg(feature = "metrics")]
-pub(crate) use gpu_completion::GpuCompletions;
 pub use gpu_completion::GpuCostSample;
+#[cfg(feature = "metrics")]
+pub(crate) use gpu_completion::{GpuCompletions, IN_FLIGHT as GPU_IN_FLIGHT};
 pub(crate) use surface::DrawablePresented;
 pub(crate) use surface::{CLEAR_STYLE_COLOR, select_present_mode};
 pub use surface::{
