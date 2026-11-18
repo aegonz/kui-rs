@@ -888,7 +888,7 @@ impl PresentedTimes {
             }
             let (gpu_costs, len) = gpu_cost_pairs(completed);
             let missed = sink.ring().amend_gpu_costs(&gpu_costs[..len]);
-            sink.note_gpu_costs_lost(u64::from(completed.lost()) + u64::from(missed));
+            sink.note_gpu_costs_lost(u64::from(completed.lost()), u64::from(missed));
         }
         self.settle(timings, wake, presenter);
     }
@@ -1070,7 +1070,7 @@ fn commit_render_timings(
     let completed = outcome.gpu_completions();
     let (gpu_costs, len) = gpu_cost_pairs(completed);
     let missed = sink.commit_frame_amending_gpu_costs(*record, &gpu_costs[..len]);
-    sink.note_gpu_costs_lost(u64::from(completed.lost()) + u64::from(missed));
+    sink.note_gpu_costs_lost(u64::from(completed.lost()), u64::from(missed));
 }
 
 /// Each completed frame's (id, GPU cost in ns), at most one per sentinel
@@ -5486,6 +5486,11 @@ mod tests {
             frame_id: 1,
             cost: Duration::from_micros(2_500),
         });
+        // A cost measured for a frame whose record is gone.
+        harvest.push(FrameGpuCost {
+            frame_id: 999,
+            cost: Duration::from_micros(2_600),
+        });
         harvest.note_lost();
         presenter.harvest = Some(harvest);
         let (mailbox, consumed_rx, handle) = start_reading_loop(presenter, &WakeSlot::new());
@@ -5497,7 +5502,7 @@ mod tests {
         let wakes = timings.presented_timed_wakes();
         let mut records = Vec::new();
         timings.ring().latest(1, &mut records);
-        let lost = timings.gpu_costs_lost();
+        let lost = (timings.gpu_costs_unmeasured(), timings.gpu_costs_unplaced());
         mailbox.shutdown();
         handle.join().expect("render loop thread");
         assert_eq!(wakes, 1, "the one timed wake of the burst");
@@ -5509,7 +5514,11 @@ mod tests {
             [(1, Some(2_500_000))],
             "frame 1's cost, read on the timed wake"
         );
-        assert_eq!(lost, 1, "the lost cost is counted");
+        assert_eq!(
+            lost,
+            (1, 1),
+            "the unmeasured cost and the one with no record, apart"
+        );
     }
 
     /// A burst's last frame-tagged GPU cost reaches the wake slot in a
