@@ -38,8 +38,8 @@ mod stroke;
 
 pub use focus_ring::FocusRingStyle;
 pub use kui_text::{
-    FontFamily, FontStyle, FontWeight, ShapeAttrs, TextDecoration, TextOverflow, TextShaping,
-    TextStyle, font_family,
+    FontFamily, FontStyle, FontWeight, NUMERIC_FEATURES, ShapeAttrs, TextDecoration, TextOverflow,
+    TextShaping, TextStyle, font_family,
 };
 pub use kui_types::Color;
 pub(crate) use kui_types::srgb_to_linear;

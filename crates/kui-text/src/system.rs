@@ -5,13 +5,14 @@
 use std::sync::Arc;
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem as CosmicFontSystem, Metrics, Shaping, Style, Weight,
+    Attrs, Buffer, Family, Feature, FeatureTag, FontFeatures, FontSystem as CosmicFontSystem,
+    Metrics, Shaping, Style, Weight,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::match_ledger::FontMatchLedger;
 use crate::ShapedTextCache;
-use crate::style::{FontStyle, FontWeight, TextOverflow, TextShaping, TextStyle};
+use crate::style::{FontStyle, FontWeight, NUMERIC_FEATURES, TextOverflow, TextShaping, TextStyle};
 use kui_types::{Align, Align2, Rect, Size};
 
 const ELLIPSIS: &str = "...";
@@ -390,7 +391,7 @@ fn shape_buffer(
 
     let attrs = text_style_to_attrs(style);
     let shaping = match style.shape.shaping {
-        TextShaping::Advanced => Shaping::Advanced,
+        TextShaping::Advanced | TextShaping::Numeric => Shaping::Advanced,
         TextShaping::Basic => Shaping::Basic,
     };
     // GPU-17: cosmic-text panics on a line holding bidi paragraphs of
@@ -635,17 +636,35 @@ fn caret_x_for_byte_index(buffer: &Buffer, byte_index: usize) -> f32 {
 /// Convert KUI TextStyle to cosmic-text Attrs.
 ///
 /// The family name is the interned `&'static str`, so the attrs borrow
-/// nothing from `style`.
+/// nothing from `style`. Only [`TextShaping::Numeric`] carries font
+/// features: one `Vec` on a shaping miss, none on a hit.
 fn text_style_to_attrs(style: &TextStyle) -> Attrs<'static> {
     let family = match style.shape.family {
         Some(family) => Family::Name(family.name()),
         None => Family::SansSerif,
     };
 
-    Attrs::new()
+    let attrs = Attrs::new()
         .weight(font_weight_to_cosmic(style.shape.weight))
         .style(font_style_to_cosmic(style.shape.style))
-        .family(family)
+        .family(family);
+    match style.shape.shaping {
+        TextShaping::Numeric => attrs.font_features(numeric_features()),
+        TextShaping::Advanced | TextShaping::Basic => attrs,
+    }
+}
+
+/// [`NUMERIC_FEATURES`] as cosmic-text font features.
+fn numeric_features() -> FontFeatures {
+    FontFeatures {
+        features: NUMERIC_FEATURES
+            .iter()
+            .map(|(tag, value)| Feature {
+                tag: FeatureTag::new(tag),
+                value: *value,
+            })
+            .collect(),
+    }
 }
 
 /// Convert KUI FontWeight to cosmic-text Weight.
@@ -746,6 +765,53 @@ mod tests {
         // Should shape successfully (cosmic-text will fall back if unavailable).
         let buffer = system.create_buffer("Hello", &style, None);
         assert!(buffer.height() > 0.0);
+    }
+
+    #[test]
+    fn numeric_attrs_carry_the_feature_table() {
+        let attrs = text_style_to_attrs(&TextStyle::default().numeric());
+        let features: Vec<([u8; 4], u32)> = attrs
+            .font_features
+            .features
+            .iter()
+            .map(|feature| (*feature.tag.as_bytes(), feature.value))
+            .collect();
+        assert_eq!(features, NUMERIC_FEATURES);
+        assert_eq!(
+            NUMERIC_FEATURES
+                .map(|(tag, value)| (String::from_utf8_lossy(&tag).into_owned(), value)),
+            [
+                ("calt".to_owned(), 0),
+                ("liga".to_owned(), 0),
+                ("clig".to_owned(), 0),
+                ("kern".to_owned(), 0),
+                ("rand".to_owned(), 0),
+                ("tnum".to_owned(), 1),
+            ],
+            "the numeric table: contextual alternates, ligatures, kerning and random \
+             alternates off, tabular figures on"
+        );
+        assert_eq!(
+            attrs,
+            text_style_to_attrs(&TextStyle::default()).font_features(attrs.font_features.clone())
+        );
+    }
+
+    #[test]
+    fn default_and_basic_attrs_carry_no_features() {
+        for style in [
+            TextStyle::default(),
+            TextStyle::default().disable_ligatures(),
+            TextStyle::default().font_family("Inter").bold().italic(),
+        ] {
+            assert!(
+                text_style_to_attrs(&style)
+                    .font_features
+                    .features
+                    .is_empty(),
+                "{style:?}"
+            );
+        }
     }
 
     #[test]
