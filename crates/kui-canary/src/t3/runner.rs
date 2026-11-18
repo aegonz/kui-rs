@@ -35,8 +35,8 @@ use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
-    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, PresentedReadingCounts, ProfileName,
-    WindowedExtras,
+    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, LinkLatenessSection,
+    PresentedReadingCounts, ProfileName, WindowedExtras,
 };
 use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
@@ -170,6 +170,9 @@ struct DriverOutcome {
     /// The primary window's readings that joined no frame, over the
     /// interval.
     presented_readings: PresentedReadingCounts,
+    /// How late the primary window's loop took its link's ticks, over the
+    /// interval.
+    link_lateness: kui_frame::LinkLateness,
 }
 
 /// Open the script's window(s), measure, close them and report.
@@ -422,6 +425,7 @@ fn measure(
     let mut sampler = MetricsSampler::starting_at(baseline_metrics);
     let started = Instant::now();
     let presented_at_start = primary_timings.presented_counters();
+    let lateness_at_start = primary_timings.link_lateness();
     let mut reader = WindowTimingsReader::start(Arc::clone(&primary_timings), started);
     let mut secondary_reader =
         secondary_timings.map(|timings| WindowTimingsReader::start(timings, started));
@@ -451,6 +455,7 @@ fn measure(
     let display_depth = primary_timings.display_depth();
     let presented_readings =
         presented_since(presented_at_start, primary_timings.presented_counters());
+    let link_lateness = primary_timings.link_lateness().since(&lateness_at_start);
     stop.store(true, Ordering::Release);
     for worker in workers {
         let _ = worker.join();
@@ -470,7 +475,25 @@ fn measure(
         loaded_threads,
         display_depth,
         presented_readings,
+        link_lateness,
     })
+}
+
+/// The interval's link lateness as the report carries it.
+fn link_lateness_section(lateness: &kui_frame::LinkLateness) -> LinkLatenessSection {
+    let us = |value: Option<Duration>| {
+        Metric::from_option(
+            value.map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
+            NotCapturedReason::NoFramesRecorded,
+        )
+    };
+    LinkLatenessSection {
+        ticks: lateness.samples(),
+        skipped: lateness.skipped(),
+        p50_us: us(lateness.percentile(500)),
+        p99_us: us(lateness.percentile(990)),
+        max_us: us(lateness.max()),
+    }
 }
 
 /// The window's display depth, or why it is absent: off macOS the driver
@@ -1153,6 +1176,7 @@ fn build_report(
         sampler_missed_submissions: outcome.missed_submissions,
         display_depth: display_depth_metric(outcome.display_depth, exact_frames),
         presented_readings: outcome.presented_readings,
+        link_lateness: link_lateness_section(&outcome.link_lateness),
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
     let scene_readings = windows.primary.readings();
@@ -2044,6 +2068,7 @@ mod tests {
             loaded_threads: 0,
             display_depth: None,
             presented_readings: PresentedReadingCounts::default(),
+            link_lateness: kui_frame::LinkLateness::default(),
         }
     }
 
@@ -2148,6 +2173,47 @@ mod tests {
 
     /// A missing depth names its cause: no reading at all is not a driver
     /// without readings.
+    #[test]
+    fn a_run_reports_its_link_lateness_over_the_interval() {
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let mut before = kui_frame::LinkLateness::default();
+        before.record(Duration::from_millis(40));
+        let mut after = before;
+        for _ in 0..99 {
+            after.record(Duration::from_micros(120));
+        }
+        after.record(Duration::from_millis(20));
+        after.note_skipped(3);
+        let mut run = outcome(0..=u64::MAX);
+        run.link_lateness = after.since(&before);
+        let report = build_report(&config, &windows, run, &PresentSubmissionMetrics::default())
+            .expect("a valid report");
+        let Metric::Measured(extras) = &report.windowed else {
+            panic!("a T3 report carries its windowed extras");
+        };
+        assert_eq!(
+            extras.link_lateness,
+            LinkLatenessSection {
+                ticks: 100,
+                skipped: 3,
+                p50_us: Metric::Measured(150),
+                p99_us: Metric::Measured(150),
+                // The interval's stall overflowed the histogram, so its
+                // max is bounded by the window's largest, the 40 ms stall
+                // before the interval.
+                max_us: Metric::Measured(40_000),
+            },
+            "the interval's ticks only"
+        );
+        let quiet = link_lateness_section(&kui_frame::LinkLateness::default());
+        assert_eq!(quiet.ticks, 0);
+        assert_eq!(
+            quiet.p99_us,
+            Metric::NotCaptured(NotCapturedReason::NoFramesRecorded)
+        );
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn a_missing_display_depth_says_whether_any_reading_came() {

@@ -21,7 +21,7 @@ use crate::workload::WorkloadReadings;
 /// 5: `ClassSection` carries allocations per frame and `ReplicaReadings` the B scenes' workload.
 /// 6: `WindowedExtras` carries the display depth and the drawable readings that joined no frame,
 ///    and its FrameTimings sections the presented times against their targets.
-pub const CANARY_REPORT_VERSION: u32 = 6;
+pub const CANARY_REPORT_VERSION: u32 = 7;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -160,6 +160,30 @@ pub struct WindowedExtras {
     /// The primary window's drawable readings over the interval that never
     /// reached a frame record.
     pub presented_readings: PresentedReadingCounts,
+    /// How late the primary window's loop took its display link's ticks
+    /// over the interval.
+    pub link_lateness: LinkLatenessSection,
+}
+
+/// How late a window's loop took its display link's ticks over one interval.
+///
+/// From `kui::metrics::WindowTimings::link_lateness`: each tick's vsync to
+/// the loop's clock sample for the iteration that took it. Percentiles and
+/// the max read as their histogram bucket's upper edge (exact for a sample
+/// past the last edge), in µs; not captured when no tick was taken.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkLatenessSection {
+    /// Ticks the loop took.
+    pub ticks: u64,
+    /// Refreshes the running link skipped.
+    pub skipped: u64,
+    /// Median lateness.
+    pub p50_us: Metric<u64>,
+    /// 99th-percentile lateness.
+    pub p99_us: Metric<u64>,
+    /// Largest lateness, an upper bound to the bucket.
+    pub max_us: Metric<u64>,
 }
 
 /// Drawable readings that never reached a frame record
@@ -769,6 +793,11 @@ mod tests {
     #[test]
     fn presented_times_and_the_display_depth_are_report_version_6() {
         const { assert!(CANARY_REPORT_VERSION >= 6) };
+    }
+
+    #[test]
+    fn link_lateness_is_report_version_7() {
+        const { assert!(CANARY_REPORT_VERSION >= 7) };
     }
 
     #[test]
