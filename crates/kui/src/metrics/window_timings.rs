@@ -9,13 +9,13 @@
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kui_frame::timings::{
     FrameOutcome, FrameStage, FrameTimings, instant_from_stamp_ns, timing_epoch,
 };
-use kui_frame::{SlotOutcome, SlotOutcomeCounts};
+use kui_frame::{LATENESS_BUCKETS, LinkLateness, SlotOutcome, SlotOutcomeCounts};
 use parking_lot::Mutex;
 
 use super::frame_timings_ring::FrameTimingsRing;
@@ -62,6 +62,12 @@ pub struct WindowTimings {
     presented_given_up: AtomicU64,
     /// Times the render thread woke with no frame to read readings.
     presented_timed_wakes: AtomicU64,
+    /// The window task's display-link lateness summary, copied after each
+    /// step that took a tick.
+    link_lateness_buckets: [AtomicU32; LATENESS_BUCKETS],
+    link_lateness_samples: AtomicU64,
+    link_lateness_skipped: AtomicU64,
+    link_lateness_max_ns: AtomicU64,
 }
 
 /// [`WindowTimings::display_depth`]'s "no reading".
@@ -116,6 +122,10 @@ impl WindowTimings {
             presented_dropped: AtomicU64::new(0),
             presented_given_up: AtomicU64::new(0),
             presented_timed_wakes: AtomicU64::new(0),
+            link_lateness_buckets: std::array::from_fn(|_| AtomicU32::new(0)),
+            link_lateness_samples: AtomicU64::new(0),
+            link_lateness_skipped: AtomicU64::new(0),
+            link_lateness_max_ns: AtomicU64::new(0),
         }
     }
 
@@ -367,6 +377,41 @@ impl WindowTimings {
     /// frames, never while every reading is in.
     pub fn presented_timed_wakes(&self) -> u64 {
         self.presented_timed_wakes.load(Ordering::Relaxed)
+    }
+
+    /// How late the window's loop took its display link's ticks, since the
+    /// window opened ([`LinkLateness`]). Each field is read on its own, so
+    /// a read that races the window task's copy can mix one tick's counts:
+    /// a summary is exact once the window is quiet, and within a tick of it
+    /// otherwise.
+    pub fn link_lateness(&self) -> LinkLateness {
+        LinkLateness::from_parts(
+            std::array::from_fn(|bucket| {
+                self.link_lateness_buckets[bucket].load(Ordering::Relaxed)
+            }),
+            self.link_lateness_samples.load(Ordering::Relaxed),
+            self.link_lateness_skipped.load(Ordering::Relaxed),
+            self.link_lateness_max_ns.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Recorder: the window task's scheduler summary, after a step that
+    /// took a tick. One writer; relaxed stores that order nothing.
+    #[doc(hidden)]
+    pub fn note_link_lateness(&self, lateness: &LinkLateness) {
+        for (cell, &count) in self.link_lateness_buckets.iter().zip(lateness.buckets()) {
+            cell.store(count, Ordering::Relaxed);
+        }
+        self.link_lateness_samples
+            .store(lateness.samples(), Ordering::Relaxed);
+        self.link_lateness_skipped
+            .store(lateness.skipped(), Ordering::Relaxed);
+        self.link_lateness_max_ns.store(
+            lateness
+                .max()
+                .map_or(0, |max| u64::try_from(max.as_nanos()).unwrap_or(u64::MAX)),
+            Ordering::Relaxed,
+        );
     }
 
     /// Recorder: a frame's record took its drawable's reading; an exact one
@@ -711,6 +756,18 @@ mod tests {
 
         drop(newer_registration);
         assert!(window_timings(session).is_none());
+    }
+
+    #[test]
+    fn link_lateness_reads_back_the_summary_the_window_task_noted() {
+        let timings = WindowTimings::new(WindowSessionId::next(), Duration::from_micros(8_333), 16);
+        assert_eq!(timings.link_lateness(), LinkLateness::default());
+        let mut lateness = LinkLateness::default();
+        lateness.record(Duration::from_micros(120));
+        lateness.record(Duration::from_millis(30));
+        lateness.note_skipped(2);
+        timings.note_link_lateness(&lateness);
+        assert_eq!(timings.link_lateness(), lateness);
     }
 
     #[test]

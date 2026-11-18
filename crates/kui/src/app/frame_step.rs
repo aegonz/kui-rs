@@ -284,6 +284,9 @@ pub struct FrameStep {
     /// This window's FrameTimings hub, shared with the render thread.
     #[cfg(feature = "metrics")]
     timings: Arc<crate::metrics::WindowTimings>,
+    /// The link-lateness sample and skip counts last copied to `timings`.
+    #[cfg(feature = "metrics")]
+    link_lateness_seen: (u64, u64),
     /// Redraw-requesting input consumed since the last produced frame.
     #[cfg(feature = "metrics")]
     pub(super) pending_input: crate::metrics::InputSpan,
@@ -343,6 +346,8 @@ impl FrameStep {
             clock: parts.clock,
             #[cfg(feature = "metrics")]
             timings: parts.timings,
+            #[cfg(feature = "metrics")]
+            link_lateness_seen: (0, 0),
             #[cfg(feature = "metrics")]
             pending_input: crate::metrics::InputSpan::default(),
             #[cfg(feature = "devtools")]
@@ -835,6 +840,18 @@ impl FrameStep {
 }
 
 impl FrameStep {
+    /// Copy the scheduler's display-link lateness to the window's timings
+    /// after a step that took a tick or counted a skipped refresh; any
+    /// other step copies nothing.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn note_link_lateness(&mut self, lateness: &kui_frame::LinkLateness) {
+        let seen = (lateness.samples(), lateness.skipped());
+        if seen != self.link_lateness_seen {
+            self.link_lateness_seen = seen;
+            self.timings.note_link_lateness(lateness);
+        }
+    }
+
     /// Request `lane` for the next frame (it forces the frame to render).
     pub(crate) fn request(&mut self, lane: Lane) {
         self.requested.insert(lane);
