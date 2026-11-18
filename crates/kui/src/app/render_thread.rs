@@ -881,6 +881,11 @@ impl PresentedTimes {
             // A burst's last frames' GPU costs, read on the wake the
             // readings already take.
             let completed = presenter.collect_gpu_completions();
+            // The newest pair reaches the app thread here, as a build
+            // without `metrics` stores it at the next present's poll.
+            if let Some(newest) = completed.as_slice().last() {
+                wake.note_gpu_frame_cost(newest.frame_id, newest.cost);
+            }
             let (gpu_costs, len) = gpu_cost_pairs(completed);
             let missed = sink.ring().amend_gpu_costs(&gpu_costs[..len]);
             sink.note_gpu_costs_lost(u64::from(completed.lost()) + u64::from(missed));
@@ -4808,6 +4813,11 @@ mod tests {
         /// What the next collect between presents returns, once.
         #[cfg(feature = "metrics")]
         harvest: Option<crate::graphics::GpuCompletions>,
+        /// Model a sentinel per present: each finishes by the next poll,
+        /// a present's or a collect's, which yields it once.
+        gpu_sentinels: bool,
+        /// Sentinels not yet yielded.
+        gpu_pending: Vec<crate::graphics::FrameGpuCost>,
     }
 
     impl ReadingPresenter {
@@ -4832,7 +4842,14 @@ mod tests {
                 consumed_tx: None,
                 #[cfg(feature = "metrics")]
                 harvest: None,
+                gpu_sentinels: false,
+                gpu_pending: Vec::new(),
             }
+        }
+
+        /// The GPU cost the sentinel model gives frame `frame_id`.
+        fn modelled_gpu_cost(frame_id: u64) -> Duration {
+            Duration::from_micros(1_000 + frame_id)
         }
 
         /// A presenter whose loop commits to `timings`.
@@ -4886,8 +4903,27 @@ mod tests {
             if let Some(tx) = &self.consumed_tx {
                 tx.send(frame_id).expect("test receiver alive");
             }
-            SurfaceFrameOutcome::submitted_at(target - Duration::from_millis(2))
-                .with_drawable(Some(100 + frame_id))
+            let outcome = SurfaceFrameOutcome::submitted_at(target - Duration::from_millis(2))
+                .with_drawable(Some(100 + frame_id));
+            if !self.gpu_sentinels {
+                return outcome;
+            }
+            let finished = std::mem::take(&mut self.gpu_pending);
+            self.gpu_pending.push(crate::graphics::FrameGpuCost {
+                frame_id,
+                cost: Self::modelled_gpu_cost(frame_id),
+            });
+            #[cfg(not(feature = "metrics"))]
+            let outcome = outcome.with_gpu_newest(finished.last().copied());
+            #[cfg(feature = "metrics")]
+            let outcome = {
+                let mut completed = crate::graphics::GpuCompletions::EMPTY;
+                for cost in finished {
+                    completed.push(cost);
+                }
+                outcome.with_gpu_completions(completed)
+            };
+            outcome
         }
 
         fn drain_presented(
@@ -4965,7 +5001,11 @@ mod tests {
 
         #[cfg(feature = "metrics")]
         fn collect_gpu_completions(&mut self) -> crate::graphics::GpuCompletions {
-            self.harvest.take().unwrap_or_default()
+            let mut completed = self.harvest.take().unwrap_or_default();
+            for cost in self.gpu_pending.drain(..) {
+                completed.push(cost);
+            }
+            completed
         }
     }
 
@@ -5470,6 +5510,40 @@ mod tests {
             "frame 1's cost, read on the timed wake"
         );
         assert_eq!(lost, 1, "the lost cost is counted");
+    }
+
+    /// A burst's last frame-tagged GPU cost reaches the wake slot in a
+    /// build with `metrics` as in one without: there the collect on the
+    /// timed wake after the burst takes it from the next present's poll.
+    #[test]
+    fn a_bursts_last_tagged_gpu_cost_reaches_the_wake_slot_in_every_build() {
+        #[cfg(feature = "metrics")]
+        let timings = observed_timings();
+        #[cfg(feature = "metrics")]
+        let mut presenter = ReadingPresenter::new(|_| Arrival::Never, &timings);
+        #[cfg(not(feature = "metrics"))]
+        let mut presenter = ReadingPresenter::bare(|_| Arrival::Never);
+        presenter.gpu_sentinels = true;
+        let wake = WakeSlot::new();
+        let (mailbox, consumed_rx, handle) = start_reading_loop(presenter, &wake);
+        let present = |frame_id| {
+            publish(&mailbox, aimed(frame_id));
+            consumed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("render loop must consume the published frame");
+        };
+        present(1);
+        present(2);
+        // The burst's one timed wake.
+        std::thread::sleep(Duration::from_millis(300));
+        present(3);
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        assert_eq!(
+            wake.take_gpu_frame_cost(),
+            Some((2, ReadingPresenter::modelled_gpu_cost(2))),
+            "the burst's last frame, frame 2"
+        );
     }
 
     /// A capture read while the window is idle, before any shutdown, finds
