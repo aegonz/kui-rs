@@ -3939,12 +3939,14 @@ where
         (position.leading() < rows.count()).then_some(position.leading())
     }
 
+    /// The returned invalidation is the repaint: the host marks this
+    /// element and its ancestors from the event outcome, so no flag is set
+    /// here.
     fn update_hovered_row(&mut self, row: Option<TableIndex>) -> EventInvalidation {
         if self.hovered_row == row {
             return EventInvalidation::NONE;
         }
         self.hovered_row = row;
-        self.dirty.mark_paint();
         EventInvalidation::PAINT
     }
 
@@ -4185,10 +4187,12 @@ where
         if !self.interaction.has_selection_interaction() {
             self.stop_selection_autoscroll();
         }
+        // A paint-only change rides on the returned invalidation, which the
+        // host turns into the repaint and the ancestor marks. A paint mark
+        // on this element's own flags would add nothing that does: it
+        // schedules no frame and no repaint boundary above reads it.
         if invalidation.needs_layout() {
             self.dirty.mark_layout();
-        } else if invalidation.needs_paint() {
-            self.dirty.mark_paint();
         }
         invalidation
     }
