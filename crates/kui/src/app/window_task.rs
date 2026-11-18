@@ -128,19 +128,19 @@ pub struct WindowTaskConfig {
 }
 
 /// Whether a new window's task waits for the system's visibility report
-/// before it attempts its first frame (`WindowTaskParts::awaits_visible`).
+/// before it attempts its first frame (`WindowTaskParts::first_frame_on_visible`).
 /// The host's windows and the `testing` harness's new windows both read it.
-pub(crate) const NEW_WINDOW_AWAITS_VISIBLE: bool =
-    new_window_awaits_visible(cfg!(target_os = "macos"));
+pub(crate) const NEW_WINDOW_FIRST_FRAME_ON_VISIBLE: bool =
+    new_window_first_frame_on_visible(cfg!(target_os = "macos"));
 
-/// The rule behind [`NEW_WINDOW_AWAITS_VISIBLE`], for a target that is
+/// The rule behind [`NEW_WINDOW_FIRST_FRAME_ON_VISIBLE`], for a target that is
 /// macOS or not.
 ///
 /// On macOS wgpu refuses a drawable until the system reports the window
 /// visible, and winit relays the report. Elsewhere wgpu does not refuse,
 /// and winit may never send it (Windows, Wayland): a window that waited
 /// would never draw.
-const fn new_window_awaits_visible(macos: bool) -> bool {
+const fn new_window_first_frame_on_visible(macos: bool) -> bool {
     macos
 }
 
@@ -166,7 +166,7 @@ pub(crate) struct WindowTaskParts {
     /// The window is shown but the system has not yet reported it visible
     /// (a new window): the task produces nothing until the host's first
     /// `Occluded { occluded: false }`.
-    pub awaits_visible: bool,
+    pub first_frame_on_visible: bool,
     #[cfg(feature = "metrics")]
     pub timings: Arc<crate::metrics::WindowTimings>,
 }
@@ -456,7 +456,7 @@ impl WindowTask {
             size,
             latency_profile,
             os_activity,
-            awaits_visible: NEW_WINDOW_AWAITS_VISIBLE,
+            first_frame_on_visible: NEW_WINDOW_FIRST_FRAME_ON_VISIBLE,
             #[cfg(feature = "metrics")]
             timings,
         });
@@ -469,7 +469,7 @@ impl WindowTask {
 
     /// Assemble a window task. The scheduler starts with the window active
     /// and the initial geometry pending, so the first iteration produces the
-    /// first frame; a window that awaits its visibility report produces it
+    /// first frame; a window that waits for its visibility report produces it
     /// when the report arrives.
     pub(crate) fn from_parts(parts: WindowTaskParts) -> Self {
         let low_latency = parts.latency_profile.low_latency_present_mode();
@@ -480,10 +480,10 @@ impl WindowTask {
         // until the host's first `Occluded { occluded: false }`, and the
         // exposure that report produces is the window's first frame.
         let activity = ActivityState {
-            occluded: parts.awaits_visible,
+            occluded: parts.first_frame_on_visible,
             ..ActivityState::ACTIVE
         };
-        if parts.awaits_visible {
+        if parts.first_frame_on_visible {
             scheduler.observe(SchedulerEvent::Activity(activity));
             // The T3 fail-fast reads it: a window never reported visible
             // fails fast instead of running with no frame. One clock read
@@ -1793,10 +1793,10 @@ mod tests {
     /// refuse, and winit may never send the report (Windows, Wayland), so a
     /// window that waited would never draw.
     #[test]
-    fn only_a_macos_window_awaits_its_visibility_report() {
-        assert!(new_window_awaits_visible(true));
-        assert!(!new_window_awaits_visible(false));
-        assert_eq!(NEW_WINDOW_AWAITS_VISIBLE, cfg!(target_os = "macos"));
+    fn only_a_macos_window_draws_first_on_its_visibility_report() {
+        assert!(new_window_first_frame_on_visible(true));
+        assert!(!new_window_first_frame_on_visible(false));
+        assert_eq!(NEW_WINDOW_FIRST_FRAME_ON_VISIBLE, cfg!(target_os = "macos"));
     }
 
     /// A window's first frame: a failure is retried at once, each repeat
@@ -1908,7 +1908,7 @@ mod tests {
                 size: Size::new(400.0, 300.0),
                 latency_profile,
                 os_activity: Arc::default(),
-                awaits_visible: false,
+                first_frame_on_visible: false,
                 #[cfg(feature = "metrics")]
                 timings,
             });

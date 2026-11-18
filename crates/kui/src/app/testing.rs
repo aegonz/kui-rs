@@ -44,7 +44,7 @@ use super::frame_step::NullHost;
 use super::render_thread::{PresentFrame, RenderThread, RenderTimings};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::{WakeReason, WakeSlot};
-use super::window_task::{NEW_WINDOW_AWAITS_VISIBLE, WindowTask, WindowTaskParts};
+use super::window_task::{NEW_WINDOW_FIRST_FRAME_ON_VISIBLE, WindowTask, WindowTaskParts};
 
 pub use super::headless::{HeadlessConfig, HeadlessLink, HeadlessLoop};
 
@@ -277,8 +277,8 @@ impl LoopHarness {
     /// is shown and not yet reported visible: the loop produces nothing
     /// until the test sends `WindowEvent::Occluded { occluded: false }`, as
     /// the host does when the system reports the window visible.
-    pub fn start_new_window(config: LoopHarnessConfig, view: ViewFactory) -> Self {
-        Self::launch(config, view, None, NEW_WINDOW_AWAITS_VISIBLE)
+    pub fn start_before_visible(config: LoopHarnessConfig, view: ViewFactory) -> Self {
+        Self::launch(config, view, None, NEW_WINDOW_FIRST_FRAME_ON_VISIBLE)
     }
 
     /// [`Self::start`] with an exit notice on the loop's UI thread: `notice`
@@ -299,7 +299,7 @@ impl LoopHarness {
         config: LoopHarnessConfig,
         view: ViewFactory,
         on_exit: Option<Box<dyn FnOnce() + Send>>,
-        awaits_visible: bool,
+        first_frame_on_visible: bool,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -361,7 +361,7 @@ impl LoopHarness {
             size: config.size,
             latency_profile: LatencyProfile::default(),
             os_activity: Arc::clone(&os_activity),
-            awaits_visible,
+            first_frame_on_visible,
             #[cfg(feature = "metrics")]
             timings,
         });
