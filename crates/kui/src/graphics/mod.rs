@@ -39,6 +39,7 @@
 //!     &context,
 //!     window,
 //!     LatencyProfile::default(),
+//!     background,
 //! );
 //!
 //! // Render loop
@@ -294,6 +295,8 @@
 mod compositor;
 mod context;
 mod gpu_completion;
+#[cfg(target_os = "macos")]
+mod metal_layer;
 mod surface;
 
 pub use compositor::{CompositeCheck, Compositor};
@@ -302,8 +305,8 @@ pub use compositor::{CompositeCheck, Compositor};
 pub(crate) use compositor::update_damage_for_frame;
 pub use context::{GpuErrorCount, GraphicsContext, install_gpu_error_handlers};
 pub use gpu_completion::GpuCostSample;
-pub(crate) use surface::select_present_mode;
 pub use surface::{
     CLEAR_COLOR, RenderStageStamps, RetainedRenderScratch, SurfaceFrameOutcome, SurfaceFrameStatus,
     WindowSurface,
 };
+pub(crate) use surface::{CLEAR_STYLE_COLOR, select_present_mode};

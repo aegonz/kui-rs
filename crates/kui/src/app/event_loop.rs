@@ -408,7 +408,12 @@ impl AppHandler {
         );
         window.set_visible(true);
 
-        let surface = WindowSurface::new(&self.graphics, window.clone(), options.latency_profile);
+        let surface = WindowSurface::new(
+            &self.graphics,
+            window.clone(),
+            options.latency_profile,
+            options.background,
+        );
         self.windows
             .insert(id, window.clone(), event_tx, accessibility_adapter);
         // S-05, S-06: the display's caps go to the task, and its native

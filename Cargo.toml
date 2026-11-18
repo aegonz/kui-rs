@@ -113,6 +113,12 @@ objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", defau
     "CABase",
     "CADisplayLink",
     "CAFrameRateRange",
+    # The window surface's `CAMetalLayer`: its contents gravity and its
+    # background colour (`CALayer::setBackgroundColor` is behind
+    # `objc2-core-graphics`). Already in Cargo.lock through wgpu-hal.
+    "CALayer",
+    "CAMetalLayer",
+    "objc2-core-graphics",
 ] }
 # G-time: an empty sentinel command buffer per frame on wgpu's Metal queue,
 # polled for its `GPUEndTime`. The package is already in Cargo.lock
@@ -132,6 +138,8 @@ objc2-core-graphics-03 = { package = "objc2-core-graphics", version = "0.3.2", d
     "CGDirectDisplay",
     "CGDisplayConfiguration",
     "libc",
+    # The window layer's background colour.
+    "CGColor",
 ] }
 block2-06 = { package = "block2", version = "0.6.2" }
 anyhow = "1"

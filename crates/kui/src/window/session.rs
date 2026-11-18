@@ -15,6 +15,7 @@ use crate::environment::{AnyThemeController, ThemeController};
 use crate::event::wake_queue::HostSendError;
 use crate::event::{AppCommand, AppCommandTx};
 use crate::scene::SceneId;
+use crate::style::Color;
 use crate::view_host::ViewFactory;
 
 use super::WindowId;
@@ -235,6 +236,11 @@ pub struct WindowOptions {
     pub resizable: bool,
     /// Latency/event-drain policy.
     pub latency_profile: LatencyProfile,
+    /// The window's background: what shows before its first frame, where a
+    /// live resize reveals the window beyond its last frame, and what each
+    /// frame clears to. The app passes its theme's background. Defaults to
+    /// sRGB (30, 30, 46).
+    pub background: Color,
     /// Optional app-owned live theme controller for this window.
     pub theme_controller: Option<Arc<dyn AnyThemeController>>,
 }
@@ -251,6 +257,7 @@ impl fmt::Debug for WindowOptions {
             .field("focus_on_open", &self.focus_on_open)
             .field("resizable", &self.resizable)
             .field("latency_profile", &self.latency_profile)
+            .field("background", &self.background)
             .finish_non_exhaustive()
     }
 }
@@ -269,6 +276,7 @@ impl WindowOptions {
             focus_on_open: true,
             resizable: true,
             latency_profile: LatencyProfile::Balanced,
+            background: crate::graphics::CLEAR_STYLE_COLOR,
             theme_controller: None,
         }
     }
@@ -345,6 +353,13 @@ impl WindowOptions {
     /// Set the explicit latency profile.
     pub const fn latency_profile(mut self, profile: LatencyProfile) -> Self {
         self.latency_profile = profile;
+        self
+    }
+
+    /// Set the window's background: the app's theme background, shown
+    /// before the first frame and where a live resize reveals the window.
+    pub const fn background(mut self, background: Color) -> Self {
+        self.background = background;
         self
     }
 
