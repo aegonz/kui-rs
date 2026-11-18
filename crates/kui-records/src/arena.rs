@@ -77,6 +77,14 @@ impl AlignedArena {
     pub(crate) fn truncate(&mut self, len: u32) {
         self.blocks.truncate(len as usize / 16);
     }
+
+    /// Copy `len` bytes from offset `from` to offset `to` (all multiples
+    /// of 16) inside the arena; the ranges may overlap.
+    pub(crate) fn copy_within(&mut self, from: u32, len: u32, to: u32) {
+        let from = from as usize / 16;
+        self.blocks
+            .copy_within(from..from + len as usize / 16, to as usize / 16);
+    }
 }
 
 impl std::fmt::Debug for AlignedArena {
