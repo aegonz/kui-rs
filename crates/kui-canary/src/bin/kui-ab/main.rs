@@ -35,7 +35,7 @@ static ALLOCATOR: kui::alloc_counter::SystemCountingAllocator =
 /// margin (docs/perf/v2-ab-check.md, "Threshold").
 const DEFAULT_LIMIT_PCT: f64 = 1.0;
 /// The default allocation limit, in percent (docs/perf/v2-ab-check.md).
-const DEFAULT_ALLOC_LIMIT_PCT: f64 = 0.5;
+const DEFAULT_ALLOC_LIMIT_PCT: f64 = 0.1;
 
 #[derive(Parser)]
 #[command(
