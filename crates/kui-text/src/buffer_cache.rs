@@ -75,6 +75,7 @@ impl PositionedGlyph {
     }
 
     /// Convert this shaped glyph into a physical glyph for a final run origin.
+    #[inline]
     pub(crate) fn physical(&self, offset: (f32, f32)) -> PhysicalPositionedGlyph {
         let physical = self.glyph.physical(offset, 1.0);
         PhysicalPositionedGlyph {
