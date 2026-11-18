@@ -34,7 +34,7 @@ use crate::frame::{DeferredWork, WorkBudget};
 use crate::layout::{Rect, Size};
 use crate::render::PendingWindowGeometry;
 use crate::scene::SceneId;
-use crate::view_host::ViewContainer;
+use crate::view_host::{FocusedTextInput, ViewContainer};
 use crate::window::WindowSessionId;
 
 #[cfg(feature = "testing")]
@@ -619,12 +619,38 @@ impl FrameStep {
         );
     }
 
-    /// Hand the host the cursor, visibility, pointer-grab and IME-allowed
-    /// changes since the last call. Each is state, so only the newest value
-    /// matters: they go into the window's host-call cell, which wakes the
-    /// host once until it takes them. Nothing here waits on the main
-    /// thread, and nothing is written when nothing changed.
+    /// After an input: hand the host the cursor, visibility, pointer-grab
+    /// and IME-allowed changes since the last call. The IME area waits for
+    /// layout; see [`Self::apply_host_calls_after_layout`].
     pub(crate) fn apply_host_calls(&mut self) {
+        self.write_host_calls(false);
+    }
+
+    /// After layout: [`Self::apply_host_calls`], and the focused text
+    /// input's caret when it moved by a whole logical pixel while IME is
+    /// allowed, so the OS input method opens its candidate window at the
+    /// caret. The caret is a layout product, so input alone does not send
+    /// it.
+    pub(crate) fn apply_host_calls_after_layout(&mut self) {
+        self.write_host_calls(true);
+    }
+
+    /// Each call is state, so only the newest value matters: the changes go
+    /// into the window's host-call cell in one write, which wakes the host
+    /// once until it takes them. The focused element is found once for the
+    /// IME switch and the caret. Nothing here waits on the main thread, and
+    /// nothing is written when nothing changed.
+    fn write_host_calls(&mut self, after_layout: bool) {
+        // After an input the caret is not read: its rectangle is right only
+        // after layout.
+        let focused = if after_layout {
+            self.container.focused_text_input()
+        } else {
+            FocusedTextInput {
+                accepts_text_input: self.container.focused_element_accepts_text_input(),
+                ime_cursor_area: None,
+            }
+        };
         let mut calls = HostCalls::default();
         let interaction_state = self.container.interaction_state_mut();
         if interaction_state.cursor_changed() {
@@ -656,33 +682,18 @@ impl FrameStep {
         // focused. Without it the platform never delivers `Ime::*` events,
         // and leaving it on globally swallows plain keystrokes into
         // composition on some layouts.
-        let ime_allowed = self.container.focused_element_accepts_text_input();
+        let ime_allowed = focused.accepts_text_input;
         if self.ime_allowed_applied != Some(ime_allowed) {
             calls.ime_allowed = Some(ime_allowed);
             self.ime_allowed_applied = Some(ime_allowed);
             self.ime_area_sent = None;
         }
+        if after_layout && ime_allowed {
+            calls.ime_area = ime_area_to_send(&mut self.ime_area_sent, focused.ime_cursor_area);
+        }
         if !calls.is_empty() {
             profiling::scope!("kui::host_calls");
             self.host_calls.write(calls);
-        }
-    }
-
-    /// After layout: hand the host the focused text input's caret when it
-    /// moved by a whole logical pixel, while IME is allowed, so the OS
-    /// input method opens its candidate window at the caret. The caret is
-    /// a layout product, so input alone does not send it.
-    fn send_ime_area(&mut self) {
-        if self.ime_allowed_applied != Some(true) {
-            return;
-        }
-        let caret = self.container.focused_ime_cursor_area();
-        if let Some(area) = ime_area_to_send(&mut self.ime_area_sent, caret) {
-            profiling::scope!("kui::host_calls");
-            self.host_calls.write(HostCalls {
-                ime_area: Some(area),
-                ..HostCalls::default()
-            });
         }
     }
 
@@ -724,10 +735,9 @@ impl FrameStep {
         }
         // `rebuild()` refreshes cursor-only state and `layout()` refreshes
         // after path or layout changes: hand the host the pending OS calls
-        // here, without resolving the cursor a second time, then the caret
+        // here, without resolving the cursor a second time, with the caret
         // that layout placed.
-        self.apply_host_calls();
-        self.send_ime_area();
+        self.apply_host_calls_after_layout();
         self.sync_active_scene_state();
         let after_layout = Instant::now();
         (tree_or_overlay_changed, after_rebuild, after_layout)
@@ -2537,6 +2547,19 @@ mod host_call_tests {
         );
     }
 
+    /// A produced frame finds the focused element once: the IME switch and
+    /// the caret are read from one walk of the cached focus path.
+    #[test]
+    fn a_produced_frame_finds_the_focused_element_once() {
+        let (cell, _sink) = HostCallCell::counting(WindowId::next());
+        let mut rig = Rig::new(text_field, Arc::clone(&cell));
+        focus_the_field(&mut rig);
+        let _ = cell.take();
+        let before = crate::view_host::focus_lookups();
+        assert!(matches!(rig.frame(), StepOutcome::Published { .. }));
+        assert_eq!(crate::view_host::focus_lookups() - before, 1);
+    }
+
     /// A frame in which nothing about the cursor or the caret changed sends
     /// nothing and allocates nothing for it, while a text field is focused
     /// (the costliest case: the IME state and the caret are read).
@@ -2556,11 +2579,9 @@ mod host_call_tests {
         assert_eq!(sink.wakes(), wakes, "eight unchanged frames wake no host");
         assert!(cell.take().is_empty(), "and write nothing");
 
-        rig.step.apply_host_calls();
-        rig.step.send_ime_area();
+        rig.step.apply_host_calls_after_layout();
         let before = crate::alloc_counter::thread_snapshot();
-        rig.step.apply_host_calls();
-        rig.step.send_ime_area();
+        rig.step.apply_host_calls_after_layout();
         let allocated = crate::alloc_counter::thread_snapshot().delta_since(before);
         assert!(
             allocated.is_zero(),

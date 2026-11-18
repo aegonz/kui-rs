@@ -63,7 +63,9 @@
 mod container;
 mod debug_overlay;
 
-pub use container::{AccessibilityEmit, ViewContainer, ViewFactory};
+#[cfg(test)]
+pub(crate) use container::focus_lookups;
+pub use container::{AccessibilityEmit, FocusedTextInput, ViewContainer, ViewFactory};
 
 /// Re-export the cfg-gated dispatch-channel introspection hook so test
 /// harnesses (currently `kui-test`) can install observers and assert on
