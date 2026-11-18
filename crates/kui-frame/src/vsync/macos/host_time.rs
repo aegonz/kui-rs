@@ -84,9 +84,9 @@ impl HostClock {
     /// Whether the pair is older than [`Self::RESAMPLE_AFTER`] at the host
     /// time `host_ns`.
     ///
-    /// A link callback passes its own timestamp, so a tick that keeps the
-    /// pair reads no clock to find that out.
-    pub(crate) const fn is_stale_at_host_ns(self, host_ns: u64) -> bool {
+    /// A link callback or a presented reading passes its own timestamp, so
+    /// a caller that keeps the pair reads no clock to find that out.
+    pub const fn is_stale_at_host_ns(self, host_ns: u64) -> bool {
         host_ns.saturating_sub(self.anchor_host_ns) >= Self::RESAMPLE_AFTER.as_nanos() as u64
     }
 }

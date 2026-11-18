@@ -94,6 +94,13 @@ objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default
     "NSProcessInfo",
     "NSRunLoop",
     "NSString",
+    # The window's Metal layer follows its view's layer by key-value
+    # observing, as raw-window-metal's layer does.
+    "NSDictionary",
+    "NSGeometry",
+    "NSKeyValueObserving",
+    "NSValue",
+    "objc2-core-foundation",
 ] }
 objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = [
     "std",
@@ -121,6 +128,8 @@ objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", defau
     "objc2-core-graphics",
     # The layer's properties are set in one transaction with actions off.
     "CATransaction",
+    # The window's own layer overrides `nextDrawable`.
+    "objc2-metal",
 ] }
 # G-time: an empty sentinel command buffer per frame on wgpu's Metal queue,
 # polled for its `GPUEndTime`. The package is already in Cargo.lock
@@ -131,6 +140,9 @@ objc2-metal-03 = { package = "objc2-metal", version = "0.3.2", default-features 
     "objc2-core-foundation",
     "MTLCommandBuffer",
     "MTLCommandQueue",
+    # Drawables' presented handlers: their id and presented time.
+    "MTLDrawable",
+    "block2",
 ] }
 # K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
 # package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature
