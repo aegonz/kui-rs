@@ -129,7 +129,28 @@ pub enum TextShaping {
     /// for password masks and other contexts where you need predictable,
     /// literal glyph layout.
     Basic,
+    /// Full shaping with the font features [`NUMERIC_FEATURES`] sets:
+    /// contextual alternates, ligatures, kerning and random alternates off,
+    /// tabular figures on, where the font has them. For prices and other
+    /// figures that change in place: a digit's advance does not depend on
+    /// its neighbours.
+    Numeric,
 }
+
+/// The OpenType features [`TextShaping::Numeric`] hands the shaper, as
+/// (tag, value): 0 turns a feature off, 1 on. A feature the font lacks
+/// does nothing.
+///
+/// `rand` is off because the shaper enables random alternates by default
+/// and they depend on position.
+pub const NUMERIC_FEATURES: [([u8; 4], u32); 6] = [
+    (*b"calt", 0),
+    (*b"liga", 0),
+    (*b"clig", 0),
+    (*b"kern", 0),
+    (*b"rand", 0),
+    (*b"tnum", 1),
+];
 
 /// Every style field that changes a shape, apart from the font size: the
 /// part of a [`TextStyle`] the shaped-text cache keys on.
@@ -145,7 +166,7 @@ pub struct ShapeAttrs {
     pub weight: FontWeight,
     /// Font style (normal/italic).
     pub style: FontStyle,
-    /// Shaping mode (advanced/basic).
+    /// Shaping mode (advanced/basic/numeric).
     pub shaping: TextShaping,
     /// Overflow behavior.
     pub overflow: TextOverflow,
@@ -348,6 +369,15 @@ impl TextStyle {
         self.shape.shaping = TextShaping::Basic;
         self
     }
+
+    /// Shape for figures that change in place.
+    ///
+    /// Equivalent to `shaping(TextShaping::Numeric)`.
+    #[inline]
+    pub fn numeric(mut self) -> Self {
+        self.shape.shaping = TextShaping::Numeric;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -441,6 +471,12 @@ mod tests {
     fn test_text_style_shaping_setter() {
         let style = TextStyle::new().shaping(TextShaping::Basic);
         assert_eq!(style.shape.shaping, TextShaping::Basic);
+    }
+
+    #[test]
+    fn test_text_style_numeric_helper() {
+        let style = TextStyle::new().numeric();
+        assert_eq!(style.shape.shaping, TextShaping::Numeric);
     }
 
     #[test]

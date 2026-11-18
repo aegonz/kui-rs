@@ -567,6 +567,7 @@ mod tests {
             base.weight(FontWeight::Bold),
             base.italic(),
             base.shaping(TextShaping::Basic),
+            base.shaping(TextShaping::Numeric),
             base.overflow(TextOverflow::Visible),
             base.max_lines(3),
             base.font_family("Inter"),
