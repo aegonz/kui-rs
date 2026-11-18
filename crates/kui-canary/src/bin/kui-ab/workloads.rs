@@ -43,12 +43,19 @@ const GRID_FRAMES: u64 = 240;
 const SCENES: [SceneId; 3] = [SceneId::Rs01, SceneId::B1DenseLive, SceneId::Rs07];
 
 /// Workloads that are reported and never gate, with the reason.
-pub const ADVISORY: [(&str, &str); 1] = [(
-    "rs07/upsert",
-    "the table source's upsert jobs run on a worker thread, and how many land \
-     before each frame depends on scheduling: published frames, allocations \
-     and instructions differ from run to run",
-)];
+pub const ADVISORY: [(&str, &str); 2] = [
+    (
+        "b1/first_frame",
+        "one frame: a single preemption or page fault taken on it moves the \
+         count by up to 0.8 % (A/A)",
+    ),
+    (
+        "rs07/upsert",
+        "the table source's upsert jobs run on a worker thread, and how many \
+         land before each frame depends on scheduling: published frames, \
+         allocations and instructions differ from run to run",
+    ),
+];
 
 fn is_advisory(name: &str) -> bool {
     ADVISORY.iter().any(|(advisory, _)| *advisory == name)
