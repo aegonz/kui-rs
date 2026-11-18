@@ -63,6 +63,8 @@ pub struct WindowTimings {
     presented_dropped: AtomicU64,
     /// Presented frames given up before their reading arrived.
     presented_given_up: AtomicU64,
+    /// Times the render thread woke with no frame to read readings.
+    presented_timed_wakes: AtomicU64,
 }
 
 /// [`WindowTimings::display_depth`]'s "no reading".
@@ -117,6 +119,7 @@ impl WindowTimings {
             presented_amend_missed: AtomicU64::new(0),
             presented_dropped: AtomicU64::new(0),
             presented_given_up: AtomicU64::new(0),
+            presented_timed_wakes: AtomicU64::new(0),
         }
     }
 
@@ -375,6 +378,19 @@ impl WindowTimings {
     #[doc(hidden)]
     pub fn note_presented_given_up(&self) {
         self.presented_given_up.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many times the render thread woke with no frame, only to read
+    /// the readings of frames it had presented: at most once per burst of
+    /// frames, never while every reading is in.
+    pub fn presented_timed_wakes(&self) -> u64 {
+        self.presented_timed_wakes.load(Ordering::Relaxed)
+    }
+
+    /// Recorder: the render thread woke to read readings (render thread).
+    #[doc(hidden)]
+    pub fn note_presented_timed_wake(&self) {
+        self.presented_timed_wakes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Recorder: commit a terminal frame record (render thread, or

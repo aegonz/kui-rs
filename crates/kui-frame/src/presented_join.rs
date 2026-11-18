@@ -64,6 +64,11 @@ impl PresentedJoin {
             .find(|entry| entry.is_some_and(|pending| pending.drawable_id == drawable_id))
             .and_then(Option::take)
     }
+
+    /// Whether no presented frame is waiting for its reading.
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(Option::is_none)
+    }
 }
 
 /// Recent frames the depth is read over: about one second at 120 Hz.
@@ -202,6 +207,19 @@ mod tests {
         assert_eq!(join.take(101), Some(pending(1)));
         assert_eq!(join.take(102), None, "a drawable joins one frame once");
         assert_eq!(join.take(103), Some(pending(3)));
+    }
+
+    #[test]
+    fn the_table_is_empty_once_every_frame_joined() {
+        let mut join = PresentedJoin::new();
+        assert!(join.is_empty());
+        join.note(pending(1));
+        join.note(pending(2));
+        assert!(!join.is_empty());
+        join.take(101);
+        assert!(!join.is_empty(), "frame 2 still waits");
+        join.take(102);
+        assert!(join.is_empty());
     }
 
     #[test]

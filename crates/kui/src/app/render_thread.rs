@@ -25,6 +25,8 @@ use crate::graphics::{CompositeCheck, Compositor, SurfaceFrameOutcome, SurfaceFr
 use crate::layout::Size;
 use crate::render::{FrameSnapshot, RenderDeferrals};
 
+#[cfg(feature = "metrics")]
+use super::frame_mailbox::Publication;
 use super::frame_mailbox::{FrameMailbox, SurfaceRiders};
 use super::wake::{WakeReason, WakeSlot};
 
@@ -206,7 +208,7 @@ impl Drop for RenderThread {
     /// Safety net: if `WindowTask::run` exited without an explicit
     /// `shutdown_and_join` (e.g. a panic unwound through it), still wake and
     /// join the render thread so it never leaks or blocks forever in
-    /// `wait_for_publication`.
+    /// `wait_for_publication_within`.
     fn drop(&mut self) {
         self.shutdown_and_join();
     }
@@ -510,8 +512,8 @@ impl PresentFrame for Compositor {
 /// window visible, and the first acquire can race that report. An
 /// identical-composite skip (V1-D14, A9) acquired, rendered and presented
 /// nothing because nothing changed. It is not a failure: it never signals
-/// and it has no damage to retain. Exits when the mailbox is shut down
-/// ([`FrameMailbox::wait_for_publication`] returns `false`).
+/// and it has no damage to retain. Exits when the mailbox is shut down and
+/// its slot is empty.
 fn render_loop(
     presenter: impl PresentFrame,
     mailbox: &FrameMailbox,
@@ -564,12 +566,19 @@ fn render_loop_with_clock(
     // acquires again and selects again. wgpu-hal checks occlusion before
     // `nextDrawable`, so an occluded window never blocks here, and an idle
     // window or an identical composite never reaches the acquire at all.
-    while mailbox.wait_for_publication() {
+    // Readings are read after each commit, never between the wake and the
+    // present, and on the one timed wake `PresentedTimes` asks for
+    // (`metrics`).
+    loop {
+        #[cfg(feature = "metrics")]
+        let pending = readings.next_publication(mailbox, timings, &mut presenter);
+        #[cfg(not(feature = "metrics"))]
+        let pending = mailbox.wait_for_publication();
+        if !pending {
+            break;
+        }
         #[cfg(feature = "metrics")]
         let render_thread_started_at = clock.now();
-        // Readings that arrived while this thread waited.
-        #[cfg(feature = "metrics")]
-        readings.settle(timings, &mut presenter);
         presenter.apply_surface_riders(mailbox.take_surface_riders());
         // A9: take the newest publication before any acquire, check it,
         // and acquire only for a composite that changes the screen. Only
@@ -724,7 +733,12 @@ fn render_loop_with_clock(
         #[cfg(feature = "metrics")]
         {
             commit_render_timings(timings, snapshot.frame_id, &mut snapshot.timings, outcome);
-            readings.note(timings, &snapshot.timings, outcome);
+            readings.note(
+                timings,
+                &snapshot.timings,
+                outcome,
+                presenter.present_mode(),
+            );
             readings.settle(timings, &mut presenter);
         }
         #[cfg(feature = "gpu-timing")]
@@ -741,7 +755,8 @@ fn render_loop_with_clock(
 /// ones show (`metrics`).
 ///
 /// A reading arrives one to three refreshes after its frame's present, on
-/// whatever drain comes next: each wake, and after each commit. It joins
+/// whatever drain comes next: after each commit, or on the one timed wake
+/// a burst's last frames take when their readings are not in. It joins
 /// its frame by drawable id, and the frame's committed record trades its
 /// present-call lower bound for the reading (or is marked
 /// `DrawableMissing`). Until then a reader sees the lower bound. Nothing
@@ -757,7 +772,21 @@ struct PresentedTimes {
     /// and every older one, belongs to the previous display or mode.
     reset_at_frame: u64,
     newest_noted: u64,
+    /// The newest noted frame's native period, which paces the timed wake.
+    wait_period_ns: u64,
+    /// A frame was noted since the last timed wake.
+    wake_owed: bool,
 }
+
+/// Refreshes the render thread waits, with frames still waiting for their
+/// readings, before it reads them with no frame: a reading comes one to
+/// three refreshes after its present.
+#[cfg(feature = "metrics")]
+const READING_WAIT_REFRESHES: u32 = 4;
+
+/// The period the timed wake assumes for a frame with no native period.
+#[cfg(feature = "metrics")]
+const READING_WAIT_FALLBACK_PERIOD: Duration = Duration::from_nanos(16_666_667);
 
 #[cfg(feature = "metrics")]
 impl PresentedTimes {
@@ -769,15 +798,79 @@ impl PresentedTimes {
             display_generation: 0,
             reset_at_frame: 0,
             newest_noted: 0,
+            wait_period_ns: 0,
+            wake_owed: false,
         }
     }
 
+    /// How long the wait for the next publication may last: a few
+    /// refreshes while a presented frame waits for its reading and no timed
+    /// wake was taken since it was noted, else no limit. An idle window
+    /// therefore takes at most one timed wake per burst.
+    fn wait_timeout(&self) -> Option<Duration> {
+        if !self.wake_owed || self.join.is_empty() {
+            return None;
+        }
+        let period = if self.wait_period_ns > 0 {
+            Duration::from_nanos(self.wait_period_ns)
+        } else {
+            READING_WAIT_FALLBACK_PERIOD
+        };
+        Some(period * READING_WAIT_REFRESHES)
+    }
+
+    /// Reset the depth when the present mode or the display changed: every
+    /// frame noted so far belongs to the previous one.
+    fn follow_display(
+        &mut self,
+        sink: &crate::metrics::WindowTimings,
+        present_mode: Option<PresentMode>,
+    ) {
+        let display_generation = sink.display_generation();
+        if present_mode != self.present_mode || display_generation != self.display_generation {
+            self.present_mode = present_mode;
+            self.display_generation = display_generation;
+            self.depth.reset();
+            self.reset_at_frame = self.newest_noted;
+        }
+    }
+
+    /// Wait for the next publication, `false` on shutdown. While a
+    /// presented frame waits for its reading, the wait times out after a few
+    /// refreshes, once per burst, and reads the readings then.
+    fn next_publication(
+        &mut self,
+        mailbox: &FrameMailbox,
+        timings: &RenderTimings,
+        presenter: &mut impl PresentFrame,
+    ) -> bool {
+        loop {
+            match mailbox.wait_for_publication_within(self.wait_timeout()) {
+                Publication::Pending => return true,
+                Publication::Shutdown => return false,
+                Publication::TimedOut => self.timed_wake(timings, presenter),
+            }
+        }
+    }
+
+    /// The wait timed out: count the wake and read the readings.
+    fn timed_wake(&mut self, timings: &RenderTimings, presenter: &mut impl PresentFrame) {
+        self.wake_owed = false;
+        if let Some(sink) = timings.sink() {
+            sink.note_presented_timed_wake();
+        }
+        self.settle(timings, presenter);
+    }
+
     /// Remember a presented frame's drawable, with the refresh it aimed at.
+    /// `present_mode` is the mode it was presented in: a change resets the
+    /// depth before the frame counts toward it.
     fn note(
         &mut self,
         timings: &RenderTimings,
         record: &kui_frame::timings::FrameTimings,
         outcome: SurfaceFrameOutcome,
+        present_mode: Option<PresentMode>,
     ) {
         let (Some(sink), Some(drawable_id)) = (timings.sink(), outcome.drawable_id()) else {
             return;
@@ -785,7 +878,10 @@ impl PresentedTimes {
         if outcome.status() != SurfaceFrameStatus::Submitted {
             return;
         }
+        self.follow_display(sink, present_mode);
         self.newest_noted = record.frame_id;
+        self.wait_period_ns = record.native_period_ns;
+        self.wake_owed = true;
         let given_up = self.join.note(kui_frame::PendingPresent {
             frame_id: record.frame_id,
             drawable_id,
@@ -805,14 +901,7 @@ impl PresentedTimes {
         let Some(sink) = timings.sink() else {
             return;
         };
-        let present_mode = presenter.present_mode();
-        let display_generation = sink.display_generation();
-        if present_mode != self.present_mode || display_generation != self.display_generation {
-            self.present_mode = present_mode;
-            self.display_generation = display_generation;
-            self.depth.reset();
-            self.reset_at_frame = self.newest_noted;
-        }
+        self.follow_display(sink, presenter.present_mode());
         let Self {
             join,
             depth,
@@ -4455,6 +4544,8 @@ mod tests {
         /// The newest record's presented source at each drain.
         seen: Arc<Mutex<Vec<(u64, kui_frame::timings::PresentedSource)>>>,
         consumed_tx: Option<std_mpsc::Sender<u64>>,
+        /// How many drains had run when each frame was presented.
+        drains_at_present: Arc<Mutex<Vec<usize>>>,
     }
 
     #[cfg(feature = "metrics")]
@@ -4473,6 +4564,7 @@ mod tests {
                 timings: Arc::clone(timings),
                 seen: Arc::default(),
                 consumed_tx: None,
+                drains_at_present: Arc::default(),
             }
         }
     }
@@ -4484,6 +4576,8 @@ mod tests {
             let target = kui_frame::timings::instant_from_stamp_ns(snapshot.timings.link_target)
                 .expect("the frame has a target");
             self.last_frame = frame_id;
+            let drains = self.seen.lock().expect("seen").len();
+            self.drains_at_present.lock().expect("drains").push(drains);
             if self.skip_from.is_some_and(|from| frame_id >= from) {
                 if let Some(tx) = &self.consumed_tx {
                     tx.send(frame_id).expect("test receiver alive");
@@ -4680,7 +4774,7 @@ mod tests {
         present_frames(presenter, 4, |_| {});
         // The drain right after frame 1's commit saw it with its bound.
         assert_eq!(
-            seen.lock().expect("seen")[1],
+            seen.lock().expect("seen")[0],
             (1, PresentedSource::PresentCallLowerBound),
             "a reader sees the lower bound while the reading is on its way"
         );
@@ -4700,11 +4794,21 @@ mod tests {
         use kui_frame::timings::stamp_ns;
 
         let timings = observed_timings();
-        // Frames 1 and 2's readings arrive in the same drain, 2's first.
+        // Frames 1 and 2's readings arrive in the same drain, after frame
+        // 2's present.
         let presenter = ReadingPresenter::new(
-            |frame_id| Arrival::At {
-                after: if frame_id == 1 { 3 } else { 1 },
-                offset_ns: frame_id * 1_000_000,
+            |frame_id| {
+                if frame_id == 1 {
+                    Arrival::AfterFrame {
+                        frame: 2,
+                        offset_ns: 1_000_000,
+                    }
+                } else {
+                    Arrival::At {
+                        after: 1,
+                        offset_ns: frame_id * 1_000_000,
+                    }
+                }
             },
             &timings,
         );
@@ -4811,6 +4915,175 @@ mod tests {
         let counters = timings.presented_counters();
         assert_eq!(counters.amend_missed, 1);
         assert_eq!(counters.unmatched, 0);
+    }
+
+    /// Run the render loop on `presenter` until the returned mailbox shuts
+    /// down: the mailbox, the consumed-frame receiver, and the loop thread.
+    #[cfg(feature = "metrics")]
+    fn start_reading_loop(
+        mut presenter: ReadingPresenter,
+    ) -> (
+        Arc<FrameMailbox>,
+        std_mpsc::Receiver<u64>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let (consumed_tx, consumed_rx) = std_mpsc::channel();
+        presenter.consumed_tx = Some(consumed_tx);
+        let timings = RenderTimings::observing(Arc::clone(&presenter.timings));
+        let consumer = Arc::clone(&mailbox);
+        let handle = std::thread::spawn(move || {
+            render_loop_with_clock(
+                presenter,
+                &consumer,
+                &WakeSlot::new(),
+                &SteppedClock::new(),
+                crate::metrics::metrics(),
+                &timings,
+            );
+        });
+        (mailbox, consumed_rx, handle)
+    }
+
+    /// Wait, up to two seconds, until every record carries its drawable's
+    /// time.
+    #[cfg(feature = "metrics")]
+    fn wait_until_exact(timings: &crate::metrics::WindowTimings, count: usize) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let records = records(timings);
+            if records.len() == count
+                && records.iter().all(|record| {
+                    record.presented_source
+                        == kui_frame::timings::PresentedSource::DrawablePresentedTime
+                })
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// A reading that lands after the frame's commit is read on a timed
+    /// wake: the last frame of a burst does not wait for the next frame.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_last_frame_of_a_burst_gets_its_reading_with_no_further_frame() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 2,
+                offset_ns: 1_000_000,
+            },
+            &timings,
+        );
+        let (mailbox, consumed_rx, handle) = start_reading_loop(presenter);
+        publish(&mailbox, aimed(1));
+        consumed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("render loop must consume the published frame");
+        let exact = wait_until_exact(&timings, 1);
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        assert!(
+            exact,
+            "the reading reached the record with no frame after it"
+        );
+        assert_eq!(timings.presented_timed_wakes(), 1);
+    }
+
+    /// With every reading in by the commit, an idle window is never woken.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn an_idle_window_with_nothing_outstanding_takes_no_timed_wake() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 1_000_000,
+            },
+            &timings,
+        );
+        let (mailbox, consumed_rx, handle) = start_reading_loop(presenter);
+        for frame_id in 1..=3 {
+            publish(&mailbox, aimed(frame_id));
+            consumed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("render loop must consume the published frame");
+        }
+        // Many times the wait a pending reading would take.
+        std::thread::sleep(Duration::from_millis(250));
+        let wakes = timings.presented_timed_wakes();
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        assert_eq!(wakes, 0);
+    }
+
+    /// A reading that never comes costs one timed wake, not one per period.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_reading_that_never_comes_costs_one_timed_wake() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(|_| Arrival::Never, &timings);
+        let (mailbox, consumed_rx, handle) = start_reading_loop(presenter);
+        publish(&mailbox, aimed(1));
+        consumed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("render loop must consume the published frame");
+        std::thread::sleep(Duration::from_millis(300));
+        let wakes = timings.presented_timed_wakes();
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        assert_eq!(wakes, 1, "at most one timed wake per burst");
+    }
+
+    /// A capture read while the window is idle, before any shutdown, finds
+    /// every frame of the burst with its drawable's time.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_capture_that_ends_while_idle_has_its_readings() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 2,
+                offset_ns: 2 * PERIOD_NS,
+            },
+            &timings,
+        );
+        let (mailbox, consumed_rx, handle) = start_reading_loop(presenter);
+        for frame_id in 1..=3 {
+            publish(&mailbox, aimed(frame_id));
+            consumed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("render loop must consume the published frame");
+        }
+        let exact = wait_until_exact(&timings, 3);
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+        assert!(exact, "every frame of the burst is exact while idle");
+    }
+
+    /// Readings are read after a frame's commit, never between the wake
+    /// and the present.
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn readings_are_read_after_the_commit_never_before_the_present() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 1_000_000,
+            },
+            &timings,
+        );
+        let drains = Arc::clone(&presenter.drains_at_present);
+        present_frames(presenter, 3, |_| {});
+        assert_eq!(
+            *drains.lock().expect("drains"),
+            [0, 1, 2],
+            "one drain per frame, after its commit"
+        );
     }
 
     #[test]
