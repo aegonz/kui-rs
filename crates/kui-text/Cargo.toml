@@ -30,4 +30,5 @@ cosmic-text.workspace = true
 lru.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
+tracing.workspace = true
 unicode-segmentation.workspace = true
