@@ -330,11 +330,11 @@ pub use animation::{
 ///
 /// See the [`window`] module for full documentation.
 pub use window::{
-    GlobalFocusedElement, LatencyProfile, WindowController, WindowError, WindowHandle,
-    WindowInstancePolicy, WindowKind, WindowLogicalSize, WindowMonitorIdentity, WindowOpenRequest,
-    WindowOptions, WindowPhysicalPosition, WindowPhysicalSize, WindowPlacement, WindowPosition,
+    LatencyProfile, WindowController, WindowError, WindowHandle, WindowInstancePolicy, WindowKind,
+    WindowLogicalSize, WindowMonitorIdentity, WindowOpenRequest, WindowOptions,
+    WindowPhysicalPosition, WindowPhysicalSize, WindowPlacement, WindowPosition,
     WindowPresentation, WindowSessionContext, WindowSessionId, WindowSessionListSnapshot,
-    WindowSessionSnapshot, current_window_session, focused_element_globally,
+    WindowSessionSnapshot,
 };
 
 /// View container for UI management.
