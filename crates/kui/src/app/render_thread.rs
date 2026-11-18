@@ -740,8 +740,18 @@ fn render_loop_with_clock(
 /// the frame's exact presented event, and into the display depth, which
 /// the slot carries too. With `metrics`, the frame's committed record
 /// trades its present-call lower bound for the reading (or is marked
-/// `DrawableMissing`); until then a reader sees the lower bound. Nothing
-/// here allocates or reads a clock.
+/// `DrawableMissing`); until then a reader sees the lower bound.
+///
+/// Cost per presented frame without `metrics`: one table write when the
+/// frame is noted; then one drain of the layer's ring after each commit
+/// (and on the timed wake), with, per reading, a host-clock conversion (a
+/// resample at most once a second), a scan of the 16-entry table, a depth
+/// sample and one store of the exact event. Each drain also reads the
+/// display generation, refreshes the depth estimate (32 buckets) and stores
+/// it. No lock, no allocation, and no clock read but the resample. An idle
+/// window takes at most one timed wake per burst. `metrics` adds the record
+/// amend under the frame-record mutex, the input-to-glass histograms under
+/// their mutex, and the counters.
 struct PresentedTimes {
     join: kui_frame::PresentedJoin,
     depth: kui_frame::DisplayDepth,
