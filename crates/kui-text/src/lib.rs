@@ -13,8 +13,8 @@
 //! or a window. The GPU glyph atlas, glyph uploads, text vertices and the
 //! text views stay in `kui`, which re-exports this crate's public API under
 //! `kui::text` and `kui::style`. Its plain values (`Size`, `Rect`, `Color`)
-//! come from `kui-types`, and the thread class its font-scan counter reads
-//! from `kui-frame`.
+//! come from `kui-types`, and so does the thread class its font-scan
+//! counter reads.
 
 mod buffer_cache;
 mod counters;

@@ -5,7 +5,8 @@
 //! A harness that runs both halves of a frame on one thread marks each
 //! half with [`FramePath::enter`]. Every other thread is a worker. kui's
 //! pipeline-compile counter and kui-text's font-match scan counter read the
-//! mark to say where each event ran.
+//! mark to say where each event ran; it lives here, in the leaf crate, so
+//! both can.
 
 use std::cell::Cell;
 use std::marker::PhantomData;

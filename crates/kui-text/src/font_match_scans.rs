@@ -5,13 +5,13 @@
 //! MR-09), so a thread-local add and a relaxed atomic add per scan cost
 //! nothing measurable. Each count is kept per process
 //! ([`FontMatchScans::process`]) and per thread
-//! ([`FontMatchScans::this_thread`]). The thread class is kui-frame's
+//! ([`FontMatchScans::this_thread`]). The thread class is kui-types'
 //! [`FramePath`] mark, which kui's pipeline-compile counter reads too.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kui_frame::FramePath;
+use kui_types::FramePath;
 
 thread_local! {
     static THREAD_SCANS: Cell<FontMatchScans> = const { Cell::new(FontMatchScans::ZERO) };

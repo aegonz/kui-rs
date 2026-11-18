@@ -25,7 +25,6 @@ metrics = []
 incremental-oracle = []
 
 [dependencies]
-kui-frame.workspace = true
 kui-types.workspace = true
 cosmic-text.workspace = true
 lru.workspace = true
