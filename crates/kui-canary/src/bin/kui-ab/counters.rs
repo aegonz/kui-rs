@@ -1,0 +1,241 @@
+//! CPU counters read without root: instructions retired and cycles.
+//!
+//! Two scopes, read together:
+//! - the process, through `proc_pid_rusage(getpid(), RUSAGE_INFO_V4, ..)`
+//!   (`ri_instructions`, `ri_cycles`; public API, `<libproc.h>`). It counts
+//!   every thread of the process, so work a change moves to another thread
+//!   still shows, and so does any helper thread's noise.
+//! - the calling thread, through the `thread_selfcounts` system call
+//!   (`SYS_thread_selfcounts`, `<sys/syscall.h>`; kind 1 returns the
+//!   thread's instructions and cycles). It sees only the thread that runs
+//!   the frame loop.
+//!
+//! Both read the same per-thread hardware counters the kernel keeps, so they
+//! do not depend on how busy the machine is, except through kernel-mode
+//! instructions, which they include: a page fault, a system call, an
+//! interrupt or a context switch taken on the thread adds a few thousand.
+//! Cycles do depend on it (frequency, cache and memory contention); they are
+//! reported, never compared.
+
+use std::ffi::{c_int, c_void};
+
+/// `RUSAGE_INFO_V4` (`<sys/resource.h>`): the first flavor with
+/// `ri_instructions`.
+const RUSAGE_INFO_V4: c_int = 4;
+
+/// `SYS_thread_selfcounts` (`<sys/syscall.h>`).
+const SYS_THREAD_SELFCOUNTS: c_int = 186;
+
+/// `thread_selfcounts` kind 1: `[instructions, cycles]` of the calling thread.
+const THREAD_SELFCOUNTS_CPI: c_int = 1;
+
+/// `struct rusage_info_v4`: a 16-byte UUID, then 35 `uint64_t` fields.
+#[repr(C)]
+struct RusageInfoV4 {
+    uuid: [u8; 16],
+    fields: [u64; 35],
+}
+
+/// Index of `ri_instructions` in [`RusageInfoV4::fields`] (byte offset 248,
+/// checked against the SDK header with `offsetof`); `ri_cycles` follows.
+const RI_INSTRUCTIONS: usize = 29;
+const RI_CYCLES: usize = 30;
+
+unsafe extern "C" {
+    fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+    fn getpid() -> c_int;
+    fn syscall(number: c_int, ...) -> c_int;
+}
+
+/// One reading of both scopes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuReading {
+    pub process_instructions: u64,
+    pub process_cycles: u64,
+    pub thread_instructions: u64,
+    pub thread_cycles: u64,
+}
+
+impl CpuReading {
+    /// Read both scopes now: the thread first, then the process, so the
+    /// process call's own cost lands outside a thread interval and inside a
+    /// process one, the same amount for every interval.
+    ///
+    /// # Panics
+    ///
+    /// If either call fails: a counter that cannot be read must stop the
+    /// run, never read as zero.
+    pub fn now() -> Self {
+        let (thread_instructions, thread_cycles) = thread_counts();
+        let (process_instructions, process_cycles) = process_counts();
+        Self {
+            process_instructions,
+            process_cycles,
+            thread_instructions,
+            thread_cycles,
+        }
+    }
+
+    /// The counts from `earlier` to `self`.
+    #[must_use]
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            process_instructions: self
+                .process_instructions
+                .saturating_sub(earlier.process_instructions),
+            process_cycles: self.process_cycles.saturating_sub(earlier.process_cycles),
+            thread_instructions: self
+                .thread_instructions
+                .saturating_sub(earlier.thread_instructions),
+            thread_cycles: self.thread_cycles.saturating_sub(earlier.thread_cycles),
+        }
+    }
+
+    /// Add `other` into `self`.
+    pub fn add(&mut self, other: Self) {
+        self.process_instructions += other.process_instructions;
+        self.process_cycles += other.process_cycles;
+        self.thread_instructions += other.thread_instructions;
+        self.thread_cycles += other.thread_cycles;
+    }
+}
+
+fn process_counts() -> (u64, u64) {
+    let mut info = RusageInfoV4 {
+        uuid: [0; 16],
+        fields: [0; 35],
+    };
+    // SAFETY: `info` is a writable `rusage_info_v4`, the size the V4 flavor
+    // writes; the pid is this process's own.
+    let status =
+        unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (&raw mut info).cast::<c_void>()) };
+    assert_eq!(status, 0, "proc_pid_rusage(RUSAGE_INFO_V4) failed");
+    let _ = info.uuid;
+    (info.fields[RI_INSTRUCTIONS], info.fields[RI_CYCLES])
+}
+
+fn thread_counts() -> (u64, u64) {
+    let mut counts = [0_u64; 2];
+    // SAFETY: kind 1 writes two `uint64_t` into the 16-byte buffer passed.
+    let status = unsafe {
+        syscall(
+            SYS_THREAD_SELFCOUNTS,
+            THREAD_SELFCOUNTS_CPI,
+            counts.as_mut_ptr().cast::<c_void>(),
+            std::mem::size_of_val(&counts),
+        )
+    };
+    assert_eq!(status, 0, "thread_selfcounts failed");
+    counts.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+
+    use super::*;
+
+    /// About 4 instructions per turn of the loop below.
+    fn spin(turns: u64) -> u64 {
+        let mut acc = 0_u64;
+        for i in 0..turns {
+            acc = black_box(acc.wrapping_add(i.wrapping_mul(7)));
+        }
+        acc
+    }
+
+    fn instructions_for(turns: u64) -> CpuReading {
+        let before = CpuReading::now();
+        black_box(spin(turns));
+        CpuReading::now().since(before)
+    }
+
+    #[test]
+    fn the_layout_matches_the_sdk_header() {
+        assert_eq!(std::mem::size_of::<RusageInfoV4>(), 296);
+        assert_eq!(16 + RI_INSTRUCTIONS * 8, 248);
+    }
+
+    #[test]
+    fn both_scopes_count_the_work_done_between_two_readings() {
+        let small = instructions_for(1_000_000);
+        let large = instructions_for(10_000_000);
+        assert!(small.thread_instructions >= 1_000_000, "{small:?}");
+        assert!(small.process_instructions >= small.thread_instructions);
+        // Ten times the work reads close to ten times the instructions.
+        let ratio = large.thread_instructions as f64 / small.thread_instructions as f64;
+        assert!(
+            (9.0..11.0).contains(&ratio),
+            "ratio {ratio}: {small:?} {large:?}"
+        );
+        assert!(large.thread_cycles > 0 && large.process_cycles > 0);
+    }
+
+    /// The counts include kernel-mode instructions (a preemption or an
+    /// interrupt taken on the thread adds some), so fixed user work repeats
+    /// to a fraction of a percent, not to the instruction; tests run in
+    /// parallel here, on a loaded host.
+    const REPEAT_TOLERANCE: f64 = 0.01;
+
+    #[test]
+    fn the_thread_count_repeats_to_a_fraction_of_a_percent() {
+        let runs: Vec<u64> = (0..5)
+            .map(|_| instructions_for(5_000_000).thread_instructions)
+            .collect();
+        let min = *runs.iter().min().unwrap();
+        let max = *runs.iter().max().unwrap();
+        assert!(
+            (max - min) as f64 / (min as f64) < REPEAT_TOLERANCE,
+            "thread instructions for fixed work: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn the_thread_scope_leaves_out_another_threads_work() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    black_box(spin(100_000));
+                }
+            })
+        };
+        // Let the worker start before the interval.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let reading = instructions_for(5_000_000);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.join().unwrap();
+        let alone = instructions_for(5_000_000).thread_instructions;
+        let drift = reading.thread_instructions.abs_diff(alone) as f64 / alone as f64;
+        assert!(drift < REPEAT_TOLERANCE, "{reading:?} against {alone}");
+    }
+
+    #[test]
+    fn since_and_add_combine_intervals() {
+        let a = CpuReading {
+            process_instructions: 10,
+            process_cycles: 20,
+            thread_instructions: 5,
+            thread_cycles: 8,
+        };
+        let b = CpuReading {
+            process_instructions: 25,
+            process_cycles: 50,
+            thread_instructions: 9,
+            thread_cycles: 18,
+        };
+        let mut sum = b.since(a);
+        assert_eq!(
+            sum,
+            CpuReading {
+                process_instructions: 15,
+                process_cycles: 30,
+                thread_instructions: 4,
+                thread_cycles: 10,
+            }
+        );
+        sum.add(sum);
+        assert_eq!(sum.thread_instructions, 8);
+    }
+}
