@@ -5870,6 +5870,81 @@ fn a_late_visible_report_presents_one_frame_newer_than_the_held_one() {
     run.harness.shutdown();
 }
 
+/// A visible report the host took but the window's queue lost, after the
+/// task stopped waiting: the window is not left blank. Past the backstop
+/// the stale frame, the newest built, is presented.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_lost_visible_report_after_the_cutoff_still_presents() {
+    let mut run = Manual::start_before_visible(Box::new(empty));
+    let parks = run.harness.probe().parks;
+    let animation =
+        run.harness
+            .scheduler()
+            .on_frame(Lane::Paint, Activity::Essential, None, |_| {
+                ControlFlow::Continue
+            });
+    run.parked_after(parks);
+    run.steps(300);
+    drop(animation);
+    let held = run
+        .harness
+        .probe()
+        .published_through
+        .expect("frames were built while waiting");
+    run.harness.lose_visible_report();
+    let frames = run
+        .harness
+        .presented_until(Duration::from_secs(2), |frames| !frames.is_empty());
+    assert_eq!(frames.len(), 1, "the window is not left blank: {frames:?}");
+    assert_eq!(frames[0].frame_id, held, "the newest frame built");
+    run.harness.shutdown();
+}
+
+/// A resize event that repeats the size and scale the held frame was built
+/// at does not hold the first present back for a rebuild: the held frame
+/// is presented on the report, while the UI thread is still busy.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "only a macOS window waits for its visibility report"
+)]
+fn a_same_size_resize_before_the_visible_report_does_not_delay_the_first_present() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let view = {
+        let gate = Arc::clone(&gate);
+        move || {
+            Box::new(GatedLayout {
+                id: ElementId::new(),
+                gate,
+            }) as Box<dyn AnyView>
+        }
+    };
+    let mut run = Manual::start_before_visible(Box::new(view));
+    run.steps(8);
+    gate.store(true, Ordering::SeqCst);
+    run.harness.send(WindowEvent::Resized {
+        geometry: WindowGeometry::from_logical_pixels(400, 300, 1.0),
+    });
+    run.harness.send(WindowEvent::Occluded { occluded: false });
+    let reported = Instant::now();
+    let frames = run
+        .harness
+        .presented_until(Duration::from_secs(2), |frames| !frames.is_empty());
+    let waited = reported.elapsed();
+    gate.store(false, Ordering::SeqCst);
+    assert_eq!(frames.len(), 1, "the held frame is presented: {frames:?}");
+    assert_eq!(frames[0].viewport, Size::new(400.0, 300.0));
+    assert!(
+        waited < Duration::from_millis(200),
+        "before the backstop, with no rebuild: {waited:?}"
+    );
+    run.harness.shutdown();
+}
+
 /// A first report that says occluded also makes the held frame stale: the
 /// later visible report presents one newer frame.
 #[test]
@@ -5942,7 +6017,8 @@ fn a_resize_before_the_visible_report_shows_no_frame_at_the_old_size() {
     run.harness.shutdown();
 }
 
-/// A leaf whose layout waits while `gate` is set: a stalled UI thread.
+/// A leaf whose layout and paint wait while `gate` is set: a stalled UI
+/// thread.
 struct GatedLayout {
     id: ElementId,
     gate: Arc<AtomicBool>,
@@ -5978,7 +6054,11 @@ impl Element for GatedLayoutElement {
         constraints.constrain(Size::new(40.0, 40.0))
     }
 
-    fn render(&self, _ctx: &mut RenderContext, _size: Size) {}
+    fn render(&self, _ctx: &mut RenderContext, _size: Size) {
+        while self.gate.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     fn element_id(&self) -> ElementId {
         self.id

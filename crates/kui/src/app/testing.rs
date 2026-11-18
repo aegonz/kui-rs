@@ -44,7 +44,9 @@ use crate::view_host::{ViewContainer, ViewFactory};
 use crate::window::{LatencyProfile, WindowId, WindowSessionId};
 
 use super::host_calls::{CountingSink, HostCallCell};
-use super::render_thread::{FirstPresentRelease, PresentFrame, RenderThread, RenderTimings};
+use super::render_thread::{
+    FirstPresentHold, FirstPresentRelease, PresentFrame, RenderThread, RenderTimings,
+};
 use super::ui_thread::{UiThread, UiThreadExit, UiThreadHandle};
 use super::wake::{WakeReason, WakeSlot};
 use super::window_task::{NEW_WINDOW_FIRST_FRAME_ON_VISIBLE, WindowTask, WindowTaskParts};
@@ -298,14 +300,11 @@ pub struct LoopHarness {
     present_gate: Arc<PresentGate>,
     /// Drawables the render thread requested (`PresentFrame::acquire`).
     acquires: Arc<AtomicU32>,
-    /// What the host calls when the system reports the window visible;
-    /// taken on the first report, as the host does.
-    first_present: Option<FirstPresentRelease>,
+    /// The host's half of the held first present: the type the host
+    /// itself calls (`WindowEntry::first_present`).
+    first_present: FirstPresentHold,
     /// A clone that stays, for [`Self::first_present_waits`].
     first_present_probe: FirstPresentRelease,
-    /// A geometry event came while the first present was held
-    /// (`WindowEntry::geometry_while_held`).
-    geometry_while_held: bool,
     /// The loop's UI thread; `None` once joined.
     thread: Option<UiThreadHandle>,
     /// How many death notices the loop's UI thread sent: 1 after it
@@ -404,6 +403,7 @@ impl LoopHarness {
             first_frame_on_visible,
         );
         let first_present = render_thread.first_present_release();
+        let config_size = config.size;
         let probe = Arc::new(LoopProbe::default());
         let os_activity = Arc::new(OsActivityCell::default());
         let mut task = WindowTask::from_parts(WindowTaskParts {
@@ -458,8 +458,10 @@ impl LoopHarness {
             present_gate,
             acquires,
             first_present_probe: first_present.clone(),
-            first_present: Some(first_present),
-            geometry_while_held: false,
+            first_present: FirstPresentHold::new(
+                Some(first_present),
+                crate::event::WindowGeometry::new(config_size, 1.0),
+            ),
             thread: Some(thread),
             deaths,
             os_activity,
@@ -522,22 +524,20 @@ impl LoopHarness {
     /// it (`AppHandler::handle_occluded`).
     fn host_side(&mut self, event: &WindowEvent) {
         match event {
-            WindowEvent::Resized { .. } | WindowEvent::ScaleFactorChanged { .. }
-                if self.first_present.is_some() =>
-            {
-                self.geometry_while_held = true;
+            WindowEvent::Resized { geometry } | WindowEvent::ScaleFactorChanged { geometry } => {
+                self.first_present.note_geometry(*geometry);
             }
-            WindowEvent::Occluded { occluded: false } => {
-                if let Some(first_present) = self.first_present.take() {
-                    if std::mem::take(&mut self.geometry_while_held) {
-                        first_present.window_visible_after_geometry();
-                    } else {
-                        first_present.window_visible();
-                    }
-                }
+            WindowEvent::Occluded { occluded } => {
+                self.first_present.note_occluded(*occluded);
             }
             _ => {}
         }
+    }
+
+    /// The host takes the system's visible report but the window's queue
+    /// loses it: the window task never learns the window is visible.
+    pub fn lose_visible_report(&mut self) {
+        self.host_side(&WindowEvent::Occluded { occluded: false });
     }
 
     /// The counter behind [`Self::acquires`], readable after

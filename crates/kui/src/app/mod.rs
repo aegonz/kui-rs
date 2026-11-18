@@ -86,7 +86,7 @@ pub use clipboard::{
 };
 #[cfg(feature = "testing")]
 pub use frame_step::{CaptureSink, FrameStep, FrameStepParts, StepOutcome};
-pub(crate) use render_thread::FirstPresentRelease;
+pub(crate) use render_thread::FirstPresentHold;
 
 use std::any::TypeId;
 use std::sync::Arc;

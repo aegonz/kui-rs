@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use wgpu::PresentMode;
 
 use crate::damage::FullDamageReason;
+use crate::event::WindowGeometry;
 use crate::graphics::{CompositeCheck, Compositor, SurfaceFrameOutcome, SurfaceFrameStatus};
 use crate::layout::Size;
 use crate::render::{FrameSnapshot, RenderDeferrals};
@@ -277,6 +278,56 @@ impl FirstPresentRelease {
     #[cfg(feature = "testing")]
     pub(crate) fn waits(&self) -> u32 {
         self.0.shown_waits()
+    }
+}
+
+/// The main thread's half of a new window's held first present: the host
+/// and the test harness both decide through it. A size or scale change
+/// reported before the window is visible makes the visible report leave
+/// the release to the window task (the held frame has the old geometry);
+/// a report of the geometry the frame was built at changes nothing.
+#[derive(Default)]
+pub(crate) struct FirstPresentHold {
+    held: Option<(FirstPresentRelease, WindowGeometry)>,
+    geometry_changed: bool,
+}
+
+impl FirstPresentHold {
+    /// Hold `release`, for a first frame built at `built_at`.
+    pub(crate) fn new(release: Option<FirstPresentRelease>, built_at: WindowGeometry) -> Self {
+        Self {
+            held: release.map(|release| (release, built_at)),
+            geometry_changed: false,
+        }
+    }
+
+    /// A resize or scale change reached the window.
+    pub(crate) fn note_geometry(&mut self, geometry: WindowGeometry) {
+        if let Some((_, built_at)) = &self.held
+            && (geometry.physical_size() != built_at.physical_size()
+                || geometry.scale_factor != built_at.scale_factor)
+        {
+            self.geometry_changed = true;
+        }
+    }
+
+    /// The system reported the window occluded or not. The first visible
+    /// report releases the hold, or, after a geometry change, reports it
+    /// held for the window task to release; it returns which. Later
+    /// reports take no lock and return `None`.
+    pub(crate) fn note_occluded(&mut self, occluded: bool) -> Option<bool> {
+        if occluded {
+            return None;
+        }
+        let (release, _) = self.held.take()?;
+        let rebuild = std::mem::take(&mut self.geometry_changed);
+        if rebuild {
+            release.window_visible_after_geometry();
+        } else {
+            release.window_visible();
+        }
+        tracing::debug!(target: "kui::first_present", rebuild, "first visible report");
+        Some(rebuild)
     }
 }
 
@@ -6030,5 +6081,39 @@ mod tests {
             }
         });
         assert_eq!(timings.display_depth(), None, "a new display, a new depth");
+    }
+
+    /// A geometry report the held frame was built at changes nothing; a
+    /// size or scale that differs leaves the release to the window task.
+    #[test]
+    fn a_held_first_present_waits_for_a_rebuild_only_on_a_real_geometry_change() {
+        let built_at = WindowGeometry::from_logical_pixels(400, 300, 1.0);
+        let report = |geometry: Option<WindowGeometry>| {
+            let mailbox = Arc::new(FrameMailbox::with_first_present_held(true));
+            let release = FirstPresentRelease(Arc::clone(&mailbox));
+            let mut hold = FirstPresentHold::new(Some(release), built_at);
+            if let Some(geometry) = geometry {
+                hold.note_geometry(geometry);
+            }
+            assert_eq!(hold.note_occluded(true), None, "an occluded report");
+            let rebuild = hold.note_occluded(false);
+            assert_eq!(hold.note_occluded(false), None, "only the first report");
+            (rebuild, mailbox.is_shown())
+        };
+        assert_eq!(report(None), (Some(false), true));
+        assert_eq!(report(Some(built_at)), (Some(false), true), "same geometry");
+        assert_eq!(
+            report(Some(WindowGeometry::from_logical_pixels(410, 300, 1.0))),
+            (Some(true), false),
+            "a new size"
+        );
+        assert_eq!(
+            report(Some(built_at.with_scale_factor(2.0))),
+            (Some(true), false),
+            "a new scale"
+        );
+        let mut unheld = FirstPresentHold::new(None, built_at);
+        unheld.note_geometry(WindowGeometry::from_logical_pixels(410, 300, 1.0));
+        assert_eq!(unheld.note_occluded(false), None, "nothing held");
     }
 }
