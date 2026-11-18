@@ -106,12 +106,13 @@ impl FrameTimingsRing {
 
     /// Apply a drawable's presented `reading` to the newest record with
     /// `frame_id`, searching at most [`GPU_AMEND_SCAN`] records back, as
-    /// [`Self::amend_gpu`] does. Returns whether a record matched.
+    /// [`Self::amend_gpu`] does. Returns a copy of the amended record, or
+    /// `None` when no record matched.
     ///
     /// The reading arrives one to three refreshes after the record was
     /// committed with its present-call lower bound; until then a reader
     /// sees that bound, under `PresentCallLowerBound`.
-    pub fn amend_presented(&self, frame_id: u64, reading: DrawableReading) -> bool {
+    pub fn amend_presented(&self, frame_id: u64, reading: DrawableReading) -> Option<FrameTimings> {
         let capacity = self.capacity as u64;
         let mut state = self.state.lock();
         let scan = state.committed.min(capacity).min(GPU_AMEND_SCAN as u64);
@@ -119,10 +120,10 @@ impl FrameTimingsRing {
             let index = ((state.committed - back) % capacity) as usize;
             if state.records[index].frame_id == frame_id {
                 state.records[index].apply_drawable_reading(reading);
-                return true;
+                return Some(state.records[index]);
             }
         }
-        false
+        None
     }
 
     /// Append records committed at sequence numbers `>= cursor` to `out`,
@@ -446,10 +447,17 @@ mod tests {
             record.set_presented_lower_bound();
             ring.commit(record);
         }
-        assert!(ring.amend_presented(3, DrawableReading::Presented(25_000_000)));
-        assert!(ring.amend_presented(4, DrawableReading::Missing));
+        let amended = ring
+            .amend_presented(3, DrawableReading::Presented(25_000_000))
+            .expect("frame 3 is in the ring");
+        assert_eq!(
+            (amended.frame_id, amended.presented_ns),
+            (3, 25_000_000),
+            "the copy is the amended record"
+        );
+        assert!(ring.amend_presented(4, DrawableReading::Missing).is_some());
         assert!(
-            !ring.amend_presented(99, DrawableReading::Missing),
+            ring.amend_presented(99, DrawableReading::Missing).is_none(),
             "an unknown frame is reported, not invented"
         );
         let mut out = Vec::new();
@@ -481,8 +489,14 @@ mod tests {
             ring.commit(record(frame_id));
         }
         let back_33 = 41 - 33;
-        assert!(!ring.amend_presented(back_33, DrawableReading::Presented(7)));
-        assert!(ring.amend_presented(41 - 32, DrawableReading::Presented(7)));
+        assert!(
+            ring.amend_presented(back_33, DrawableReading::Presented(7))
+                .is_none()
+        );
+        assert!(
+            ring.amend_presented(41 - 32, DrawableReading::Presented(7))
+                .is_some()
+        );
         let mut out = Vec::new();
         ring.latest(64, &mut out);
         assert_eq!(

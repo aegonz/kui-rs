@@ -369,6 +369,13 @@ impl WindowTimings {
         self.presented_timed_wakes.load(Ordering::Relaxed)
     }
 
+    /// Recorder: a frame's record took its drawable's reading; an exact one
+    /// feeds the input-to-glass histograms (render thread).
+    #[doc(hidden)]
+    pub fn note_presented_glass(&self, record: &FrameTimings) {
+        self.input_latency.lock().record_glass(record);
+    }
+
     /// Recorder: the render thread woke to read readings (render thread).
     #[doc(hidden)]
     pub fn note_presented_timed_wake(&self) {
