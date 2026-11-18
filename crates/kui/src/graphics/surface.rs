@@ -170,6 +170,22 @@ pub struct SurfaceFrameOutcome {
     present_returned_at: Option<Instant>,
     /// What this present's sentinel ring knew of the GPU's time (G-time).
     gpu_cost: GpuCostSample,
+    /// The id of the drawable this frame was presented in, when the window's
+    /// layer reports presented times (`metrics`, macOS).
+    #[cfg(feature = "metrics")]
+    drawable_id: Option<u64>,
+}
+
+/// A drawable's presented reading, as the render thread drains it: the
+/// instant it reached the glass, or `None` when it reported no time.
+#[cfg(feature = "metrics")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawablePresented {
+    /// The drawable's id, as [`SurfaceFrameOutcome::drawable_id`] gives it.
+    pub(crate) drawable_id: u64,
+    /// When it was presented; `None` for a drawable that was skipped or
+    /// never shown.
+    pub(crate) at: Option<Instant>,
 }
 
 impl SurfaceFrameOutcome {
@@ -190,6 +206,8 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(feature = "metrics")]
+            drawable_id: None,
         }
     }
 
@@ -206,6 +224,8 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(feature = "metrics")]
+            drawable_id: None,
         }
     }
 
@@ -231,8 +251,9 @@ impl SurfaceFrameOutcome {
     }
 
     /// When `Queue::present` returned, for a submitted frame. It is a lower
-    /// bound on presentation (`PresentedSource::PresentCallLowerBound`;
-    /// owner decision 7 is pending).
+    /// bound on presentation (`PresentedSource::PresentCallLowerBound`); the
+    /// drawable's own reading arrives later, by [`Self::drawable_id`]
+    /// (`metrics`).
     #[inline]
     pub const fn present_returned_at(self) -> Option<Instant> {
         self.present_returned_at
@@ -246,6 +267,23 @@ impl SurfaceFrameOutcome {
     #[inline]
     pub const fn gpu_cost(self) -> GpuCostSample {
         self.gpu_cost
+    }
+
+    /// This outcome with the drawable its frame was presented in.
+    #[cfg(feature = "metrics")]
+    #[inline]
+    pub(crate) const fn with_drawable(mut self, drawable_id: Option<u64>) -> Self {
+        self.drawable_id = drawable_id;
+        self
+    }
+
+    /// The id of the drawable a submitted frame was presented in, when the
+    /// window's layer reports presented times: the key its reading comes
+    /// back under (`metrics`, macOS; `None` elsewhere and for a skip).
+    #[cfg(feature = "metrics")]
+    #[inline]
+    pub(crate) const fn drawable_id(self) -> Option<u64> {
+        self.drawable_id
     }
 
     /// Return the exact `Queue::present` return instant, when one exists.
@@ -265,6 +303,8 @@ impl SurfaceFrameOutcome {
             stamps: RenderStageStamps::new(),
             present_returned_at: None,
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(feature = "metrics")]
+            drawable_id: None,
         }
     }
 
@@ -283,6 +323,8 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at,
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(feature = "metrics")]
+            drawable_id: None,
         }
     }
 
@@ -303,6 +345,8 @@ impl SurfaceFrameOutcome {
             stamps,
             present_returned_at: Some(present_returned_at),
             gpu_cost: GpuCostSample::Unmeasured,
+            #[cfg(feature = "metrics")]
+            drawable_id: None,
         }
     }
 }
@@ -511,11 +555,32 @@ pub struct WindowSurface {
     /// # Isolation Guarantee
     ///
     /// This surface is permanently bound to one specific OS window (set at
-    /// creation time via `instance.create_surface(window)`). The binding is
-    /// immutable - you cannot redirect this surface to render to a different
-    /// window. This guarantees that rendering operations on this surface
-    /// will only ever affect the window it was created for.
+    /// creation time: on macOS on the window's own Metal layer, elsewhere
+    /// via `instance.create_surface(window)`). The binding is immutable -
+    /// you cannot redirect this surface to render to a different window.
+    /// This guarantees that rendering operations on this surface will only
+    /// ever affect the window it was created for.
     surface: Surface<'static>,
+
+    /// The window, kept at least as long as `surface` (declared after it):
+    /// a surface on the window's own layer does not hold it, and wgpu's
+    /// acquire reads the layer's view.
+    #[cfg(target_os = "macos")]
+    _window: Arc<Window>,
+
+    /// What the window's layer shares with this thread: its drawables'
+    /// presented times, and the id of the drawable each acquire returned.
+    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    drawable_tap: Arc<super::metal_layer::DrawableTap>,
+
+    /// Where this thread's reads of the tap's ring stand.
+    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    presented_reader: kui_frame::PresentedReader,
+
+    /// Converts the presented readings' host time to instants; resampled
+    /// once a second, when a reading finds it stale.
+    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    host_clock: kui_frame::vsync::macos::host_time::HostClock,
 
     /// Current configuration for the swap chain.
     ///
@@ -815,7 +880,7 @@ impl WindowSurface {
         let low_latency = latency_profile.low_latency_present_mode();
         let size = window.inner_size();
 
-        // Query display capabilities before moving `window` into create_surface.
+        // Query display capabilities first.
         //
         // On macOS the window has been made visible but may not yet be placed
         // on an NSScreen at this point, so `DisplayInfo::for_window` can return
@@ -829,7 +894,18 @@ impl WindowSurface {
             .map(|d| d.presents_at_variable_rate(window.fullscreen().is_some()))
             .unwrap_or(cfg!(target_os = "macos") && low_latency);
 
-        // Create the surface from the window handle
+        // On macOS the surface goes on the window's own Metal layer, which
+        // reports its drawables' presented times (metrics builds).
+        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        let drawable_tap = super::metal_layer::DrawableTap::new();
+        #[cfg(all(target_os = "macos", feature = "metrics"))]
+        let tap = Some(Arc::clone(&drawable_tap));
+        #[cfg(all(target_os = "macos", not(feature = "metrics")))]
+        let tap = None;
+        #[cfg(target_os = "macos")]
+        let surface = super::metal_layer::create_window_surface(&context.instance, &window, tap)
+            .expect("Failed to create surface");
+        #[cfg(not(target_os = "macos"))]
         let surface = context
             .instance
             .create_surface(window)
@@ -942,6 +1018,14 @@ impl WindowSurface {
         Self {
             acquired: None,
             surface,
+            #[cfg(target_os = "macos")]
+            _window: window,
+            #[cfg(all(target_os = "macos", feature = "metrics"))]
+            drawable_tap,
+            #[cfg(all(target_os = "macos", feature = "metrics"))]
+            presented_reader: kui_frame::PresentedReader::new(),
+            #[cfg(all(target_os = "macos", feature = "metrics"))]
+            host_clock: kui_frame::vsync::macos::host_time::HostClock::sample(),
             config,
             device: context.device.clone(),
             queue: context.queue.clone(),
@@ -1194,7 +1278,10 @@ impl WindowSurface {
         // Submit commands and present
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame);
-        SurfaceFrameOutcome::submitted(RenderStageStamps::new())
+        let outcome = SurfaceFrameOutcome::submitted(RenderStageStamps::new());
+        #[cfg(feature = "metrics")]
+        let outcome = outcome.with_drawable(self.presented_drawable());
+        outcome
     }
 
     /// Renders primitives to the surface.
@@ -1522,6 +1609,8 @@ impl WindowSurface {
         let outcome = SurfaceFrameOutcome::submitted(stamps);
         let gpu_cost = self.gpu_completion.after_present(submitted_ns);
         self.renderer.finalize_frame();
+        #[cfg(feature = "metrics")]
+        let outcome = outcome.with_drawable(self.presented_drawable());
         outcome.with_gpu_cost(gpu_cost)
     }
 
@@ -1705,6 +1794,54 @@ impl WindowSurface {
     #[cfg(feature = "gpu-timing")]
     pub(crate) fn cancel_gpu_timing_frame(&mut self) {
         self.renderer.cancel_gpu_timing_frame();
+    }
+
+    /// The drawable the frame just presented was acquired in: the layer's
+    /// last acquire, since a frame presents the one drawable it holds. One
+    /// relaxed load; `None` off macOS.
+    #[cfg(feature = "metrics")]
+    #[inline]
+    fn presented_drawable(&self) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        return self.drawable_tap.last_acquired();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// Hand each presented reading that arrived since the last call to
+    /// `each`, in arrival order, and return how many the ring dropped
+    /// unread meanwhile. Reads no clock, except to resample the host clock
+    /// once a second; never allocates. Nothing arrives off macOS.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn drain_presented(&mut self, mut each: impl FnMut(DrawablePresented)) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            use kui_frame::vsync::macos::host_time::{HostClock, secs_to_host_ns};
+
+            let dropped_before = self.presented_reader.dropped();
+            let clock = &mut self.host_clock;
+            self.drawable_tap
+                .ring()
+                .drain(&mut self.presented_reader, |entry| {
+                    let at = entry.reading_host_s().map(|seconds| {
+                        let host_ns = secs_to_host_ns(seconds);
+                        if clock.is_stale_at_host_ns(host_ns) {
+                            *clock = HostClock::sample();
+                        }
+                        clock.to_instant(host_ns)
+                    });
+                    each(DrawablePresented {
+                        drawable_id: entry.drawable_id,
+                        at,
+                    });
+                });
+            self.presented_reader.dropped() - dropped_before
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &mut each;
+            0
+        }
     }
 
     /// Move finished main-pass GPU timings into `out` (`gpu-timing`).
@@ -2449,6 +2586,38 @@ mod tests {
         assert!(
             body.trim_end().ends_with("outcome.with_gpu_cost(gpu_cost)"),
             "the outcome carries the ring's sample"
+        );
+    }
+
+    /// On macOS a window's surface is made on KUI's own Metal layer, never
+    /// by wgpu from the window, so every drawable passes through that layer.
+    /// A `WindowSurface` needs a window, so this reads the production source.
+    #[test]
+    fn a_macos_window_surface_is_made_on_the_window_layer() {
+        let source = include_str!("surface.rs");
+        let production = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("surface.rs has a test module")];
+        let body = method_body(
+            production,
+            "pub fn new(\n        context: &GraphicsContext,",
+        );
+        assert!(
+            body.contains(
+                "#[cfg(target_os = \"macos\")]\n        let surface =\n            super::metal_layer::create_window_surface("
+            ),
+            "macOS makes the surface on the window layer"
+        );
+        assert!(
+            body.contains(
+                "#[cfg(not(target_os = \"macos\"))]\n        let surface = context\n            .instance\n            .create_surface(window)"
+            ),
+            "only other platforms let wgpu make it from the window"
+        );
+        assert_eq!(
+            production.matches("\n            .create_surface(").count(),
+            1,
+            "and nothing else makes a surface from a window"
         );
     }
 

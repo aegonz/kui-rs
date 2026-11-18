@@ -1,19 +1,299 @@
 //! The window surface's `CAMetalLayer` (macOS).
 //!
-//! wgpu-hal creates the layer, as a sublayer of the window view's own layer
-//! (raw-window-metal), and keeps it behind a lock
-//! (`wgpu_hal::metal::Surface::render_layer`); these calls reach it through
+//! KUI makes the window's Metal layer itself, a [`WindowLayer`], and gives
+//! it to wgpu when it creates the window's surface
+//! ([`create_window_surface`]). wgpu-hal then keeps it behind a lock
+//! (`wgpu_hal::metal::Surface::render_layer`) and calls its `nextDrawable`
+//! for every drawable it acquires; [`configure_layer`] reaches it through
 //! `wgpu::Surface::as_hal`, which finds no layer when the surface is not a
-//! Metal surface. Nothing in wgpu-hal or raw-window-metal writes the
-//! properties set here: raw-window-metal's observer writes only the layer's
-//! `contentsScale` and `frame`.
+//! Metal surface. The layer sits where raw-window-metal put the one wgpu
+//! made before: a sublayer of the view's own layer that follows its bounds
+//! and scale. Nothing in wgpu-hal writes the properties `configure_layer`
+//! sets.
+//!
+//! With a [`DrawableTap`], the layer adds one presented handler to each
+//! drawable it hands out and notes the drawable's id; the handler writes
+//! the drawable's presented time into the tap's ring. The handler and the
+//! drawing thread share the ring and nothing else.
+//!
+//! Untestable without a window: whether the handlers fire for drawables on
+//! screen, and the presented times they report. The layer's geometry, its
+//! hand-off to wgpu, the acquires through it and the tap are tested here
+//! headless.
 
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use block2_06::RcBlock;
+use kui_frame::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedRing};
+use objc2_06::rc::{Retained, Weak};
+use objc2_06::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
+use objc2_06::{AnyThread, ClassType, DefinedClass, define_class, msg_send};
 use objc2_core_graphics_03::CGColor;
+use objc2_foundation_03::{
+    NSDictionary, NSKeyValueChangeKey, NSKeyValueChangeNewKey, NSKeyValueObservingOptions,
+    NSNumber, NSObjectNSKeyValueObserverRegistration, NSString, NSValue, ns_string,
+};
+use objc2_metal_03::MTLDrawable;
 use objc2_quartz_core_03::{
-    CALayerContentsGravity, CAMetalLayer, CATransaction, kCAGravityBottomLeft, kCAGravityTopLeft,
+    CALayer, CALayerContentsGravity, CAMetalDrawable, CAMetalLayer, CATransaction,
+    kCAGravityBottomLeft, kCAGravityTopLeft,
 };
 
 use crate::style::Color;
+
+/// What a window's layer shares with the render thread: the ring its
+/// drawables' presented handlers write, and the id of the drawable its last
+/// `nextDrawable` returned.
+///
+/// The handlers run on a thread Metal picks and touch only the ring. The
+/// last-acquired id is written in `nextDrawable`, which wgpu calls on the
+/// render thread inside `get_current_texture`, and read there right after.
+#[derive(Debug)]
+pub(crate) struct DrawableTap {
+    ring: PresentedRing,
+    /// The last acquired drawable's id + 1 (0 = none yet; ids start at 0).
+    last_acquired: AtomicU64,
+}
+
+// Only `metrics` builds give a window's layer a tap.
+#[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+impl DrawableTap {
+    /// A tap with an empty ring. Its only allocation.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ring: PresentedRing::new(PRESENTED_RING_CAPACITY),
+            last_acquired: AtomicU64::new(0),
+        })
+    }
+
+    /// The ring the presented handlers write.
+    pub(crate) const fn ring(&self) -> &PresentedRing {
+        &self.ring
+    }
+
+    /// The id of the drawable the layer's last `nextDrawable` returned.
+    pub(crate) fn last_acquired(&self) -> Option<u64> {
+        self.last_acquired.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    fn note_acquired(&self, drawable_id: u64) {
+        self.last_acquired
+            .store(drawable_id.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    fn note_presented(&self, drawable_id: u64, presented_host_s: f64) {
+        self.ring.push(PresentedEntry {
+            drawable_id,
+            presented_host_s,
+        });
+    }
+}
+
+type PresentedHandler = RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLDrawable>>)>;
+
+/// A [`WindowLayer`]'s state.
+pub(crate) struct WindowLayerIvars {
+    /// The view's layer this one follows. Weak: the view's layer holds this
+    /// one as a sublayer.
+    root: Weak<CALayer>,
+    /// The tap and the one handler block every drawable gets, or neither.
+    tap: Option<(Arc<DrawableTap>, PresentedHandler)>,
+}
+
+define_class!(
+    /// The window's Metal layer: a `CAMetalLayer` that follows its view's
+    /// layer, and taps the drawables it hands out.
+    //
+    // SAFETY:
+    // - CAMetalLayer has no subclassing requirements this breaks: the
+    //   subclass calls super's `nextDrawable` and returns its drawable
+    //   unchanged, and forwards key-value notifications it did not register.
+    // - `Drop` calls no overridden method and does not retain the layer.
+    #[unsafe(super(CAMetalLayer, CALayer, NSObject))]
+    #[name = "KuiWindowMetalLayer"]
+    #[ivars = WindowLayerIvars]
+    pub(crate) struct WindowLayer;
+
+    impl WindowLayer {
+        #[unsafe(method_id(nextDrawable))]
+        fn next_drawable(&self) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+            // SAFETY: super's `nextDrawable` takes no arguments and returns
+            // a drawable or nil.
+            let drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> =
+                unsafe { msg_send![super(self), nextDrawable] };
+            if let (Some(drawable), Some((tap, handler))) = (&drawable, &self.ivars().tap) {
+                // SAFETY: the block is a live heap block this layer owns;
+                // Metal copies it, which for a heap block is a retain.
+                unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(handler)) };
+                tap.note_acquired(drawable.drawableID() as u64);
+            }
+            drawable
+        }
+
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe_value(
+            &self,
+            key_path: Option<&NSString>,
+            object: Option<&AnyObject>,
+            change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
+            context: *mut c_void,
+        ) {
+            if context != Self::observer_context() {
+                // SAFETY: the superclass's own method, with its signature.
+                return unsafe {
+                    msg_send![
+                        super(self),
+                        observeValueForKeyPath: key_path,
+                        ofObject: object,
+                        change: change,
+                        context: context,
+                    ]
+                };
+            }
+            self.follow_root(key_path, change);
+        }
+    }
+);
+
+impl Drop for WindowLayer {
+    fn drop(&mut self) {
+        // A view layer that went first took its observers with it.
+        if let Some(root) = self.ivars().root.load() {
+            // SAFETY: `new` registered this layer for these key paths.
+            unsafe {
+                root.removeObserver_forKeyPath(self, ns_string!("contentsScale"));
+                root.removeObserver_forKeyPath(self, ns_string!("bounds"));
+            }
+        }
+    }
+}
+
+impl WindowLayer {
+    /// A layer added as a sublayer of `root`, at its bounds and scale and
+    /// following them. With a `tap`, its drawables report their presented
+    /// times there.
+    pub(crate) fn new(root: &CALayer, tap: Option<Arc<DrawableTap>>) -> Retained<Self> {
+        let tap = tap.map(|tap| {
+            let ring_tap = Arc::clone(&tap);
+            let handler: PresentedHandler =
+                RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal hands the handler the live drawable.
+                    let drawable = unsafe { drawable.as_ref() };
+                    ring_tap.note_presented(drawable.drawableID() as u64, drawable.presentedTime());
+                });
+            (tap, handler)
+        });
+        let this = Self::alloc().set_ivars(WindowLayerIvars {
+            root: Weak::new(root),
+            tap,
+        });
+        // SAFETY: CAMetalLayer's initializer on a fresh allocation.
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        root.addSublayer(&this);
+        // Observed rather than autoresized, as raw-window-metal does: on
+        // macOS 14 and later an autoresizing mask can leave fractional
+        // bounds that do not reach the sublayer. `Initial` sets the values
+        // now.
+        let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Initial;
+        // SAFETY: `Drop` removes the observers before the layer is freed.
+        unsafe {
+            root.addObserver_forKeyPath_options_context(
+                &this,
+                ns_string!("contentsScale"),
+                options,
+                Self::observer_context(),
+            );
+            root.addObserver_forKeyPath_options_context(
+                &this,
+                ns_string!("bounds"),
+                options,
+                Self::observer_context(),
+            );
+        }
+        this
+    }
+
+    /// Tells this class's notifications from its superclass's.
+    fn observer_context() -> *mut c_void {
+        std::ptr::from_ref::<AnyClass>(Self::class())
+            .cast_mut()
+            .cast()
+    }
+
+    /// Take the view layer's new scale or bounds. Inside a notification a
+    /// transaction is open, so the change does not animate.
+    fn follow_root(
+        &self,
+        key_path: Option<&NSString>,
+        change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
+    ) {
+        // SAFETY: a framework-provided constant.
+        let key = unsafe { NSKeyValueChangeNewKey };
+        let Some(new) = change.and_then(|change| change.objectForKey(key)) else {
+            return;
+        };
+        if key_path == Some(ns_string!("contentsScale")) {
+            if let Ok(scale) = new.downcast::<NSNumber>() {
+                self.setContentsScale(scale.as_cgfloat());
+            }
+        } else if key_path == Some(ns_string!("bounds")) {
+            // The frame, not just the bounds: it keeps the view layer's
+            // origin too.
+            if let Some(bounds) = new.downcast::<NSValue>().ok().and_then(|v| v.get_rect()) {
+                self.setFrame(bounds);
+            }
+        }
+    }
+}
+
+/// A surface on the window's own layer, made and added under the view's
+/// layer, or `None` when the window is not an AppKit window. Call it on the
+/// main thread, as wgpu's own surface creation for a window is.
+///
+/// The surface does not keep the window alive: the caller keeps it at
+/// least as long as the surface, so the layer's view outlives its acquires.
+pub(crate) fn create_window_surface(
+    instance: &wgpu::Instance,
+    window: &winit::window::Window,
+    tap: Option<Arc<DrawableTap>>,
+) -> Option<wgpu::Surface<'static>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window.window_handle().ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
+    // call, and window handles are used on the main thread.
+    let view: &NSObject = unsafe { appkit.ns_view.cast().as_ref() };
+    // SAFETY: `setWantsLayer:` takes a BOOL; `layer` returns the view's
+    // layer, which a view that wants one has.
+    let root: Option<Retained<CALayer>> = unsafe {
+        let _: () = msg_send![view, setWantsLayer: true];
+        msg_send![view, layer]
+    };
+    let layer = WindowLayer::new(&*root?, tap);
+    // SAFETY: the layer is live and wgpu-hal retains it; the view's layer
+    // holds it too, until the view goes.
+    unsafe { surface_on_layer(instance, &layer) }.ok()
+}
+
+/// A wgpu surface on `layer`.
+///
+/// # Safety
+///
+/// `layer` must be live; wgpu-hal retains it.
+unsafe fn surface_on_layer(
+    instance: &wgpu::Instance,
+    layer: &WindowLayer,
+) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError> {
+    let ptr = std::ptr::from_ref(layer).cast_mut().cast::<c_void>();
+    // SAFETY: the caller's.
+    unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr)) }
+}
 
 /// Set up a new window's layer, in one lock of it:
 /// - paint the part no drawable covers with `background`: the whole layer
@@ -84,6 +364,19 @@ mod tests {
     use objc2_quartz_core_03::{CALayer, CATransaction};
 
     use super::*;
+
+    /// A Metal-only instance and a surface on the window layer, by the path
+    /// a window's surface takes.
+    fn window_surface_on(layer: &WindowLayer) -> (wgpu::Instance, wgpu::Surface<'static>) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        // SAFETY: the layer is live; wgpu-hal retains it, and every test
+        // drops the surface before the layer.
+        let surface = unsafe { surface_on_layer(&instance, layer) }.expect("a Metal surface");
+        (instance, surface)
+    }
 
     /// A Metal-only instance and a surface on `layer`, with no window.
     fn surface_on(layer: &CAMetalLayer) -> (wgpu::Instance, wgpu::Surface<'static>) {
@@ -197,6 +490,143 @@ mod tests {
         // SAFETY: a framework-provided constant.
         let srgb = unsafe { kCGColorSpaceSRGB };
         assert!(name.as_deref() == Some(srgb), "the background is in sRGB");
+        drop(surface);
+    }
+
+    /// The window's own layer starts at, and then follows, its view's
+    /// layer's bounds and scale, as raw-window-metal's layer did.
+    #[test]
+    fn the_window_layer_follows_the_view_layer() {
+        use objc2_foundation_03::{NSPoint as CGPoint, NSRect as CGRect, NSSize as CGSize};
+
+        let root = CALayer::new();
+        root.setContentsScale(2.0);
+        root.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(80.0, 60.0)));
+        let layer = WindowLayer::new(&root, None);
+        assert_eq!(layer.contentsScale(), 2.0, "the scale it starts with");
+        assert_eq!(layer.bounds().size, CGSize::new(80.0, 60.0));
+        root.setContentsScale(3.0);
+        root.setBounds(CGRect::new(
+            CGPoint::new(10.0, 20.0),
+            CGSize::new(30.0, 40.0),
+        ));
+        assert_eq!(layer.contentsScale(), 3.0, "a new display's scale");
+        assert_eq!(layer.position(), CGPoint::new(25.0, 40.0));
+        assert_eq!(
+            layer.bounds(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(30.0, 40.0))
+        );
+        // SAFETY: the array is read, not mutated.
+        let sublayers = unsafe { root.sublayers() }.expect("the view layer has a sublayer");
+        assert_eq!(sublayers.count(), 1);
+    }
+
+    /// Either layer can go first: the window layer stops observing a view
+    /// layer that outlives it, and outlives one that does not.
+    #[test]
+    fn the_window_layer_and_its_view_layer_drop_in_either_order() {
+        let root = CALayer::new();
+        let layer = WindowLayer::new(&root, None);
+        drop(root);
+        drop(layer);
+
+        let root = CALayer::new();
+        let layer = WindowLayer::new(&root, None);
+        layer.removeFromSuperlayer();
+        drop(layer);
+        root.setContentsScale(3.0);
+    }
+
+    /// The surface KUI creates is on its own layer, and the layer's set-up
+    /// reaches it.
+    #[test]
+    fn configure_layer_reaches_the_window_layer() {
+        let root = CALayer::new();
+        root.setGeometryFlipped(true);
+        let layer = WindowLayer::new(&root, None);
+        let (_instance, surface) = window_surface_on(&layer);
+        assert!(configure_layer(&surface, Color::rgb(1, 2, 3)));
+        assert!(layer.backgroundColor().is_some(), "the background is set");
+        // SAFETY: a framework-provided constant.
+        assert_eq!(&*layer.contentsGravity(), unsafe { kCAGravityBottomLeft });
+        drop(surface);
+    }
+
+    /// A tap records the drawable each acquire returned, and a presented
+    /// reading lands in its ring, a zero time as no reading.
+    #[test]
+    fn a_tap_records_acquires_and_readings() {
+        let tap = DrawableTap::new();
+        assert_eq!(tap.last_acquired(), None, "no drawable yet");
+        tap.note_acquired(0);
+        assert_eq!(tap.last_acquired(), Some(0), "drawable ids start at 0");
+        tap.note_acquired(7);
+        assert_eq!(tap.last_acquired(), Some(7));
+        tap.note_presented(7, 12.5);
+        tap.note_presented(8, 0.0);
+        let mut reader = kui_frame::PresentedReader::new();
+        let mut seen = Vec::new();
+        tap.ring().drain(&mut reader, |entry| {
+            seen.push((entry.drawable_id, entry.reading_host_s()))
+        });
+        assert_eq!(seen, [(7, Some(12.5)), (8, None)]);
+    }
+
+    /// Every drawable wgpu acquires on the surface passes through the
+    /// window layer, which records its id. Needs a Metal device, not a
+    /// window; skips loudly without one.
+    #[test]
+    fn acquires_on_the_surface_pass_through_the_window_layer() {
+        let root = CALayer::new();
+        let tap = DrawableTap::new();
+        let layer = WindowLayer::new(&root, Some(Arc::clone(&tap)));
+        let (instance, surface) = window_surface_on(&layer);
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+        else {
+            eprintln!(
+                "SKIPPED acquires_on_the_surface_pass_through_the_window_layer: no Metal adapter"
+            );
+            return;
+        };
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a device on the Metal adapter");
+        let caps = surface.get_capabilities(&adapter);
+        surface.configure(
+            &device,
+            &wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: caps.formats[0],
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                width: 64,
+                height: 64,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+            },
+        );
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let (wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = surface.get_current_texture()
+            else {
+                panic!("no drawable from the window layer");
+            };
+            ids.push(
+                tap.last_acquired()
+                    .expect("the acquire passed through the layer"),
+            );
+            drop(frame);
+        }
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "new drawables each time: {ids:?}"
+        );
         drop(surface);
     }
 }

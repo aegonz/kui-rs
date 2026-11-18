@@ -291,6 +291,22 @@ impl Compositor {
         self.surface.available_present_modes()
     }
 
+    /// Hand each drawable reading that arrived since the last call to
+    /// `each`; returns how many the layer's ring dropped unread (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub(crate) fn drain_presented(
+        &mut self,
+        each: impl FnMut(crate::graphics::DrawablePresented),
+    ) -> u64 {
+        self.surface.drain_presented(each)
+    }
+
+    /// The surface's configured present mode.
+    #[cfg(feature = "metrics")]
+    pub(crate) const fn present_mode(&self) -> PresentMode {
+        self.surface.present_mode()
+    }
+
     /// Move finished main-pass GPU timings into `out` (`gpu-timing`).
     #[cfg(feature = "gpu-timing")]
     pub(crate) fn drain_gpu_frame_timings(

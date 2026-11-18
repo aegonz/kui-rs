@@ -1032,13 +1032,24 @@ fn window_vsync(
 /// when a field changed. `Moved` fires for every step of a drag, so an
 /// unchanged display logs nothing. The present-mode predicate is derived
 /// from the cache by [`sync_present_caps`] (S-05), and the period seed
-/// reads it too (S-06).
-fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>>) {
+/// reads it too (S-06). Returns whether the display changed.
+fn log_display_change_if_new(window: &Window, last: &RefCell<Option<DisplayInfo>>) -> bool {
     if let Some(info) = DisplayInfo::for_window(window)
         && cache_display_info(last, info)
         && let Some(info) = last.borrow().as_ref()
     {
         tracing::debug!(target: "kui::display", %info, "the window's display changed");
+        return true;
+    }
+    false
+}
+
+/// Tell the window's timings that its display changed: the display depth
+/// the render thread reads belongs to one display (`metrics`).
+#[cfg(feature = "metrics")]
+fn note_display_changed(session_id: WindowSessionId) {
+    if let Some(timings) = crate::metrics::window_timings(session_id) {
+        timings.note_display_changed();
     }
 }
 
@@ -1320,7 +1331,8 @@ impl AppHandler {
         let Some(entry) = self.windows.get(id) else {
             return;
         };
-        log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
+        // The window task, and its timings, do not exist yet.
+        let _ = log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
         if sync_present_caps(entry) {
             watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
         }
@@ -1566,7 +1578,10 @@ impl AppHandler {
         // onto another monitor: refresh the display first, since the frame
         // interval reads its native period (S-06), then re-send the
         // present-mode predicate if it changed (S-05).
-        log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
+        if log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info) {
+            #[cfg(feature = "metrics")]
+            note_display_changed(session_id);
+        }
         send_frame_interval_if_changed(entry);
         if sync_present_caps(entry) {
             watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());
@@ -1636,7 +1651,10 @@ impl AppHandler {
         // (S-06), then re-send the present-mode predicate if it changed
         // (S-05). `Moved` fires for every step of a drag; only a changed
         // interval or predicate is forwarded.
-        log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info);
+        if log_display_change_if_new(entry.window.as_ref(), &entry.last_display_info) {
+            #[cfg(feature = "metrics")]
+            note_display_changed(session_id);
+        }
         send_frame_interval_if_changed(entry);
         if sync_present_caps(entry) {
             watch_full_screen_exit(&mut self.full_screen_exits, entry.window.id());

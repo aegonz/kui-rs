@@ -264,6 +264,21 @@ pub(crate) trait PresentFrame {
     /// loop recycles it as a rider-clean shell either way.
     fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome;
 
+    /// Hand each drawable reading that arrived since the last call to
+    /// `each`, and return how many the layer's ring dropped unread
+    /// (`metrics`). Test presenters report none unless scripted to.
+    #[cfg(feature = "metrics")]
+    fn drain_presented(&mut self, _each: impl FnMut(crate::graphics::DrawablePresented)) -> u64 {
+        0
+    }
+
+    /// The surface's present mode, which the display depth belongs to
+    /// (`metrics`). Test presenters have none unless scripted to.
+    #[cfg(feature = "metrics")]
+    fn present_mode(&self) -> Option<PresentMode> {
+        None
+    }
+
     /// Move finished GPU frame timings into `out` (`gpu-timing`).
     #[cfg(feature = "gpu-timing")]
     fn drain_gpu_frame_timings(&mut self, _out: &mut Vec<kui_frame::timings::GpuFrameTiming>) {}
@@ -398,6 +413,16 @@ impl PresentFrame for Compositor {
         present_checked(self, snapshot)
     }
 
+    #[cfg(feature = "metrics")]
+    fn drain_presented(&mut self, each: impl FnMut(crate::graphics::DrawablePresented)) -> u64 {
+        Compositor::drain_presented(self, each)
+    }
+
+    #[cfg(feature = "metrics")]
+    fn present_mode(&self) -> Option<PresentMode> {
+        Some(Compositor::present_mode(self))
+    }
+
     #[cfg(feature = "gpu-timing")]
     fn drain_gpu_frame_timings(&mut self, out: &mut Vec<kui_frame::timings::GpuFrameTiming>) {
         Compositor::drain_gpu_frame_timings(self, out);
@@ -521,6 +546,8 @@ fn render_loop_with_clock(
     }
     #[cfg(feature = "gpu-timing")]
     let mut gpu_frames: Vec<kui_frame::timings::GpuFrameTiming> = Vec::with_capacity(8);
+    #[cfg(feature = "metrics")]
+    let mut readings = PresentedTimes::new();
     // Whether a frame has been presented: until one has, an occluded skip
     // asks the window task for a re-produce.
     let mut has_presented = false;
@@ -540,6 +567,9 @@ fn render_loop_with_clock(
     while mailbox.wait_for_publication() {
         #[cfg(feature = "metrics")]
         let render_thread_started_at = clock.now();
+        // Readings that arrived while this thread waited.
+        #[cfg(feature = "metrics")]
+        readings.settle(timings, &mut presenter);
         presenter.apply_surface_riders(mailbox.take_surface_riders());
         // A9: take the newest publication before any acquire, check it,
         // and acquire only for a composite that changes the screen. Only
@@ -620,7 +650,8 @@ fn render_loop_with_clock(
                 // The window task feeds it to the scheduler on its next
                 // iteration; the store raises no wake. `exact: false`: the
                 // instant is the present call's return, a lower bound on
-                // when the frame is shown, until owner decision 7.
+                // when the frame is shown. The drawable's own reading
+                // arrives frames later and amends the frame's record only.
                 if let Some(at) = present_returned_at {
                     crate::metrics::startup::StartupTimeline::global()
                         .stamp_at(crate::metrics::startup::StartupStage::FirstPresent, at);
@@ -691,10 +722,139 @@ fn render_loop_with_clock(
             }
         }
         #[cfg(feature = "metrics")]
-        commit_render_timings(timings, snapshot.frame_id, &mut snapshot.timings, outcome);
+        {
+            commit_render_timings(timings, snapshot.frame_id, &mut snapshot.timings, outcome);
+            readings.note(timings, &snapshot.timings, outcome);
+            readings.settle(timings, &mut presenter);
+        }
         #[cfg(feature = "gpu-timing")]
         amend_gpu_timings(timings, &mut presenter, &mut gpu_frames);
         recycle_spent(mailbox, snapshot);
+    }
+    // Readings that arrived during the last frame.
+    #[cfg(feature = "metrics")]
+    readings.settle(timings, &mut presenter);
+}
+
+/// The render thread's side of the drawables' presented readings: the
+/// presented frames waiting for theirs, and the display depth the joined
+/// ones show (`metrics`).
+///
+/// A reading arrives one to three refreshes after its frame's present, on
+/// whatever drain comes next: each wake, and after each commit. It joins
+/// its frame by drawable id, and the frame's committed record trades its
+/// present-call lower bound for the reading (or is marked
+/// `DrawableMissing`). Until then a reader sees the lower bound. Nothing
+/// here allocates or reads a clock.
+#[cfg(feature = "metrics")]
+struct PresentedTimes {
+    join: kui_frame::PresentedJoin,
+    depth: kui_frame::DisplayDepth,
+    /// The present mode and display generation the depth belongs to.
+    present_mode: Option<PresentMode>,
+    display_generation: u64,
+    /// The newest frame noted before the depth's last reset: its reading,
+    /// and every older one, belongs to the previous display or mode.
+    reset_at_frame: u64,
+    newest_noted: u64,
+}
+
+#[cfg(feature = "metrics")]
+impl PresentedTimes {
+    const fn new() -> Self {
+        Self {
+            join: kui_frame::PresentedJoin::new(),
+            depth: kui_frame::DisplayDepth::new(),
+            present_mode: None,
+            display_generation: 0,
+            reset_at_frame: 0,
+            newest_noted: 0,
+        }
+    }
+
+    /// Remember a presented frame's drawable, with the refresh it aimed at.
+    fn note(
+        &mut self,
+        timings: &RenderTimings,
+        record: &kui_frame::timings::FrameTimings,
+        outcome: SurfaceFrameOutcome,
+    ) {
+        let (Some(sink), Some(drawable_id)) = (timings.sink(), outcome.drawable_id()) else {
+            return;
+        };
+        if outcome.status() != SurfaceFrameStatus::Submitted {
+            return;
+        }
+        let period_ns = if record.link_timestamp == 0 {
+            0
+        } else {
+            record.link_target.saturating_sub(record.link_timestamp)
+        };
+        self.newest_noted = record.frame_id;
+        let given_up = self.join.note(kui_frame::PendingPresent {
+            frame_id: record.frame_id,
+            drawable_id,
+            target_ns: record.link_target,
+            period_ns,
+        });
+        if given_up.is_some() {
+            sink.note_presented_given_up();
+        }
+    }
+
+    /// Join every reading that arrived to its frame, and refresh the
+    /// window's display depth.
+    fn settle(&mut self, timings: &RenderTimings, presenter: &mut impl PresentFrame) {
+        use kui_frame::timings::{DrawableReading, stamp_ns};
+
+        let Some(sink) = timings.sink() else {
+            return;
+        };
+        let present_mode = presenter.present_mode();
+        let display_generation = sink.display_generation();
+        if present_mode != self.present_mode || display_generation != self.display_generation {
+            self.present_mode = present_mode;
+            self.display_generation = display_generation;
+            self.depth.reset();
+            self.reset_at_frame = self.newest_noted;
+        }
+        let Self {
+            join,
+            depth,
+            reset_at_frame,
+            ..
+        } = self;
+        let dropped = presenter.drain_presented(|reading| {
+            let Some(pending) = join.take(reading.drawable_id) else {
+                // A drawable discarded unpresented, or a frame given up.
+                sink.note_presented_unmatched();
+                return;
+            };
+            let drawable_reading = match reading.at {
+                Some(at) => DrawableReading::Presented(stamp_ns(at)),
+                None => DrawableReading::Missing,
+            };
+            if !sink
+                .ring()
+                .amend_presented(pending.frame_id, drawable_reading)
+            {
+                sink.note_presented_unmatched();
+            }
+            if let DrawableReading::Presented(presented_ns) = drawable_reading
+                && pending.frame_id > *reset_at_frame
+                && let Some(refreshes) = kui_frame::refreshes_after_target(
+                    presented_ns,
+                    pending.target_ns,
+                    pending.period_ns,
+                )
+            {
+                depth.sample(refreshes);
+            }
+        });
+        if dropped > 0 {
+            sink.note_presented_dropped(dropped);
+        }
+        sink.note_display_depth(self.depth.estimate());
     }
 }
 
@@ -4247,5 +4407,370 @@ mod tests {
         assert!(reasons.contains(WakeReason::RETRY));
         assert!(!reasons.contains(WakeReason::DEFERRED));
         assert_eq!(wake.deferrals_suppressed(), 0);
+    }
+
+    /// A refresh period at 120 Hz, in ns.
+    #[cfg(feature = "metrics")]
+    const PERIOD_NS: u64 = 8_333_333;
+
+    /// When a scripted drawable's reading arrives, and what it says.
+    #[cfg(feature = "metrics")]
+    #[derive(Clone, Copy)]
+    enum Arrival {
+        /// `after` drains after the present, `offset_ns` after the frame's
+        /// target.
+        At { after: usize, offset_ns: u64 },
+        /// `after` drains after the present, with no time (presentedTime 0).
+        NoTime { after: usize },
+        /// Never.
+        Never,
+    }
+
+    /// A presenter whose frames are presented in drawables 100 + frame id,
+    /// and whose drawables' readings arrive as `arrival` says. Each drain
+    /// first records what the window's newest record says, so a test sees
+    /// what a reader saw while the reading was on its way.
+    #[cfg(feature = "metrics")]
+    struct ReadingPresenter {
+        arrival: fn(u64) -> Arrival,
+        /// Readings on their way: drains left, drawable, instant.
+        in_flight: Vec<(usize, u64, Option<Instant>)>,
+        /// Readings for drawables no frame was presented in, sent once.
+        strays: Vec<u64>,
+        /// Readings the ring dropped, reported once.
+        dropped: u64,
+        /// From this frame on, the surface runs Immediate.
+        immediate_from: Option<u64>,
+        last_frame: u64,
+        timings: Arc<crate::metrics::WindowTimings>,
+        /// The newest record's presented source at each drain.
+        seen: Arc<Mutex<Vec<(u64, kui_frame::timings::PresentedSource)>>>,
+        consumed_tx: Option<std_mpsc::Sender<u64>>,
+    }
+
+    #[cfg(feature = "metrics")]
+    impl ReadingPresenter {
+        fn new(arrival: fn(u64) -> Arrival, timings: &Arc<crate::metrics::WindowTimings>) -> Self {
+            Self {
+                arrival,
+                in_flight: Vec::new(),
+                strays: Vec::new(),
+                dropped: 0,
+                immediate_from: None,
+                last_frame: 0,
+                timings: Arc::clone(timings),
+                seen: Arc::default(),
+                consumed_tx: None,
+            }
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    impl PresentFrame for ReadingPresenter {
+        fn present_frame(&mut self, snapshot: &mut FrameSnapshot) -> SurfaceFrameOutcome {
+            let frame_id = snapshot.frame_id;
+            let target = kui_frame::timings::instant_from_stamp_ns(snapshot.timings.link_target)
+                .expect("the frame has a target");
+            match (self.arrival)(frame_id) {
+                Arrival::At { after, offset_ns } => self.in_flight.push((
+                    after,
+                    100 + frame_id,
+                    Some(target + Duration::from_nanos(offset_ns)),
+                )),
+                Arrival::NoTime { after } => self.in_flight.push((after, 100 + frame_id, None)),
+                Arrival::Never => {}
+            }
+            self.last_frame = frame_id;
+            if let Some(tx) = &self.consumed_tx {
+                tx.send(frame_id).expect("test receiver alive");
+            }
+            SurfaceFrameOutcome::submitted_at(target - Duration::from_millis(2))
+                .with_drawable(Some(100 + frame_id))
+        }
+
+        fn drain_presented(
+            &mut self,
+            mut each: impl FnMut(crate::graphics::DrawablePresented),
+        ) -> u64 {
+            let mut newest = Vec::new();
+            self.timings.ring().latest(1, &mut newest);
+            if let Some(record) = newest.first() {
+                self.seen
+                    .lock()
+                    .expect("seen")
+                    .push((record.frame_id, record.presented_source));
+            }
+            for drawable_id in self.strays.drain(..) {
+                each(crate::graphics::DrawablePresented {
+                    drawable_id,
+                    at: Some(Instant::now()),
+                });
+            }
+            // Readings due now arrive newest first: the join must not
+            // depend on their order.
+            let mut due = Vec::new();
+            self.in_flight.retain_mut(|(after, drawable_id, at)| {
+                *after = after.saturating_sub(1);
+                if *after == 0 {
+                    due.push((*drawable_id, *at));
+                }
+                *after > 0
+            });
+            for (drawable_id, at) in due.into_iter().rev() {
+                each(crate::graphics::DrawablePresented { drawable_id, at });
+            }
+            std::mem::take(&mut self.dropped)
+        }
+
+        fn present_mode(&self) -> Option<PresentMode> {
+            Some(match self.immediate_from {
+                Some(from) if self.last_frame >= from => PresentMode::Immediate,
+                _ => PresentMode::Fifo,
+            })
+        }
+    }
+
+    /// Frame `frame_id`'s snapshot, aimed at refresh `frame_id` of a 120 Hz
+    /// grid.
+    #[cfg(feature = "metrics")]
+    fn aimed(frame_id: u64) -> FrameSnapshot {
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
+        let mut frame = snapshot(frame_id);
+        frame.timings = kui_frame::timings::FrameTimings::new(frame_id);
+        let target = base + Duration::from_nanos(frame_id * PERIOD_NS);
+        frame
+            .timings
+            .set_link(target - Duration::from_nanos(PERIOD_NS), target);
+        frame
+    }
+
+    /// Present frames 1..=`count` one at a time, calling `before` ahead of
+    /// each, then shut the loop down.
+    #[cfg(feature = "metrics")]
+    fn present_frames(mut presenter: ReadingPresenter, count: u64, before: impl Fn(u64)) {
+        let mailbox = Arc::new(FrameMailbox::new());
+        let (consumed_tx, consumed_rx) = std_mpsc::channel();
+        presenter.consumed_tx = Some(consumed_tx);
+        let timings = RenderTimings::observing(Arc::clone(&presenter.timings));
+        let consumer = Arc::clone(&mailbox);
+        let handle = std::thread::spawn(move || {
+            render_loop_with_clock(
+                presenter,
+                &consumer,
+                &WakeSlot::new(),
+                &SteppedClock::new(),
+                crate::metrics::metrics(),
+                &timings,
+            );
+        });
+        for frame_id in 1..=count {
+            before(frame_id);
+            publish(&mailbox, aimed(frame_id));
+            let seen = consumed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("render loop must consume the published frame");
+            assert_eq!(seen, frame_id);
+        }
+        mailbox.shutdown();
+        handle.join().expect("render loop thread");
+    }
+
+    #[cfg(feature = "metrics")]
+    fn records(timings: &crate::metrics::WindowTimings) -> Vec<kui_frame::timings::FrameTimings> {
+        let mut records = Vec::new();
+        timings.ring().read_since(0, 0, &mut records);
+        records
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn presented_is_exact_once_the_ring_reports() {
+        use kui_frame::timings::{PresentedSource, stamp_ns};
+
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 1_500_000,
+            },
+            &timings,
+        );
+        present_frames(presenter, 1, |_| {});
+        let record = records(&timings)[0];
+        assert_eq!(
+            record.presented_source,
+            PresentedSource::DrawablePresentedTime
+        );
+        let target = kui_frame::timings::instant_from_stamp_ns(record.link_target).expect("target");
+        assert_eq!(
+            record.presented_ns,
+            stamp_ns(target + Duration::from_micros(1_500)),
+            "the drawable's own time replaces the present-call bound"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_late_reading_finds_its_frame_and_the_lower_bound_shows_until_then() {
+        use kui_frame::timings::PresentedSource;
+
+        let timings = observed_timings();
+        // Each reading arrives three drains (a frame and a half) late.
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 3,
+                offset_ns: 2 * PERIOD_NS,
+            },
+            &timings,
+        );
+        let seen = Arc::clone(&presenter.seen);
+        present_frames(presenter, 4, |_| {});
+        // The drain right after frame 1's commit saw it with its bound.
+        assert_eq!(
+            seen.lock().expect("seen")[1],
+            (1, PresentedSource::PresentCallLowerBound),
+            "a reader sees the lower bound while the reading is on its way"
+        );
+        let records = records(&timings);
+        let sources: Vec<_> = records.iter().map(|r| r.presented_source).collect();
+        assert_eq!(
+            sources[..3],
+            [PresentedSource::DrawablePresentedTime; 3],
+            "each late reading amends its own frame"
+        );
+        assert_eq!(timings.presented_counters().unmatched, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn readings_out_of_order_each_join_their_own_frame() {
+        use kui_frame::timings::stamp_ns;
+
+        let timings = observed_timings();
+        // Frames 1 and 2's readings arrive in the same drain, 2's first.
+        let presenter = ReadingPresenter::new(
+            |frame_id| Arrival::At {
+                after: if frame_id == 1 { 3 } else { 1 },
+                offset_ns: frame_id * 1_000_000,
+            },
+            &timings,
+        );
+        present_frames(presenter, 2, |_| {});
+        for record in records(&timings) {
+            let target =
+                kui_frame::timings::instant_from_stamp_ns(record.link_target).expect("target");
+            assert_eq!(
+                record.presented_ns,
+                stamp_ns(target + Duration::from_nanos(record.frame_id * 1_000_000)),
+                "frame {}",
+                record.frame_id
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_reading_with_no_time_keeps_the_lower_bound_and_says_so() {
+        use kui_frame::timings::{FrameStage, PresentedSource};
+
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(|_| Arrival::NoTime { after: 1 }, &timings);
+        present_frames(presenter, 1, |_| {});
+        let record = records(&timings)[0];
+        assert_eq!(record.presented_source, PresentedSource::DrawableMissing);
+        assert_eq!(
+            Some(record.presented_ns),
+            record.stamp(FrameStage::PresentCalled),
+            "a zero time is never taken as a time"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn readings_that_join_nothing_are_counted() {
+        use kui_frame::timings::PresentedSource;
+
+        let timings = observed_timings();
+        let mut presenter = ReadingPresenter::new(|_| Arrival::Never, &timings);
+        presenter.strays = vec![7, 8];
+        presenter.dropped = 3;
+        present_frames(presenter, 1, |_| {});
+        let counters = timings.presented_counters();
+        assert_eq!(counters.unmatched, 2, "two drawables no frame used");
+        assert_eq!(counters.dropped, 3, "what the ring dropped");
+        assert_eq!(
+            records(&timings)[0].presented_source,
+            PresentedSource::PresentCallLowerBound,
+            "a frame whose reading never came keeps its bound"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn a_frame_whose_reading_never_comes_is_given_up() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(|_| Arrival::Never, &timings);
+        let frames = kui_frame::PRESENTED_JOIN_CAPACITY as u64 + 2;
+        present_frames(presenter, frames, |_| {});
+        assert_eq!(timings.presented_counters().given_up, 2);
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_display_depth_is_the_usual_refreshes_after_target() {
+        let timings = observed_timings();
+        // Three refreshes after the target, give or take a millisecond.
+        let presenter = ReadingPresenter::new(
+            |frame_id| Arrival::At {
+                after: 1,
+                offset_ns: 3 * PERIOD_NS - 1_000_000 + (frame_id % 3) * 1_000_000,
+            },
+            &timings,
+        );
+        let frames = kui_frame::MIN_DEPTH_SAMPLES as u64;
+        present_frames(presenter, frames, |_| {});
+        assert_eq!(timings.display_depth(), Some(3));
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_display_depth_resets_on_a_present_mode_change() {
+        let timings = observed_timings();
+        let mut presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 3 * PERIOD_NS,
+            },
+            &timings,
+        );
+        let frames = kui_frame::MIN_DEPTH_SAMPLES as u64;
+        presenter.immediate_from = Some(frames + 1);
+        present_frames(presenter, frames + 5, |_| {});
+        assert_eq!(
+            timings.display_depth(),
+            None,
+            "the depth under Fifo says nothing of Immediate"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn the_display_depth_resets_on_a_display_change() {
+        let timings = observed_timings();
+        let presenter = ReadingPresenter::new(
+            |_| Arrival::At {
+                after: 1,
+                offset_ns: 2 * PERIOD_NS,
+            },
+            &timings,
+        );
+        let frames = kui_frame::MIN_DEPTH_SAMPLES as u64;
+        let moved = Arc::clone(&timings);
+        present_frames(presenter, frames + 5, move |frame_id| {
+            if frame_id == frames + 1 {
+                moved.note_display_changed();
+            }
+        });
+        assert_eq!(timings.display_depth(), None, "a new display, a new depth");
     }
 }
