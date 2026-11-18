@@ -70,12 +70,44 @@ pub mod internal {
     pub use crate::counters::{FRAME_TEXT_COUNTERS, FrameTextCounters};
     pub use crate::font_match_scans::note_font_match_scan;
     pub use crate::separators::is_unsplit_paragraph_separator;
-    pub use crate::shaped_text_cache::shape_cached;
 
     /// The incremental oracle's switches for the shaped-text cache.
     #[cfg(feature = "incremental-oracle")]
     pub mod oracle {
         pub use crate::oracle::*;
+    }
+
+    /// The get-or-shape path of layout, damage, atlas preparation and
+    /// tessellation, through `measurer`'s system and that system's own
+    /// shaped-text cache, so the two cannot be mismatched.
+    #[inline]
+    pub fn shape_cached(
+        measurer: &crate::TextMeasurer,
+        content: &str,
+        style: &crate::TextStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> std::sync::Arc<crate::ShapedText> {
+        measurer.shape(content, style, max_width, scale)
+    }
+
+    /// The same get-or-shape path on a one-entry cache of its own: the
+    /// text is shaped afresh on every call and nothing is kept.
+    pub fn shape_once(
+        system: &std::sync::Mutex<crate::TextSystem>,
+        content: &str,
+        style: &crate::TextStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> std::sync::Arc<crate::ShapedText> {
+        crate::shape_cached(
+            system,
+            &crate::ShapedTextCache::with_capacity(1),
+            content,
+            style,
+            max_width,
+            scale,
+        )
     }
 
     /// A shaped glyph resolved, for kui's renderer, to a physical pixel

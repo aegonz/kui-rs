@@ -26,7 +26,7 @@ use lru::LruCache;
 
 use crate::graphic::{GraphicFit, GraphicQuality};
 use crate::layout::{EdgeInsets, Rect, Size, Transform2D};
-use crate::text::{GlyphRasterCache, RasterizedGlyph, ShapedTextCache, TextSystem};
+use crate::text::{GlyphRasterCache, RasterizedGlyph, TextSystem};
 
 use self::pipeline_variant::PipelineVariant;
 use self::pipelines::PipelineKind;
@@ -577,9 +577,9 @@ pub struct UnifiedRenderer {
     /// CPU-side glyph rasterization cache (Tier 2).
     /// Stores rasterized glyphs to avoid re-rasterization on atlas eviction.
     raster_cache: GlyphRasterCache,
-    /// The shared shaped-text cache (the `TextSystem`'s), looked up by
-    /// atlas preparation and tessellation through `shaped_text_for`.
-    shaped_text_cache: Arc<ShapedTextCache>,
+    /// `text_system` paired with its shared shaped-text cache, looked up
+    /// by atlas preparation and tessellation through `shaped_text_for`.
+    shaper: crate::text::TextMeasurer,
     /// Reused vertex scratch buffer for tessellation.
     scratch_vertices: Vec<UnifiedVertex>,
     /// Reused rounded-rect vertex scratch buffer for tessellation.
