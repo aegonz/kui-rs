@@ -318,10 +318,6 @@ fn sweep(trace: Trace, rule: InputRule, variable: bool) -> Pin {
     let (mut lagged, mut misses, mut paced) = (0, 0, 0);
     for phase in 0..34 {
         let mut sim = Sim::steady(u64::from(trace.end() + 80));
-        sim.sched = FrameScheduler::new(SchedulerConfig {
-            pipelining: false,
-            ..sim.sched.config()
-        });
         sim.sched.set_input_rule(rule);
         sim.animate_forever();
         if variable {

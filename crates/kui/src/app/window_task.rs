@@ -332,7 +332,6 @@ pub(super) fn window_scheduler(period: Duration, tick_arrival: TickArrival) -> F
         period,
         idle_slots_before_stop: 2,
         latch_reserve: LATCH_RESERVE,
-        pipelining: false,
     });
     // A CVDisplayLink's ticks arrive 0.50 to 0.74 T after their vsync,
     // so its window starts each slot at its vsync instead of waiting a

@@ -4,8 +4,7 @@
 //! 60, 120, 144, 165 and 240 Hz. The link misbehaves in proportion to T:
 //! ±0.6% of T timestamp jitter, callbacks up to 12% of T late, every 13th
 //! 36% of T later still, and every 29th vsync skipped. At 120 Hz the scaled
-//! parameters match `t0_period` within 1 ns. Pipelining is off, as in the
-//! window task (loop-input decision 4).
+//! parameters match `t0_period` within 1 ns.
 
 mod common;
 
@@ -39,10 +38,7 @@ fn mean_period(frames: &[Frame]) -> Duration {
 
 fn run(hz: u64, work_per_mille: u32, seed: u64) {
     let period = period_of(hz);
-    let config = SchedulerConfig {
-        pipelining: false,
-        ..SchedulerConfig::for_period(period)
-    };
+    let config = SchedulerConfig::for_period(period);
     let mut sim = Sim::new(scaled_script(period, 1_200, seed), config);
     sim.work = period * work_per_mille / 1000;
     sim.animate_forever();
@@ -88,13 +84,7 @@ fn a_skipped_tick_at_240_hz_gets_only_a_native_quarter_period_of_grace() {
         seed: 240,
         ..LinkScript::steady(v0, period, 100)
     };
-    let mut sim = Sim::new(
-        script,
-        SchedulerConfig {
-            pipelining: false,
-            ..SchedulerConfig::for_period(period)
-        },
-    );
+    let mut sim = Sim::new(script, SchedulerConfig::for_period(period));
     sim.work = period * 12 / 100;
     sim.animate_forever();
     sim.run_until(sim.vsync(95));
@@ -125,10 +115,7 @@ fn an_underclocked_link_keeps_the_native_budgets() {
         native_period: Some(T120),
         ..LinkScript::steady(v0, T60, 200)
     };
-    let config = SchedulerConfig {
-        pipelining: false,
-        ..SchedulerConfig::for_period(T120)
-    };
+    let config = SchedulerConfig::for_period(T120);
     let mut sim = Sim::new(script, config);
     sim.work = Duration::from_millis(1);
     sim.animate_forever();

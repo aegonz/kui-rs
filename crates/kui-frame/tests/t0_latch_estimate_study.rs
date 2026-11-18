@@ -354,10 +354,7 @@ impl Host {
         phase: u32,
     ) -> Self {
         let begin = Instant::now() + Duration::from_secs(1);
-        let sched = FrameScheduler::new(SchedulerConfig {
-            pipelining: false,
-            ..SchedulerConfig::for_period(period)
-        });
+        let sched = FrameScheduler::new(SchedulerConfig::for_period(period));
         let seed = sched.budgets().serial();
         let first = begin + period * 4 + period * phase / PHASES;
         Self {
@@ -932,10 +929,7 @@ struct ShimTrace {
 }
 
 fn trained_scheduler(begin: Instant, t: Duration, estimate: Duration) -> FrameScheduler {
-    let mut sched = FrameScheduler::new(SchedulerConfig {
-        pipelining: false,
-        ..SchedulerConfig::for_period(t)
-    });
+    let mut sched = FrameScheduler::new(SchedulerConfig::for_period(t));
     assert!(matches!(sched.step(begin), Decision::Produce(_)));
     sched.observe(SchedulerEvent::Completed { published: Some(0) });
     for _ in 0..STAGE_COST_WINDOW {

@@ -36,8 +36,10 @@ fn pointer_at_1000_hz_produces_exactly_one_frame_per_slot() {
         let stream = sim.published_between(sim.vsync(21), sim.vsync(619));
         assert!(stream.iter().all(|f| f.info.kind == FrameKind::Input));
         assert!(
-            stream.iter().all(|f| !f.info.is_pipelined()),
-            "an input frame was pipelined"
+            stream
+                .iter()
+                .all(|f| f.info.target - f.info.begin == f.info.period),
+            "an input frame targeted past the next refresh"
         );
         assert_eq!(sim.parks, 0);
     }

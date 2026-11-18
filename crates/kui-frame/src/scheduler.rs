@@ -44,9 +44,9 @@
 //!   slots, or its next event may land before L(k)), under either input
 //!   rule: a pointer event before L(k) then produces at once, in a frame
 //!   that also fires the due registrations.
-//! - Pipelining (target V(k+2)) only for frames whose sole demand is
-//!   registrations, only when p95 + m + h + a exceeds T, and only while at
-//!   most one published frame is unpresented.
+//! - Every frame targets the next refresh, V(k+1). A serial chain longer
+//!   than the slot latches at V(k) and may miss that refresh; it never adds
+//!   a refresh of content age.
 
 use std::time::{Duration, Instant};
 
@@ -158,12 +158,10 @@ pub struct SchedulerConfig {
     pub idle_slots_before_stop: u32,
     /// The WindowServer latch reserve m. [`FrameScheduler::new`] raises a
     /// smaller value to [`LATCH_RESERVE`] (ADR-047: m ≥ 1.5 ms).
-    /// L(k) and the pipelining test add h + a to it ([`latch_reserve`], rule R1).
+    /// L(k) adds h + a to it ([`latch_reserve`], rule R1).
     /// The stage budgets reserve it too ([`StageBudgets::for_period`]): a
     /// larger m shrinks the stages.
     pub latch_reserve: Duration,
-    /// Whether registration-only frames may pipeline.
-    pub pipelining: bool,
 }
 
 impl SchedulerConfig {
@@ -173,7 +171,6 @@ impl SchedulerConfig {
             period: sanitize_period(period),
             idle_slots_before_stop: 2,
             latch_reserve: LATCH_RESERVE,
-            pipelining: true,
         }
     }
 }
@@ -802,15 +799,7 @@ impl FrameScheduler {
     fn produce(&mut self, slot: Slot, now: Instant) -> Produce {
         let kind = self.kind();
         let period = slot.period;
-        let pipelined = self.config.pipelining
-            && kind.may_pipeline()
-            && self.costs.p95() + latch_reserve(self.config.latch_reserve) > period
-            && self.frames_in_flight() <= 1;
-        let target = if pipelined {
-            slot.target() + period
-        } else {
-            slot.target()
-        };
+        let target = slot.target();
         let deadline = target
             .checked_sub(self.config.latch_reserve)
             .map_or(slot.begin, |d| d.max(slot.begin));
@@ -1928,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn pipelining_counts_handoff_and_acquire_in_the_serial_chain() {
+    fn a_chain_longer_than_the_period_still_targets_the_next_refresh() {
         use crate::latch::MIN_STAGE_COST_SAMPLES;
         let mut s = scheduler();
         // 6.6 + 1.5 fits T; 6.6 + 1.5 + 0.3 does not.
@@ -1945,7 +1934,9 @@ mod tests {
         s.observe(SchedulerEvent::Completed { published: Some(1) });
         s.observe(tick(v + T));
         s.observe(SchedulerEvent::Registrations(ControlFlow::Continue));
-        assert!(produce(s.step(v + T)).info.is_pipelined());
+        let info = produce(s.step(v + T)).info;
+        assert_eq!(info.target, v + T * 2);
+        assert_eq!(info.target - info.begin, info.period);
     }
 
     /// A scheduler told that its link's ticks arrive late, as a

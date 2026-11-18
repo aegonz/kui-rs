@@ -248,8 +248,8 @@ pub struct FrameTimings {
     pub link_target: u64,
     /// The display's native refresh period T, in ns (`0` = none): the unit
     /// a presented time is compared with the target in. The link's slot,
-    /// `link_target - link_timestamp`, can be longer (a pipelined frame, or
-    /// a link the OS runs below the display's rate).
+    /// `link_target - link_timestamp`, can be longer (a link the OS runs
+    /// below the display's rate).
     pub native_period_ns: u64,
     /// Stage stamps indexed by [`FrameStage::index`]; 0 means not reached.
     pub stamps_ns: [u64; FRAME_STAGE_COUNT],
