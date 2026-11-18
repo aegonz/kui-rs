@@ -24,7 +24,7 @@
 
 use std::cell::RefCell;
 
-use crate::layout::{Point, Size};
+use crate::{Point, Size};
 
 /// A single layout-overflow event.
 ///
@@ -182,7 +182,7 @@ pub fn peek_layout_overflow_count() -> usize {
 /// sink iff one is installed; drained by the debug overflow overlay and the
 /// test harness via [`drain_layout_overflows`]. No console logging — a
 /// persistent overflow would otherwise warn once per frame and spam the log.
-pub(crate) fn record_overflow(event: LayoutOverflowEvent) {
+pub fn record_overflow(event: LayoutOverflowEvent) {
     OVERFLOW_SINK.with(|sink| {
         if let Some(events) = sink.borrow_mut().as_mut() {
             events.push(event);
