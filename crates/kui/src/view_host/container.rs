@@ -1913,11 +1913,17 @@ impl ViewContainer {
     /// This identity check prevents a stale `id_to_path` entry from authorizing
     /// attribution after structural churn moved a different element into it.
     fn element_id_at_index_path(&self, path: &[usize]) -> Option<ElementId> {
+        self.element_at_index_path(path)
+            .map(|element| element.element_id())
+    }
+
+    /// Follow an index path from the root through the live tree.
+    fn element_at_index_path(&self, path: &[usize]) -> Option<&dyn AnyElement> {
         let mut element = self.reconciler.root()?;
         for &index in path {
             element = element.children().get(index)?.as_ref();
         }
-        Some(element.element_id())
+        Some(element)
     }
 
     /// Apply framework-level invalidation requested by an event target.
@@ -2195,10 +2201,24 @@ impl ViewContainer {
     /// the OS input method is active exactly while a text input is
     /// focused. Overlay-hosted text inputs are covered: overlays live in
     /// the unified element tree under the reconciler root.
+    ///
+    /// The host asks after every input and on every produced frame, so the
+    /// element is resolved through the cached focus path in O(depth). The
+    /// path is a positional cache that layout-time virtualization can move
+    /// under, so its leaf is accepted only when it is the focused id; on a
+    /// mismatch the tree is searched.
     pub fn focused_element_accepts_text_input(&self) -> bool {
         let Some(focused_id) = self.interaction_state.focused() else {
             return false;
         };
+        if let Some(element) = self
+            .cached_focus_path
+            .as_deref()
+            .and_then(|path| self.element_at_index_path(path))
+            .filter(|element| element.element_id() == focused_id)
+        {
+            return element.accepts_text_input();
+        }
         let Some(root) = self.reconciler.root() else {
             return false;
         };
