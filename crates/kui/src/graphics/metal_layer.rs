@@ -3,42 +3,32 @@
 //! wgpu-hal creates the layer, as a sublayer of the window view's own layer
 //! (raw-window-metal), and keeps it behind a lock
 //! (`wgpu_hal::metal::Surface::render_layer`); these calls reach it through
-//! `wgpu::Surface::as_hal`. Each returns `false` when the surface is not a
+//! `wgpu::Surface::as_hal`, which finds no layer when the surface is not a
 //! Metal surface. Nothing in wgpu-hal or raw-window-metal writes the
 //! properties set here: raw-window-metal's observer writes only the layer's
 //! `contentsScale` and `frame`.
 
 use objc2_core_graphics_03::CGColor;
 use objc2_quartz_core_03::{
-    CALayerContentsGravity, CAMetalLayer, kCAGravityBottomLeft, kCAGravityTopLeft,
+    CALayerContentsGravity, CAMetalLayer, CATransaction, kCAGravityBottomLeft, kCAGravityTopLeft,
 };
 
 use crate::style::Color;
 
-/// Set up a new window's layer: its `background`
-/// ([`set_background_color`]) and top-left gravity
-/// ([`set_top_left_gravity`]). `false` when the surface is not Metal.
+/// Set up a new window's layer, in one lock of it:
+/// - paint the part no drawable covers with `background`: the whole layer
+///   before the first frame, and the strip a live resize reveals;
+/// - pin the drawable to the layer's visual top-left corner, so a live
+///   resize crops the last frame (shrink) or shows it beside that strip
+///   (grow) until a frame of the new size arrives, instead of stretching it.
+///
+/// `false` when the surface is not Metal.
 pub(crate) fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
-    set_background_color(surface, background) && set_top_left_gravity(surface)
-}
-
-/// Pin the drawable to the layer's visual top-left corner. During a live
-/// resize the last frame is then cropped (shrink) or shown beside a strip
-/// of the layer's background (grow) until a frame of the new size arrives,
-/// instead of being stretched to the new bounds.
-pub(crate) fn set_top_left_gravity(surface: &wgpu::Surface<'_>) -> bool {
-    with_layer(surface, |layer| {
-        layer.setContentsGravity(top_left_gravity(layer.contentsAreFlipped()));
-    })
-}
-
-/// Paint the part of the layer no drawable covers with `background`: the
-/// whole layer before the first frame, and the strip a live resize reveals.
-pub(crate) fn set_background_color(surface: &wgpu::Surface<'_>, background: Color) -> bool {
     with_layer(surface, |layer| {
         let [red, green, blue, alpha] = srgb_unit(background);
         let color = CGColor::new_srgb(red, green, blue, alpha);
         layer.setBackgroundColor(Some(&color));
+        layer.setContentsGravity(top_left_gravity(layer.contentsAreFlipped()));
     })
 }
 
@@ -76,7 +66,13 @@ fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) ->
         return false;
     };
     let layer = hal.render_layer().lock();
+    // One nested transaction with implicit actions off: a change to an
+    // animatable property (the background) must not fade in over a quarter
+    // second. Its commit restores the enclosing transaction's setting.
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
     apply(&layer);
+    CATransaction::commit();
     true
 }
 
@@ -84,7 +80,7 @@ fn with_layer(surface: &wgpu::Surface<'_>, apply: impl FnOnce(&CAMetalLayer)) ->
 mod tests {
     use objc2_06::rc::Retained;
     use objc2_06::{ClassType, msg_send};
-    use objc2_quartz_core_03::CALayer;
+    use objc2_quartz_core_03::{CALayer, CATransaction};
 
     use super::*;
 
@@ -122,7 +118,7 @@ mod tests {
         let layer = metal_layer();
         let (_instance, surface) = surface_on(&layer);
         assert!(!layer.contentsAreFlipped());
-        assert!(set_top_left_gravity(&surface));
+        assert!(configure_layer(&surface, Color::BLACK));
         // SAFETY: a framework-provided constant.
         assert_eq!(&*gravity(&layer), unsafe { kCAGravityTopLeft });
         drop(surface);
@@ -138,7 +134,7 @@ mod tests {
         root.addSublayer(&layer);
         let (_instance, surface) = surface_on(&layer);
         assert!(layer.contentsAreFlipped(), "the sublayer inherits the flip");
-        assert!(set_top_left_gravity(&surface));
+        assert!(configure_layer(&surface, Color::BLACK));
         // SAFETY: a framework-provided constant.
         assert_eq!(&*gravity(&layer), unsafe { kCAGravityBottomLeft });
         drop(surface);
@@ -159,6 +155,23 @@ mod tests {
         drop(surface);
     }
 
+    /// The layer's properties are set inside a Core Animation transaction
+    /// with implicit actions disabled, so a change to an animatable property
+    /// (the background) cannot fade in; the caller's setting is restored.
+    #[test]
+    fn layer_properties_are_set_with_actions_disabled() {
+        let layer = metal_layer();
+        let (_instance, surface) = surface_on(&layer);
+        let before = CATransaction::disableActions();
+        let mut inside = None;
+        assert!(with_layer(&surface, |_| {
+            inside = Some(CATransaction::disableActions());
+        }));
+        assert_eq!(inside, Some(true), "actions are disabled while setting");
+        assert_eq!(CATransaction::disableActions(), before, "and restored");
+        drop(surface);
+    }
+
     /// The layer's background is the window's background colour, in sRGB.
     #[test]
     fn layer_background_matches_window_options() {
@@ -168,7 +181,7 @@ mod tests {
         assert_eq!(srgb_unit(background), [1.0, 0.2, 0.0, 0.8]);
         let layer = metal_layer();
         let (_instance, surface) = surface_on(&layer);
-        assert!(set_background_color(&surface, background));
+        assert!(configure_layer(&surface, background));
         let color = layer.backgroundColor().expect("a background colour");
         let count = CGColor::number_of_components(Some(&color));
         assert_eq!(count, 4, "an sRGB colour has three channels and alpha");
