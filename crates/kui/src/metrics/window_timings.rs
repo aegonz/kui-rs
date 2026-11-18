@@ -493,6 +493,20 @@ impl WindowTimings {
     /// (V1-D14).
     #[doc(hidden)]
     pub fn commit_frame(&self, record: FrameTimings) {
+        self.commit_frame_amending_gpu_costs(record, &[]);
+    }
+
+    /// Recorder: [`Self::commit_frame`], and under the ring's same lock
+    /// set each `(frame id, GPU cost in ns)` of `gpu_costs` on its own
+    /// earlier record ([`FrameTimingsRing::commit_amending_gpu_costs`]):
+    /// one lock per present for the record and the costs its poll read.
+    /// Returns how many costs found no record.
+    #[doc(hidden)]
+    pub fn commit_frame_amending_gpu_costs(
+        &self,
+        record: FrameTimings,
+        gpu_costs: &[(u64, u64)],
+    ) -> u32 {
         if record.outcome == FrameOutcome::Submitted {
             if let Some(at) = record
                 .stamp(FrameStage::PresentCalled)
@@ -508,7 +522,7 @@ impl WindowTimings {
         {
             self.slots.lock().note_unchanged(record.slot_index, at);
         }
-        self.ring.commit(record);
+        self.ring.commit_amending_gpu_costs(record, gpu_costs)
     }
 
     /// Recorder: publish the render thread's GPU-timing status.
