@@ -37,7 +37,7 @@ use crate::probe::{
     HarnessProbe, ReplicaReadings, TableReadings, move_pointer, press_at, scroll_at, wheel_sequence,
 };
 use crate::scene::{
-    CanaryScene, FRAME_DT, FrameClass, LiveStimulus, SceneConfig, SceneId, T3Script, Tier,
+    CanaryScene, FRAME_DT, FramePopulation, LiveStimulus, SceneConfig, SceneId, T3Script, Tier,
     frame_elapsed,
 };
 use crate::t1::distribution;
@@ -715,18 +715,18 @@ impl CanaryScene for Table100kScene {
         }
     }
 
-    fn frame_class(&self, frame: u64) -> FrameClass {
+    fn frame_class(&self, frame: u64) -> FramePopulation {
         match self.config.tier {
-            Tier::T2 if frame == 0 => FrameClass::FirstFrame,
-            Tier::T2 => FrameClass::TableFull,
+            Tier::T2 if frame == 0 => FramePopulation::FirstFrame,
+            Tier::T2 => FramePopulation::TableFull,
             Tier::T3 => self
                 .config
                 .script
-                .map_or(FrameClass::Wheel, T3Script::class),
+                .map_or(FramePopulation::Wheel, T3Script::class),
             Tier::T1 | Tier::T1Cold => match t1_phase(frame) {
-                T1Phase::Drag(_) => FrameClass::ThumbDrag,
-                T1Phase::Wheel(_) => FrameClass::Wheel,
-                T1Phase::Upsert(_) => FrameClass::Upsert,
+                T1Phase::Drag(_) => FramePopulation::ThumbDrag,
+                T1Phase::Wheel(_) => FramePopulation::Wheel,
+                T1Phase::Upsert(_) => FramePopulation::Upsert,
             },
         }
     }
@@ -800,19 +800,19 @@ mod tests {
         let t1 = scene(Tier::T1);
         assert_eq!(t1.frames(), T1_FRAMES);
         for (frame, class) in [
-            (0, FrameClass::ThumbDrag),
-            (299, FrameClass::ThumbDrag),
-            (300, FrameClass::Wheel),
-            (899, FrameClass::Wheel),
-            (900, FrameClass::Upsert),
-            (1_139, FrameClass::Upsert),
+            (0, FramePopulation::ThumbDrag),
+            (299, FramePopulation::ThumbDrag),
+            (300, FramePopulation::Wheel),
+            (899, FramePopulation::Wheel),
+            (900, FramePopulation::Upsert),
+            (1_139, FramePopulation::Upsert),
         ] {
             assert_eq!(t1.frame_class(frame), class, "frame {frame}");
         }
         let t2 = scene(Tier::T2);
         assert_eq!(t2.frames(), T2_FRAMES);
-        assert_eq!(t2.frame_class(0), FrameClass::FirstFrame);
-        assert_eq!(t2.frame_class(1), FrameClass::TableFull);
+        assert_eq!(t2.frame_class(0), FramePopulation::FirstFrame);
+        assert_eq!(t2.frame_class(1), FramePopulation::TableFull);
     }
 
     #[test]
@@ -989,7 +989,7 @@ mod tests {
         );
         let wheel = Table100kScene::new(SceneConfig::t3(T3Script::TableWheel, weights()));
         assert!(wheel.live_stimuli().is_empty());
-        assert_eq!(wheel.frame_class(0), FrameClass::Wheel);
+        assert_eq!(wheel.frame_class(0), FramePopulation::Wheel);
     }
 
     #[test]

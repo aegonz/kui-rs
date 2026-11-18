@@ -8,7 +8,7 @@ use kui_perf_harness::{FrameSample, ReportContext, Scene, aggregate, run_offscre
 use kui_perf_schema::{AllocatorMode, Distribution, DriverMode, Metric, NotCapturedReason};
 
 use crate::report::{CANARY_REPORT_VERSION, CanaryRunReport, ClassSection};
-use crate::scene::{CanaryScene, FrameClass, Tier};
+use crate::scene::{CanaryScene, FramePopulation, Tier};
 
 /// Run `scene` offscreen for `frames` frames and report it.
 ///
@@ -45,7 +45,7 @@ pub fn t1_class_sections(
     samples: &[FrameSample],
     allocator: AllocatorMode,
 ) -> Vec<ClassSection> {
-    let mut groups: BTreeMap<FrameClass, Vec<&FrameSample>> = BTreeMap::new();
+    let mut groups: BTreeMap<FramePopulation, Vec<&FrameSample>> = BTreeMap::new();
     for sample in samples {
         groups
             .entry(scene.frame_class(sample.frame))

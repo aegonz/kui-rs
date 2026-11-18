@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use kui::alloc_counter::SystemCountingAllocator;
 use kui_canary::dense::paint::{COMPARE_SYMBOLS, DRAWINGS, OUTPUTS_PER_BAR};
-use kui_canary::scene::{CanaryScene, FrameClass, SceneConfig, SceneId};
+use kui_canary::scene::{CanaryScene, FramePopulation, SceneConfig, SceneId};
 use kui_canary::scenes::b1_dense_live::{CHARTS, DenseLiveScene};
 use kui_canary::t1::run_t1;
 use kui_canary::weights::ReplicaWeights;
@@ -28,13 +28,13 @@ fn b1_first_phase_runs_six_dense_charts() {
     let scene: Arc<dyn CanaryScene> = Arc::new(DenseLiveScene::new(SceneConfig::t1(weights)));
     let report = run_t1(&scene, 61).expect("b1 t1");
     assert_eq!(report.scene, SceneId::B1DenseLive);
-    let classes: Vec<FrameClass> = report.classes.iter().map(|class| class.class).collect();
+    let classes: Vec<FramePopulation> = report.classes.iter().map(|class| class.class).collect();
     assert_eq!(
         classes,
         [
-            FrameClass::FirstFrame,
-            FrameClass::Zoom80,
-            FrameClass::SnapshotReplace
+            FramePopulation::FirstFrame,
+            FramePopulation::Zoom80,
+            FramePopulation::SnapshotReplace
         ]
     );
     let workload = report

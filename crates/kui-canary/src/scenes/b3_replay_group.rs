@@ -28,7 +28,7 @@ use crate::dense::scrub::ScrubTrack;
 use crate::dense::{ChartData, group_workspace};
 use crate::probe::{HarnessProbe, ReplicaReadings, move_pointer};
 use crate::scene::{
-    CanaryScene, FRAME_DT, FrameClass, LiveStimulus, SceneConfig, SceneId, T3Script, Tier,
+    CanaryScene, FRAME_DT, FramePopulation, LiveStimulus, SceneConfig, SceneId, T3Script, Tier,
     frame_elapsed,
 };
 use crate::scenes::b1_dense_live::LOGICAL_SIZE;
@@ -57,11 +57,11 @@ pub const T3_PHASE: Duration = Duration::from_secs(30);
 /// T3: the skip-quiet phase climbs a fresh quiet stretch this often.
 pub const T3_CLIMB_EVERY: Duration = Duration::from_secs(5);
 
-const SPEED_CLASSES: [FrameClass; 4] = [
-    FrameClass::Replay1x,
-    FrameClass::Replay16x,
-    FrameClass::Replay64x,
-    FrameClass::Replay1024x,
+const SPEED_CLASSES: [FramePopulation; 4] = [
+    FramePopulation::Replay1x,
+    FramePopulation::Replay16x,
+    FramePopulation::Replay64x,
+    FramePopulation::Replay1024x,
 ];
 const B3_SCRIPTS: [T3Script; 1] = [T3Script::ReplayGroup];
 
@@ -256,10 +256,10 @@ impl ReplayGroupScene {
     }
 
     /// The T1 class of `frame`.
-    pub fn t1_class(frame: u64) -> FrameClass {
+    pub fn t1_class(frame: u64) -> FramePopulation {
         match frame {
-            0 => FrameClass::FirstFrame,
-            frame if frame >= SKIP_QUIET_FRAME => FrameClass::SkipQuiet,
+            0 => FramePopulation::FirstFrame,
+            frame if frame >= SKIP_QUIET_FRAME => FramePopulation::SkipQuiet,
             frame => SPEED_CLASSES[((frame - 1) / T1_PHASE_FRAMES) as usize],
         }
     }
@@ -346,12 +346,12 @@ impl CanaryScene for ReplayGroupScene {
         T1_FRAMES
     }
 
-    fn frame_class(&self, frame: u64) -> FrameClass {
+    fn frame_class(&self, frame: u64) -> FramePopulation {
         match self.config.tier {
             Tier::T3 => self
                 .config
                 .script
-                .map_or(FrameClass::Replay, T3Script::class),
+                .map_or(FramePopulation::Replay, T3Script::class),
             Tier::T1 | Tier::T1Cold | Tier::T2 => Self::t1_class(frame),
         }
     }
@@ -389,15 +389,19 @@ mod tests {
 
     #[test]
     fn the_t1_classes_climb_the_ladder_then_skip_quiet() {
-        let classes: Vec<FrameClass> = (0..T1_FRAMES).map(ReplayGroupScene::t1_class).collect();
+        let classes: Vec<FramePopulation> =
+            (0..T1_FRAMES).map(ReplayGroupScene::t1_class).collect();
         let count = |class| classes.iter().filter(|c| **c == class).count();
-        assert_eq!(count(FrameClass::FirstFrame), 1);
-        assert_eq!(count(FrameClass::Replay1x), 60);
-        assert_eq!(count(FrameClass::Replay16x), 60);
-        assert_eq!(count(FrameClass::Replay64x), 60);
-        assert_eq!(count(FrameClass::Replay1024x), 60);
-        assert_eq!(count(FrameClass::SkipQuiet), 150);
-        assert_eq!(classes[SKIP_QUIET_FRAME as usize], FrameClass::SkipQuiet);
+        assert_eq!(count(FramePopulation::FirstFrame), 1);
+        assert_eq!(count(FramePopulation::Replay1x), 60);
+        assert_eq!(count(FramePopulation::Replay16x), 60);
+        assert_eq!(count(FramePopulation::Replay64x), 60);
+        assert_eq!(count(FramePopulation::Replay1024x), 60);
+        assert_eq!(count(FramePopulation::SkipQuiet), 150);
+        assert_eq!(
+            classes[SKIP_QUIET_FRAME as usize],
+            FramePopulation::SkipQuiet
+        );
     }
 
     #[test]
@@ -443,6 +447,6 @@ mod tests {
         ));
         assert_eq!(scene.live_stimuli().len(), 2);
         assert_eq!(scene.t3_scripts(), &[T3Script::ReplayGroup]);
-        assert_eq!(scene.frame_class(5), FrameClass::Replay);
+        assert_eq!(scene.frame_class(5), FramePopulation::Replay);
     }
 }

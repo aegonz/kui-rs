@@ -20,7 +20,7 @@ use crate::dense::{ChartData, dense_workspace};
 use crate::feed::due;
 use crate::probe::{HarnessProbe, ReplicaReadings};
 use crate::scene::{
-    CanaryScene, FrameClass, LiveStimulus, SceneConfig, SceneId, T3Script, Tier, frame_elapsed,
+    CanaryScene, FramePopulation, LiveStimulus, SceneConfig, SceneId, T3Script, Tier, frame_elapsed,
 };
 use crate::workload::{WorkloadCounters, WorkloadProbe};
 
@@ -61,11 +61,11 @@ impl Phase {
     }
 
     /// The class of the phase's frames.
-    pub const fn class(self) -> FrameClass {
+    pub const fn class(self) -> FramePopulation {
         match self.zoom {
-            80 => FrameClass::Zoom80,
-            500 => FrameClass::Zoom500,
-            _ => FrameClass::Zoom2000,
+            80 => FramePopulation::Zoom80,
+            500 => FramePopulation::Zoom500,
+            _ => FramePopulation::Zoom2000,
         }
     }
 }
@@ -178,11 +178,11 @@ impl DenseLiveScene {
     }
 
     /// The T1 class of `frame`.
-    pub fn t1_class(frame: u64) -> FrameClass {
+    pub fn t1_class(frame: u64) -> FramePopulation {
         if frame == 0 {
-            FrameClass::FirstFrame
+            FramePopulation::FirstFrame
         } else if snapshot_lands_at(frame) {
-            FrameClass::SnapshotReplace
+            FramePopulation::SnapshotReplace
         } else {
             Phase::at(frame / T1_PHASE_FRAMES).class()
         }
@@ -250,12 +250,12 @@ impl CanaryScene for DenseLiveScene {
         T1_FRAMES
     }
 
-    fn frame_class(&self, frame: u64) -> FrameClass {
+    fn frame_class(&self, frame: u64) -> FramePopulation {
         match self.config.tier {
             Tier::T3 => self
                 .config
                 .script
-                .map_or(FrameClass::LiveTick, T3Script::class),
+                .map_or(FramePopulation::LiveTick, T3Script::class),
             Tier::T1 | Tier::T1Cold | Tier::T2 => Self::t1_class(frame),
         }
     }
@@ -301,17 +301,17 @@ mod tests {
 
     #[test]
     fn the_t1_script_sweeps_three_zooms_with_their_snapshots() {
-        let classes: Vec<FrameClass> = (0..T1_FRAMES).map(DenseLiveScene::t1_class).collect();
+        let classes: Vec<FramePopulation> = (0..T1_FRAMES).map(DenseLiveScene::t1_class).collect();
         let count = |class| classes.iter().filter(|c| **c == class).count();
-        assert_eq!(count(FrameClass::FirstFrame), 1);
+        assert_eq!(count(FramePopulation::FirstFrame), 1);
         assert_eq!(
-            count(FrameClass::SnapshotReplace),
+            count(FramePopulation::SnapshotReplace),
             45,
             "1 + 4 + 10 per zoom"
         );
-        assert_eq!(count(FrameClass::Zoom80), 164);
-        assert_eq!(count(FrameClass::Zoom500), 165);
-        assert_eq!(count(FrameClass::Zoom2000), 165);
+        assert_eq!(count(FramePopulation::Zoom80), 164);
+        assert_eq!(count(FramePopulation::Zoom500), 165);
+        assert_eq!(count(FramePopulation::Zoom2000), 165);
     }
 
     #[test]
@@ -340,7 +340,7 @@ mod tests {
                 load: Load::HIGH
             }
         );
-        assert_eq!(Phase::at(8).class(), FrameClass::Zoom2000);
+        assert_eq!(Phase::at(8).class(), FramePopulation::Zoom2000);
         assert_eq!(Phase::at(9), Phase::at(0));
     }
 

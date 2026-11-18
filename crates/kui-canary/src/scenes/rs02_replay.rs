@@ -22,7 +22,7 @@ use crate::chart::{ReplicaChart, ReplicaChartElement};
 use crate::chrome::{self, ChromeHandles};
 use crate::feed::{ChartFeed, FeedConfig};
 use crate::probe::{HarnessProbe, ReplicaReadings, move_pointer};
-use crate::scene::{CanaryScene, FrameClass, SceneConfig, SceneId, T3Script, Tier};
+use crate::scene::{CanaryScene, FramePopulation, SceneConfig, SceneId, T3Script, Tier};
 
 /// Playhead scroll at 1x, pixels per second.
 pub const PIXELS_PER_SECOND_1X: u64 = 15;
@@ -289,11 +289,11 @@ impl ReplayScene {
     }
 
     /// The T1 class of `frame`.
-    pub const fn t1_class(frame: u64) -> FrameClass {
+    pub const fn t1_class(frame: u64) -> FramePopulation {
         if frame < RELAYOUT_WINDOW {
-            FrameClass::Replay
+            FramePopulation::Replay
         } else {
-            FrameClass::Paused
+            FramePopulation::Paused
         }
     }
 }
@@ -362,9 +362,9 @@ impl CanaryScene for ReplayScene {
         T1_FRAMES
     }
 
-    fn frame_class(&self, frame: u64) -> FrameClass {
+    fn frame_class(&self, frame: u64) -> FramePopulation {
         if self.config.tier == Tier::T3 {
-            FrameClass::Replay
+            FramePopulation::Replay
         } else {
             Self::t1_class(frame)
         }
@@ -472,8 +472,8 @@ mod tests {
     #[test]
     fn the_t1_script_measures_360_replay_frames_then_pauses() {
         let replay =
-            (0..T1_FRAMES).filter(|frame| ReplayScene::t1_class(*frame) == FrameClass::Replay);
+            (0..T1_FRAMES).filter(|frame| ReplayScene::t1_class(*frame) == FramePopulation::Replay);
         assert_eq!(replay.count(), 360);
-        assert_eq!(ReplayScene::t1_class(360), FrameClass::Paused);
+        assert_eq!(ReplayScene::t1_class(360), FramePopulation::Paused);
     }
 }

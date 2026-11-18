@@ -21,7 +21,7 @@ use crate::chrome::{self, ChromeHandles};
 use crate::feed::{ChartFeed, FeedConfig};
 use crate::probe::{HarnessProbe, ReplicaReadings};
 use crate::scene::{
-    CanaryScene, FrameClass, LiveStimulus, SceneConfig, SceneId, T3Script, frame_elapsed,
+    CanaryScene, FramePopulation, LiveStimulus, SceneConfig, SceneId, T3Script, frame_elapsed,
 };
 
 /// T1 frames.
@@ -188,8 +188,10 @@ impl CanaryScene for IdleSpinnerScene {
         T1_FRAMES
     }
 
-    fn frame_class(&self, _frame: u64) -> FrameClass {
-        self.config.script.map_or(FrameClass::Idle, T3Script::class)
+    fn frame_class(&self, _frame: u64) -> FramePopulation {
+        self.config
+            .script
+            .map_or(FramePopulation::Idle, T3Script::class)
     }
 
     fn readings(&self) -> ReplicaReadings {

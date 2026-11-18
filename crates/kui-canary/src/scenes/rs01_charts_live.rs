@@ -14,7 +14,7 @@ use crate::chrome::{self, ChromeHandles};
 use crate::feed::{self, ChartFeed, FeedConfig};
 use crate::probe::{HarnessProbe, ReplicaReadings, move_pointer};
 use crate::scene::{
-    CanaryScene, FrameClass, LiveStimulus, SceneConfig, SceneId, T3Script, Tier, frame_elapsed,
+    CanaryScene, FramePopulation, LiveStimulus, SceneConfig, SceneId, T3Script, Tier, frame_elapsed,
 };
 
 /// Logical size of the owner's 3024x1964 panel at scale 2.
@@ -74,25 +74,25 @@ impl ChartsLiveScene {
     }
 
     /// The T1 class of `frame`.
-    pub fn t1_class(frame: u64) -> FrameClass {
+    pub fn t1_class(frame: u64) -> FramePopulation {
         if frame < T1_LIVE_FRAMES {
-            FrameClass::LiveTick
+            FramePopulation::LiveTick
         } else if frame > T1_LIVE_FRAMES && mock_published_at(frame - 1) {
-            FrameClass::Population
+            FramePopulation::Population
         } else {
-            FrameClass::Crosshair
+            FramePopulation::Crosshair
         }
     }
 
     /// The T2 class of `frame`.
-    pub const fn t2_class(frame: u64) -> FrameClass {
+    pub const fn t2_class(frame: u64) -> FramePopulation {
         match frame {
-            0 => FrameClass::FirstFrame,
-            1..=120 => FrameClass::FullDamage,
-            121..=240 => FrameClass::Crosshair,
-            241..=360 => FrameClass::Empty,
-            _ if (frame - 361).is_multiple_of(2) => FrameClass::SectionChange,
-            _ => FrameClass::Population,
+            0 => FramePopulation::FirstFrame,
+            1..=120 => FramePopulation::FullDamage,
+            121..=240 => FramePopulation::Crosshair,
+            241..=360 => FramePopulation::Empty,
+            _ if (frame - 361).is_multiple_of(2) => FramePopulation::SectionChange,
+            _ => FramePopulation::Population,
         }
     }
 
@@ -131,8 +131,10 @@ impl Scene for ChartsLiveScene {
     fn tick(&self, frame: u64) {
         if self.config.tier == Tier::T2 {
             match Self::t2_class(frame) {
-                FrameClass::FirstFrame | FrameClass::FullDamage => self.feed.publish_tick(),
-                FrameClass::SectionChange => self.feed.publish_mock(),
+                FramePopulation::FirstFrame | FramePopulation::FullDamage => {
+                    self.feed.publish_tick()
+                }
+                FramePopulation::SectionChange => self.feed.publish_mock(),
                 _ => {}
             }
         } else {
@@ -149,7 +151,7 @@ impl Scene for ChartsLiveScene {
         self.probe.before_frame(harness, frame);
         if matches!(
             self.frame_class(frame),
-            FrameClass::Crosshair | FrameClass::Population
+            FramePopulation::Crosshair | FramePopulation::Population
         ) {
             self.sweep(harness, frame);
         }
@@ -173,13 +175,13 @@ impl CanaryScene for ChartsLiveScene {
         }
     }
 
-    fn frame_class(&self, frame: u64) -> FrameClass {
+    fn frame_class(&self, frame: u64) -> FramePopulation {
         match self.config.tier {
             Tier::T2 => Self::t2_class(frame),
             Tier::T3 => self
                 .config
                 .script
-                .map_or(FrameClass::LiveTick, T3Script::class),
+                .map_or(FramePopulation::LiveTick, T3Script::class),
             Tier::T1 | Tier::T1Cold => Self::t1_class(frame),
         }
     }
@@ -211,34 +213,34 @@ mod tests {
 
     #[test]
     fn the_t1_script_has_live_crosshair_and_population_frames() {
-        let classes: Vec<FrameClass> = (0..T1_FRAMES).map(ChartsLiveScene::t1_class).collect();
+        let classes: Vec<FramePopulation> = (0..T1_FRAMES).map(ChartsLiveScene::t1_class).collect();
         let count = |class| classes.iter().filter(|c| **c == class).count();
-        assert_eq!(count(FrameClass::LiveTick), 120);
-        let populations = count(FrameClass::Population);
+        assert_eq!(count(FramePopulation::LiveTick), 120);
+        let populations = count(FramePopulation::Population);
         assert!(
             (25..=40).contains(&populations),
             "a 4 Hz mock over 8 s: {populations}"
         );
-        assert_eq!(count(FrameClass::Crosshair) + populations, 480);
+        assert_eq!(count(FramePopulation::Crosshair) + populations, 480);
     }
 
     #[test]
     fn the_t2_script_covers_every_frame_class() {
-        let classes: Vec<FrameClass> = (0..T2_FRAMES).map(ChartsLiveScene::t2_class).collect();
+        let classes: Vec<FramePopulation> = (0..T2_FRAMES).map(ChartsLiveScene::t2_class).collect();
         for class in [
-            FrameClass::FirstFrame,
-            FrameClass::FullDamage,
-            FrameClass::Crosshair,
-            FrameClass::Empty,
-            FrameClass::SectionChange,
-            FrameClass::Population,
+            FramePopulation::FirstFrame,
+            FramePopulation::FullDamage,
+            FramePopulation::Crosshair,
+            FramePopulation::Empty,
+            FramePopulation::SectionChange,
+            FramePopulation::Population,
         ] {
             assert!(classes.contains(&class), "{class:?}");
         }
         assert_eq!(
             classes
                 .iter()
-                .filter(|c| **c == FrameClass::Population)
+                .filter(|c| **c == FramePopulation::Population)
                 .count(),
             30
         );

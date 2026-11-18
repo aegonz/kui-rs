@@ -11,7 +11,7 @@ use kui_perf_schema::{
 use serde::{Deserialize, Serialize};
 
 use crate::probe::ReplicaReadings;
-use crate::scene::{ColdTransition, FrameClass, SceneId, T3Script, Tier};
+use crate::scene::{ColdTransition, FramePopulation, SceneId, T3Script, Tier};
 use crate::weights::ReplicaWeights;
 use crate::workload::WorkloadReadings;
 
@@ -27,12 +27,12 @@ pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
 pub const COLD_REPORT_DOCUMENT: &str = "canary cold-tier report";
 
-/// Distributions of one frame class in a run.
+/// Distributions of one frame population in a run.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassSection {
     /// The class.
-    pub class: FrameClass,
+    pub class: FramePopulation,
     /// Frames in the class.
     pub frames: u64,
     /// UI produce time (T1: rebuild + layout + primitive emission; T3: FrameTimings `ui_ns`).
@@ -574,7 +574,7 @@ mod tests {
             app: Metric::Measured(offscreen_app()),
             readings: ReplicaReadings::not_captured(NotCapturedReason::NoFramesRecorded),
             classes: vec![ClassSection {
-                class: FrameClass::LiveTick,
+                class: FramePopulation::LiveTick,
                 frames: 3,
                 ui_ns: Metric::from_option(
                     Distribution::from_samples(&[10, 20, 30]),
