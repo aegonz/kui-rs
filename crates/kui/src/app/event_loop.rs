@@ -71,6 +71,7 @@ use crate::input::{
 use crate::layout::Size;
 use crate::lifecycle::RuntimeContext;
 use crate::platform::OsActivityCell;
+use crate::style::Color;
 use crate::view_host::ViewContainer;
 use crate::window::{
     DisplayInfo, OpenWindowResponse, SharedWindowSessionStore, WindowController, WindowEntry,
@@ -197,6 +198,11 @@ pub struct AppHandler {
     /// handler shares that proxy's `Arc` and never clones the proxy. A
     /// window's death notice wakes the host through it.
     proxy: Arc<EventLoopProxy<HostWake>>,
+
+    /// Background changes a full window queue refused: the layer has the
+    /// colour already, so each is sent again on the next turn until the
+    /// window's UI thread takes it. Empty unless a UI thread stalled.
+    unsent_backgrounds: Vec<(WindowId, Color)>,
 }
 
 struct PendingWindowOpen {
@@ -343,6 +349,7 @@ impl AppHandler {
             session_observer,
             os_activity,
             proxy,
+            unsent_backgrounds: Vec::new(),
         }
     }
 
@@ -482,14 +489,25 @@ impl AppHandler {
         self.record_window_open(session_id, id, window.as_ref());
         self.maybe_start_devtools(&mut task);
         if let Some(entry) = self.windows.get_mut(id) {
-            entry.first_present = task.take_first_present_release();
+            entry.first_present = task.first_present_release();
+            #[cfg(feature = "metrics")]
+            {
+                entry.timings = Some(task.timings());
+            }
         }
+        #[cfg(feature = "metrics")]
+        let timings = task.timings();
         // The UI thread builds the first frame at once (the scheduler starts
         // with geometry pending, so no redraw request is needed); the window
         // is shown while it does. Its render thread takes the drawable only
         // when the system reports the window visible (`handle_occluded`).
         self.spawn_window_task(task, id);
-        Self::show_window(window.as_ref(), options.focus_on_open);
+        Self::show_window(
+            window.as_ref(),
+            options.focus_on_open,
+            #[cfg(feature = "metrics")]
+            &timings,
+        );
 
         let _ = self
             .channels
@@ -1050,6 +1068,16 @@ fn note_display_changed(entry: &WindowEntry) {
     }
 }
 
+/// Send a background change to the window's UI thread. `true` when its
+/// queue was full: the caller keeps the colour and sends it again. A newer
+/// colour replaces a queued one, so a queue full of them never refuses.
+fn send_background(entry: &WindowEntry, color: Color) -> bool {
+    matches!(
+        entry.event_tx.send(WindowEvent::Background { color }),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+    )
+}
+
 /// Convert a monitor refresh rate (in milliHertz, the unit winit returns)
 /// to a per-frame `Duration`. Returns `None` for zero — the only
 /// arithmetically dangerous value and also the marker winit uses to
@@ -1154,6 +1182,17 @@ impl ApplicationHandler<HostWake> for AppHandler {
             follower.follow(entry.window.as_ref());
         }
 
+        // A geometry change while the first present is held: the visible
+        // report must not show the frame built at the old geometry.
+        if matches!(
+            event,
+            WinitWindowEvent::Resized(_) | WinitWindowEvent::ScaleFactorChanged { .. }
+        ) && let Some(entry) = self.windows.get_mut(id)
+            && entry.first_present.is_some()
+        {
+            entry.geometry_while_held = true;
+        }
+
         match event {
             WinitWindowEvent::CloseRequested => {
                 self.handle_close_requested(event_loop, id, session_id);
@@ -1205,6 +1244,14 @@ impl ApplicationHandler<HostWake> for AppHandler {
     ///
     /// Handles app-level commands from the async runtime.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.unsent_backgrounds.is_empty() {
+            let windows = &self.windows;
+            self.unsent_backgrounds.retain(|&(id, color)| {
+                windows
+                    .get(id)
+                    .is_some_and(|entry| send_background(entry, color))
+            });
+        }
         // Drain without re-arming; a pending wake then finds an empty queue.
         self.drain_commands(event_loop);
         // Close the windows whose UI thread has ended since (D4); an ending
@@ -1331,7 +1378,10 @@ impl AppHandler {
                     // the one full repaint go to the window's own threads.
                     #[cfg(target_os = "macos")]
                     crate::graphics::set_window_background(&entry.window, color);
-                    let _ = entry.event_tx.send(WindowEvent::Background { color });
+                    self.unsent_backgrounds.retain(|&(unsent, _)| unsent != id);
+                    if send_background(entry, color) {
+                        self.unsent_backgrounds.push((id, color));
+                    }
                 }
             }
 
@@ -1532,29 +1582,38 @@ impl AppHandler {
     ///
     /// A visible report first lets a new window's render thread present the
     /// frame its UI thread already built, here on the main thread, so the
-    /// present does not wait for the UI thread to take the event.
-    /// Show a new window, focusing it when asked.
-    fn show_window(window: &Window, focus: bool) {
-        window.set_visible(true);
-        #[cfg(feature = "metrics")]
-        crate::metrics::startup::StartupTimeline::global()
-            .stamp(crate::metrics::startup::StartupStage::WindowShown);
-        if focus {
-            Self::focus_window_with_attention(window);
+    /// present does not wait for the UI thread to take the event. When a
+    /// resize or scale change came while that frame was held, the report
+    /// leaves the release to the window task, which makes it once the frame
+    /// at the new geometry is published.
+    fn handle_occluded(&mut self, id: WindowId, occluded: bool) {
+        if let Some(entry) = self.windows.get_mut(id) {
+            #[cfg(feature = "metrics")]
+            if !occluded && let Some(timings) = &entry.timings {
+                timings.note_visible(std::time::Instant::now());
+            }
+            if !occluded && let Some(first_present) = entry.first_present.take() {
+                if std::mem::take(&mut entry.geometry_while_held) {
+                    first_present.window_visible_after_geometry();
+                } else {
+                    first_present.window_visible();
+                }
+            }
+            let _ = entry.event_tx.send(WindowEvent::Occluded { occluded });
         }
     }
 
-    fn handle_occluded(&self, id: WindowId, occluded: bool) {
+    /// Show a new window, focusing it when asked.
+    fn show_window(
+        window: &Window,
+        focus: bool,
+        #[cfg(feature = "metrics")] timings: &crate::metrics::WindowTimings,
+    ) {
+        window.set_visible(true);
         #[cfg(feature = "metrics")]
-        if !occluded {
-            crate::metrics::startup::StartupTimeline::global()
-                .stamp(crate::metrics::startup::StartupStage::WindowVisible);
-        }
-        if let Some(entry) = self.windows.get(id) {
-            if !occluded && let Some(first_present) = &entry.first_present {
-                first_present.window_visible();
-            }
-            let _ = entry.event_tx.send(WindowEvent::Occluded { occluded });
+        timings.note_shown(std::time::Instant::now());
+        if focus {
+            Self::focus_window_with_attention(window);
         }
     }
 

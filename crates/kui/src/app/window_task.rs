@@ -232,8 +232,13 @@ pub struct WindowTask {
     /// occluded, or the instant passed, and for a window that never waited.
     first_frame_by: Option<Instant>,
     /// The handle that releases the render thread's first present, until
-    /// the host takes it (`take_first_present_release`).
+    /// this task releases it: on the first visibility report, or after it
+    /// publishes the frame a geometry change before the report asked for.
+    /// The host holds a clone (`first_present_release`).
     first_present: Option<super::render_thread::FirstPresentRelease>,
+    /// The window was reported visible with geometry still to build: the
+    /// next produce releases the first present once it has run.
+    release_after_produce: bool,
     /// When to produce: one frame per slot, the input rule, idle stop.
     scheduler: FrameScheduler,
     /// The late latch's per-frame join: each published frame's u, r
@@ -508,17 +513,41 @@ impl WindowTask {
         {
             task.screenshot_gpu = screenshot_gpu;
         }
-        task.first_present = Some(first_present);
+        task.hold_first_present(first_present);
         task
     }
 
-    /// The handle the host calls when the system reports the window visible,
-    /// which lets the render thread present the frame already built. Taken
-    /// once, by the host, before the task moves to its UI thread.
-    pub(crate) fn take_first_present_release(
+    /// Give the task its own handle on the render thread's first-present
+    /// hold (a task built with `first_frame_on_visible`).
+    pub(crate) fn hold_first_present(
         &mut self,
+        release: super::render_thread::FirstPresentRelease,
+    ) {
+        self.first_present = Some(release);
+    }
+
+    /// The handle the host calls when the system reports the window visible,
+    /// which lets the render thread present the frame already built. The
+    /// host takes a clone before the task moves to its UI thread; the task
+    /// keeps its own for the geometry case and for a stale held frame.
+    pub(crate) fn first_present_release(
+        &self,
     ) -> Option<super::render_thread::FirstPresentRelease> {
-        self.first_present.take()
+        self.first_present.clone()
+    }
+
+    /// The window's timings, for the host's show and visibility stamps.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn timings(&self) -> Arc<crate::metrics::WindowTimings> {
+        Arc::clone(&self.timings)
+    }
+
+    /// The task stopped waiting for the first visibility report: the frame
+    /// the render thread holds is stale by the time the window is shown.
+    fn held_frame_stale(&self) {
+        if let Some(release) = &self.first_present {
+            release.held_frame_stale();
+        }
     }
 
     /// Assemble a window task. The scheduler starts with the window active
@@ -568,6 +597,7 @@ impl WindowTask {
             presented: false,
             first_frame_by,
             first_present: None,
+            release_after_produce: false,
             scheduler,
             cost_join: StageCostJoin::new(),
             clock: parts.clock,
@@ -1240,6 +1270,7 @@ impl WindowTask {
             // app hidden). It builds nothing more until it is reported
             // visible, which exposes it as any occluded window.
             self.first_frame_by = None;
+            self.held_frame_stale();
             self.set_activity(ActivityState {
                 occluded: true,
                 ..self.activity
@@ -1249,6 +1280,14 @@ impl WindowTask {
         }
         let _reclaim = self._registry_shutdown.0.defer_reclaim();
         let outcome = self.step.run(produce, now);
+        if self.release_after_produce {
+            // The frame at the geometry that came before the report is
+            // published (or nothing was owed): let the render thread show it.
+            self.release_after_produce = false;
+            if let Some(release) = self.first_present.take() {
+                release.window_visible();
+            }
+        }
         #[cfg(feature = "testing")]
         if let Some(probe) = &self.probe {
             let published = match outcome {
@@ -1522,7 +1561,25 @@ impl WindowTask {
             }
             WindowEvent::RedrawRequested => self.request(Lane::Paint, now),
             WindowEvent::Occluded { occluded } => {
-                if self.first_frame_by.take().is_some() && !occluded {
+                if !occluded && let Some(release) = &self.first_present {
+                    // A visibility report while the first present is held.
+                    // The host releases it unless a geometry change came
+                    // first; then this task does, once the frame at that
+                    // geometry is published.
+                    if self.step.pending_geometry.is_some() {
+                        self.release_after_produce = true;
+                    } else {
+                        release.window_visible();
+                        self.first_present = None;
+                    }
+                }
+                let first_report = self.first_frame_by.take().is_some();
+                if first_report && occluded {
+                    // Reported occluded first: the held frame will be stale
+                    // when the window is shown.
+                    self.held_frame_stale();
+                }
+                if first_report && !occluded {
                     // A new window's first visibility report. The host has
                     // released the render thread, which presents the frame
                     // this task already built: nothing to build here.

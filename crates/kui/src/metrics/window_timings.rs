@@ -8,8 +8,8 @@
 //! outlives the window. Recording never allocates after construction.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use kui_frame::timings::{
@@ -83,6 +83,10 @@ pub struct WindowTimings {
     link_landed_while_busy: AtomicU64,
     /// [`TickArrival`]: 0 `Punctual`, 1 `Late`.
     link_tick_arrival: AtomicU8,
+    /// When the host first asked the window to show.
+    shown_at: OnceLock<Instant>,
+    /// When the system first reported the window visible.
+    visible_at: OnceLock<Instant>,
 }
 
 /// One [`LatenessHistogram`] as atomics.
@@ -172,6 +176,8 @@ impl WindowTimings {
             link_undelivered: AtomicU64::new(0),
             link_landed_while_busy: AtomicU64::new(0),
             link_tick_arrival: AtomicU8::new(0),
+            shown_at: OnceLock::new(),
+            visible_at: OnceLock::new(),
         }
     }
 
@@ -256,6 +262,33 @@ impl WindowTimings {
         let period_ns = u64::try_from(period.as_nanos()).unwrap_or(u64::MAX);
         self.link_period_ns.store(period_ns, Ordering::Relaxed);
         self.slots.lock().note_link_tick(timestamp, period);
+    }
+
+    /// Recorder: the host asked the window to show at `at` (main thread).
+    /// The first call counts.
+    #[doc(hidden)]
+    pub fn note_shown(&self, at: Instant) {
+        let _ = self.shown_at.set(at);
+    }
+
+    /// Recorder: the system reported the window visible at `at` (main
+    /// thread). The first report counts; a later one costs one load.
+    #[doc(hidden)]
+    pub fn note_visible(&self, at: Instant) {
+        if self.visible_at.get().is_none() {
+            let _ = self.visible_at.set(at);
+        }
+    }
+
+    /// When the host first asked the window to show, if it has.
+    pub fn shown_at(&self) -> Option<Instant> {
+        self.shown_at.get().copied()
+    }
+
+    /// When the system first reported the window visible, if it has: the
+    /// earliest the window's render thread can take a drawable.
+    pub fn visible_at(&self) -> Option<Instant> {
+        self.visible_at.get().copied()
     }
 
     /// Recorder: the window's OS occlusion changed at `at` (window task).
@@ -697,6 +730,19 @@ mod tests {
         assert_eq!(counters.frames_presented, 1);
         assert_eq!(counters.slots_presented, 1);
         assert_eq!(counters.slots_missed, 0);
+    }
+
+    #[test]
+    fn a_window_keeps_its_first_show_and_visible_report() {
+        let timings = window_timings_for_test();
+        assert_eq!((timings.shown_at(), timings.visible_at()), (None, None));
+        let base = timing_epoch() + Duration::from_secs(1);
+        timings.note_shown(base);
+        timings.note_visible(base + Duration::from_millis(12));
+        timings.note_shown(base + Duration::from_secs(1));
+        timings.note_visible(base + Duration::from_secs(2));
+        assert_eq!(timings.shown_at(), Some(base));
+        assert_eq!(timings.visible_at(), Some(base + Duration::from_millis(12)));
     }
 
     #[test]

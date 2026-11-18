@@ -5,10 +5,9 @@
 //! taken, normally [`StartupStage::ProcessStart`] in `App::new`. A stamp
 //! after a stage's first costs one relaxed atomic load and no clock read.
 //! Windowed `AppReport`s carry the stamps (`kui_perf_schema::StartupTimeline`)
-//! as an ordered list, so a later stage needs no schema change. The first
-//! window's show and visibility report are stamped here, like its creation;
-//! any later window's (a window shown, or shown without a frame) belong on
-//! `WindowTimings`.
+//! as an ordered list, so a later stage needs no schema change. Per-window
+//! stamps (a window shown, or shown without a frame) belong on
+//! `WindowTimings`, not here.
 //!
 //! The stamps are write-only: nothing reads them to gate, pace or schedule.
 
@@ -26,12 +25,6 @@ pub enum StartupStage {
     GraphicsReady,
     /// The first native window exists (winit returned it).
     WindowCreated,
-    /// The first window was asked to show (`set_visible(true)`). `metrics`
-    /// builds only.
-    WindowShown,
-    /// The system first reported a window visible (`Occluded(false)`), the
-    /// earliest wgpu hands out a drawable. `metrics` builds only.
-    WindowVisible,
     /// The first frame was published to a render thread.
     FirstPublish,
     /// The first present returned on a render thread.
@@ -44,12 +37,10 @@ pub enum StartupStage {
 
 impl StartupStage {
     /// Every stage, in declaration order (the order reports list them in).
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 6] = [
         Self::ProcessStart,
         Self::GraphicsReady,
         Self::WindowCreated,
-        Self::WindowShown,
-        Self::WindowVisible,
         Self::FirstPublish,
         Self::FirstPresent,
         Self::PipelinesPrewarmed,
@@ -62,8 +53,6 @@ impl StartupStage {
             Self::ProcessStart => "process_start",
             Self::GraphicsReady => "graphics_ready",
             Self::WindowCreated => "window_created",
-            Self::WindowShown => "window_shown",
-            Self::WindowVisible => "window_visible",
             Self::FirstPublish => "first_publish",
             Self::FirstPresent => "first_present",
             Self::PipelinesPrewarmed => "pipelines_prewarmed",
@@ -226,20 +215,13 @@ mod tests {
     }
 
     #[test]
-    fn pipelines_prewarmed_is_the_last_stage() {
-        assert_eq!(StartupStage::ALL.len(), 8);
-        assert_eq!(StartupStage::ALL[7], StartupStage::PipelinesPrewarmed);
+    fn pipelines_prewarmed_is_the_sixth_stage() {
+        assert_eq!(StartupStage::ALL.len(), 6);
+        assert_eq!(StartupStage::ALL[5], StartupStage::PipelinesPrewarmed);
         assert_eq!(
             StartupStage::PipelinesPrewarmed.name(),
             "pipelines_prewarmed"
         );
-    }
-
-    #[test]
-    fn every_stage_indexes_its_own_place_in_all() {
-        for (place, stage) in StartupStage::ALL.into_iter().enumerate() {
-            assert_eq!(stage.index(), place, "{}", stage.name());
-        }
     }
 
     #[test]

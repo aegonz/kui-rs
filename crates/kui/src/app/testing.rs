@@ -298,8 +298,14 @@ pub struct LoopHarness {
     present_gate: Arc<PresentGate>,
     /// Drawables the render thread requested (`PresentFrame::acquire`).
     acquires: Arc<AtomicU32>,
-    /// What the host calls when the system reports the window visible.
-    first_present: FirstPresentRelease,
+    /// What the host calls when the system reports the window visible;
+    /// taken on the first report, as the host does.
+    first_present: Option<FirstPresentRelease>,
+    /// A clone that stays, for [`Self::first_present_waits`].
+    first_present_probe: FirstPresentRelease,
+    /// A geometry event came while the first present was held
+    /// (`WindowEntry::geometry_while_held`).
+    geometry_while_held: bool,
     /// The loop's UI thread; `None` once joined.
     thread: Option<UiThreadHandle>,
     /// How many death notices the loop's UI thread sent: 1 after it
@@ -418,6 +424,7 @@ impl LoopHarness {
             #[cfg(feature = "metrics")]
             timings,
         });
+        task.hold_first_present(first_present.clone());
         task.attach_probe(Arc::clone(&probe), config.park_delay);
         #[cfg(feature = "devtools")]
         let devtools = task.open_devtools();
@@ -450,7 +457,9 @@ impl LoopHarness {
             occluded_skips,
             present_gate,
             acquires,
-            first_present,
+            first_present_probe: first_present.clone(),
+            first_present: Some(first_present),
+            geometry_while_held: false,
             thread: Some(thread),
             deaths,
             os_activity,
@@ -511,17 +520,37 @@ impl LoopHarness {
 
     /// What the host does on the main thread for `event` before it forwards
     /// it (`AppHandler::handle_occluded`).
-    fn host_side(&self, event: &WindowEvent) {
-        if matches!(event, WindowEvent::Occluded { occluded: false }) {
-            self.first_present.window_visible();
+    fn host_side(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Resized { .. } | WindowEvent::ScaleFactorChanged { .. }
+                if self.first_present.is_some() =>
+            {
+                self.geometry_while_held = true;
+            }
+            WindowEvent::Occluded { occluded: false } => {
+                if let Some(first_present) = self.first_present.take() {
+                    if std::mem::take(&mut self.geometry_while_held) {
+                        first_present.window_visible_after_geometry();
+                    } else {
+                        first_present.window_visible();
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// The counter behind [`Self::acquires`], readable after
+    /// [`Self::shutdown`].
+    pub fn acquire_counter(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.acquires)
     }
 
     /// How often the render thread has waited for the window's first
     /// visibility report: once for a window started before it is visible
     /// ([`Self::start_before_visible`] on macOS), never for any other.
     pub fn first_present_waits(&self) -> u32 {
-        self.first_present.waits()
+        self.first_present_probe.waits()
     }
 
     /// Wait up to `timeout` for the loop's UI thread to send its death

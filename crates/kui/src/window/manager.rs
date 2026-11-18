@@ -80,9 +80,19 @@ pub(crate) struct WindowEntry {
     pub wake: Option<Arc<crate::app::wake::WakeSlot>>,
 
     /// Lets the window's render thread present once the system reports the
-    /// window visible; `handle_occluded` calls it on each visible report,
-    /// and only the first has an effect. `create_window` sets it.
+    /// window visible; `handle_occluded` takes it on the first visible
+    /// report. `create_window` sets it.
     pub first_present: Option<crate::app::FirstPresentRelease>,
+
+    /// A resize or scale change reached the window while its first present
+    /// was held: on the visible report the window task, not the host,
+    /// releases it, once the frame at the new geometry is published.
+    pub geometry_while_held: bool,
+
+    /// The window's timings, for the show and visibility stamps
+    /// (`metrics`). `create_window` sets it.
+    #[cfg(feature = "metrics")]
+    pub timings: Option<Arc<crate::metrics::WindowTimings>>,
 }
 
 /// Manages all open windows and their event channels.
@@ -152,6 +162,9 @@ impl WindowManager {
                 vsync_follower: None,
                 wake: None,
                 first_present: None,
+                geometry_while_held: false,
+                #[cfg(feature = "metrics")]
+                timings: None,
             },
         );
         self.winit_to_id.insert(winit_id, id);

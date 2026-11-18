@@ -48,6 +48,16 @@ struct Inner {
     /// the system reports a new window visible (`release_first_present`),
     /// then `true` for good. A mailbox not created held starts `true`.
     shown: bool,
+    /// The held frame went stale while the window waited (the window task
+    /// gave up waiting, or the first report said occluded): its id, so the
+    /// render thread presents a newer one instead. Set at most once, before
+    /// `shown`.
+    stale_frame_id: Option<u64>,
+    /// The system reported the window visible, but the host kept the hold
+    /// because a geometry change is still to be built: the window task
+    /// releases it once that frame is published. The render thread then
+    /// waits at most [`HELD_REPORT_BACKSTOP`] for it.
+    reported: bool,
     /// Last published id for this mailbox's cumulative forward-span metric.
     #[cfg(feature = "metrics")]
     last_published_frame_id: Option<u64>,
@@ -129,6 +139,25 @@ pub struct FrameMailbox {
     shown_waits: std::sync::atomic::AtomicU32,
 }
 
+/// How long the render thread waits after a visibility report the host
+/// held back (a geometry change still to be built) before it presents
+/// anyway: the backstop for a window task that publishes nothing. The
+/// window task's first-frame flat retry, in the same units.
+pub const HELD_REPORT_BACKSTOP: Duration = Duration::from_millis(250);
+
+/// How a held first present ended ([`FrameMailbox::wait_until_shown`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldEnd {
+    /// The window was reported visible: present the pending frame.
+    Shown,
+    /// The window was reported visible, and the pending frame is the one
+    /// that went stale while it waited: apply its surface riders, then
+    /// wait for a newer publication ([`FrameMailbox::wait_past_stale`]).
+    Stale(u64),
+    /// Shutdown came first: present nothing.
+    Shutdown,
+}
+
 /// What [`FrameMailbox::wait_for_publication_within`] woke for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publication {
@@ -156,6 +185,8 @@ impl FrameMailbox {
                 slot: None,
                 shutdown: false,
                 shown: !held,
+                stale_frame_id: None,
+                reported: false,
                 #[cfg(feature = "metrics")]
                 last_published_frame_id: None,
                 #[cfg(feature = "metrics")]
@@ -181,20 +212,79 @@ impl FrameMailbox {
     /// meanwhile replace one another in the slot (latest-wins) and fold
     /// their riders, so the frame it presents is the newest. Waits on the
     /// mailbox's condvar with no timeout: a window that is never shown costs
-    /// the render thread one wake per publication and nothing else.
-    pub fn wait_until_shown(&self) {
+    /// the render thread one wake per publication and nothing else. After a
+    /// report the host held back ([`Self::report_visible_held`]) it waits at
+    /// most [`HELD_REPORT_BACKSTOP`], then releases the hold itself.
+    pub fn wait_until_shown(&self) -> HoldEnd {
         #[cfg(any(test, feature = "testing"))]
         self.shown_waits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        let mut backstop: Option<Instant> = None;
         while !inner.shown && !inner.shutdown {
-            inner = self.available.wait(inner).expect("frame mailbox poisoned");
+            if inner.reported {
+                let now = Instant::now();
+                let by = *backstop.get_or_insert(now + HELD_REPORT_BACKSTOP);
+                if now >= by {
+                    inner.shown = true;
+                    break;
+                }
+                inner = self
+                    .available
+                    .wait_timeout(inner, by - now)
+                    .expect("frame mailbox poisoned")
+                    .0;
+            } else {
+                inner = self.available.wait(inner).expect("frame mailbox poisoned");
+            }
+        }
+        if !inner.shown {
+            return HoldEnd::Shutdown;
+        }
+        match inner.stale_frame_id.take() {
+            Some(stale) if inner.slot.as_ref().map(|frame| frame.frame_id) == Some(stale) => {
+                HoldEnd::Stale(stale)
+            }
+            _ => HoldEnd::Shown,
         }
     }
 
+    /// Block until a publication newer than the stale frame `stale` is
+    /// pending. `false` on shutdown: present nothing more.
+    pub fn wait_past_stale(&self, stale: u64) -> bool {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        while !inner.shutdown && inner.slot.as_ref().map(|frame| frame.frame_id) == Some(stale) {
+            inner = self.available.wait(inner).expect("frame mailbox poisoned");
+        }
+        !inner.shutdown
+    }
+
+    /// The window task stopped waiting for the first visibility report
+    /// (the flat retry ran out, or the first report said occluded): the
+    /// pending frame, if any, is stale by the time the window is shown.
+    /// Nothing once the window is shown.
+    pub fn mark_held_frame_stale(&self) {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        if !inner.shown {
+            inner.stale_frame_id = inner.slot.as_ref().map(|frame| frame.frame_id);
+        }
+    }
+
+    /// The system reported the window visible, but a geometry change is
+    /// still to be built: the hold stays until the window task releases it
+    /// after publishing that frame, or until [`HELD_REPORT_BACKSTOP`].
+    pub fn report_visible_held(&self) {
+        let mut inner = self.inner.lock().expect("frame mailbox poisoned");
+        if inner.shown || inner.reported {
+            return;
+        }
+        inner.reported = true;
+        drop(inner);
+        self.available.notify_all();
+    }
+
     /// The system reported the window visible: let the render thread
-    /// present. Idempotent; the host calls it on each visibility report,
-    /// and only the first has an effect.
+    /// present. Idempotent: only the first call has an effect.
     pub fn release_first_present(&self) {
         let mut inner = self.inner.lock().expect("frame mailbox poisoned");
         if inner.shown {
