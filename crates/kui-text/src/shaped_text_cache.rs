@@ -116,14 +116,14 @@ pub struct TextKey {
     content_hash: u64,
     content_len: u32,
     font_size_bits: u32,
-    shape: ShapeKey,
+    shape: ShapeAttrsKey,
     width: WidthKey,
 }
 
 /// [`ShapeAttrs`] as hashable key fields, letter spacing at the shaping
 /// scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ShapeKey {
+struct ShapeAttrsKey {
     family: Option<FontFamily>,
     letter_spacing_bits: u32,
     line_height_bits: u32,
@@ -174,7 +174,7 @@ impl TextKey {
             content_hash: content_hasher.finish(),
             content_len: u32::try_from(content.len()).unwrap_or(u32::MAX),
             font_size_bits: (font_size * scale).to_bits(),
-            shape: ShapeKey {
+            shape: ShapeAttrsKey {
                 family,
                 letter_spacing_bits: (letter_spacing * scale).to_bits(),
                 line_height_bits: line_height.to_bits(),
