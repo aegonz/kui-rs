@@ -255,7 +255,7 @@ fn mark_path_axis(
             // Paint marks never re-run views — per-element stays exact.
             MarkAxis::Paint => {
                 if let Some(flags) = element.dirty_flags_mut() {
-                    flags.mark_paint();
+                    flags.mark_paint_covered();
                 }
             }
         }

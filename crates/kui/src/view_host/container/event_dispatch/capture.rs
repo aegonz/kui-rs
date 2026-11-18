@@ -474,8 +474,11 @@ impl ViewContainer {
                     };
                     let invalidate_captures =
                         super::route_source_invalidation(elem, &result, &dirty_registry);
-                    if invalidate_captures && let Some(path) = self.hover.path() {
-                        self.invalidate_event_boundaries(true, path);
+                    if invalidate_captures
+                        && let Some(path) = self.hover.path()
+                        && !super::revoke_and_aggregate_along(&mut self.reconciler, path)
+                    {
+                        self.poison_scoped_paint_clear();
                     }
                     #[cfg(any(test, feature = "test-introspection"))]
                     self.record_dispatch(

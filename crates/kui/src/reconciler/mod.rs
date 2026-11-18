@@ -670,7 +670,7 @@ impl Reconciler {
         let id = element.element_id();
         let self_dirty = paint_ids.contains(&id);
         if self_dirty && let Some(flags) = element.dirty_flags_mut() {
-            flags.mark_paint();
+            flags.mark_paint_covered();
         }
 
         let mut child_dirty = false;
@@ -732,18 +732,19 @@ impl Reconciler {
     ///
     /// Sound ONLY when every `needs_paint` set since the previous clear
     /// is covered by a `descendant_needs_paint` aggregate on its
-    /// ancestors — true exactly for registry paint-kind marks, whose two
-    /// mark paths both aggregate ([`DirtyPathIndex::mark_paint_paths`]
-    /// along cached paths; [`Self::mark_paint_only_in_tree`] bottom-up).
-    /// The other `needs_paint` producers — event auto-paint
-    /// (`mark_source_paint_if_requested`, ADR-016), rebuild-implied
-    /// paint, layout-implied paint, and fresh builds — set NO ancestor
-    /// aggregate, so frames that ran event dispatch, a reconcile, or a
-    /// real layout pass must take [`Self::clear_paint_flags`] instead.
-    /// `ViewContainer` classifies frames accordingly (a pure paint tick
-    /// is one whose only dirt was registry paint marks: no recompose, no
-    /// input dispatch since the last rebuild, layout early-outed) and
-    /// poisons the classification on any non-neutral frame.
+    /// ancestors — true for registry paint-kind marks, whose two mark
+    /// paths both aggregate ([`DirtyPathIndex::mark_paint_paths`] along
+    /// cached paths; [`Self::mark_paint_only_in_tree`] bottom-up), and for
+    /// event paint outcomes (ADR-016), whose automatic mark is followed by
+    /// a walk of the delivery path that sets the aggregate. The other
+    /// `needs_paint` producers — a handler's own `DirtyFlags::mark_*`
+    /// call, rebuild-implied paint, layout-implied paint, and fresh
+    /// builds — set NO ancestor aggregate, so frames that ran such a
+    /// dispatch, a reconcile, or a real layout pass must take
+    /// [`Self::clear_paint_flags`] instead. `ViewContainer` classifies
+    /// frames accordingly and poisons the classification on any
+    /// non-neutral frame; debug builds check after each scoped clear that
+    /// no flag survived it ([`Self::assert_no_paint_flag_left`]).
     ///
     /// Flagless elements (`dirty_flags_mut() == None`) cannot hold an
     /// aggregate, so the descent passes through them unconditionally —
@@ -757,6 +758,38 @@ impl Reconciler {
             }
             #[cfg(not(any(test, feature = "test-introspection")))]
             let _ = visited;
+        }
+    }
+
+    /// Panic if any element still has `needs_paint` set: the debug check run
+    /// after [`Self::clear_paint_flags_scoped`]. A flag left set came from a
+    /// channel that set it without the ancestor aggregate and without
+    /// disqualifying the scoped walk; the full walk would have cleared it.
+    /// Walks the whole tree, so it runs only in debug builds.
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_no_paint_flag_left(&mut self) {
+        // Mirrors the full clear's walk: an element whose flags it can
+        // reach (`dirty_flags_mut`) and the children it descends into.
+        fn walk(element: &mut dyn AnyElement, path: &mut Vec<usize>) {
+            let id = element.element_id();
+            if element
+                .dirty_flags_mut()
+                .is_some_and(|flags| flags.needs_paint())
+            {
+                panic!(
+                    "element {id:?} at child path {path:?} still needs paint after the scoped \
+                     paint-flag clear: its flag was set without the descendant_needs_paint \
+                     aggregate on its ancestors, and nothing disqualified the scoped clear",
+                );
+            }
+            for (index, child) in element.children_mut().iter_mut().enumerate() {
+                path.push(index);
+                walk(child.as_mut(), path);
+                path.pop();
+            }
+        }
+        if let Some(root) = self.root_mut() {
+            walk(root, &mut Vec::new());
         }
     }
 
@@ -789,17 +822,18 @@ impl Reconciler {
     /// [`Self::mark_dirty_in_tree`] rather than short-circuiting on a
     /// "subtree is paint-clean" aggregate, because no complete aggregate
     /// exists on the frames this variant serves: `descendant_needs_paint`
-    /// is set only by the registry paint-mark paths, while a
-    /// freshly-built or rebuilt element carries `needs_paint = true` with
-    /// ancestors that know nothing about it (`any_dirty()` covers
-    /// rebuild, not paint), and event auto-paint marks
-    /// (`mark_source_paint_if_requested`) likewise aggregate nothing. A
-    /// paint-dirty leaf on such frames is reachable only by visiting it.
+    /// is set only by the registry paint-mark paths and the walk that
+    /// follows an event paint outcome, while a freshly-built or rebuilt
+    /// element carries `needs_paint = true` with ancestors that know
+    /// nothing about it (`any_dirty()` covers rebuild, not paint), and a
+    /// handler's own `DirtyFlags::mark_*` call likewise aggregates
+    /// nothing. A paint-dirty leaf on such frames is reachable only by
+    /// visiting it.
     /// Per-node cost is a couple of bool writes — far below the
     /// per-primitive emit + clone the paint pass it follows already paid.
     ///
     /// Audit I2 split the lifecycle: pure paint ticks — where the
-    /// registry marks ARE the only producers and the aggregate is
+    /// aggregate-covered marks ARE the only producers and the aggregate is
     /// complete — take [`Self::clear_paint_flags_scoped`] (O(changed));
     /// every other frame keeps this full walk, whose O(tree) cost is
     /// dominated by the reconcile / event / layout work that classified

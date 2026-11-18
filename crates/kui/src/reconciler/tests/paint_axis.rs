@@ -355,15 +355,14 @@ fn stale_paint_path_with_live_id_recollects_index_once() {
 #[test]
 fn full_clear_still_reaches_unaggregated_flags() {
     // The full walk stays load-bearing for frames whose paint flags are
-    // NOT aggregate-covered (event auto-paint marks, fresh builds,
+    // NOT aggregate-covered (a handler's own `mark_paint`, fresh builds,
     // rebuild-implied paint). Pin that it still clears a flag planted
-    // with no ancestor aggregate — the exact shape
-    // `mark_source_paint_if_requested` produces.
+    // with no ancestor aggregate — the exact shape such a mark produces.
     let env = Environment::new();
     let FanTree { mut reconciler, .. } = warmed_fan_tree(&env);
 
     // Plant a bare needs_paint deep in the tree, bypassing every
-    // aggregate (ADR-016 event auto-paint shape).
+    // aggregate (a handler's own `mark_paint`).
     {
         let root = reconciler.root_mut().unwrap();
         let mid = &mut root.children_mut()[2];
