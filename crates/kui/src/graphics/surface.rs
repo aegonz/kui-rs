@@ -896,9 +896,11 @@ impl WindowSurface {
             usage: surface_usage,
             // Selected texture format
             format,
-            // `Auto` reproduces wgpu's pre-30 color handling (sRGB for
-            // non-fp16 formats) and is supported for every format in
-            // `caps.formats`.
+            // `Auto` resolves to `Srgb` for non-fp16 formats and is
+            // supported for every format in `caps.formats`. Since
+            // wgpu-hal 30.0.2 `Srgb` sets the Metal layer's colour space
+            // to sRGB, so Core Animation colour-matches the frames to the
+            // display (docs/MIGRATION-v2.md, "dependencies (DEP-1)").
             color_space: SurfaceColorSpace::Auto,
             // Initial size (clamped to at least 1x1)
             width: size.width.max(1),
