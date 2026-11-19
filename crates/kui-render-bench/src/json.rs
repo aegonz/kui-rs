@@ -96,7 +96,8 @@ fn key(run: &Value) -> String {
 }
 
 /// Why two runs' numbers must not be compared: either run INVALID or
-/// LOADED, or their clock labels differ.
+/// LOADED, either clock label `unknown` (its probes disagree), or their
+/// clock labels differ.
 fn not_comparable(base: &Value, head: &Value) -> Vec<String> {
     let mut why = Vec::new();
     if [base, head].iter().any(|r| r["valid"] == false) {
@@ -112,7 +113,9 @@ fn not_comparable(base: &Value, head: &Value) -> Vec<String> {
             .to_owned()
     };
     let (a, b) = (label(base), label(head));
-    if a != b {
+    if a == "unknown" || b == "unknown" {
+        why.push("clock unknown".to_owned());
+    } else if a != b {
         why.push(format!("clock {a} vs {b}"));
     }
     why

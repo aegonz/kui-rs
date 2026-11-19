@@ -412,6 +412,7 @@ fn compare_reports_the_gpu_p50_change() {
         run("x/loaded", 1.0, true, "low"),
         run("x/rate", 1.0, true, "low"),
         run("x/label", 1.0, true, "low"),
+        run("x/unknown", 1.0, true, "unknown"),
     ]});
     let head_runs = serde_json::json!({ "runs": [
         run("synthetic/fill", 2.2, true, "low"),
@@ -420,6 +421,7 @@ fn compare_reports_the_gpu_p50_change() {
         loaded,
         slower,
         run("x/label", 1.5, true, "inconclusive"),
+        run("x/unknown", 1.5, true, "unknown"),
     ]});
     std::fs::write(&base, base_runs.to_string()).expect("base");
     std::fs::write(&head, head_runs.to_string()).expect("head");
@@ -463,6 +465,147 @@ fn compare_reports_the_gpu_p50_change() {
         line("x/label").contains("not comparable (clock low vs inconclusive)"),
         "{text}"
     );
+    // Matching `unknown` labels are no match: probes that disagree.
+    assert!(
+        line("x/unknown").contains("not comparable (clock unknown)"),
+        "{text}"
+    );
+}
+
+/// The bar check refuses through the binary: the bar scene run without a
+/// probe (every clock `unknown`) and too fast to hold (INVALID) exits 5
+/// with both reasons and prints no verdict. Needs the Metal adapter.
+#[test]
+fn the_bar_check_refuses_with_exit_code_five() {
+    let args = [
+        "run",
+        "--scene",
+        "rrect/145k/static",
+        "--pace",
+        "paced",
+        "--hz",
+        "1000",
+        "--frames",
+        "20",
+        "--warmup",
+        "2",
+        "--no-probe",
+    ];
+    let out = bench(&args, &[]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(5), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("BAR REFUSED:")
+            && stderr.contains("INVALID")
+            && stderr.contains("clock unknown"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("bar rrect/145k/static: REFUSED:") && !stdout.contains("PASS"),
+        "{stdout}"
+    );
+}
+
+/// Each wake arm runs on a light paced scene, prints its row and puts the
+/// thread back: no arm errors, counters read, the spin counted.
+#[test]
+fn the_wake_arms_run_and_report_their_rows() {
+    let arms: [&[&str]; 5] = [
+        &["--thread-class", "inherit"],
+        &["--counters"],
+        &["--time-constraint", "--counters"],
+        &["--spin-before-us", "200", "--work-interval"],
+        &["--side-work", "background", "--counters"],
+    ];
+    for arm in arms {
+        let json = scratch(&format!("wake-{}.json", arm.join("").replace('-', "")));
+        let mut args = vec![
+            "run",
+            "--scene",
+            "quads/1k/tick",
+            "--pace",
+            "paced",
+            "--mode",
+            "free",
+            "--frames",
+            "60",
+            "--warmup",
+            "10",
+            "--no-probe",
+            "--json-out",
+            json.to_str().expect("utf-8 path"),
+        ];
+        args.extend_from_slice(arm);
+        let out = bench(&args, &[]);
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(out.status.code(), Some(0), "{arm:?}: {stdout}{stderr}");
+        let row = stdout
+            .lines()
+            .find(|l| l.starts_with("wake arm="))
+            .unwrap_or_else(|| panic!("{arm:?}: no wake row: {stdout}"));
+        assert!(
+            row.contains("errors=0") && row.contains("frame_cpu_us="),
+            "{row}"
+        );
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
+        let wake = &report["runs"][0]["wake"];
+        assert_eq!(wake["errors"].as_array().map(Vec::len), Some(0), "{wake}");
+        assert!(wake["start_late_us"]["n"].as_u64() == Some(60), "{wake}");
+        if arm.contains(&"--counters") {
+            assert!(
+                wake["instructions"]["p50"]
+                    .as_f64()
+                    .is_some_and(|n| n > 0.0),
+                "{wake}"
+            );
+            assert!(
+                !wake["clusters"].as_array().expect("clusters").is_empty(),
+                "{wake}"
+            );
+        }
+        if arm.contains(&"--time-constraint") || arm.contains(&"--work-interval") {
+            assert_eq!(wake["time_constraint"]["policy_restored"], true, "{wake}");
+            assert_eq!(wake["class_after"], "unspecified", "{wake}");
+            assert!(
+                row.contains("class=user-interactive/unspecified/unspecified"),
+                "{row}"
+            );
+        }
+        if arm.contains(&"--work-interval") {
+            assert_eq!(wake["interval_errors"], 0, "{wake}");
+            assert!(wake["spun"].as_u64().is_some_and(|n| n >= 60), "{wake}");
+            assert!(row.contains("NOT-FOR-PRODUCT"), "{row}");
+        }
+        if arm.contains(&"--side-work") {
+            assert_eq!(wake["side"]["class_seen"], "background", "{wake}");
+            assert!(
+                !wake["side_clusters"].as_array().expect("side").is_empty(),
+                "{wake}"
+            );
+        }
+        if arm.contains(&"inherit") {
+            assert_eq!(wake["arm"], "inherit", "{wake}");
+        }
+    }
+    // E4 is a paced arm and fits inside the period.
+    for bad in [
+        &["--spin-before-us", "9000"][..],
+        &["--spin-before-us", "50", "--pace", "both"],
+    ] {
+        let mut args = vec!["run", "--scene", "quads/1k/tick"];
+        args.extend_from_slice(bad);
+        if !bad.contains(&"--pace") {
+            args.extend_from_slice(&["--pace", "paced"]);
+        }
+        assert_eq!(bench(&args, &[]).status.code(), Some(1), "{bad:?}");
+    }
 }
 
 /// The bench never links a window system: no `winit`, and not the framework,

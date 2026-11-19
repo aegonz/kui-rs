@@ -11,7 +11,9 @@
 
 use serde_json::Value;
 
+use crate::measure::clock::ClockLabel;
 use crate::report::RunReport;
+use crate::scenes::quads::{self, GridSize};
 
 /// The scene the bars read: the recorded row's scene, drawn by the new
 /// renderer.
@@ -32,13 +34,98 @@ pub const OLD_RENDERER_ROUNDED_QUADS_145K: &str =
 /// 10 to 20 ms of CPU on each frame of this scene, so it cannot hold 120 Hz,
 /// and only the all-runs median exists for `paced`.
 pub fn old_renderer_gpu_p50_ms(pace: &str) -> Option<f64> {
-    let row: Value = serde_json::from_str(OLD_RENDERER_ROUNDED_QUADS_145K).ok()?;
+    row_gpu_p50_ms(
+        &serde_json::from_str(OLD_RENDERER_ROUNDED_QUADS_145K).ok()?,
+        pace,
+    )
+}
+
+fn row_gpu_p50_ms(row: &Value, pace: &str) -> Option<f64> {
     row["summary"][format!("rounded-quads-145k {pace}")]["all"]["gpu_frame_ms_p50"]["median"]
         .as_f64()
 }
 
-/// The two bars over a session's runs of [`BAR_SCENE`], one line, or
-/// `None` when the session ran no such run. Advisory: printed, never gated.
+/// The exit code of a run whose bar check refused it.
+pub const EXIT_BAR_REFUSED: u8 = 5;
+
+/// A bar check's line, and why it refused the session, if it did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bar {
+    pub line: String,
+    pub refused: Option<String>,
+}
+
+impl Bar {
+    /// 0, or [`EXIT_BAR_REFUSED`].
+    pub const fn exit_code(&self) -> u8 {
+        if self.refused.is_some() {
+            EXIT_BAR_REFUSED
+        } else {
+            0
+        }
+    }
+}
+
+/// What a scene is, as both sides of the bar state it: the recorded row's
+/// `scene` object, and the bench's scene definition with the run's target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneLabel {
+    pub grid: [u64; 2],
+    pub corner_radius_pt: f64,
+    pub scale: f64,
+    pub target_px: [u64; 2],
+    pub format: String,
+}
+
+impl std::fmt::Display for SceneLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}x{} quads r={}pt @{}x {}x{} px {}",
+            self.grid[0],
+            self.grid[1],
+            self.corner_radius_pt,
+            self.scale,
+            self.target_px[0],
+            self.target_px[1],
+            self.format
+        )
+    }
+}
+
+/// The recorded row's scene label.
+pub fn row_scene(row: &Value) -> Option<SceneLabel> {
+    let scene = &row["scene"];
+    let pair = |v: &Value| Some([v[0].as_u64()?, v[1].as_u64()?]);
+    Some(SceneLabel {
+        grid: pair(&scene["grid"])?,
+        corner_radius_pt: scene["corner_radius_pt"].as_f64()?,
+        scale: scene["scale"].as_f64()?,
+        target_px: pair(&scene["target_px"])?,
+        format: scene["format"].as_str()?.to_owned(),
+    })
+}
+
+/// A [`BAR_SCENE`] run's scene label: the scene's grid, corner and scale,
+/// and the target the run drew into.
+pub fn run_scene(run: &RunReport) -> SceneLabel {
+    let (w, h) = GridSize::K145.dims();
+    SceneLabel {
+        grid: [w.into(), h.into()],
+        corner_radius_pt: f64::from(quads::ROUNDED_RADIUS_PT),
+        scale: f64::from(quads::SCALE),
+        target_px: [run.retained[0].into(), run.retained[1].into()],
+        format: run.format.clone(),
+    }
+}
+
+/// The two bars over a session's runs of [`BAR_SCENE`], or `None` when the
+/// session ran no such run.
+///
+/// The numbers are advisory; the check refuses (a nonzero exit,
+/// [`EXIT_BAR_REFUSED`], and the reason) a session with an INVALID run of
+/// the scene, a run whose clock label is `unknown`, or a scene label that
+/// differs from the recorded row's.
 ///
 /// The row is the median over its three rounds, so the bar takes the median
 /// of the session's runs too: name the scene three times, as the row's
@@ -47,11 +134,50 @@ pub fn old_renderer_gpu_p50_ms(pace: &str) -> Option<f64> {
 ///   [`GPU_BAR_RATIO`] × the row's back-to-back median. The row's clock
 ///   labels were all `inconclusive`, so the line prints the session's
 ///   labels for the reader to match.
-/// - CPU: the valid paced runs' `encode+submit` p50 median against
+/// - CPU: the paced runs' `encode+submit` p50 median against
 ///   [`ENCODE_BAR_US`].
-pub fn bar_line(runs: &[RunReport]) -> Option<String> {
+pub fn bar_check(runs: &[RunReport]) -> Option<Bar> {
+    bar_check_against(runs, OLD_RENDERER_ROUNDED_QUADS_145K)
+}
+
+/// [`bar_check`] against the row in `row_text`.
+pub fn bar_check_against(runs: &[RunReport], row_text: &str) -> Option<Bar> {
     let ours = || runs.iter().filter(|r| r.scene == BAR_SCENE);
     ours().next()?;
+    let row: Option<Value> = serde_json::from_str(row_text).ok();
+    let theirs = row.as_ref().and_then(row_scene);
+    let mut why = Vec::new();
+    for (i, run) in ours().enumerate() {
+        if !run.valid {
+            why.push(format!(
+                "run {i} ({}) INVALID at {:.1} Hz",
+                run.pace, run.effective_hz
+            ));
+        }
+        if run.clock.label == ClockLabel::Unknown.as_str() {
+            why.push(format!(
+                "run {i} ({}) clock unknown: probes {:?} before, {:?} after",
+                run.pace, run.clock.probe_before_us, run.clock.probe_after_us
+            ));
+        }
+        let mine = run_scene(run);
+        match &theirs {
+            Some(theirs) if *theirs == mine => {}
+            Some(theirs) => why.push(format!(
+                "run {i} ({}) scene label differs: {mine} against the recorded {theirs}",
+                run.pace
+            )),
+            None => why.push("the recorded row has no scene label".to_owned()),
+        }
+    }
+    if !why.is_empty() {
+        why.dedup();
+        let reason = why.join("; ");
+        return Some(Bar {
+            line: format!("bar {BAR_SCENE}: REFUSED: {reason}"),
+            refused: Some(reason),
+        });
+    }
     let gpu: Vec<f64> = ours()
         .filter(|r| r.pace == "back-to-back")
         .filter_map(|r| r.gpu.as_ref()?.frame_ms.map(|s| s.p50))
@@ -61,11 +187,16 @@ pub fn bar_line(runs: &[RunReport]) -> Option<String> {
         .map(|r| r.clock.label)
         .collect();
     let encode: Vec<f64> = ours()
-        .filter(|r| r.pace == "paced" && r.valid)
+        .filter(|r| r.pace == "paced")
         .filter_map(|r| r.cpu_us.get("encode+submit").map(|s| s.p50))
         .collect();
-    let recorded = old_renderer_gpu_p50_ms("back-to-back");
-    Some(bar_verdict(&gpu, &labels, recorded, &encode))
+    let recorded = row
+        .as_ref()
+        .and_then(|row| row_gpu_p50_ms(row, "back-to-back"));
+    Some(Bar {
+        line: bar_verdict(&gpu, &labels, recorded, &encode),
+        refused: None,
+    })
 }
 
 fn median(values: &[f64]) -> Option<f64> {
@@ -116,6 +247,7 @@ fn bar_verdict(gpu: &[f64], labels: &[&str], recorded: Option<f64>, encode: &[f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::{self, planted};
 
     #[test]
     fn the_bars_take_medians_against_the_row() {
@@ -146,6 +278,111 @@ mod tests {
         assert!(line.contains("vs 150 us: FAIL"), "{line}");
         let line = bar_verdict(&[], &[], Some(recorded), &[]);
         assert_eq!(line.matches("UNMEASURED").count(), 2, "{line}");
+    }
+
+    /// Three paced and three back-to-back runs of the bar scene, valid,
+    /// with agreeing probes, labelled.
+    fn session() -> Vec<RunReport> {
+        let mut runs: Vec<RunReport> = (0..6)
+            .map(|i| {
+                let pace = if i % 2 == 0 { "paced" } else { "back-to-back" };
+                planted::run(BAR_SCENE, pace, 5.0, (8.0, 8.3))
+            })
+            .collect();
+        // One slow probe elsewhere gives the session its contrast.
+        runs.push(planted::run("quads/1k/static", "paced", 0.4, (24.0, 25.0)));
+        report::label_clocks(&mut runs);
+        runs
+    }
+
+    #[test]
+    fn a_clean_session_is_checked_not_refused() {
+        let bar = bar_check(&session()).expect("the bar scene ran");
+        assert_eq!(bar.refused, None, "{}", bar.line);
+        assert_eq!(bar.exit_code(), 0);
+        assert!(
+            bar.line.contains("over 3 runs (clock high,high,high)"),
+            "{}",
+            bar.line
+        );
+        assert!(bar.line.contains("= 5.069 ms: PASS"), "{}", bar.line);
+        assert!(bar_check(&session()[6..]).is_none(), "no bar scene, no bar");
+    }
+
+    #[test]
+    fn the_bar_refuses_an_invalid_run() {
+        let mut runs = session();
+        runs[2].valid = false;
+        runs[2].effective_hz = 61.0;
+        let bar = bar_check(&runs).expect("bar");
+        let why = bar.refused.as_deref().expect("refused");
+        assert!(why.contains("run 2 (paced) INVALID at 61.0 Hz"), "{why}");
+        assert_eq!(bar.exit_code(), EXIT_BAR_REFUSED);
+        assert!(
+            bar.line.starts_with("bar rrect/145k/static: REFUSED:") && !bar.line.contains("PASS")
+        );
+        // A back-to-back run's GPU p50 is read by the GPU bar: refused too.
+        let mut runs = session();
+        runs[1].valid = false;
+        assert!(
+            bar_check(&runs)
+                .and_then(|b| b.refused)
+                .is_some_and(|w| w.contains("run 1 (back-to-back) INVALID"))
+        );
+    }
+
+    #[test]
+    fn the_bar_refuses_a_scene_label_that_differs() {
+        let row = |edit: &dyn Fn(&mut Value)| {
+            let mut row: Value =
+                serde_json::from_str(OLD_RENDERER_ROUNDED_QUADS_145K).expect("row");
+            edit(&mut row);
+            row.to_string()
+        };
+        let same = row(&|_| {});
+        assert_eq!(
+            bar_check_against(&session(), &same).and_then(|b| b.refused),
+            None
+        );
+        for (field, value) in [
+            ("format", serde_json::json!("Bgra8Unorm")),
+            ("target_px", serde_json::json!([1512, 982])),
+            ("corner_radius_pt", serde_json::json!(2.0)),
+            ("grid", serde_json::json!([100, 10])),
+        ] {
+            let planted = row(&|r: &mut Value| r["scene"][field] = value.clone());
+            let bar = bar_check_against(&session(), &planted).expect("bar");
+            let why = bar
+                .refused
+                .as_deref()
+                .unwrap_or_else(|| panic!("{field}: {}", bar.line));
+            assert!(why.contains("scene label differs"), "{field}: {why}");
+            assert_eq!(bar.exit_code(), EXIT_BAR_REFUSED);
+        }
+        // The run's own side: a different target.
+        let mut runs = session();
+        runs[3].retained = [1512, 982];
+        let why = bar_check(&runs).and_then(|b| b.refused).expect("refused");
+        assert!(
+            why.contains(
+                "run 3 (back-to-back) scene label differs: 500x290 quads r=1pt @2x 1512x982 px"
+            ),
+            "{why}"
+        );
+    }
+
+    /// F-73: a planted probe that disagrees with its run's other probe
+    /// makes that run `unknown`, and the bar refuses the session.
+    #[test]
+    fn the_bar_refuses_a_run_whose_probes_disagree() {
+        let mut runs = session();
+        runs[5].clock.probe_before_us = Some(30.0);
+        report::label_clocks(&mut runs);
+        assert_eq!(runs[5].clock.label, "unknown");
+        let bar = bar_check(&runs).expect("bar");
+        let why = bar.refused.as_deref().expect("refused");
+        assert!(why.contains("run 5 (back-to-back) clock unknown"), "{why}");
+        assert_eq!(bar.exit_code(), EXIT_BAR_REFUSED);
     }
 
     #[test]
