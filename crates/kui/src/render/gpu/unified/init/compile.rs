@@ -5,8 +5,9 @@
 //! one with the class of thread it ran on (ADR-047 rule 5).
 //! `crates/kui/tests/v2_compile_sites_gate.rs` fails on any other
 //! `create_shader_module` (in any of its forms), `create_render_pipeline`,
-//! `create_compute_pipeline` or `create_mesh_pipeline` call in the
-//! workspace, whether written as a method call or path-qualified.
+//! `create_compute_pipeline` or `create_mesh_pipeline` call in `kui` and
+//! the packages that depend on it, whether written as a method call or
+//! path-qualified.
 
 use wgpu::{
     Device, RenderPipeline, RenderPipelineDescriptor, ShaderModule, ShaderModuleDescriptor,
