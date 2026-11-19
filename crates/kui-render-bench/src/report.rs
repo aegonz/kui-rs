@@ -7,8 +7,7 @@
 //!
 //! GPU rows are advisory (renderer-spine ruling 11): printed, never gated.
 //! A GPU p95 or p99 taken under a 1-minute load above [`LOADED_ABOVE`] is
-//! printed with a LOADED label and must not be read against a pass bar
-//! (`PR0:14-16`).
+//! printed with a LOADED label and must not be read against a pass bar.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -62,6 +61,10 @@ pub struct GpuRows {
     pub cb_frame_end_ms: Option<Stat>,
     /// Passes whose end was not after their begin, over the run.
     pub ts_degenerate: u64,
+    /// Frames whose slot still held an earlier frame's samples.
+    pub ts_stale: u64,
+    /// Completion polls that failed other than by timing out.
+    pub poll_errors: u64,
     pub frames_timed: usize,
     pub read_route: &'static str,
 }
@@ -170,6 +173,8 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
             cb_frame_ms: Stat::of(rendered.iter().filter_map(|r| r.cb).map(|c| c.frame_ms)),
             cb_frame_end_ms: Stat::of(rendered.iter().filter_map(|r| r.cb).map(|c| c.frame_end_ms)),
             ts_degenerate: timed().map(|g| u64::from(g.degenerate)).sum(),
+            ts_stale: timed().filter(|g| g.stale).count() as u64,
+            poll_errors: run.poll_errors,
             frames_timed: timed().count(),
             read_route: match route {
                 ReadRoute::Mapped => "mapped",
@@ -187,6 +192,8 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
         ("frame", (|r: &FrameRec| r.frame_us) as fn(&FrameRec) -> f32),
         ("submit", |r| r.submit_us),
         ("wait", |r| r.wait_us),
+        ("measure", |r| r.measure_us),
+        ("start_late", |r| r.late_us),
     ] {
         if let Some(s) = Stat::of(rendered.iter().map(|r| f64::from(get(r)))) {
             cpu_us.insert(name.to_owned(), s);
@@ -243,15 +250,23 @@ pub fn summarize(scene: &str, run: &RunResult, targets: Targets) -> RunReport {
     }
 }
 
-/// Label every run's clock state: against the same scene's back-to-back
-/// run (same mode and format) and the session's fastest probe.
+/// Label every run's clock state.
+///
+/// Each run is read against the same scene's back-to-back run (same mode
+/// and format) and the session's fastest probe. A session whose probes never
+/// differ by more than [`clock::LOW_RATIO`] has no fast reading to compare
+/// against, so its runs are `inconclusive`.
 pub fn label_clocks(runs: &mut [RunReport]) {
-    let probe_ref = runs
-        .iter()
-        .flat_map(|r| [r.clock.probe_before_us, r.clock.probe_after_us])
-        .flatten()
-        .filter(|p| *p > 0.0)
-        .min_by(f64::total_cmp);
+    let probes = || {
+        runs.iter()
+            .flat_map(|r| [r.clock.probe_before_us, r.clock.probe_after_us])
+            .flatten()
+            .filter(|p| *p > 0.0)
+    };
+    let probe_ref = probes().min_by(f64::total_cmp);
+    let contrast = probe_ref
+        .zip(probes().max_by(f64::total_cmp))
+        .is_some_and(|(fast, slow)| slow / fast > clock::LOW_RATIO);
     let p50 = |r: &RunReport| r.gpu.as_ref().and_then(|g| g.frame_ms).map(|s| s.p50);
     let same = |a: &RunReport, b: &RunReport| {
         a.scene == b.scene && a.mode == b.mode && a.format == b.format
@@ -269,7 +284,7 @@ pub fn label_clocks(runs: &mut [RunReport]) {
         let back_p50 = back.and_then(|b| b.1);
         run.clock.probe_ref_us = probe_ref;
         run.clock.ratio_to_back_to_back = mine.zip(back_p50).map(|(a, b)| a / b);
-        run.clock.label = clock::label(ClockInputs {
+        let label = clock::label(ClockInputs {
             back_to_back: run.pace == "back-to-back",
             p50: mine,
             back_to_back_p50: back_p50,
@@ -277,7 +292,12 @@ pub fn label_clocks(runs: &mut [RunReport]) {
             probe_before_us: run.clock.probe_before_us,
             probe_after_us: run.clock.probe_after_us,
             probe_ref_us: probe_ref,
-        })
+        });
+        run.clock.label = if contrast {
+            label
+        } else {
+            ClockLabel::Inconclusive
+        }
         .as_str();
     }
 }
@@ -314,10 +334,11 @@ pub fn line(r: &RunReport) -> String {
         Some(g) => {
             let _ = write!(
                 out,
-                "| gpu p50/p95/p99 {} ms | cb {} | degenerate {} ",
+                "| gpu p50/p95/p99 {} ms | cb {} | degenerate {} stale {} ",
                 ms(g.frame_ms.as_ref(), r.loaded),
                 ms(g.cb_frame_ms.as_ref(), r.loaded),
-                g.ts_degenerate
+                g.ts_degenerate,
+                g.ts_stale
             );
         }
         None => {

@@ -1,9 +1,10 @@
 //! The whole-submit bracket: GPU time around a frame's whole submission.
 //!
 //! An empty raw command buffer is committed on wgpu's own Metal queue
-//! before the frame's submit and another after it (the prototype's sentinels, `PROTO/gpu.rs:9-18`, read by polling their
-//! status as `V2/crates/kui/src/graphics/gpu_completion.rs` does, with no
-//! completed handler). The first one's `GPUEndTime` and the second one's
+//! before the frame's submit and another after it (the core-v2 prototype's
+//! sentinels), read by polling their status as
+//! `crates/kui/src/graphics/gpu_completion.rs` does, with no completed
+//! handler. The first one's `GPUEndTime` and the second one's
 //! `GPUStartTime` bound the frame's command buffers, copies included; the
 //! second one's `GPUEndTime` is an upper bound.
 //!

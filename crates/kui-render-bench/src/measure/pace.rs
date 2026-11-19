@@ -2,12 +2,12 @@
 //! frames, or back to back.
 //!
 //! A paced frame starts at `start + k * period`; the thread sleeps until
-//! then, so the GPU sees the idle a display-paced app gives it (counsel 1,
-//! item 7: paced, not back to back, predicts a window). A frame that starts
-//! a whole period or more late skips the slots it missed, as a display would.
-//! P1's "paced" baseline really ran at 16-21 Hz (`P1:197-201`), so every run
-//! reports its effective rate, and a paced run below
-//! [`VALID_FRACTION`] of its target is INVALID.
+//! then, so the GPU sees the idle a display-paced app gives it (paced, not
+//! back to back, is what predicts a window). A frame that starts a whole
+//! period or more late skips the slots it missed, as a display would. A
+//! "paced" baseline once ran at 16-21 Hz without anyone noticing, so every
+//! run reports its effective rate, and a paced run below [`VALID_FRACTION`]
+//! of its target is INVALID.
 
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,15 @@ impl Pace {
     }
 }
 
+/// A frame's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    pub at: Instant,
+    /// How long after its deadline the frame started (zero back to back):
+    /// whether the sleep woke on time.
+    pub late: Duration,
+}
+
 /// Starts frames at their deadlines and counts what it saw.
 #[derive(Debug)]
 pub struct Pacer {
@@ -48,10 +57,19 @@ pub struct Pacer {
     next: Instant,
     /// Slots skipped because a frame started a whole period late.
     missed: u64,
-    /// Frames started.
+    /// `missed` when measuring started.
+    missed_before: u64,
+    measuring: bool,
+    /// Measured frames started.
     frames: u64,
-    /// The start of the first frame after [`Self::start_measuring`].
-    measured_from: Option<(Instant, u64, u64)>,
+    /// The starts of the first and the latest measured frame.
+    first: Option<Instant>,
+    last: Option<Instant>,
+    /// Paused time between measured frame starts, and the pause not yet
+    /// followed by a measured frame.
+    excluded: Duration,
+    pending: Duration,
+    paused: Option<Instant>,
 }
 
 impl Pacer {
@@ -60,8 +78,14 @@ impl Pacer {
             pace,
             next: Instant::now(),
             missed: 0,
+            missed_before: 0,
+            measuring: false,
             frames: 0,
-            measured_from: None,
+            first: None,
+            last: None,
+            excluded: Duration::ZERO,
+            pending: Duration::ZERO,
+            paused: None,
         }
     }
 
@@ -70,8 +94,9 @@ impl Pacer {
     }
 
     /// Wait for the next frame's deadline (paced: the thread sleeps) and
-    /// return the instant the frame starts.
-    pub fn wait_next(&mut self) -> Instant {
+    /// return when the frame starts.
+    pub fn wait_next(&mut self) -> Start {
+        let mut deadline = None;
         if let Pace::Paced { period } = self.pace {
             let now = Instant::now();
             if now < self.next {
@@ -82,41 +107,72 @@ impl Pacer {
                 self.missed += u64::from(skipped);
                 self.next += period * skipped;
             }
+            deadline = Some(self.next);
             self.next += period;
         }
-        self.frames += 1;
-        Instant::now()
+        let at = Instant::now();
+        if self.measuring {
+            self.frames += 1;
+            self.first.get_or_insert(at);
+            self.last = Some(at);
+            self.excluded += std::mem::take(&mut self.pending);
+        }
+        Start {
+            at,
+            late: deadline.map_or(Duration::ZERO, |d| at.saturating_duration_since(d)),
+        }
     }
 
-    /// Restart the deadlines after an unmeasured interruption: the next
-    /// frame starts one period from now (the prototype re-anchors so after
-    /// its inline pixel check; its adapter does the same through this).
-    pub fn reanchor(&mut self) {
+    /// Stop the clock for an unmeasured interruption (a check, a probe).
+    pub fn pause(&mut self) {
+        self.paused = Some(Instant::now());
+    }
+
+    /// Restart after [`Self::pause`]: the next frame starts one period from
+    /// now, and the paused time is left out of the effective rate.
+    pub fn resume(&mut self) {
+        let Some(paused) = self.paused.take() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.measuring {
+            self.pending += now - paused;
+        }
         if let Pace::Paced { period } = self.pace {
-            self.next = Instant::now() + period;
+            self.next = now + period;
         }
     }
 
     /// Mark the end of the warm-up: the effective rate and the missed slots
     /// count from the next frame on.
     pub fn start_measuring(&mut self) {
-        self.measured_from = Some((Instant::now(), self.frames, self.missed));
+        self.measuring = true;
+        self.missed_before = self.missed;
+        self.frames = 0;
+        self.first = None;
+        self.last = None;
+        self.excluded = Duration::ZERO;
+        self.pending = Duration::ZERO;
     }
 
-    /// Frames started, missed slots and the effective rate since
-    /// [`Self::start_measuring`] (or since the start), read at `end`.
-    pub fn effective(&self, end: Instant) -> Effective {
-        let (from, frames0, missed0) = self.measured_from.unwrap_or((end, 0, 0));
-        let frames = self.frames - frames0;
-        let seconds = end.saturating_duration_since(from).as_secs_f64();
-        let hz = if seconds > 0.0 {
-            frames as f64 / seconds
+    /// The measured frames, their missed slots and their rate: frames after
+    /// the first over the time from the first measured start to the last,
+    /// pauses left out. Fewer than two frames give no rate.
+    pub fn effective(&self) -> Effective {
+        let span = match (self.first, self.last) {
+            (Some(first), Some(last)) => last.saturating_duration_since(first),
+            _ => Duration::ZERO,
+        }
+        .saturating_sub(self.excluded)
+        .as_secs_f64();
+        let hz = if self.frames >= 2 && span > 0.0 {
+            (self.frames - 1) as f64 / span
         } else {
             0.0
         };
         Effective {
-            frames,
-            missed: self.missed - missed0,
+            frames: self.frames,
+            missed: self.missed - self.missed_before,
             hz,
             valid: self
                 .pace
@@ -141,33 +197,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_rate_counts_frame_starts_and_leaves_pauses_out() {
+        // Synthetic starts: 11 frames 10 ms apart with a 50 ms pause between
+        // two of them read 100 Hz with no missed slot.
+        let t0 = Instant::now();
+        let ms = |n: u64| Duration::from_millis(n);
+        let mut pacer = Pacer::new(Pace::hz(100.0));
+        pacer.start_measuring();
+        pacer.frames = 11;
+        pacer.first = Some(t0);
+        pacer.last = Some(t0 + ms(150));
+        pacer.excluded = ms(50);
+        let e = pacer.effective();
+        assert!(
+            (e.hz - 100.0).abs() < 1e-6 && e.valid && e.missed == 0,
+            "{e:?}"
+        );
+        // The same frames with the pause counted are INVALID.
+        pacer.excluded = Duration::ZERO;
+        assert!(!pacer.effective().valid);
+        // One frame has no rate.
+        pacer.frames = 1;
+        assert!(pacer.effective().hz == 0.0 && !pacer.effective().valid);
+    }
+
+    #[test]
     fn paced_frames_keep_their_rate_and_overruns_are_invalid() {
-        // The machine is shared: a loaded moment may cost a slot, so one
+        // Real sleeps at 200 Hz, with a pause: the machine is shared, so one
         // clean run of three is the bar.
         let runs: Vec<Effective> = (0..3)
             .map(|_| {
-                let mut pacer = Pacer::new(Pace::hz(500.0));
+                let mut pacer = Pacer::new(Pace::hz(200.0));
                 pacer.wait_next();
                 pacer.start_measuring();
-                for _ in 0..50 {
+                for i in 0..40 {
+                    if i == 20 {
+                        pacer.pause();
+                        std::thread::sleep(Duration::from_millis(20));
+                        pacer.resume();
+                    }
                     pacer.wait_next();
                 }
-                pacer.effective(Instant::now())
+                pacer.effective()
             })
             .collect();
         assert!(
             runs.iter()
-                .any(|ok| ok.valid && ok.hz > 490.0 && ok.missed == 0),
+                .any(|e| e.valid && (e.hz - 200.0).abs() < 2.0 && e.missed == 0),
             "{runs:?}"
         );
 
-        let mut slow = Pacer::new(Pace::hz(500.0));
+        let mut slow = Pacer::new(Pace::hz(200.0));
         slow.start_measuring();
         for _ in 0..10 {
             slow.wait_next();
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(12));
         }
-        let bad = slow.effective(Instant::now());
+        let bad = slow.effective();
         assert!(!bad.valid && bad.missed > 0, "{bad:?}");
     }
 }

@@ -1,6 +1,6 @@
 //! A counting global allocator that splits the frame thread's allocations by
-//! region (renderer-spine ruling 10; the prototype's scheme,
-//! `PROTO/alloc.rs:1-50`).
+//! region (renderer-spine ruling 10; the core-v2 prototype counted the same
+//! way).
 //!
 //! The region is the thread-local tag of [`crate::region`]: the harness sets
 //! `Own` around a scene's frame and `Measure` around its own timing work,

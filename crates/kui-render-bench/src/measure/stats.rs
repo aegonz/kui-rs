@@ -1,5 +1,5 @@
-//! Nearest-rank percentiles, the prototype's method (`PROTO/report.rs`), so
-//! the two harnesses summarise the same samples the same way.
+//! Nearest-rank percentiles, the core-v2 prototype's method, so the two
+//! harnesses summarise the same samples the same way.
 
 /// A summary of one measure over a run's frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

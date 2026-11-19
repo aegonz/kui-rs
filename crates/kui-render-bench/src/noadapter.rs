@@ -5,12 +5,15 @@
 //! `KUI_RENDER_NO_GPU_OK=1` turns the no-adapter exit into 0 with the same
 //! banner, for environments without a GPU; the floor script on this Mac
 //! never sets it. `KUI_RENDER_FORCE_NO_ADAPTER=1` makes the bench find no
-//! adapter, for the test of this path.
+//! adapter and `KUI_RENDER_FORCE_NO_TIMESTAMPS=1` makes it ask for no
+//! `TIMESTAMP_QUERY`, for the tests of both paths.
 
 /// Lets a missing adapter exit 0 (banner kept).
 pub const NO_GPU_OK: &str = "KUI_RENDER_NO_GPU_OK";
 /// Makes the bench find no adapter.
 pub const FORCE_NO_ADAPTER: &str = "KUI_RENDER_FORCE_NO_ADAPTER";
+/// Makes the bench's device lack `TIMESTAMP_QUERY`.
+pub const FORCE_NO_TIMESTAMPS: &str = "KUI_RENDER_FORCE_NO_TIMESTAMPS";
 
 pub const EXIT_NO_ADAPTER: u8 = 2;
 pub const EXIT_NO_TIMESTAMPS: u8 = 3;
