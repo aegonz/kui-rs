@@ -14,8 +14,10 @@ use crate::probe::ReplicaReadings;
 use crate::scene::{ColdTransition, FramePopulation, SceneId, T3Script, Tier};
 use crate::t3::display::DisplayChoice;
 use crate::t3::glass::{OffGrid, PresentedCoverage};
+use crate::t3::latch::LatchSection;
 use crate::t3::plant::Plant;
 use crate::t3::stages::InputStageSection;
+use crate::t3::startup::StartupSection;
 use crate::weights::ReplicaWeights;
 use crate::workload::WorkloadReadings;
 
@@ -34,7 +36,10 @@ use crate::workload::WorkloadReadings;
 ///    frames' exact-time coverage by streak, the share of presented times off the refresh grid,
 ///    and each window's size as asked, opened and read back; a run whose display reads back
 ///    another refresh rate than the declared one is not valid.
-pub const CANARY_REPORT_VERSION: u32 = 9;
+/// 10: `WindowedExtras` carries the late latch's per-frame terms, its GPU term checked against
+///    the present call, its join losses, and the primary window's show, visible report and
+///    first frame.
+pub const CANARY_REPORT_VERSION: u32 = 10;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -198,6 +203,11 @@ pub struct WindowedExtras {
     /// refresh grid. Where it is high, a presented-time median is not a glass
     /// time: read it with this share beside it.
     pub off_grid: OffGrid,
+    /// What the primary window's late latch did: its per-frame terms, its
+    /// GPU term against the present call, and the frames its join lost.
+    pub latch: LatchSection,
+    /// The primary window's show, visible report and first frame.
+    pub startup: StartupSection,
 }
 
 /// Records each window's buffer held room for, at the interval's start and
@@ -593,6 +603,8 @@ impl CanaryRunReport {
                 validate_display_depth(&extras.display_depth)?;
                 extras.presented_coverage.validate(CANARY_REPORT_DOCUMENT)?;
                 extras.off_grid.validate(CANARY_REPORT_DOCUMENT)?;
+                extras.latch.validate(CANARY_REPORT_DOCUMENT)?;
+                extras.startup.validate(CANARY_REPORT_DOCUMENT)?;
                 extras.input_stages.validate(CANARY_REPORT_DOCUMENT)?;
                 extras.display.validate()?;
                 validate_declared_refresh(extras)?;

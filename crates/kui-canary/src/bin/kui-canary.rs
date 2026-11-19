@@ -449,6 +449,13 @@ fn t3(args: &T3Args<'_>) -> Result<()> {
     {
         eprintln!("kui-canary: T3 {}: {note}", script.label());
     }
+    if let Metric::Measured(extras) = &report.windowed {
+        eprintln!(
+            "kui-canary: T3 {}: {}",
+            script.label(),
+            extras.latch.summary()
+        );
+    }
     if let (Some(frames_out), Some(frames)) = (frames_out, &run.frames) {
         write_frame_log(frames_out, frames)?;
         eprintln!(

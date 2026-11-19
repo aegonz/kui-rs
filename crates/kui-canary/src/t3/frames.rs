@@ -23,10 +23,13 @@ use kui_frame::timings::{FrameGroup, FrameOutcome, FrameStage, FrameTimings, Pre
 use serde::{Deserialize, Serialize};
 
 use crate::scene::T3Script;
+use crate::t3::latch::gpu_term_check_ns;
 use crate::t3::stages::OsTimeCause;
 
 /// Version of [`FrameLog`].
-pub const FRAME_LOG_VERSION: u32 = 3;
+///
+/// 4: each record carries the late latch's terms ([`LatchRecord`]).
+pub const FRAME_LOG_VERSION: u32 = 4;
 
 /// The clock every time in a [`FrameLog`] is on.
 pub const FRAME_LOG_CLOCK: &str = "ns since the process timing epoch (std::time::Instant, \
@@ -149,6 +152,48 @@ pub struct AnsweredInput {
     pub folded_frames: u32,
 }
 
+/// What the late latch took and computed for one frame (L4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatchRecord {
+    /// u: the step's start to its first reading after the publish returned.
+    pub latch_ui_ns: Option<u64>,
+    /// r: the drawing thread's check plus its render to the present call's
+    /// return, the acquire wait left out.
+    pub render_cost_ns: Option<u64>,
+    /// The measured GPU cost, from the submit's return.
+    pub gpu_cost_ns: Option<u64>,
+    /// g: the latch's GPU term.
+    pub latch_gpu_ns: Option<u64>,
+    /// u + r + g, once the latch joined the frame.
+    pub latch_sample_ns: Option<u64>,
+    /// The estimate the slot's latch point was computed from.
+    pub latch_estimate_ns: Option<u64>,
+    /// The reserve the slot's latch point left after the estimate.
+    pub latch_reserve_ns: Option<u64>,
+    /// The slot's latch point L(k), on the log's clock.
+    pub latch_point_ns: Option<u64>,
+    /// `gpu_cost_ns − latch_gpu_ns − (present_called_ns − submitted_ns)`:
+    /// near zero unless the term was capped or fixed.
+    pub gpu_check_ns: Option<i64>,
+}
+
+impl LatchRecord {
+    fn of(record: &FrameTimings) -> Self {
+        Self {
+            latch_ui_ns: record.latch_ui_ns,
+            render_cost_ns: record.render_cost_ns,
+            gpu_cost_ns: record.gpu_cost_ns,
+            latch_gpu_ns: record.latch_gpu_ns,
+            latch_sample_ns: record.latch_sample_ns(),
+            latch_estimate_ns: record.latch_estimate_ns,
+            latch_reserve_ns: record.latch_reserve_ns,
+            latch_point_ns: record.latch_point_ns,
+            gpu_check_ns: gpu_term_check_ns(record),
+        }
+    }
+}
+
 /// One frame of a windowed run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +257,8 @@ pub struct FrameRecord {
     pub deferred_items: u32,
     /// Main-pass GPU busy time, for a frame `gpu-timing` timed.
     pub gpu_busy_ns: Option<u64>,
+    /// The late latch's terms.
+    pub latch: LatchRecord,
 }
 
 const fn known(stamp: u64) -> Option<u64> {
@@ -285,6 +332,7 @@ impl FrameRecord {
                 .gpu
                 .filter(kui_frame::timings::GpuFrameTiming::is_valid)
                 .map(|gpu| gpu.busy_ns),
+            latch: LatchRecord::of(record),
         }
     }
 }
@@ -449,6 +497,37 @@ mod tests {
         assert_eq!(frame.refreshes_after_target, Some(2));
         assert_eq!(frame.refresh_period_ns, Some(8_333_000));
         assert_eq!(frame.gpu_busy_ns, Some(900_000));
+        assert_eq!(frame.latch.gpu_cost_ns, None);
+    }
+
+    #[test]
+    fn a_record_carries_the_latch_terms_and_its_gpu_check() {
+        let mut record = presented(7, 3);
+        record.latch_ui_ns = Some(300_000);
+        record.render_cost_ns = Some(1_200_000);
+        record.gpu_cost_ns = Some(1_000_000);
+        record.latch_gpu_ns = Some(800_000);
+        record.latch_point_ns = Some(at_us(3 * 8_333 + 4_000));
+        record.latch_estimate_ns = Some(2_500_000);
+        record.latch_reserve_ns = Some(1_800_000);
+        let latch = FrameRecord::from_timings(&record, Some(2)).latch;
+        assert_eq!(
+            latch,
+            LatchRecord {
+                latch_ui_ns: Some(300_000),
+                render_cost_ns: Some(1_200_000),
+                gpu_cost_ns: Some(1_000_000),
+                latch_gpu_ns: Some(800_000),
+                latch_sample_ns: Some(2_300_000),
+                latch_estimate_ns: Some(2_500_000),
+                latch_reserve_ns: Some(1_800_000),
+                latch_point_ns: Some(at_us(3 * 8_333 + 4_000)),
+                // Submitted to PresentCalled is 100 µs in `presented`.
+                gpu_check_ns: Some(100_000),
+            }
+        );
+        let json = serde_json::to_value(FrameRecord::from_timings(&record, None)).expect("json");
+        assert_eq!(json["latch"]["gpu_check_ns"], 100_000);
     }
 
     #[test]
