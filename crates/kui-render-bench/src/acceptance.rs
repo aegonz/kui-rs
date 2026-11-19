@@ -124,8 +124,13 @@ pub struct PhaseReport {
     pub upload_waits: u64,
     /// The waits' total, µs.
     pub upload_wait_us: u64,
-    /// GPU time of the frame's pass, ms, when timestamps are offered.
+    /// GPU time of the frame's pass, ms, when timestamps are offered: the
+    /// last `frames` readings, so each invalid pair below moves the sample
+    /// one frame into the warmup.
     pub gpu_ms: Option<Spread>,
+    /// Frames of the phase (warmup included) whose timestamp pair gave no
+    /// reading: a zero tick, or an end not after its begin.
+    pub gpu_invalid: u64,
     /// The one-minute load average after the phase.
     pub load: Option<f64>,
 }
@@ -148,7 +153,8 @@ impl PhaseReport {
             "quads scene={} phase={} pacing={} route={} frames={} draws={} instances={} \
              written_bytes={} uploaded_bytes={} own_allocs={} wgpu_allocs_per_frame={:.2} \
              apply_us={} frame_cpu_us={} poll_us={} poll_allocs={} frames_staged={} \
-             late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} load={load}",
+             late_frames={} upload_waits={} upload_wait_us={} gpu_ms={gpu} gpu_invalid={} \
+             load={load}",
             self.scene.name(),
             self.phase.name(),
             self.pacing.name(),
@@ -168,6 +174,7 @@ impl PhaseReport {
             self.late_frames,
             self.upload_waits,
             self.upload_wait_us,
+            self.gpu_invalid,
         )
     }
 }
@@ -292,6 +299,7 @@ impl SceneRun {
             upload_waits: 0,
             upload_wait_us: 0,
             gpu_ms: None,
+            gpu_invalid: 0,
             load: None,
         };
         let mut before = self.window.counters();
@@ -352,6 +360,7 @@ impl SceneRun {
         report.frame_cpu_us = Spread::of(cpu).unwrap_or_default();
         report.poll_us = Spread::of(poll).unwrap_or_default();
         self.window.read_gpu_times(&mut gpu);
+        report.gpu_invalid = self.window.counters().invalid_gpu_times - after.invalid_gpu_times;
         let measured = gpu.len().saturating_sub(frames as usize);
         report.gpu_ms = Spread::of(&mut gpu[measured..]);
         report.load = load_average();

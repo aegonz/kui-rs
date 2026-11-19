@@ -64,6 +64,8 @@ pub(crate) struct GpuTimer {
     period_ns: f32,
     /// The first frame not yet read.
     unread: u64,
+    /// Frames read whose pair gave no reading (see [`pass_ms`]).
+    invalid: u64,
 }
 
 impl GpuTimer {
@@ -92,7 +94,13 @@ impl GpuTimer {
             capacity,
             period_ns,
             unread: 1,
+            invalid: 0,
         }
+    }
+
+    /// Frames read so far whose timestamp pair gave no reading.
+    pub(crate) const fn invalid(&self) -> u64 {
+        self.invalid
     }
 
     /// `frame`'s first query: frames take turns through the set.
@@ -112,8 +120,9 @@ impl GpuTimer {
 
     /// Wait for the GPU and append each unread frame's pass time in
     /// milliseconds to `out`, oldest first: the frames before `next_frame`,
-    /// at most the last `capacity`. Measurement only: it allocates and
-    /// blocks.
+    /// at most the last `capacity`. A frame whose pair gives no reading
+    /// ([`pass_ms`]) appends nothing and is counted in [`Self::invalid`].
+    /// Measurement only: it allocates and blocks.
     pub(crate) fn read(&mut self, shared: &DeviceShared, next_frame: u64, out: &mut Vec<f64>) {
         let _measure = AllocRegion::Measure.enter();
         let first = self
@@ -139,10 +148,45 @@ impl GpuTimer {
             let ticks: &[u64] = bytemuck::cast_slice(&data);
             for frame in first..next_frame {
                 let at = self.slot(frame) as usize;
-                let elapsed = ticks[at + 1].wrapping_sub(ticks[at]);
-                out.push(elapsed as f64 * f64::from(self.period_ns) / 1e6);
+                match pass_ms(ticks[at], ticks[at + 1], self.period_ns) {
+                    Some(ms) => out.push(ms),
+                    None => self.invalid += 1,
+                }
             }
         }
         self.readback.unmap();
+    }
+}
+
+/// A pass's time in milliseconds from its begin and end ticks.
+///
+/// `None` when either tick is 0 (never written) or the end is not after the
+/// begin (a reversed pair, seen under GPU load). Such a pair is no reading:
+/// never a guessed or clamped value.
+fn pass_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
+    if begin == 0 || end == 0 || end <= begin {
+        return None;
+    }
+    Some((end - begin) as f64 * f64::from(period_ns) / 1e6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pass_ms;
+
+    #[test]
+    fn a_pair_gives_its_time_or_no_reading() {
+        // 1.5 ms at a 1 ns period, and at a 41.67 ns period.
+        assert_eq!(pass_ms(1_000, 1_501_000, 1.0), Some(1.5));
+        let slow = pass_ms(10, 10 + 36_000, 41.666_668).expect("a reading");
+        assert!((slow - 1.5).abs() < 1e-6, "{slow}");
+        // Reversed: the end 0.33 ms before the begin, as the gate saw.
+        assert_eq!(pass_ms(5_000_000, 4_672_000, 1.0), None);
+        // Equal ticks: no time passed, so no reading either.
+        assert_eq!(pass_ms(7_000, 7_000, 1.0), None);
+        // A zero tick on either side, or both: never written.
+        assert_eq!(pass_ms(0, 1_000, 1.0), None);
+        assert_eq!(pass_ms(1_000, 0, 1.0), None);
+        assert_eq!(pass_ms(0, 0, 1.0), None);
     }
 }

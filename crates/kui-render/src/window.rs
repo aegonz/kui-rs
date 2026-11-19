@@ -228,6 +228,9 @@ pub struct Counters {
     /// Local rows past the row table, and parent chains cut at the depth
     /// limit.
     pub row_errors: u64,
+    /// Frames [`WindowRenderer::read_gpu_times`] read that gave no
+    /// reading: a timestamp of 0, or an end not after its begin.
+    pub invalid_gpu_times: u64,
 }
 
 /// One window's renderer.
@@ -507,14 +510,22 @@ impl WindowRenderer {
             store: self.store.stats,
             resync_requests: self.resync_requests,
             row_errors: self.rows.out_of_range + self.rows.depth_exceeded,
+            invalid_gpu_times: self.timer.as_ref().map_or(0, GpuTimer::invalid),
         }
     }
 
     /// Append the pass time of each frame since the last call (at most the
-    /// configured number) in milliseconds; nothing without timestamps.
-    /// Waits for the GPU and allocates: measurement only.
+    /// configured number) in milliseconds; nothing without timestamps. A
+    /// frame whose timestamps give no reading appends nothing and counts in
+    /// [`Counters::invalid_gpu_times`]. Waits for the GPU and allocates:
+    /// measurement only.
     pub fn read_gpu_times(&mut self, out: &mut Vec<f64>) {
         if let Some(timer) = self.timer.as_mut() {
+            // Metal resolves a frame's timestamps reliably only once that
+            // frame is complete; a resolve right behind it can read the
+            // end of its pass unwritten.
+            let _measure = AllocRegion::Measure.enter();
+            self.uploader.settle(&self.shared);
             timer.read(&self.shared, self.frame, out);
         }
     }
