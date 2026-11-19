@@ -32,7 +32,7 @@ use crate::match_ledger::FontMatchLedger;
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE};
 use crate::raster::{FaceKey, RasterFont, RasterFonts};
 use crate::separators::guard_paragraph_separators;
-use crate::shaped_text_cache::WidthKey;
+use crate::shaped_text_cache::{KeyHashBuilder, WidthKey};
 use crate::style::TextStyle;
 use crate::system::{caret_x_in_line, push_caret_stops, text_style_to_attrs};
 use crate::{PositionedGlyph, ShapedText, TextBuffer, TextCounters, TextKey};
@@ -80,15 +80,18 @@ struct CacheEntry {
 }
 
 /// The engine's shaped-text cache: `ShapedTextCache`'s keys and width
-/// rules with no lock and no atomic, since only its engine reaches it.
+/// rules with no lock and no atomic, since only its engine reaches it. A
+/// key is hashed once, when it is made, and the map takes that hash as it
+/// is ([`KeyHashBuilder`]), so a hit's two lookups (find the slot, then
+/// mark it used) hash nothing.
 struct ShapeCache {
-    map: LruCache<TextKey, CacheEntry>,
+    map: LruCache<TextKey, CacheEntry, KeyHashBuilder>,
 }
 
 impl ShapeCache {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            map: LruCache::new(capacity),
+            map: LruCache::with_hasher(capacity, KeyHashBuilder::default()),
         }
     }
 
@@ -554,7 +557,7 @@ mod tests {
     use super::*;
     use crate::TextMeasurer;
     use crate::buffer_cache::PhysicalPositionedGlyph;
-    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, tuffy};
+    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled, tuffy};
     use crate::style::TextOverflow;
     use kui_types::Color;
 
@@ -746,7 +749,7 @@ mod tests {
     #[test]
     fn engines_from_one_library_agree_on_face_ids() {
         let faces = |first: &'static [u8], second: &'static [u8]| {
-            let library = FontLibrary::builder()
+            let library = bundled()
                 .font_data(first)
                 .font_data(second)
                 .font_data(PLEX_ITALIC)
@@ -896,7 +899,7 @@ mod tests {
 
     #[test]
     fn raster_fonts_republish_only_for_a_new_face() {
-        let library = FontLibrary::builder()
+        let library = bundled()
             .font_data(TUFFY)
             .font_data(PLEX)
             .default_family("Tuffy")

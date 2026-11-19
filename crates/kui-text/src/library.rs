@@ -58,7 +58,9 @@ impl FontLibrary {
         }
     }
 
-    /// A builder with no fonts.
+    /// A builder for a library of the curated host fonts
+    /// ([`SystemFonts::Curated`](crate::SystemFonts::Curated)), to which
+    /// the app adds its own.
     #[must_use]
     pub fn builder() -> FontLibraryBuilder {
         FontLibraryBuilder::default()
@@ -134,12 +136,15 @@ pub(crate) mod tests {
     pub(crate) const PLEX_ITALIC: &[u8] =
         include_bytes!("../../kui-test/fonts/IBMPlexSans-Italic.ttf");
 
+    /// A builder with no host font: a test library is the same on every
+    /// machine.
+    pub(crate) fn bundled() -> FontLibraryBuilder {
+        FontLibrary::builder().system_fonts(crate::SystemFonts::None)
+    }
+
     /// Tuffy alone, the deterministic face kui-test bundles.
     pub(crate) fn tuffy() -> FontLibrary {
-        FontLibrary::builder()
-            .font_data(TUFFY)
-            .default_family("Tuffy")
-            .build()
+        bundled().font_data(TUFFY).default_family("Tuffy").build()
     }
 
     #[test]
@@ -150,7 +155,7 @@ pub(crate) mod tests {
 
     #[test]
     fn status_names_the_installed_families_only() {
-        let library = FontLibrary::builder()
+        let library = bundled()
             .font_data(TUFFY)
             .font_data(PLEX)
             .default_family("Tuffy")

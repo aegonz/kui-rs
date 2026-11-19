@@ -177,11 +177,18 @@ impl PrewarmReport {
 impl TextEngine {
     /// Pay every cold font cost of `specs` now: for each style, the
     /// font-match scan, the face build and the shape plan, each timed with
-    /// one clock read. Run at UI-thread start, before the first frame, so
-    /// a declared style's first shape in a frame pays none of them.
-    /// Prewarming a style again costs only its sample shape. Warns once
-    /// when `specs` need more shape plans than cosmic-text keeps
+    /// one clock read. A declared style's first shape in a frame then pays
+    /// none of them. Prewarming a style again costs only its sample shape.
+    /// Warns once when `specs` need more shape plans than cosmic-text keeps
     /// ([`SHAPE_PLAN_CACHE_LIMIT`]).
+    ///
+    /// The contract the host's start-up follows: each window's UI thread
+    /// calls this before its first frame and **before it marks itself as
+    /// the UI thread** (`kui_types::FramePath::mark_current_thread`). The
+    /// scans paid here are then counted as worker scans
+    /// ([`FontMatchScans`](crate::FontMatchScans)), so the UI-thread count
+    /// (ADR-047 rule 5) holds only scans made inside frames: those of styles
+    /// no declaration named ([`Self::undeclared_scans`]).
     pub fn prewarm(&mut self, specs: &[FontSpec]) -> PrewarmReport {
         let mut report = PrewarmReport {
             styles: Vec::with_capacity(specs.len()),
@@ -232,11 +239,11 @@ mod tests {
     use kui_types::FramePath;
 
     use super::*;
-    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY};
+    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
     use crate::{FontLibrary, FontMatchScans, TextEngine};
 
     fn library() -> FontLibrary {
-        FontLibrary::builder()
+        bundled()
             .font_data(TUFFY)
             .font_data(PLEX)
             .font_data(PLEX_ITALIC)

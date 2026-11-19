@@ -78,26 +78,43 @@ pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[
     "Noto Sans Yi",
 ];
 
-/// The families [`SystemFonts::Curated`] keeps for fallback: none off
-/// macOS, where it keeps only the app's families and the generic ones.
+/// The families [`SystemFonts::Curated`] keeps for fallback: none is
+/// known off macOS, where `Curated` keeps every face.
 #[cfg(not(target_os = "macos"))]
 pub const CURATED_FALLBACK_FAMILIES: &[&str] = &[];
 
 /// Which of the host's installed fonts a [`FontLibrary`] loads.
+///
+/// The choice is a trade between start-up and in-frame cost on one side
+/// and glyph coverage on the other. Every engine scans its library's faces
+/// once per declared style before its first frame, and once inside a frame
+/// for each style no declaration named. Measured on the owner's Mac
+/// (TL3, smoke runs), per window:
+///
+/// | | faces | prewarm of the default declaration | first shape of an undeclared style |
+/// |---|---|---|---|
+/// | `Curated` | 110 | 1.5-1.8 ms | 0.65 ms |
+/// | `All` | 889 | 12-14 ms (over one 120 Hz refresh) | 5.1 ms |
+///
+/// `Curated` is the default. Its cost: text needing a glyph that neither
+/// the app's faces nor a family on the macOS fallback list has draws as a
+/// missing glyph, where `All` would find it in another installed family.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SystemFonts {
-    /// Every installed face (889 on the owner's Mac, measured): full
-    /// fallback coverage, and a font-match scan per style that walks them
-    /// all. The default until the owner chooses (open point 4).
-    #[default]
-    All,
     /// The faces of the families the app names
     /// ([`FontLibraryBuilder::app_family`],
     /// [`FontLibraryBuilder::default_family`]), of the generic families,
-    /// and of the families on cosmic-text's fallback list
-    /// ([`CURATED_FALLBACK_FAMILIES`]): a shorter scan, and no fallback to
-    /// any other installed family.
+    /// and of the families on cosmic-text's macOS fallback list
+    /// ([`CURATED_FALLBACK_FAMILIES`]): faster start-up and a smaller
+    /// in-frame stall for undeclared styles, and no glyphs from any other
+    /// installed family. Off macOS, where no fallback list is known, it
+    /// keeps every face. The default (TL3, open point 4).
+    #[default]
     Curated,
+    /// Every installed face (889 on the owner's Mac, measured): full
+    /// fallback coverage, and a font-match scan per style that walks them
+    /// all.
+    All,
     /// No host font: only the font data the app bundles.
     None,
 }
@@ -126,6 +143,11 @@ pub struct LibraryBuild {
 }
 
 /// Builds a [`FontLibrary`]: the host's fonts, bundled font data, or both.
+///
+/// By default it loads the curated host fonts ([`SystemFonts::default`]);
+/// a library of bundled data alone, the same on every machine, takes
+/// [`SystemFonts::None`].
+#[derive(Default)]
 pub struct FontLibraryBuilder {
     system: SystemFonts,
     fonts: Vec<fontdb::Source>,
@@ -134,24 +156,10 @@ pub struct FontLibraryBuilder {
     locale: Option<String>,
 }
 
-/// No host font: a library of bundled data is the same on every machine.
-/// An app's library names its choice ([`SystemFonts::default`] is `All`).
-impl Default for FontLibraryBuilder {
-    fn default() -> Self {
-        Self {
-            system: SystemFonts::None,
-            fonts: Vec::new(),
-            app_families: Vec::new(),
-            default_family: None,
-            locale: None,
-        }
-    }
-}
-
 impl FontLibraryBuilder {
-    /// Load the host's installed fonts, all of them or the curated set,
-    /// with cosmic-text's default generic families and the host's locale:
-    /// the font setup of `TextSystem::new`.
+    /// Which host fonts to load (default: [`SystemFonts::Curated`]), with
+    /// cosmic-text's default generic families and the host's locale: the
+    /// font setup of `TextSystem::new`.
     #[must_use]
     pub fn system_fonts(mut self, fonts: SystemFonts) -> Self {
         self.system = fonts;
@@ -248,9 +256,13 @@ impl FontLibraryBuilder {
     }
 
     /// Build the library on a new [`FONTS_THREAD`] thread at user-initiated
-    /// QoS and return at once: the one call a host makes at start-up, before
-    /// it creates its GPU device. Each window's UI thread then takes the
-    /// library with [`PendingLibrary::wait`] before its first frame.
+    /// QoS and return at once: the one call a host makes at start-up
+    /// (`FontLibrary::builder().spawn()`, plus the app's fonts), before it
+    /// creates its GPU device. Each window's UI thread then takes the
+    /// library with [`PendingLibrary::wait`], builds its engine
+    /// ([`TextEngine::new`](crate::TextEngine::new)) and prewarms it
+    /// ([`TextEngine::prewarm`](crate::TextEngine::prewarm)) before its
+    /// first frame.
     ///
     /// # Panics
     ///
@@ -331,8 +343,12 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> Box<str> {
 
 /// Drop every host face whose families are not kept: the fallback list,
 /// the app's families, the default family and the generic families' names.
-/// Removing a face keeps every other face's id.
+/// Removing a face keeps every other face's id. Off macOS, with no
+/// fallback list, nothing is dropped.
 fn curate(db: &mut fontdb::Database, app_families: &[String], default_family: Option<&str>) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     let generic = [
         fontdb::Family::SansSerif,
         fontdb::Family::Serif,
@@ -371,7 +387,7 @@ fn curate(db: &mut fontdb::Database, app_families: &[String], default_family: Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::tests::{TUFFY, tuffy};
+    use crate::library::tests::{TUFFY, bundled, tuffy};
 
     /// Font data whose bytes are held back until a gate opens: the build
     /// that reads it blocks there.
@@ -418,7 +434,7 @@ mod tests {
         };
         let _ui = FramePath::Ui.enter();
         let scans = FontMatchScans::this_thread();
-        let pending = FontLibrary::builder()
+        let pending = bundled()
             .font_data(Gated {
                 bytes: TUFFY,
                 gate: Arc::clone(&gate),
@@ -457,7 +473,7 @@ mod tests {
 
     #[test]
     fn the_fonts_thread_runs_at_user_initiated_qos() {
-        let library = FontLibrary::builder()
+        let library = bundled()
             .font_data(TUFFY)
             .default_family("Tuffy")
             .spawn()
@@ -475,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_panicked_build_reaches_every_waiter() {
-        let pending = FontLibrary::builder().font_data(Exploding).spawn();
+        let pending = bundled().font_data(Exploding).spawn();
         let window = pending.clone();
         let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = pending.wait();
