@@ -169,7 +169,7 @@ fn quad_scenes_are_timed_by_the_harness() {
             serde_json::from_str(&std::fs::read_to_string(&json).expect("report")).expect("JSON");
         let run = &report["runs"][0];
         let gpu = &run["gpu"];
-        assert_eq!(run["format"], "Rgba8UnormSrgb", "{run}");
+        assert_eq!(run["format"], "Bgra8UnormSrgb", "{run}");
         assert_eq!(run["rendered"].as_u64(), Some(60), "{run}");
         assert_eq!(gpu["frames_timed"].as_u64(), Some(60), "{run}");
         for fault in ["ts_degenerate", "ts_stale", "poll_errors"] {

@@ -1,18 +1,21 @@
 //! The staging ring: where a frame's writes go when the window's previous
-//! frame is still on the GPU.
+//! frame may still read their range, and the route every texture upload
+//! takes.
 //!
 //! Three regions of one mapped `COPY_SRC` buffer, each tagged with the
 //! submission that last copied from it. A staged frame writes its bytes
-//! into one region and encodes one buffer copy per merged range at the
-//! start of its command buffer; Metal orders those copies after the earlier
-//! frame's reads of the same slab (wgpu-hal leaves hazard tracking on). A
-//! region is reused only once its submission is complete.
+//! into one region and encodes one copy per merged range at the start of
+//! its command buffer: `copy_buffer_to_buffer` into a slab, or
+//! `copy_buffer_to_texture` for texture rows. Metal orders those copies
+//! after the earlier frames' reads of the same resource (wgpu-hal leaves
+//! hazard tracking on). A region is reused only once its submission is
+//! complete.
 
 use std::time::{Duration, Instant};
 
 use super::completion::Completion;
 use super::mapped::{MappedSlab, MappedWindow};
-use crate::device::DeviceShared;
+use crate::device::{DeviceShared, LockWaits};
 
 /// How many regions the ring has.
 pub(crate) const REGIONS: usize = 3;
@@ -90,16 +93,17 @@ impl StagingRing {
         frame: u64,
         completion: &mut Completion,
         shared: &DeviceShared,
+        waits: &mut LockWaits,
     ) -> Acquired {
         let region = (frame % REGIONS as u64) as usize;
         let mut acquired = Acquired::default();
         if let Some((used_by, index)) = &self.tags[region]
-            && !completion.check_earlier(shared, *used_by, index, Duration::ZERO)
+            && !completion.check_earlier(shared, *used_by, index, Duration::ZERO, waits)
         {
             let start = Instant::now();
             // Bounded: past it the region is reused anyway, so the caller
             // counts the timeout and asks for a resync.
-            let done = completion.check_earlier(shared, *used_by, index, WAIT_BOUND);
+            let done = completion.check_earlier(shared, *used_by, index, WAIT_BOUND, waits);
             acquired = Acquired {
                 waited: true,
                 wait_us: start.elapsed().as_micros() as u64,
@@ -125,6 +129,34 @@ impl StagingRing {
         }
         let at = *cursor;
         *cursor += len;
+        Some(at)
+    }
+
+    /// Append `rows` rows of `row_bytes` each from `data` (packed) to the
+    /// active region, each row starting `pitch` bytes after the last and
+    /// the first at a multiple of `pitch`'s alignment: the layout
+    /// `copy_buffer_to_texture` reads. The first row's absolute offset, or
+    /// `None` when they do not fit.
+    pub(crate) fn push_rows(
+        window: &mut MappedWindow<'_>,
+        cursor: &mut u64,
+        end: u64,
+        data: &[u8],
+        row_bytes: u64,
+        pitch: u64,
+        rows: u64,
+    ) -> Option<u64> {
+        let at = cursor.next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+        let len = pitch * rows;
+        if at + len > end || data.len() as u64 != row_bytes * rows {
+            return None;
+        }
+        for (row, bytes) in data.chunks_exact(row_bytes as usize).enumerate() {
+            if !window.write(at + row as u64 * pitch, bytes) {
+                return None;
+            }
+        }
+        *cursor = at + len;
         Some(at)
     }
 

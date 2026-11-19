@@ -31,10 +31,11 @@ fn one_quad(color: Color) -> Mirror {
     }
 }
 
+/// Whether every pixel is `color`; the target's bytes are B, G, R, A.
 fn all_pixels(pixels: &[u8], color: Color) -> bool {
     pixels
         .chunks(4)
-        .all(|p| p == [color.r, color.g, color.b, color.a])
+        .all(|p| p == [color.b, color.g, color.r, color.a])
 }
 
 #[test]

@@ -13,6 +13,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The store's per-change structure times in the acceptance and churn rows.
+metrics = ["kui-render/metrics"]
+
 [dependencies]
 clap.workspace = true
 kui-perf-schema.workspace = true

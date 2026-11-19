@@ -1960,6 +1960,7 @@ version = "0.32.1"
 dependencies = [
  "bytemuck",
  "kui-records",
+ "kui-render",
  "kui-types",
  "pollster",
  "resvg",

@@ -8,8 +8,13 @@
 //!
 //! - **Uploads** go into persistently mapped shared buffers, in place once
 //!   a zero-timeout poll says the window's last submission is complete,
-//!   otherwise staged for the frame (counted). Without mappable buffers the
-//!   reported queue-write route is taken ([`UploadRoute`]).
+//!   otherwise staged for the frame (counted); textures always take the
+//!   staging ring. Without mappable buffers the reported queue-write route
+//!   is taken ([`UploadRoute`]).
+//! - **The store** keeps each segment's records in size-classed blocks of
+//!   its kind's slab, frees them once the GPU is done with them, caps them
+//!   with a byte budget (past it, a counted transient path) and rebuilds
+//!   from a FULL delta on RESYNC ([`StoreStats`]).
 //! - **Allocations** are split by [`regions`]: the renderer's own per steady
 //!   frame are zero; wgpu's are counted apart.
 //! - **`unsafe`** is denied crate-wide; only the mapped-upload module
@@ -29,9 +34,9 @@ mod store;
 mod upload;
 mod window;
 
-pub use device::{DeviceOptions, DeviceShared, NoAdapter, upload_from_env};
+pub use device::{DeviceOptions, DeviceShared, LockWaits, NoAdapter, upload_from_env};
 pub use store::StoreStats;
-pub use upload::{UploadRoute, UploadStats};
+pub use upload::{TextureWrite, UploadRoute, UploadStats};
 pub use window::{
     ApplyReport, Counters, FrameReport, Readback, RetainedTarget, WindowConfig, WindowRenderer,
 };

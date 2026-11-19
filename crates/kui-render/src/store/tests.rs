@@ -1,0 +1,308 @@
+//! The store without a GPU: placement, retirement and the table's bounds.
+
+use kui_records::{
+    DeltaFlags, FrameDelta, Layer, Paint, QuadRec, RowIndex, SegmentHeader, SegmentId,
+};
+use kui_types::Color;
+
+use super::*;
+
+const QUAD: u64 = 48;
+
+/// A sink that keeps every write's range.
+#[derive(Default)]
+struct Recorder(Vec<(u64, u64)>);
+
+impl Sink for Recorder {
+    fn write(&mut self, offset: u64, bytes: &[u8]) {
+        self.0.push((offset, bytes.len() as u64));
+    }
+}
+
+fn config(records: u32, budget_bytes: u64) -> StoreConfig {
+    StoreConfig {
+        records,
+        transient: 64,
+        segments: 64,
+        runs: 64,
+        max_rows: 16,
+        budget_bytes,
+        pending: 1 << 12,
+    }
+}
+
+fn write(delta: &mut FrameDelta, index: u32, generation: u32, quads: usize) {
+    let quad = QuadRec::new(
+        [0.0, 0.0, 1.0, 1.0],
+        Paint::Literal(Color::rgb(1, 2, 3)),
+        RowIndex::ZERO,
+    );
+    let mut segment = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(index, generation).expect("small id"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: u64::from(index),
+        clip_group: 0,
+    });
+    segment.push(&vec![quad; quads]);
+    segment.finish();
+}
+
+/// Apply `delta` on `frame` as the window does; the record writes made.
+fn apply(store: &mut Store, delta: &FrameDelta, frame: Frame) -> Recorder {
+    store.retire(frame.fence);
+    if delta.flags.contains(DeltaFlags::FULL) {
+        store.reset(frame);
+    }
+    store.apply_removals(delta, frame);
+    store.place(delta, frame);
+    store.apply_order(delta);
+    let mut sink = Recorder::default();
+    store.write_records(delta, 0, Filter::All, frame, &mut sink);
+    sink
+}
+
+fn idle(last: u64) -> Frame {
+    Frame {
+        fence: Fence { done: last, last },
+        in_place: true,
+    }
+}
+
+fn busy(done: u64, last: u64) -> Frame {
+    Frame {
+        fence: Fence { done, last },
+        in_place: false,
+    }
+}
+
+fn block_of(store: &Store, index: usize) -> Option<alloc::Block> {
+    match store.table.get(index)?.parts[0].place {
+        Place::Retained(block) => Some(block),
+        _ => None,
+    }
+}
+
+#[test]
+fn same_class_rewrites_keep_their_block() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 3);
+    apply(&mut store, &delta, idle(0));
+    let block = block_of(&store, 0).expect("placed");
+    assert_eq!(block.capacity, 4);
+    delta.reset();
+    write(&mut delta, 0, 0, 4);
+    let writes = apply(&mut store, &delta, busy(0, 1));
+    assert_eq!(block_of(&store, 0), Some(block), "class 4 again: in place");
+    assert_eq!(writes.0, [(u64::from(block.first) * QUAD, 4 * QUAD)]);
+    let stats = store.stats();
+    assert_eq!((stats.moves, stats.rewrites_in_place), (0, 1));
+}
+
+#[test]
+fn a_block_freed_on_a_staged_frame_waits_for_that_frame() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 1);
+    apply(&mut store, &delta, idle(0));
+    let old = block_of(&store, 0).expect("placed");
+    // Frame 2 is being built while frame 1 runs: segment 0 grows to class
+    // 2 and segment 1 takes a one-record block, which must not be the one
+    // frame 1 still reads.
+    delta.reset();
+    write(&mut delta, 0, 0, 2);
+    write(&mut delta, 1, 0, 1);
+    apply(&mut store, &delta, busy(0, 1));
+    assert_ne!(block_of(&store, 1), Some(old), "reused while read");
+    assert_eq!(store.stats().retiring_bytes, QUAD);
+    // Frame 2 went out and frame 1 is done: still waiting for frame 2,
+    // whose staged copies may write the block.
+    store.retire(Fence { done: 1, last: 2 });
+    assert_eq!(store.stats().retiring_bytes, QUAD);
+    store.retire(Fence { done: 2, last: 2 });
+    assert_eq!(store.stats().retiring_bytes, 0);
+}
+
+#[test]
+fn blocks_from_retired_space_are_fresh_until_their_frame_goes_out() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 1);
+    apply(&mut store, &delta, idle(0));
+    delta.reset();
+    write(&mut delta, 1, 0, 1);
+    let frame = busy(0, 1);
+    apply(&mut store, &delta, frame);
+    let mut fresh = Recorder::default();
+    let mut stale = Recorder::default();
+    store.write_records(&delta, 0, Filter::Fresh, frame, &mut fresh);
+    store.write_records(&delta, 0, Filter::Stale, frame, &mut stale);
+    assert_eq!(
+        (fresh.0.len(), stale.0.len()),
+        (1, 0),
+        "a new block is fresh"
+    );
+    // A FULL delta on a staged frame: every block may still be read.
+    delta.reset();
+    delta.flags.insert(DeltaFlags::FULL);
+    write(&mut delta, 0, 0, 1);
+    let frame = busy(0, 2);
+    apply(&mut store, &delta, frame);
+    let mut stale = Recorder::default();
+    store.write_records(&delta, 0, Filter::Stale, frame, &mut stale);
+    assert_eq!(stale.0.len(), 1, "after a reset nothing is fresh");
+}
+
+#[test]
+fn past_the_budget_segments_take_the_transient_region() {
+    // Room for exactly four one-record blocks.
+    let mut store = Store::new(config(1024, 4 * QUAD));
+    let mut delta = FrameDelta::new();
+    for index in 0..5 {
+        write(&mut delta, index, 0, 1);
+    }
+    let writes = apply(&mut store, &delta, idle(0));
+    assert_eq!(writes.0.len(), 4, "four retained writes");
+    let stats = store.stats();
+    assert_eq!((stats.over_budget, stats.transient_bytes), (1, QUAD));
+    let (offset, bytes) = store.take_transient(0).expect("the region is behind");
+    assert_eq!((offset, bytes.len() as u64), (1024 * QUAD, QUAD));
+    assert!(store.take_transient(0).is_none(), "written once");
+    let draws: u32 = store.draws().iter().map(|draw| draw.count).sum();
+    assert_eq!(draws, 5, "every segment is drawn");
+    // Removing a retained one frees room: the next rewrite of the
+    // transient segment moves back.
+    delta.reset();
+    delta.remove_segment(SegmentId::new(0, 0).expect("id"));
+    write(&mut delta, 4, 0, 1);
+    apply(&mut store, &delta, idle(1));
+    assert!(block_of(&store, 4).is_some());
+    assert_eq!(store.stats().transient_bytes, 0);
+}
+
+#[test]
+fn the_draw_list_follows_keys_then_runs() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    for index in 0..3 {
+        write(&mut delta, index, 0, 1);
+    }
+    apply(&mut store, &delta, idle(0));
+    assert_eq!(store.draws().len(), 1, "three adjacent blocks: one draw");
+    delta.reset();
+    delta.set_order_key(SegmentId::new(0, 0).expect("id"), 10);
+    apply(&mut store, &delta, idle(1));
+    let draws = store.draws().to_vec();
+    let firsts: Vec<u32> = draws.iter().map(|draw| draw.first).collect();
+    assert_eq!(firsts, [1, 0], "segment 0 now draws last");
+    assert_eq!(store.stats().sorts, 2);
+}
+
+/// 10^5 random mount and unmount ops, the app reusing freed indices with a
+/// new generation each time, on frames that alternate between in place and
+/// staged: the table stays bounded by the most segments ever live, the run
+/// table never grows, no two live blocks overlap, and once everything is
+/// unmounted and retired the whole space is free again.
+#[test]
+fn mount_unmount_ids_bounded() {
+    const OPS: u32 = 100_000;
+    const PER_FRAME: u32 = 50;
+    let records = 1 << 14;
+    let mut store = Store::new(StoreConfig {
+        segments: 512,
+        runs: 512,
+        ..config(records, u64::MAX)
+    });
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut free: Vec<u32> = Vec::new();
+    let mut generations: Vec<u32> = Vec::new();
+    let mut live: Vec<(u32, u32)> = Vec::new();
+    let mut peak = 0usize;
+    let mut delta = FrameDelta::new();
+    let mut last = 0u64;
+    for op in 0..OPS {
+        if op % PER_FRAME == 0 {
+            last += 1;
+            delta.reset();
+        }
+        let mount = live.is_empty() || (live.len() < 400 && next() % 3 != 0);
+        if mount {
+            let index = free.pop().unwrap_or_else(|| {
+                generations.push(0);
+                generations.len() as u32 - 1
+            });
+            let quads = 1 + (next() % 40) as usize;
+            write(&mut delta, index, generations[index as usize], quads);
+            live.push((index, quads as u32));
+        } else {
+            let (index, _) = live.swap_remove((next() % live.len() as u64) as usize);
+            delta.remove_segment(SegmentId::new(index, generations[index as usize]).expect("id"));
+            generations[index as usize] += 1;
+            free.push(index);
+        }
+        peak = peak.max(live.len());
+        if op % PER_FRAME == PER_FRAME - 1 {
+            // Every other frame finds the last one still running.
+            let frame = if last.is_multiple_of(2) {
+                busy(last - 2, last - 1)
+            } else {
+                idle(last - 1)
+            };
+            apply(&mut store, &delta, frame);
+            store.draws();
+        }
+    }
+    let stats = store.stats();
+    assert!(
+        stats.table_len as usize <= peak,
+        "{} rows, {peak} peak",
+        stats.table_len
+    );
+    assert_eq!(stats.live_segments as usize, live.len());
+    assert_eq!(stats.table_grows, 0, "the reservation held");
+    assert!(stats.runs_held as usize <= store.table.run_capacity());
+    let expected: u64 = live
+        .iter()
+        .map(|&(_, quads)| u64::from(capacity_for(quads)) * QUAD)
+        .sum();
+    assert_eq!(stats.live_bytes, expected);
+    let mut blocks: Vec<alloc::Block> = live
+        .iter()
+        .filter_map(|&(index, _)| block_of(&store, index as usize))
+        .collect();
+    assert_eq!(blocks.len(), live.len(), "every live segment has its block");
+    blocks.sort_by_key(|block| block.first);
+    for pair in blocks.windows(2) {
+        assert!(
+            pair[0].first + pair[0].capacity <= pair[1].first,
+            "{pair:?} overlap"
+        );
+    }
+    let drawn: u32 = store.draws().iter().map(|draw| draw.count).sum();
+    assert_eq!(drawn, live.iter().map(|&(_, quads)| quads).sum::<u32>());
+    delta.reset();
+    for &(index, _) in &live {
+        delta.remove_segment(SegmentId::new(index, generations[index as usize]).expect("id"));
+    }
+    apply(&mut store, &delta, busy(last - 1, last));
+    store.retire(Fence {
+        done: last + 1,
+        last: last + 1,
+    });
+    let stats = store.stats();
+    assert_eq!((stats.live_bytes, stats.retiring_bytes), (0, 0));
+    assert_eq!(
+        store.allocs[0]
+            .alloc(records, last + 1)
+            .map(|(block, _)| block.capacity),
+        Some(records),
+        "the freed blocks merged back into the whole space"
+    );
+}

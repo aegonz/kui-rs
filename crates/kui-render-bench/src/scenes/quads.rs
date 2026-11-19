@@ -5,6 +5,9 @@
 //! - **tick**: 100 single-quad rewrites a frame (4,800 bytes of records),
 //!   chosen by a fixed generator, each a new literal colour in the same
 //!   rect, so no frame changes the structure.
+//! - **churn**: 1 % of the segments (at least one) change size class each
+//!   frame: each picked segment goes from its one quad to that quad drawn
+//!   twice, or back, so its block moves and the picture stays the same.
 
 use kui_records::{
     DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RowIndex, RowKind,
@@ -55,6 +58,8 @@ pub enum Phase {
     Static,
     /// [`TICK_REWRITES`] single-quad rewrites.
     Tick,
+    /// 1 % of the segments change size class.
+    Churn,
 }
 
 impl Phase {
@@ -63,6 +68,7 @@ impl Phase {
         match self {
             Self::Static => "static",
             Self::Tick => "tick",
+            Self::Churn => "churn",
         }
     }
 }
@@ -72,6 +78,8 @@ impl Phase {
 pub struct QuadGrid {
     size: GridSize,
     quads: Vec<QuadRec>,
+    /// Which segments draw their quad twice (the churn phase).
+    doubled: Vec<bool>,
     palette: Vec<PaletteEntry>,
     rng: u64,
 }
@@ -83,7 +91,7 @@ impl QuadGrid {
         let (cols, rows) = size.dims();
         let (width, height) = (TARGET.0 as f32 / SCALE, TARGET.1 as f32 / SCALE);
         let (cell_w, cell_h) = (width / cols as f32, height / rows as f32);
-        let quads = (0..rows)
+        let quads: Vec<QuadRec> = (0..rows)
             .flat_map(|row| (0..cols).map(move |col| (col, row)))
             .enumerate()
             .map(|(index, (col, row))| {
@@ -102,6 +110,7 @@ impl QuadGrid {
             .collect();
         Self {
             size,
+            doubled: vec![false; quads.len()],
             quads,
             palette,
             rng: 0x2545_f491_4f6c_dd1d,
@@ -123,13 +132,14 @@ impl QuadGrid {
         self.quads.is_empty()
     }
 
-    /// A window's capacities for this grid.
+    /// A window's capacities for this grid: room for every segment to
+    /// hold two quads (the churn phase).
     pub fn config(&self) -> WindowConfig {
-        let quads = (self.len() as u32).next_power_of_two().max(4096);
+        let segments = (self.len() as u32).next_power_of_two().max(4096);
         WindowConfig {
-            max_quads: quads,
+            max_quads: (2 * self.len() as u32).next_power_of_two().max(4096),
             max_rows: 16,
-            max_segments: quads,
+            max_segments: segments,
             ..WindowConfig::default()
         }
     }
@@ -144,6 +154,9 @@ impl QuadGrid {
         };
         let mut segment = delta.begin_segment(header);
         segment.push(&self.quads[index..=index]);
+        if self.doubled[index] {
+            segment.push(&self.quads[index..=index]);
+        }
         segment.finish();
     }
 
@@ -170,14 +183,29 @@ impl QuadGrid {
     /// Reset `delta` and record the next frame of `phase` into it.
     pub fn next(&mut self, phase: Phase, delta: &mut FrameDelta) {
         delta.reset();
-        if phase == Phase::Tick {
-            for _ in 0..TICK_REWRITES {
-                let index = (self.step() % self.len() as u64) as usize;
-                let fill = Paint::Literal(color(self.step()));
-                self.quads[index] = self.quads[index].with_fill(fill);
-                self.write(delta, index);
+        match phase {
+            Phase::Static => {}
+            Phase::Tick => {
+                for _ in 0..TICK_REWRITES {
+                    let index = (self.step() % self.len() as u64) as usize;
+                    let fill = Paint::Literal(color(self.step()));
+                    self.quads[index] = self.quads[index].with_fill(fill);
+                    self.write(delta, index);
+                }
+            }
+            Phase::Churn => {
+                for _ in 0..self.churn_rewrites() {
+                    let index = (self.step() % self.len() as u64) as usize;
+                    self.doubled[index] = !self.doubled[index];
+                    self.write(delta, index);
+                }
             }
         }
+    }
+
+    /// Segments the churn phase moves a frame: 1 %, at least one.
+    pub fn churn_rewrites(&self) -> usize {
+        (self.len() / 100).max(1)
     }
 
     fn step(&mut self) -> u64 {

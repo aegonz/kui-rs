@@ -1,12 +1,13 @@
 //! Encoding a full redraw, and the optional pass timestamps.
 //!
 //! A full redraw clears the retained target and draws each range of the
-//! draw list directly: one instanced 4-vertex strip per range. With one
-//! kind and contiguous blocks that is one draw however many segments there
-//! are.
+//! draw list directly: one instanced 4-vertex strip per range, switching
+//! pipelines where the kind changes. With one kind and contiguous blocks
+//! that is one draw however many segments there are.
 
 use crate::device::DeviceShared;
 use crate::gpu::Pass;
+use crate::kinds::Kinds;
 use crate::regions::AllocRegion;
 use crate::store::DrawRange;
 
@@ -16,7 +17,7 @@ pub(crate) fn full_redraw(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     clear: wgpu::Color,
-    pipeline: &wgpu::RenderPipeline,
+    kinds: &Kinds,
     group: &wgpu::BindGroup,
     draws: &[DrawRange],
     timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
@@ -41,12 +42,16 @@ pub(crate) fn full_redraw(
         },
     );
     let mut instances = 0;
-    if !draws.is_empty() {
-        pass.bind(pipeline, group);
-        for draw in draws {
-            pass.draw_strips(draw.first..draw.first + draw.count);
-            instances += draw.count;
+    let mut bound = None;
+    for draw in draws {
+        match bound {
+            None => pass.bind(kinds.pipeline(draw.slot as usize), group),
+            Some(slot) if slot != draw.slot => pass.switch(kinds.pipeline(draw.slot as usize)),
+            Some(_) => {}
         }
+        bound = Some(draw.slot);
+        pass.draw_strips(draw.first..draw.first + draw.count);
+        instances += draw.count;
     }
     instances
 }

@@ -401,7 +401,7 @@ fn phase_marks_leave_the_bench_work_out() {
     let _gpu = GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(mut scene) = open_in("quads/1k/tick", wgpu::TextureFormat::Rgba8UnormSrgb) else {
+    let Some(mut scene) = open_in("quads/1k/tick", FORMAT) else {
         return;
     };
     let run = harness::run(

@@ -7,10 +7,28 @@ pub(crate) mod quad_flat;
 
 use std::num::NonZeroU64;
 
-use kui_records::{FrameGlobals, PaletteEntry, QuadRec, RowResolved, bindings, wgsl};
+use kui_records::{FrameGlobals, KindId, PaletteEntry, QuadRec, RowResolved, bindings, wgsl};
 
-/// The format of the retained target: sRGB storage, linear blending.
-pub(crate) const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The format of the retained target: sRGB storage, linear blending, in
+/// the byte order of a window's drawable (`CAMetalLayer`'s native
+/// `Bgra8UnormSrgb`), so a target and a drawable share pipelines.
+pub(crate) const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+
+/// The kinds the store keeps and the window draws, each with its own slab;
+/// a kind's position here is its slot in the store's per-kind tables.
+pub(crate) const DRAWN: [KindId; 1] = [KindId::Quad];
+
+/// `kind`'s slot in [`DRAWN`], or `None` when it is not drawn yet.
+pub(crate) const fn slot(kind: KindId) -> Option<usize> {
+    let mut slot = 0;
+    while slot < DRAWN.len() {
+        if DRAWN[slot] as u8 == kind as u8 {
+            return Some(slot);
+        }
+        slot += 1;
+    }
+    None
+}
 
 /// The shared shader source.
 const COMMON_WGSL: &str = include_str!("../shaders/common.wgsl");
@@ -73,5 +91,13 @@ impl Kinds {
         let layout = layout(device);
         let quad_flat = quad_flat::pipeline(device, &layout);
         Self { layout, quad_flat }
+    }
+
+    /// The pipeline that draws the kind in `slot` of [`DRAWN`].
+    pub(crate) fn pipeline(&self, slot: usize) -> &wgpu::RenderPipeline {
+        match DRAWN[slot] {
+            KindId::Quad => &self.quad_flat,
+            kind => unreachable!("{kind:?} is not drawn"),
+        }
     }
 }

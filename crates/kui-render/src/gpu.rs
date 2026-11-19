@@ -10,16 +10,17 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::device::DeviceShared;
+use crate::device::{DeviceShared, LockWaits};
 use crate::regions::AllocRegion;
 
-/// `device.poll`, under the device's maintain lock.
+/// `device.poll`, under the device's maintain lock, its wait counted.
 pub(crate) fn poll(
     shared: &DeviceShared,
     poll: wgpu::PollType,
+    waits: &mut LockWaits,
 ) -> Result<wgpu::PollStatus, wgpu::PollError> {
     let _wgpu = AllocRegion::Wgpu.enter();
-    shared.poll(poll)
+    shared.poll_counted(poll, waits)
 }
 
 /// Block until `index` is done, at most `bound` (see [`DeviceShared::wait`]).
@@ -27,9 +28,10 @@ pub(crate) fn wait(
     shared: &DeviceShared,
     index: &wgpu::SubmissionIndex,
     bound: Duration,
+    waits: &mut LockWaits,
 ) -> Result<(), wgpu::PollError> {
     let _wgpu = AllocRegion::Wgpu.enter();
-    shared.wait(index, bound)
+    shared.wait_counted(index, bound, waits)
 }
 
 /// A new command encoder.
@@ -53,19 +55,44 @@ pub(crate) fn copy_buffer(
     encoder.copy_buffer_to_buffer(source, source_offset, destination, destination_offset, size);
 }
 
+/// One copy of staged rows into a texture.
+pub(crate) fn copy_to_texture(
+    encoder: &mut wgpu::CommandEncoder,
+    source: wgpu::TexelCopyBufferInfo<'_>,
+    destination: wgpu::TexelCopyTextureInfo<'_>,
+    size: wgpu::Extent3d,
+) {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    encoder.copy_buffer_to_texture(source, destination, size);
+}
+
 /// `queue.write_buffer`: the degraded route's write.
 pub(crate) fn write_buffer(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
     let _wgpu = AllocRegion::Wgpu.enter();
     queue.write_buffer(buffer, offset, data);
 }
 
-/// Finish `encoder` and submit it, under the device's maintain lock.
+/// `queue.write_texture`: the degraded route's texture write.
+pub(crate) fn write_texture(
+    queue: &wgpu::Queue,
+    destination: wgpu::TexelCopyTextureInfo<'_>,
+    data: &[u8],
+    layout: wgpu::TexelCopyBufferLayout,
+    size: wgpu::Extent3d,
+) {
+    let _wgpu = AllocRegion::Wgpu.enter();
+    queue.write_texture(destination, data, layout, size);
+}
+
+/// Finish `encoder` and submit it, under the device's maintain lock, its
+/// wait counted.
 pub(crate) fn submit(
     shared: &DeviceShared,
     encoder: wgpu::CommandEncoder,
+    waits: &mut LockWaits,
 ) -> wgpu::SubmissionIndex {
     let _wgpu = AllocRegion::Wgpu.enter();
-    shared.submit(encoder.finish())
+    shared.submit_counted(encoder.finish(), waits)
 }
 
 /// A render pass whose every call, its end included, is counted as wgpu's.
@@ -95,6 +122,12 @@ impl<'e> Pass<'e> {
         let pass = self.pass();
         pass.set_pipeline(pipeline);
         pass.set_bind_group(kui_records::bindings::GROUP, group, &[]);
+    }
+
+    /// Switch to `pipeline`, keeping the bind group: the next kind.
+    pub(crate) fn switch(&mut self, pipeline: &wgpu::RenderPipeline) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.pass().set_pipeline(pipeline);
     }
 
     /// Draw `instances` of a 4-vertex strip.

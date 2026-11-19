@@ -30,8 +30,9 @@ fn shared() -> Arc<DeviceShared> {
 #[test]
 fn steady_frames_allocate_nothing() {
     let mut run = SceneRun::new(&shared(), GridSize::K1, 0);
-    for phase in [Phase::Static, Phase::Tick] {
-        // Back to back: the staged route and its waits run too.
+    for phase in [Phase::Static, Phase::Tick, Phase::Churn] {
+        // Back to back: the staged route and its waits run too. Churn moves
+        // blocks between size classes, which allocates nothing either.
         let report = run.phase(phase, Pacing::BackToBack, 5_000);
         eprintln!("{}", report.line());
         assert_eq!(report.own_allocs, 0, "{}", report.line());
@@ -40,6 +41,7 @@ fn steady_frames_allocate_nothing() {
             // Nothing to write: no region of the staging ring, no wait.
             assert_eq!(report.upload_waits, 0, "{}", report.line());
         }
+        assert_eq!(report.moves > 0, phase == Phase::Churn, "{}", report.line());
     }
 }
 

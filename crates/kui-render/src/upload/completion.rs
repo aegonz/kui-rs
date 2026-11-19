@@ -6,10 +6,11 @@
 //! other window's submission can stand for it. When the last one is done
 //! every earlier one is too: submissions on one queue complete in order for
 //! wgpu's fence. A longer timeout blocks through [`DeviceShared::wait`].
+//! Every poll counts its wait for the lock in the window's [`LockWaits`].
 
 use std::time::Duration;
 
-use crate::device::DeviceShared;
+use crate::device::{DeviceShared, LockWaits};
 use crate::gpu;
 
 /// The window's last submission and how far its frames are known done.
@@ -37,9 +38,19 @@ impl Completion {
         frame <= self.done_through
     }
 
+    /// Every frame at or below this is known complete.
+    pub(crate) const fn done_through(&self) -> u64 {
+        self.done_through
+    }
+
     /// One poll on the last submission with `timeout` (zero: never
     /// blocks). Returns whether every submission so far is complete.
-    pub(crate) fn check(&mut self, shared: &DeviceShared, timeout: Duration) -> bool {
+    pub(crate) fn check(
+        &mut self,
+        shared: &DeviceShared,
+        timeout: Duration,
+        waits: &mut LockWaits,
+    ) -> bool {
         let Some((frame, index)) = &self.last else {
             return true;
         };
@@ -47,7 +58,7 @@ impl Completion {
             return true;
         }
         self.polls += 1;
-        match poll(shared, index, timeout) {
+        match poll(shared, index, timeout, waits) {
             Ok(()) => {
                 self.done_through = *frame;
                 true
@@ -68,12 +79,13 @@ impl Completion {
         frame: u64,
         index: &wgpu::SubmissionIndex,
         timeout: Duration,
+        waits: &mut LockWaits,
     ) -> bool {
         if self.is_done(frame) {
             return true;
         }
         self.polls += 1;
-        match poll(shared, index, timeout) {
+        match poll(shared, index, timeout, waits) {
             Ok(()) => {
                 self.done_through = self.done_through.max(frame);
                 true
@@ -92,14 +104,15 @@ fn poll(
     shared: &DeviceShared,
     index: &wgpu::SubmissionIndex,
     timeout: Duration,
+    waits: &mut LockWaits,
 ) -> Result<(), wgpu::PollError> {
     if timeout.is_zero() {
         let poll = wgpu::PollType::Wait {
             submission_index: Some(index.clone()),
             timeout: Some(Duration::ZERO),
         };
-        gpu::poll(shared, poll).map(drop)
+        gpu::poll(shared, poll, waits).map(drop)
     } else {
-        gpu::wait(shared, index, timeout)
+        gpu::wait(shared, index, timeout, waits)
     }
 }
