@@ -28,11 +28,13 @@ use crate::workload::WorkloadReadings;
 /// 7: `WindowedExtras` carries the primary window's link lateness.
 /// 8: `WindowedExtras` carries the input frames' nine-stage breakdown, the display read back from
 ///    the window at the interval's start and end, the present mode, the presented-time reader's
-///    timed wakes, the display depth's changes, the record buffers' capacity, the planted
-///    delay, if any, the presented frames' exact-time coverage by streak, the share of presented
-///    times off the refresh grid, and each window's size as asked, opened and read back; the stages split
-///    by frame group.
-pub const CANARY_REPORT_VERSION: u32 = 8;
+///    timed wakes, the display depth's changes, the record buffers' capacity and the planted
+///    delay, if any (the second sitting's reports, written before version 7's link lateness).
+/// 9: version 8 with version 7's link lateness, the stages split by frame group, the presented
+///    frames' exact-time coverage by streak, the share of presented times off the refresh grid,
+///    and each window's size as asked, opened and read back; a run whose display reads back
+///    another refresh rate than the declared one is not valid.
+pub const CANARY_REPORT_VERSION: u32 = 9;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -486,6 +488,33 @@ pub struct PresentedReadingCounts {
     pub given_up: u64,
 }
 
+/// How far a read-back refresh rate may sit from the declared one, in mHz:
+/// 59.94 Hz is a 60 Hz display, 119.88 Hz a 120 Hz one.
+pub const DECLARED_REFRESH_TOLERANCE_MILLIHERTZ: u32 = 1_000;
+
+/// The display the window read back at the interval's start runs at the
+/// declared refresh rate (`--refresh-hz`, or `--expect-move-to` once the
+/// window moved): a run on another display would carry the declared
+/// display's name.
+fn validate_declared_refresh(extras: &WindowedExtras) -> Result<()> {
+    let Metric::Measured(reading) = &extras.display.at_start else {
+        return Ok(());
+    };
+    let Some(read) = reading.refresh_millihertz else {
+        return Ok(());
+    };
+    let declared = extras.declared_refresh_hz.saturating_mul(1_000);
+    ensure!(
+        read.abs_diff(declared) <= DECLARED_REFRESH_TOLERANCE_MILLIHERTZ,
+        "{CANARY_REPORT_DOCUMENT}: the window's display {} reads back {} mHz, not the declared \
+         {} Hz",
+        reading.id,
+        read,
+        extras.declared_refresh_hz
+    );
+    Ok(())
+}
+
 /// A display depth inside the range the window counts.
 fn validate_display_depth(depth: &Metric<i64>) -> Result<()> {
     if let Metric::Measured(depth) = depth {
@@ -566,6 +595,7 @@ impl CanaryRunReport {
                 extras.off_grid.validate(CANARY_REPORT_DOCUMENT)?;
                 extras.input_stages.validate(CANARY_REPORT_DOCUMENT)?;
                 extras.display.validate()?;
+                validate_declared_refresh(extras)?;
                 extras.record_capacity.validate()?;
             }
             (Tier::T3, Metric::NotCaptured(_)) => {
@@ -1090,6 +1120,11 @@ mod tests {
     #[test]
     fn link_lateness_is_report_version_7() {
         const { assert!(CANARY_REPORT_VERSION >= 7) };
+    }
+
+    #[test]
+    fn the_frame_group_split_and_the_glass_checks_are_report_version_9() {
+        const { assert!(CANARY_REPORT_VERSION >= 9) };
     }
 
     #[test]

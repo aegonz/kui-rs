@@ -2994,10 +2994,35 @@ mod tests {
         }
     }
 
+    /// A window that reads back another display's refresh rate than the
+    /// one declared fails the run; a 59.94 Hz display is a 60 Hz one.
+    #[test]
+    fn a_run_on_a_display_of_another_refresh_rate_is_refused() {
+        let mut config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let on = |config: &T3Config, millihertz: u32| {
+            let mut display = dell();
+            display.info.current_refresh_millihertz = Some(millihertz);
+            let mut run = outcome(0..=1);
+            run.displays = [Some(display.clone()), Some(display)];
+            report_of(config, &windows, run, &PresentSubmissionMetrics::default())
+        };
+        config.refresh_hz = 120;
+        let error = on(&config, 75_000).expect_err("the 75 Hz display, declared 120");
+        assert!(
+            error.to_string().contains("not the declared 120 Hz"),
+            "{error:#}"
+        );
+        on(&config, 120_000).expect("the declared rate");
+        config.refresh_hz = 60;
+        on(&config, 59_940).expect("59.94 Hz is a 60 Hz display");
+    }
+
     #[test]
     fn a_run_reports_its_input_stages_and_the_reader_s_wakes() {
         let mut config = config(T3Script::LiveTicks);
         config.display = Some(DisplayChoice::Id(2));
+        config.refresh_hz = 165;
         let windows = windows_for(&config).expect("windows");
         let mut run = outcome(0..=u64::MAX);
         run.records = (1..=4).map(answered_frame).collect();
