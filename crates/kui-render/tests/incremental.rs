@@ -415,10 +415,18 @@ fn a_kind_that_does_not_fit_leaves_the_others_drawn() {
     assert_eq!(transient_store.over_budget, 1, "the lines took the region");
     assert_eq!(transient_store.not_drawn, 0);
     assert_eq!((fits_store.over_budget, fits_store.not_drawn), (0, 0));
-    assert_eq!(differing(&dropped, &alone), 0, "the quads draw as they do alone");
+    assert_eq!(
+        differing(&dropped, &alone),
+        0,
+        "the quads draw as they do alone"
+    );
     assert!(dropped.chunks(4).any(|p| p != [0; 4]), "the quads draw");
     // The positive control: with room for the lines, they draw, retained or
     // transient alike.
     assert!(differing(&fits, &alone) > 0, "the lines draw when they fit");
-    assert_eq!(differing(&transient, &fits), 0, "transient lines draw the same");
+    assert_eq!(
+        differing(&transient, &fits),
+        0,
+        "transient lines draw the same"
+    );
 }
