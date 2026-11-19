@@ -19,16 +19,16 @@
 //! - per frame, on the render thread: a second submit (the copy onto the
 //!   drawable, apart from the scene's draw, because `WindowRenderer`
 //!   submits its own command buffer) and the full-drawable copy on the
-//!   GPU; the device's maintain lock in each of the two submits; the tick
-//!   mailbox's lock, and the pointer mailbox's when a move is waiting (an
-//!   atomic flag says so; no lock to look); about nine clock reads; the
-//!   counting allocator's thread-local count on every allocation and two
-//!   reads of it; one push into a pre-reserved record vector; with
-//!   `--lead-ms`, a sleep and a spin of up to 1 ms before the start. The
-//!   whole scene is redrawn every frame: the renderer has no partial path
-//!   yet.
-//! - per wake: one drain of the presented ring, which samples the host
-//!   clock again once a second.
+//!   GPU; the device's maintain lock in each of the two submits; the
+//!   pointer mailbox's lock when a move is waiting (an atomic flag says so;
+//!   no lock to look); five clock reads; the counting allocator's
+//!   thread-local count on every allocation and two reads of it; one push
+//!   into a pre-reserved record vector; with `--lead-ms`, a sleep and a
+//!   spin of up to 1 ms before the start. The whole scene is redrawn every
+//!   frame: the renderer has no partial path yet.
+//! - per wake: two clock reads; the tick mailbox's lock only when a new
+//!   tick has arrived (an atomic sequence number says so); one drain of the
+//!   presented ring, which samples the host clock again once a second.
 //! - per link start or stop (the idle rule; at 50 ms bars, one of each per
 //!   frame): a job posted to the link's run loop, which allocates, locks
 //!   and wakes it, outside the frame's allocation count; the summary counts
@@ -89,10 +89,11 @@ const OCCLUDED_POLL: Duration = Duration::from_micros(500);
 /// The module doc's cost list, for the summary file.
 const LOOP_COSTS: &str = "per frame (render thread): two submits (the scene's draw, then the \
     copy onto the drawable), each taking the device's maintain lock; one full-drawable texture \
-    copy; the tick mailbox's lock, and the pointer mailbox's when a move waits; about nine clock \
-    reads; the counting allocator's per-thread count; one push into a pre-reserved vector; with \
-    --lead-ms a sleep and up to 1 ms of spin; the whole scene redrawn. Per wake: one drain of the \
-    presented ring (the host clock sampled again once a second). Per link start or stop: a job \
+    copy; the pointer mailbox's lock when a move waits; five clock reads; the counting \
+    allocator's per-thread count; one push into a pre-reserved vector; with --lead-ms a sleep and \
+    up to 1 ms of spin; the whole scene redrawn. Per wake: two clock reads; the tick mailbox's \
+    lock only when a new tick arrived; one drain of the presented ring (the host clock sampled \
+    again once a second). Per link start or stop: a job \
     posted to the link's run loop (an allocation, a lock, a wake), outside the frame's allocation \
     count; see link_starts. Per pointer move (main thread): the event-clock stamp, one lock, one \
     unpark. Per tick (link thread): one lock, one unpark. The first frame alone polls the acquire \
@@ -127,6 +128,9 @@ struct Bridge {
     /// without it.
     pointer_pending: AtomicBool,
     tick: Mutex<TickMail>,
+    /// The tick mailbox's newest `seq`; written under its lock, read
+    /// without it.
+    tick_seq: AtomicU64,
     resized: Mutex<Option<(PhysicalSize<u32>, f64)>>,
     /// The resize mailbox holds a size; written under its lock.
     resize_pending: AtomicBool,
@@ -159,6 +163,7 @@ impl LinkSink for LinkWake {
             mail.vsync_ns = stamp_ns(tick.timestamp);
             mail.next_ns = stamp_ns(tick.target);
             mail.period_ns = u64::try_from(tick.native_period.as_nanos()).unwrap_or(0);
+            self.0.tick_seq.store(mail.seq, Ordering::Release);
         }
         self.0.wake();
     }
@@ -183,8 +188,9 @@ struct Meta {
     /// Read back from the layer after the configure.
     layer: LayerReadback,
     /// The surface is the window server's backing size: the layer's bounds
-    /// times its scale, and its drawable size. A run whose surface differs
-    /// fails.
+    /// times its scale (and its drawable size, which wgpu-hal sets from the
+    /// configure, so only the bounds can differ). A run whose surface
+    /// differs fails; `None` (no layer to read) warns and runs.
     surface_matches_backing: Option<bool>,
     screen_locked: Option<bool>,
     gpu_util_before_pct: Option<u32>,
@@ -295,7 +301,8 @@ pub fn main() -> ExitCode {
 #[derive(Debug)]
 struct Done;
 
-/// Sends [`Done`] when dropped.
+/// Sends [`Done`] when dropped. A panic reaches it only where panics
+/// unwind (dev and test builds); the release profile aborts instead.
 struct DoneOnDrop(EventLoopProxy<Done>);
 
 impl Drop for DoneOnDrop {
@@ -398,6 +405,12 @@ impl App {
         surface.configure(self.shared.device(), &config);
         let layer = layer_readback(&surface);
         let surface_px = (config.width, config.height);
+        if layer.backing_px.is_none() {
+            eprintln!(
+                "kui-first-light: warning: no Metal layer to read back; the surface's match to \
+                 the backing size is unchecked"
+            );
+        }
         self.startup.surface_ready_ns = stamp_ns(Instant::now());
         let meta = Meta {
             layer,
@@ -442,8 +455,9 @@ impl App {
             thread::Builder::new()
                 .name("kui-first-light-render".to_owned())
                 .spawn(move || {
-                    // Dropped on return or while a panic unwinds, so the
-                    // main thread always joins this thread and exits.
+                    // Dropped on return or while a panic unwinds (a dev
+                    // build; release aborts), so the main thread joins
+                    // this thread and exits.
                     let _done = done;
                     run.run(present_on_show.then_some(drawn_tx))
                 })
@@ -699,10 +713,10 @@ impl Run {
             let woke = Instant::now();
             self.drain();
             self.take_resize();
-            let tick = *locked(&bridge.tick);
             let wanted =
                 self.bars.due(stamp_ns(woke)) || bridge.pointer_pending.load(Ordering::Acquire);
-            if tick.seq != self.tick.seq {
+            if bridge.tick_seq.load(Ordering::Acquire) != self.tick.seq {
+                let tick = *locked(&bridge.tick);
                 self.tick = tick;
                 if wanted {
                     idle_ticks = 0;

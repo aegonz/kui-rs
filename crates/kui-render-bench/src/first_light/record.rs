@@ -253,15 +253,11 @@ pub fn stretch_mask(presented: &[&FrameRecord]) -> (Vec<bool>, u64) {
 /// As [`stretch_mask`], judged by call-to-glass.
 ///
 /// A frame is slow when its call-to-glass is at least
-/// [`GLASS_STRETCH_PERIODS`] of its refresh periods above the run's normal,
-/// the 10th percentile of every presented frame's call-to-glass.
+/// [`GLASS_STRETCH_PERIODS`] of its refresh periods above the run's normal
+/// ([`glass_normal_ns`]). The normal is the run's own, so a run slow from
+/// start to end has no glass stretch: compare runs by their normal first.
 pub fn glass_stretch_mask(presented: &[&FrameRecord]) -> (Vec<bool>, u64) {
-    let mut spans: Vec<f64> = presented
-        .iter()
-        .filter_map(|f| call_to_glass_ns(f))
-        .map(|ns| ns as f64)
-        .collect();
-    let Some(normal) = percentile(&mut spans, 0.10) else {
+    let Some(normal) = glass_normal_ns(presented) else {
         return (vec![false; presented.len()], 0);
     };
     run_mask(presented, |frame| {
@@ -306,6 +302,17 @@ pub fn join_presented(
         .rev()
         .find(|f| f.drawable_id == Some(drawable_id) && f.glass == Glass::NotArrived);
     waiting.map(|frame| frame.land(presented_ns)).is_some()
+}
+
+/// A run's normal call-to-glass, ns: the 10th percentile over its
+/// presented frames.
+pub fn glass_normal_ns(presented: &[&FrameRecord]) -> Option<f64> {
+    let mut spans: Vec<f64> = presented
+        .iter()
+        .filter_map(|f| call_to_glass_ns(f))
+        .map(|ns| ns as f64)
+        .collect();
+    percentile(&mut spans, 0.10)
 }
 
 fn call_to_glass_ns(frame: &FrameRecord) -> Option<i128> {
@@ -436,6 +443,9 @@ pub struct Summary {
     pub stretches: u64,
     pub stretch_frames: u64,
     pub stretch_pct: Option<f64>,
+    /// The normal call-to-glass the glass stretches are judged from
+    /// ([`glass_normal_ns`]), in ms; compare it between runs first.
+    pub glass_normal_ms: Option<f64>,
     /// [`glass_stretch_mask`]'s runs, frames and share.
     pub glass_stretches: u64,
     pub glass_stretch_frames: u64,
@@ -516,9 +526,12 @@ impl Summary {
             start_to_present_call_ms: Dist::of(presented.iter().filter_map(|f| {
                 Some(i128::from(f.present_called_ns?) - i128::from(f.produce_start_ns))
             })),
+            // After the opening: the first frame's wait includes the wait
+            // for a visible window.
             render_to_acquired_ms: Dist::of(
                 presented
                     .iter()
+                    .skip(OPENING_FRAMES)
                     .filter_map(|f| Some(i128::from(f.acquired_ns?) - i128::from(f.rendered_ns?))),
             ),
             presented_phase_ms: presented_phase(&presented),
@@ -532,6 +545,7 @@ impl Summary {
             stretches,
             stretch_frames,
             stretch_pct: share(stretch_frames),
+            glass_normal_ms: glass_normal_ns(&presented).map(|ns| ns / 1e6),
             glass_stretches,
             glass_stretch_frames,
             glass_stretch_pct: share(glass_stretch_frames),
@@ -552,8 +566,8 @@ impl Summary {
         let d = |d: &Dist| format!("{}/{}/{}", ms(d.p50), ms(d.p95), ms(d.p99));
         format!(
             "presented {} ({:.1}/s), exact {} %, call p50/p95/p99 {}, glass {}, glass stretch-free {}, \
-             missed {} ({:.1}/min), stretches {} ({} % of frames), glass stretches {} ({} %), \
-             phase {} ms, isolated {} (exact {}), \
+             missed {} ({:.1}/min), stretches {} ({} % of frames), glass normal {} ms, \
+             glass stretches {} ({} %), phase {} ms, isolated {} (exact {}), \
              steady own allocs {}",
             self.presented,
             self.presented_per_s,
@@ -565,6 +579,7 @@ impl Summary {
             self.missed_refreshes_per_min,
             self.stretches,
             ms(self.stretch_pct),
+            ms(self.glass_normal_ms),
             self.glass_stretches,
             ms(self.glass_stretch_pct),
             ms(self.presented_phase_ms),
