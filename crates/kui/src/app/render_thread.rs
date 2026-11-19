@@ -691,6 +691,37 @@ fn submitted_render_cost(
     })
 }
 
+/// Wait, once, for a held first present to end (`held`, cleared here):
+/// `true` once the window is shown and a frame is pending to present, or
+/// when nothing is held; `false` when it closed first. Then the pending
+/// frame ends here, with no drawable and no retry for a task going away.
+fn wait_until_shown(
+    held: &mut bool,
+    mailbox: &FrameMailbox,
+    presenter: &mut impl PresentFrame,
+    metrics: &crate::metrics::MetricsCollector,
+    timings: &RenderTimings,
+) -> bool {
+    if !std::mem::take(held) {
+        return true;
+    }
+    let shown = match mailbox.wait_until_shown() {
+        HoldEnd::Shown => true,
+        HoldEnd::Stale(stale) => {
+            // The frame built before the window task stopped waiting:
+            // configure the surface from its riders, then present the frame
+            // the report itself produces.
+            presenter.apply_surface_riders(mailbox.take_surface_riders());
+            mailbox.wait_past_stale(stale)
+        }
+        HoldEnd::Shutdown => false,
+    };
+    if !shown {
+        retire_unshown(mailbox, metrics, timings);
+    }
+    shown
+}
+
 /// End a window's pending first frame without presenting it: the window
 /// closed before it was shown. Its publication is terminal, as a skip's is.
 fn retire_unshown(
@@ -743,7 +774,7 @@ fn render_loop_with_clock(
     // system reports the window visible: wgpu refuses a drawable before
     // that. Read once; after the first wait the flag stays clear, so a later
     // frame pays one branch on this local.
-    let mut first_present_held = !mailbox.is_shown();
+    let mut held = !mailbox.is_shown();
     // V1-D12 (MR-05), A9: wait for a publication, apply its surface riders,
     // take the newest publication, check its composite, and acquire a
     // drawable only if the composite changes the screen; then take again.
@@ -760,27 +791,10 @@ fn render_loop_with_clock(
     // Readings are read after each commit, never between the wake and the
     // present, and on the one timed wake `PresentedTimes` asks for.
     while readings.next_publication(mailbox, timings, wake, &mut presenter) {
-        if first_present_held {
-            // Nothing is taken while the window waits, so a newer
-            // publication replaces this one and the newest is presented.
-            first_present_held = false;
-            let shown = match mailbox.wait_until_shown() {
-                HoldEnd::Shown => true,
-                HoldEnd::Stale(stale) => {
-                    // The frame built before the window task stopped
-                    // waiting: configure the surface from its riders, then
-                    // present the frame the report itself produces.
-                    presenter.apply_surface_riders(mailbox.take_surface_riders());
-                    mailbox.wait_past_stale(stale)
-                }
-                HoldEnd::Shutdown => false,
-            };
-            if !shown {
-                // Closed before it was shown: the pending frame ends here,
-                // with no drawable and no retry for a task going away.
-                retire_unshown(mailbox, metrics, timings);
-                break;
-            }
+        // Nothing is taken while a new window waits to be shown, so a newer
+        // publication replaces this one and the newest is presented.
+        if !wait_until_shown(&mut held, mailbox, &mut presenter, metrics, timings) {
+            break;
         }
         #[cfg(feature = "metrics")]
         let render_thread_started_at = clock.now();
