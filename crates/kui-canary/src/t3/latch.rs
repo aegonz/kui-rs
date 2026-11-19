@@ -78,9 +78,10 @@ pub struct LatchTerms {
     pub latch_gpu_ns: Metric<Distribution>,
     /// u + r + g, for the frames the latch joined.
     pub latch_sample_ns: Metric<Distribution>,
-    /// Presented records with no `latch_ui_ns`, the run's last presented
-    /// frame left out (its u travels with a frame the run never
-    /// publishes): frames `latch_sample_ns` cannot hold.
+    /// Presented records with no `latch_ui_ns`, the interval's last
+    /// presented frame left out (its u arrives with the next frame's
+    /// commit, after the interval's last read): frames `latch_sample_ns`
+    /// cannot hold.
     pub presented_without_latch_ui: u64,
     /// The estimator's p95 of u + r + g a slot's latch point was computed
     /// from.
@@ -387,8 +388,6 @@ impl LatchSection {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use kui_frame::LatchPoint;
     use kui_frame::timings::FrameOutcome;
 
@@ -400,7 +399,8 @@ mod tests {
     /// the cost less the present call, 30 µs on the stamps, 31 µs on the
     /// GPU clock.
     fn joined(frame_id: u64) -> FrameTimings {
-        let base = Instant::now();
+        // After the timing epoch, whichever test sets it first.
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let mut record = FrameTimings::new(frame_id);
         record.outcome = FrameOutcome::Submitted;
         record.native_period_ns = PERIOD;
@@ -495,7 +495,7 @@ mod tests {
 
     #[test]
     fn presented_frames_the_latch_never_joined_are_counted_whole_and_at_steady() {
-        let base = Instant::now();
+        let base = kui_frame::timings::timing_epoch() + Duration::from_secs(1);
         let unjoined = |frame_id: u64, started_ms: u64| {
             let mut record = joined(frame_id);
             record.latch_gpu_ns = None;
@@ -587,8 +587,8 @@ mod tests {
         assert_eq!(
             line,
             "latch joins lapped 0, abandoned 2 (2 after 1000 ms), presented unjoined 0 (0 \
-             after), presented without u 0; gpu_cost - latch_gpu - present call over 1 frames (0 capped, 0 fixed): min \
-             1000 p50 1000 p99 1000 max 1000 ns"
+             after), presented without u 0; gpu_cost - latch_gpu - present call over 1 frames \
+             (0 capped, 0 fixed): min 1000 p50 1000 p99 1000 max 1000 ns"
         );
     }
 
@@ -596,23 +596,26 @@ mod tests {
     /// last presented frame and unpresented records left out.
     #[test]
     fn presented_records_without_a_latch_u_are_counted_but_the_last() {
-        let mut lost = joined(2);
-        lost.latch_ui_ns = None;
-        let mut displaced = FrameTimings::new(3);
+        let without_u = |frame_id: u64| {
+            let mut record = joined(frame_id);
+            record.latch_ui_ns = None;
+            record
+        };
+        let mut displaced = FrameTimings::new(6);
         displaced.outcome = FrameOutcome::Overwritten;
-        let mut last = joined(4);
-        last.latch_ui_ns = None;
-        let section = LatchSection::from_records(
-            &[joined(1), lost, displaced, last],
-            LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
-            None,
-        );
+        let joins = || LatchJoins::between(JoinTotals::default(), None, JoinTotals::default());
+        // The last presented frame is 4, not the displaced 6.
+        let records = [joined(1), joined(2), without_u(3), without_u(4), displaced];
+        let section = LatchSection::from_records(&records, joins(), None);
         assert_eq!(section.terms.presented_without_latch_ui, 1);
         let Metric::Measured(sample) = section.terms.latch_sample_ns else {
             panic!("measured");
         };
-        assert_eq!(sample.samples, 1);
+        assert_eq!(sample.samples, 2);
         assert!(section.summary().contains("presented without u 1;"));
+        // A lost u before a last frame that has its own is still counted.
+        let lost_first = LatchSection::from_records(&[without_u(2), joined(4)], joins(), None);
+        assert_eq!(lost_first.terms.presented_without_latch_ui, 1);
     }
 
     #[test]
