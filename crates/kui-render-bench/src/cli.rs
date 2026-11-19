@@ -50,7 +50,8 @@ enum Command {
         args: Vec<String>,
     },
     /// The store's churn run: one grid's churn phase for minutes, sampled
-    /// (`--size=1k|145k`, `--seconds=N`, `--every=N`).
+    /// (`--size=1k|145k`, `--seconds=N`, `--every=N`; `--sizes=mixed` for
+    /// segments of 1 to 130 quads on the 1k grid).
     Churn {
         /// Passed to the churn run.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
