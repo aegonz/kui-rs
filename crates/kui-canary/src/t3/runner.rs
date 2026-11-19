@@ -32,11 +32,13 @@ use super::display::{ActiveDisplay, DisplayBounds, DisplayChoice, place_on_displ
 use super::frames::FrameLog;
 use super::gaps::{PresentLog, count_parks};
 use super::glass::{OffGrid, PresentedCoverage};
+use super::latch::{JoinTotals, LATCH_STEADY_AFTER, LatchJoins, LatchSection};
 use super::load::{LoadedHost, default_threads};
 use super::plant::{Plant, PlantedStage};
 use super::pointer::{GridSweep, PointerSweep, pace_until};
 use super::resize::{RESIZE_INTERVAL, resize_size_at};
 use super::stages::InputStageSection;
+use super::startup::StartupSection;
 use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
@@ -229,6 +231,10 @@ struct DriverOutcome {
     window_sizes: Vec<Option<[u32; 2]>>,
     /// The record buffers' room at the interval's start and end.
     record_capacity: RecordCapacity,
+    /// The primary window's late-latch join losses over the interval.
+    latch_joins: LatchJoins,
+    /// The primary window's show, visible report and first frame.
+    startup: StartupSection,
 }
 
 /// Open the script's window(s), measure, close them and report.
@@ -748,6 +754,7 @@ fn measure(
     let primary_timings = wait_for_timings(primary_id)?;
     let secondary_timings = secondary_id.map(wait_for_timings).transpose()?;
     thread::sleep(WARMUP);
+    let startup = read_startup(&primary_timings);
     // kui-canary always enables kui's `testing` feature, so a missing
     // injector means the window already closed.
     let injector = window_injector(primary_id).context(
@@ -777,10 +784,8 @@ fn measure(
     let reserved_for_hz = reserve_hz(display_at_start.as_ref(), inputs.config.refresh_hz);
     let (present_baseline, baseline_metrics) = aligned_baseline();
     let mut sampler = MetricsSampler::starting_at(baseline_metrics);
-    let presented_at_start = primary_timings.presented_counters();
-    let lateness_at_start = primary_timings.link_lateness();
-    let timed_wakes_at_start = primary_timings.presented_timed_wakes();
-    let depth_changes_at_start = primary_timings.display_depth_changes();
+    let at_start = CountsAtStart::read(&primary_timings);
+    let mut joins_at_steady = None;
     let started = Instant::now();
     let readers = start_readers(
         inputs.config.duration,
@@ -811,6 +816,9 @@ fn measure(
                 active.poll();
             }
             log.poll(&primary_timings);
+            if joins_at_steady.is_none() && started.elapsed() >= LATCH_STEADY_AFTER {
+                joins_at_steady = Some(join_totals(&primary_timings));
+            }
             sampler.poll()?;
             Ok(log.occluded_for(OCCLUSION_LIMIT)
                 || primary_timings.occluded_for(Instant::now(), OCCLUSION_LIMIT))
@@ -833,15 +841,7 @@ fn measure(
     };
     let secondary = secondary.map(|(section, _)| section);
     let display_depth = primary_timings.display_depth();
-    let presented_readings =
-        presented_since(presented_at_start, primary_timings.presented_counters());
-    let link_lateness = primary_timings.link_lateness().since(&lateness_at_start);
-    let presented_timed_wakes = primary_timings
-        .presented_timed_wakes()
-        .saturating_sub(timed_wakes_at_start);
-    let display_depth_changes = primary_timings
-        .display_depth_changes()
-        .saturating_sub(depth_changes_at_start);
+    let over = at_start.over_interval(&primary_timings, joins_at_steady);
     let present_mode = primary_timings.present_mode();
     let link_period = primary_timings.link_period();
     let display_at_end = read_display(controller, primary_id);
@@ -858,17 +858,86 @@ fn measure(
         interval_ns: stamp_ns(started)..=stamp_ns(ended),
         loaded_threads,
         display_depth,
-        presented_readings,
-        link_lateness,
+        presented_readings: over.presented_readings,
+        link_lateness: over.link_lateness,
         records,
-        presented_timed_wakes,
-        display_depth_changes,
+        presented_timed_wakes: over.presented_timed_wakes,
+        display_depth_changes: over.display_depth_changes,
         present_mode,
         link_period,
         displays: [display_at_start, display_at_end?],
         window_sizes,
         record_capacity,
+        latch_joins: over.latch_joins,
+        startup,
     })
+}
+
+/// The window's running counters at the interval's start.
+struct CountsAtStart {
+    presented: PresentedCounters,
+    lateness: kui_frame::LinkLateness,
+    timed_wakes: u64,
+    depth_changes: u64,
+    joins: JoinTotals,
+}
+
+/// Those counters over the interval.
+struct CountsOver {
+    presented_readings: PresentedReadingCounts,
+    link_lateness: kui_frame::LinkLateness,
+    presented_timed_wakes: u64,
+    display_depth_changes: u64,
+    latch_joins: LatchJoins,
+}
+
+impl CountsAtStart {
+    fn read(timings: &WindowTimings) -> Self {
+        Self {
+            presented: timings.presented_counters(),
+            lateness: timings.link_lateness(),
+            timed_wakes: timings.presented_timed_wakes(),
+            depth_changes: timings.display_depth_changes(),
+            joins: join_totals(timings),
+        }
+    }
+
+    /// From the start to now, the joins also from `steady` on.
+    fn over_interval(self, timings: &WindowTimings, steady: Option<JoinTotals>) -> CountsOver {
+        CountsOver {
+            presented_readings: presented_since(self.presented, timings.presented_counters()),
+            link_lateness: timings.link_lateness().since(&self.lateness),
+            presented_timed_wakes: timings
+                .presented_timed_wakes()
+                .saturating_sub(self.timed_wakes),
+            display_depth_changes: timings
+                .display_depth_changes()
+                .saturating_sub(self.depth_changes),
+            latch_joins: LatchJoins::between(self.joins, steady, join_totals(timings)),
+        }
+    }
+}
+
+/// The late latch's join totals as the window last published them.
+fn join_totals(timings: &WindowTimings) -> JoinTotals {
+    JoinTotals {
+        lapped: timings.latch_joins_lapped(),
+        abandoned: timings.latch_joins_abandoned(),
+    }
+}
+
+/// The window's show and visible stamps and its first presented frame,
+/// read from its ring before the interval (the copy allocates, outside it).
+fn read_startup(timings: &WindowTimings) -> StartupSection {
+    let ring = timings.ring();
+    let mut records = Vec::with_capacity(ring.capacity());
+    let read = ring.read_since(0, 0, &mut records);
+    StartupSection::new(
+        timings.shown_at().map(stamp_ns),
+        timings.visible_at().map(stamp_ns),
+        &records,
+        read.dropped > 0,
+    )
 }
 
 /// The interval's link lateness as the report carries it.
@@ -1641,6 +1710,8 @@ fn build_report(
         plant: config.plant,
         presented_coverage: PresentedCoverage::from_records(&outcome.records),
         off_grid: OffGrid::from_records(&outcome.records),
+        latch: LatchSection::from_records(&outcome.records, outcome.latch_joins),
+        startup: outcome.startup,
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
     let scene_readings = windows.primary.readings();
@@ -2606,6 +2677,8 @@ mod tests {
                 primary: [1_024, 1_024],
                 secondary: None,
             },
+            latch_joins: LatchJoins::between(JoinTotals::default(), None, JoinTotals::default()),
+            startup: StartupSection::new(None, None, &[], false),
         }
     }
 
@@ -2699,6 +2772,64 @@ mod tests {
         )
         .expect_err("a streak with no exact times");
         assert!(error.to_string().contains("in a streak"), "{error:#}");
+    }
+
+    /// The window's join totals, its show and visible stamps and its first
+    /// presented record reach the report's latch and startup sections.
+    #[test]
+    fn a_run_reports_its_latch_and_its_first_frame() {
+        use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings};
+
+        let hub = WindowTimings::new(WindowSessionId::next(), Duration::from_millis(8), 4);
+        let shown = Instant::now();
+        hub.note_shown(shown);
+        hub.note_visible(shown + Duration::from_millis(20));
+        let mut first = FrameTimings::new(1);
+        first.outcome = FrameOutcome::Submitted;
+        first.set_stamp(FrameStage::PresentCalled, shown + Duration::from_millis(25));
+        hub.ring().commit(first);
+        hub.set_latch_join_losses(1, 7);
+        let startup = read_startup(&hub);
+        assert_eq!(startup.first_frame.map(|frame| frame.frame_id), Some(1));
+        assert_eq!(startup.shown_to_visible_ns, Some(20_000_000));
+        assert_eq!(startup.visible_to_first_present_call_ns, Some(5_000_000));
+        let start = join_totals(&hub);
+        assert_eq!((start.lapped, start.abandoned), (1, 7));
+        // Five more records wrap the ring of four: its oldest is not the
+        // window's first frame any more.
+        for frame_id in 2..=6 {
+            hub.ring().commit(FrameTimings::new(frame_id));
+        }
+        let wrapped = read_startup(&hub);
+        assert!(wrapped.ring_wrapped);
+        assert_eq!(wrapped.first_frame, None);
+
+        let config = config(T3Script::LiveTicks);
+        let windows = windows_for(&config).expect("windows");
+        let mut run = outcome(0..=u64::MAX);
+        hub.set_latch_join_losses(1, 9);
+        let steady = join_totals(&hub);
+        hub.set_latch_join_losses(1, 10);
+        run.latch_joins = LatchJoins::between(start, Some(steady), join_totals(&hub));
+        run.startup = startup;
+        let mut joined = FrameTimings::new(9);
+        joined.render_cost_ns = Some(1_000_000);
+        run.records = vec![joined];
+        let report = report_of(&config, &windows, run, &PresentSubmissionMetrics::default())
+            .expect("report");
+        let Metric::Measured(extras) = &report.windowed else {
+            panic!("a T3 report carries its windowed extras");
+        };
+        assert_eq!(
+            (
+                extras.latch.joins.lapped,
+                extras.latch.joins.abandoned,
+                extras.latch.joins.abandoned_at_steady
+            ),
+            (0, 3, Some(1))
+        );
+        assert!(extras.latch.terms.render_cost_ns.is_measured());
+        assert_eq!(extras.startup, startup);
     }
 
     #[test]
