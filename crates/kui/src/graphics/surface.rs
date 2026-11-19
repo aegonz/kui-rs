@@ -1188,9 +1188,8 @@ impl WindowSurface {
         true
     }
 
-    /// Current configured present mode. Exposed for diagnostics and so the
-    /// `WindowTask` can decide whether a `reconfigure_present_mode` call
-    /// would be a no-op.
+    /// Current configured present mode. Exposed for diagnostics and the
+    /// render thread's readings.
     #[inline]
     #[must_use]
     pub const fn present_mode(&self) -> PresentMode {

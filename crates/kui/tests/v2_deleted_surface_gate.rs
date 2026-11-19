@@ -545,6 +545,11 @@ const DELETED: &[(&str, &str)] = &[
         "reread_display_caps",
         "F-65: no variable-rate check to track",
     ),
+    ("send_display_caps", "F-65: no variable-rate check to track"),
+    (
+        "watch_full_screen_exit",
+        "F-65: the host no longer re-reads full screen at about_to_wait",
+    ),
     (
         "poll_full_screen_exit",
         "F-65: the host no longer re-reads full screen at about_to_wait",

@@ -59,9 +59,8 @@ pub(crate) struct WindowEntry {
     /// AccessKit platform adapter for this window.
     pub accessibility_adapter: AccessKitWinitAdapter,
 
-    /// The display this window was last read on (S-05): it debounces the
-    /// `kui::display` log line, and the present-mode predicate and the
-    /// period seed (S-06) read it.
+    /// The display this window was last read on: it debounces the
+    /// `kui::display` log line, and the period seed (S-06) reads it.
     pub last_display_info: RefCell<Option<DisplayInfo>>,
 
     /// The frame interval the window task last got from the host: the one

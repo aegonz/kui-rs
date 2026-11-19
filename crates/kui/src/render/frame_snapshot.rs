@@ -90,8 +90,9 @@ pub struct FrameSnapshot {
     /// thread's resize path wins and subsumes the forced damage.
     pub force_full_damage: Option<FullDamageReason>,
     /// Present-mode change to apply on the render thread before this frame,
-    /// if any (a window crossing onto a monitor with different VRR /
-    /// ProMotion capabilities). `None` leaves the surface's mode unchanged.
+    /// if any. Nothing in the product sets it since F-65 (the present mode
+    /// no longer depends on the display); tests do. `None` leaves the
+    /// surface's mode unchanged.
     pub present_mode: Option<PresentMode>,
     /// The render-stage budget r(T) of the display's native period
     /// (`FrameInfo::native_period`, not the link's cadence), which bounds
