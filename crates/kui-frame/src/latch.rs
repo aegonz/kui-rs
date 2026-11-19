@@ -187,7 +187,7 @@ impl StageCostEstimator {
     /// Report `seed` until [`MIN_STAGE_COST_SAMPLES`] samples exist, and
     /// keep the samples. The scheduler calls it when m changes: the
     /// samples are measured costs, which m does not change.
-    pub const fn set_seed(&mut self, seed: Duration) {
+    pub const fn reseed(&mut self, seed: Duration) {
         self.seed = seed;
         if self.len < MIN_STAGE_COST_SAMPLES {
             self.p95 = seed;

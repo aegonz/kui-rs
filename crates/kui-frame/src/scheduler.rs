@@ -547,7 +547,7 @@ impl FrameScheduler {
         }
         self.config.latch_reserve = m;
         self.budgets = StageBudgets::for_period(self.config.period, m);
-        self.costs.set_seed(self.budgets.serial());
+        self.costs.reseed(self.budgets.serial());
     }
 
     /// Decide what to do at `now`, the host's one clock sample for this
