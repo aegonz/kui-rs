@@ -44,7 +44,7 @@ use std::time::Duration;
 /// Sentinels kept in flight at most. A GPU that falls this far behind gets
 /// no new sentinel until one completes, and one poll reads at most this
 /// many frames' costs.
-pub(crate) const IN_FLIGHT: usize = 4;
+pub const IN_FLIGHT: usize = 4;
 
 /// Polls without a new sample after which the last one is no longer
 /// fresh (an estimate; see the carry-over plan's open questions).
@@ -76,18 +76,18 @@ pub enum GpuCostSample {
 /// One frame's measured GPU cost, from its submit's return to its
 /// sentinel's end, tagged with the frame's id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FrameGpuCost {
+pub struct FrameGpuCost {
     /// The frame the sentinel followed.
-    pub(crate) frame_id: u64,
+    pub frame_id: u64,
     /// Its submit's return to its sentinel's `GPUEndTime`.
-    pub(crate) cost: Duration,
+    pub cost: Duration,
 }
 
 /// The frames whose sentinels one poll found completed, oldest first: at
 /// most [`IN_FLIGHT`], held inline so a poll allocates nothing.
 #[cfg(any(test, feature = "metrics"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GpuCompletions {
+pub struct GpuCompletions {
     len: u8,
     /// Frames whose GPU cost this poll or present lost: no sentinel (the
     /// ring was full, or Metal gave none), or a sentinel that errored or
@@ -107,7 +107,7 @@ impl Default for GpuCompletions {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl GpuCompletions {
     /// No completed frame.
-    pub(crate) const EMPTY: Self = Self {
+    pub const EMPTY: Self = Self {
         len: 0,
         lost: 0,
         costs: [FrameGpuCost {
@@ -118,7 +118,7 @@ impl GpuCompletions {
 
     /// Append one frame's cost. A ring never holds more than
     /// [`IN_FLIGHT`] sentinels, so a full list drops the cost.
-    pub(crate) fn push(&mut self, cost: FrameGpuCost) {
+    pub fn push(&mut self, cost: FrameGpuCost) {
         if let Some(slot) = self.costs.get_mut(usize::from(self.len)) {
             *slot = cost;
             self.len += 1;
@@ -126,18 +126,20 @@ impl GpuCompletions {
     }
 
     /// Count one frame whose GPU cost will never arrive.
-    pub(crate) const fn note_lost(&mut self) {
+    pub const fn note_lost(&mut self) {
         self.lost = self.lost.saturating_add(1);
     }
 
     /// Frames whose GPU cost will never arrive.
-    pub(crate) const fn lost(&self) -> u8 {
+    #[inline]
+    pub const fn lost(&self) -> u8 {
         self.lost
     }
 
     /// The completed frames' costs, oldest first.
     #[cfg_attr(not(any(test, feature = "metrics")), allow(dead_code))]
-    pub(crate) fn as_slice(&self) -> &[FrameGpuCost] {
+    #[inline]
+    pub fn as_slice(&self) -> &[FrameGpuCost] {
         &self.costs[..usize::from(self.len)]
     }
 
@@ -161,7 +163,7 @@ impl SampleAge {
     /// Record one poll, with the cost it read if a sentinel completed.
     /// `waiting` says whether a sentinel was still in flight after it.
     /// Returns what to report.
-    pub(crate) fn observe(&mut self, sample: Option<Duration>, waiting: bool) -> GpuCostSample {
+    pub fn observe(&mut self, sample: Option<Duration>, waiting: bool) -> GpuCostSample {
         match sample {
             Some(cost) => {
                 self.last = Some(cost);
@@ -174,7 +176,7 @@ impl SampleAge {
 
     /// The newest cost while fresh. After [`STALE_AFTER_FRAMES`] polls
     /// without a sample: stale if a sentinel is waiting, else unmeasured.
-    pub(crate) const fn current(&self, waiting: bool) -> GpuCostSample {
+    pub const fn current(&self, waiting: bool) -> GpuCostSample {
         match self.last {
             Some(cost) if self.polls < STALE_AFTER_FRAMES => GpuCostSample::Fresh(cost),
             _ if self.polls >= STALE_AFTER_FRAMES && waiting => GpuCostSample::Stale,
@@ -184,7 +186,7 @@ impl SampleAge {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use metal::GpuCompletion;
+pub use metal::GpuCompletion;
 
 #[cfg(target_os = "macos")]
 mod metal {
@@ -211,7 +213,7 @@ mod metal {
     }
 
     /// One surface's sentinel ring.
-    pub(crate) struct GpuCompletion {
+    pub struct GpuCompletion {
         /// wgpu's raw Metal queue, retained once; `None` when the queue is
         /// not Metal, and then the ring commits nothing.
         queue: Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
@@ -250,7 +252,7 @@ mod metal {
 
     impl GpuCompletion {
         /// An empty ring on `queue`; its one allocation happens here.
-        pub(crate) fn new(queue: &wgpu::Queue) -> Self {
+        pub fn new(queue: &wgpu::Queue) -> Self {
             // SAFETY: `as_hal` asks that the raw queue is not destroyed. The
             // ring only retains it (one more reference, independent of the
             // guard), never destroys it, and only creates and commits empty
@@ -272,7 +274,8 @@ mod metal {
         }
 
         /// The host time now (ns). Read right after a frame's submit returns.
-        pub(crate) fn submit_returned() -> u64 {
+        #[inline]
+        pub fn submit_returned() -> u64 {
             host_now_ns()
         }
 
@@ -281,11 +284,7 @@ mod metal {
         /// of the GPU's time ([`GpuCostSample`]); [`Self::completed`] names
         /// the frames the read found. A present with no frame id still
         /// measures the GPU's time and names no frame.
-        pub(crate) fn after_present(
-            &mut self,
-            frame_id: Option<u64>,
-            submitted_ns: u64,
-        ) -> GpuCostSample {
+        pub fn after_present(&mut self, frame_id: Option<u64>, submitted_ns: u64) -> GpuCostSample {
             self.poll();
             // Read before this frame's sentinel joins: only an older
             // sentinel still waiting says the GPU is behind.
@@ -318,7 +317,8 @@ mod metal {
         /// The frames whose sentinels the last [`Self::after_present`]
         /// found completed, oldest first, each with its own cost.
         #[cfg(any(test, feature = "metrics"))]
-        pub(crate) const fn completed(&self) -> GpuCompletions {
+        #[inline]
+        pub const fn completed(&self) -> GpuCompletions {
             self.completed
         }
 
@@ -328,7 +328,7 @@ mod metal {
         /// costs now, not at the next burst. Their newest cost is the next
         /// present's sample if that present reads none of its own.
         #[cfg(any(test, feature = "metrics"))]
-        pub(crate) fn collect(&mut self) -> GpuCompletions {
+        pub fn collect(&mut self) -> GpuCompletions {
             self.poll();
             if self.newest.is_some() {
                 self.harvested = self.newest;
@@ -337,10 +337,19 @@ mod metal {
         }
 
         /// The newest frame-tagged cost the last [`Self::after_present`]
-        /// read (without `metrics`; with it, the newest of `completed`).
+        /// read.
         #[cfg(not(feature = "metrics"))]
-        pub(crate) const fn newest_tagged(&self) -> Option<FrameGpuCost> {
+        #[inline]
+        pub const fn newest_tagged(&self) -> Option<FrameGpuCost> {
             self.newest_tagged
+        }
+
+        /// The newest frame-tagged cost the last [`Self::after_present`]
+        /// read: the newest of [`Self::completed`].
+        #[cfg(feature = "metrics")]
+        #[inline]
+        pub fn newest_tagged(&self) -> Option<FrameGpuCost> {
+            self.completed.as_slice().last().copied()
         }
 
         /// Pop every finished sentinel, oldest first, into `completed`. A
@@ -492,19 +501,20 @@ mod metal {
 /// Off macOS nothing is measured, and the late latch takes the unmeasured
 /// constant.
 #[cfg(not(target_os = "macos"))]
-pub(crate) struct GpuCompletion;
+pub struct GpuCompletion;
 
 #[cfg(not(target_os = "macos"))]
 impl GpuCompletion {
-    pub(crate) const fn new(_queue: &wgpu::Queue) -> Self {
+    pub const fn new(_queue: &wgpu::Queue) -> Self {
         Self
     }
 
-    pub(crate) const fn submit_returned() -> u64 {
+    #[inline]
+    pub const fn submit_returned() -> u64 {
         0
     }
 
-    pub(crate) const fn after_present(
+    pub const fn after_present(
         &mut self,
         _frame_id: Option<u64>,
         _submitted_ns: u64,
@@ -513,17 +523,17 @@ impl GpuCompletion {
     }
 
     #[cfg(any(test, feature = "metrics"))]
-    pub(crate) const fn completed(&self) -> GpuCompletions {
+    #[inline]
+    pub const fn completed(&self) -> GpuCompletions {
         GpuCompletions::EMPTY
     }
 
     #[cfg(any(test, feature = "metrics"))]
-    pub(crate) const fn collect(&mut self) -> GpuCompletions {
+    pub const fn collect(&mut self) -> GpuCompletions {
         GpuCompletions::EMPTY
     }
 
-    #[cfg(not(feature = "metrics"))]
-    pub(crate) const fn newest_tagged(&self) -> Option<FrameGpuCost> {
+    pub const fn newest_tagged(&self) -> Option<FrameGpuCost> {
         None
     }
 }

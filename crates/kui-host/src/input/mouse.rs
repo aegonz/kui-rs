@@ -1,7 +1,7 @@
 //! Mouse input primitives.
 //!
 //! Positional/button events are represented once by
-//! [`crate::component::InputEvent`]; this module owns only the normalized
+//! [`crate::input::InputEvent`]; this module owns only the normalized
 //! button, scroll-delta, and gesture-phase value types shared by those events.
 
 /// Identifies which mouse button triggered an event.
@@ -86,7 +86,7 @@ impl From<winit::event::MouseButton> for MouseButton {
 /// Lifecycle phase of a normalized scroll transaction.
 ///
 /// Stateful pointer gestures map their explicit start/update/end lifecycle to
-/// this type after normalization. Stateless [`crate::component::PointerSignalEvent`]
+/// this type after normalization. Stateless [`crate::input::PointerSignalEvent`]
 /// samples normalize to [`Self::Moved`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TouchPhase {

@@ -56,7 +56,9 @@ impl GpuCostSource {
     /// Where the late latch takes a frame's GPU term under this source:
     /// `measured`, the render thread's sample as the window task maps it,
     /// or the GPU `budget` for the A/B arm.
-    pub(crate) const fn term(self, measured: GpuTerm, budget: Duration) -> GpuTerm {
+    #[doc(hidden)]
+    #[inline]
+    pub const fn term(self, measured: GpuTerm, budget: Duration) -> GpuTerm {
         match self {
             Self::Measured => measured,
             Self::Budget => GpuTerm::Fixed(budget),

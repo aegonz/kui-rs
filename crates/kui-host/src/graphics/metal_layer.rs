@@ -51,7 +51,7 @@ use objc2_quartz_core_03::{
     kCAGravityBottomLeft, kCAGravityTopLeft,
 };
 
-use crate::style::Color;
+use kui_types::Color;
 
 /// What a window's layer shares with the render thread: the ring its
 /// drawables' presented handlers write, and the id of the drawable its last
@@ -61,7 +61,7 @@ use crate::style::Color;
 /// last-acquired id is written in `nextDrawable`, which wgpu calls on the
 /// render thread inside `get_current_texture`, and read there right after.
 #[derive(Debug)]
-pub(crate) struct DrawableTap {
+pub struct DrawableTap {
     ring: PresentedRing,
     /// The last acquired drawable's id + 1 (0 = none yet; ids start at 0).
     last_acquired: AtomicU64,
@@ -69,7 +69,7 @@ pub(crate) struct DrawableTap {
 
 impl DrawableTap {
     /// A tap with an empty ring. Its only allocation.
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             ring: PresentedRing::new(PRESENTED_RING_CAPACITY),
             last_acquired: AtomicU64::new(0),
@@ -77,12 +77,14 @@ impl DrawableTap {
     }
 
     /// The ring the presented handlers write.
-    pub(crate) const fn ring(&self) -> &PresentedRing {
+    #[inline]
+    pub const fn ring(&self) -> &PresentedRing {
         &self.ring
     }
 
     /// The id of the drawable the layer's last `nextDrawable` returned.
-    pub(crate) fn last_acquired(&self) -> Option<u64> {
+    #[inline]
+    pub fn last_acquired(&self) -> Option<u64> {
         self.last_acquired.load(Ordering::Relaxed).checked_sub(1)
     }
 
@@ -111,14 +113,14 @@ pub(crate) const DISCARDED_CAPACITY: usize = 8;
 /// one with no time), so the book is what tells a dropped drawable's
 /// reading from a frame's. Fixed size; it never allocates.
 #[derive(Debug, Default)]
-pub(crate) struct DrawableBook {
+pub struct DrawableBook {
     held: Option<u64>,
     discarded: [Option<u64>; DISCARDED_CAPACITY],
     next: usize,
 }
 
 impl DrawableBook {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             held: None,
             discarded: [None; DISCARDED_CAPACITY],
@@ -128,18 +130,21 @@ impl DrawableBook {
 
     /// An acquire returned drawable `drawable_id` (`None`: no id known). A
     /// drawable still held was dropped by the acquire's caller.
-    pub(crate) fn acquired(&mut self, drawable_id: Option<u64>) {
+    #[inline]
+    pub fn acquired(&mut self, drawable_id: Option<u64>) {
         self.discard();
         self.held = drawable_id;
     }
 
     /// The held drawable was presented: its id, once.
-    pub(crate) const fn presented(&mut self) -> Option<u64> {
+    #[inline]
+    pub const fn presented(&mut self) -> Option<u64> {
         self.held.take()
     }
 
     /// The held drawable was dropped without a present.
-    pub(crate) fn discard(&mut self) {
+    #[inline]
+    pub fn discard(&mut self) {
         if let Some(drawable_id) = self.held.take() {
             self.discarded[self.next] = Some(drawable_id);
             self.next = (self.next + 1) % DISCARDED_CAPACITY;
@@ -147,7 +152,8 @@ impl DrawableBook {
     }
 
     /// Whether `drawable_id` was dropped unpresented; forgets it.
-    pub(crate) fn take_discarded(&mut self, drawable_id: u64) -> bool {
+    #[inline]
+    pub fn take_discarded(&mut self, drawable_id: u64) -> bool {
         self.discarded
             .iter_mut()
             .find(|entry| **entry == Some(drawable_id))
@@ -239,7 +245,7 @@ impl WindowLayer {
     /// A layer added as a sublayer of `root`, at its bounds and scale and
     /// following them. With a `tap`, its drawables report their presented
     /// times there.
-    pub(crate) fn new(root: &CALayer, tap: Option<Arc<DrawableTap>>) -> Retained<Self> {
+    pub fn new(root: &CALayer, tap: Option<Arc<DrawableTap>>) -> Retained<Self> {
         let tap = tap.map(|tap| {
             let ring_tap = Arc::clone(&tap);
             let handler: PresentedHandler =
@@ -320,12 +326,17 @@ impl WindowLayer {
 }
 
 /// A surface on the window's own layer, made and added under the view's
-/// layer, or `None` when the window is not an AppKit window. Call it on the
-/// main thread, as wgpu's own surface creation for a window is.
+/// layer, or `None` when the window is not an AppKit window.
+///
+/// Call it on the main thread, as wgpu's own surface creation for a window
+/// is.
 ///
 /// The surface does not keep the window alive: the caller keeps it at
 /// least as long as the surface, so the layer's view outlives its acquires.
-pub(crate) fn create_window_surface(
+///
+/// It must run on the main thread, which its signature does not enforce;
+/// HC-2 makes it crate-only or has it take objc2's `MainThreadMarker`.
+pub fn create_window_surface(
     instance: &wgpu::Instance,
     window: &winit::window::Window,
     tap: Option<Arc<DrawableTap>>,
@@ -373,21 +384,28 @@ unsafe fn surface_on_layer(
 ///   (grow) until a frame of the new size arrives, instead of stretching it.
 ///
 /// `false` when the surface is not Metal.
-pub(crate) fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
+///
+/// It must run on the main thread, which its signature does not enforce;
+/// HC-2 makes it crate-only or has it take objc2's `MainThreadMarker`.
+pub fn configure_layer(surface: &wgpu::Surface<'_>, background: Color) -> bool {
     with_layer(surface, |layer| {
         paint_background(layer, background);
         layer.setContentsGravity(top_left_gravity(layer.contentsAreFlipped()));
     })
 }
 
-/// Repaint the window's layer background at run time (a theme switch), on
-/// the main thread, which owns the view. `false` when the window is not an
-/// AppKit window or has no KUI layer.
+/// Repaint the window's layer background at run time (a theme switch).
+///
+/// Runs on the main thread, which owns the view. `false` when the window
+/// is not an AppKit window or has no KUI layer.
 ///
 /// The render thread holds the surface, so this finds the layer under the
 /// view's layer instead of locking it through wgpu; the background is a
 /// layer property nothing in wgpu-hal writes.
-pub(crate) fn set_window_background(window: &winit::window::Window, background: Color) -> bool {
+///
+/// It must run on the main thread, which its signature does not enforce;
+/// HC-2 makes it crate-only or has it take objc2's `MainThreadMarker`.
+pub fn set_window_background(window: &winit::window::Window, background: Color) -> bool {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = window.window_handle() else {
@@ -636,12 +654,10 @@ mod tests {
         drop(surface);
     }
 
-    /// The layer's background is the window's background colour, in sRGB.
+    /// The layer's background is the given colour, in sRGB.
     #[test]
-    fn layer_background_matches_window_options() {
-        let background = crate::window::WindowOptions::new("test")
-            .background(Color::rgba(255, 51, 0, 204))
-            .background;
+    fn layer_background_is_the_given_colour_in_srgb() {
+        let background = Color::rgba(255, 51, 0, 204);
         assert_eq!(srgb_unit(background), [1.0, 0.2, 0.0, 0.8]);
         let layer = metal_layer();
         let (_instance, surface) = surface_on(&layer);

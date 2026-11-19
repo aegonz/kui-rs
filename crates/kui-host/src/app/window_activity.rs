@@ -7,7 +7,7 @@
 use kui_frame::ActivityState;
 
 /// `state` with the OS flags applied, or `None` when they are unchanged.
-pub(crate) fn os_flags_after(
+pub fn os_flags_after(
     state: ActivityState,
     low_power: bool,
     reduce_motion: bool,

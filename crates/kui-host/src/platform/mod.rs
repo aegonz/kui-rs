@@ -11,15 +11,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(target_os = "macos")]
-pub(crate) mod macos;
+pub mod macos;
 
 /// The process-wide flags of an `ActivityState`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct OsActivity {
+pub struct OsActivity {
     /// Low Power Mode is on.
-    pub(crate) low_power: bool,
+    pub low_power: bool,
     /// Reduce Motion is on.
-    pub(crate) reduce_motion: bool,
+    pub reduce_motion: bool,
 }
 
 impl OsActivity {
@@ -47,21 +47,22 @@ impl OsActivity {
 /// before the event loop starts, then one read per OS notification; under
 /// `testing`, a loop harness publishes into a cell of its own.
 #[derive(Debug, Default)]
-pub(crate) struct OsActivityCell(AtomicU8);
+pub struct OsActivityCell(AtomicU8);
 
 impl OsActivityCell {
     /// Publish `activity`.
-    pub(crate) fn store(&self, activity: OsActivity) {
+    pub fn store(&self, activity: OsActivity) {
         self.0.store(activity.bits(), Ordering::Release);
     }
 
     /// The latest published activity.
-    pub(crate) fn load(&self) -> OsActivity {
+    #[inline]
+    pub fn load(&self) -> OsActivity {
         OsActivity::from_bits(self.0.load(Ordering::Acquire))
     }
 
     /// Publish `activity` and return the one it replaced.
-    pub(crate) fn replace(&self, activity: OsActivity) -> OsActivity {
+    pub fn replace(&self, activity: OsActivity) -> OsActivity {
         OsActivity::from_bits(self.0.swap(activity.bits(), Ordering::AcqRel))
     }
 }
@@ -72,16 +73,16 @@ impl OsActivityCell {
 /// once, so flags read on a posting thread could be published after a newer
 /// read. The sink only wakes the host, which reads the flags itself: its
 /// wakes are handled in order on one thread, so its last read is the newest.
-pub(crate) type OsActivitySink = Arc<dyn Fn() + Send + Sync>;
+pub type OsActivitySink = Arc<dyn Fn() + Send + Sync>;
 
 /// Keeps the OS observers registered; dropping it removes them.
-pub(crate) struct OsActivityObservers {
+pub struct OsActivityObservers {
     #[cfg(target_os = "macos")]
     _inner: macos::activity::Observers,
 }
 
 /// Read the current flags.
-pub(crate) fn read_os_activity() -> OsActivity {
+pub fn read_os_activity() -> OsActivity {
     #[cfg(target_os = "macos")]
     {
         macos::activity::read()
@@ -96,10 +97,7 @@ pub(crate) fn read_os_activity() -> OsActivity {
 ///
 /// `sink` runs after each OS notification. `cell` gets a first read, taken
 /// once the observers are registered.
-pub(crate) fn observe_os_activity(
-    cell: &OsActivityCell,
-    sink: OsActivitySink,
-) -> OsActivityObservers {
+pub fn observe_os_activity(cell: &OsActivityCell, sink: OsActivitySink) -> OsActivityObservers {
     observe_then_read(cell, || register_observers(sink), read_os_activity)
 }
 

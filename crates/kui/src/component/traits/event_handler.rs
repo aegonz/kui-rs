@@ -13,10 +13,8 @@ use crate::gesture::Gesture;
 use crate::input::KeyboardEvent;
 use crate::layout::{Point, Rect};
 
-use super::events::{
-    EventContext, EventInvalidation, EventOutcome, InputEvent, PointerGestureEvent,
-    PointerSignalEvent,
-};
+use super::events::{EventContext, EventInvalidation, EventOutcome};
+use super::{InputEvent, PointerGestureEvent, PointerSignalEvent};
 
 /// Result of asking a scroll container to reveal a descendant rectangle.
 ///

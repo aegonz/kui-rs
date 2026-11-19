@@ -24,7 +24,8 @@ pub const FRAME_LATENCY_HISTOGRAM_BUCKETS: usize = EXPONENTS * SUB_BUCKETS;
 /// separately recorded count and total.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameLatencyHistogram {
-    pub(crate) buckets: [u64; FRAME_LATENCY_HISTOGRAM_BUCKETS],
+    #[doc(hidden)]
+    pub buckets: [u64; FRAME_LATENCY_HISTOGRAM_BUCKETS],
 }
 
 impl FrameLatencyHistogram {
@@ -123,7 +124,8 @@ impl Default for FrameLatencyHistogram {
 pub struct PresentSubmissionMetrics {
     /// Opaque provenance assigned by the collector that produced this
     /// snapshot. Zero is reserved for snapshots without valid provenance.
-    pub(crate) collector_epoch: u64,
+    #[doc(hidden)]
+    pub collector_epoch: u64,
     /// Snapshots published into render mailboxes.
     pub published_frame_count: u64,
     /// Sum of per-mailbox forward frame-id advances. A mailbox's first
@@ -262,7 +264,8 @@ pub struct PresentSubmissionInterval {
 /// Map a nanosecond sample to one of sixteen sub-buckets in its power-of-two
 /// range. The final range naturally ends at `u64::MAX`.
 #[cfg(any(feature = "metrics", test))]
-pub(crate) fn latency_bucket_index(nanoseconds: u64) -> usize {
+#[inline]
+pub fn latency_bucket_index(nanoseconds: u64) -> usize {
     if nanoseconds == 0 {
         return 0;
     }

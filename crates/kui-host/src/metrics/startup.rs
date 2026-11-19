@@ -88,6 +88,7 @@ impl StartupTimeline {
 
     /// The process's timeline.
     #[must_use]
+    #[inline]
     pub fn global() -> &'static Self {
         static GLOBAL: StartupTimeline = StartupTimeline::new();
         &GLOBAL
@@ -95,6 +96,7 @@ impl StartupTimeline {
 
     /// Stamp `stage` now if it has no stamp yet. Returns whether this call
     /// stamped it. After the first, a call reads no clock.
+    #[inline]
     pub fn stamp(&self, stage: StartupStage) -> bool {
         if self.stamps[stage.index()].load(Ordering::Relaxed) != UNSET {
             return false;
@@ -104,6 +106,7 @@ impl StartupTimeline {
 
     /// Stamp `stage` at `at` if it has no stamp yet. The first stamp of the
     /// timeline is its origin; an instant before the origin reads zero.
+    #[inline]
     pub fn stamp_at(&self, stage: StartupStage, at: Instant) -> bool {
         let slot = &self.stamps[stage.index()];
         if slot.load(Ordering::Relaxed) != UNSET {
@@ -222,19 +225,5 @@ mod tests {
             StartupStage::PipelinesPrewarmed.name(),
             "pipelines_prewarmed"
         );
-    }
-
-    #[test]
-    fn the_app_stamps_process_start_on_the_global_timeline() {
-        let _app = crate::App::new();
-        assert!(
-            StartupTimeline::global()
-                .elapsed(StartupStage::ProcessStart)
-                .is_some()
-        );
-        assert!(std::ptr::eq(
-            StartupTimeline::global(),
-            StartupTimeline::global()
-        ));
     }
 }

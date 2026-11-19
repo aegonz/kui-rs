@@ -10,7 +10,7 @@ use wgpu::PresentMode;
 /// below. Sitting 2 measured it with exact on-screen times and made
 /// [`Self::Immediate`] production: `LowLatency` presents Immediate on every
 /// display that offers it, at
-/// [`crate::window::LatencyProfile::frame_latency`]. Still pending: an eye
+/// the window's `LatencyProfile::frame_latency`. Still pending: an eye
 /// check for tearing on external displays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentModeOverride {

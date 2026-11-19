@@ -2195,6 +2195,7 @@ mod tests {
             PointerGestureEvent::PanZoomUpdate { .. } => "update",
             PointerGestureEvent::PanZoomEnd { .. } => "end",
             PointerGestureEvent::PanZoomCancel { .. } => "cancel",
+            _ => "other",
         }
     }
 

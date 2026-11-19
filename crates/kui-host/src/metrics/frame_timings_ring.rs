@@ -90,7 +90,7 @@ pub struct FrameTimingsRing {
     capacity: usize,
     state: Mutex<RingState>,
     /// Lock acquisitions (tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     locks: std::sync::atomic::AtomicU64,
 }
 
@@ -108,22 +108,23 @@ impl FrameTimingsRing {
                 records: vec![FrameTimings::default(); capacity].into_boxed_slice(),
                 committed: 0,
             }),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             locks: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Take the ring's lock, counting it in tests.
     fn lock(&self) -> parking_lot::MutexGuard<'_, RingState> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.locks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.state.lock()
     }
 
     /// How many times the ring's lock was taken (tests).
-    #[cfg(test)]
-    pub(crate) fn locks(&self) -> u64 {
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn locks(&self) -> u64 {
         self.locks.load(std::sync::atomic::Ordering::Relaxed)
     }
 

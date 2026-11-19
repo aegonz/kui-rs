@@ -19,12 +19,12 @@ use kui_frame::{DeadlineGrid, LinkSink, VsyncKind, VsyncSource};
 use winit::window::Window;
 
 /// A window's vsync source, and the display follower a CV source needs.
-pub(crate) struct WindowVsync {
+pub struct WindowVsync {
     /// The source, for the link thread.
-    pub(crate) source: Box<dyn VsyncSource>,
+    pub source: Box<dyn VsyncSource>,
     /// `Some` for a CV source only: the view link follows its view, and the
     /// grid has no display.
-    pub(crate) follower: Option<DisplayFollower>,
+    pub follower: Option<DisplayFollower>,
 }
 
 impl WindowVsync {
@@ -37,7 +37,7 @@ impl WindowVsync {
 }
 
 /// Build the vsync source for a freshly created window (main thread only).
-pub(crate) fn window_vsync_source(
+pub fn window_vsync_source(
     window: &Window,
     period: Duration,
     sink: Arc<dyn LinkSink>,
@@ -149,7 +149,7 @@ fn cv_link(_window: &Window, _sink: &Arc<dyn LinkSink>) -> Result<WindowVsync, L
 /// A mode change on the same display keeps its id, so `follow` does nothing
 /// then: the link's ticks carry the new mode's period.
 #[cfg(target_os = "macos")]
-pub(crate) struct DisplayFollower {
+pub struct DisplayFollower {
     retarget: kui_frame::vsync::macos::CvRetarget,
     display_id: Cell<u32>,
     /// The display whose link could not be made, while the window stays on
@@ -205,7 +205,7 @@ impl DisplayFollower {
     /// whose link cannot be made keeps the old display's pacing, with one
     /// warning; every later event tries again, so a display that starts to
     /// accept is still picked up.
-    pub(crate) fn follow(&self, window: &Window) {
+    pub fn follow(&self, window: &Window) {
         let refusal = follow_display(
             current_display(window),
             &self.display_id,
@@ -220,11 +220,11 @@ impl DisplayFollower {
 
 /// No CVDisplayLink off macOS, so no follower is ever built.
 #[cfg(not(target_os = "macos"))]
-pub(crate) enum DisplayFollower {}
+pub enum DisplayFollower {}
 
 #[cfg(not(target_os = "macos"))]
 impl DisplayFollower {
-    pub(crate) fn follow(&self, _window: &Window) {
+    pub fn follow(&self, _window: &Window) {
         match *self {}
     }
 }

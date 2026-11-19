@@ -18,6 +18,7 @@ use crate::icon::SymbolPalette;
 use crate::layout::Align2;
 use crate::responsive::StyleContext;
 use crate::style::Color;
+pub use kui_host::window::SystemColorScheme;
 
 /// Foreground defaults inherited by content inside semantic controls.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,16 +86,6 @@ pub enum ThemeMode {
     /// Force the light theme variant.
     Light,
     /// Force the dark theme variant.
-    Dark,
-}
-
-/// Resolved operating-system color scheme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SystemColorScheme {
-    /// Light system appearance.
-    Light,
-    /// Dark system appearance.
-    #[default]
     Dark,
 }
 

@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use kui_frame::timings::{FrameTimings, OsEventTime, PresentedSource, stamp_ns, timing_epoch};
 
-use crate::component::EventTimestamp;
+use crate::input::EventTimestamp;
 
 use super::latency_histogram::{FrameLatencyHistogram, latency_bucket_index};
 
@@ -53,6 +53,7 @@ impl InputSpan {
     /// `EventTimestamp::now` pins the epoch before it reads the clock and
     /// `EventTimestamp::from_os` raises an earlier OS event time to it, so
     /// every one qualifies by construction. Debug builds assert it.
+    #[inline]
     pub fn note(&mut self, at: Instant, dequeued: Instant) {
         self.note_received(at, at, dequeued);
     }
@@ -107,22 +108,26 @@ impl InputSpan {
     }
 
     /// Inputs noted since the last clear.
+    #[inline]
     pub const fn count(&self) -> u32 {
         self.count
     }
 
     /// True when nothing was noted.
+    #[inline]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
 
     /// Forget every noted input. A clean-gate skip calls this, so stale input
     /// never attaches to a later frame.
+    #[inline]
     pub fn clear(&mut self) {
         *self = Self::default();
     }
 
     /// Write the span onto a frame's record.
+    #[inline]
     pub fn apply_to(self, frame: &mut FrameTimings) {
         frame.input_count = self.count;
         frame.input_oldest_ns = self.oldest_at.map_or(0, stamp_ns);
@@ -275,7 +280,7 @@ mod tests {
         span.note_received(at_us(2_000), at_us(2_300), at_us(2_400));
         span.note_received(at_us(1_000), at_us(1_700), at_us(2_400));
         let stale = EventTimestamp::new(at_us(3_000), at_us(3_000), 7).with_os_stamp(
-            crate::component::OsStamp {
+            crate::input::event::OsStamp {
                 cause: OsEventTime::Stale,
                 unused: Some(at_us(100)),
             },

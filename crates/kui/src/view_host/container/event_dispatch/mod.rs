@@ -118,9 +118,8 @@ impl OwedRevocation {
 ///
 /// Used by the cfg-gated dispatch-channel observer in `kui-test` so
 /// assertions can read a human-friendly event kind without bringing the
-/// full event payload into the recorder. Kept in lock-step with the
-/// [`InputEvent`] enum — adding a new variant requires extending this
-/// match.
+/// full event payload into the recorder. The enum is `#[non_exhaustive]`:
+/// a variant this match does not name reads as `"Unknown"`.
 #[cfg(any(test, feature = "test-introspection"))]
 #[inline]
 pub(super) fn input_event_kind(event: &InputEvent) -> &'static str {
@@ -142,6 +141,7 @@ pub(super) fn input_event_kind(event: &InputEvent) -> &'static str {
         InputEvent::WindowFocusGained { .. } => "WindowFocusGained",
         InputEvent::WindowFocusLost { .. } => "WindowFocusLost",
         InputEvent::FileDropped { .. } => "FileDropped",
+        _ => "Unknown",
     }
 }
 
@@ -152,6 +152,7 @@ pub(super) fn input_event_kind(event: &InputEvent) -> &'static str {
 pub(super) fn pointer_signal_kind(event: &PointerSignalEvent) -> &'static str {
     match event {
         PointerSignalEvent::Scroll { .. } => "Scroll",
+        _ => "Unknown",
     }
 }
 
@@ -165,6 +166,7 @@ pub(super) fn pointer_gesture_kind(event: &PointerGestureEvent) -> &'static str 
         PointerGestureEvent::PanZoomUpdate { .. } => "PanZoomUpdate",
         PointerGestureEvent::PanZoomEnd { .. } => "PanZoomEnd",
         PointerGestureEvent::PanZoomCancel { .. } => "PanZoomCancel",
+        _ => "Unknown",
     }
 }
 

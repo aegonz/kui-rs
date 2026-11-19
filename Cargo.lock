@@ -1753,15 +1753,14 @@ dependencies = [
  "accesskit",
  "accesskit_consumer",
  "accesskit_winit",
- "arboard",
  "arc-swap",
- "block2 0.6.2",
  "bytemuck",
  "cosmic-text",
  "criterion",
  "futures-util",
  "image",
  "kui-frame",
+ "kui-host",
  "kui-macros",
  "kui-perf-schema",
  "kui-text",
@@ -1775,8 +1774,6 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.2.2",
  "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "objc2-quartz-core 0.3.2",
  "parking_lot",
  "pollster",
  "profiling",
@@ -1875,6 +1872,30 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
  "serde",
+]
+
+[[package]]
+name = "kui-host"
+version = "0.32.1"
+dependencies = [
+ "arboard",
+ "block2 0.6.2",
+ "kui-frame",
+ "kui-types",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "parking_lot",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

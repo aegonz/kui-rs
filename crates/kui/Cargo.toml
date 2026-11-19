@@ -24,7 +24,7 @@ default = []
 # library builds.
 bench-internals = []
 # Enable performance metrics collection (has small overhead)
-metrics = ["kui-text/metrics"]
+metrics = ["kui-text/metrics", "kui-host/metrics"]
 # KUI v2 V0: opt-in main-pass GPU timing. Requests
 # `wgpu::Features::TIMESTAMP_QUERY` (pass-level only) when the adapter
 # supports it, and lands per-frame GPU times in the metrics FrameTimings ring.
@@ -80,12 +80,13 @@ profile-with-puffin = [
 # vsync-source override applies only when `KUI_FORCE_VSYNC` is set to view, cv
 # or grid, and the late latch's GPU cost is pinned to its budget only when
 # `KUI_GPU_COST` is `budget`. Shipping apps leave it off.
-devtools = ["dep:image"]
+devtools = ["dep:image", "kui-host/devtools"]
 
 [dependencies]
 arc-swap.workspace = true
 kui-macros.workspace = true
 kui-frame.workspace = true
+kui-host.workspace = true
 kui-text.workspace = true
 kui-types.workspace = true
 winit.workspace = true
@@ -116,7 +117,6 @@ wgpu-profiler = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 accesskit.workspace = true
 accesskit_winit.workspace = true
-arboard.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
@@ -125,12 +125,12 @@ objc2-app-kit.workspace = true
 objc2-06.workspace = true
 objc2-foundation-03.workspace = true
 objc2-app-kit-03.workspace = true
-objc2-metal-03.workspace = true
 objc2-core-graphics-03.workspace = true
-objc2-quartz-core-03.workspace = true
-block2-06.workspace = true
 
 [dev-dependencies]
+# The host's test hooks (the frame-timings ring's lock count) for kui's own
+# unit tests.
+kui-host = { workspace = true, features = ["testing"] }
 accesskit_consumer.workspace = true
 criterion.workspace = true
 kui-perf-schema.workspace = true

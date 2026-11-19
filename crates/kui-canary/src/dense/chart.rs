@@ -575,6 +575,9 @@ impl EventHandler for DenseChartElement {
             PointerGestureEvent::PanZoomEnd { .. } | PointerGestureEvent::PanZoomCancel { .. } => {
                 self.gesture = None;
             }
+            // The vocabulary grows by addition: a gesture this chart does
+            // not know changes nothing.
+            _ => return EventOutcome::ignored(),
         }
         self.input_clones();
         EventOutcome::redraw()
