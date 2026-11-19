@@ -1,15 +1,23 @@
 //! A known delay planted in one stage (`kui-canary t3 --plant <stage>=<µs>`),
 //! so a run can check that the stage breakdown puts it where it belongs.
 //!
-//! Three stages take a plant, each a spin that keeps its thread on its core
+//! Four stages take a plant, each a spin that keeps its thread on its core
 //! as real work would:
 //! - `app_work`: the replica chart's render, on the app thread inside the
 //!   frame step (every crosshair frame renders the chart);
 //! - `receipt_to_dequeue`: the crosshair sweep stamps each move, spins, then
 //!   sends it with that stamp (`WindowInjector::mouse_moved_at`), so the
 //!   delay lands between the receipt and the window task's dequeue;
+//! - `drawable_wait`: the drawing thread, after the frame's take and check,
+//!   right before each drawable acquire (`kui::window::plant_drawable_wait`);
 //! - `drawing_work`: the drawing thread, right after each drawable acquire
-//!   (`kui::window::plant_drawing_work`, compiled only with kui's `testing`).
+//!   (`kui::window::plant_drawing_work`).
+//!
+//! The two drawing-thread plants compile only with kui's `testing`.
+//!
+//! A spin anywhere keeps the processor's clock up, which speeds every other
+//! stage: an unplanted run is no baseline for a planted one. The proof
+//! compares planted runs with each other (`scripts/canary-stage-truth.py`).
 //!
 //! Only the crosshair scripts take a plant: they are the ones whose every
 //! input frame renders the chart and whose input comes from the sweep.
@@ -31,6 +39,8 @@ pub enum PlantedStage {
     AppWork,
     /// Between the sweep's stamp and its send.
     ReceiptToDequeue,
+    /// The drawing thread before the acquire.
+    DrawableWait,
     /// The drawing thread after the acquire.
     DrawingWork,
 }
@@ -41,6 +51,7 @@ impl PlantedStage {
         match self {
             Self::AppWork => InputStage::AppWork,
             Self::ReceiptToDequeue => InputStage::ReceiptToDequeue,
+            Self::DrawableWait => InputStage::DrawableWait,
             Self::DrawingWork => InputStage::DrawingWork,
         }
     }
@@ -73,9 +84,11 @@ impl FromStr for Plant {
         let stage = match InputStage::from_name(stage) {
             Some(InputStage::AppWork) => PlantedStage::AppWork,
             Some(InputStage::ReceiptToDequeue) => PlantedStage::ReceiptToDequeue,
+            Some(InputStage::DrawableWait) => PlantedStage::DrawableWait,
             Some(InputStage::DrawingWork) => PlantedStage::DrawingWork,
             _ => bail!(
-                "stage `{stage}` takes no plant; app_work, receipt_to_dequeue and drawing_work do"
+                "stage `{stage}` takes no plant; app_work, receipt_to_dequeue, drawable_wait and \
+                 drawing_work do"
             ),
         };
         let delay_us: u64 = micros
@@ -96,6 +109,7 @@ pub fn arm(plant: Option<Plant>) -> Armed {
     match plant.map(|plant| plant.stage) {
         Some(PlantedStage::AppWork) => PLANTED_APP_WORK_NS.store(nanos(delay), Ordering::Relaxed),
         Some(PlantedStage::DrawingWork) => kui::window::plant_drawing_work(delay),
+        Some(PlantedStage::DrawableWait) => kui::window::plant_drawable_wait(delay),
         Some(PlantedStage::ReceiptToDequeue) | None => {}
     }
     Armed(())
@@ -109,6 +123,7 @@ impl Drop for Armed {
     fn drop(&mut self) {
         PLANTED_APP_WORK_NS.store(0, Ordering::Relaxed);
         kui::window::plant_drawing_work(Duration::ZERO);
+        kui::window::plant_drawable_wait(Duration::ZERO);
     }
 }
 
@@ -151,6 +166,10 @@ mod tests {
         assert_eq!(
             "drawing_work=2000".parse::<Plant>().unwrap().stage.stage(),
             InputStage::DrawingWork
+        );
+        assert_eq!(
+            "drawable_wait=2000".parse::<Plant>().unwrap().stage.stage(),
+            InputStage::DrawableWait
         );
         assert!("handoff=2000".parse::<Plant>().is_err(), "no plant there");
         assert!("app_work".parse::<Plant>().is_err());

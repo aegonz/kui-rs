@@ -67,7 +67,9 @@
 //! - the drawing work: encode, submit and the present call;
 //! - the present call to the glass: the compositor and the display.
 
-use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, OsEventTime, PresentedSource};
+use kui_frame::timings::{
+    FrameGroup, FrameOutcome, FrameStage, FrameTimings, OsEventTime, PresentedSource,
+};
 use kui_perf_schema::{Distribution, Metric, NotCapturedReason};
 use serde::{Deserialize, Serialize};
 
@@ -293,6 +295,8 @@ pub struct StageSplit {
     /// The frame was acquired for before its take: its `drawable_wait` was
     /// clamped to 0.
     pub acquired_before_take: bool,
+    /// The frame's group, from the class its step recorded.
+    pub group: FrameGroup,
 }
 
 /// What [`split_frame`] made of one input-answering frame.
@@ -397,6 +401,7 @@ pub fn split_frame(record: &FrameTimings) -> Option<FrameSplit> {
         os_time,
         received_after_loop_read,
         acquired_before_take,
+        group: record.class.group(),
     }))
 }
 
@@ -608,6 +613,97 @@ pub struct StageTail {
     pub p99: TailSet,
 }
 
+/// The stage distributions of the complete frames of one frame group.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupStages {
+    /// The group's complete frames: the population of its distributions.
+    pub complete_frames: u64,
+    /// Each stage's distribution; `event_to_receipt` is not captured when
+    /// every complete frame of the run was injected.
+    pub stages_ns: PerStage<Metric<Distribution>>,
+    /// The newest input's event, or injection, to the glass.
+    pub total_ns: Metric<Distribution>,
+}
+
+/// The stages split by the group of the frame's class
+/// (`kui_frame::timings::FrameClass::group`): a frame that only repainted,
+/// one that reconciled or laid out, and one that redrew the whole frame.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagesByGroup {
+    /// Paint-only frames.
+    pub paint_only: GroupStages,
+    /// Frames that reconciled, changed the tree or laid out.
+    pub reconciled: GroupStages,
+    /// Frames that did neither but redrew the whole frame.
+    pub full_damage: GroupStages,
+}
+
+impl StagesByGroup {
+    fn groups(&self) -> [(&'static str, &GroupStages); 3] {
+        [
+            ("paint_only", &self.paint_only),
+            ("reconciled", &self.reconciled),
+            ("full_damage", &self.full_damage),
+        ]
+    }
+}
+
+/// Each stage's distribution and the total's over `splits`.
+fn distributions(
+    splits: &[&StageSplit],
+    injected_only: bool,
+    reason: NotCapturedReason,
+) -> (PerStage<Metric<Distribution>>, Metric<Distribution>) {
+    let metric = |values: &[u64]| Metric::from_option(Distribution::from_samples(values), reason);
+    let mut stages = PerStage::from_array(std::array::from_fn(|_| Metric::NotCaptured(reason)));
+    for stage in INPUT_STAGES {
+        let values: Vec<u64> = splits
+            .iter()
+            .map(|split| *split.stages_ns.get(stage))
+            .collect();
+        *stages.get_mut(stage) = metric(&values);
+    }
+    if injected_only {
+        stages.event_to_receipt = Metric::NotCaptured(NotCapturedReason::InjectedInput);
+    }
+    let totals: Vec<u64> = splits.iter().map(|split| split.total_ns).collect();
+    (stages, metric(&totals))
+}
+
+/// Each distribution of `stages` and `total` covers `complete` frames; an
+/// injected run's `event_to_receipt` is not captured.
+fn validate_distributions(
+    document: &'static str,
+    stages: &PerStage<Metric<Distribution>>,
+    total: &Metric<Distribution>,
+    complete: u64,
+    injected_only: bool,
+) -> anyhow::Result<()> {
+    let mut fields: Vec<(&str, &Metric<Distribution>)> = INPUT_STAGES
+        .into_iter()
+        .map(|stage| (stage.name(), stages.get(stage)))
+        .collect();
+    fields.push(("total", total));
+    for (field, metric) in fields {
+        if field == InputStage::EventToReceipt.name() && injected_only {
+            anyhow::ensure!(
+                *metric == Metric::NotCaptured(NotCapturedReason::InjectedInput),
+                "{document}: an injected run measured input_stages.event_to_receipt"
+            );
+            continue;
+        }
+        let samples = (complete > 0).then_some(complete);
+        metric.validate_distribution(document, field, samples)?;
+        anyhow::ensure!(
+            metric.is_measured() == (complete > 0),
+            "{document}: input_stages.{field} is measured only over complete frames"
+        );
+    }
+    Ok(())
+}
+
 /// The stage breakdown of a run's input-answering frames.
 ///
 /// Every distribution is over the same `complete_frames` frames, so a
@@ -636,6 +732,8 @@ pub struct InputStageSection {
     pub stages_ns: PerStage<Metric<Distribution>>,
     /// The newest input's event, or injection, to the glass.
     pub total: InputTotal,
+    /// The same stages and total, split by the frame's group.
+    pub by_group: StagesByGroup,
     /// The oldest input's event time to the glass. Its start is the time
     /// the framework measures from, so a stale oldest stamp starts at its
     /// receipt.
@@ -697,23 +795,28 @@ impl InputStageSection {
             && splits
                 .iter()
                 .all(|split| split.os_time == OsTimeCause::Injected);
-        for stage in INPUT_STAGES {
-            let values: Vec<u64> = splits
-                .iter()
-                .map(|split| *split.stages_ns.get(stage))
-                .collect();
-            *section.stages_ns.get_mut(stage) = metric(&values);
-        }
-        if injected_only {
-            section.stages_ns.event_to_receipt =
-                Metric::NotCaptured(NotCapturedReason::InjectedInput);
-        }
-        let totals: Vec<u64> = splits.iter().map(|split| split.total_ns).collect();
-        let total = metric(&totals);
+        let all: Vec<&StageSplit> = splits.iter().collect();
+        let (stages, total) = distributions(&all, injected_only, reason);
+        section.stages_ns = stages;
         section.total = if injected_only {
             InputTotal::InjectionToGlass(total)
         } else {
             InputTotal::EventToGlass(total)
+        };
+        let group = |group: FrameGroup| {
+            let members: Vec<&StageSplit> =
+                splits.iter().filter(|split| split.group == group).collect();
+            let (stages_ns, total_ns) = distributions(&members, injected_only, reason);
+            GroupStages {
+                complete_frames: members.len() as u64,
+                stages_ns,
+                total_ns,
+            }
+        };
+        section.by_group = StagesByGroup {
+            paint_only: group(FrameGroup::PaintOnly),
+            reconciled: group(FrameGroup::Reconciled),
+            full_damage: group(FrameGroup::FullDamage),
         };
         let oldest: Vec<u64> = splits.iter().map(|split| split.oldest_total_ns).collect();
         section.oldest_event_to_glass_ns = metric(&oldest);
@@ -761,6 +864,11 @@ impl InputStageSection {
 
     fn empty() -> Self {
         let none = || Metric::NotCaptured(NotCapturedReason::NoInputConsumed);
+        let empty_group = || GroupStages {
+            complete_frames: 0,
+            stages_ns: PerStage::from_array(std::array::from_fn(|_| none())),
+            total_ns: none(),
+        };
         Self {
             input_frames: 0,
             complete_frames: 0,
@@ -769,6 +877,11 @@ impl InputStageSection {
             acquired_before_take: 0,
             stages_ns: PerStage::from_array(std::array::from_fn(|_| none())),
             total: InputTotal::EventToGlass(none()),
+            by_group: StagesByGroup {
+                paint_only: empty_group(),
+                reconciled: empty_group(),
+                full_damage: empty_group(),
+            },
             oldest_event_to_glass_ns: none(),
             tail: Metric::NotCaptured(NotCapturedReason::NoInputConsumed),
             missing: MissingBoundaryCounts::default(),
@@ -803,27 +916,40 @@ impl InputStageSection {
             self.missing.os_event_time
         );
         let injected_only = matches!(self.total, InputTotal::InjectionToGlass(_));
-        let mut fields: Vec<(&str, &Metric<Distribution>)> = INPUT_STAGES
-            .into_iter()
-            .map(|stage| (stage.name(), self.stages_ns.get(stage)))
-            .collect();
-        fields.push(("total", self.total.metric()));
-        fields.push(("oldest_event_to_glass_ns", &self.oldest_event_to_glass_ns));
-        for (field, metric) in fields {
-            if field == InputStage::EventToReceipt.name() && injected_only {
-                anyhow::ensure!(
-                    *metric == Metric::NotCaptured(NotCapturedReason::InjectedInput),
-                    "{document}: an injected run measured input_stages.event_to_receipt"
-                );
-                continue;
-            }
-            let samples = (self.complete_frames > 0).then_some(self.complete_frames);
-            metric.validate_distribution(document, field, samples)?;
-            anyhow::ensure!(
-                metric.is_measured() == (self.complete_frames > 0),
-                "{document}: input_stages.{field} is measured only over complete frames"
-            );
+        validate_distributions(
+            document,
+            &self.stages_ns,
+            self.total.metric(),
+            self.complete_frames,
+            injected_only,
+        )?;
+        self.oldest_event_to_glass_ns.validate_distribution(
+            document,
+            "oldest_event_to_glass_ns",
+            (self.complete_frames > 0).then_some(self.complete_frames),
+        )?;
+        anyhow::ensure!(
+            self.oldest_event_to_glass_ns.is_measured() == (self.complete_frames > 0),
+            "{document}: input_stages.oldest_event_to_glass_ns is measured only over complete \
+             frames"
+        );
+        let mut grouped = 0;
+        for (name, group) in self.by_group.groups() {
+            validate_distributions(
+                document,
+                &group.stages_ns,
+                &group.total_ns,
+                group.complete_frames,
+                injected_only,
+            )
+            .map_err(|error| error.context(format!("input_stages.by_group.{name}")))?;
+            grouped += group.complete_frames;
         }
+        anyhow::ensure!(
+            grouped == self.complete_frames,
+            "{document}: input_stages.by_group holds {grouped} of {} complete frames",
+            self.complete_frames
+        );
         if let Metric::Measured(tail) = &self.tail {
             for (name, set) in [("p95", &tail.p95), ("p99", &tail.p99)] {
                 anyhow::ensure!(
@@ -1219,6 +1345,54 @@ mod tests {
             "a carried frame's cause is its survivor's, not counted twice"
         );
         section.validate("test").expect("consistent");
+    }
+
+    /// The stages are split by the frame's group, from the class its step
+    /// recorded; the groups hold every complete frame between them.
+    #[test]
+    fn the_stages_split_by_the_frames_group() {
+        use kui_frame::timings::FrameClass;
+
+        let mut reconciled = input_frame(1, TYPICAL);
+        reconciled.class = FrameClass::PAINT.with(FrameClass::RECONCILED);
+        let mut full = input_frame(
+            2,
+            Times {
+                present_called: 6_000,
+                glass: 14_000,
+                ..TYPICAL
+            },
+        );
+        full.class = FrameClass::PAINT.with(FrameClass::FULL_DAMAGE);
+        let paint = input_frame(3, TYPICAL);
+        let section = InputStageSection::from_records(&[reconciled, full, paint]);
+        let groups = &section.by_group;
+        assert_eq!(
+            (
+                groups.paint_only.complete_frames,
+                groups.reconciled.complete_frames,
+                groups.full_damage.complete_frames
+            ),
+            (1, 1, 1)
+        );
+        let full_drawing = groups
+            .full_damage
+            .stages_ns
+            .drawing_work
+            .measured()
+            .expect("one full-damage frame");
+        assert_eq!(full_drawing.p50, 3_000_000);
+        let paint_drawing = groups
+            .paint_only
+            .stages_ns
+            .drawing_work
+            .measured()
+            .expect("one paint-only frame");
+        assert_eq!(paint_drawing.p50, 1_000_000);
+        section.validate("test").expect("consistent");
+        let mut lost = section.clone();
+        lost.by_group.reconciled.complete_frames = 0;
+        assert!(lost.validate("test").is_err(), "a group lost a frame");
     }
 
     /// The oldest input's total runs from its own event time.

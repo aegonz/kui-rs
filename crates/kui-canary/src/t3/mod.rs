@@ -3,6 +3,7 @@
 pub mod display;
 pub mod frames;
 pub mod gaps;
+pub mod glass;
 pub mod load;
 pub mod plant;
 pub mod pointer;

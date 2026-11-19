@@ -92,15 +92,31 @@ pub struct DisplayPlacement {
     /// display's top-left is the origin, y grows down), in the order the
     /// frames were given.
     pub positions: Vec<(i32, i32)>,
+    /// Each window's outer frame as placed: the frame given, clamped to the
+    /// display's visible frame as the system clamps a window too large for
+    /// it.
+    pub frames: Vec<(f64, f64)>,
+}
+
+impl DisplayPlacement {
+    /// Whether any window was made smaller than it asked to be.
+    pub fn clamped(&self, asked: &[(f64, f64)]) -> bool {
+        self.frames
+            .iter()
+            .zip(asked)
+            .any(|(placed, asked)| placed != asked)
+    }
 }
 
 /// Place windows whose outer frames (title bars included) are `frames`
 /// logical points on the display `choice` names.
 ///
-/// Fails when that display is not active, has no visible frame listed, or
-/// cannot hold the windows: a window cut by the display's edge, under the
-/// menu bar or the Dock, or spilling onto a neighbour, would not measure
-/// that display alone.
+/// A window too large for the display's visible frame is clamped to it, as
+/// the system clamps it: it stays on that display, below the menu bar and
+/// clear of the Dock, smaller than asked; [`DisplayPlacement::frames`] says
+/// by how much. Two windows that do not fit side by side are offset, the
+/// second clamped so both stay inside the visible frame. Fails when the
+/// display is not active or has no visible frame listed.
 pub fn place_on_display(
     displays: &[ActiveDisplay],
     choice: &DisplayChoice,
@@ -127,10 +143,12 @@ pub fn place_on_display(
             display.id
         );
     };
-    let positions = match *frames {
+    let clamp = |size: (f64, f64), room: (f64, f64)| (size.0.min(room.0), size.1.min(room.1));
+    let room = (area.width, area.height);
+    let (positions, placed) = match *frames {
         [one] => {
-            fits(&display, area, one, "the scene's window")?;
-            vec![centred(area, one)]
+            let one = clamp(one, room);
+            (vec![centred(area, one)], vec![one])
         }
         [first, second] => {
             let beside = (first.0 + second.0, first.1.max(second.1));
@@ -138,35 +156,35 @@ pub fn place_on_display(
                 let (x, _) = centred(area, beside);
                 let (_, first_y) = centred(area, first);
                 let (_, second_y) = centred(area, second);
-                vec![(x, first_y), (x + first.0 as i32, second_y)]
+                (
+                    vec![(x, first_y), (x + first.0 as i32, second_y)],
+                    vec![first, second],
+                )
             } else {
+                let first = clamp(first, room);
+                let second = clamp(
+                    second,
+                    (
+                        area.width - SECOND_WINDOW_OFFSET,
+                        area.height - SECOND_WINDOW_OFFSET,
+                    ),
+                );
                 let offset = (
                     first.0.max(second.0 + SECOND_WINDOW_OFFSET),
                     first.1.max(second.1 + SECOND_WINDOW_OFFSET),
                 );
-                fits(&display, area, offset, "the two windows, offset,")?;
                 let (x, y) = centred(area, offset);
                 let step = SECOND_WINDOW_OFFSET as i32;
-                vec![(x, y), (x + step, y + step)]
+                (vec![(x, y), (x + step, y + step)], vec![first, second])
             }
         }
         _ => bail!("a run places one or two windows, not {}", frames.len()),
     };
-    Ok(DisplayPlacement { display, positions })
-}
-
-fn fits(display: &ActiveDisplay, area: DisplayBounds, size: (f64, f64), what: &str) -> Result<()> {
-    if size.0 > area.width || size.1 > area.height {
-        bail!(
-            "{what} ({}x{} pt with the title bar) do not fit display {}'s visible {}x{} pt",
-            size.0,
-            size.1,
-            display.id,
-            area.width,
-            area.height
-        );
-    }
-    Ok(())
+    Ok(DisplayPlacement {
+        display,
+        positions,
+        frames: placed,
+    })
 }
 
 fn centred(area: DisplayBounds, size: (f64, f64)) -> (i32, i32) {
@@ -268,17 +286,24 @@ mod tests {
     }
 
     /// The title bar counts: a window whose content fits the visible frame
-    /// but whose frame does not is refused.
+    /// but whose frame does not is clamped to it, as the system clamps it,
+    /// and placed at the visible frame's top-left.
     #[test]
-    fn a_window_taller_than_the_visible_frame_is_refused() {
+    fn a_window_taller_than_the_visible_frame_is_clamped() {
         let panel = DisplayChoice::Id(1);
         // The full 982 pt panel would fit; the visible 949 pt does not.
-        let error = place_on_display(&rig(), &panel, &[(1200.0, 960.0)]).expect_err("too tall");
-        assert!(
-            error.to_string().contains("do not fit display 1"),
-            "{error}"
-        );
-        place_on_display(&rig(), &panel, &[(1512.0, 949.0)]).expect("an exact fit is placed");
+        let asked = [(1200.0, 960.0)];
+        let tall = place_on_display(&rig(), &panel, &asked).expect("clamped, not refused");
+        assert_eq!(tall.frames, [(1200.0, 949.0)]);
+        assert_eq!(tall.positions, [(156, 33)], "below the menu bar");
+        assert!(tall.clamped(&asked));
+        let wide = place_on_display(&rig(), &panel, &[(1600.0, 1000.0)]).expect("clamped");
+        assert_eq!(wide.frames, [(1512.0, 949.0)]);
+        assert_eq!(wide.positions, [(0, 33)]);
+        let exact = [(1512.0, 949.0)];
+        let fit = place_on_display(&rig(), &panel, &exact).expect("an exact fit is placed");
+        assert_eq!(fit.frames, exact);
+        assert!(!fit.clamped(&exact), "an exact fit is not clamped");
         let mut unread = rig();
         unread[0].visible = None;
         assert!(place_on_display(&unread, &panel, &[(800.0, 600.0)]).is_err());
@@ -300,12 +325,14 @@ mod tests {
         )
         .expect("offset on the panel");
         assert_eq!(offset.positions, [(156, 93), (204, 141)]);
-        let error = place_on_display(
+        assert_eq!(offset.frames, [(1200.0, 828.0), (1000.0, 700.0)]);
+        let clamped = place_on_display(
             &rig(),
             &DisplayChoice::Id(1),
             &[(1200.0, 920.0), (1200.0, 920.0)],
         )
-        .expect_err("neither beside nor offset");
-        assert!(error.to_string().contains("offset"), "{error}");
+        .expect("the second window is clamped, not refused");
+        assert_eq!(clamped.frames, [(1200.0, 920.0), (1200.0, 901.0)]);
+        assert_eq!(clamped.positions, [(132, 33), (180, 81)]);
     }
 }

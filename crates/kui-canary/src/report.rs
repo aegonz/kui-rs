@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::probe::ReplicaReadings;
 use crate::scene::{ColdTransition, FramePopulation, SceneId, T3Script, Tier};
 use crate::t3::display::DisplayChoice;
+use crate::t3::glass::{OffGrid, PresentedCoverage};
 use crate::t3::plant::Plant;
 use crate::t3::stages::InputStageSection;
 use crate::weights::ReplicaWeights;
@@ -27,8 +28,9 @@ use crate::workload::WorkloadReadings;
 /// 7: `WindowedExtras` carries the primary window's link lateness.
 /// 8: `WindowedExtras` carries the input frames' nine-stage breakdown, the display read back from
 ///    the window at the interval's start and end, the present mode, the presented-time reader's
-///    timed wakes, the display depth's changes, the record buffers' capacity and the planted
-///    delay, if any.
+///    timed wakes, the display depth's changes, the record buffers' capacity, the planted
+///    delay, if any, the presented frames' exact-time coverage by streak, the share of presented
+///    times off the refresh grid, and each window's real size; the stages split by frame group.
 pub const CANARY_REPORT_VERSION: u32 = 8;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
@@ -186,6 +188,13 @@ pub struct WindowedExtras {
     pub record_capacity: RecordCapacity,
     /// The delay `--plant` put in one stage; `None` for a run without one.
     pub plant: Option<Plant>,
+    /// The primary window's presented frames by streak, and how many carry
+    /// their drawable's exact time.
+    pub presented_coverage: PresentedCoverage,
+    /// The share of the primary window's exact presented times off the
+    /// refresh grid. Where it is high, a presented-time median is not a glass
+    /// time: read it with this share beside it.
+    pub off_grid: OffGrid,
 }
 
 /// Records each window's buffer held room for, at the interval's start and
@@ -380,6 +389,11 @@ pub struct DisplaySection {
     /// Each window's frame top-left as the run placed it, in global logical
     /// points; empty when the system placed them.
     pub window_positions: Vec<[i32; 2]>,
+    /// Each window's content size in logical points, primary first, as its
+    /// session recorded it when the interval started: the real size, smaller
+    /// than the scene's when `--display` clamped the window to the visible
+    /// frame. Empty where not read.
+    pub window_sizes: Vec<[u32; 2]>,
     /// The window link's last tick period when the interval ended: the rate
     /// the window actually ran at.
     pub link_period_ns: Metric<u64>,
@@ -388,6 +402,13 @@ pub struct DisplaySection {
 }
 
 impl DisplaySection {
+    /// The section with each window's real content size, primary first.
+    #[must_use]
+    pub fn with_window_sizes(mut self, window_sizes: Vec<[u32; 2]>) -> Self {
+        self.window_sizes = window_sizes;
+        self
+    }
+
     /// The section for a run that asked for `requested`, placed its windows
     /// at `window_positions`, and read back `at_start` and `at_end`.
     pub fn new(
@@ -404,6 +425,7 @@ impl DisplaySection {
             at_start: Metric::from_option(at_start, absent),
             at_end: Metric::from_option(at_end, absent),
             window_positions,
+            window_sizes: Vec::new(),
             link_period_ns: Metric::from_option(
                 link_period.map(|period| u64::try_from(period.as_nanos()).unwrap_or(u64::MAX)),
                 absent,
@@ -453,28 +475,6 @@ pub struct PresentedReadingCounts {
     pub dropped: u64,
     /// Presented frames given up while their reading had not come.
     pub given_up: u64,
-}
-
-/// The share of presented frames a windowed run needs with their
-/// drawable's exact time, in percent.
-pub const MIN_EXACT_PRESENTED_PERCENT: u64 = 99;
-
-/// A windowed run presented frames, and at least
-/// [`MIN_EXACT_PRESENTED_PERCENT`] of them carry their drawable's exact
-/// time: a run whose layer reported nothing (a broken tap) is not valid.
-fn validate_presented_coverage(timings: &FrameTimingsSection) -> Result<()> {
-    let submitted = timings.outcomes.submitted;
-    let exact = timings.input.presented_source.drawable_presented_time;
-    ensure!(
-        submitted > 0,
-        "{CANARY_REPORT_DOCUMENT}: a windowed run presented no frames, so none has an exact time"
-    );
-    ensure!(
-        u128::from(exact) * 100 >= u128::from(submitted) * u128::from(MIN_EXACT_PRESENTED_PERCENT),
-        "{CANARY_REPORT_DOCUMENT}: {exact} of {submitted} presented frames carry an exact \
-         presented time, below {MIN_EXACT_PRESENTED_PERCENT} %"
-    );
-    Ok(())
 }
 
 /// A display depth inside the range the window counts.
@@ -553,7 +553,8 @@ impl CanaryRunReport {
                     secondary.validate(CANARY_REPORT_DOCUMENT)?;
                 }
                 validate_display_depth(&extras.display_depth)?;
-                validate_presented_coverage(&extras.primary_timings)?;
+                extras.presented_coverage.validate(CANARY_REPORT_DOCUMENT)?;
+                extras.off_grid.validate(CANARY_REPORT_DOCUMENT)?;
                 extras.input_stages.validate(CANARY_REPORT_DOCUMENT)?;
                 extras.display.validate()?;
                 extras.record_capacity.validate()?;
@@ -1238,52 +1239,6 @@ mod tests {
         assert!(error.to_string().contains("display_depth"), "{error}");
         let early = i64::from(kui_frame::MIN_DEPTH) - 1;
         assert!(validate_display_depth(&Metric::Measured(early)).is_err());
-    }
-
-    /// A section of `submitted` presented frames, `exact` of them with
-    /// their drawable's time.
-    fn presented_section(submitted: u64, exact: u64) -> kui_perf_schema::FrameTimingsSection {
-        use kui_frame::timings::{DrawableReading, FrameOutcome, FrameStage, FrameTimings};
-
-        let hub = std::sync::Arc::new(kui::metrics::WindowTimings::new(
-            kui::window::WindowSessionId::next(),
-            Duration::from_millis(8),
-            256,
-        ));
-        let start = std::time::Instant::now();
-        let reader = kui_perf_harness::frame_timings::WindowTimingsReader::start(
-            std::sync::Arc::clone(&hub),
-            start,
-        );
-        for frame_id in 1..=submitted {
-            let mut record = FrameTimings::new(frame_id);
-            record.set_stamp(FrameStage::PresentCalled, std::time::Instant::now());
-            record.set_presented_lower_bound();
-            record.outcome = FrameOutcome::Submitted;
-            hub.commit_frame(record);
-            if frame_id <= exact {
-                let presented = kui_frame::timings::stamp_ns(std::time::Instant::now());
-                hub.ring()
-                    .amend_presented(frame_id, DrawableReading::Presented(presented));
-            }
-        }
-        reader.finish(std::time::Instant::now())
-    }
-
-    #[test]
-    fn a_windowed_run_needs_an_exact_time_on_almost_every_presented_frame() {
-        assert!(validate_presented_coverage(&presented_section(100, 99)).is_ok());
-        assert!(validate_presented_coverage(&presented_section(100, 100)).is_ok());
-        let error = validate_presented_coverage(&presented_section(100, 98)).unwrap_err();
-        assert!(error.to_string().contains("exact"), "{error}");
-        assert!(
-            validate_presented_coverage(&presented_section(50, 0)).is_err(),
-            "a broken tap does not look valid"
-        );
-        assert!(
-            validate_presented_coverage(&presented_section(0, 0)).is_err(),
-            "nor does a run that presented nothing"
-        );
     }
 
     #[test]
