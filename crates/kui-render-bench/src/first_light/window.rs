@@ -39,13 +39,21 @@
 //!   lock and one `unpark`.
 //! - the first frame alone polls the acquire every 0.5 ms while the window
 //!   is occluded.
-// The NSView cast that turns the open animation off and the hal-layer
-// read-back, each with its safety argument.
+//!
+//! **Placement** (F-92): the window is moved onto `--display`'s visible
+//! frame before it shows, and the run is refused (exit 1, `refused` in both
+//! files) unless, at the run's end, the window server has the window inside
+//! that display and the display link the window's view runs on ticks within
+//! 5 % of that display's refresh ([`super::placement`]). The reads happen
+//! after the run: none on the frame path.
+// The NSView cast that turns the open animation off, the NSScreen cast that
+// places the window, the window-server reads and the hal-layer read-back,
+// each with its safety argument.
 #![allow(unsafe_code)]
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -69,7 +77,10 @@ use winit::platform::macos::MonitorHandleExtMacOS;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
+use objc2_app_kit_03::{NSScreen, NSWindow};
+
 use super::args::{Args, FirstFrame};
+use super::placement::{self, DisplayCheck, Placement, RATE_TOLERANCE, RateCheck, Rect};
 use super::record::{
     FrameRecord, Glass, Outcome, Startup, Summary, first_reachable_refresh, join_presented,
 };
@@ -98,6 +109,12 @@ const LOOP_COSTS: &str = "per frame (render thread): two submits (the scene's dr
     count; see link_starts. Per pointer move (main thread): the event-clock stamp, one lock, one \
     unpark. Per tick (link thread): one lock, one unpark. The first frame alone polls the acquire \
     every 0.5 ms while the window is occluded.";
+/// Where the display check reads its bounds, for the run's files.
+const BOUNDS_SOURCE: &str = "the window server: kCGWindowBounds from CGWindowListCopyWindowInfo \
+    for the window's number, against CGDisplayBounds, both in the window server's global \
+    coordinates. Trusted because it is the window server's own record of where it composites the \
+    window (not where AppKit or winit asked for it, nor the screen winit calls current, which is \
+    only the screen holding most of the window); the same read caught A4's misplaced runs.";
 
 /// The newest pointer moves since the render thread last took them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -138,6 +155,8 @@ struct Bridge {
     stop: AtomicBool,
     shown_ns: AtomicU64,
     visible_ns: AtomicU64,
+    /// The window's number with the window server (0 until it is visible).
+    window_number: AtomicU32,
 }
 
 impl Bridge {
@@ -177,6 +196,9 @@ struct Meta {
     display_id: u32,
     display_name: Option<String>,
     display_refresh_millihertz: Option<u32>,
+    /// The frame the window was moved to before it showed (AppKit's
+    /// coordinates) and its content size.
+    placement: Option<Placement>,
     scale: f64,
     /// The window's content size as winit reports it, device pixels; the
     /// surface is configured from it.
@@ -334,9 +356,9 @@ impl App {
         event_loop.exit();
     }
 
-    /// The display `--display` names, or the main one.
-    fn monitor(&self, event_loop: &ActiveEventLoop) -> Result<MonitorHandle, String> {
-        let Some(id) = self.args.display else {
+    /// The display `id` names (`--display`), or the main one.
+    fn monitor(event_loop: &ActiveEventLoop, id: Option<u32>) -> Result<MonitorHandle, String> {
+        let Some(id) = id else {
             return event_loop
                 .primary_monitor()
                 .ok_or_else(|| "no primary display".to_owned());
@@ -353,9 +375,20 @@ impl App {
             })
     }
 
-    /// Make the window, its surface and link, and start the render thread.
-    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let monitor = self.monitor(event_loop)?;
+    /// Make the hidden window and move it onto `--display` (for the refusal
+    /// proof, `--place-on`) before anything reads its scale or size:
+    /// winit's creation position alone left it on the main display (A4).
+    /// Returns the window, the display the run is checked against, and the
+    /// placement.
+    fn create_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(Arc<Window>, MonitorHandle, Placement), String> {
+        let monitor = Self::monitor(event_loop, self.args.display)?;
+        let place = match self.args.place_on {
+            Some(id) => Self::monitor(event_loop, Some(id))?,
+            None => monitor.clone(),
+        };
         let origin = monitor.position().to_logical::<f64>(monitor.scale_factor());
         let attributes = Window::default_attributes()
             .with_title("kui first light")
@@ -372,6 +405,17 @@ impl App {
                 .map_err(|error| format!("no window: {error}"))?,
         );
         self.startup.window_created_ns = stamp_ns(Instant::now());
+        let placed = place_on(
+            &window,
+            &place,
+            (self.args.size.width, self.args.size.height),
+        )?;
+        Ok((window, monitor, placed))
+    }
+
+    /// Make the window, its surface and link, and start the render thread.
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let (window, monitor, placed) = self.create_window(event_loop)?;
         self.scale = window.scale_factor();
         if self.args.first_frame == FirstFrame::AnimationOff {
             animation_off(&window)?;
@@ -379,6 +423,7 @@ impl App {
         let tap = DrawableTap::new();
         let surface = create_window_surface(&self.instance, &window, Some(Arc::clone(&tap)))
             .ok_or("the window is not an AppKit window")?;
+        match_layer_scale(&window, self.scale)?;
         configure_layer(&surface, BACKGROUND);
         let inner = window.inner_size();
         let caps = surface.get_capabilities(&self.adapter);
@@ -421,6 +466,7 @@ impl App {
             display_id: monitor.native_id(),
             display_name: monitor.name(),
             display_refresh_millihertz: monitor.refresh_rate_millihertz(),
+            placement: Some(placed),
             scale: self.scale,
             window_inner_px: (inner.width, inner.height),
             surface_px,
@@ -476,6 +522,18 @@ impl App {
         self.window = Some(window);
         Ok(())
     }
+
+    /// Record the window's number with the window server when it first
+    /// shows (an AppKit property read, after the render thread's wake).
+    fn note_window_number(&self) {
+        let number = self
+            .window
+            .as_deref()
+            .and_then(|window| ns_window(window).ok())
+            .and_then(|ns_window| u32::try_from(ns_window.windowNumber()).ok())
+            .unwrap_or(0);
+        self.bridge.window_number.store(number, Ordering::Release);
+    }
 }
 
 impl ApplicationHandler<Done> for App {
@@ -511,13 +569,15 @@ impl ApplicationHandler<Done> for App {
             }
             WindowEvent::Occluded(false) => {
                 let now = stamp_ns(Instant::now());
-                let _ = self.bridge.visible_ns.compare_exchange(
-                    0,
-                    now,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                let first = self
+                    .bridge
+                    .visible_ns
+                    .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
                 self.bridge.wake();
+                if first {
+                    self.note_window_number();
+                }
             }
             WindowEvent::Resized(size) => {
                 let mut resized = locked(&self.bridge.resized);
@@ -553,7 +613,13 @@ impl ApplicationHandler<Done> for App {
 /// Turn the window's open animation off (the `animation-off` first-frame
 /// arm).
 fn animation_off(window: &Window) -> Result<(), String> {
-    use objc2_app_kit_03::{NSView, NSWindowAnimationBehavior};
+    ns_window(window)?.setAnimationBehavior(objc2_app_kit_03::NSWindowAnimationBehavior::None);
+    Ok(())
+}
+
+/// The window's NSWindow (main thread only).
+fn ns_window(window: &Window) -> Result<objc2_06::rc::Retained<NSWindow>, String> {
+    use objc2_app_kit_03::NSView;
     let handle = window
         .window_handle()
         .map_err(|error| format!("no window handle: {error}"))?;
@@ -561,11 +627,166 @@ fn animation_off(window: &Window) -> Result<(), String> {
         return Err("not an AppKit window".to_owned());
     };
     // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
-    // call, and we are on the main thread (winit's `resumed`).
+    // call, and we are on the main thread (winit's `resumed` and window
+    // events).
     let view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
-    let ns_window = view.window().ok_or("the view has no window")?;
-    ns_window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    view.window()
+        .ok_or_else(|| "the view has no window".to_owned())
+}
+
+/// Give the view's layer (and so kui-host's Metal layer, which follows
+/// it) the window's scale: moved to a display of another scale before it
+/// shows, the window has the new scale at once, but AppKit hands it to the
+/// layer only later, and the surface would be configured against the old
+/// backing size.
+fn match_layer_scale(window: &Window, scale: f64) -> Result<(), String> {
+    let handle = window
+        .window_handle()
+        .map_err(|error| format!("no window handle: {error}"))?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return Err("not an AppKit window".to_owned());
+    };
+    // SAFETY: the borrowed handle keeps `ns_view` a live NSView for this
+    // call, on the main thread (winit's `resumed`).
+    let view: &objc2_app_kit_03::NSView = unsafe { appkit.ns_view.cast().as_ref() };
+    let layer = view.layer().ok_or("the view has no layer")?;
+    if layer.contentsScale() != scale {
+        layer.setContentsScale(scale);
+    }
     Ok(())
+}
+
+/// Move the (not yet shown) window onto `monitor`: its frame at the top
+/// left of the display's visible frame, the content `content` points or cut
+/// to fit ([`placement::place`]).
+fn place_on(
+    window: &Window,
+    monitor: &MonitorHandle,
+    content: (f64, f64),
+) -> Result<Placement, String> {
+    let ns_window = ns_window(window)?;
+    let screen = monitor
+        .ns_screen()
+        .ok_or_else(|| format!("display {} has no screen", monitor.native_id()))?;
+    // SAFETY: winit's pointer is the display's NSScreen, which
+    // `NSScreen.screens` keeps alive while the display configuration
+    // stands; it is read at once, on the main thread.
+    let screen: &NSScreen = unsafe { &*screen.cast::<NSScreen>() };
+    let visible = screen.visibleFrame();
+    let mut probe = visible;
+    (probe.size.width, probe.size.height) = content;
+    let frame = ns_window.frameRectForContentRect(probe);
+    let placed = placement::place(
+        Rect::new(
+            visible.origin.x,
+            visible.origin.y,
+            visible.size.width,
+            visible.size.height,
+        ),
+        (frame.size.width - content.0, frame.size.height - content.1),
+        content,
+    );
+    let mut target = visible;
+    (target.origin.x, target.origin.y) = (placed.frame.x, placed.frame.y);
+    (target.size.width, target.size.height) = (placed.frame.width, placed.frame.height);
+    ns_window.setFrame_display(target, false);
+    Ok(placed)
+}
+
+/// The window server's records: where it composites a window, and a
+/// display's bounds, in its global coordinates (origin at the main
+/// display's top left, y down).
+mod window_server {
+    use std::ffi::c_void;
+
+    use super::Rect;
+
+    type CfRef = *const c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    impl CgRect {
+        fn rect(self) -> Option<Rect> {
+            (self.size.width > 0.0 && self.size.height > 0.0).then_some(Rect::new(
+                self.origin.x,
+                self.origin.y,
+                self.size.width,
+                self.size.height,
+            ))
+        }
+    }
+
+    /// `kCGWindowListOptionIncludingWindow`: the named window alone.
+    const INCLUDING_WINDOW: u32 = 1 << 3;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayBounds(display: u32) -> CgRect;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CfRef;
+        fn CGRectMakeWithDictionaryRepresentation(dict: CfRef, rect: *mut CgRect) -> bool;
+        static kCGWindowBounds: CfRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetCount(array: CfRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
+        fn CFDictionaryGetValue(dict: CfRef, key: CfRef) -> CfRef;
+        fn CFRelease(object: CfRef);
+    }
+
+    /// The display's bounds; `None` for an unknown display (the call gives
+    /// an empty rectangle).
+    pub(super) fn display_bounds(display: u32) -> Option<Rect> {
+        // SAFETY: a plain call on a display id, any thread.
+        unsafe { CGDisplayBounds(display) }.rect()
+    }
+
+    /// The window's on-screen bounds; `None` if the window server has no
+    /// record of it.
+    pub(super) fn window_bounds(window_number: u32) -> Option<Rect> {
+        // SAFETY: the call returns a new (+1) array of window-info
+        // dictionaries, or null; any thread.
+        let list = unsafe { CGWindowListCopyWindowInfo(INCLUDING_WINDOW, window_number) };
+        if list.is_null() {
+            return None;
+        }
+        let mut rect = CgRect::default();
+        // SAFETY: `list` is a live CFArray of CFDictionary until the
+        // release below; the dictionary and its bounds value are borrowed
+        // from it (the get rule) and read before the release;
+        // `kCGWindowBounds` is a constant CFString; `rect` is a valid
+        // out-pointer.
+        let found = unsafe {
+            let found = CFArrayGetCount(list) > 0 && {
+                let info = CFArrayGetValueAtIndex(list, 0);
+                let bounds = CFDictionaryGetValue(info, kCGWindowBounds);
+                !bounds.is_null() && CGRectMakeWithDictionaryRepresentation(bounds, &raw mut rect)
+            };
+            CFRelease(list);
+            found
+        };
+        found.then(|| rect.rect()).flatten()
+    }
 }
 
 /// The layer's drawable count, display sync and sizes, as wgpu-hal and the
@@ -967,8 +1188,10 @@ impl Run {
             "startup (ms): {}",
             serde_json::to_string(&spans).unwrap_or_default()
         );
-        let backing = match self.setup.meta.surface_matches_backing {
-            Some(false) => Err(format!(
+        let check = self.display_check(summary.presented_per_s);
+        let backing = match (&check.refused, self.setup.meta.surface_matches_backing) {
+            (Some(reason), _) => Err(format!("refused: {reason}")),
+            (None, Some(false)) => Err(format!(
                 "the surface {:?} is not the window server's backing size (layer {:?})",
                 self.setup.meta.surface_px, self.setup.meta.layer
             )),
@@ -989,6 +1212,8 @@ impl Run {
                 "records_dropped": self.reader.dropped(),
                 "unjoined_readings": self.unjoined,
                 "link_starts": self.link_starts,
+                "refused": check.refused,
+                "display_check": check,
                 "meta": self.setup.meta,
                 "startup": startup,
                 "frames": self.frames,
@@ -999,6 +1224,8 @@ impl Run {
             &json!({
                 "version": 1,
                 "tool": "kui-first-light",
+                "refused": check.refused,
+                "display_check": check,
                 "meta": self.setup.meta,
                 "startup": startup,
                 "startup_ms": spans,
@@ -1012,6 +1239,41 @@ impl Run {
             }),
         )?;
         backing
+    }
+
+    /// The run's display check (F-92): the window server's bounds for the
+    /// window now, and the rate its view's display link ran at.
+    fn display_check(&self, presents_per_s: f64) -> DisplayCheck {
+        let (bridge, meta) = (&self.setup.bridge, &self.setup.meta);
+        let number = bridge.window_number.load(Ordering::Acquire);
+        let display_bounds = window_server::display_bounds(meta.display_id);
+        let window_bounds = (number > 0)
+            .then(|| window_server::window_bounds(number))
+            .flatten();
+        let (link_hz, ticks) =
+            placement::link_rate_hz(self.frames.iter().filter_map(|f| f.refresh_period_ns));
+        let rate = RateCheck {
+            expected_hz: placement::display_rate_hz(meta.display_refresh_millihertz),
+            link_hz,
+            ticks,
+            tolerance: RATE_TOLERANCE,
+            presents_per_s,
+            glass_rate_hz: placement::median_interval_hz(
+                self.frames
+                    .iter()
+                    .filter(|f| f.glass == Glass::Exact)
+                    .filter_map(|f| f.presented_ns),
+            ),
+        };
+        let refused = placement::verdict(meta.display_id, display_bounds, window_bounds, &rate);
+        DisplayCheck {
+            display_id: meta.display_id,
+            bounds_source: BOUNDS_SOURCE,
+            display_bounds,
+            window_bounds,
+            rate,
+            refused,
+        }
     }
 }
 
