@@ -7,11 +7,15 @@ use std::time::{Duration, Instant};
 /// The period the reference budgets were written at (120 Hz); see [`StageBudgets::for_period`].
 pub const REFERENCE_PERIOD: Duration = Duration::from_nanos(8_333_333);
 
-/// The WindowServer latch reserve m (ADR-047: ≥ 1.5 ms).
+/// The default WindowServer latch reserve m, 1.5 ms.
 ///
-/// An absolute estimate at every rate until presentedTime measures it per
-/// display, so it does not scale with the period. [`StageBudgets::for_period`] keeps a
-/// frame's whole serial chain inside T when T ≥ m + h + a = 1.8 ms.
+/// A scheduler starts with it before the window's learned reserve
+/// ([`crate::ReserveController`]) moves it, per display and frame latency,
+/// from where frames really landed (ADR-047 amendment, L5 (2026-11-19)).
+///
+/// An absolute value at every rate, so it does not scale with the period.
+/// [`StageBudgets::for_period`] keeps a frame's whole serial chain inside T
+/// when T ≥ m + h + a = 1.8 ms.
 pub const LATCH_RESERVE: Duration = Duration::from_micros(1_500);
 
 /// Samples kept by [`StageCostEstimator`].
@@ -46,7 +50,7 @@ const TRANSITION_GPU_120: Duration = Duration::from_millis(4);
 /// vsync: m + h + a (rule R1).
 ///
 /// `m` is the WindowServer latch reserve (`SchedulerConfig::latch_reserve`,
-/// at least [`LATCH_RESERVE`]).
+/// learned per window: ADR-047 amendment, L5 (2026-11-19)).
 ///
 /// So L(k) = V(k+1) − (p95(u + r + g) + m + h + a), and a frame that
 /// starts at L(k) and spends its whole chain u + h + a + r + g still
@@ -81,11 +85,12 @@ impl StageBudgets {
     /// The budgets for refresh period `period` with WindowServer latch
     /// reserve `m` (rule R1): S(T) = min(0.78·T, T − m − h − a).
     ///
-    /// The scheduler passes its configured m (`SchedulerConfig::latch_reserve`,
-    /// at least [`LATCH_RESERVE`]); a host that only needs a stage's budget
-    /// passes [`LATCH_RESERVE`]. A larger m shrinks the stages, never the
-    /// reserve. The design range is 60–240 Hz; `vsync::MIN_PERIOD` keeps T
-    /// above m + h + a for the default m.
+    /// The scheduler passes the m in force (`SchedulerConfig::latch_reserve`,
+    /// learned per window: ADR-047 amendment, L5 (2026-11-19)); a host that
+    /// only needs a stage's budget passes [`LATCH_RESERVE`]. A larger m
+    /// shrinks the stages, never the reserve. The design range is
+    /// 60–240 Hz; `vsync::MIN_PERIOD` keeps T above m + h + a for the
+    /// default m.
     pub fn for_period(period: Duration, m: Duration) -> Self {
         let linear = scale(SERIAL_120, period);
         let feasible = period.saturating_sub(latch_reserve(m));
@@ -177,6 +182,16 @@ impl StageCostEstimator {
         self.next = 0;
         self.seed = seed;
         self.p95 = seed;
+    }
+
+    /// Report `seed` until [`MIN_STAGE_COST_SAMPLES`] samples exist, and
+    /// keep the samples. The scheduler calls it when m changes: the
+    /// samples are measured costs, which m does not change.
+    pub const fn set_seed(&mut self, seed: Duration) {
+        self.seed = seed;
+        if self.len < MIN_STAGE_COST_SAMPLES {
+            self.p95 = seed;
+        }
     }
 
     /// Record one frame's serial cost.

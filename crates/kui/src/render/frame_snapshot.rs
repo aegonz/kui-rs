@@ -111,6 +111,10 @@ pub struct FrameSnapshot {
     /// render thread measures the frame's presented time against; `None`
     /// on a snapshot no frame step produced. Frame content, set at publish.
     pub target: Option<Instant>,
+    /// The frame's deadline V(k+1) − m (`FrameInfo::deadline`), with the
+    /// latch reserve m it was scheduled with: the learned reserve (L5)
+    /// reads a miss against it. Frame content, set at publish.
+    pub deadline: Option<Instant>,
     /// The display's native period T (`FrameInfo::native_period`), which
     /// the display depth counts refreshes of; zero when unknown.
     pub native_period: Duration,
@@ -162,7 +166,7 @@ impl FrameSnapshot {
     /// Build a snapshot carrying only the recorded-output fields, with the
     /// window-level fields (`frame_id`, `viewport`, `scale_factor`,
     /// `pending_geometry`, `force_full_damage`, `present_mode`,
-    /// `render_budget`, `target`, `native_period`, `render_started_at`,
+    /// `render_budget`, `target`, `deadline`, `native_period`, `render_started_at`,
     /// `published_at`, `timings`) at
     /// defaults. The producing container fills the
     /// recorded output; the window task and render-thread producer overwrite
@@ -188,6 +192,7 @@ impl FrameSnapshot {
             present_mode: None,
             render_budget: DEFAULT_RENDER_BUDGET,
             target: None,
+            deadline: None,
             native_period: Duration::ZERO,
             render_started_at: None,
             #[cfg(feature = "metrics")]
@@ -233,6 +238,7 @@ impl FrameSnapshot {
         self.present_mode = None;
         self.render_budget = DEFAULT_RENDER_BUDGET;
         self.target = None;
+        self.deadline = None;
         self.native_period = Duration::ZERO;
         self.render_started_at = None;
         #[cfg(feature = "metrics")]

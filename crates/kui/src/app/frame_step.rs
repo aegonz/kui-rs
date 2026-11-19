@@ -467,12 +467,14 @@ impl FrameStep {
         // The render-stage budget r(T) of the display's native period bounds
         // optional render-thread work (boundary population, V1-D18). A link
         // the OS runs below the display's rate keeps the native budget, so
-        // an underclocked link does not loosen population (S-12).
+        // an underclocked link does not loosen population (S-12). The
+        // stages reserve the m the frame was scheduled with (L5).
+        let reserve = info.target.saturating_duration_since(info.deadline);
         snapshot.render_budget =
-            kui_frame::StageBudgets::for_period(info.native_period, kui_frame::LATCH_RESERVE)
-                .render;
+            kui_frame::StageBudgets::for_period(info.native_period, reserve).render;
         // What the frame's presented time is measured against.
         snapshot.target = Some(info.target);
+        snapshot.deadline = Some(info.deadline);
         snapshot.native_period = info.native_period;
         // Render-thread surface and damage mutations ride the frame they
         // apply to, ordered against it with no separate channel.
@@ -922,6 +924,12 @@ impl FrameStep {
             .note_link_lateness(self.link_lateness.summary(), Some(change));
     }
 
+    /// The link lateness so far, frame starts included.
+    #[cfg(feature = "metrics")]
+    pub(crate) const fn link_lateness(&self) -> &kui_frame::LinkLateness {
+        self.link_lateness.summary()
+    }
+
     /// A deadline landed after the iteration's clock sample `now`, while
     /// the loop was working.
     #[cfg(feature = "metrics")]
@@ -1159,10 +1167,11 @@ fn ime_area_to_send(sent: &mut Option<ImeArea>, caret: Option<Rect>) -> Option<I
 /// scheduler sized it (`Produce::budget`, ADR-047 rule R1), or the
 /// transition maximum u_tr(T) for a window's first frame (rule R2).
 ///
-/// u_tr uses the default m, [`LATCH_RESERVE`]: every kui host configures
-/// its scheduler with it (the window task and HA1's `window_scheduler`), so
-/// R1 and R2 see the same m, as the snapshot's render budget does. A host
-/// that configures a larger m passes it here through `FrameStepParts`.
+/// u_tr uses the default m, [`LATCH_RESERVE`]: every kui host starts its
+/// scheduler with it (the window task and HA1's `window_scheduler`), and a
+/// window's first frame comes before its learned reserve (L5) moves it, so
+/// R1 and R2 see the same m. A host that starts at another m passes it
+/// here through `FrameStepParts`.
 fn step_budget(produce: &Produce) -> Duration {
     if matches!(produce.info.kind, FrameKind::Initial) {
         StageBudgets::transition_maxima(produce.info.native_period, LATCH_RESERVE).ui

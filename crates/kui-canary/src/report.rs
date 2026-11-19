@@ -16,6 +16,7 @@ use crate::t3::display::DisplayChoice;
 use crate::t3::glass::{OffGrid, PresentedCoverage};
 use crate::t3::latch::LatchSection;
 use crate::t3::plant::Plant;
+use crate::t3::reserve::ReserveSection;
 use crate::t3::stages::InputStageSection;
 use crate::t3::startup::StartupSection;
 use crate::weights::ReplicaWeights;
@@ -40,7 +41,8 @@ use crate::workload::WorkloadReadings;
 ///    the present call, its join losses, and the primary window's show, visible report and
 ///    first frame.
 /// 11: the latch's terms count the presented records with no latch u beside `latch_sample_ns`.
-pub const CANARY_REPORT_VERSION: u32 = 11;
+/// 12: `WindowedExtras` carries the primary window's learned latch reserve per key.
+pub const CANARY_REPORT_VERSION: u32 = 12;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -209,6 +211,9 @@ pub struct WindowedExtras {
     pub latch: LatchSection,
     /// The primary window's show, visible report and first frame.
     pub startup: StartupSection,
+    /// The primary window's learned latch reserve (L5) when the interval
+    /// ended.
+    pub latch_reserve: ReserveSection,
 }
 
 /// Records each window's buffer held room for, at the interval's start and

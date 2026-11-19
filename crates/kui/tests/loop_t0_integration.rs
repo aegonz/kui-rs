@@ -2660,6 +2660,35 @@ fn a_published_frame_carries_the_render_budget_of_its_refresh_period() {
     run.harness.shutdown();
 }
 
+/// L5: a learned m the render thread stores on the wake slot reaches the
+/// scheduler at the loop's next iteration, and the next frame's stages
+/// reserve it.
+#[test]
+fn a_learned_reserve_reaches_the_next_frames_budgets() {
+    let mut run = Manual::start(Box::new(empty));
+    run.steps(40);
+    let reserve = Duration::from_millis(3);
+    let budget = StageBudgets::for_period(PERIOD, reserve).render;
+    assert_ne!(
+        budget,
+        StageBudgets::for_period(PERIOD, LATCH_RESERVE).render
+    );
+    run.harness.store_latch_reserve(reserve);
+    let at = run.now();
+    run.send(pointer(at, 1));
+    let presented = run.harness.presented_until(SETTLE, |frames| {
+        frames
+            .last()
+            .is_some_and(|frame| frame.render_budget == budget)
+    });
+    assert_eq!(
+        presented.last().map(|frame| frame.render_budget),
+        Some(budget),
+        "the frame's stages reserve the learned m: {presented:?}"
+    );
+    run.harness.shutdown();
+}
+
 /// S-02 and S-12: a link the OS runs below the display's rate (here a
 /// cadence of 2 × PERIOD on a PERIOD display) paces the frame on its
 /// cadence, while the render budget stays the native period's: an

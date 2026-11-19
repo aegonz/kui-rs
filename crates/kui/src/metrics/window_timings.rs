@@ -17,7 +17,7 @@ use kui_frame::timings::{
 };
 use kui_frame::{
     LATENESS_BUCKETS, LATENESS_SUMMARIES, LatenessChange, LatenessHistogram, LinkLateness,
-    SlotOutcome, SlotOutcomeCounts, TickArrival,
+    ReserveReport, SlotOutcome, SlotOutcomeCounts, TickArrival,
 };
 use parking_lot::Mutex;
 
@@ -88,6 +88,8 @@ pub struct WindowTimings {
     link_landed_while_busy: AtomicU64,
     /// [`TickArrival`]: 0 `Punctual`, 1 `Late`.
     link_tick_arrival: AtomicU8,
+    /// The learned latch reserve's report (L5), copied on a change.
+    latch_reserve: Mutex<ReserveReport>,
     /// When the host first asked the window to show.
     shown_at: OnceLock<Instant>,
     /// When the system first reported the window visible.
@@ -209,6 +211,7 @@ impl WindowTimings {
             link_undelivered: AtomicU64::new(0),
             link_landed_while_busy: AtomicU64::new(0),
             link_tick_arrival: AtomicU8::new(0),
+            latch_reserve: Mutex::new(ReserveReport::EMPTY),
             shown_at: OnceLock::new(),
             visible_at: OnceLock::new(),
         }
@@ -611,6 +614,21 @@ impl WindowTimings {
             .store(lateness.undelivered(), Ordering::Relaxed);
         self.link_landed_while_busy
             .store(lateness.landed_while_busy(), Ordering::Relaxed);
+    }
+
+    /// The window's learned latch reserve (L5): m per (display, frame
+    /// latency) with its steps up and down, reserve misses, cost misses,
+    /// frames at the ceiling, oscillations and depth-stretch frames, the
+    /// current key and the floor. Empty until the window's first exact
+    /// presented reading.
+    pub fn latch_reserve(&self) -> ReserveReport {
+        *self.latch_reserve.lock()
+    }
+
+    /// Recorder: the render thread's reserve report, on a change.
+    #[doc(hidden)]
+    pub fn note_latch_reserve(&self, report: &ReserveReport) {
+        *self.latch_reserve.lock() = *report;
     }
 
     /// Recorder: the window's link's tick arrival kind, stored beside the

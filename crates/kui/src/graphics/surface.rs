@@ -1221,6 +1221,14 @@ impl WindowSurface {
         self.config.present_mode
     }
 
+    /// Current configured `desired_maximum_frame_latency`: with the
+    /// display, what the learned latch reserve (L5) is kept for.
+    #[inline]
+    #[must_use]
+    pub const fn frame_latency(&self) -> u32 {
+        self.config.desired_maximum_frame_latency
+    }
+
     /// `true` when the surface's capabilities advertise `PresentMode::Immediate`.
     ///
     /// Captured at construction from the wgpu-queried capability list. Used

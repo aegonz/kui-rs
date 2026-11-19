@@ -396,6 +396,12 @@ pub(crate) trait PresentFrame {
         None
     }
 
+    /// The surface's frame latency, which the learned reserve is kept for
+    /// with the display (L5). Test presenters have 0 unless scripted to.
+    fn frame_latency(&self) -> u32 {
+        0
+    }
+
     /// The frames whose GPU sentinels finished since the last present, and
     /// the costs lost meanwhile (`metrics`). The loop reads them on its
     /// timed wake after a burst. Test presenters have none unless scripted
@@ -552,6 +558,10 @@ impl PresentFrame for Compositor {
 
     fn present_mode(&self) -> Option<PresentMode> {
         Some(Compositor::present_mode(self))
+    }
+
+    fn frame_latency(&self) -> u32 {
+        Compositor::frame_latency(self)
     }
 
     #[cfg(feature = "metrics")]
@@ -966,7 +976,7 @@ fn render_loop_with_clock(
             &snapshot.latch_carry,
             outcome,
         );
-        readings.note(timings, wake, &snapshot, outcome, presenter.present_mode());
+        readings.note(timings, wake, &snapshot, outcome, &presenter);
         readings.settle(timings, wake, &mut presenter);
         #[cfg(feature = "gpu-timing")]
         amend_gpu_timings(timings, &mut presenter, &mut gpu_frames);
@@ -990,22 +1000,44 @@ fn render_loop_with_clock(
 /// trades its present-call lower bound for the reading (or is marked
 /// `DrawableMissing`); until then a reader sees the lower bound.
 ///
+/// The joined exact readings also drive the window's learned latch reserve
+/// m (L5, [`kui_frame::ReserveController`]), kept per (display, frame
+/// latency). The controller takes a key at its first exact reading, so a
+/// window with none (no Metal layer) keeps the scheduler's m; from then on
+/// each such reading is one outcome, read against the depth of the last
+/// drain, and a new m goes to the wake slot.
+///
 /// Cost per presented frame without `metrics`: one table write when the
 /// frame is noted; then one drain of the layer's ring after each commit
 /// (and on the timed wake), with, per reading, a host-clock conversion (a
 /// resample at most once a second), a scan of the 16-entry table, a depth
-/// sample and one store of the exact event. Each drain also reads the
-/// display generation, refreshes the depth estimate (32 buckets) and stores
-/// it. No lock, no allocation, and no clock read but the resample. An idle
-/// window takes at most one timed wake per burst. `metrics` adds the record
-/// amend under the frame-record mutex, the input-to-glass histograms under
-/// their mutex, and the counters.
+/// sample, one store of the exact event and one reserve outcome (a handful
+/// of compares and one entry write). Each drain also reads the display
+/// generation and the frame latency, refreshes the depth estimate (32
+/// buckets) and stores it, and stores m when it changed. No lock, no
+/// allocation, and no clock read but the resample. An idle window takes at
+/// most one timed wake per burst. `metrics` adds the record amend under the
+/// frame-record mutex, the input-to-glass histograms under their mutex, the
+/// counters, a load of the reserve's floor and, when the reserve's report
+/// changed, a copy of it under the hub's mutex.
 struct PresentedTimes {
     join: kui_frame::PresentedJoin,
     depth: kui_frame::DisplayDepth,
     /// The present mode and display generation the depth belongs to.
     present_mode: Option<PresentMode>,
     display_generation: u64,
+    /// The learned latch reserve; the key the window is on, and whether
+    /// the controller follows it yet (from its first exact reading).
+    reserve: kui_frame::ReserveController,
+    key: kui_frame::ReserveKey,
+    reserve_armed: bool,
+    /// The depth estimate at the last drain, which the reserve reads.
+    depth_estimate: Option<i64>,
+    /// The m last stored on the wake slot.
+    published_reserve: Option<Duration>,
+    /// The reserve's report last copied to the window's hub.
+    #[cfg(feature = "metrics")]
+    reported: kui_frame::ReserveReport,
     /// The newest frame noted before the depth's last reset: its reading,
     /// and every older one, belongs to the previous display or mode.
     reset_at_frame: u64,
@@ -1033,6 +1065,16 @@ impl PresentedTimes {
             depth: kui_frame::DisplayDepth::new(),
             present_mode: None,
             display_generation: 0,
+            reserve: kui_frame::ReserveController::new(),
+            key: kui_frame::ReserveKey {
+                display: 0,
+                frame_latency: 0,
+            },
+            reserve_armed: false,
+            depth_estimate: None,
+            published_reserve: None,
+            #[cfg(feature = "metrics")]
+            reported: kui_frame::ReserveReport::EMPTY,
             reset_at_frame: 0,
             newest_noted: 0,
             newest_exact: 0,
@@ -1057,17 +1099,24 @@ impl PresentedTimes {
         Some(period * READING_WAIT_REFRESHES)
     }
 
-    /// Reset the depth when the present mode or the display changed: every
-    /// frame noted so far belongs to the previous one. A new present mode
-    /// is noted on the window's hub (`metrics`), only when it changes.
+    /// Reset the depth when the present mode, the display or the frame
+    /// latency changed: every frame noted so far belongs to the previous
+    /// one. The reserve takes the new key at its first exact reading. A new
+    /// present mode is noted on the window's hub (`metrics`), only when it
+    /// changes.
     fn follow_display(
         &mut self,
         timings: &RenderTimings,
         wake: &WakeSlot,
-        present_mode: Option<PresentMode>,
+        presenter: &impl PresentFrame,
     ) {
+        let present_mode = presenter.present_mode();
         let display_generation = wake.display_generation();
-        if present_mode != self.present_mode || display_generation != self.display_generation {
+        let frame_latency = presenter.frame_latency();
+        if present_mode != self.present_mode
+            || display_generation != self.display_generation
+            || frame_latency != self.key.frame_latency
+        {
             #[cfg(feature = "metrics")]
             if present_mode != self.present_mode
                 && let Some(sink) = timings.sink()
@@ -1079,7 +1128,13 @@ impl PresentedTimes {
             self.present_mode = present_mode;
             self.display_generation = display_generation;
             self.depth.reset();
+            self.depth_estimate = None;
             self.reset_at_frame = self.newest_noted;
+            self.key = kui_frame::ReserveKey {
+                display: super::wake::display_of(display_generation),
+                frame_latency,
+            };
+            self.reserve_armed = false;
         }
     }
 
@@ -1128,24 +1183,27 @@ impl PresentedTimes {
         self.settle(timings, wake, presenter);
     }
 
-    /// Remember a presented frame's drawable, with the refresh it aimed at.
-    /// `present_mode` is the mode it was presented in: a change resets the
-    /// depth before the frame counts toward it.
+    /// Remember a presented frame's drawable, with the refresh it aimed at,
+    /// its deadline and its present call's return. `presenter`'s present
+    /// mode is the mode it was presented in: a change resets the depth
+    /// before the frame counts toward it.
     fn note(
         &mut self,
         timings: &RenderTimings,
         wake: &WakeSlot,
         snapshot: &FrameSnapshot,
         outcome: SurfaceFrameOutcome,
-        present_mode: Option<PresentMode>,
+        presenter: &impl PresentFrame,
     ) {
+        use kui_frame::timings::stamp_ns;
+
         let Some(drawable_id) = outcome.drawable_id() else {
             return;
         };
         if outcome.status() != SurfaceFrameStatus::Submitted {
             return;
         }
-        self.follow_display(timings, wake, present_mode);
+        self.follow_display(timings, wake, presenter);
         self.newest_noted = snapshot.frame_id;
         let period_ns = u64::try_from(snapshot.native_period.as_nanos()).unwrap_or(u64::MAX);
         self.wait_period_ns = period_ns;
@@ -1153,8 +1211,10 @@ impl PresentedTimes {
         let given_up = self.join.note(kui_frame::PendingPresent {
             frame_id: snapshot.frame_id,
             drawable_id,
-            target_ns: snapshot.target.map_or(0, kui_frame::timings::stamp_ns),
+            target_ns: snapshot.target.map_or(0, stamp_ns),
             period_ns,
+            deadline_ns: snapshot.deadline.map_or(0, stamp_ns),
+            present_returned_ns: outcome.present_returned_at().map_or(0, stamp_ns),
         });
         #[cfg(feature = "metrics")]
         if given_up.is_some()
@@ -1166,18 +1226,32 @@ impl PresentedTimes {
         let _ = (timings, given_up);
     }
 
-    /// Join every reading that arrived to its frame, store the newest exact
-    /// presented event and the window's display depth on `wake`.
+    /// Join every reading that arrived to its frame, feed the exact ones to
+    /// the learned reserve, and store the newest exact presented event, the
+    /// window's display depth and a new m on `wake`.
     fn settle(
         &mut self,
         timings: &RenderTimings,
         wake: &WakeSlot,
         presenter: &mut impl PresentFrame,
     ) {
-        self.follow_display(timings, wake, presenter.present_mode());
+        self.follow_display(timings, wake, presenter);
+        // TODO(F-80): frame-start lateness is measured only with `metrics`,
+        // so a build without it keeps the unmeasured floor (1.5 ms); F-80
+        // measures latch-started starts in every build and drops this cfg.
+        #[cfg(feature = "metrics")]
+        if let Some(floor) = wake.reserve_floor()
+            && floor != self.reserve.floor()
+        {
+            self.reserve.set_floor(floor);
+        }
         let Self {
             join,
             depth,
+            reserve,
+            key,
+            reserve_armed,
+            depth_estimate,
             reset_at_frame,
             newest_exact,
             ..
@@ -1213,24 +1287,55 @@ impl PresentedTimes {
                     render_cost: None,
                 });
             }
-            if pending.frame_id > *reset_at_frame
-                && let Some(refreshes) = kui_frame::refreshes_after_target(
-                    kui_frame::timings::stamp_ns(at),
-                    pending.target_ns,
-                    pending.period_ns,
-                )
-            {
+            if pending.frame_id <= *reset_at_frame {
+                return;
+            }
+            let presented_ns = kui_frame::timings::stamp_ns(at);
+            if let Some(refreshes) = kui_frame::refreshes_after_target(
+                presented_ns,
+                pending.target_ns,
+                pending.period_ns,
+            ) {
                 depth.sample(refreshes);
+            }
+            if !*reserve_armed && pending.period_ns > 0 {
+                *reserve_armed = true;
+                reserve.follow(*key, Duration::from_nanos(pending.period_ns), None);
+            }
+            if *reserve_armed {
+                reserve.observe(
+                    &kui_frame::PresentedOutcome {
+                        presented_ns,
+                        exact: true,
+                        target_ns: pending.target_ns,
+                        deadline_ns: pending.deadline_ns,
+                        present_returned_ns: pending.present_returned_ns,
+                        period_ns: pending.period_ns,
+                    },
+                    *depth_estimate,
+                );
             }
         });
         let estimate = self.depth.estimate();
+        self.depth_estimate = estimate;
         wake.note_display_depth(estimate);
+        if let Some(m) = self.reserve.reserve().filter(|_| self.reserve_armed)
+            && self.published_reserve != Some(m)
+        {
+            self.published_reserve = Some(m);
+            wake.note_latch_reserve(m);
+        }
         #[cfg(feature = "metrics")]
         if let Some(sink) = timings.sink() {
             if dropped > 0 {
                 sink.note_presented_dropped(dropped);
             }
             sink.note_display_depth(estimate);
+            let report = self.reserve.report();
+            if report != self.reported {
+                self.reported = report;
+                sink.note_latch_reserve(&report);
+            }
         }
         #[cfg(not(feature = "metrics"))]
         let _ = (timings, dropped);
@@ -5239,6 +5344,8 @@ mod tests {
         gpu_sentinels: bool,
         /// Sentinels not yet yielded.
         gpu_pending: Vec<crate::graphics::FrameGpuCost>,
+        /// How long before its target a frame's present call returns.
+        lead: Duration,
     }
 
     impl ReadingPresenter {
@@ -5265,6 +5372,7 @@ mod tests {
                 harvest: None,
                 gpu_sentinels: false,
                 gpu_pending: Vec::new(),
+                lead: Duration::from_millis(2),
             }
         }
 
@@ -5324,7 +5432,7 @@ mod tests {
             if let Some(tx) = &self.consumed_tx {
                 tx.send(frame_id).expect("test receiver alive");
             }
-            let outcome = SurfaceFrameOutcome::submitted_at(target - Duration::from_millis(2))
+            let outcome = SurfaceFrameOutcome::submitted_at(target - self.lead)
                 .with_drawable(Some(100 + frame_id));
             if !self.gpu_sentinels {
                 return outcome;
@@ -5548,6 +5656,7 @@ mod tests {
         let presenter = ReadingPresenter::bare(|_| Arrival::NoTime { after: 1 });
         let wake = present_frames(presenter, 1);
         assert_eq!(wake.take_presented_exact(), None);
+        assert_eq!(wake.latch_reserve(), None, "no exact time, no learned m");
     }
 
     /// Readings that land out of order leave the newest frame's exact
@@ -6225,10 +6334,107 @@ mod tests {
         let frames = kui_frame::MIN_DEPTH_SAMPLES as u64;
         present_snapshots(presenter, (1..=frames + 5).map(aimed), |frame_id, wake| {
             if frame_id == frames + 1 {
-                wake.note_display_changed();
+                wake.note_display_changed(2);
             }
         });
         assert_eq!(timings.display_depth(), None, "a new display, a new depth");
+    }
+
+    /// Frames before [`MISSED`] land on their target; from it on they land
+    /// a refresh late.
+    const MISSED: u64 = kui_frame::MIN_DEPTH_SAMPLES as u64 + 2;
+
+    fn late_from_missed(frame_id: u64) -> Arrival {
+        Arrival::At {
+            after: 1,
+            offset_ns: if frame_id >= MISSED { PERIOD_NS } else { 0 } + 20_000,
+        }
+    }
+
+    /// Frames 1 to `last` with deadline V(k+1) − 4 ms, frame `costly`'s
+    /// V(k+1) − 6 ms. Their present calls come back 5 ms before V(k+1).
+    fn reserve_frames(last: u64, costly: u64) -> impl Iterator<Item = FrameSnapshot> {
+        (1..=last).map(move |frame_id| {
+            let mut frame = aimed(frame_id);
+            let m = Duration::from_millis(if frame_id == costly { 6 } else { 4 });
+            frame.deadline = frame.target.map(|target| target - m);
+            frame
+        })
+    }
+
+    /// L5 in the render loop, in every build. The first exact reading
+    /// starts the window's m at 4 ms (120 Hz). Frame `MISSED` lands late
+    /// with its present call back 1 ms before its deadline: a reserve
+    /// miss, so m steps up at once to the 4.75 ms cap (1.25 m would be
+    /// 5 ms). Frame `MISSED + 1`, in flight
+    /// with the old m, misses too and moves nothing; frame `MISSED + 2`,
+    /// back after its own deadline, is a cost miss and moves nothing.
+    #[test]
+    fn a_reserve_miss_on_the_glass_raises_the_windows_reserve() {
+        let mut presenter = ReadingPresenter::bare(late_from_missed);
+        presenter.lead = Duration::from_millis(5);
+        #[cfg(feature = "metrics")]
+        let timings = observed_timings();
+        #[cfg(feature = "metrics")]
+        {
+            presenter.timings = Some(Arc::clone(&timings));
+        }
+        let frames = reserve_frames(MISSED + 2, MISSED + 2);
+        let wake = present_snapshots(presenter, frames, |_, _| {});
+        assert_eq!(wake.latch_reserve(), Some(kui_frame::RESERVE_CEILING_CAP));
+        #[cfg(feature = "metrics")]
+        {
+            let report = timings.latch_reserve();
+            let entry = report.entries[0].expect("the window's key");
+            let counts = entry.counts();
+            assert_eq!(
+                (counts.steps_up, counts.reserve_misses, counts.cost_misses),
+                (1, 2, 1),
+                "{report:?}"
+            );
+            assert_eq!(report.current, Some(entry.key()));
+        }
+    }
+
+    /// A display change restarts the depth and gives the new display its
+    /// own reserve, which starts at 4 ms; the old one keeps its 4.75 ms.
+    #[test]
+    fn a_new_display_takes_its_own_reserve() {
+        let mut presenter = ReadingPresenter::bare(|frame_id| {
+            late_from_missed(if frame_id == MISSED { MISSED } else { 0 })
+        });
+        presenter.lead = Duration::from_millis(5);
+        #[cfg(feature = "metrics")]
+        let timings = observed_timings();
+        #[cfg(feature = "metrics")]
+        {
+            presenter.timings = Some(Arc::clone(&timings));
+        }
+        let frames = reserve_frames(MISSED + 3, 0);
+        let wake = present_snapshots(presenter, frames, |frame_id, wake| {
+            if frame_id == MISSED + 2 {
+                wake.note_display_changed(2);
+            }
+        });
+        assert_eq!(wake.latch_reserve(), Some(Duration::from_millis(4)));
+        #[cfg(feature = "metrics")]
+        {
+            let report = timings.latch_reserve();
+            let reserves: Vec<_> = report
+                .entries
+                .iter()
+                .flatten()
+                .map(|entry| (entry.key().display, entry.reserve()))
+                .collect();
+            assert_eq!(
+                reserves,
+                [
+                    (0, kui_frame::RESERVE_CEILING_CAP),
+                    (2, Duration::from_millis(4))
+                ],
+                "{report:?}"
+            );
+        }
     }
 
     /// A geometry report the held frame was built at changes nothing; a
