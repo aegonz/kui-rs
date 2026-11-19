@@ -101,7 +101,8 @@ use std::time::Duration;
 
 use crate::scene::SceneId;
 use crate::window::{
-    OpenWindowResponse, WindowCommandResponse, WindowOpenRequest, WindowSessionId,
+    OpenWindowResponse, WindowCommandResponse, WindowDisplayResponse, WindowOpenRequest,
+    WindowSessionId,
 };
 use accesskit::TreeUpdate;
 
@@ -119,6 +120,7 @@ use accesskit::TreeUpdate;
 /// | Rendering | `RequestRedraw` | Trigger repaint |
 /// | Session | `UpdateSessionState` | Window-task session metadata |
 /// | Display | `NativePeriodChanged` | A window's display changed mode |
+/// | Display | `ReadDisplay` | Read the display a window is on |
 ///
 /// # Execution
 ///
@@ -155,6 +157,15 @@ pub(crate) enum AppCommand {
         session_id: WindowSessionId,
         /// Completion channel resolved after focus has been requested.
         response: WindowCommandResponse,
+    },
+
+    /// Read the display a window session is on.
+    ReadDisplay {
+        /// Session whose display to read.
+        session_id: WindowSessionId,
+        /// Completion channel resolved with the display, read on the main
+        /// thread.
+        response: WindowDisplayResponse,
     },
 
     /// Request a window session to redraw.
@@ -215,6 +226,10 @@ impl std::fmt::Debug for AppCommand {
                 .finish_non_exhaustive(),
             Self::FocusWindow { session_id, .. } => f
                 .debug_struct("FocusWindow")
+                .field("session_id", session_id)
+                .finish_non_exhaustive(),
+            Self::ReadDisplay { session_id, .. } => f
+                .debug_struct("ReadDisplay")
                 .field("session_id", session_id)
                 .finish_non_exhaustive(),
             Self::RequestRedraw { session_id, .. } => f

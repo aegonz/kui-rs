@@ -16,7 +16,7 @@ use kui::component::EventTimestamp;
 use kui::event::{WheelSequenceId, WindowEvent};
 use kui::layout::Rect;
 use kui::metrics::{FrameMetrics, PresentSubmissionMetrics, PresentedCounters, WindowTimings};
-use kui::window::{InjectError, WindowInjector, window_injector};
+use kui::window::{InjectError, WindowDisplay, WindowInjector, window_injector};
 use kui::{
     App, DynView, LatencyProfile, WindowController, WindowError, WindowInstancePolicy,
     WindowOpenRequest, WindowOptions, WindowSessionContext, WindowSessionId,
@@ -27,10 +27,11 @@ use kui_perf_harness::{FrameSample, ReportContext, aggregate_with_present_submis
 use kui_perf_schema::{DriverMode, FrameTimingsSection, Metric, NotCapturedReason};
 use kui_test::Harness;
 
-use super::display::{DisplayPlacement, main_display, place_on_display};
+use super::display::{DisplayChoice, place_on_display};
 use super::frames::FrameLog;
 use super::gaps::{PresentLog, count_parks};
 use super::load::{LoadedHost, default_threads};
+use super::plant::{Plant, PlantedStage};
 use super::pointer::{GridSweep, PointerSweep, pace_until};
 use super::resize::{RESIZE_INTERVAL, resize_size_at};
 use super::stages::InputStageSection;
@@ -38,9 +39,9 @@ use crate::dense::scrub::track_point;
 use crate::fling::{FlingDirection, FlingScript};
 use crate::probe::ReplicaReadings;
 use crate::report::{
-    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, DisplaySection, FrameStartSection,
-    LatenessSummarySection, LinkLatenessSection, LinkTickArrival, PresentModeName,
-    PresentedReadingCounts, ProfileName, WindowedExtras,
+    CANARY_REPORT_VERSION, CanaryRunReport, ClassSection, DisplayReading, DisplaySection,
+    FrameStartSection, LatenessSummarySection, LinkLatenessSection, LinkTickArrival,
+    PresentModeName, PresentedReadingCounts, ProfileName, RecordCapacity, WindowedExtras,
 };
 use crate::scene::{
     CanaryScene, LiveStimulus, REPLICA_FONT_FAMILY, SceneConfig, SceneId, T3Script, Tier,
@@ -111,12 +112,14 @@ pub struct T3Config {
     pub loaded_host: bool,
     /// Replica weights.
     pub weights: ReplicaWeights,
-    /// The system id of the display to open the window on (`--display`);
-    /// `None` opens it where KUI opens a window by default, the main
-    /// display.
-    pub display: Option<u32>,
+    /// The display to open the windows on (`--display`), by id or UUID;
+    /// `None` lets the system place them. Either way the report says which
+    /// display the window read back.
+    pub display: Option<DisplayChoice>,
     /// Keep the interval's per-frame records for [`T3Run::frames`].
     pub keep_frames: bool,
+    /// A delay planted in one stage (`--plant`), crosshair scripts only.
+    pub plant: Option<Plant>,
 }
 
 /// A windowed run's report, and its per-frame records when the config kept
@@ -134,7 +137,8 @@ pub struct T3Run {
 const RECORDS_PER_REFRESH: u64 = 2;
 
 /// The records a run of `duration` at `refresh_hz` can commit: two per
-/// refresh, plus one ring that the final read may still hold.
+/// refresh (a margin of two over a frame a refresh), plus one ring that the
+/// final read may still hold.
 fn expected_records(duration: Duration, refresh_hz: u32, ring_capacity: usize) -> usize {
     let refreshes = duration.as_secs_f64() * f64::from(refresh_hz.max(1));
     let records = (refreshes * RECORDS_PER_REFRESH as f64).ceil() as usize;
@@ -172,9 +176,6 @@ struct DriverInputs {
     secondary_cell: Arc<OnceLock<WindowSessionContext>>,
     /// Raised by `run_t3` once `App::run` returns.
     app_exited: Arc<AtomicBool>,
-    /// The highest refresh rate the window can run at, for the record
-    /// buffer's reservation.
-    expected_hz: u32,
 }
 
 /// Why the measured interval ended.
@@ -218,36 +219,44 @@ struct DriverOutcome {
     present_mode: Option<wgpu::PresentMode>,
     /// The window link's last tick period when the interval ended.
     link_period: Option<Duration>,
+    /// The primary window's display, read back at the interval's start and
+    /// end.
+    displays: [Option<WindowDisplay>; 2],
+    /// The record buffers' room at the interval's start and end.
+    record_capacity: RecordCapacity,
 }
 
 /// Open the script's window(s), measure, close them and report.
 ///
-/// Owner-run: this opens native windows, on `config.display` or the main
-/// display.
+/// Owner-run: this opens native windows, on `config.display` or where the
+/// system places them.
 pub fn run_t3(config: &T3Config) -> Result<T3Run> {
     windows_allowed(std::env::var_os(NO_WINDOWS_ENV).as_deref())?;
+    ensure_plant_script(config)?;
     let windows = windows_for(config)?;
     let regions = ensure_script_regions(config.script, probe_regions(config)?)?;
-    let displays = kui::window::active_displays();
-    let place = |scene: &dyn CanaryScene| {
-        config
-            .display
-            .map(|id| place_on_display(&displays, id, window_size(scene)))
-            .transpose()
-    };
-    let primary_place = place(windows.primary.as_ref())?;
-    let secondary_place = windows
-        .secondary
+    let placement = config
+        .display
         .as_ref()
-        .map(|secondary| place(secondary.as_ref()))
-        .transpose()?
-        .flatten();
-    let display = primary_place
-        .map(|placement| placement.display)
-        .or_else(|| main_display(&displays));
-    let display_hz = display
-        .and_then(|display| display.refresh_millihertz)
-        .map_or(0, |millihertz| millihertz.div_ceil(1_000));
+        .map(|choice| {
+            let mut frames = vec![window_frame(windows.primary.as_ref())];
+            frames.extend(windows.secondary.as_deref().map(window_frame));
+            place_on_display(&kui::window::active_displays(), choice, &frames)
+        })
+        .transpose()?;
+    let at = |index: usize| {
+        placement
+            .as_ref()
+            .map(|placement| (placement.display.id, placement.positions[index]))
+    };
+    let positions: Vec<[i32; 2]> = placement.as_ref().map_or_else(Vec::new, |placement| {
+        placement
+            .positions
+            .iter()
+            .map(|&position| <[i32; 2]>::from(position))
+            .collect()
+    });
+    let _plant = super::plant::arm(config.plant);
     windows.primary.setup();
     if let Some(secondary) = &windows.secondary {
         secondary.setup();
@@ -263,7 +272,6 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
         primary_cell: Arc::clone(&primary_cell),
         secondary_cell: Arc::clone(&secondary_cell),
         app_exited: Arc::clone(&app_exited),
-        expected_hz: config.refresh_hz.max(display_hz),
     });
     // client-app's App uses this default font (`src/app/bootstrap.rs:50`), so
     // T3 shapes and rasterizes the same faces the app does.
@@ -280,7 +288,7 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
                 windows.primary.as_ref(),
                 config.profile,
                 "KUI canary",
-                primary_place,
+                at(0),
             ),
         ));
     if let Some(secondary) = &windows.secondary {
@@ -296,7 +304,7 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
                     secondary.as_ref(),
                     config.profile,
                     "KUI canary secondary",
-                    secondary_place,
+                    at(1),
                 ),
             ));
     }
@@ -308,7 +316,19 @@ pub fn run_t3(config: &T3Config) -> Result<T3Run> {
     let outcome = driver
         .join()
         .map_err(|_| anyhow!("the T3 driver thread panicked"))??;
-    build_report(config, &windows, outcome, &present_final, display)
+    build_report(config, &windows, outcome, &present_final, positions)
+}
+
+/// Refuse a plant on a script it cannot reach: only the crosshair sweep
+/// stamps before it sends, and only RS-01's crosshair frames each render
+/// the chart.
+fn ensure_plant_script(config: &T3Config) -> Result<()> {
+    ensure!(
+        config.plant.is_none() || matches!(config.script, T3Script::Crosshair { .. }),
+        "--plant needs a crosshair script, not {}",
+        config.script.label()
+    );
+    Ok(())
 }
 
 fn windows_for(config: &T3Config) -> Result<Windows> {
@@ -413,11 +433,20 @@ fn window_size(scene: &dyn CanaryScene) -> (u32, u32) {
     (width as u32, height as u32)
 }
 
+/// A scene's window's outer size, title bar included: what must fit the
+/// display's visible frame. Its content size where the system cannot say
+/// (off the main thread, off macOS).
+fn window_frame(scene: &dyn CanaryScene) -> (f64, f64) {
+    let (width, height) = window_size(scene);
+    let content = (f64::from(width), f64::from(height));
+    kui::window::titled_window_frame_size(content).unwrap_or(content)
+}
+
 fn window_options(
     scene: &dyn CanaryScene,
     profile: LatencyProfile,
     title: &str,
-    placement: Option<DisplayPlacement>,
+    placement: Option<(u32, (i32, i32))>,
 ) -> WindowOptions {
     let (width, height) = window_size(scene);
     let options = WindowOptions::new(title)
@@ -425,9 +454,7 @@ fn window_options(
         .latency_profile(profile)
         .focus_on_open(true);
     match placement {
-        Some(placement) => options
-            .display(placement.display.id)
-            .position(placement.position.0, placement.position.1),
+        Some((display, (x, y))) => options.display(display).position(x, y),
         None => options,
     }
 }
@@ -454,7 +481,7 @@ fn drive(inputs: &DriverInputs) -> Result<DriverOutcome> {
         },
         None => None,
     };
-    let result = measure(inputs, primary_id, secondary_id);
+    let result = measure(inputs, &controller, primary_id, secondary_id);
     let secondary_closed = secondary_id.map_or(Ok(()), |id| close_session(&controller, id));
     let primary_closed = close_session(&controller, primary_id);
     after_close(result, secondary_closed.and(primary_closed))
@@ -474,8 +501,128 @@ fn after_close<T>(result: Result<T>, closed: Result<()>) -> Result<T> {
     }
 }
 
+/// The display `session`'s window is on, read on the main thread.
+fn read_display(
+    controller: &WindowController,
+    session: WindowSessionId,
+) -> Result<Option<WindowDisplay>> {
+    pollster::block_on(controller.display(session))
+        .map_err(|error| anyhow!("reading the window's display: {error}"))
+}
+
+/// The refresh rate the record buffers reserve for: the display's highest,
+/// as the window read it back, else the declared rate.
+fn reserve_hz(display: Option<&WindowDisplay>, declared_hz: u32) -> u32 {
+    display
+        .and_then(|display| {
+            display
+                .info
+                .max_refresh_millihertz
+                .max(display.info.current_refresh_millihertz)
+        })
+        .map_or(declared_hz, |millihertz| millihertz.div_ceil(1_000))
+}
+
+/// The stimuli, the script and the loaded-host spinners of a run.
+struct RunningInputs {
+    stop: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+    script: JoinHandle<()>,
+    load: Option<LoadedHost>,
+}
+
+impl RunningInputs {
+    fn start(inputs: &DriverInputs, injector: WindowInjector) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut stimuli = inputs.primary.live_stimuli();
+        if let Some(secondary) = &inputs.secondary {
+            stimuli.extend(secondary.live_stimuli());
+        }
+        let workers = spawn_stimuli(stimuli, &stop);
+        let receipt_plant = inputs
+            .config
+            .plant
+            .filter(|plant| plant.stage == PlantedStage::ReceiptToDequeue)
+            .map(Plant::delay);
+        let script = spawn_script(
+            inputs.config.script,
+            injector,
+            inputs.regions.0,
+            receipt_plant,
+            &stop,
+        );
+        let load = inputs
+            .config
+            .loaded_host
+            .then(|| LoadedHost::start(default_threads()));
+        Self {
+            stop,
+            workers,
+            script,
+            load,
+        }
+    }
+
+    /// Stop them all and wait for them.
+    fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        for worker in self.workers {
+            let _ = worker.join();
+        }
+        let _ = self.script.join();
+        drop(self.load);
+    }
+}
+
+/// The interval's record readers and the room each held at the start.
+struct Readers {
+    primary: WindowTimingsReader,
+    secondary: Option<WindowTimingsReader>,
+    capacity_at_start: (u64, Option<u64>),
+}
+
+/// The interval's record readers, each with room reserved for every record
+/// of a `duration` interval at `reserved_for_hz`, so the driver's copy of
+/// each frame's record never allocates; and that room at the start.
+fn start_readers(
+    duration: Duration,
+    reserved_for_hz: u32,
+    primary: &Arc<WindowTimings>,
+    secondary: Option<Arc<WindowTimings>>,
+    started: Instant,
+) -> Result<Readers> {
+    let expected = |timings: &WindowTimings| {
+        expected_records(duration, reserved_for_hz, timings.ring().capacity())
+    };
+    let reader = WindowTimingsReader::try_start_with_capacity(
+        Arc::clone(primary),
+        started,
+        expected(primary),
+    )
+    .context("reserving the interval's frame records")?;
+    let secondary = secondary
+        .map(|timings| {
+            let expected = expected(&timings);
+            WindowTimingsReader::try_start_with_capacity(timings, started, expected)
+        })
+        .transpose()
+        .context("reserving the second window's frame records")?;
+    let capacity = (
+        reader.records_capacity() as u64,
+        secondary
+            .as_ref()
+            .map(|reader| reader.records_capacity() as u64),
+    );
+    Ok(Readers {
+        primary: reader,
+        secondary,
+        capacity_at_start: capacity,
+    })
+}
+
 fn measure(
     inputs: &DriverInputs,
+    controller: &WindowController,
     primary_id: WindowSessionId,
     secondary_id: Option<WindowSessionId>,
 ) -> Result<DriverOutcome> {
@@ -487,18 +634,8 @@ fn measure(
     let injector = window_injector(primary_id).context(
         "the window closed during the warm-up (or registered no injector: kui `testing` feature)",
     )?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut stimuli = inputs.primary.live_stimuli();
-    if let Some(secondary) = &inputs.secondary {
-        stimuli.extend(secondary.live_stimuli());
-    }
-    let workers = spawn_stimuli(stimuli, &stop);
-    let script = spawn_script(inputs.config.script, injector, inputs.regions.0, &stop);
-    let load = inputs
-        .config
-        .loaded_host
-        .then(|| LoadedHost::start(default_threads()));
-    let loaded_threads = load.as_ref().map_or(0, LoadedHost::threads);
+    let running = RunningInputs::start(inputs, injector);
+    let loaded_threads = running.load.as_ref().map_or(0, LoadedHost::threads);
     // The display-move runs: measure only on the destination.
     // The stimuli already run, so the link ticks while the owner drags.
     if let Some(hz) = inputs.config.expect_move_to {
@@ -506,37 +643,43 @@ fn measure(
             windows_open(&inputs.app_exited, primary_id, secondary_id)
         });
         if let Err(error) = moved {
-            stop.store(true, Ordering::Release);
-            for worker in workers {
-                let _ = worker.join();
-            }
-            let _ = script.join();
-            drop(load);
+            running.stop();
             return Err(error);
         }
     }
+    let display_at_start = match read_display(controller, primary_id) {
+        Ok(display) => display,
+        Err(error) => {
+            running.stop();
+            return Err(error);
+        }
+    };
+    let reserved_for_hz = reserve_hz(display_at_start.as_ref(), inputs.config.refresh_hz);
     let (present_baseline, baseline_metrics) = aligned_baseline();
     let mut sampler = MetricsSampler::starting_at(baseline_metrics);
-    // Room for every record of the interval, reserved before it starts, so
-    // the driver's copy of each frame's record never allocates.
-    let expected = expected_records(
-        inputs.config.duration,
-        inputs.expected_hz,
-        primary_timings.ring().capacity(),
-    );
     let presented_at_start = primary_timings.presented_counters();
     let lateness_at_start = primary_timings.link_lateness();
     let timed_wakes_at_start = primary_timings.presented_timed_wakes();
     let depth_changes_at_start = primary_timings.display_depth_changes();
     let started = Instant::now();
-    let mut reader = WindowTimingsReader::try_start_with_capacity(
-        Arc::clone(&primary_timings),
+    let readers = start_readers(
+        inputs.config.duration,
+        reserved_for_hz,
+        &primary_timings,
+        secondary_timings,
         started,
-        expected,
-    )
-    .context("reserving the interval's frame records")?;
-    let mut secondary_reader =
-        secondary_timings.map(|timings| WindowTimingsReader::start(timings, started));
+    );
+    let Readers {
+        primary: mut reader,
+        secondary: mut secondary_reader,
+        capacity_at_start,
+    } = match readers {
+        Ok(readers) => readers,
+        Err(error) => {
+            running.stop();
+            return Err(error);
+        }
+    };
     let mut log = PresentLog::start(&primary_timings);
     let end = run_interval(
         started,
@@ -559,7 +702,16 @@ fn measure(
     let ended = Instant::now();
     log.poll(&primary_timings);
     let (primary, records) = reader.finish_with_records(ended);
-    let secondary = secondary_reader.map(|active| active.finish(ended));
+    let secondary = secondary_reader.map(|active| active.finish_with_records(ended));
+    let record_capacity = RecordCapacity {
+        reserved_for_hz,
+        primary: [capacity_at_start.0, records.capacity() as u64],
+        secondary: capacity_at_start
+            .1
+            .zip(secondary.as_ref())
+            .map(|(start, (_, records))| [start, records.capacity() as u64]),
+    };
+    let secondary = secondary.map(|(section, _)| section);
     let display_depth = primary_timings.display_depth();
     let presented_readings =
         presented_since(presented_at_start, primary_timings.presented_counters());
@@ -572,12 +724,8 @@ fn measure(
         .saturating_sub(depth_changes_at_start);
     let present_mode = primary_timings.present_mode();
     let link_period = primary_timings.link_period();
-    stop.store(true, Ordering::Release);
-    for worker in workers {
-        let _ = worker.join();
-    }
-    let _ = script.join();
-    drop(load);
+    let display_at_end = read_display(controller, primary_id);
+    running.stop();
     Ok(DriverOutcome {
         end: end?,
         samples: sampler.samples,
@@ -597,6 +745,8 @@ fn measure(
         display_depth_changes,
         present_mode,
         link_period,
+        displays: [display_at_start, display_at_end?],
+        record_capacity,
     })
 }
 
@@ -901,16 +1051,23 @@ fn spawn_script(
     script: T3Script,
     injector: WindowInjector,
     regions: Regions,
+    receipt_plant: Option<Duration>,
     stop: &Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let stop = Arc::clone(stop);
-    thread::spawn(move || run_script(script, injector, regions, &stop))
+    thread::spawn(move || run_script(script, injector, regions, receipt_plant, &stop))
 }
 
-fn run_script(script: T3Script, injector: WindowInjector, regions: Regions, stop: &AtomicBool) {
+fn run_script(
+    script: T3Script,
+    injector: WindowInjector,
+    regions: Regions,
+    receipt_plant: Option<Duration>,
+    stop: &AtomicBool,
+) {
     match script {
-        T3Script::Crosshair { hz } => sweep(injector, regions.pointer, hz, stop),
-        T3Script::Replay { .. } => sweep(injector, regions.pointer, 120, stop),
+        T3Script::Crosshair { hz } => sweep(injector, regions.pointer, hz, receipt_plant, stop),
+        T3Script::Replay { .. } => sweep(injector, regions.pointer, 120, None, stop),
         T3Script::InactivePulseCaret => {
             let _ = injector.window_focus(false);
         }
@@ -945,7 +1102,16 @@ fn steps(interval: Duration, count: u64) -> Duration {
     interval * u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-fn sweep(injector: WindowInjector, region: Option<Rect>, hz: u32, stop: &AtomicBool) {
+/// The pointer sweep. With `receipt_plant`, each move is stamped, held for
+/// that long, then sent with its stamp: the hold lands between the input's
+/// receipt and its dequeue.
+fn sweep(
+    injector: WindowInjector,
+    region: Option<Rect>,
+    hz: u32,
+    receipt_plant: Option<Duration>,
+    stop: &AtomicBool,
+) {
     let Some(region) = region else {
         tracing::warn!("no pointer region; the sweep is skipped");
         return;
@@ -955,7 +1121,14 @@ fn sweep(injector: WindowInjector, region: Option<Rect>, hz: u32, stop: &AtomicB
     let mut index = 0_u64;
     while !stop.load(Ordering::Acquire) {
         let (x, y) = sweep.position(index);
-        let _ = injector.mouse_moved(x, y);
+        let _ = match receipt_plant {
+            Some(delay) => {
+                let stamp = EventTimestamp::now();
+                super::plant::spin(delay);
+                injector.mouse_moved_at(x, y, stamp)
+            }
+            None => injector.mouse_moved(x, y),
+        };
         index += 1;
         pace_until(started + steps(sweep.interval(), index));
     }
@@ -1246,7 +1419,7 @@ fn build_report(
     windows: &Windows,
     outcome: DriverOutcome,
     present_final: &PresentSubmissionMetrics,
-    display: Option<kui::window::ActiveDisplay>,
+    window_positions: Vec<[i32; 2]>,
 ) -> Result<T3Run> {
     check_interval(outcome.end, config.duration)?;
     // The stimuli start publishing just before the interval and stop just
@@ -1323,12 +1496,18 @@ fn build_report(
         link_lateness: link_lateness_section(&outcome.link_lateness),
         presented_timed_wakes: outcome.presented_timed_wakes,
         display: DisplaySection::new(
-            config.display,
-            display,
+            config.display.clone(),
+            outcome
+                .displays
+                .each_ref()
+                .map(|display| display.as_ref().map(DisplayReading::from)),
+            window_positions,
             outcome.present_mode.map(PresentModeName::from),
             outcome.link_period,
         ),
         input_stages: InputStageSection::from_records(&outcome.records),
+        record_capacity: outcome.record_capacity,
+        plant: config.plant,
     };
     let mut readings = ReplicaReadings::not_captured(NotCapturedReason::DriverLacksMeasurement);
     let scene_readings = windows.primary.readings();
@@ -1393,6 +1572,7 @@ mod tests {
             weights: ReplicaWeights::default(),
             display: None,
             keep_frames: false,
+            plant: None,
         }
     }
 
@@ -2223,7 +2403,7 @@ mod tests {
         outcome: DriverOutcome,
         present_final: &PresentSubmissionMetrics,
     ) -> Result<CanaryRunReport> {
-        build_report(config, windows, outcome, present_final, None).map(|run| run.report)
+        build_report(config, windows, outcome, present_final, Vec::new()).map(|run| run.report)
     }
 
     fn outcome(interval_ns: RangeInclusive<u64>) -> DriverOutcome {
@@ -2246,6 +2426,12 @@ mod tests {
             display_depth_changes: 0,
             present_mode: None,
             link_period: None,
+            displays: [None, None],
+            record_capacity: RecordCapacity {
+                reserved_for_hz: 120,
+                primary: [1_024, 1_024],
+                secondary: None,
+            },
         }
     }
 
@@ -2401,7 +2587,7 @@ mod tests {
             &windows,
             run,
             &PresentSubmissionMetrics::default(),
-            None,
+            Vec::new(),
         )
         .expect("a valid report")
         .report;
@@ -2552,11 +2738,14 @@ mod tests {
         record.input_oldest_ns = at(0);
         record.input_newest_received_ns = at(200);
         record.input_newest_dequeued_ns = at(250);
+        record.input_newest_os = kui_frame::timings::OsEventTime::Os;
+        record.step_start_ns = at(1_100);
         for (stage, micros) in [
             (FrameStage::ProduceStart, 1_000),
             (FrameStage::Published, 2_500),
             (FrameStage::Dequeued, 2_550),
             (FrameStage::TakeLatest, 2_600),
+            (FrameStage::Acquired, 3_000),
             (FrameStage::PresentCalled, 4_000),
         ] {
             record.stamps_ns[stage.index()] = at(micros);
@@ -2566,10 +2755,25 @@ mod tests {
         record
     }
 
+    fn dell() -> WindowDisplay {
+        WindowDisplay {
+            id: 2,
+            uuid: None,
+            info: kui::window::DisplayInfo {
+                monitor_name: Some("DELL".to_owned()),
+                current_refresh_millihertz: Some(165_000),
+                max_refresh_millihertz: Some(165_000),
+                min_refresh_interval: None,
+                max_refresh_interval: None,
+                built_in: false,
+            },
+        }
+    }
+
     #[test]
     fn a_run_reports_its_input_stages_and_the_reader_s_wakes() {
         let mut config = config(T3Script::LiveTicks);
-        config.display = Some(2);
+        config.display = Some(DisplayChoice::Id(2));
         let windows = windows_for(&config).expect("windows");
         let mut run = outcome(0..=u64::MAX);
         run.records = (1..=4).map(answered_frame).collect();
@@ -2577,24 +2781,13 @@ mod tests {
         run.display_depth_changes = 2;
         run.present_mode = Some(wgpu::PresentMode::Immediate);
         run.link_period = Some(Duration::from_nanos(6_060_606));
-        let dell = kui::window::ActiveDisplay {
-            id: 2,
-            built_in: false,
-            main: false,
-            bounds: kui::window::DisplayBounds {
-                x: 1512.0,
-                y: 0.0,
-                width: 2560.0,
-                height: 1440.0,
-            },
-            refresh_millihertz: Some(165_000),
-        };
+        run.displays = [Some(dell()), Some(dell())];
         let run = build_report(
             &config,
             &windows,
             run,
             &PresentSubmissionMetrics::default(),
-            Some(dell),
+            vec![[1592, 6]],
         )
         .expect("a valid report");
         assert!(run.frames.is_none(), "no per-frame log unless asked for");
@@ -2603,23 +2796,56 @@ mod tests {
         };
         assert_eq!(extras.presented_timed_wakes, 3);
         assert_eq!(extras.display_depth_changes, 2);
-        assert_eq!(extras.display.requested_id, Some(2));
-        assert_eq!(extras.display.id, Metric::Measured(2));
+        assert_eq!(extras.display.requested, Some(DisplayChoice::Id(2)));
+        assert_eq!(
+            extras.display.at_start.measured().map(|reading| reading.id),
+            Some(2)
+        );
+        assert_eq!(extras.display.window_positions, [[1592, 6]]);
         assert_eq!(
             extras.display.present_mode,
             Metric::Measured(PresentModeName::Immediate)
         );
         let stages = &extras.input_stages;
         assert_eq!((stages.input_frames, stages.complete_frames), (4, 4));
-        let total = stages.total_ns.measured().expect("four complete frames");
+        let total = stages
+            .total
+            .metric()
+            .measured()
+            .expect("four complete frames");
         assert_eq!((total.samples, total.p50), (4, 12_000_000));
-        let handoff = stages.handoff_ns.measured().expect("four complete frames");
+        let handoff = stages
+            .stages_ns
+            .handoff
+            .measured()
+            .expect("four complete frames");
         assert_eq!(handoff.p50, 100_000);
         let json = serde_json::to_string(&run.report).expect("serialize");
         assert_eq!(
             crate::report::parse_canary_report(&json).expect("parse"),
             run.report
         );
+    }
+
+    /// The reservation follows the display the window read back, not the
+    /// declared rate.
+    #[test]
+    fn the_record_buffer_reserves_for_the_read_back_refresh() {
+        assert_eq!(reserve_hz(Some(&dell()), 120), 165);
+        assert_eq!(reserve_hz(None, 120), 120, "nothing read back");
+        let mut panel = dell();
+        panel.info.current_refresh_millihertz = Some(60_000);
+        panel.info.max_refresh_millihertz = Some(120_000);
+        assert_eq!(reserve_hz(Some(&panel), 75), 120, "the display's highest");
+    }
+
+    #[test]
+    fn a_plant_needs_a_crosshair_script() {
+        let mut config = config(T3Script::LiveTicks);
+        config.plant = Some("app_work=2000".parse().expect("a plant"));
+        assert!(ensure_plant_script(&config).is_err());
+        config.script = T3Script::Crosshair { hz: 120 };
+        ensure_plant_script(&config).expect("a crosshair run takes one");
     }
 
     #[test]
@@ -2634,7 +2860,7 @@ mod tests {
             &windows,
             run,
             &PresentSubmissionMetrics::default(),
-            None,
+            Vec::new(),
         )
         .expect("a valid report");
         let log = run.frames.expect("kept");

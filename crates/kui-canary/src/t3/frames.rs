@@ -23,9 +23,10 @@ use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PresentedSource
 use serde::{Deserialize, Serialize};
 
 use crate::scene::T3Script;
+use crate::t3::stages::OsTimeCause;
 
 /// Version of [`FrameLog`].
-pub const FRAME_LOG_VERSION: u32 = 1;
+pub const FRAME_LOG_VERSION: u32 = 2;
 
 /// The clock every time in a [`FrameLog`] is on.
 pub const FRAME_LOG_CLOCK: &str = "ns since the process timing epoch (std::time::Instant, \
@@ -120,6 +121,18 @@ pub struct AnsweredInput {
     pub dequeued_ns: Option<u64>,
     /// The oldest input's event time.
     pub oldest_event_ns: u64,
+    /// When the host's main thread received the oldest input.
+    pub oldest_received_ns: Option<u64>,
+    /// What the host knew of the newest input's OS event time.
+    pub os_time: OsTimeCause,
+    /// The OS time the host did not use, for a stale, rejected or skewed
+    /// stamp.
+    pub unused_os_event_ns: Option<u64>,
+    /// The newest input came from a frame this one displaced: the frame
+    /// answered no input of its own.
+    pub carried: bool,
+    /// Frames whose input this one folded in when it displaced them.
+    pub folded_frames: u32,
 }
 
 /// One frame of a windowed run.
@@ -140,8 +153,10 @@ pub struct FrameRecord {
     pub swapped_after_acquire: bool,
     /// The newest input the frame answers, if any.
     pub input: Option<AnsweredInput>,
-    /// App thread: the frame step began.
+    /// App thread: the producing iteration's loop-top clock read.
     pub produce_start_ns: Option<u64>,
+    /// App thread: the frame step began, after the iteration's event batch.
+    pub step_start_ns: Option<u64>,
     /// App thread: the rebuild returned.
     pub rebuilt_ns: Option<u64>,
     /// App thread: layout and scene sync finished.
@@ -204,6 +219,11 @@ impl FrameRecord {
             received_ns: known(record.input_newest_received_ns),
             dequeued_ns: known(record.input_newest_dequeued_ns),
             oldest_event_ns: record.input_oldest_ns,
+            oldest_received_ns: known(record.input_oldest_received_ns),
+            os_time: record.input_newest_os.into(),
+            unused_os_event_ns: known(record.input_newest_os_ns),
+            carried: record.input_newest_carried,
+            folded_frames: record.input_folded_frames,
         });
         let stamp = |stage| record.stamp(stage);
         Self {
@@ -216,6 +236,7 @@ impl FrameRecord {
             swapped_after_acquire: record.swapped_after_acquire,
             input,
             produce_start_ns: stamp(FrameStage::ProduceStart),
+            step_start_ns: known(record.step_start_ns),
             rebuilt_ns: stamp(FrameStage::Rebuilt),
             laid_out_ns: stamp(FrameStage::LaidOut),
             recorded_ns: stamp(FrameStage::Recorded),
@@ -354,6 +375,11 @@ mod tests {
         record.input_oldest_ns = at_us(19_000);
         record.input_newest_received_ns = at_us(20_400);
         record.input_newest_dequeued_ns = at_us(20_450);
+        record.input_oldest_received_ns = at_us(19_300);
+        record.input_newest_os = kui_frame::timings::OsEventTime::Stale;
+        record.input_newest_os_ns = at_us(1_000);
+        record.input_folded_frames = 1;
+        record.step_start_ns = at_us(3 * 8_333 + 50);
         record.gpu = Some(GpuFrameTiming {
             frame_id: 7,
             pass_count: 1,
@@ -374,8 +400,14 @@ mod tests {
                 received_ns: Some(at_us(20_400)),
                 dequeued_ns: Some(at_us(20_450)),
                 oldest_event_ns: at_us(19_000),
+                oldest_received_ns: Some(at_us(19_300)),
+                os_time: OsTimeCause::Stale,
+                unused_os_event_ns: Some(at_us(1_000)),
+                carried: false,
+                folded_frames: 1,
             })
         );
+        assert_eq!(frame.step_start_ns, Some(at_us(3 * 8_333 + 50)));
         assert_eq!(
             frame.produce_start_ns,
             record.stamp(FrameStage::ProduceStart)
@@ -403,6 +435,7 @@ mod tests {
         );
         assert_eq!(lower_bound.slot_gap, None, "the first presented frame");
         assert_eq!(lower_bound.input, None);
+        assert_eq!(lower_bound.step_start_ns, None);
         let mut missing = presented(2, 1);
         missing.apply_drawable_reading(DrawableReading::Missing);
         assert_eq!(

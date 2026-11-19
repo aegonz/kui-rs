@@ -38,6 +38,8 @@ fn frame(frame_id: u64, at: Instant) -> FrameTimings {
             at + Duration::from_micros(1_000 + 100 * offset as u64),
         );
     }
+    // The frame step starts after ProduceStart, before Rebuilt.
+    record.step_start_ns = stamp_ns(at + Duration::from_micros(1_050));
     record.set_presented_lower_bound();
     record
 }

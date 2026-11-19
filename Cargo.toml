@@ -113,6 +113,9 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSAccessibility",
     "NSApplication",
     "NSEvent",
+    # `NSScreen.deviceDescription`, which names a screen's display id
+    # (`kui::window::active_displays`). It enables no dependency.
+    "NSGraphics",
     "NSResponder",
     "NSScreen",
     "NSView",

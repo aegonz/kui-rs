@@ -109,6 +109,8 @@ impl Element for ReplicaChartElement {
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
+        // A run that checks its stage breakdown plants app work here.
+        crate::t3::plant::spin_planted_app_work();
         // MR-21: client-app clones its ChartModel on every live paint.
         let model = self.feed.snapshot();
         let visible = model.visible(self.visible_candles);

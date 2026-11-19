@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::probe::ReplicaReadings;
 use crate::scene::{ColdTransition, FramePopulation, SceneId, T3Script, Tier};
+use crate::t3::display::DisplayChoice;
+use crate::t3::plant::Plant;
 use crate::t3::stages::InputStageSection;
 use crate::weights::ReplicaWeights;
 use crate::workload::WorkloadReadings;
@@ -22,9 +24,12 @@ use crate::workload::WorkloadReadings;
 /// 5: `ClassSection` carries allocations per frame and `ReplicaReadings` the B scenes' workload.
 /// 6: `WindowedExtras` carries the display depth and the drawable readings that joined no frame,
 ///    and its FrameTimings sections the presented times against their targets.
-/// 7: `WindowedExtras` carries the input frames' stage breakdown, the display and present mode,
-///    the presented-time reader's timed wakes and the display depth's changes.
-pub const CANARY_REPORT_VERSION: u32 = 7;
+/// 7: `WindowedExtras` carries the primary window's link lateness.
+/// 8: `WindowedExtras` carries the input frames' nine-stage breakdown, the display read back from
+///    the window at the interval's start and end, the present mode, the presented-time reader's
+///    timed wakes, the display depth's changes, the record buffers' capacity and the planted
+///    delay, if any.
+pub const CANARY_REPORT_VERSION: u32 = 8;
 /// Document kind used in errors.
 pub const CANARY_REPORT_DOCUMENT: &str = "canary report";
 /// Document kind used in cold-tier errors.
@@ -177,6 +182,46 @@ pub struct WindowedExtras {
     /// Where the primary window's input-answering frames spent their time,
     /// stage by stage.
     pub input_stages: InputStageSection,
+    /// Room in the driver's record buffers at the interval's start and end.
+    pub record_capacity: RecordCapacity,
+    /// The delay `--plant` put in one stage; `None` for a run without one.
+    pub plant: Option<Plant>,
+}
+
+/// Records each window's buffer held room for, at the interval's start and
+/// at its end.
+///
+/// The start reserves for twice the refresh rate read back from the
+/// window's display (a frame and a replaced frame per refresh), plus a
+/// ring; a buffer that grew allocated during the interval, so the run is
+/// not valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordCapacity {
+    /// The refresh rate the reservation was made for, in Hz.
+    pub reserved_for_hz: u32,
+    /// The primary window's buffer: `[start, end]`.
+    pub primary: [u64; 2],
+    /// The second window's buffer (RS-08): `[start, end]`.
+    pub secondary: Option<[u64; 2]>,
+}
+
+impl RecordCapacity {
+    fn validate(&self) -> Result<()> {
+        for (window, capacity) in [
+            ("primary", Some(self.primary)),
+            ("secondary", self.secondary),
+        ] {
+            if let Some([start, end]) = capacity {
+                ensure!(
+                    start == end,
+                    "{CANARY_REPORT_DOCUMENT}: the {window} record buffer grew from {start} to \
+                     {end} during the interval"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How late a window's loop woke and took its display link's ticks over
@@ -289,21 +334,52 @@ impl From<wgpu::PresentMode> for PresentModeName {
     }
 }
 
-/// The display a windowed run opened on.
+/// A display as the window read it back (`WindowController::display`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayReading {
+    /// The system id (`CGDirectDisplayID`).
+    pub id: u32,
+    /// The display's UUID; `None` when the system gives none.
+    pub uuid: Option<String>,
+    /// `NSScreen.localizedName`.
+    pub name: Option<String>,
+    /// The current refresh rate, in mHz.
+    pub refresh_millihertz: Option<u32>,
+    /// The highest refresh rate the display can run at, in mHz.
+    pub max_refresh_millihertz: Option<u32>,
+    /// Whether it is the built-in panel.
+    pub built_in: bool,
+}
+
+impl From<&kui::window::WindowDisplay> for DisplayReading {
+    fn from(display: &kui::window::WindowDisplay) -> Self {
+        Self {
+            id: display.id,
+            uuid: display.uuid.clone(),
+            name: display.info.monitor_name.clone(),
+            refresh_millihertz: display.info.current_refresh_millihertz,
+            max_refresh_millihertz: display.info.max_refresh_millihertz,
+            built_in: display.info.built_in,
+        }
+    }
+}
+
+/// The display a windowed run measured on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisplaySection {
-    /// `--display`: the id the run asked for; `None` when it named none and
-    /// the window opened on the main display.
-    pub requested_id: Option<u32>,
-    /// The display's system id (`CGDirectDisplayID`): the requested one, or
-    /// the main display. Not captured off macOS.
-    pub id: Metric<u32>,
-    /// Whether it is the built-in panel.
-    pub built_in: bool,
-    /// Its current mode's refresh rate (`CGDisplayModeGetRefreshRate`), in
-    /// mHz: the display's native rate.
-    pub mode_refresh_millihertz: Metric<u32>,
+    /// `--display`: the display the run asked for, by id or UUID; `None`
+    /// when it named none and the system placed the window.
+    pub requested: Option<DisplayChoice>,
+    /// The primary window's display, read back from the window when the
+    /// interval started. Not captured off macOS.
+    pub at_start: Metric<DisplayReading>,
+    /// The same, read back when the interval ended.
+    pub at_end: Metric<DisplayReading>,
+    /// Each window's frame top-left as the run placed it, in global logical
+    /// points; empty when the system placed them.
+    pub window_positions: Vec<[i32; 2]>,
     /// The window link's last tick period when the interval ended: the rate
     /// the window actually ran at.
     pub link_period_ns: Metric<u64>,
@@ -312,29 +388,51 @@ pub struct DisplaySection {
 }
 
 impl DisplaySection {
-    /// The section for a run that asked for `requested` and opened on
-    /// `display` (`None`: no display listed).
+    /// The section for a run that asked for `requested`, placed its windows
+    /// at `window_positions`, and read back `at_start` and `at_end`.
     pub fn new(
-        requested: Option<u32>,
-        display: Option<kui::window::ActiveDisplay>,
+        requested: Option<DisplayChoice>,
+        readings: [Option<DisplayReading>; 2],
+        window_positions: Vec<[i32; 2]>,
         present_mode: Option<PresentModeName>,
         link_period: Option<std::time::Duration>,
     ) -> Self {
         let absent = NotCapturedReason::DriverLacksMeasurement;
+        let [at_start, at_end] = readings;
         Self {
-            requested_id: requested,
-            id: Metric::from_option(display.map(|display| display.id), absent),
-            built_in: display.is_some_and(|display| display.built_in),
-            mode_refresh_millihertz: Metric::from_option(
-                display.and_then(|display| display.refresh_millihertz),
-                absent,
-            ),
+            requested,
+            at_start: Metric::from_option(at_start, absent),
+            at_end: Metric::from_option(at_end, absent),
+            window_positions,
             link_period_ns: Metric::from_option(
                 link_period.map(|period| u64::try_from(period.as_nanos()).unwrap_or(u64::MAX)),
                 absent,
             ),
             present_mode: Metric::from_option(present_mode, NotCapturedReason::NoPresentedFrames),
         }
+    }
+
+    /// The window stayed on the display the run asked for: the first
+    /// reading is the requested display, and the second the first.
+    fn validate(&self) -> Result<()> {
+        if let Some(requested) = &self.requested {
+            ensure!(
+                self.at_start.measured().is_some_and(|reading| {
+                    requested.names(reading.id, reading.uuid.as_deref())
+                }),
+                "{CANARY_REPORT_DOCUMENT}: the run asked for display {requested} and its window \
+                 read back {:?}",
+                self.at_start
+            );
+        }
+        ensure!(
+            self.at_end == self.at_start,
+            "{CANARY_REPORT_DOCUMENT}: the window started the interval on {:?} and ended it on \
+             {:?}",
+            self.at_start,
+            self.at_end
+        );
+        Ok(())
     }
 }
 
@@ -457,13 +555,8 @@ impl CanaryRunReport {
                 validate_display_depth(&extras.display_depth)?;
                 validate_presented_coverage(&extras.primary_timings)?;
                 extras.input_stages.validate(CANARY_REPORT_DOCUMENT)?;
-                ensure!(
-                    extras.display.requested_id.is_none()
-                        || extras.display.id.measured() == extras.display.requested_id.as_ref(),
-                    "{CANARY_REPORT_DOCUMENT}: the run asked for display {:?} and reports {:?}",
-                    extras.display.requested_id,
-                    extras.display.id
-                );
+                extras.display.validate()?;
+                extras.record_capacity.validate()?;
             }
             (Tier::T3, Metric::NotCaptured(_)) => {
                 bail!("{CANARY_REPORT_DOCUMENT}: a T3 run must carry windowed extras")
@@ -990,8 +1083,8 @@ mod tests {
     }
 
     #[test]
-    fn input_stages_and_the_display_are_report_version_7() {
-        const { assert!(CANARY_REPORT_VERSION >= 7) };
+    fn nine_stages_and_the_read_back_display_are_report_version_8() {
+        const { assert!(CANARY_REPORT_VERSION >= 8) };
     }
 
     /// An older report fails on its version, with both versions named, not
@@ -1026,48 +1119,110 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_display_section_says_what_the_run_asked_for_and_got() {
-        use kui::window::{ActiveDisplay, DisplayBounds};
-
-        let dell = ActiveDisplay {
-            id: 2,
-            built_in: false,
-            main: false,
-            bounds: DisplayBounds {
-                x: 1512.0,
-                y: 0.0,
-                width: 2560.0,
-                height: 1440.0,
-            },
+    fn reading(id: u32, uuid: Option<&str>) -> DisplayReading {
+        DisplayReading {
+            id,
+            uuid: uuid.map(str::to_owned),
+            name: Some("DELL".to_owned()),
             refresh_millihertz: Some(165_000),
-        };
+            max_refresh_millihertz: Some(165_000),
+            built_in: false,
+        }
+    }
+
+    #[test]
+    fn the_display_section_says_what_the_run_asked_for_and_read_back() {
         let section = DisplaySection::new(
-            Some(2),
-            Some(dell),
+            Some(DisplayChoice::Id(2)),
+            [Some(reading(2, None)), Some(reading(2, None))],
+            vec![[1592, 6], [2792, 6]],
             Some(PresentModeName::Immediate),
             Some(std::time::Duration::from_nanos(6_060_606)),
         );
+        section
+            .validate()
+            .expect("the requested display throughout");
         let json = serde_json::to_value(&section).expect("serialize");
-        assert_eq!(json["requested_id"], 2);
-        assert_eq!(json["id"]["measured"], 2);
-        assert_eq!(json["mode_refresh_millihertz"]["measured"], 165_000);
+        assert_eq!(json["requested"]["id"], 2);
+        assert_eq!(json["at_start"]["measured"]["name"], "DELL");
+        assert_eq!(json["at_end"]["measured"]["refresh_millihertz"], 165_000);
+        assert_eq!(json["window_positions"][1][0], 2792);
         assert_eq!(json["link_period_ns"]["measured"], 6_060_606);
         assert_eq!(json["present_mode"]["measured"], "immediate");
         assert_eq!(
             serde_json::from_value::<DisplaySection>(json).expect("parse"),
             section
         );
-        let unlisted = DisplaySection::new(None, None, None, None);
+        let unlisted = DisplaySection::new(None, [None, None], Vec::new(), None, None);
         assert_eq!(
             unlisted.present_mode,
             Metric::NotCaptured(NotCapturedReason::NoPresentedFrames)
         );
-        assert!(!unlisted.built_in);
+        unlisted.validate().expect("nothing asked, nothing read");
         assert_eq!(
             PresentModeName::from(wgpu::PresentMode::Fifo),
             PresentModeName::Fifo
         );
+    }
+
+    /// A window that opened elsewhere than asked, or moved during the
+    /// interval, fails the run.
+    #[test]
+    fn a_window_off_its_requested_display_fails_the_run() {
+        let uuid = "37D8832A-2D66-02CA-B9F7-8F30A301B230";
+        let elsewhere = DisplaySection::new(
+            Some(DisplayChoice::Id(2)),
+            [Some(reading(1, None)), Some(reading(1, None))],
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(elsewhere.validate().is_err(), "opened on another display");
+        let moved = DisplaySection::new(
+            None,
+            [Some(reading(1, None)), Some(reading(2, None))],
+            Vec::new(),
+            None,
+            None,
+        );
+        let error = moved.validate().expect_err("moved during the interval");
+        assert!(error.to_string().contains("ended it on"), "{error}");
+        let by_uuid = DisplaySection::new(
+            Some(DisplayChoice::Uuid(uuid.to_owned())),
+            [Some(reading(5, Some(uuid))), Some(reading(5, Some(uuid)))],
+            Vec::new(),
+            None,
+            None,
+        );
+        by_uuid.validate().expect("named by its UUID");
+        let unread = DisplaySection::new(
+            Some(DisplayChoice::Id(2)),
+            [None, None],
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(unread.validate().is_err(), "asked for, never read back");
+    }
+
+    #[test]
+    fn a_record_buffer_that_grew_fails_the_run() {
+        let steady = RecordCapacity {
+            reserved_for_hz: 120,
+            primary: [3_424, 3_424],
+            secondary: Some([1_024, 1_024]),
+        };
+        steady.validate().expect("no growth");
+        let grown = RecordCapacity {
+            primary: [3_424, 6_848],
+            ..steady
+        };
+        assert!(grown.validate().unwrap_err().to_string().contains("grew"));
+        let secondary = RecordCapacity {
+            secondary: Some([1_024, 2_048]),
+            ..steady
+        };
+        assert!(secondary.validate().is_err());
     }
 
     #[test]

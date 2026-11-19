@@ -14,7 +14,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TrySendError;
@@ -120,10 +122,22 @@ impl WindowInjector {
 
     /// A pointer move to logical window coordinates.
     pub fn mouse_moved(self, x: f32, y: f32) -> Result<(), InjectError> {
+        self.mouse_moved_at(x, y, EventTimestamp::now())
+    }
+
+    /// A pointer move stamped `timestamp` by the caller, which may have
+    /// stamped it some time before this send: a rig that delays between
+    /// the two plants that delay ahead of the window task's dequeue.
+    pub fn mouse_moved_at(
+        self,
+        x: f32,
+        y: f32,
+        timestamp: EventTimestamp,
+    ) -> Result<(), InjectError> {
         self.send(WindowEvent::Input(InputEvent::MouseMoved {
             x,
             y,
-            timestamp: EventTimestamp::now(),
+            timestamp,
         }))
     }
 
@@ -175,6 +189,35 @@ impl WindowInjector {
     }
 }
 
+/// The spin the drawing thread plants after each drawable it acquires, in
+/// nanoseconds (0: none).
+static PLANTED_DRAWING_WORK_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Plant `delay` of busy work on every window's drawing thread, right after
+/// each drawable acquire (`Duration::ZERO` removes it).
+///
+/// A rig that checks what a report calls drawing work plants a known delay
+/// there and reads it back. The spin keeps the thread on its core, as real
+/// encode work would; it compiles only with `testing`.
+pub fn plant_drawing_work(delay: Duration) {
+    let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+    PLANTED_DRAWING_WORK_NS.store(nanos, Ordering::Relaxed);
+}
+
+/// Spin for the planted drawing work, if any; the surface calls it after
+/// each acquire.
+#[inline]
+pub(crate) fn spin_planted_drawing_work() {
+    let nanos = PLANTED_DRAWING_WORK_NS.load(Ordering::Relaxed);
+    if nanos == 0 {
+        return;
+    }
+    let until = Instant::now() + Duration::from_nanos(nanos);
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use parking_lot::Mutex;
@@ -193,6 +236,45 @@ mod tests {
         fn request_logical_inner_size(&self, width: u32, height: u32) {
             self.requests.lock().push((width, height));
         }
+    }
+
+    /// The planted drawing work spins for its delay, and for nothing once
+    /// removed. No other test plants it.
+    #[test]
+    fn planted_drawing_work_spins_for_its_delay() {
+        plant_drawing_work(Duration::from_millis(2));
+        let started = Instant::now();
+        spin_planted_drawing_work();
+        let planted = started.elapsed();
+        plant_drawing_work(Duration::ZERO);
+        let started = Instant::now();
+        spin_planted_drawing_work();
+        let removed = started.elapsed();
+        assert!(planted >= Duration::from_millis(2), "{planted:?}");
+        assert!(removed < Duration::from_millis(1), "{removed:?}");
+    }
+
+    /// A caller's stamp reaches the window task as given, however long
+    /// after it was taken the event is sent.
+    #[test]
+    fn a_stamped_move_keeps_the_callers_stamp() {
+        let (events, mut receiver) = create_window_channel(WakeSlot::new());
+        let session = WindowSessionId::next();
+        register(session, events, Arc::new(RecordingResize::default()));
+        let injector = window_injector(session).expect("registered");
+        let stamped = EventTimestamp::now();
+        injector
+            .mouse_moved_at(3.0, 4.0, stamped)
+            .expect("the channel is open");
+        unregister(session);
+        let Ok(WindowEvent::Input(InputEvent::MouseMoved { timestamp, .. })) = receiver.try_recv()
+        else {
+            panic!("the stamped move");
+        };
+        assert_eq!(
+            (timestamp.instant, timestamp.received),
+            (stamped.instant, stamped.received)
+        );
     }
 
     #[test]
